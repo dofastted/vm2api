@@ -547,7 +547,7 @@ test('reasoningEffortOf and resolveGeminiReasoningEffort cover Gemini, OpenAI, A
   assert.equal(
     resolveGeminiReasoningEffort({
       inbound: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
-      model: 'ag-claude-sonnet-4-6-high',
+      model: 'anti-claude-sonnet-4-6-high',
       upstreamModel: 'claude-sonnet-4-6-high',
     }),
     'high',

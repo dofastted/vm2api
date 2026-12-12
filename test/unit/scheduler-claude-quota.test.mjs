@@ -358,3 +358,73 @@ test('mergeStickyConfig prefers sticky.session_ttl_seconds over ttl_seconds and 
   // 0 / 空值仍落回 24h，行为与旧实现一致。
   assert.equal(mergeStickyConfig({ sticky: { session_ttl_seconds: 0 } }).ttl_seconds, 86_400)
 })
+
+test('buildConfigSnapshot resolves auto_weight_tier from async PG snapshot, vm.reset_7d, and Codex quota', () => {
+  const now = Date.now()
+  const resetIn6hIso = new Date(now + 6 * 3_600_000).toISOString()
+  const resetIn2dIso = new Date(now + 2 * 24 * 3_600_000 + 3_600_000).toISOString()
+
+  const claudeFromSnap = {
+    id: 'vm-claude-pg',
+    account_uuid: 'acc-pg-1',
+    status: 'running',
+    schedulable: true,
+    policy: {},
+  }
+  const claudeFromVmReset = {
+    id: 'vm-claude-reset',
+    status: 'running',
+    schedulable: true,
+    reset_7d: resetIn2dIso,
+    policy: {},
+  }
+  const codexWithReset = {
+    id: 'vm-codex-reset',
+    platform: 'openai',
+    status: 'running',
+    schedulable: true,
+    reset_7d: resetIn6hIso,
+    policy: {},
+  }
+  const byAccountId = new Map([
+    [
+      'acc-pg-1',
+      {
+        account: {
+          account_id: 'acc-pg-1',
+          unified: {
+            headers: {
+              '7d': { utilization: 0.25, reset: resetIn6hIso, status: 'allowed' },
+            },
+          },
+        },
+      },
+    ],
+  ])
+
+  const rt = createSchedulerRuntime({
+    cfg: { paths: { project: '' } },
+    getDb: () => null,
+    getVms: () => [claudeFromSnap, claudeFromVmReset, codexWithReset],
+    getRoutingConfig: () => ({
+      pool: { reset_priority: true },
+    }),
+    // Empty sync L1 cache (simulates cold PG async startup)
+    accountQuota: { snapshot: () => ({ accounts: [] }) },
+    telemetryIntervalMs: 0,
+  })
+
+  const snap = rt.buildConfigSnapshot({
+    configVersion: 11,
+    snapshot: { authoritative: true, byAccountId },
+  })
+  const nPg = snap.nodes.find((n) => n.node_key === 'claude_vm:vm-claude-pg')
+  const nVm = snap.nodes.find((n) => n.node_key === 'claude_vm:vm-claude-reset')
+  const nCodex = snap.nodes.find((n) => n.node_key === 'codex_vm:vm-codex-reset')
+  assert.equal(nPg.weight_tier_mode, 'auto7d_reset')
+  assert.equal(nPg.auto_weight_tier, 7)
+  assert.equal(nVm.weight_tier_mode, 'auto7d_reset')
+  assert.equal(nVm.auto_weight_tier, 5)
+  assert.equal(nCodex.weight_tier_mode, 'auto7d_reset')
+  assert.equal(nCodex.auto_weight_tier, 7)
+})

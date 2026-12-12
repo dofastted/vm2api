@@ -5,7 +5,11 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { prepareOutboundHeaders } from '../protocol/outbound-attempt.mjs'
-import { alignSamplingWithThinking, sanitizeAnthropicBodyForBetaTokens } from '../protocol/anthropic-policy.mjs'
+import {
+  alignSamplingWithThinking,
+  rectifyAnthropicToolReferences,
+  sanitizeAnthropicBodyForBetaTokens,
+} from '../protocol/anthropic-policy.mjs'
 import { prepareCliNodeRequest, prepareCragRequest } from '../protocol/kernel-request.mjs'
 import { rectifyCrag321Request } from '../protocol/crag-321-rectifier.mjs'
 import { withRequestProtocolBetas } from '../protocol/claude-code-betas.mjs'
@@ -1257,10 +1261,11 @@ export function prepareWorkerPayload({
 }
 
 function sealPreparedPayload(prepared, gated) {
+  const body = rectifyAnthropicToolReferences(gated)
   if (prepared.strictPassthrough && prepared.cliHop) {
     return {
       headers: prepared.headers,
-      body: gated,
+      body,
       thread: prepared.thread,
       specStrippedFields: prepared.specStrippedFields || [],
       specVersion: prepared.specVersion || CLAUDE_CODE_SPEC_VERSION,
@@ -1268,7 +1273,7 @@ function sealPreparedPayload(prepared, gated) {
   }
   return {
     headers: prepared.headers,
-    body: sealClaudeCodeCch(gated, {
+    body: sealClaudeCodeCch(body, {
       enabled: prepared.routing?.compatibility?.cch_enabled !== false,
       seal: !prepared.cliHop,
     }),
@@ -1456,6 +1461,7 @@ async function preparePrebuiltEnvelope(envelope, redaction, messages, exec, crag
     out.body = body
   }
   if (redaction && out.body) out.body = await maskJson(out.body, redaction)
+  if (messages) out.body = rectifyAnthropicToolReferences(out.body)
   return out
 }
 
@@ -3198,7 +3204,7 @@ export async function countTokensViaWorker(exec, { body, headers = {}, timeoutMs
   if (isCrsMock()) {
     return { ok: true, status: 200, body: { input_tokens: 8 }, headers: {}, via: 'go-worker-mock' }
   }
-  return runSlotOauth(exec, 'count-tokens', { body, headers, timeoutMs })
+  return runSlotOauth(exec, 'count-tokens', { body: rectifyAnthropicToolReferences(body), headers, timeoutMs })
 }
 
 /**
@@ -3226,7 +3232,9 @@ export async function countTokensViaKernel(exec, { body, headers = {}, timeoutMs
       },
     },
   }
-  const outboundBody = rectifyCrag321Request(body, { strictPassthrough: true, countTokens: true })
+  const outboundBody = rectifyAnthropicToolReferences(
+    rectifyCrag321Request(body, { strictPassthrough: true, countTokens: true }),
+  )
   try {
     const response = await workerRequest(kernelExec, {
       method: 'POST',

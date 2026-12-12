@@ -17,6 +17,8 @@ import {
   CODEX_CATALOG_DEFAULT_VERSION,
   CODEX_CATALOG_ORIGINATOR,
   CODEX_OAUTH_TOKEN_URL,
+  CODEX_USER_AGENT,
+  exchangeCodexAuthorizationCode,
   fetchChatgptModelCatalog,
   normalizeCodexCatalogVersion,
   parseChatgptModelIds,
@@ -150,14 +152,36 @@ test('resolveCodexCatalogVersion honors the settings override without network ac
   assert.deepEqual(resolved, { ok: true, version: '0.155.0', source: 'settings' })
 })
 
-test('resolveCodexCatalogVersion falls back to the default when registry is unavailable', async () => {
+test('resolveCodexCatalogVersion falls back to 0.177.3 when registry is unavailable', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-catalog-offline-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const cachePath = path.join(dir, 'catalog.json')
+  const offline = async () => {
+    throw new Error('offline')
+  }
   const resolved = await resolveCodexCatalogVersion({
-    cachePath: path.join(os.tmpdir(), `codex-catalog-missing-${Date.now()}.json`),
-    fetchImpl: async () => {
-      throw new Error('offline')
+    cachePath,
+    fetchImpl: offline,
+  })
+  assert.equal(CODEX_APP_VERSION, '0.177.3')
+  assert.equal(CODEX_CATALOG_DEFAULT_VERSION, '0.177.3')
+  assert.deepEqual(resolved, { ok: true, version: '0.177.3', source: 'default' })
+
+  const catalog = await fetchChatgptModelCatalog({
+    accessToken: 'tok',
+    catalogVersionCachePath: cachePath,
+    versionFetchImpl: offline,
+    fetchImpl: async (url, init) => {
+      assert.equal(new URL(url).searchParams.get('client_version'), '0.177.3')
+      assert.equal(init.headers['user-agent'], 'codex_cli_rs/0.177.3 (linux x86_64)')
+      return {
+        status: 200,
+        json: async () => ({ models: [{ slug: 'gpt-6.3-astra', minimal_client_version: '0.177.0' }] }),
+      }
     },
   })
-  assert.deepEqual(resolved, { ok: true, version: CODEX_CATALOG_DEFAULT_VERSION, source: 'default' })
+  assert.equal(catalog.ok, true)
+  assert.deepEqual(catalog.ids, ['gpt-6.3-astra'])
 })
 
 test('refreshCodexAccessToken posts form grant and keeps fallback refresh token', async () => {
@@ -179,6 +203,36 @@ test('refreshCodexAccessToken posts form grant and keeps fallback refresh token'
   assert.equal(calls[0].url, CODEX_OAUTH_TOKEN_URL)
   assert.match(calls[0].body, /grant_type=refresh_token/)
   assert.match(calls[0].body, /refresh_token=rt-old/)
+  assert.equal(calls[0].headers['user-agent'], CODEX_USER_AGENT)
+})
+
+test('refreshCodexAccessToken and authorization-code exchange send the panel User-Agent when given', async () => {
+  const seen = []
+  const fetchImpl = async (_url, init) => {
+    seen.push(init.headers['user-agent'])
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ access_token: 'at', refresh_token: 'rt', expires_in: 3600 }),
+    }
+  }
+  assert.equal((await refreshCodexAccessToken({ refreshToken: 'rt', fetchImpl, userAgent: 'panel-ua/9.9.9' })).ok, true)
+  assert.equal(
+    (
+      await exchangeCodexAuthorizationCode({
+        code: 'c',
+        codeVerifier: 'v',
+        fetchImpl,
+        userAgent: 'panel-ua/9.9.9',
+      })
+    ).ok,
+    true,
+  )
+  assert.deepEqual(seen, ['panel-ua/9.9.9', 'panel-ua/9.9.9'])
+  seen.length = 0
+  await refreshCodexAccessToken({ refreshToken: 'rt', fetchImpl })
+  await exchangeCodexAuthorizationCode({ code: 'c', codeVerifier: 'v', fetchImpl })
+  assert.deepEqual(seen, [CODEX_USER_AGENT, CODEX_USER_AGENT])
 })
 
 // OpenAI 吊销回 401 + error.code=token_revoked：必须归类 oauth_revoked 而非笼统 refresh_rejected，

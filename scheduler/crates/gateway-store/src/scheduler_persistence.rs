@@ -18,11 +18,11 @@ use crate::traits::FleetSnapshotStore;
 use compact_str::CompactString;
 use scheduler_proto::{
     BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, CredentialHealthDeleteKeyDto,
-    DailySessionCreationDto, DrainResponse, GlobalPromptPolicy, IntraTierStrategy, JevProfile,
-    MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig, NodePenaltyDto, NodeType,
-    PersistedCredentialHealthDto, PoolConfig, PoolId, PoolMemberConfig, PoolRole, PromptMaskMode,
-    Provider, ProviderScope, SessionOverflowPolicy, StickyBindingDto, StickyResetWatermarkDto,
-    StickyScopeKind, SystemPromptMode, WeightTierMode,
+    CredentialHealthMode, CredentialHealthPolicy, DailySessionCreationDto, DrainResponse,
+    GlobalPromptPolicy, IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily,
+    NodeCapacityConfig, NodePenaltyDto, NodeType, PersistedCredentialHealthDto, PoolConfig, PoolId,
+    PoolMemberConfig, PoolRole, PromptMaskMode, Provider, ProviderScope, SessionOverflowPolicy,
+    StickyBindingDto, StickyResetWatermarkDto, StickyScopeKind, SystemPromptMode, WeightTierMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1596,7 +1596,15 @@ impl SchedulerPersistenceStore {
                 session_queue_max: raw_sq_max.clamp(1, 128) as u32,
                 session_queue_timeout_ms: raw_sq_timeout.clamp(1_000, 300_000) as u64,
                 queue_wait_ms: raw_q_wait.clamp(0, 600_000) as u64,
+                recovery_wait_ms: scheduler_proto::default_recovery_wait_ms(),
                 queue_max: raw_q_max.clamp(1, 999) as u32,
+                slot_switch_enqueue_buffer_ms:
+                    scheduler_proto::default_slot_switch_enqueue_buffer_ms(),
+                sticky_max_waiting: scheduler_proto::default_sticky_max_waiting(),
+                sticky_wait_timeout_ms: scheduler_proto::default_sticky_wait_timeout_ms(),
+                sticky_escape_enabled: scheduler_proto::default_sticky_escape_enabled(),
+                sticky_escape_ttft_ms: scheduler_proto::default_sticky_escape_ttft_ms(),
+                sticky_escape_error_rate: scheduler_proto::default_sticky_escape_error_rate(),
                 machine_sticky_enabled,
                 machine_ttl_seconds: raw_m_ttl.clamp(60, 2_592_000) as u64,
                 session_sticky_enabled,
@@ -1719,6 +1727,7 @@ impl SchedulerPersistenceStore {
 
         let routing_snap = fleet.routing();
         let global_prompt_policy = resolve_global_prompt_policy_from_routing(&routing_snap.raw);
+        let credential_health = resolve_credential_health_policy_from_routing(&routing_snap.raw);
 
         Ok(Some(ConfigSnapshot {
             config_version: 0,
@@ -1728,7 +1737,7 @@ impl SchedulerPersistenceStore {
             nodes,
             codex_quota: Default::default(),
             anthropic_quota: None,
-            credential_health: Default::default(),
+            credential_health,
         }))
     }
 }
@@ -1883,6 +1892,31 @@ pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromp
         preset: CompactString::const_new("official_full"),
         text: String::new(),
         client_system_policy: ClientSystemPolicy::PrependPool,
+    }
+}
+
+/// Mirror `normalizeCredentialHealthPolicy` (`src/lib/scheduler/scheduler-runtime.mjs`) so direct
+/// PG18 snapshot hydration respects explicit `routing.credential_health` overrides (`off` | `shadow` |
+/// `enforce`) while defaulting omitted or unrecognized values to `Enforce`.
+pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> CredentialHealthPolicy {
+    let raw = routing.get("credential_health").and_then(Value::as_object);
+    let parse_mode = |key: &str| -> CredentialHealthMode {
+        match raw
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("off") => CredentialHealthMode::Off,
+            Some("shadow") => CredentialHealthMode::Shadow,
+            _ => CredentialHealthMode::Enforce,
+        }
+    };
+    CredentialHealthPolicy {
+        claude: parse_mode("claude"),
+        codex: parse_mode("codex"),
+        gemini: parse_mode("gemini"),
     }
 }
 

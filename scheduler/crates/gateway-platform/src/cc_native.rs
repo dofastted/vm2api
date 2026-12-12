@@ -41,7 +41,8 @@ use gateway_proto::wire::anthropic::{
 };
 use gateway_proto::{
     ClaudeCodeSpec, DEFAULT_CC_REQUEST_CLASS, PersonaHideConfig, PersonaResponseMaskConfig,
-    compute_fingerprint_from_text_utf16, current_spec, extract_injected_parked_reminders,
+    compute_fingerprint_from_text_utf16, current_spec, estimate_calibrated_text_tokens,
+    estimate_injected_prompt_tokens, extract_injected_parked_reminders, min_cacheable_tokens,
     normalize_allowed_cc_1p_request_class, normalize_allowed_cc_code_request_class,
     strip_billing_lines_from_text, uuid_from_seed, wire_tool_name_with_spec,
 };
@@ -821,6 +822,9 @@ impl CcNativeBuilder {
         } else {
             0
         };
+        let implicit_cache_minimum = (!draft.semantics().has_client_cache_marks
+            && reserved_gateway_system_breakpoints == 0)
+            .then(|| min_cacheable_tokens(&model_lower) as u64);
         apply_cc_2_1_337_rolling_cache_and_repair(
             &mut tools_val,
             &mut system_blocks,
@@ -830,6 +834,7 @@ impl CcNativeBuilder {
             is_multi_turn,
             system_is_gateway_injected,
             reserved_gateway_system_breakpoints,
+            implicit_cache_minimum,
             default_ttl,
             allow_caching_scope,
             allow_extended_ttl,
@@ -905,8 +910,46 @@ impl CcNativeBuilder {
 
         let diagnostics_val = if is_count_tokens || !allow_diagnostics {
             None
-        } else if ctx.slot_switched {
-            Some(json!({ "previous_message_id": Value::Null }))
+        } else if ctx.slot_switched || ctx.session_purified {
+            // #3755: a switched / purified session must never forward the caller's
+            // `previous_message_id` (it may point at the old slot); other diagnostics keys
+            // survive. Gateway-tracked ids are keyed by (session, account, node), so once the
+            // switch turn itself is over they are safe to chain on the new slot.
+            let mut reset = draft
+                .passthrough()
+                .anthropic_diagnostics
+                .clone()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            let chained = if ctx.slot_switched {
+                None
+            } else {
+                ctx.previous_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            if let Some(obj) = reset.as_object_mut() {
+                obj.insert(
+                    "previous_message_id".to_owned(),
+                    chained.map_or(Value::Null, |s| Value::String(s.to_owned())),
+                );
+            }
+            Some(reset)
+        } else if let Some(existing) = draft
+            .passthrough()
+            .anthropic_diagnostics
+            .clone()
+            .filter(|d| !d.get("previous_message_id").is_none_or(Value::is_null))
+        {
+            Some(existing)
+        } else if let Some(prev_id) = ctx
+            .previous_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(json!({ "previous_message_id": prev_id }))
         } else if let Some(existing) = draft.passthrough().anthropic_diagnostics.clone() {
             Some(existing)
         } else {
@@ -954,6 +997,12 @@ impl CcNativeBuilder {
         let container = extra.get("container").filter(|v| !v.is_null()).cloned();
         let inference_geo = extra.get("inference_geo").filter(|v| !v.is_null()).cloned();
 
+        if let Some(rectified) = gateway_proto::rectify_anthropic_tool_references(
+            &messages,
+            tools_val.as_deref().unwrap_or_default(),
+        ) {
+            messages = rectified;
+        }
         let payload = CcNativeMessagesPayload {
             model: wire_model.clone(),
             messages,
@@ -2898,7 +2947,9 @@ fn serialize_inline_tool_op(
         InlineToolOp::ToolAddition { definition } => {
             let mut def = definition.clone();
             strip_rejected_tool_beta_fields_in_value(&mut def, rejected_betas, spec);
-            let wrapped = if def.get("type").is_some() && def.get("definition").is_some() {
+            let wrapped = if def["type"] == "tool_reference"
+                || (def.get("type").is_some() && def.get("definition").is_some())
+            {
                 def
             } else {
                 json!({
@@ -3117,6 +3168,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
     is_multi_turn: bool,
     system_is_gateway_injected: bool,
     reserved_gateway_system_breakpoints: usize,
+    implicit_cache_minimum: Option<u64>,
     default_ttl: CacheTtl,
     allow_caching_scope: bool,
     allow_extended_ttl: bool,
@@ -3163,32 +3215,54 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
         && existing_total_breakpoints + reserved_gateway_system_breakpoints < 4
         && top_level_cache_control.is_none()
     {
-        if is_multi_turn {
-            // Turn 2+: strip `cache_control` from `messages[1]` (`role: "system"`) and stamp
-            // breakpoint #3 on the last non-thinking block of the trailing message.
-            if let Some(msg1) = messages.get_mut(1) {
-                if msg1.get("role").and_then(Value::as_str) == Some("system") {
-                    clear_message_cache_controls(msg1);
-                }
-            }
-            if let Some(tail_msg) = messages
-                .iter_mut()
-                .rev()
-                .find(|m| !is_pure_control_wire_msg(m))
-            {
-                stamp_last_cacheable_block(tail_msg, default_ttl);
-            }
+        let delegated_system = system_is_gateway_injected && system.is_none();
+        let target_idx = if is_multi_turn {
+            messages.iter().rposition(|m| !is_pure_control_wire_msg(m))
         } else {
             // Turn 1: ensure breakpoint #3 sits on `messages[1]` when already populated.
             // Never fall back to stamping `messages[0]` when `messages[1]` is a pure-control
             // `role: "system"` turn awaiting CRAG `# Environment` rebuild, or when CRAG owns
             // Turn-1 `system` / `# Environment` injection (`system_is_gateway_injected && system.is_none()`).
-            let awaiting_crag_env = (system_is_gateway_injected && system.is_none())
-                || messages.get(1).is_some_and(is_pure_control_wire_msg);
-            if !awaiting_crag_env {
-                let target_idx = if messages.len() > 1 { 1 } else { 0 };
-                stamp_last_cacheable_block(&mut messages[target_idx], default_ttl);
+            let awaiting_crag_env =
+                delegated_system || messages.get(1).is_some_and(is_pure_control_wire_msg);
+            (!awaiting_crag_env).then_some(usize::from(messages.len() > 1))
+        };
+        if let Some((msg_idx, block_idx)) = target_idx.and_then(|msg_idx| {
+            let block_idx = messages[msg_idx]
+                .get("content")?
+                .as_array()?
+                .iter()
+                .rposition(|b| {
+                    !matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })?;
+            implicit_cache_minimum
+                .is_none_or(|minimum| {
+                    let minimal_system = delegated_system
+                        .then(|| build_cc_2_1_337_minimal_official_blocks("000", false));
+                    rolling_prefix_reaches_cache_minimum(
+                        tools.as_deref().unwrap_or_default(),
+                        system
+                            .as_deref()
+                            .or(minimal_system.as_deref())
+                            .unwrap_or_default(),
+                        &messages[..=msg_idx],
+                        block_idx,
+                        minimum,
+                    )
+                })
+                .then_some((msg_idx, block_idx))
+        }) {
+            if is_multi_turn {
+                if let Some(msg1) = messages.get_mut(1) {
+                    if msg1.get("role").and_then(Value::as_str) == Some("system") {
+                        clear_message_cache_controls(msg1);
+                    }
+                }
             }
+            stamp_cacheable_block(&mut messages[msg_idx]["content"][block_idx], default_ttl);
         }
     }
 
@@ -3421,27 +3495,69 @@ fn clear_message_cache_controls(msg: &mut Value) {
     }
 }
 
-fn stamp_last_cacheable_block(msg: &mut Value, ttl: CacheTtl) {
-    let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
-        return;
-    };
-    if let Some(target) = blocks.iter_mut().rev().find(|b| {
-        !matches!(
-            b.get("type").and_then(Value::as_str),
-            Some("thinking" | "redacted_thinking")
-        )
-    }) {
-        if let Some(obj) = target.as_object_mut() {
-            if !obj.contains_key("cache_control") {
-                obj.insert(
-                    "cache_control".to_owned(),
-                    json!({
-                        "type": "ephemeral",
-                        "ttl": ttl.as_str(),
+fn rolling_prefix_reaches_cache_minimum(
+    tools: &[Value],
+    system: &[Value],
+    messages_through_target: &[Value],
+    target_block: usize,
+    minimum: u64,
+) -> bool {
+    let last_msg = messages_through_target.len() - 1;
+    let prefix =
+        tools
+            .iter()
+            .chain(system)
+            .chain(
+                messages_through_target
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(idx, msg)| {
+                        let blocks = msg["content"].as_array().map_or(&[][..], Vec::as_slice);
+                        if idx == last_msg {
+                            &blocks[..=target_block]
+                        } else {
+                            blocks
+                        }
                     }),
-                );
-            }
+            );
+    let mut remaining = minimum;
+    for block in prefix {
+        remaining = remaining.saturating_sub(estimate_cache_prefix_block_tokens(block));
+        if remaining == 0 {
+            return true;
         }
+    }
+    false
+}
+
+fn estimate_cache_prefix_block_tokens(block: &Value) -> u64 {
+    match block.get("type").and_then(Value::as_str) {
+        Some("text") => block["text"]
+            .as_str()
+            .map_or(0, estimate_calibrated_text_tokens),
+        Some("thinking") => block["thinking"]
+            .as_str()
+            .map_or(0, estimate_calibrated_text_tokens),
+        Some("redacted_thinking") => 0,
+        Some("image" | "document") if block["source"]["type"] != "text" => 1_600,
+        Some("tool_result") if block["content"].is_array() => block["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(estimate_cache_prefix_block_tokens)
+            .sum(),
+        _ => estimate_calibrated_text_tokens(&block.to_string()),
+    }
+}
+
+fn stamp_cacheable_block(block: &mut Value, ttl: CacheTtl) {
+    if let Some(obj) = block.as_object_mut() {
+        obj.entry("cache_control").or_insert_with(|| {
+            json!({
+                "type": "ephemeral",
+                "ttl": ttl.as_str(),
+            })
+        });
     }
 }
 
@@ -4046,7 +4162,14 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
             }
         }
     }
-    let seed_part = if !ctx.account_id.is_empty() {
+    let seed_part = if (ctx.slot_switched || ctx.session_purified || ctx.slot_rewrite_required)
+        && ctx
+            .tool_id_seed
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        ctx.tool_id_seed.as_deref().unwrap().trim()
+    } else if !ctx.account_id.is_empty() {
         ctx.account_id.as_str()
     } else if !ctx.slot_id.is_empty() {
         ctx.slot_id.as_str()
@@ -4609,6 +4732,239 @@ pub fn build_cc_persona_mask_audit(
     }
 }
 
+/// Estimates the net gateway-injected token overhead (`outbound - caller_replaced`) for
+/// calibrating `/v1/messages/count_tokens` responses back to the caller's actual input tokens.
+pub fn estimate_cc_count_tokens_net_overhead(
+    inbound_val: Option<&Value>,
+    draft: &AttemptDraft,
+    slot_ctx: &SlotContext,
+    payload: &CcNativeMessagesPayload,
+    transport_envelope: Option<&Value>,
+) -> u64 {
+    let prompt_mode = resolve_cc_prompt_mode(draft, slot_ctx);
+    let (caller_texts, _) = collect_caller_system_baseline(inbound_val, draft);
+    let mut injected = 0u64;
+
+    if let Ok(outbound_val) = serde_json::to_value(payload) {
+        for reminder in extract_injected_parked_reminders(inbound_val, &outbound_val) {
+            injected = injected.saturating_add(estimate_calibrated_text_tokens(&reminder));
+        }
+    }
+
+    if let Some(sys_blocks) = payload.system.as_ref() {
+        for block in sys_blocks {
+            let text = block
+                .as_str()
+                .or_else(|| block.get("text").and_then(Value::as_str))
+                .unwrap_or("");
+            let trimmed = text.trim();
+            if trimmed.is_empty()
+                || trimmed == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+                || trimmed.chars().all(|c| c.is_whitespace())
+            {
+                continue;
+            }
+            let is_official = is_official_system_text(trimmed);
+            let is_billing = trimmed
+                .to_ascii_lowercase()
+                .starts_with("x-anthropic-billing-header:");
+            if !is_official && caller_texts.contains(trimmed) {
+                continue;
+            }
+            if is_official
+                && prompt_mode == CcPromptMode::Zero
+                && caller_texts.contains(trimmed)
+                && !is_billing
+            {
+                continue;
+            }
+            let tokens = if is_billing {
+                if prompt_mode == CcPromptMode::Zero {
+                    ZERO_CLI_BILLING_INPUT_TOKENS
+                } else {
+                    estimate_injected_prompt_tokens(text).max(ZERO_CLI_BILLING_INPUT_TOKENS)
+                }
+            } else if is_official {
+                estimate_injected_prompt_tokens(text)
+            } else {
+                estimate_calibrated_text_tokens(text)
+            };
+            injected = injected.saturating_add(tokens);
+        }
+    } else if let Some(spec) = transport_envelope.and_then(|env| env.get("crag_prompt_spec")) {
+        let identity = spec.get("identity");
+        let in_billing = identity
+            .and_then(|i| i.get("in_billing"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let in_system = identity
+            .and_then(|i| i.get("in_system"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let id_text = identity
+            .and_then(|i| i.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sections = spec.get("sections");
+        let core_prompt = sections
+            .and_then(|s| s.get("core_prompt"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let behavior_guidance = sections
+            .and_then(|s| s.get("behavior_guidance"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let env_enabled = sections
+            .and_then(|s| s.get("environment"))
+            .and_then(|e| e.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if in_billing || in_system {
+            let synthetic_billing = format!(
+                "x-anthropic-billing-header: cc_version={CC_NATIVE_VERSION}.000; cc_entrypoint=cli; cch=00000;"
+            );
+            let billing_tokens = if prompt_mode == CcPromptMode::Zero {
+                let extra = id_text.trim();
+                let zero_line = if extra.is_empty() {
+                    synthetic_billing
+                } else {
+                    format!("{synthetic_billing} prompt=<{extra}>;")
+                };
+                estimate_injected_prompt_tokens(&zero_line).max(ZERO_CLI_BILLING_INPUT_TOKENS)
+            } else {
+                estimate_injected_prompt_tokens(&synthetic_billing)
+                    .max(ZERO_CLI_BILLING_INPUT_TOKENS)
+            };
+            injected = injected.saturating_add(billing_tokens);
+        }
+        if in_system && !id_text.trim().is_empty() {
+            injected = injected.saturating_add(estimate_injected_prompt_tokens(id_text));
+        }
+        if core_prompt {
+            injected = injected
+                .saturating_add(estimate_injected_prompt_tokens(CC_2_1_337_SYSTEM_2_HARNESS));
+        }
+        let cwd = slot_ctx
+            .virtual_cwd
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("/workspace");
+        if behavior_guidance {
+            let sys3 = build_cc_2_1_337_system_3_guidance(&payload.model.to_ascii_lowercase(), cwd);
+            injected = injected.saturating_add(estimate_injected_prompt_tokens(&sys3));
+        }
+        if env_enabled {
+            let env_preview = format!(
+                "# Environment\n - Primary working directory: {cwd}\n - Platform: linux\n - Shell: bash\n - Working directory is not a git repository"
+            );
+            injected = injected.saturating_add(estimate_injected_prompt_tokens(&env_preview));
+        }
+    }
+
+    let inbound_sys_role: HashSet<String> = inbound_val
+        .and_then(|v| v.get("messages"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| {
+            matches!(
+                m.get("role").and_then(Value::as_str),
+                Some("system" | "developer")
+            )
+        })
+        .filter_map(|m| m.get("content").and_then(Value::as_str))
+        .map(|s| s.trim().to_owned())
+        .collect();
+    for msg in &payload.messages {
+        if msg.get("role").and_then(Value::as_str) != Some("system") {
+            continue;
+        }
+        let text = match msg.get("content") {
+            Some(Value::String(s)) => s.trim().to_owned(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_owned(),
+            _ => String::new(),
+        };
+        if text.is_empty() || inbound_sys_role.contains(&text) || caller_texts.contains(&text) {
+            continue;
+        }
+        injected = injected.saturating_add(estimate_calibrated_text_tokens(&text));
+    }
+
+    // Account for `mcp__` tool prefix rewrites added to third-party tool definitions.
+    if let Some(out_tools) = payload.tools.as_ref() {
+        let inbound_mcp_count = draft
+            .tools()
+            .iter()
+            .filter(|t| t.name.starts_with("mcp__"))
+            .count();
+        let outbound_mcp_count = out_tools
+            .iter()
+            .filter(|t| {
+                t.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.starts_with("mcp__"))
+            })
+            .count();
+        let added_prefixes = outbound_mcp_count.saturating_sub(inbound_mcp_count) as u64;
+        injected = injected.saturating_add(added_prefixes.saturating_mul(2));
+    }
+
+    // Subtract official system blocks the caller already included in inbound when fixed_official
+    // replaced them with gateway official blocks, so official CC callers aren't undercounted.
+    let mut caller_replaced_official = 0u64;
+    if prompt_mode != CcPromptMode::Zero {
+        if let Some(in_val) = inbound_val {
+            let mut tally_official = |raw: &str| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || !is_official_system_text(trimmed) {
+                    return;
+                }
+                let is_billing = trimmed
+                    .to_ascii_lowercase()
+                    .starts_with("x-anthropic-billing-header:");
+                let tok = if is_billing {
+                    estimate_injected_prompt_tokens(trimmed).max(ZERO_CLI_BILLING_INPUT_TOKENS)
+                } else {
+                    estimate_injected_prompt_tokens(trimmed)
+                };
+                caller_replaced_official = caller_replaced_official.saturating_add(tok);
+            };
+            match in_val.get("system") {
+                Some(Value::String(s)) => tally_official(s),
+                Some(Value::Array(arr)) => {
+                    for b in arr {
+                        if let Some(text) =
+                            b.as_str().or_else(|| b.get("text").and_then(Value::as_str))
+                        {
+                            tally_official(text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            for dir in draft.directives() {
+                if matches!(dir.origin, DirectiveOrigin::OfficialHarness(_)) {
+                    let trimmed = dir.text.trim();
+                    if !trimmed.is_empty() {
+                        caller_replaced_official = caller_replaced_official
+                            .saturating_add(estimate_injected_prompt_tokens(trimmed));
+                    }
+                }
+            }
+        }
+    }
+
+    injected.saturating_sub(caller_replaced_official)
+}
+
 // ============================================================================
 // `ClaudeUpstreamEventDecoder` (Anthropic SSE -> 16 Canonical `FlatStreamEvent`s)
 // ============================================================================
@@ -4642,6 +4998,7 @@ pub struct ClaudeUpstreamEventDecoder {
     origin_account_id: Option<CompactString>,
     last_service_tier: Option<CompactString>,
     last_usage_iterations: Option<Vec<Value>>,
+    last_message_id: Option<String>,
     active_blocks: BTreeMap<u32, ActiveAnthropicBlock>,
     pending_stop: Option<(FlatStopReason, Option<String>)>,
     saw_stream_activity: bool,
@@ -4671,6 +5028,10 @@ impl ClaudeUpstreamEventDecoder {
 
     pub fn usage_iterations(&self) -> Option<&[Value]> {
         self.last_usage_iterations.as_deref()
+    }
+
+    pub fn last_message_id(&self) -> Option<&str> {
+        self.last_message_id.as_deref()
     }
 
     fn capture_usage_service_tier(&mut self, usage_obj: &Map<String, Value>) {
@@ -4755,6 +5116,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                if !message_id.trim().is_empty() {
+                    self.last_message_id = Some(message_id.trim().to_owned());
+                }
                 let model = msg
                     .get("model")
                     .and_then(Value::as_str)
@@ -4814,6 +5178,14 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                                     text: t.to_owned(),
                                 });
                             }
+                        }
+                    }
+                    "citations_delta" => {
+                        if let Some(citation) = delta.get("citation").filter(|c| !c.is_null()) {
+                            out.push(FlatStreamEvent::TextCitation {
+                                index,
+                                citation: citation.clone(),
+                            });
                         }
                     }
                     "thinking_delta" => {
@@ -5089,6 +5461,14 @@ impl ClaudeUpstreamEventDecoder {
                         });
                     }
                 }
+                if let Some(initial_citations) = cb.get("citations").and_then(Value::as_array) {
+                    for citation in initial_citations.iter().filter(|c| !c.is_null()) {
+                        out.push(FlatStreamEvent::TextCitation {
+                            index,
+                            citation: citation.clone(),
+                        });
+                    }
+                }
                 let initial_sig = cb
                     .get("signature")
                     .and_then(Value::as_str)
@@ -5189,6 +5569,18 @@ impl ClaudeUpstreamEventDecoder {
                 });
             }
             "web_search_tool_result" | "search_result" => {
+                // `web_search_tool_result` is an Anthropic content block: keep it opaque so the
+                // Anthropic encoder/renderer echo it 1:1 (and restore `tool_use_id`), while
+                // `SearchResult` still feeds cross-protocol grounding consumers.
+                if cb_type == "web_search_tool_result" {
+                    out.push(FlatStreamEvent::SealedThinking {
+                        index,
+                        sealed: SealedBlob::Opaque {
+                            proto: VendorProto::Anthropic,
+                            payload: Value::Object(cb.clone()),
+                        },
+                    });
+                }
                 let query = cb.get("query").and_then(Value::as_str).map(str::to_owned);
                 out.push(FlatStreamEvent::SearchResult {
                     index,
@@ -5324,6 +5716,10 @@ fn parse_anthropic_usage(usage_obj: &Map<String, Value>) -> Option<FlatUsage> {
     let reasoning_tokens = usage_obj
         .get("thinking_output_tokens")
         .and_then(Value::as_u64);
+    let web_search_requests = usage_obj
+        .get("server_tool_use")
+        .and_then(|s| s.get("web_search_requests"))
+        .and_then(Value::as_u64);
 
     if input_tokens.is_none()
         && output_tokens.is_none()
@@ -5332,6 +5728,7 @@ fn parse_anthropic_usage(usage_obj: &Map<String, Value>) -> Option<FlatUsage> {
         && cache_creation_5m_tokens.is_none()
         && cache_creation_1h_tokens.is_none()
         && reasoning_tokens.is_none()
+        && web_search_requests.is_none()
     {
         return None;
     }
@@ -5344,6 +5741,7 @@ fn parse_anthropic_usage(usage_obj: &Map<String, Value>) -> Option<FlatUsage> {
         cache_creation_5m_tokens,
         cache_creation_1h_tokens,
         reasoning_tokens,
+        web_search_requests,
     })
 }
 
@@ -7267,6 +7665,68 @@ mod tests {
     }
 
     #[test]
+    fn cc_native_rectifies_undeclared_tool_references_after_tool_choice_filtering() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        for choice in [
+            json!({"type": "none"}),
+            json!({"type": "tool", "name": "keep"}),
+            json!({"type": "auto"}),
+        ] {
+            let input = json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "tools": [
+                    {"name": "keep", "input_schema": {"type": "object"}},
+                    {"name": "deferred", "input_schema": {"type": "object"}, "defer_loading": true}
+                ],
+                "tool_choice": choice,
+                "messages": [
+                    {"role": "user", "content": "Search"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "keep", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                        {"type": "text", "text": "unchanged"}, {"type": "tool_reference", "tool_name": "deferred"}
+                    ]}]}
+                ]
+            });
+            let parsed = AnthropicWireParser
+                .parse(input.to_string().as_bytes(), &HeaderMap::new())
+                .unwrap();
+            let out = CcNativeBuilder
+                .fill(
+                    &AttemptDraft::from_shared(Arc::new(parsed)),
+                    &SlotContext::new(TargetChannel::CcNativeCrag, "slot-1"),
+                )
+                .unwrap();
+            let present = choice["type"] == "auto";
+            assert_eq!(
+                out.payload
+                    .tools
+                    .as_ref()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "deferred")),
+                present
+            );
+            let result = out
+                .payload
+                .messages
+                .iter()
+                .filter_map(|msg| msg["content"].as_array())
+                .flatten()
+                .find(|block| block["type"] == "tool_result")
+                .unwrap();
+            let expected = if present {
+                json!({"type": "tool_reference", "tool_name": "deferred"})
+            } else {
+                json!({"type": "text", "text": "[tool_reference: deferred]"})
+            };
+            assert_eq!(
+                result["content"],
+                json!([{"type": "text", "text": "unchanged"}, expected]),
+                "{choice}"
+            );
+        }
+    }
+
+    #[test]
     fn d2_multi_breakpoint_and_d9_pdf_document_citations_preserved_under_official_full() {
         use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
         let headers = HeaderMap::new();
@@ -8036,6 +8496,115 @@ mod tests {
             Some(json!({ "type": "ephemeral", "ttl": "5m" })),
             "top-level 1h after 5m block must be downgraded to 5m for monotonic TTL"
         );
+    }
+
+    #[test]
+    fn cc_native_rolling_cache_uses_model_and_candidate_prefix() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let build = |body: &Value, preset: &str, emit_fixed_system_on_crag| {
+            let mut parsed = AnthropicWireParser
+                .parse(body.to_string().as_bytes(), &HeaderMap::new())
+                .unwrap();
+            parsed.after_parse();
+            let draft = AttemptDraft::from_shared(Arc::new(parsed));
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-prefix");
+            ctx.persona_preset = Some(CompactString::new(preset));
+            ctx.fixed_official = preset == "official";
+            CcNativeBuilder
+                .fill_with_options(
+                    &draft,
+                    &ctx,
+                    &CcNativeBuildOptions {
+                        emit_fixed_system_on_crag,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .payload
+        };
+        let messages = json!([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "user", "content": "Hi again"}
+        ]);
+        let long_prefix = "A fox ran by the old oak and hid. ".repeat(64);
+        let mut body =
+            json!({"model": "claude-sonnet-5-5", "max_tokens": 64, "messages": messages});
+        let tail_mark = |p: CcNativeMessagesPayload| {
+            p.messages.last().unwrap()["content"][0]["cache_control"].clone()
+        };
+
+        for model in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"] {
+            body["model"] = json!(model);
+            body["messages"][0]["content"] = json!("Hi");
+            assert!(
+                tail_mark(build(&body, "official", true)).is_null(),
+                "{model}"
+            );
+            assert!(
+                tail_mark(build(&body, "official", false)).is_null(),
+                "{model}"
+            );
+
+            body["messages"][0]["content"] = json!(long_prefix);
+            assert_eq!(
+                tail_mark(build(&body, "official", true))["ttl"],
+                "1h",
+                "{model}"
+            );
+            assert_eq!(
+                tail_mark(build(&body, "official", false))["ttl"],
+                "1h",
+                "{model}"
+            );
+        }
+        body["model"] = json!("claude-sonnet-5");
+        assert!(tail_mark(build(&body, "official", true)).is_null());
+
+        body["model"] = json!("claude-haiku-5-5");
+        body["messages"] = json!([{"role": "user", "content": "Hi"}]);
+        body["tools"] = json!([{
+            "name": "read_notes", "description": long_prefix,
+            "input_schema": {"type": "object"}
+        }]);
+        assert_eq!(tail_mark(build(&body, "official", true))["ttl"], "1h");
+
+        body.as_object_mut().unwrap().remove("tools");
+        body["system"] = json!(long_prefix);
+        assert_eq!(tail_mark(build(&body, "custom", true))["ttl"], "1h");
+
+        body.as_object_mut().unwrap().remove("system");
+        body["messages"][0]["content"] = json!([
+            {"type": "text", "text": "Hi", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+            {"type": "text", "text": "again"}
+        ]);
+        let payload = build(&body, "official", true);
+        for block in payload.messages[0]["content"].as_array().unwrap() {
+            assert_eq!(block["cache_control"]["ttl"], "5m");
+        }
+    }
+
+    #[test]
+    fn cc_native_rolling_cache_ignores_blocks_after_the_candidate() {
+        let messages = [json!({"content": [
+            {"type": "text", "text": "Hi"},
+            {"type": "thinking", "thinking": "Not in the cached prefix. ".repeat(200)}
+        ]})];
+        assert!(!rolling_prefix_reaches_cache_minimum(
+            &[],
+            &[],
+            &messages,
+            0,
+            512
+        ));
+        assert!(rolling_prefix_reaches_cache_minimum(
+            &[],
+            &[],
+            &messages,
+            1,
+            512
+        ));
     }
 
     #[test]
@@ -8892,6 +9461,201 @@ mod tests {
         assert!(
             sanitize_turn_output_config(&format_only, true).is_none(),
             "format-only per-turn output_config must collapse to None"
+        );
+    }
+
+    #[test]
+    fn cc_native_decoder_preserves_web_search_tool_result_citations_and_usage() {
+        use crate::UpstreamEventDecoder;
+
+        let mut dec = ClaudeUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        let frames = [
+            (
+                Some("message_start"),
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_ws_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "usage": { "input_tokens": 120, "output_tokens": 1 }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_start"),
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_ws_1",
+                        "name": "web_search",
+                        "input": {}
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta"),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "input_json_delta", "partial_json": "{\"query\":\"rust 1.86\"}" }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_stop"),
+                json!({ "type": "content_block_stop", "index": 0 }).to_string(),
+            ),
+            (
+                Some("content_block_start"),
+                json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "srvtoolu_ws_1",
+                        "content": [{
+                            "type": "web_search_result",
+                            "url": "https://blog.rust-lang.org/",
+                            "title": "Rust 1.86.0",
+                            "encrypted_content": "enc_ws_payload_123",
+                            "page_age": "1d"
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_stop"),
+                json!({ "type": "content_block_stop", "index": 1 }).to_string(),
+            ),
+            (
+                Some("content_block_start"),
+                json!({
+                    "type": "content_block_start",
+                    "index": 2,
+                    "content_block": { "type": "text", "text": "" }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta"),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": { "type": "text_delta", "text": "Rust 1.86 is out." }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta"),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": {
+                        "type": "citations_delta",
+                        "citation": {
+                            "type": "web_search_result_location",
+                            "url": "https://blog.rust-lang.org/",
+                            "title": "Rust 1.86.0",
+                            "encrypted_index": "enc_idx_1",
+                            "cited_text": "Rust 1.86 is out."
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_stop"),
+                json!({ "type": "content_block_stop", "index": 2 }).to_string(),
+            ),
+            (
+                Some("message_delta"),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                    "usage": {
+                        "output_tokens": 42,
+                        "server_tool_use": { "web_search_requests": 1 }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("message_stop"),
+                json!({ "type": "message_stop" }).to_string(),
+            ),
+        ];
+
+        for (ev, data) in &frames {
+            dec.decode_chunk(ev.as_deref(), data, &mut events).unwrap();
+        }
+        dec.finish(&mut events).unwrap();
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::SealedThinking {
+                index: 0,
+                sealed: SealedBlob::Opaque { proto: VendorProto::Anthropic, payload }
+            } if payload["type"] == "server_tool_use" && payload["input"]["query"] == "rust 1.86"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::SealedThinking {
+                index: 1,
+                sealed: SealedBlob::Opaque { proto: VendorProto::Anthropic, payload }
+            } if payload["type"] == "web_search_tool_result"
+                && payload["tool_use_id"] == "srvtoolu_ws_1"
+                && payload["content"][0]["encrypted_content"] == "enc_ws_payload_123"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::TextCitation { index: 2, citation }
+                if citation["type"] == "web_search_result_location"
+                    && citation["encrypted_index"] == "enc_idx_1"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::Usage(u) if u.web_search_requests == Some(1) && u.output_tokens == Some(42)
+        )));
+    }
+
+    #[test]
+    fn cc_native_builder_chains_previous_message_id_and_resets_on_slot_switch() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.items = vec![FlatItem::user_text(0, "resume")];
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+
+        let mut ctx_resume = SlotContext::new(TargetChannel::CcNativeCrag, "vm-1");
+        ctx_resume.previous_message_id = Some("msg_turn1_abc".to_owned());
+        let out_resume = CcNativeBuilder
+            .fill_with_options(&draft, &ctx_resume, &CcNativeBuildOptions::default())
+            .unwrap();
+        assert_eq!(
+            out_resume.payload.diagnostics,
+            Some(json!({ "previous_message_id": "msg_turn1_abc" }))
+        );
+
+        let mut ctx_switched = ctx_resume.clone();
+        ctx_switched.slot_switched = true;
+        let out_switched = CcNativeBuilder
+            .fill_with_options(&draft, &ctx_switched, &CcNativeBuildOptions::default())
+            .unwrap();
+        assert_eq!(
+            out_switched.payload.diagnostics,
+            Some(json!({ "previous_message_id": null }))
         );
     }
 }

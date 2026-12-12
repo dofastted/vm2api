@@ -216,7 +216,8 @@ impl CodexPreSanitizer {
 
         let is_rebuild = self.session_mode == CodexSessionMode::Rebuild
             || extra_mode == Some(CodexSessionMode::Rebuild)
-            || ctx.slot_switched;
+            || ctx.slot_switched
+            || ctx.session_purified;
 
         if !is_rebuild {
             let has_internal_ctrl = ["codex_session_mode", "session_mode", "outbound_session_id"]
@@ -254,7 +255,7 @@ impl CodexPreSanitizer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|sk| {
-                        if ctx.slot_switched && !ctx.slot_id.is_empty() {
+                        if (ctx.slot_switched || ctx.session_purified) && !ctx.slot_id.is_empty() {
                             format!("{}:{sk}", ctx.slot_id)
                         } else {
                             sk.to_owned()
@@ -271,7 +272,7 @@ impl CodexPreSanitizer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|sid| {
-                        if ctx.slot_switched && !ctx.slot_id.is_empty() {
+                        if (ctx.slot_switched || ctx.session_purified) && !ctx.slot_id.is_empty() {
                             format!("{}:{sid}", ctx.slot_id)
                         } else {
                             sid.to_owned()

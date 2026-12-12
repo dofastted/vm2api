@@ -153,6 +153,11 @@ services:
       KIN_KERNEL_BIN: /opt/vm2api/bin/kin-kernel
       KIN_EGRESS_BIN: ${KIN_EGRESS_BIN:-}
       KIN_EGRESS_ENGINE: ${KIN_EGRESS_ENGINE:-rust}
+      KIN_GATEWAY_ENABLED: ${KIN_GATEWAY_ENABLED:-}
+      KIN_RUST_DATAPLANE_MODE: ${KIN_RUST_DATAPLANE_MODE:-}
+      KIN_RUST_DATAPLANE_PLATFORMS: ${KIN_RUST_DATAPLANE_PLATFORMS:-}
+      KIN_NODE_INTERNAL_PORT: ${KIN_NODE_INTERNAL_PORT:-}
+      VM2API_PG_POOL_MAX: ${VM2API_PG_POOL_MAX:-}
       KIN_WORKER_BIN: /opt/vm2api/bin/kin-worker
       KIN_CODEX_KERNEL_BIN: /opt/vm2api/bin/kin-codex-kernel
       KIN_OAUTH_AUTH_BIN: /opt/vm2api/bin/kin-oauth-auth

@@ -3333,6 +3333,13 @@ fn build_anthropic_usage_object(
         );
     }
 
+    if let Some(ws) = usage.web_search_requests.filter(|&v| v > 0) {
+        usage_obj.insert(
+            "server_tool_use".to_owned(),
+            json!({ "web_search_requests": ws }),
+        );
+    }
+
     if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
         usage_obj.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
     }
@@ -3751,6 +3758,21 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
             FlatStreamEvent::TextSignature { .. } => {
                 // Gemini-specific text `thoughtSignature` has no Anthropic SSE delta representation.
             }
+            FlatStreamEvent::TextCitation { index, citation } => {
+                let c_idx = self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Text);
+                write_named_sse(
+                    out,
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": c_idx,
+                        "delta": {
+                            "type": "citations_delta",
+                            "citation": citation,
+                        }
+                    }),
+                );
+            }
             FlatStreamEvent::ToolCallStart {
                 index,
                 call_id,
@@ -4094,10 +4116,16 @@ impl AnthropicResponseRenderer {
                 }
                 FlatBlock::Text { text, .. } => {
                     if !text.is_empty() {
-                        content.push(json!({
+                        let mut text_obj = json!({
                             "type": "text",
                             "text": text,
-                        }));
+                        });
+                        if let Some(citations) =
+                            response.text_citations.get(&idx).filter(|c| !c.is_empty())
+                        {
+                            text_obj["citations"] = Value::Array(citations.clone());
+                        }
+                        content.push(text_obj);
                     }
                 }
                 FlatBlock::ToolCall {
@@ -4239,6 +4267,7 @@ pub struct NativeAnthropicMessageResult {
     pub stop_reason: FlatStopReason,
     pub web_search_requests: u32,
     pub usage_iterations: Option<Vec<Value>>,
+    pub message_id: Option<String>,
 }
 
 fn classify_anthropic_stream_error_code(raw_code: &str) -> (u16, bool) {
@@ -4282,6 +4311,10 @@ fn extract_flat_usage_from_anthropic_value(u: &Map<String, Value>) -> FlatUsage 
             .and_then(|c| c.get("ephemeral_1h_input_tokens"))
             .and_then(Value::as_u64),
         reasoning_tokens: u.get("thinking_output_tokens").and_then(Value::as_u64),
+        web_search_requests: u
+            .get("server_tool_use")
+            .and_then(|s| s.get("web_search_requests"))
+            .and_then(Value::as_u64),
     }
 }
 
@@ -4429,6 +4462,13 @@ fn build_native_message_result(
         .map(map_wire_stop_reason)
         .unwrap_or(FlatStopReason::EndTurn);
 
+    let message_id = message
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let body_bytes = match (raw_bytes_if_unchanged, modified) {
         (Some(raw), false) => Bytes::copy_from_slice(raw),
         _ => Bytes::from(
@@ -4449,6 +4489,7 @@ fn build_native_message_result(
         stop_reason,
         web_search_requests,
         usage_iterations,
+        message_id,
     })
 }
 
@@ -5446,6 +5487,7 @@ mod tests {
                 cache_creation_5m_tokens: Some(512),
                 cache_creation_1h_tokens: Some(2048),
                 reasoning_tokens: None,
+                web_search_requests: None,
             }),
             FlatStreamEvent::ThinkingStart { index: 0 },
             FlatStreamEvent::ThinkingDelta {
@@ -6430,5 +6472,179 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn anthropic_stream_encoder_and_renderer_preserve_web_search_full_sequence() {
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_ws_parity".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(120),
+                output_tokens: Some(1),
+                ..FlatUsage::default()
+            }),
+            FlatStreamEvent::SealedThinking {
+                index: 0,
+                sealed: SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_ws_1",
+                        "name": "web_search",
+                        "input": { "query": "rust 1.86" }
+                    }),
+                },
+            },
+            FlatStreamEvent::SealedThinking {
+                index: 1,
+                sealed: SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "srvtoolu_ws_1",
+                        "content": [{
+                            "type": "web_search_result",
+                            "url": "https://blog.rust-lang.org/",
+                            "title": "Rust 1.86.0",
+                            "encrypted_content": "enc_ws_payload_123"
+                        }]
+                    }),
+                },
+            },
+            FlatStreamEvent::SearchResult {
+                index: 1,
+                query: None,
+                payload: json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_ws_1"
+                }),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 2,
+                text: "Rust 1.86 is out.".to_owned(),
+            },
+            FlatStreamEvent::TextCitation {
+                index: 2,
+                citation: json!({
+                    "type": "web_search_result_location",
+                    "url": "https://blog.rust-lang.org/",
+                    "title": "Rust 1.86.0",
+                    "encrypted_index": "enc_idx_1",
+                    "cited_text": "Rust 1.86 is out."
+                }),
+            },
+            FlatStreamEvent::Usage(FlatUsage {
+                output_tokens: Some(42),
+                web_search_requests: Some(1),
+                ..FlatUsage::default()
+            }),
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        // 1. Streaming SSE parity
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut out = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut out).unwrap();
+        }
+        let sse = std::str::from_utf8(&out).unwrap();
+        let frames: Vec<(String, Value)> = sse
+            .split("\n\n")
+            .filter(|blk| !blk.trim().is_empty())
+            .map(|blk| {
+                let mut ev_name = String::new();
+                let mut data_str = String::new();
+                for line in blk.lines() {
+                    if let Some(rest) = line.strip_prefix("event: ") {
+                        ev_name = rest.to_owned();
+                    } else if let Some(rest) = line.strip_prefix("data: ") {
+                        data_str = rest.to_owned();
+                    }
+                }
+                (ev_name, serde_json::from_str(&data_str).unwrap())
+            })
+            .collect();
+
+        let seq: Vec<(&str, Option<&str>)> = frames
+            .iter()
+            .map(|(ev, v)| {
+                (
+                    ev.as_str(),
+                    v.get("content_block")
+                        .and_then(|cb| cb.get("type"))
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            v.get("delta")
+                                .and_then(|d| d.get("type"))
+                                .and_then(Value::as_str)
+                        }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                ("message_start", None),
+                ("content_block_start", Some("server_tool_use")),
+                ("content_block_delta", Some("input_json_delta")),
+                ("content_block_stop", None),
+                ("content_block_start", Some("web_search_tool_result")),
+                ("content_block_stop", None),
+                ("content_block_start", Some("text")),
+                ("content_block_delta", Some("text_delta")),
+                ("content_block_delta", Some("citations_delta")),
+                ("content_block_stop", None),
+                ("message_delta", None),
+                ("message_stop", None),
+            ]
+        );
+        assert_eq!(frames[1].1["content_block"]["input"], json!({}));
+        assert_eq!(
+            frames[2].1["delta"]["partial_json"],
+            "{\"query\":\"rust 1.86\"}"
+        );
+        assert_eq!(frames[4].1["content_block"]["tool_use_id"], "srvtoolu_ws_1");
+        assert_eq!(
+            frames[4].1["content_block"]["content"][0]["encrypted_content"],
+            "enc_ws_payload_123"
+        );
+        assert_eq!(
+            frames[8].1["delta"]["citation"]["encrypted_index"],
+            "enc_idx_1"
+        );
+        assert_eq!(frames[10].1["delta"]["stop_reason"], "end_turn");
+        assert_eq!(
+            frames[10].1["usage"]["server_tool_use"]["web_search_requests"],
+            1
+        );
+
+        // 2. Non-streaming JSON parity
+        let collected = collector.finish().unwrap();
+        let rendered = AnthropicResponseRenderer.render(&collected).unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["stop_reason"], "end_turn");
+        assert_eq!(body["content"][0]["type"], "server_tool_use");
+        assert_eq!(body["content"][1]["type"], "web_search_tool_result");
+        assert_eq!(body["content"][1]["tool_use_id"], "srvtoolu_ws_1");
+        assert_eq!(
+            body["content"][1]["content"][0]["encrypted_content"],
+            "enc_ws_payload_123"
+        );
+        assert_eq!(body["content"][2]["type"], "text");
+        assert_eq!(body["content"][2]["text"], "Rust 1.86 is out.");
+        assert_eq!(
+            body["content"][2]["citations"][0]["encrypted_index"],
+            "enc_idx_1"
+        );
+        assert_eq!(body["usage"]["server_tool_use"]["web_search_requests"], 1);
     }
 }

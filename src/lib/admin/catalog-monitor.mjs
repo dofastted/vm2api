@@ -96,8 +96,14 @@ export async function syncClaudeCatalog({ projectRoot, runOauth = runSlotOauth }
 }
 
 /** Live ChatGPT Codex catalog → gpt_model_policy. Timers never rotate OAuth; the panel button may. */
-export async function syncGptCatalog({ projectRoot, vmId = '', catalogClientVersion = 'auto', rotate = false } = {}) {
-  const result = await syncCodexCatalog({ projectRoot, vmId, rotate, catalogClientVersion })
+export async function syncGptCatalog({
+  projectRoot,
+  vmId = '',
+  catalogClientVersion = 'auto',
+  rotate = false,
+  userAgent = undefined,
+} = {}) {
+  const result = await syncCodexCatalog({ projectRoot, vmId, rotate, catalogClientVersion, userAgent })
   if (!result.ok) {
     const skipped = result.error === 'no_codex_slot' || result.error === 'proxy_required'
     writeCatalogSync('codex', syncStatus(skipped ? 'skipped' : 'error', { error: result.error }))

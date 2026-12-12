@@ -24,7 +24,8 @@ import { listSlotIdentitiesByIdsPgAsync } from '../db/repos/slot-identities-repo
 import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { DEFAULT_GEMINI_WEIGHT, GEMINI_SLOT_PREFS_KEY } from '../gemini/slot-prefs.mjs'
-import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
+import { codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
+import { resolveCredentialScheduleLevel, resolveVmWeeklyResetAt } from '../pool/credential-weight.mjs'
 import { toPercentUsed } from '../pool/quota-window.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
@@ -804,14 +805,25 @@ function buildEnrichedMember(
   if (member.node_type === 'claude_vm' || member.node_type === 'codex_vm') {
     const vm = vmById.get(member.node_id) || null
     const acct = vm && accountQuota && accountSnap ? panel.findAccount(accountQuota, vm, accountSnap) : null
-    const unified = acct?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})
+    const unified = acct?.unified || vm?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})
+    const nowMs = Date.now()
     const manualLevel = vm?.policy?.priority ?? vm?.schedule_level_manual
-    const schedInfo = resolveCredentialScheduleLevel({
-      vm,
-      ...(manualLevel !== undefined ? { manualLevel } : {}),
-      unified,
-      resetPriority,
-    })
+    const liveReset7dMs = liveNode?.quota_reset_7d_at_ms ?? null
+    const schedInfo =
+      member.node_type === 'codex_vm'
+        ? codexScheduleLevel(vm, nowMs, undefined, { resetPriority, fallbackResetAt: liveReset7dMs })
+        : resolveCredentialScheduleLevel({
+            vm,
+            ...(manualLevel !== undefined ? { manualLevel } : {}),
+            resetAt: resolveVmWeeklyResetAt({
+              vm,
+              unified,
+              liveReset7dMs,
+              now: nowMs,
+            }),
+            now: nowMs,
+            resetPriority,
+          })
     const base_weight_tier = schedInfo.level
     const effective_weight_tier = member.weight_tier_override ?? base_weight_tier
     const rawWeight = Number(vm?.policy?.weight ?? vm?.weight)

@@ -79,6 +79,7 @@
    "scripts/fetch-payload.mjs",
    "scripts/protocol-baseline/",
    "scripts/run-isolated-tests.mjs",
+   "scripts/rust-cache-gc.sh",
    "scripts/sync-agy-acp-spec.mjs",
    "scripts/sync-claude-code-spec.mjs",
    "scripts/test-budgets.mjs",
@@ -87,7 +88,8 @@
    "scripts/verify-init-telemetry-sync.mjs",
    "scripts/verify-oauth-egress.mjs",
    "scripts/verify-os-image-secrets.mjs",
-   "scripts/verify-pg-migration-e2e.mjs"
+   "scripts/verify-pg-migration-e2e.mjs",
+   "scripts/wt-gc.mjs"
   ],
   "legacy_node_scripts": [
    "scripts/align-remaining-slots.mjs",

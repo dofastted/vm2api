@@ -176,6 +176,12 @@ pub trait LogSink: Send + Sync {
     fn mark_inflight(&self, req_id: &str, meta: &InflightMeta);
     fn clear_inflight(&self, req_id: &str);
     async fn drain(&self, timeout: Duration) -> Result<DrainStats, StoreError>;
+    /// Flush everything queued so far but keep accepting rows. Blue/green handover (`SIGUSR1`)
+    /// uses this: the draining instance still finishes in-flight streams and must log them;
+    /// only the final `SIGTERM` path closes the sink with [`LogSink::drain`].
+    async fn flush_pending(&self, _timeout: Duration) -> Result<DrainStats, StoreError> {
+        Ok(DrainStats::default())
+    }
 }
 
 #[async_trait]

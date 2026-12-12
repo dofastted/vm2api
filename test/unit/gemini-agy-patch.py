@@ -6,11 +6,13 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,6 +29,7 @@ patcher = load_module("gemini_agy_patch_test", "scripts/gemini_agy_patch.py")
 fetcher = load_module("fetch_default_gemini_test", "scripts/fetch-default-gemini.py")
 maintenance_mod = load_module("gemini_maintenance_test", "scripts/gemini-maintenance.py")
 host_mod = load_module("gemini_host_test", "scripts/gemini-host.py")
+import gemini_agy_patch
 
 
 def build_elf64(machine: int, code: bytes, *, extra_data: bytes = b"", executable: bool = True) -> bytes:
@@ -84,6 +87,22 @@ def sample_x64_unpatched_seq() -> bytes:
     )
 
 
+def sample_x64_v2_unpatched_seq() -> bytes:
+    """agy 1.5.28+ handleAuthResult gate (no nop before call, updated stack spills)."""
+    return (
+        b"\x48\x85\xc9"
+        b"\x0f\x84\xc7\x01\x00\x00"
+        b"\x80\x79\x08\x00"
+        b"\x0f\x85\xbd\x01\x00\x00"
+        b"\x48\x89\xc8"
+        b"\xe8\xfa\x6b\xfa\xff"
+        b"\x48\x8b\x0c\x24"
+        b"\x48\x89\x8c\x24\x98\x00\x00\x00"
+        b"\x48\x8b\x4c\x24\x08"
+        b"\x48\x89\x4c\x24\x58"
+    )
+
+
 def sample_arm64_unpatched_seq() -> bytes:
     # cbnz x1, +0x10 (0xb5000081) ; cbz x0, +0x20 (0xb4000100)
     prefix = struct.pack("<II", 0xB5000081, 0xB4000100)
@@ -92,6 +111,20 @@ def sample_arm64_unpatched_seq() -> bytes:
         b"\x42\x01\x00\x37"
         b"\x10\x00\x00\x94"
         b"\xe0\x87\x0e\xa9\xe2\x8f\x0f\xa9\xe4\x97\x10\xa9\xe6\x9f\x11\xa9"
+    )
+    return prefix + body
+
+
+def sample_arm64_v2_unpatched_seq() -> bytes:
+    """agy 1.5.28+ arm64 handleAuthResult gate (str x0/x1 spills + mov x0,#16)."""
+    prefix = struct.pack("<II", 0xB50017E1, 0xB4000BA0)
+    body = (
+        b"\x02\x20\x40\x39"
+        b"\x62\x0b\x00\x37"
+        b"\x3c\xd6\xfe\x97"
+        b"\xe0\x4b\x00\xf9"
+        b"\xe1\x2b\x00\xf9"
+        b"\xe0\x03\x7c\xb2"
     )
     return prefix + body
 
@@ -120,6 +153,81 @@ class _FakeOpener:
 
 
 class AgyCliPatchTests(unittest.TestCase):
+    def test_supported_table_is_ordered_immutable_and_self_consistent(self):
+        self.assertEqual(list(patcher.AGY_SUPPORTED), ["1.5.27", "1.5.20"])
+        self.assertEqual(patcher.AGY_DEFAULT_VERSION, "1.5.27")
+        self.assertIn(patcher.AGY_DEFAULT_VERSION, patcher.AGY_SUPPORTED)
+        with self.assertRaises(TypeError):
+            patcher.AGY_SUPPORTED["1.5.29"] = {}
+        for version, pin in patcher.AGY_SUPPORTED.items():
+            with self.subTest(version=version):
+                self.assertEqual(set(pin), {
+                    "version", "url", "archive_size", "archive_sha512", "binary_size",
+                    "unpatched_sha256", "patched_sha256",
+                })
+                self.assertEqual(pin["version"], version)
+                self.assertRegex(pin["url"], (
+                    r"\Ahttps://storage\.googleapis\.com/antigravity-public/antigravity-cli/"
+                    + re.escape(version) + r"-\d+/linux-x64/cli_linux_x64\.tar\.gz\Z"
+                ))
+                for field, length in (("archive_sha512", 128), ("unpatched_sha256", 64), ("patched_sha256", 64)):
+                    self.assertRegex(pin[field], rf"\A[0-9a-f]{{{length}}}\Z")
+                self.assertGreater(pin["archive_size"], 0)
+                self.assertGreater(pin["binary_size"], pin["archive_size"])
+                self.assertNotEqual(pin["unpatched_sha256"], pin["patched_sha256"])
+                with self.assertRaises(TypeError):
+                    pin["archive_size"] = 0
+
+    def test_classify_agy_missing_nonregular_and_symlink(self):
+        pin = patcher.AGY_SUPPORTED[patcher.AGY_DEFAULT_VERSION]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            link = directory / "link"
+            target = directory / "target"
+            target.write_bytes(b"fixture")
+            target.chmod(0o755)
+            link.symlink_to(target)
+            for path in (directory / "missing", directory, link):
+                with self.subTest(path=path):
+                    self.assertEqual(patcher.classify_agy(path, sha256=pin["patched_sha256"]), {
+                        "present": False, "executable": False, "sha256": None,
+                        "version": None, "patched": None, "supported": False,
+                        "issue": "missing",
+                    })
+
+    def test_classify_agy_uses_digest_and_cached_digest_without_running_it(self):
+        default = patcher.AGY_DEFAULT_VERSION
+        fallback = "1.5.20"
+        pin = patcher.AGY_SUPPORTED[default]
+        cases = (
+            (pin["unpatched_sha256"], default, False, "unpatched"),
+            (pin["patched_sha256"], default, True, None),
+            (patcher.AGY_SUPPORTED[fallback]["patched_sha256"], fallback, True, None),
+            ("0" * 64, None, None, "unsupported"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            agy = Path(tmp) / "agy"
+            agy.write_bytes(b"fixture")
+            agy.chmod(0o755)
+            with patch.object(patcher, "file_sha256", side_effect=AssertionError("must use cached digest")):
+                for digest, version, patched, issue in cases:
+                    with self.subTest(issue=issue, version=version):
+                        self.assertEqual(patcher.classify_agy(agy, sha256=digest), {
+                            "present": True, "executable": True, "sha256": digest,
+                            "version": version, "patched": patched, "supported": version is not None,
+                            "issue": issue,
+                        })
+            self.assertEqual(patcher.classify_agy(agy)["sha256"], hashlib.sha256(b"fixture").hexdigest())
+            with patch.object(patcher, "file_sha256", side_effect=PermissionError()):
+                self.assertEqual(patcher.classify_agy(agy)["issue"], "unsupported")
+            with patch.object(patcher, "file_sha256", side_effect=FileNotFoundError()):
+                self.assertEqual(patcher.classify_agy(agy)["issue"], "missing")
+            agy.chmod(0o644)
+            status = patcher.classify_agy(agy, sha256=pin["patched_sha256"])
+            self.assertEqual(status["issue"], "not_executable")
+            self.assertFalse(status["executable"])
+            self.assertTrue(status["supported"])
+
     def test_x64_elf_patch_idempotent_backup_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             agy = Path(tmp) / "agy"
@@ -164,6 +272,37 @@ class AgyCliPatchTests(unittest.TestCase):
             self.assertTrue(res["changed"])
             self.assertEqual(patcher.inspect_agy_patch(agy)["state"], "patched")
             self.assertFalse(Path(str(agy) + patcher.BAK).exists())
+
+    def test_agy_1_5_28_v2_x64_and_arm64_patch_idempotent_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_x64 = Path(tmp) / "agy-1.5.28-x64"
+            raw_x64 = build_elf64(0x3E, b"\x90" * 16 + sample_x64_v2_unpatched_seq() + b"\xc3")
+            agy_x64.write_bytes(raw_x64)
+
+            before = patcher.inspect_agy_patch(agy_x64)
+            self.assertEqual(before["state"], "unpatched")
+            self.assertEqual(before["arch"], "x64")
+            self.assertEqual(before["offset"], 0x1000 + 16 + 9)
+
+            res = patcher.patch_agy(agy_x64, create_backup=True)
+            self.assertTrue(res["changed"])
+            self.assertEqual(res["state"], "patched")
+            self.assertFalse(patcher.patch_agy(agy_x64, create_backup=True)["changed"])
+            self.assertEqual(patcher.inspect_agy_patch(agy_x64)["state"], "patched")
+            self.assertTrue(patcher.restore_agy(agy_x64)["restored"])
+            self.assertEqual(agy_x64.read_bytes(), raw_x64)
+
+            agy_arm = Path(tmp) / "agy-1.5.28-arm64"
+            raw_arm = build_elf64(0xB7, b"\x1f\x20\x03\xd5" * 4 + sample_arm64_v2_unpatched_seq())
+            agy_arm.write_bytes(raw_arm)
+
+            before_arm = patcher.inspect_agy_patch(agy_arm)
+            self.assertEqual(before_arm["state"], "unpatched")
+            self.assertEqual(before_arm["arch"], "arm64")
+            res_arm = patcher.patch_agy(agy_arm, create_backup=False)
+            self.assertTrue(res_arm["changed"])
+            self.assertEqual(patcher.inspect_agy_patch(agy_arm)["state"], "patched")
+            self.assertFalse(patcher.patch_agy(agy_arm, create_backup=False)["changed"])
 
     def test_rejects_non_executable_segment_ambiguous_and_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -227,11 +366,11 @@ class AgyCliPatchTests(unittest.TestCase):
         def _patch_synth(path):
             patcher.patch_agy(path, create_backup=False)
 
-        orig_agy_sha = fetcher.AGY_BINARY_SHA256
-        fetcher.AGY_BINARY_SHA256 = hashlib.sha256(agy_raw).hexdigest()
+        version = fetcher.AGY_DEFAULT_VERSION
+        pin = dict(fetcher.AGY_SUPPORTED[version], unpatched_sha256=hashlib.sha256(agy_raw).hexdigest())
         old_umask = os.umask(0o077)
         try:
-            with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(gemini_agy_patch, "AGY_SUPPORTED", {version: pin}), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 parent = root / "private"
                 parent.mkdir(mode=0o700)
@@ -274,7 +413,6 @@ class AgyCliPatchTests(unittest.TestCase):
                 self.assertEqual(patcher.inspect_agy_patch(dest / "agy")["state"], "patched")
         finally:
             os.umask(old_umask)
-            fetcher.AGY_BINARY_SHA256 = orig_agy_sha
 
     def test_maintenance_assess_and_ensure_staged_agy_patch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -334,54 +472,106 @@ class AgyCliPatchTests(unittest.TestCase):
                 host._agy_inspect_cache = None
                 self.assertEqual(host.installed_agy_sha256(), newer_sha)
 
-    def test_agy_1527_manifest_upgrade_and_4b_eligibility_patch(self):
+    def test_agy_1527_pinned_install_and_4b_eligibility_patch(self):
         import tarfile
 
-        agy_1527_raw = build_elf64(0x3E, b"\x90" * 32 + sample_x64_unpatched_seq() + b"\xc3")
+        raw = build_elf64(0x3E, b"\x90" * 32 + sample_x64_unpatched_seq() + b"\xc3")
         tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as archive:
             info = tarfile.TarInfo(name="antigravity")
-            info.size = len(agy_1527_raw)
-            info.mode = 0o755
-            tf.addfile(info, io.BytesIO(agy_1527_raw))
+            info.size = len(raw)
+            archive.addfile(info, io.BytesIO(raw))
         archive_bytes = tar_buf.getvalue()
-        archive_sha512 = hashlib.sha512(archive_bytes).hexdigest()
-        archive_url = (
-            "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
-            "1.5.27-6126849739325440/linux-x64/cli_linux_x64.tar.gz"
+        offset = 0x1000 + 32 + 9
+        patched = raw[:offset] + b"\x48\x85\xc9\x90" + raw[offset + 4:]
+        version = "1.5.27"
+        pin = dict(
+            fetcher.AGY_SUPPORTED[version],
+            archive_size=len(archive_bytes),
+            archive_sha512=hashlib.sha512(archive_bytes).hexdigest(),
+            binary_size=len(raw),
+            unpatched_sha256=hashlib.sha256(raw).hexdigest(),
+            patched_sha256=hashlib.sha256(patched).hexdigest(),
         )
-        manifest_bytes = json.dumps(
-            {
-                "version": "1.5.27",
-                "url": archive_url,
-                "sha512": archive_sha512,
-            }
-        ).encode("utf-8")
-        opener = _FakeOpener(
-            {
-                fetcher.AGY_MANIFEST_URL: manifest_bytes,
-                archive_url: archive_bytes,
-            }
-        )
-        resolved = fetcher.resolve_latest_agy_manifest(opener)
-        self.assertEqual(resolved["version"], "1.5.27")
-        self.assertEqual(resolved["sha512"], archive_sha512)
+        opener = _FakeOpener({pin["url"]: archive_bytes})
+        with patch.object(fetcher, "AGY_SUPPORTED", {version: pin}), tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "agy"
+            for _ in range(2):
+                self.assertEqual(fetcher.install_pinned_agy(dest, opener=opener), version)
+                self.assertEqual(dest.read_bytes(), patched)
+                status = patcher.inspect_agy_patch(dest)
+                self.assertEqual((status["state"], status["arch"], status["offset"]), ("patched", "x64", offset))
 
+    def test_host_payload_missing_agy_and_other_failures_remain_distinct(self):
         with tempfile.TemporaryDirectory() as tmp:
-            dest_agy = Path(tmp) / "agy"
-            with patch.object(fetcher, "detect_agy_version", return_value="1.5.27"):
-                ver, updated = fetcher.upgrade_agy_in_place(dest_agy, opener=opener)
-                self.assertEqual(ver, "1.5.27")
-                self.assertTrue(updated)
-                status = patcher.inspect_agy_patch(dest_agy)
-                self.assertEqual(status["state"], "patched")
-                self.assertEqual(status["arch"], "x64")
-                self.assertEqual(status["offset"], 0x1000 + 32 + 9)
+            host = host_mod.Host.__new__(host_mod.Host)
+            host.payload = Path(tmp)
+            agy = host.payload / "agy"
+            binary = host.payload / "craggemini"
+            for name in host_mod.CRAG_PAYLOAD_FILES:
+                if name != "agy":
+                    (host.payload / name).write_bytes(b"fixture")
+            binary.chmod(0o755)
+            with patch.object(host, "is_crag_encrypted_payload", return_value=True):
+                with self.assertRaises(host_mod.Failure) as error:
+                    host.load_payload()
+                self.assertEqual((error.exception.status, error.exception.code), (503, "gemini_agy_missing"))
+                self.assertEqual((host.payload_state, host.payload_issue), ("not_configured", "gemini_agy_missing"))
+                agy.write_bytes(b"fixture")
+                host.inspect_payload()
+                self.assertEqual(host.payload_issue, "gemini_payload_incomplete")
+                agy.chmod(0o755)
+                (host.payload / "libagy_bridge.so").unlink()
+                host.inspect_payload()
+                self.assertEqual(host.payload_issue, "gemini_payload_incomplete")
 
-                # Idempotent when already at 1.5.27 and patched
-                ver2, updated2 = fetcher.upgrade_agy_in_place(dest_agy, opener=opener)
-                self.assertEqual(ver2, "1.5.27")
-                self.assertFalse(updated2)
+    def test_host_logs_unsupported_agy_once_per_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = host_mod.Host.__new__(host_mod.Host)
+            host.payload = Path(tmp)
+            agy = host.payload / "agy"
+            agy.write_bytes(b"fixture")
+            agy.chmod(0o755)
+            output = io.StringIO()
+            with patch.object(host_mod, "check_root_owned"), redirect_stderr(output):
+                host._log_agy_patch_status()
+                host._log_agy_patch_status()
+                self.assertEqual(output.getvalue().count("WARNING:"), 1)
+                for text in ("按摘要严格匹配", "推理时会被拒绝", "prepare-gemini", "默认 1.5.27"):
+                    self.assertIn(text, output.getvalue())
+                agy.write_bytes(b"new fixture")
+                host._log_agy_patch_status()
+                self.assertEqual(output.getvalue().count("WARNING:"), 2)
+
+    def test_host_below_minimum_still_reports_compatibility_and_points_to_maintenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = host_mod.Host.__new__(host_mod.Host)
+            host.directory = Path(tmp)
+            host.lock = threading.RLock()
+            proxy = "socks5h://192.0.2.1:1080"
+            host.environments = {"fixture": {"proxy_id": "fixture", "call_models": ["gemini-fixture"]}}
+            worker = Mock(
+                _ever_ready=True, _last_health={"agy_version": "1.5.9"}, pool_mode=False,
+                socket_path="/unused.sock", native_token="fixture",
+            )
+            worker.is_severely_unhealthy.return_value = False
+            output = io.StringIO()
+            body = {"id": "fixture", "proxy_id": "fixture", "proxy_url": proxy, "model": "gemini-fixture"}
+            with (
+                patch.object(host, "_observe_egress_ip"),
+                patch.object(host_mod, "verify_proxy_sha256"),
+                patch.object(host, "operation_account", return_value=(None, None, None)),
+                patch.object(host, "_use_sharded_daemon", return_value=False),
+                patch.object(host, "_acquire_native_session", return_value=worker),
+                patch.object(host, "_expose_direct_socket", return_value=True),
+                redirect_stderr(output),
+            ):
+                result = host.request("infer-target", body)
+            self.assertTrue(result["direct"])
+            self.assertEqual(result["protocol_capabilities"], {
+                "agy_version": "1.5.9", "min_agy_version": "1.5.20", "agy_version_compatible": False,
+            })
+            self.assertIn("prepare-gemini", output.getvalue())
 
 
 if __name__ == "__main__":

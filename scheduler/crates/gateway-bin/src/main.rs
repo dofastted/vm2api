@@ -41,6 +41,9 @@ async fn run_gateway(
     route_ownership: Arc<RouteOwnership>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    if cfg.standby_start {
+        engine.set_role(scheduler_proto::Role::Standby);
+    }
     let owned_node_types = cfg.dataplane_platforms.owned_node_types();
     if !owned_node_types.is_empty() {
         engine.set_dataplane_owned_node_types(&owned_node_types);
@@ -60,7 +63,13 @@ async fn run_gateway(
     ));
 
     // 1. Wire concrete `gateway-{store,risk,proto,upstream}` runtime and background supervisors.
-    let mut wired = match WiredGatewayRuntime::open(&cfg, Arc::clone(&engine)).await {
+    let mut wired = match WiredGatewayRuntime::open_with_handover(
+        &cfg,
+        Arc::clone(&engine),
+        Some(Arc::clone(&handover)),
+    )
+    .await
+    {
         Ok(rt) => Some(rt),
         Err(e) if cfg.dataplane_mode == DataplaneMode::Off => {
             warn!(
@@ -234,7 +243,13 @@ async fn run_gateway(
                         .await;
                 }
                 _ = sigusr2.recv() => {
-                    handover.handle_sigusr2(node_supervisor.as_ref()).await;
+                    handover
+                        .handle_sigusr2_with_persistence(
+                            node_supervisor.as_ref(),
+                            Some(&engine),
+                            scheduler_store.as_ref(),
+                        )
+                        .await;
                 }
                 _ = sighup.recv() => {
                     handover.handle_sighup(node_supervisor.as_ref()).await;

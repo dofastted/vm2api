@@ -191,7 +191,7 @@ test('healthPlatformOf and isHealthShape recognize Google Gemini models and nati
 test('selectGeminiProbeModel and Google all_models intersect enabled policy with online catalog', () => {
   const catalog = {
     models: [
-      { id: 'ag-claude-sonnet-4-6-high' },
+      { id: 'anti-claude-sonnet-4-6-high' },
       { id: 'gemini-3.1-pro-high' },
       { id: 'gemini-3.1-pro-low' },
       { id: 'gemini-3-flash' },
@@ -211,7 +211,7 @@ test('selectGeminiProbeModel and Google all_models intersect enabled policy with
     'gemini-4-neon',
   )
   assert.equal(
-    selectGeminiProbeModel({ models: [{ id: 'ag-claude-sonnet-4-6-high' }] }, normalizeHealthProbeConfig()),
+    selectGeminiProbeModel({ models: [{ id: 'anti-claude-sonnet-4-6-high' }] }, normalizeHealthProbeConfig()),
     null,
   )
 
@@ -850,7 +850,7 @@ test('createGeminiPublicHandler serves Google & ag-* probes from global cache_de
     scheduler: {
       catalog: async () => ({
         accounts: [{ id: 'env-a' }],
-        models: [{ id: 'gemini-2.5-flash' }, { id: 'ag-claude-sonnet-4-6' }],
+        models: [{ id: 'gemini-2.5-flash' }, { id: 'anti-claude-sonnet-4-6' }],
       }),
       stream: async () => {
         schedulerCalls += 1
@@ -885,7 +885,7 @@ test('createGeminiPublicHandler serves Google & ag-* probes from global cache_de
   {
     const req = new EventEmitter()
     req.method = 'POST'
-    req.url = '/v1beta/models/ag-claude-sonnet-4-6:streamGenerateContent?alt=sse'
+    req.url = '/v1beta/models/anti-claude-sonnet-4-6:streamGenerateContent?alt=sse'
     req.headers = { 'user-agent': 'curl/8.5.0' }
     req.apiKeyKind = 'managed'
     req.apiKeyRecord = { id: 'k1', group_type: 'gemini' }

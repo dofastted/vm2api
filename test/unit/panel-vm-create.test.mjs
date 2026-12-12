@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
 import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
@@ -302,6 +302,7 @@ test('auto-numbering skips ids a deleted VM left behind in account history', asy
 })
 
 test('create binds an explicitly chosen exit instead of auto-allocating', async () => {
+  const testDb = await openTestDatabase({ global: true, prefix: 'create_exit' })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-exit-'))
   const pool = new ProxyPool({ dataDir: root, geoLookup: async () => ({ ok: false, error: 'offline' }) })
   pool.stopScheduler()
@@ -323,6 +324,7 @@ test('create binds an explicitly chosen exit instead of auto-allocating', async 
     )
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
+    await testDb.close()
   }
 })
 
@@ -349,6 +351,7 @@ test('create stamps docker machine from routing defaults', async () => {
 })
 
 test('create refuses an unknown or full exit before writing the slot', async () => {
+  const testDb = await openTestDatabase({ global: true, prefix: 'create_exit_bad' })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-exit-bad-'))
   const pool = new ProxyPool({ dataDir: root, geoLookup: async () => ({ ok: false, error: 'offline' }) })
   pool.stopScheduler()
@@ -367,6 +370,7 @@ test('create refuses an unknown or full exit before writing the slot', async () 
     assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-x.json')), false)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
+    await testDb.close()
   }
 })
 
@@ -600,11 +604,10 @@ test('create enables the browser desktop only for an admin docker slot', async (
 test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_code while keeping explicit names', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-slotcode-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
-  const db = createDatabase({ dbPath: path.join(root, 'create.sqlite') })
-  t.after(() => db.close())
-  const slotRegistry = createSlotIdentityRegistry({ db })
+  const testDb = await openTestDatabase({ global: true, prefix: 'create_slotcode' })
+  t.after(() => testDb.close())
+  const slotRegistry = createSlotIdentityRegistry({ db: testDb.db })
 
   // 1. Anthropic without explicit name -> name defaults to vm-a-01
   const claude1 = makeCreateHandler(root, { start: false, auto_allocate_proxy: false }, null, null, { slotRegistry })
@@ -656,7 +659,8 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
 
 test('Codex host create defaults to runtime.type=host, creates unified computer profile, exposes detail & health, and supports fingerprint/reset + migrate-host + Strategy 2A proxy rebind', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-host-panel-'))
-  const db = createDatabase({ dbPath: ':memory:' })
+  const testDb = await openTestDatabase({ global: true, prefix: 'codex_host' })
+  const db = testDb.db
   const proxyPool = new ProxyPool({
     db,
     geoLookup: async () => ({ ok: false, error: 'offline_test' }),
@@ -664,7 +668,7 @@ test('Codex host create defaults to runtime.type=host, creates unified computer 
   })
   t.after(async () => {
     proxyPool.stopScheduler()
-    db.close()
+    await testDb.close()
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })

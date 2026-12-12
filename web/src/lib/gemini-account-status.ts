@@ -298,6 +298,7 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
 
 export const DEFAULT_GEMINI_TEST_PROMPT = 'hello'
 export const ANTIGRAVITY_MODEL_PREFIX = 'ag-'
+export const ANTIGRAVITY_CLAUDE_PREFIX = 'anti-'
 export const GEMINI_EFFORT_ORDER = [
   'minimal',
   'low',
@@ -310,7 +311,7 @@ const GEMINI_EFFORT_RANK = new Map<string, number>(
   GEMINI_EFFORT_ORDER.map((tier, idx) => [tier, idx])
 )
 const GOOGLE_GEMINI_BASE_RE = /^gemini-[a-z0-9]/i
-const ANTIGRAVITY_CLAUDE_BASE_RE = /^(?:ag-)?claude-[a-z0-9]/i
+const ANTIGRAVITY_CLAUDE_BASE_RE = /^(?:anti-|ag-)?claude-[a-z0-9]/i
 const ANTIGRAVITY_CLAUDE_DOTTED_RE =
   /^(claude-(?:opus|sonnet|haiku)-)(\d+)\.(\d+)(?=$|[-()])/i
 const GOOGLE_GEMINI_PAREN_TIER_RE =
@@ -353,6 +354,19 @@ export function isAntigravityClaudeBase(modelId: string): boolean {
   return ANTIGRAVITY_CLAUDE_BASE_RE.test(stripped)
 }
 
+function stripAntigravityDisplayPrefix(rawId: string): string {
+  const trimmed = String(rawId || '').trim()
+  const lower = trimmed.toLowerCase()
+  if (lower.startsWith(ANTIGRAVITY_CLAUDE_PREFIX)) {
+    const rest = trimmed.slice(ANTIGRAVITY_CLAUDE_PREFIX.length)
+    return /^claude-/i.test(rest) ? rest : trimmed
+  }
+  if (lower.startsWith(ANTIGRAVITY_MODEL_PREFIX)) {
+    return trimmed.slice(ANTIGRAVITY_MODEL_PREFIX.length)
+  }
+  return trimmed
+}
+
 export function abstractAntigravityClaudeId(rawId: string): {
   baseId: string
   publicId: string
@@ -362,9 +376,7 @@ export function abstractAntigravityClaudeId(rawId: string): {
   const stripped = String(rawId || '')
     .trim()
     .replace(/^models\//i, '')
-  const unprefixed = stripped.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
-    ? stripped.slice(ANTIGRAVITY_MODEL_PREFIX.length)
-    : stripped
+  const unprefixed = stripAntigravityDisplayPrefix(stripped)
   let work = unprefixed.replace(ANTIGRAVITY_CLAUDE_DOTTED_RE, '$1$2-$3')
   let effort: string | null = null
   let isTiered = false
@@ -407,7 +419,7 @@ export function abstractAntigravityClaudeId(rawId: string): {
 
   return {
     baseId: work,
-    publicId: `${ANTIGRAVITY_MODEL_PREFIX}${work}`,
+    publicId: `${ANTIGRAVITY_CLAUDE_PREFIX}${work}`,
     effort,
     isTiered,
   }
@@ -473,15 +485,12 @@ export type GeminiModelGroup = {
 
 const MODEL_GROUP_LABELS: Readonly<Record<GeminiModelProvider, string>> = {
   google: 'Google Gemini',
-  anthropic: 'Anthropic（API 前缀 ag-）',
+  anthropic: 'Anthropic（API 前缀 anti-）',
   openai: 'OpenAI / 第三方（API 前缀 ag-）',
 }
 
 function inferModelProvider(rawId: string): GeminiModelProvider {
-  const lower = rawId.trim().toLowerCase()
-  const base = lower.startsWith(ANTIGRAVITY_MODEL_PREFIX)
-    ? lower.slice(ANTIGRAVITY_MODEL_PREFIX.length)
-    : lower
+  const base = stripAntigravityDisplayPrefix(rawId).toLowerCase()
   if (base.startsWith('claude-')) return 'anthropic'
   if (/^(gpt-|o[1-9]|chatgpt|codex-)/.test(base)) return 'openai'
   return 'google'
@@ -577,9 +586,13 @@ export function groupGeminiModels(
     const publicId =
       provider === 'google'
         ? rawId
-        : rawId.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
-          ? rawId
-          : `${ANTIGRAVITY_MODEL_PREFIX}${rawId}`
+        : provider === 'anthropic'
+          ? rawId.toLowerCase().startsWith(ANTIGRAVITY_CLAUDE_PREFIX)
+            ? rawId
+            : `${ANTIGRAVITY_CLAUDE_PREFIX}${rawId.replace(/^ag-/i, '')}`
+          : rawId.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
+            ? rawId
+            : `${ANTIGRAVITY_MODEL_PREFIX}${rawId}`
     const quotaGroup =
       rawMeta?.quota_group ||
       (provider !== 'google'
@@ -646,9 +659,7 @@ function canonicalModelMatchKey(rawId: string): string {
     .trim()
     .replace(/^models\//i, '')
   if (!trimmed) return ''
-  const unprefixed = trimmed.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
-    ? trimmed.slice(ANTIGRAVITY_MODEL_PREFIX.length)
-    : trimmed
+  const unprefixed = stripAntigravityDisplayPrefix(trimmed)
   if (
     inferModelProvider(unprefixed) === 'google' &&
     isGoogleGeminiBase(unprefixed)

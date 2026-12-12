@@ -169,21 +169,22 @@ def test_realistic_login_settlement_hostname_and_headless_device_inheritance():
     assert h1 != "agy" and h2 != "agy" and h1 != h2
     assert h1 == host_mod.env_hostname({"id": "gemini-111111111111111111111111"})
 
-    # 2. Login.finished() must NOT kill agy at T+0ms just because .config/antigravity exists!
+    # 2. Terminal(login=True).login_ready() must NOT kill agy at T+0ms just because .config/antigravity exists!
     with tempfile.TemporaryDirectory(prefix="gemini-login-settle-") as tmp:
         root = Path(tmp)
         (root / "home" / ".config" / "antigravity").mkdir(parents=True)
         cache_dir = root / "home" / ".gemini" / "antigravity-cli" / "cache"
         cache_dir.mkdir(parents=True)
 
-        login = host_mod.Login.__new__(host_mod.Login)
-        login.directory = root
-        login.uid = os.getuid()
-        login.sent = True
-        login.token_seen_at = None
-        login.buffer = b""
-        login.read = lambda timeout: None
-        login.alive = lambda: True
+        terminal = host_mod.Terminal.__new__(host_mod.Terminal)
+        terminal.directory = root
+        terminal.uid = os.getuid()
+        terminal.login = True
+        terminal.login_committed = False
+        terminal._token_seen_at = None
+        terminal._eof = False
+        terminal.credentials = ()
+        terminal.alive = lambda: True
 
         clock = [100.0]
         with (
@@ -191,27 +192,27 @@ def test_realistic_login_settlement_hostname_and_headless_device_inheritance():
             patch.object(host_mod.time, "monotonic", side_effect=lambda: clock[0]),
         ):
             # Even though .config/antigravity exists, T+0s and T+1.5s must keep settling!
-            assert login.finished() is False
+            assert terminal.login_ready() is False
             clock[0] = 101.5
-            assert login.finished() is False
+            assert terminal.login_ready() is False
             # Once min settle elapsed AND default_project_id.txt is populated, finish cleanly!
             (cache_dir / "default_project_id.txt").write_text("proj-settled-1\n")
             clock[0] = 100.0 + host_mod.AUTH_MIN_SETTLE_SECONDS + 0.1
-            assert login.finished() is True
+            assert terminal.login_ready() is True
 
         # Without default_project_id.txt, settle until full AUTH_SETTLE_SECONDS.
         (cache_dir / "default_project_id.txt").unlink()
-        login.token_seen_at = None
+        terminal._token_seen_at = None
         clock[0] = 200.0
         with (
             patch.object(host_mod, "profile_secrets", return_value=("ya29.tok",)),
             patch.object(host_mod.time, "monotonic", side_effect=lambda: clock[0]),
         ):
-            assert login.finished() is False
+            assert terminal.login_ready() is False
             clock[0] = 200.0 + host_mod.AUTH_MIN_SETTLE_SECONDS + 0.5
-            assert login.finished() is False
+            assert terminal.login_ready() is False
             clock[0] = 200.0 + host_mod.AUTH_SETTLE_SECONDS + 0.1
-            assert login.finished() is True
+            assert terminal.login_ready() is True
 
     # 3. Headless.initialize_home() preserves profile's installation_id and cached project ID
     with tempfile.TemporaryDirectory(prefix="gemini-headless-dev-") as tmp:
@@ -340,7 +341,7 @@ def test_post_oauth_auto_pulls_models_and_refreshes_expired_token():
             patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
             patch.object(host_mod, "read_account", side_effect=fake_read_account),
             patch.object(FixtureHost, "pull_models", new=fake_pull_models),
-            patch.object(host_mod, "Login") as login_cls,
+            patch.object(host_mod, "Terminal") as term_cls,
         ):
             host = FixtureHost(args)
             # 1. Refreshing an expired account in reauth_required with valid refresh_token auto-recovers via agy models
@@ -352,22 +353,46 @@ def test_post_oauth_auto_pulls_models_and_refreshes_expired_token():
             assert refreshed["models"] == ["gemini-3-pro", "gemini-3-flash"]
             assert refreshed["account"]["plan"] == "Google AI Pro"
 
-            # 2. Completing a fresh OAuth login automatically triggers pull_models + refresh_account
+            # 2. Completing a terminal OAuth login clears stale cooldowns and triggers background pull_models + refresh_account
             pull_calls.clear()
-            login_cls.return_value.attempt = profile_b
-            login_cls.return_value.deadline = float("inf")
-            login_cls.return_value.proxy_url = PROXY
-            login_cls.return_value.challenge.return_value = {"attempt_id": profile_b, "url": "https://example.test"}
-            login_cls.return_value.finished.return_value = True
-            host._request(
-                "authorize",
-                {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY},
-            )
-            host.cleanup()
+            host._provision_next_at = {env_id: time.monotonic() + 300.0}
+            host._warm_backoff = {env_id: (3, time.monotonic() + 300.0)}
+            session_id = "d" * 32
+            term_inst = term_cls.return_value
+            term_inst.attempt = profile_b
+            term_inst.session_id = session_id
+            term_inst.deadline = float("inf")
+            term_inst.proxy_url = PROXY
+            term_inst.login = True
+            term_inst.login_committed = False
+            term_inst.directory = directory / env_id / profile_b
+            term_inst.directory.mkdir(parents=True, exist_ok=True)
+            term_inst.relay.return_value = ""
+            term_inst.login_ready.return_value = True
+            with patch.object(host, "_schedule_warm_locked"):
+                host._request(
+                    "terminal-start",
+                    {
+                        "id": env_id,
+                        "session_id": session_id,
+                        "cols": 80,
+                        "rows": 24,
+                        "login": True,
+                        "proxy_id": "px-1",
+                        "proxy_url": PROXY,
+                    },
+                )
+                done = host._request("terminal-io", {"id": env_id, "session_id": session_id})
+            assert done["login_complete"] is True
+            assert env_id not in host._warm_backoff
+            deadline = time.monotonic() + 2.0
+            while (len(pull_calls) < 1 or env_id in getattr(host, "_provisioning", set())) and time.monotonic() < deadline:
+                time.sleep(0.01)
             assert len(pull_calls) == 1
             assert host.environments[env_id]["auth_state"] == "authorized"
             assert host.environments[env_id]["call_models"] == ["gemini-3-pro", "gemini-3-flash"]
             assert host.environments[env_id]["account"]["plan"] == "Google AI Pro"
+            host.close()
 
 
 def test_unsupported_client_fallback_and_distinct_classification():
@@ -1202,6 +1227,118 @@ def test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable
             assert r["state"] == exp_state, (status, payload, r)
             assert r.get("error_kind") == exp_kind, (status, payload, r)
 
+    # 2b. Primary client invalid_grant must NOT be masked by a fallback client's unauthorized_client / invalid_client
+    multi_clients = {
+        **fixture_clients,
+        "KIN_GEMINI_OAUTH_CLOUD_CLIENT_ID": "cid-cloud",
+        "KIN_GEMINI_OAUTH_CLOUD_CLIENT_SECRET": "csec-cloud",
+    }
+    for second_status, second_payload in (
+        (401, {"error": "unauthorized_client", "error_description": "Unauthorized"}),
+        (400, {"error": "invalid_client", "error_description": "The OAuth client was not found."}),
+        (502, {"_transport_error": "proxy reset"}),
+    ):
+        with patch.object(
+            account_mod,
+            "post_form_json",
+            side_effect=[
+                (400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}),
+                (second_status, second_payload),
+            ],
+        ):
+            r = account_mod.refresh_oauth_token(
+                PROXY,
+                "1//06RevokedPrimaryToken",
+                oauth_client_id="cid-consumer",
+                oauth_clients=multi_clients,
+            )
+            assert r["state"] == "reauth_required", (second_status, second_payload, r)
+            assert r.get("error_kind") == "grant_revoked", r
+            assert r.get("error") == "invalid_grant", r
+            assert r.get("http_status") == 400, r
+            assert "expired or revoked" in (r.get("error_message") or ""), r
+
+    # 2b'. ... including when the fallback client is merely rate limited: the owner's verdict stands.
+    with (
+        patch.object(account_mod, "OAUTH_REFRESH_429_BACKOFF_SECS", 0),
+        patch.object(
+            account_mod,
+            "post_form_json",
+            side_effect=[
+                (400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}),
+                (429, {"error": "rate_limit_exceeded"}),
+                (429, {"error": "rate_limit_exceeded"}),
+            ],
+        ),
+    ):
+        r = account_mod.refresh_oauth_token(
+            PROXY,
+            "1//06RevokedThenRateLimited",
+            oauth_client_id="cid-consumer",
+            oauth_clients=multi_clients,
+        )
+        assert r["state"] == "reauth_required" and r.get("error_kind") == "grant_revoked", r
+
+    # 2c. Primary invalid_grant still allows fallback 200 recovery if another client genuinely owns the RT
+    with patch.object(
+        account_mod,
+        "post_form_json",
+        side_effect=[
+            (400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}),
+            (200, {"access_token": "ya29.recovered-fallback", "expires_in": 3600, "token_type": "Bearer"}),
+        ],
+    ):
+        r_ok = account_mod.refresh_oauth_token(
+            PROXY,
+            "1//06FallbackValidToken",
+            oauth_client_id="cid-consumer",
+            oauth_clients=multi_clients,
+        )
+        assert r_ok["state"] == "ok", r_ok
+        assert r_ok["token_doc"]["token"]["access_token"] == "ya29.recovered-fallback"
+
+    # 2d. Only the client that minted the token (the recorded oauth_client_id) is authoritative. With no
+    #     recorded owner, the first client's invalid_grant is just "not this client's token" (the reason the
+    #     fallback exists), so a later transient failure or client mismatch must keep its own classification
+    #     instead of being rewritten into a revoked grant.
+    revoked_reply = (400, {"error": "invalid_grant", "error_description": "Bad Request"})
+    for second_replies, exp_state, exp_kind in (
+        ([(502, {"_transport_error": "proxy reset"})], "error", "transient"),
+        ([(429, {"error": "rate_limit_exceeded"}), (429, {"error": "rate_limit_exceeded"})], "error", "rate_limited"),
+        ([(401, {"error": "unauthorized_client", "error_description": "Unauthorized"})], "error", "oauth_client_mismatch"),
+    ):
+        with (
+            patch.object(account_mod, "OAUTH_REFRESH_429_BACKOFF_SECS", 0),
+            patch.object(account_mod, "post_form_json", side_effect=[revoked_reply, *second_replies]),
+        ):
+            r = account_mod.refresh_oauth_token(PROXY, "1//06UnhintedToken", oauth_clients=multi_clients)
+            assert r["state"] == exp_state, (second_replies, r)
+            assert r.get("error_kind") == exp_kind, (second_replies, r)
+    # ... and a recorded owner that is not the first client tried never makes a later client's invalid_grant sticky.
+    with (
+        patch.object(account_mod, "OAUTH_REFRESH_INVALID_GRANT_BACKOFF_SECS", 0),
+        patch.object(
+            account_mod,
+            "post_form_json",
+            side_effect=[
+                (401, {"error": "unauthorized_client", "error_description": "Unauthorized"}),
+                revoked_reply,
+                (502, {"_transport_error": "proxy reset"}),
+            ],
+        ),
+    ):
+        r = account_mod.refresh_oauth_token(
+            PROXY,
+            "1//06OwnerFirstToken",
+            oauth_client_id="cid-cloud",
+            oauth_clients={
+                **multi_clients,
+                "KIN_GEMINI_OAUTH_ENTERPRISE_CLIENT_ID": "cid-enterprise",
+                "KIN_GEMINI_OAUTH_ENTERPRISE_CLIENT_SECRET": "csec-enterprise",
+            },
+        )
+        assert r["state"] == "error" and r.get("error_kind") == "transient", r
+
     # 3. probe_oauth with expired AT and transient refresh failure returns error (never calls probe_oauth_token with expired AT -> false 401)
     with tempfile.TemporaryDirectory(prefix="gemini-contract-a-") as tmp:
         profile = Path(tmp) / "p1"
@@ -1362,6 +1499,30 @@ def test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable
             assert en1["environment"]["auth_state"] == "authorized"
             en2 = host._request("enable", {"id": env_id})
             assert en2["enabled"] is True and en2["already_enabled"] is True
+
+            # 4e. Real oauth_client_mismatch surfaces immediately on periodic refresh (not suppressed as transient 503)
+            mismatch_res = account_mod._refresh_error_account(
+                {
+                    "state": "error",
+                    "error": "unauthorized_client",
+                    "error_kind": "oauth_client_mismatch",
+                    "http_status": 401,
+                    "error_message": "Unauthorized",
+                }
+            )
+            # The debounce only applies to a previously healthy account, so start from one: the first periodic
+            # check that finds the mismatch has to surface it instead of being absorbed as a transient error.
+            host.environments[env_id]["account"] = {
+                "state": "ok",
+                "checked_at": "2030-01-01T00:00:00+00:00",
+                "data_at": "2030-01-01T00:00:00+00:00",
+            }
+            with patch.object(host_mod, "read_account", return_value=mismatch_res):
+                mm = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
+                assert mm["auth_state"] == "authorized"
+                assert mm["account"]["state"] == "error", mm
+                assert mm["account"]["error_code"] == "gemini_oauth_client_mismatch", mm
+                assert host.environments[env_id]["account"].get("error_kind") == "oauth_client_mismatch"
 
 
 def test_credential_json_export_and_in_place_rt_reauthorization():

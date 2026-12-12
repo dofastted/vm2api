@@ -595,6 +595,12 @@ export type CredentialLifecycleSummary = {
   owner_user_id?: string | null
   load_source?: string | null
   status: string
+  last_state?: string | null
+  last_reason?: string | null
+  last_detail?: string | null
+  current_health_reason?: string | null
+  current_health_detail?: string | null
+  current_availability?: string | null
   loaded_at: string | null
   first_used_at?: string | null
   last_used_at?: string | null

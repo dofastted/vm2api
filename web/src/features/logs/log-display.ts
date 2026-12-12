@@ -875,7 +875,9 @@ export function clientSessionLabel(
   if (row.clientSessionId) return row.clientSessionId
   const isGemini =
     row.vmId?.startsWith('gemini:') ||
-    /^(models\/)?(gemini|ag-)/i.test(row.originalModel ?? row.model ?? '')
+    /^(models\/)?(gemini|anti-claude-|ag-)/i.test(
+      row.originalModel ?? row.model ?? ''
+    )
   return isGemini ? '第三方' : null
 }
 

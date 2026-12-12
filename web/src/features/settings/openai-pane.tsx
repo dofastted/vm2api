@@ -411,7 +411,7 @@ export function OpenaiPane({
           <div className='space-y-1.5 py-3'>
             <SettingRow
               label='Codex 目录客户端版本'
-              desc='auto 取官方 @openai/codex 版本并缓存，失败用已验证的 0.170.0；也可填写语义版本号（如 0.170.0），失焦或保存时若为空自动恢复 auto。'
+              desc='auto 取官方 @openai/codex 版本并缓存；网络不可用且没有缓存时回退到 0.177.3。也可填写语义版本号（如 0.170.0），失焦或保存时若为空自动恢复 auto。'
             >
               <Input
                 className='w-32'

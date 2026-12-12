@@ -28,6 +28,9 @@ const REFUSAL_GUARD_MESSAGE: &str =
 const DEFAULT_ROUTE_MARGIN: f64 = 0.15;
 const DEFAULT_MAX_STATE_CHARS: usize = 16_000;
 pub const UPSTREAM_400_SESSION_BLOCK_MS: u64 = 10 * 60_000;
+/// Switch for the 10-minute session block on non-policy upstream 400s (default on), separate
+/// from `refusal_session_block_enabled` so refusal blocking can stay on while this is off.
+pub const UPSTREAM_400_BLOCK_SETTING: &str = "refusal_upstream_400_block_enabled";
 pub const UPSTREAM_400_SESSION_REASON: &str = "upstream_400";
 
 /// Classification result for an upstream HTTP 400/403/422 refusal or poisoned-session error,
@@ -278,6 +281,18 @@ pub fn classify_upstream_400_error(
         });
     }
 
+    if code == "invalid_encrypted_content"
+        || combined.contains("invalid_encrypted_content")
+        || (combined.contains("encrypted") && combined.contains("could not be verified"))
+    {
+        return Some(Upstream400Verdict {
+            category: "encrypted_content_invalid",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:encrypted_content_invalid"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
     // Matches `intercept-gate.mjs:746` skipping `context_length_exceeded` so clients can compact.
     if matches!(
         code.as_str(),
@@ -287,6 +302,7 @@ pub fn classify_upstream_400_error(
         || combined.contains("context_length_exceeded")
         || combined.contains("maximum context length")
         || combined.contains("exceeds the context window")
+        || combined.contains("reduce the size of the prompt or conversation history")
     {
         return Some(Upstream400Verdict {
             category: "context_too_long",
@@ -874,6 +890,10 @@ impl UnifiedPreDispatchGate {
             setting_flag(&snapshot.settings, "refusal_device_block_enabled", true);
         let session_block_enabled =
             setting_flag(&snapshot.settings, "refusal_session_block_enabled", true);
+        // Non-policy upstream 400s (bad structure, unknown) say nothing about the conversation's
+        // content; operators can turn their session block off while keeping refusal blocking.
+        let upstream_400_block_enabled = session_block_enabled
+            && setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true);
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
 
         let mut recorded: Option<BanRecord> = None;
@@ -931,7 +951,7 @@ impl UnifiedPreDispatchGate {
                     }
                 }
             }
-        } else if session_block_enabled {
+        } else if upstream_400_block_enabled {
             if let Some(sid) = principal
                 .session_id
                 .as_deref()
@@ -1100,7 +1120,10 @@ pub fn is_gemini_scope_model(model: &str) -> bool {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    stripped.starts_with("gemini-") || stripped.starts_with("ag-") || stripped == "nano-banana-2"
+    stripped.starts_with("gemini-")
+        || stripped.starts_with("anti-claude-")
+        || (stripped.starts_with("ag-") && !stripped.starts_with("ag-claude-"))
+        || stripped == "nano-banana-2"
 }
 
 /// True when a Gemini upstream response is a real HTTP 429 (`isGeminiUpstream429` parity).
@@ -1330,7 +1353,8 @@ pub fn gemini_model_family_key(model: &str) -> String {
     let raw = raw.strip_prefix("models/").unwrap_or(&raw);
     if raw.is_empty()
         || raw.starts_with("gemini")
-        || raw.starts_with("ag-")
+        || raw.starts_with("anti-claude-")
+        || (raw.starts_with("ag-") && !raw.starts_with("ag-claude-"))
         || raw.contains("gemini")
     {
         return "gemini".to_owned();
@@ -2815,7 +2839,10 @@ mod tests {
             PreDispatchDecision::Allow
         ));
 
-        for gem_model in ["gemini-3-pro", "ag-claude-sonnet-4-6"] {
+        assert!(!is_gemini_scope_model("ag-claude-sonnet-4-6"));
+        assert!(is_gemini_scope_model("anti-claude-sonnet-4-6"));
+
+        for gem_model in ["gemini-3-pro", "anti-claude-sonnet-4-6"] {
             let mut gem_in = base_input(&key, "hello google");
             gem_in.model = CompactString::new(gem_model);
             gem_in
@@ -3117,6 +3144,11 @@ mod tests {
                 "context_too_long",
             ),
             (
+                "INVALID_ARGUMENT",
+                "The request could not be processed by the model. Please retry; if the error persists, reduce the size of the prompt or conversation history.",
+                "context_too_long",
+            ),
+            (
                 "previous_response_not_found",
                 "previous response not found",
                 "state_reference_invalid",
@@ -3124,12 +3156,21 @@ mod tests {
             ("invalid_kernel_request", "bad envelope", "gateway_local"),
         ] {
             let v = classify_upstream_400_error(400, Some(code), msg, None).unwrap();
+            assert_eq!(v.category, expected_cat, "{msg}");
             assert!(
                 !v.block_session,
                 "excluded category `{expected_cat}` must never poison session"
             );
-            assert_eq!(v.category, expected_cat);
         }
+        let invalid_argument = classify_upstream_400_error(
+            400,
+            Some("INVALID_ARGUMENT"),
+            "Request contains an invalid argument.",
+            None,
+        )
+        .unwrap();
+        assert_eq!(invalid_argument.category, "unknown");
+        assert!(invalid_argument.block_session);
 
         // 2) Stateful store confirms record_violation + record_session_ban writeback & immediate ban cache invalidation.
         struct RecordingRiskStore {
@@ -3196,7 +3237,15 @@ mod tests {
         }
 
         let store = Arc::new(RecordingRiskStore {
-            snapshot: Arc::new(RefusalPolicySnapshot::default()),
+            snapshot: Arc::new(RefusalPolicySnapshot {
+                settings: [(
+                    UPSTREAM_400_BLOCK_SETTING.to_owned(),
+                    serde_json::Value::Bool(false),
+                )]
+                .into_iter()
+                .collect(),
+                ..RefusalPolicySnapshot::default()
+            }),
             violations: RwLock::new(Vec::new()),
             session_bans: RwLock::new(HashMap::new()),
         });
@@ -3236,6 +3285,21 @@ mod tests {
             .unwrap();
         assert!(skipped.is_none());
         assert!(store.violations.read().unwrap().is_empty());
+
+        // With the 400 switch off, a non-policy blockable 400 (broken tool pairing) blocks nothing.
+        let not_opted_in = gate
+            .record_upstream_400_refusal_or_session_ban(
+                &principal,
+                "req-tool-pair",
+                400,
+                Some("invalid_request_error"),
+                "unexpected tool_use_id found in tool_result blocks",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(not_opted_in.is_none());
+        assert!(store.session_bans.read().unwrap().is_empty());
 
         // Real policy refusal writes both violation & session ban and clears ban_cache immediately.
         let written = gate

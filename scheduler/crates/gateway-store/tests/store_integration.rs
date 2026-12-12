@@ -1305,6 +1305,7 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
         client
             .batch_execute(
                 "INSERT INTO settings (key, value) VALUES ('refusal_guard_enabled', 'true');
+                 INSERT INTO settings (key, value) VALUES ('refusal_upstream_400_block_enabled', 'false');
                  INSERT INTO settings (key, value) VALUES ('distill_rules', '[{\"id\":\"r1\"}]');
                  INSERT INTO settings (key, value) VALUES ('jev_intercept', '{\"enabled\":true}');
                  INSERT INTO refusal_guards (fingerprint, model, first_seen_at, last_seen_at) VALUES ('fp-abc', 'claude-sonnet-4-6', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
@@ -1327,6 +1328,11 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
     assert_eq!(
         snap.settings.get("refusal_guard_enabled"),
         Some(&serde_json::json!(true))
+    );
+    // The 400-block switch must travel with the other refusal policy keys, or the off setting is inert.
+    assert_eq!(
+        snap.settings.get("refusal_upstream_400_block_enabled"),
+        Some(&serde_json::json!(false))
     );
     assert_eq!(snap.refusal_guards.len(), 1);
     assert_eq!(snap.distill_rules.len(), 1);
@@ -4213,6 +4219,27 @@ fn resolve_global_prompt_policy_mirrors_node_compatibility_precedence() {
     }));
     assert_eq!(crag_official.mode, SystemPromptMode::Official);
     assert_eq!(crag_official.preset.as_str(), "official");
+}
+
+#[test]
+fn resolve_credential_health_policy_defaults_enforce_and_honors_overrides() {
+    use scheduler_proto::CredentialHealthMode;
+
+    let def = resolve_credential_health_policy_from_routing(&serde_json::json!({}));
+    assert_eq!(def.claude, CredentialHealthMode::Enforce);
+    assert_eq!(def.codex, CredentialHealthMode::Enforce);
+    assert_eq!(def.gemini, CredentialHealthMode::Enforce);
+
+    let custom = resolve_credential_health_policy_from_routing(&serde_json::json!({
+        "credential_health": {
+            "claude": "off",
+            "codex": "SHADOW",
+            "gemini": "unknown"
+        }
+    }));
+    assert_eq!(custom.claude, CredentialHealthMode::Off);
+    assert_eq!(custom.codex, CredentialHealthMode::Shadow);
+    assert_eq!(custom.gemini, CredentialHealthMode::Enforce);
 }
 
 #[tokio::test]

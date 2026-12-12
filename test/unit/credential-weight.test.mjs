@@ -7,9 +7,11 @@ import {
   automaticScheduleLevel,
   parseScheduleLevelInput,
   resolveCredentialScheduleLevel,
+  resolveVmWeeklyResetAt,
   setResetPriorityEnabled,
   weeklyResetAt,
 } from '../../src/lib/pool/credential-weight.mjs'
+import { codexScheduleLevel } from '../../src/lib/pool/codex-slot-pool.mjs'
 import { normalizePoolRouting, PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { persistVmActiveHours, persistVmScheduleLevel, summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 
@@ -134,4 +136,43 @@ test('PoolScheduler config load and hot reload drive reset_priority', () => {
   } finally {
     setResetPriorityEnabled(true)
   }
+})
+
+test('resolveVmWeeklyResetAt falls back across unified, vm.reset_7d, and Rust live snapshot', () => {
+  const in12h = new Date(NOW + 12 * 3_600_000).toISOString()
+  const in3d = new Date(NOW + 3 * DAY_MS + 3_600_000).toISOString()
+  const liveIn2dMs = NOW + 2 * DAY_MS + 3_600_000
+  const elapsed = new Date(NOW - 10_000).toISOString()
+
+  assert.equal(
+    resolveVmWeeklyResetAt({ vm: { reset_7d: in3d }, unified: { '7d': { resets_at: in12h } }, now: NOW }),
+    in12h,
+  )
+  assert.equal(resolveVmWeeklyResetAt({ vm: { reset_7d: in3d }, unified: {}, now: NOW }), in3d)
+  assert.equal(
+    resolveVmWeeklyResetAt({ vm: { reset_7d: elapsed }, unified: {}, liveReset7dMs: liveIn2dMs, now: NOW }),
+    liveIn2dMs,
+  )
+  assert.equal(
+    resolveVmWeeklyResetAt({ vm: { reset_7d: elapsed }, unified: {}, liveReset7dMs: NOW - 1, now: NOW }),
+    null,
+  )
+})
+
+test('codexScheduleLevel handles 2-arg options object and fallbackResetAt without producing NaN', () => {
+  const futureResetIso = new Date(Date.now() + 12 * 3_600_000).toISOString()
+  const vm = { id: 'codex-1', platform: 'openai', reset_7d: futureResetIso }
+
+  const twoArg = codexScheduleLevel(vm, { resetPriority: true })
+  assert.equal(twoArg.mode, 'auto')
+  assert.equal(twoArg.level, 7)
+
+  const twoArgOff = codexScheduleLevel(vm, { resetPriority: false })
+  assert.deepEqual(twoArgOff, { level: 1, mode: 'auto' })
+
+  const liveFallback = codexScheduleLevel({ id: 'codex-2', platform: 'openai' }, NOW, undefined, {
+    resetPriority: true,
+    fallbackResetAt: NOW + 2 * DAY_MS + 3_600_000,
+  })
+  assert.deepEqual(liveFallback, { level: 5, mode: 'auto' })
 })

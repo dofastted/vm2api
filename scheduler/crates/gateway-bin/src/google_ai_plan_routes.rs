@@ -688,6 +688,8 @@ pub async fn handle_native_interactions(
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            transient_tried_nodes: Vec::new(),
+            is_tool_continuation: false,
         };
 
         let acquired = if let Some((prev_guard, _)) = active_lease.take() {

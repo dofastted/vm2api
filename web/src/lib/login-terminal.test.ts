@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   captureLoginAuthUrl,
   formatTerminalCloseNote,
   loginAuthCode,
   loginAuthUrl,
   parseTerminalFrame,
+  reconnectTerminalSocket,
 } from './login-terminal'
 
 const url = 'https://claude.com/cai/oauth/authorize?code=true&state=abc'
@@ -274,5 +275,187 @@ describe('login terminal shortcuts', () => {
         false
       )
     ).toBe('code 1001：going away')
+  })
+
+  it('extracts Google OAuth URLs and normalizes callback/code backfill for Gemini agy CLI', () => {
+    const gUrl =
+      'https://accounts.google.com/o/oauth2/auth?client_id=test-client&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&code_challenge_method=S256&code_challenge=c1&state=s1'
+    expect(
+      loginAuthUrl(`\x1b]8;;${gUrl}\x07Sign in\x1b]8;;\x07`, true, 'gemini')
+    ).toBe(gUrl)
+    expect(
+      captureLoginAuthUrl(
+        '',
+        `Open URL: ${gUrl}\r\nEnter authorization code: `,
+        'gemini'
+      ).url
+    ).toBe(gUrl)
+    expect(
+      loginAuthUrl(
+        'https://claude.ai/oauth/authorize?state=wrong',
+        true,
+        'gemini'
+      )
+    ).toBe('')
+    expect(
+      loginAuthUrl(
+        'https://accounts.google.com/o/oauth2/auth?client_id=test-client',
+        true,
+        'gemini'
+      )
+    ).toBe('')
+    expect(
+      loginAuthUrl(
+        'https://accounts.google.com/o/oauth2/auth?client_id=test-client&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&code_challenge=c1',
+        true,
+        'gemini'
+      )
+    ).toBe('')
+    expect(
+      loginAuthCode(
+        'https://antigravity.google/oauth-callback?code=4%2F0AanRRtest_code&scope=email&state=s1',
+        'gemini'
+      )
+    ).toBe('4/0AanRRtest_code')
+    expect(loginAuthCode('4/0AanRRrawCode123', 'gemini')).toBe(
+      '4/0AanRRrawCode123'
+    )
+    expect(
+      loginAuthCode(
+        'https://antigravity.google/oauth-callback?error=access_denied',
+        'gemini'
+      )
+    ).toBe('')
+    // Accidentally pasting the Google authorize URL instead of the callback URL must be rejected.
+    expect(loginAuthCode(gUrl, 'gemini')).toBe('')
+    expect(loginAuthCode('bad code with spaces', 'gemini')).toBe('')
+    expect(
+      parseTerminalFrame(
+        JSON.stringify({
+          t: 'login',
+          ok: true,
+          environment: { id: 'gemini-1', auth_state: 'authorized' },
+        })
+      )
+    ).toEqual({
+      t: 'login',
+      result: { environment: { id: 'gemini-1', auth_state: 'authorized' } },
+    })
+  })
+
+  it('waits for close event or bounded timeout before reconnecting an open/connecting WebSocket', () => {
+    vi.useFakeTimers()
+    try {
+      const createMockSocket = (initialReadyState: number) => {
+        const listeners = new Set<() => void>()
+        let closeCalls = 0
+        return {
+          readyState: initialReadyState,
+          get closeCalls() {
+            return closeCalls
+          },
+          get listenerCount() {
+            return listeners.size
+          },
+          close() {
+            closeCalls += 1
+            if (this.readyState === 0 || this.readyState === 1) {
+              this.readyState = 2
+            }
+          },
+          addEventListener(_type: 'close', listener: () => void) {
+            listeners.add(listener)
+          },
+          removeEventListener(_type: 'close', listener: () => void) {
+            listeners.delete(listener)
+          },
+          emitClose() {
+            this.readyState = 3
+            for (const fn of [...listeners]) {
+              listeners.delete(fn)
+              fn()
+            }
+          },
+        }
+      }
+
+      // 1. OPEN socket waits for close event before advancing session
+      const openWs = createMockSocket(1)
+      let beforeCount = 0
+      let reconnectCount = 0
+      reconnectTerminalSocket({
+        socket: openWs,
+        onBeforeReconnect: () => {
+          beforeCount += 1
+        },
+        onReconnect: () => {
+          reconnectCount += 1
+        },
+      })
+      expect(beforeCount).toBe(1)
+      expect(openWs.closeCalls).toBe(1)
+      expect(reconnectCount).toBe(0)
+      vi.advanceTimersByTime(1400)
+      expect(reconnectCount).toBe(0)
+      openWs.emitClose()
+      expect(reconnectCount).toBe(1)
+      expect(openWs.listenerCount).toBe(0)
+
+      // 2. CONNECTING socket waits for close and falls back to 1500ms timeout if close never arrives
+      const connectingWs = createMockSocket(0)
+      let timeoutReconnects = 0
+      reconnectTerminalSocket({
+        socket: connectingWs,
+        onReconnect: () => {
+          timeoutReconnects += 1
+        },
+      })
+      expect(connectingWs.closeCalls).toBe(1)
+      vi.advanceTimersByTime(1499)
+      expect(timeoutReconnects).toBe(0)
+      vi.advanceTimersByTime(1)
+      expect(timeoutReconnects).toBe(1)
+      expect(connectingWs.listenerCount).toBe(0)
+      connectingWs.emitClose()
+      expect(timeoutReconnects).toBe(1)
+
+      // 3. Unmount / cancel aborts pending reconnect without incrementing session
+      const unmountingWs = createMockSocket(1)
+      let unmountedReconnects = 0
+      let mounted = true
+      const cancel = reconnectTerminalSocket({
+        socket: unmountingWs,
+        isMounted: () => mounted,
+        onReconnect: () => {
+          unmountedReconnects += 1
+        },
+      })
+      mounted = false
+      cancel()
+      unmountingWs.emitClose()
+      vi.advanceTimersByTime(2000)
+      expect(unmountedReconnects).toBe(0)
+      expect(unmountingWs.listenerCount).toBe(0)
+
+      // 4. Null or CLOSED socket reconnects immediately without calling close()
+      let immediateCount = 0
+      reconnectTerminalSocket({
+        socket: null,
+        onReconnect: () => {
+          immediateCount += 1
+        },
+      })
+      const closedWs = createMockSocket(3)
+      reconnectTerminalSocket({
+        socket: closedWs,
+        onReconnect: () => {
+          immediateCount += 1
+        },
+      })
+      expect(immediateCount).toBe(2)
+      expect(closedWs.closeCalls).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

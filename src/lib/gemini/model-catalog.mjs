@@ -4,12 +4,14 @@
  *
  * Public naming convention:
  *   - Google Gemini models are abstracted to clean base IDs: `gemini-4-neon`, `gemini-3.8-flash`
- *   - Non-Gemini Antigravity-derived models (Anthropic Claude, OpenAI OSS, etc.)
- *     are exposed with the `ag-` prefix: `ag-claude-sonnet-4-6-high`, `ag-gpt-oss-120b-medium`
+ *   - Non-Gemini Antigravity-derived models use platform-specific prefixes:
+ *     Claude models use `anti-` (`anti-claude-sonnet-4-6`), while OpenAI OSS models
+ *     use `ag-` (`ag-gpt-oss-120b-medium`).
  *   - Native Anthropic (`claude-*`) and OpenAI (`gpt-*`) models are never hijacked on `all` keys.
  */
 
 export const ANTIGRAVITY_PREFIX = 'ag-'
+export const ANTIGRAVITY_CLAUDE_PREFIX = 'anti-'
 export const ANTIGRAVITY_PROVIDERS = new Set(['google', 'anthropic', 'openai'])
 export const ANTIGRAVITY_QUOTA_GROUPS = new Set(['gemini', 'gemini-argon-wtu', '3p'])
 export const GEMINI_EFFORT_ORDER = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh'])
@@ -200,17 +202,24 @@ export function clampEffortToSupported(effort, supportedEfforts) {
       .toLowerCase(),
   )
   if (raw === 'max' && lowerList.includes('max')) return 'max'
-  return clampEffortToAvailable(raw === 'auto' || raw === 'adaptive' ? 'medium' : raw, lowerList)
+  const recognized = normalizeGeminiEffortToken(raw)
+  // Semantic `auto` / `adaptive` and any unrecognized/invalid effort string fall back to `medium` (clamped to nearest supported tier).
+  return clampEffortToAvailable(recognized || 'medium', lowerList)
 }
 
 export function canonicalizeAntigravityClaudeSlug(rawId) {
   const s = String(rawId || '').trim()
   if (!s) return ''
-  const hasAg = s.toLowerCase().startsWith(ANTIGRAVITY_PREFIX)
-  const core = hasAg ? s.slice(ANTIGRAVITY_PREFIX.length) : s
+  const lower = s.toLowerCase()
+  const prefixLen = lower.startsWith(ANTIGRAVITY_CLAUDE_PREFIX)
+    ? ANTIGRAVITY_CLAUDE_PREFIX.length
+    : lower.startsWith(ANTIGRAVITY_PREFIX)
+      ? ANTIGRAVITY_PREFIX.length
+      : 0
+  const core = prefixLen ? s.slice(prefixLen) : s
   if (!/^claude-/i.test(core)) return s
   const normalized = core.replace(/(\d)\.(\d)/g, '$1-$2')
-  return hasAg ? `${s.slice(0, ANTIGRAVITY_PREFIX.length)}${normalized}` : normalized
+  return prefixLen ? `${s.slice(0, prefixLen)}${normalized}` : normalized
 }
 
 export function isGoogleGeminiBase(modelId) {
@@ -224,7 +233,7 @@ export function isAntigravityClaudeBase(modelId) {
   if (typeof modelId !== 'string') return false
   const stripped = modelId.trim().replace(/^models\//i, '')
   if (!stripped) return false
-  return /^(?:ag-)?claude-[a-z0-9]/i.test(stripped)
+  return /^(?:anti-)?claude-[a-z0-9]/i.test(stripped)
 }
 
 function stripAntigravityClaudeTierAndThinking(coreSlug) {
@@ -286,12 +295,18 @@ export function abstractGeminiModelId(rawId, providerHint = null) {
     return { rawId: '', baseId: '', effort: '', isTiered: false, provider: 'google' }
   }
   const withoutModels = raw.replace(/^models\//i, '').trim()
-  const hasAgPrefix = withoutModels.toLowerCase().startsWith(ANTIGRAVITY_PREFIX)
+  const lower = withoutModels.toLowerCase()
+  const hasAntiPrefix = lower.startsWith(ANTIGRAVITY_CLAUDE_PREFIX)
+  const hasAgPrefix = lower.startsWith(ANTIGRAVITY_PREFIX)
   const unprefixed = stripAntigravityPrefix(withoutModels)
   const provider = normalizeProvider(providerHint) || inferProviderFromSlug(unprefixed)
   if (provider === 'anthropic' && /^claude-[a-z0-9]/i.test(unprefixed)) {
     const { baseCore, effort, isTiered } = stripAntigravityClaudeTierAndThinking(unprefixed)
-    const baseId = hasAgPrefix ? `${ANTIGRAVITY_PREFIX}${baseCore}` : baseCore
+    const baseId = hasAntiPrefix
+      ? `${ANTIGRAVITY_CLAUDE_PREFIX}${baseCore}`
+      : hasAgPrefix
+        ? `${ANTIGRAVITY_PREFIX}${baseCore}`
+        : baseCore
     return {
       rawId: raw,
       baseId,
@@ -421,7 +436,16 @@ function inferProviderFromSlug(rawId) {
 export function stripAntigravityPrefix(model) {
   const s = String(model || '').trim()
   if (!s) return ''
-  return s.toLowerCase().startsWith(ANTIGRAVITY_PREFIX) ? s.slice(ANTIGRAVITY_PREFIX.length) : s
+  const lower = s.toLowerCase()
+  if (lower.startsWith(ANTIGRAVITY_CLAUDE_PREFIX)) {
+    const rest = s.slice(ANTIGRAVITY_CLAUDE_PREFIX.length)
+    return /^claude-/i.test(rest) ? rest : s
+  }
+  if (lower.startsWith(ANTIGRAVITY_PREFIX)) {
+    const rest = s.slice(ANTIGRAVITY_PREFIX.length)
+    return /^claude-/i.test(rest) ? s : rest
+  }
+  return s
 }
 
 /**
@@ -447,7 +471,7 @@ export function resolveGeminiModelAlias(rawId, { aliasMap = null } = {}) {
   const tail = s.includes('/') ? s.split('/').filter(Boolean).pop() || s : s
   const lower = tail.toLowerCase()
   // Real model namespaces retain their routing identity even if a panel alias collides.
-  if (/^(?:gemini-|ag-|claude-|gpt-|chatgpt-|codex|o[134](?:-|$))/i.test(tail)) return s
+  if (/^(?:gemini-|anti-claude-|ag-|claude-|gpt-|chatgpt-|codex|o[134](?:-|$))/i.test(tail)) return s
   if (aliasMap && typeof aliasMap === 'object' && Object.hasOwn(aliasMap, lower) && aliasMap[lower]) {
     const target = aliasMap[lower]
     return typeof target === 'string' ? target : target.effort ? `${target.id}-${target.effort}` : target.id
@@ -457,15 +481,19 @@ export function resolveGeminiModelAlias(rawId, { aliasMap = null } = {}) {
 
 /**
  * Whether `model` belongs to the Antigravity routing namespace for `all`-group keys.
- * Only `gemini-*`, `ag-*`, and known Gemini aliases (`nano-banana-2`) match;
- * bare `claude-*` / `gpt-*` stay on native VM pools.
+ * Only `gemini-*`, `anti-claude-*`, `ag-*` (excluding legacy `ag-claude-*`), and known
+ * Gemini aliases (`nano-banana-2`) match; bare `claude-*` / `gpt-*` stay on native VM pools.
  */
 export function isAntigravityRoutedModel(model, { aliasMap = null } = {}) {
   if (typeof model !== 'string') return false
   const stripped = model.trim().split('/').filter(Boolean).pop() || ''
   const lower = resolveGeminiModelAlias(stripped, { aliasMap }).toLowerCase()
+  if (lower.startsWith('ag-claude-') || lower.startsWith('antigravity-claude-')) return false
   return (
-    lower.startsWith('gemini-') || lower.startsWith(ANTIGRAVITY_PREFIX) || Object.hasOwn(GEMINI_MODEL_ALIASES, lower)
+    lower.startsWith('gemini-') ||
+    lower.startsWith('anti-claude-') ||
+    lower.startsWith(ANTIGRAVITY_PREFIX) ||
+    Object.hasOwn(GEMINI_MODEL_ALIASES, lower)
   )
 }
 
@@ -489,7 +517,9 @@ export function classifyAntigravityModel(rawId, providerHint = null, quotaGroupH
     const folded = isAntigravityClaudeBase(base)
       ? abstractGeminiModelId(base, 'anthropic').baseId
       : canonicalizeAntigravityClaudeSlug(base)
-    public_id = folded.toLowerCase().startsWith(ANTIGRAVITY_PREFIX) ? folded : `${ANTIGRAVITY_PREFIX}${folded}`
+    public_id = folded.toLowerCase().startsWith(ANTIGRAVITY_CLAUDE_PREFIX)
+      ? folded
+      : `${ANTIGRAVITY_CLAUDE_PREFIX}${folded.replace(/^ag-/i, '')}`
   } else {
     public_id = id.toLowerCase().startsWith(ANTIGRAVITY_PREFIX) ? id : `${ANTIGRAVITY_PREFIX}${id}`
   }
@@ -608,6 +638,69 @@ export function collapseAntigravityModels(
   return result
 }
 
+/**
+ * Per-environment scheduler `model_allowlist` for Gemini nodes, keyed by environment id.
+ *
+ * Gemini nodes are registered with an empty `supported_models` (wildcard), so the Rust
+ * scheduler used to place a `gemini-4-neon` / `gemini-4-carbon-high` request on an account
+ * whose catalog has only `gemini-4-hydrogen-*` (Antigravity Starter / AI Pro trial). That
+ * account's worker answers 404 "requested model tier '...' is unavailable in worker catalog"
+ * and the attempt stops without trying another account.
+ *
+ * Only an environment whose catalog lacks a Google model that another environment serves
+ * gets an allowlist: every usable raw id it lists (blocked `*-disabled` / `tab_*` slugs dropped), the public ids those collapse into, and the
+ * aliases that resolve to them. Every other environment (and one with no catalog yet) stays
+ * a wildcard, so model names the catalog does not spell (aliases, prefixes) keep routing
+ * exactly as before; at worst they skip the restricted accounts.
+ */
+export function geminiEnvModelAllowlists(envs) {
+  const perEnv = new Map()
+  const googleUnion = new Set()
+  for (const env of Array.isArray(envs) ? envs : []) {
+    const id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
+    if (!id) continue
+    const raw = Array.isArray(env?.models) ? env.models : Array.isArray(env?.account?.models) ? env.account.models : []
+    // Blocked slugs (`gemini-4-neon-disabled`, `tab_*`) never serve anything, and kin-scheduler's
+    // prefix-safe allowlist match would read `gemini-4-neon-disabled` as covering `gemini-4-neon`.
+    const models = [
+      ...new Set(
+        raw
+          .filter((m) => typeof m === 'string' && m.trim())
+          .map((m) => m.trim())
+          .filter((m) => !isBlockedUpstreamGeminiModel(m)),
+      ),
+    ]
+    if (!models.length) continue
+    const collapsed = collapseAntigravityModels(models, { catalogIndex: indexAccountModelCatalog(env?.account) })
+    const googlePublic = new Set()
+    for (const entry of collapsed) {
+      if (entry.provider === 'google') {
+        googlePublic.add(entry.publicId.toLowerCase())
+        googleUnion.add(entry.publicId.toLowerCase())
+      }
+    }
+    perEnv.set(id, { models, collapsed, googlePublic })
+  }
+  const out = new Map()
+  for (const [id, { models, collapsed, googlePublic }] of perEnv) {
+    let complete = true
+    for (const publicId of googleUnion) {
+      if (!googlePublic.has(publicId)) {
+        complete = false
+        break
+      }
+    }
+    if (complete) continue
+    const allow = new Set(models)
+    for (const entry of collapsed) allow.add(entry.publicId)
+    for (const [alias, target] of Object.entries(GEMINI_MODEL_ALIASES)) {
+      if (allow.has(target)) allow.add(alias)
+    }
+    out.set(id, [...allow])
+  }
+  return out
+}
+
 function parseInboundRequestModel(rawRequested, aliasMap = null) {
   const raw = String(rawRequested || '').trim()
   if (!raw) return null
@@ -621,17 +714,23 @@ function parseInboundRequestModel(rawRequested, aliasMap = null) {
   let parenDisabled = false
   const pm = PAREN_EFFORT_RE.exec(work)
   if (pm && pm.index > 0) {
+    const stem = work.slice(0, pm.index).trim()
     const token = pm[1].trim()
     if (isDisabledEffortToken(token)) {
       parenDisabled = true
-      work = work.slice(0, pm.index).trim()
+      work = stem
     } else {
       const parsed = normalizeTierToken(token)
       if (parsed) {
         parenEffort = parsed
-        work = work.slice(0, pm.index).trim()
-      } else if (/^(?:auto|adaptive)$/i.test(token)) {
-        work = work.slice(0, pm.index).trim()
+        work = stem
+      } else if (
+        /^(?:auto|adaptive|-1)$/i.test(token) ||
+        isGoogleGeminiBase(stem) ||
+        isGoogleGeminiBase(resolveGeminiModelAlias(stem, { aliasMap }))
+      ) {
+        // Strip explicit `(auto)`/`(adaptive)` or invalid parenthesized effort on Google Gemini models -> semantic `auto` fallback.
+        work = stem
       }
     }
   }
@@ -938,19 +1037,31 @@ export function resolveUpstreamModel(
   for (const candidate of candidateWorks) {
     const candLower = candidate.toLowerCase()
 
-    // Explicit `ag-` prefix stripped to match Google, Antigravity Claude, or 3P slug.
+    // Legacy `ag-claude-*` / `antigravity-claude-*` is strictly rejected.
+    if (candLower.startsWith('ag-claude-') || candLower.startsWith('antigravity-claude-')) {
+      return null
+    }
+
+    // Explicit `anti-claude-*` prefix stripped to resolve Antigravity Claude models.
+    if (candLower.startsWith(ANTIGRAVITY_CLAUDE_PREFIX)) {
+      const stripped = candidate.slice(ANTIGRAVITY_CLAUDE_PREFIX.length)
+      if (/^claude-/i.test(stripped)) {
+        const antiClaude = tryResolveClaudeBucket(stripped)
+        if (antiClaude) return antiClaude
+      }
+      const publicHit = publicByLower.get(candLower)
+      if (publicHit) return formatNonTieredHit(publicHit)
+    }
+
+    // Explicit `ag-` prefix stripped to match Google or OpenAI/other non-Claude 3P slugs.
     if (candLower.startsWith(ANTIGRAVITY_PREFIX)) {
       const stripped = candidate.slice(ANTIGRAVITY_PREFIX.length)
       const agGoogle = tryResolveGoogleWithPreviewFallback(stripped)
       if (agGoogle) return agGoogle
-      if (isAntigravityClaudeBase(stripped)) {
-        const agClaude = tryResolveClaudeBucket(stripped)
-        if (agClaude) return agClaude
-      }
       const publicHit = publicByLower.get(candLower)
       if (publicHit) return formatNonTieredHit(publicHit)
       const rawHit = rawByLower.get(stripped.toLowerCase())
-      if (rawHit) return formatNonTieredHit(rawHit)
+      if (rawHit && rawHit.provider !== 'anthropic') return formatNonTieredHit(rawHit)
     }
 
     // Google non-gemini-* public aliases (`nano-banana-2` -> `gemini-3.1-flash-image`).
@@ -959,14 +1070,10 @@ export function resolveUpstreamModel(
       return formatNonTieredHit(publicHit)
     }
 
-    // Dedicated `gemini` key backward compatibility for bare non-Gemini slugs (e.g. `claude-sonnet-4-6-high`).
-    if (allowUnprefixedNonGemini) {
-      if (isAntigravityClaudeBase(candidate)) {
-        const legacyClaude = tryResolveClaudeBucket(candidate)
-        if (legacyClaude) return legacyClaude
-      }
+    // Dedicated `gemini` key backward compatibility for bare non-Claude 3P slugs (never bare `claude-*`).
+    if (allowUnprefixedNonGemini && !/^claude-/i.test(candLower)) {
       const rawHit = rawByLower.get(candLower)
-      if (rawHit) return formatNonTieredHit(rawHit)
+      if (rawHit && rawHit.provider !== 'anthropic') return formatNonTieredHit(rawHit)
     }
   }
 

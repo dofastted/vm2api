@@ -223,6 +223,10 @@ export function projectGeminiQuotaAccount(account) {
       ? [...account.catalogIndex].map(([id, meta]) => ({ id, ...meta }))
       : []
   return {
+    ...(typeof account?.state === 'string' && account.state ? { state: account.state } : {}),
+    ...(typeof account?.eligibility === 'string' && account.eligibility ? { eligibility: account.eligibility } : {}),
+    ...(typeof account?.ineligible === 'boolean' ? { ineligible: account.ineligible } : {}),
+    ...(typeof account?.checked_at === 'string' && account.checked_at ? { checked_at: account.checked_at } : {}),
     quotas: list(account?.quotas)
       .filter(Boolean)
       .map(({ model, remaining_fraction, reset_at }) => ({ model, remaining_fraction, reset_at })),

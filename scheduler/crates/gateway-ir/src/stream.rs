@@ -1,4 +1,4 @@
-//! Symmetric response stream IR (`FlatStreamEvent` — 16 canonical variants) and
+//! Symmetric response stream IR (`FlatStreamEvent` — 17 canonical variants) and
 //! `FlatResultCollector` (aggregates stream events into a non-streaming `CollectedFlatResponse`
 //! so streaming and non-streaming paths share 100% identical post-processing invariants).
 
@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Exact count of canonical `FlatStreamEvent` variants in the symmetric response pipeline.
-pub const FLAT_STREAM_EVENT_VARIANT_COUNT: usize = 16;
+pub const FLAT_STREAM_EVENT_VARIANT_COUNT: usize = 17;
 
 /// Protocol-neutral token usage telemetry.
 /// Uses `Option<u64>` so incremental `message_delta` updates do not overwrite `message_start`
@@ -24,6 +24,9 @@ pub struct FlatUsage {
     pub cache_creation_5m_tokens: Option<u64>,
     pub cache_creation_1h_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
+    /// Anthropic `usage.server_tool_use.web_search_requests` (cumulative server-side searches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search_requests: Option<u64>,
 }
 
 impl FlatUsage {
@@ -48,6 +51,9 @@ impl FlatUsage {
         }
         if let Some(v) = newer.reasoning_tokens {
             self.reasoning_tokens = Some(v);
+        }
+        if let Some(v) = newer.web_search_requests {
+            self.web_search_requests = Some(self.web_search_requests.map_or(v, |cur| cur.max(v)));
         }
     }
 }
@@ -77,7 +83,7 @@ pub struct CanonicalStreamError {
     pub is_context_length_exceeded: bool,
 }
 
-/// The 16 canonical streaming events emitted by `UpstreamEventDecoder` implementations and
+/// The 17 canonical streaming events emitted by `UpstreamEventDecoder` implementations and
 /// consumed identically by `ClientStreamEncoder` (SSE) and `FlatResultCollector` (JSON).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -162,6 +168,11 @@ pub enum FlatStreamEvent {
     },
     // 16
     Error(CanonicalStreamError),
+    // 17 — Anthropic `citations_delta` attached to the text block at `index`.
+    TextCitation {
+        index: u32,
+        citation: Value,
+    },
 }
 
 impl FlatStreamEvent {
@@ -258,6 +269,9 @@ pub struct CollectedFlatResponse {
     pub usage: FlatUsage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_iterations: Option<Vec<Value>>,
+    /// Anthropic `text.citations[]` keyed by position in `blocks`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub text_citations: BTreeMap<usize, Vec<Value>>,
 }
 
 #[derive(Debug)]
@@ -271,6 +285,7 @@ enum BlockAccumulator {
     Text {
         text: String,
         signature: Option<VendorSignature>,
+        citations: Vec<Value>,
     },
     ToolCall {
         call_id: String,
@@ -412,15 +427,27 @@ impl FlatResultCollector {
                 let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
                     text: String::new(),
                     signature: None,
+                    citations: Vec::new(),
                 });
                 if let BlockAccumulator::Text { text: buf, .. } = entry {
                     buf.push_str(&text);
+                }
+            }
+            FlatStreamEvent::TextCitation { index, citation } => {
+                let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
+                    text: String::new(),
+                    signature: None,
+                    citations: Vec::new(),
+                });
+                if let BlockAccumulator::Text { citations, .. } = entry {
+                    citations.push(citation);
                 }
             }
             FlatStreamEvent::TextSignature { index, signature } => {
                 let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
                     text: String::new(),
                     signature: None,
+                    citations: Vec::new(),
                 });
                 if let BlockAccumulator::Text {
                     signature: sig_slot,
@@ -516,6 +543,7 @@ impl FlatResultCollector {
         };
 
         let mut blocks = Vec::with_capacity(self.slots.len());
+        let mut text_citations = BTreeMap::new();
         let mut has_valid_tool_call = false;
 
         for (idx, slot) in self.slots {
@@ -532,8 +560,15 @@ impl FlatResultCollector {
                         sealed,
                     });
                 }
-                BlockAccumulator::Text { text, signature } => {
+                BlockAccumulator::Text {
+                    text,
+                    signature,
+                    citations,
+                } => {
                     if !text.is_empty() || signature.is_some() {
+                        if !citations.is_empty() {
+                            text_citations.insert(blocks.len(), citations);
+                        }
                         blocks.push(FlatBlock::Text { text, signature });
                     }
                 }
@@ -587,6 +622,7 @@ impl FlatResultCollector {
             stop_sequence: self.stop_sequence,
             usage: self.usage,
             usage_iterations: self.usage_iterations,
+            text_citations,
         })
     }
 }

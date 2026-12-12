@@ -96,6 +96,91 @@ export const LIFECYCLE_END_REASON_ZH: Record<string, string> = {
   expired: '凭证过期',
   reauth: '重新授权',
   disabled: '已停用',
+  manual_off: '手动关闭调度',
+  verification_required: '需 Google 账号验证',
+  account_verification_required: '需 Google 账号验证',
+  location_unsupported: '地区不受支持',
+  ineligible: '账号资格受限',
+  account_ineligible: '账号资格受限',
+  oauth_client_mismatch: 'OAuth 客户端不匹配',
+  quota_exhausted_paused: '配额耗尽暂停',
+  hard_fault_cooldown: '故障冷却',
+  proxy_not_ready: '代理不可用',
+  license_invalid: '授权无效',
+  test_chat_recovered: '测试对话恢复正常',
+  suspected_ban: '疑似封禁（复核中）',
+  ban_suspected: '疑似封禁（复核中）',
+  needs_user_action: '需人工处理',
+  auth_dead: '凭证失效',
+  offline: '已离线',
+  authorized: '已授权',
+  active: '正常可用',
+  rate_limited_429: '429 限流',
+  quota_gate_reached: '额度触线',
+  seats_full: '席位已满',
+  quota_cooldown: '配额冷却',
+  upstream_cooldown: '上游冷却',
+  pool_throttled: '号池限流',
+  unhealthy: '状态异常',
+  credential_revoked: '凭证吊销',
+  account_banned: '账号封禁',
+  token_expired: '凭证过期',
+  refresh_failed: '刷新失败',
+}
+
+const BENIGN_LIVE_STATES = new Set([
+  'active',
+  'authorized',
+  'online',
+  'ready',
+  'running',
+  'ok',
+  'valid',
+  'unknown',
+  'healthy',
+])
+
+export function resolveActiveLifecycleHealth(item: {
+  status?: string | null
+  current_availability?: string | null
+  current_health_reason?: string | null
+  current_health_detail?: string | null
+  last_state?: string | null
+  last_reason?: string | null
+  last_detail?: string | null
+}): {
+  reasonKey: string | null
+  reasonLabel: string | null
+  detail: string | null
+} {
+  if (item.status !== 'active') {
+    return { reasonKey: null, reasonLabel: null, detail: null }
+  }
+  const cleanReason = (value?: string | null) => {
+    const trimmed = value?.trim()
+    if (!trimmed) return null
+    if (BENIGN_LIVE_STATES.has(trimmed.toLowerCase())) return null
+    return trimmed
+  }
+  const reasonKey =
+    cleanReason(item.current_health_reason) ||
+    (item.current_availability !== 'available'
+      ? cleanReason(item.last_reason) || cleanReason(item.last_state)
+      : null)
+  const reasonLabel = reasonKey
+    ? lifecycleEndReasonLabel(reasonKey)
+    : item.current_availability === 'unavailable'
+      ? '当前不可用'
+      : item.current_availability === 'restricted'
+        ? '受限中'
+        : null
+  const detail =
+    item.current_health_detail?.trim() ||
+    (item.current_availability !== 'available' &&
+    (reasonKey || item.current_availability)
+      ? item.last_detail?.trim() || null
+      : null)
+  return { reasonKey, reasonLabel, detail }
 }
 
 export const LIFECYCLE_LOAD_SOURCE_ZH: Record<string, string> = {
