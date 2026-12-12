@@ -14,3 +14,4 @@ share/wrap-cli/cc-node binary
 share/wrap-cli/kin-kernel.bin binary
 share/wrap-cli/glibc239/** binary
 web/dist/** linguist-generated=true
+src/lib/translation/fanyi/** linguist-vendored=true
