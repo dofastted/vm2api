@@ -2443,7 +2443,7 @@ export function destroyVmRuntime(vm, { requireConfirmation = false, run = sh } =
   return { ok: true, action: 'removed', runtime: vm.runtime || null }
 }
 
-export function stopVmRuntime(vm) {
+export function stopVmRuntime(vm, opts = {}) {
   if (isHostRuntime(vm)) {
     const runtime = { ...(vm.runtime || {}), type: RUNTIME_HOST, pid: null, stopped: true }
     vm.runtime = runtime
@@ -2458,10 +2458,7 @@ export function stopVmRuntime(vm) {
     }
     return { ok: false, error: outcome.error }
   }
-  if (outcome.status === 'missing') {
-    if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, ip: null, stopped: true }
-    return { ok: true, action: 'absent', runtime: vm.runtime || null }
-  }
+  if (outcome.status === 'missing') return markVmRuntimeAbsent(vm)
   const info = outcome.container
   // Do not leave a legacy restart policy on a stopped slot that may be reclaimed.
   const restartPolicy = updateSlotRestartPolicy(info, 'no', sh)
@@ -2472,9 +2469,33 @@ export function stopVmRuntime(vm) {
     return { ok: true, action: 'already-stopped', runtime: vm.runtime }
   }
   const grace = isKvmRuntime(vm) || info.runtime === 'kvm' ? '30' : '3'
-  const r = sh(['docker', 'stop', '-t', grace, name])
+  const argv = ['docker', 'stop', '-t', grace, name]
+  if (opts.nonBlockingDocker === true) return stopDockerVmRuntimeAsync(vm, name, argv)
+  const r = sh(argv)
   if (!r.ok) return { ok: false, error: r.stderr || 'docker stop failed' }
-  runtimePatch(vm, inspectContainer(name))
+  return markVmRuntimeStopped(vm, inspectContainer(name))
+}
+
+async function stopDockerVmRuntimeAsync(vm, name, argv) {
+  const result = await shAsync(argv)
+  if (!result.ok) return { ok: false, error: result.stderr || 'docker stop failed' }
+  const outcome = inspectContainerOutcome(name)
+  if (outcome.status === 'error') return { ok: false, error: outcome.error }
+  if (outcome.status === 'missing') return markVmRuntimeAbsent(vm)
+  const info = outcome.container
+  if (info.running || info.restarting) {
+    return { ok: false, code: 'slot_restarted_during_stop', error: '停机期间槽位被重新启动，已放弃本次操作' }
+  }
+  return markVmRuntimeStopped(vm, info)
+}
+
+function markVmRuntimeAbsent(vm) {
+  if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, ip: null, stopped: true }
+  return { ok: true, action: 'absent', runtime: vm.runtime || null }
+}
+
+function markVmRuntimeStopped(vm, info) {
+  runtimePatch(vm, info)
   vm.runtime.stopped = true
   vm.runtime.pid = null
   return { ok: true, action: 'stopped', runtime: vm.runtime }

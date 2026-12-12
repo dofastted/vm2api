@@ -1617,7 +1617,7 @@ test('VM lock and watchdog drain complete before stop; newer credentials are pre
   assert.equal(getVm(root, vm.id).claude.account_uuid, 'newer-account')
 })
 
-test('a failed stop leaves the previous record and package untouched and releases the watchdog', async (t) => {
+test('a restarted slot leaves the previous record and package untouched and releases the watchdog', async (t) => {
   const { root, vm, home } = fixture(t)
   const before = fs.readFileSync(path.join(root, 'vms', `${vm.id}.json`))
   let released = false
@@ -1631,7 +1631,10 @@ test('a failed stop leaves the previous record and package untouched and release
       },
     },
     ops: {
-      stopSlot: () => ({ ok: false, error: 'stop denied' }),
+      stopSlot(_vm, opts) {
+        assert.equal(opts?.nonBlockingDocker, true, 'the primary install stop must opt in')
+        return { ok: false, code: 'slot_restarted_during_stop', error: '停机期间槽位被重新启动，已放弃本次操作' }
+      },
       materializeResolvedKernel() {
         assert.fail('cannot replace a running kernel')
       },
@@ -1639,9 +1642,12 @@ test('a failed stop leaves the previous record and package untouched and release
   })
   assert.equal(result.ok, false)
   assert.equal(result.items[0].stopped, false)
-  assert.equal(result.items[0].code, 'kernel_stop_failed')
+  assert.equal(result.items[0].code, 'slot_restarted_during_stop')
+  assert.equal(result.items[0].error, '停机期间槽位被重新启动，已放弃本次操作')
   assert.equal(released, true)
   const saved = getVm(root, vm.id)
+  assert.equal(saved.status, 'running')
+  assert.notEqual(saved.runtime.stopped, true)
   for (const [key, value] of Object.entries(JSON.parse(before))) assert.deepEqual(saved[key], value)
   assert.equal(saved.kernel_operation, undefined)
   assert.equal(saved.schedule_hold, undefined)

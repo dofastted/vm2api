@@ -755,7 +755,7 @@ export async function installKernelTargets({
             let candidate
             if (!hotReload) {
               phase = 'kernel_stop_failed'
-              const halt = await (ops.stopSlot || stopSlot)(vm)
+              const halt = await (ops.stopSlot || stopSlot)(vm, { nonBlockingDocker: true })
               if (!halt?.ok) {
                 interrupted = !!vm.node_id && INTERRUPTED_COMMAND.test(halt?.code || '')
                 return failure(target, halt?.code || phase, halt?.error || '虚拟机停止失败')

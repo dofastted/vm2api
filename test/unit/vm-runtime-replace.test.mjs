@@ -18,9 +18,11 @@ import {
   slotWorkerNeedsRecreate,
   writeWorkerFiles,
   startVmRuntime,
+  stopVmRuntime,
   slotContainerCommand,
   CODEX_SLOT_ROLE,
 } from '../../src/lib/vm/vm-runtime.mjs'
+import { stopSlot } from '../../src/lib/vm/slot-runtime.mjs'
 import { slotNetworkForVm } from '../../src/lib/vm/egress.mjs'
 import { kernelCpuCommand } from '../../src/lib/vm/kernel-cpu.mjs'
 
@@ -479,6 +481,151 @@ setTimeout(() => process.exit(operation === 'build' ? 0 : 1), 150)
   assert.equal(result.ok, true)
   assert.equal(result.action, 'built')
   assert.ok(ticks >= 5, `event loop stalled: only ${ticks} timer ticks`)
+})
+
+function fakeStopDocker(context, { after = 'stopped', delay = '0' } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-stop-docker-'))
+  const oldPath = process.env.PATH
+  context.after(() => {
+    process.env.PATH = oldPath
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  fs.writeFileSync(
+    path.join(dir, 'docker'),
+    `#!/bin/sh
+set -eu
+case "$1" in
+  stop)
+    sleep ${delay}
+    touch "$(dirname "$0")/$4.stopped"
+    ;;
+  inspect)
+    if [ ! -f "$(dirname "$0")/$4.stopped" ]; then
+      echo 'true|42|||||||false|no'
+      exit 0
+    fi
+    case '${after}' in
+      stopped) echo 'false|0|||||||false|no' ;;
+      running) echo 'true|43|||||||false|no' ;;
+      restarting) echo 'true|0|||||||true|no' ;;
+      missing) echo "Error: No such object: $4" >&2; exit 1 ;;
+      error) echo 'daemon unavailable' >&2; exit 1 ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  *) echo "unexpected Docker command: $1" >&2; exit 2 ;;
+esac
+`,
+    { mode: 0o755 },
+  )
+  process.env.PATH = `${dir}${path.delimiter}${oldPath}`
+  return (id) => ({ id: `vm-${id}`, runtime: { pid: 42, ip: '127.0.0.1', stopped: false } })
+}
+
+test('opt-in Docker stops overlap and leave the event loop responsive', async (context) => {
+  const vm = fakeStopDocker(context, { delay: '0.3' })
+  const slots = [vm('21'), vm('22')]
+  let ticked = false
+  const timer = setTimeout(() => (ticked = true), 20)
+  context.after(() => clearTimeout(timer))
+  const start = performance.now()
+  const results = await Promise.all(slots.map((slot) => stopVmRuntime(slot, { nonBlockingDocker: true })))
+  const parallelMs = performance.now() - start
+  const timerFiredBeforeStop = ticked
+  assert.deepEqual(
+    results.map((result) => result.action),
+    ['stopped', 'stopped'],
+  )
+  for (const slot of slots) {
+    assert.equal(slot.runtime.stopped, true)
+    assert.equal(slot.runtime.pid, null)
+  }
+  const serialStart = performance.now()
+  for (const id of ['23', '24']) assert.equal(stopVmRuntime(vm(id)).ok, true)
+  const serialMs = performance.now() - serialStart
+  const timing = `parallel ${parallelMs.toFixed(0)} ms vs serial ${serialMs.toFixed(0)} ms; timer fired: ${timerFiredBeforeStop}`
+  context.diagnostic(timing)
+  assert.ok(timerFiredBeforeStop && parallelMs < serialMs * 0.85, timing)
+})
+
+test('opt-in Docker stop refuses a running or restarting container after stop', async (context) => {
+  for (const after of ['running', 'restarting']) {
+    await context.test(after, async (subtest) => {
+      const vm = fakeStopDocker(subtest, { after })('25')
+      const runtime = vm.runtime
+      assert.deepEqual(await stopVmRuntime(vm, { nonBlockingDocker: true }), {
+        ok: false,
+        code: 'slot_restarted_during_stop',
+        error: '停机期间槽位被重新启动，已放弃本次操作',
+      })
+      assert.equal(vm.runtime, runtime)
+      assert.equal(vm.runtime.stopped, false)
+    })
+  }
+})
+
+test('opt-in Docker stop distinguishes inspect failure from a missing container after stop', async (context) => {
+  await context.test('inspect failed', async (subtest) => {
+    const vm = fakeStopDocker(subtest, { after: 'error' })('26')
+    const runtime = vm.runtime
+    assert.deepEqual(await stopVmRuntime(vm, { nonBlockingDocker: true }), {
+      ok: false,
+      error: 'daemon unavailable',
+    })
+    assert.equal(vm.runtime, runtime)
+    assert.equal(vm.runtime.stopped, false)
+  })
+  await context.test('container missing', async (subtest) => {
+    const vm = fakeStopDocker(subtest, { after: 'missing' })('27')
+    assert.deepEqual(await stopVmRuntime(vm, { nonBlockingDocker: true }), {
+      ok: true,
+      action: 'absent',
+      runtime: { pid: null, ip: null, stopped: true },
+    })
+    assert.equal(vm.runtime.stopped, true)
+  })
+})
+
+test('default Docker stop returns synchronously and blocks the event loop', async (context) => {
+  const vm = fakeStopDocker(context, { delay: '0.3' })('28')
+  let ticked = false
+  const timer = new Promise((resolve) => setTimeout(() => resolve((ticked = true)), 20))
+  const result = stopVmRuntime(vm)
+  const timerFiredBeforeReturn = ticked
+  const completed = await result
+  assert.equal(timerFiredBeforeReturn, false)
+  assert.equal(result instanceof Promise, false)
+  assert.equal(completed.action, 'stopped')
+  assert.equal(vm.runtime.stopped, true)
+  await timer
+  assert.equal(ticked, true)
+})
+
+// The installer reaches the Docker stop through stopSlot, not through
+// stopVmRuntime, so the option has to survive that chain with nothing injected.
+test('stopSlot carries the opt-in down to the Docker stop for Docker and KVM slots', async (context) => {
+  const make = fakeStopDocker(context, { delay: '0.3' })
+  for (const runtime of ['docker', 'kvm']) {
+    await context.test(runtime, async (subtest) => {
+      const vm = make(runtime === 'kvm' ? '29' : '30')
+      if (runtime === 'kvm') vm.runtime.type = 'kvm'
+      let ticked = false
+      const timer = setTimeout(() => (ticked = true), 20)
+      subtest.after(() => clearTimeout(timer))
+      const result = await stopSlot(vm)
+      assert.equal(ticked, false, 'the default stop still blocks the event loop')
+      assert.equal(result.action, 'stopped')
+      const vm2 = make(runtime === 'kvm' ? '31' : '32')
+      if (runtime === 'kvm') vm2.runtime.type = 'kvm'
+      let tickedAsync = false
+      const asyncTimer = setTimeout(() => (tickedAsync = true), 20)
+      subtest.after(() => clearTimeout(asyncTimer))
+      const opted = await stopSlot(vm2, { nonBlockingDocker: true })
+      assert.equal(tickedAsync, true, 'the opt-in must reach stopVmRuntime')
+      assert.equal(opted.action, 'stopped')
+      assert.equal(vm2.runtime.stopped, true)
+    })
+  }
 })
 
 test('stopped slot is replaced when imageId mismatches even if tag matches, and slotContainerImageMismatch skips pinned qcow', () => {
