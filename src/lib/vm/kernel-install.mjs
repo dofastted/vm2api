@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { describeKernelCatalog, reserveKernelInstallCache } from '../admin/kernel-catalog.mjs'
 import { isCragPayloadTag } from '../admin/release-kernel.mjs'
 import { isReleaseTag } from '../admin/release.mjs'
+import { mapPool } from '../core/map-pool.mjs'
 import { cancelRustKernelStart, restartRustKernel, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 import {
   applyHold,
@@ -1041,7 +1042,7 @@ export async function installKernelTargets({
         }
       })
     })
-  const items = await Promise.all(targets.map(installTarget))
+  const items = await mapPool(targets, kernelInstallConcurrency(), installTarget)
   return report(items)
 }
 

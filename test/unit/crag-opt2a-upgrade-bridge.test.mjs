@@ -9,6 +9,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { PackageTar } from '../../src/lib/admin/kernel-catalog.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { resolveManifestClaudePath, resolveSlotClaude, isNativeCragV3Plus } from '../../src/lib/vm/slot-engine.mjs'
 import { retainedClaudePath, stageCragV2Tree, verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import {
@@ -1479,8 +1480,9 @@ unixTest(
     assert.ok(priced.advisor_cost > 0, 'advisor_message iteration must be priced')
     assert.ok(priced.cache_creation_cost > 0)
 
-    const logStore = new RequestLogStore({ dataDir: dir })
-    t.after(() => logStore.db?.close?.())
+    const database = await openTestDatabase()
+    t.after(() => database.close())
+    const logStore = new RequestLogStore({ dataDir: dir, db: database.db })
     const logCtx = logStore.start(
       { method: 'POST', url: '/v1/messages', headers: {} },
       { protocol: 'anthropic.messages' },
@@ -1695,7 +1697,7 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
   }
 
   // Native CC request under default crag_strict_passthrough: false
-  const nativeRun = await runRequest(
+  const nativeArgs = [
     {
       model: 'claude-sonnet-5-5',
       max_tokens: 1024,
@@ -1735,7 +1737,14 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
       'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
       'x-claude-code-request-class': 'main',
     },
-  )
+  ]
+  const fixedRun = await runRequest(...structuredClone(nativeArgs))
+  assert.equal(fixedRun.meta.officialPassthrough, false)
+  const nativeRun = await runRequest(...nativeArgs, {
+    ...routing,
+    compatibility: { ...routing.compatibility, persona_preset: 'zero', crag_persona_preset: 'zero' },
+  })
+  assert.equal(nativeRun.meta.officialPassthrough, true)
   assert.equal(nativeRun.meta.strictPassthrough, false)
   assert.equal(nativeRun.payload.gated.system.length, 3, 'all 3 non-billing native TUI system blocks survive intact')
   assert.equal(nativeRun.payload.gated.system[0].text, CRS_OFFICIAL_CLI_SYSTEM)
@@ -1824,9 +1833,10 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
     )
     assert.deepEqual(firstTurn.payload.gated.messages[0].content[0], {
       type: 'text',
-      text: callerSystem[0].text,
+      text: `<system-reminder>\n${callerSystem[0].text}\n</system-reminder>`,
       cache_control: callerSystem[0].cache_control,
     })
+    assert.deepEqual(firstTurn.payload.gated.messages[0].content.slice(1), userOnly)
     assert.equal(
       JSON.stringify(laterTurn.payload.gated.messages[0]),
       JSON.stringify(firstTurn.payload.gated.messages[0]),
@@ -1942,7 +1952,7 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
     assert.equal(spoofRun.meta.officialTraffic, false)
     assert.equal('system' in spoofRun.payload.gated, false)
     assert.deepEqual(spoofRun.payload.gated.messages[0].content, [
-      { type: 'text', text: hermes },
+      { type: 'text', text: `<system-reminder>\n${hermes}\n</system-reminder>` },
       { type: 'text', text: 'Review my patch.' },
     ])
   }
@@ -1952,7 +1962,11 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
   assert.equal('system' in zeroRun.payload.gated, false, '0 system blocks injected; caller prompt relocated')
   assert.equal(zeroRun.payload.gated.messages.length, 1)
   assert.deepEqual(zeroRun.payload.gated.messages[0].content, [
-    { type: 'text', text: hugePrompt, cache_control: { type: 'ephemeral', ttl: '1h' } },
+    {
+      type: 'text',
+      text: `<system-reminder>\n${hugePrompt}\n</system-reminder>`,
+      cache_control: { type: 'ephemeral', ttl: '1h' },
+    },
     { type: 'text', text: 'Review my patch.' },
   ])
   assert.equal(zeroRun.payload.headers, undefined, 'third-party UA is not forwarded')
@@ -1969,7 +1983,26 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
   assert.equal('crag_prompt' in fullPrinted, false)
   assert.equal(fullPrinted.crag_persona_preset, 'official_full')
   assert.equal('crag_prompt_version' in fullPrinted, false)
-  assert.deepEqual(fullPrinted.system, zeroSystem)
+  assert.equal('system' in fullPrinted, false)
+  const fixedThirdParty = await runRequest(
+    {
+      model: 'claude-sonnet-5-5',
+      max_tokens: 1024,
+      stream: false,
+      system: zeroSystem,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { 'user-agent': 'OpenCode/2.0.0' },
+  )
+  assert.equal(fixedThirdParty.meta.officialPassthrough, false)
+  assert.deepEqual(fixedThirdParty.payload.gated.messages[0].content, [
+    {
+      type: 'text',
+      text: `<system-reminder>\n${hugePrompt}\n</system-reminder>`,
+      cache_control: { type: 'ephemeral', ttl: '1h' },
+    },
+    { type: 'text', text: 'hi' },
+  ])
 
   // Legacy TUI gateCragBody strips headless-only internal fields so old CRAG 3.1.24 never sees them
   const legacyPayload = prepareWorkerPayload({
@@ -2739,11 +2772,11 @@ test('Phase B-R3 Item 3: persona_env/timezone/locale_presets control crag_env ge
   const nativeEnvSession = '11111111-1111-4111-8111-111111111111'
   const nativeEnvMessages = [{ role: 'user', content: 'hi' }]
   const nativeEnvFp3 = computeClaudeCodeFingerprintUtf16(nativeEnvMessages, '2.1.321')
-  const nativeRes = await runEnvCase(
+  const nativeEnvArgs = [
     {
-      persona_env_presets: { official_full: true },
-      persona_timezone_presets: { official_full: true },
-      persona_locale_presets: { official_full: true },
+      persona_env_presets: { official_full: true, zero: true },
+      persona_timezone_presets: { official_full: true, zero: true },
+      persona_locale_presets: { official_full: true, zero: true },
     },
     {
       model: 'claude-sonnet-5-5',
@@ -2784,6 +2817,14 @@ test('Phase B-R3 Item 3: persona_env/timezone/locale_presets control crag_env ge
       'x-stainless-timeout': '600',
       'x-claude-code-session-id': nativeEnvSession,
     },
+  ]
+  const fixedRes = await runEnvCase(...structuredClone(nativeEnvArgs))
+  assert.ok(fixedRes.crag_env)
+  const [envOptions, envBody, envHeaders] = nativeEnvArgs
+  const nativeRes = await runEnvCase(
+    { ...envOptions, persona_preset: 'zero', crag_persona_preset: 'zero' },
+    envBody,
+    envHeaders,
   )
   assert.equal('crag_env' in nativeRes, false)
   assert.equal('crag_persona_preset' in nativeRes, false)

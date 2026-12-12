@@ -245,6 +245,7 @@ test('versioned reinstall refuses stale caches before stopping and prevents comp
 for (const [limit, count, expectedPeak] of [
   [undefined, 20, 16],
   ['1', 20, 1],
+  ['64', 33, 32],
 ]) {
   test(`kernel install batch has concurrency ${expectedPeak} and returns target order`, async (t) => {
     setInstallConcurrency(t, limit)
@@ -295,6 +296,34 @@ for (const [limit, count, expectedPeak] of [
     }
   })
 }
+
+test('an independent install runs before a serial batch claims its next permit', async (t) => {
+  setInstallConcurrency(t, '1')
+  const { root, vm } = fixture(t)
+  const [second, independent] = addSlots(root, vm, 2)
+  const started = []
+  const life = lifecycle(root)
+  const install = (slots) =>
+    installKernelTargets({
+      projectRoot: root,
+      targets: slots.map(({ id }) => ({ id, kernel: 'cli-node' })),
+      ops: {
+        ...life.ops,
+        async stopSlot(current) {
+          started.push(current.id)
+          return life.ops.stopSlot(current)
+        },
+      },
+    })
+  const [batch, single] = await Promise.all([install([vm, second]), install([independent])])
+  assert.ok(batch.ok, JSON.stringify(batch))
+  assert.ok(single.ok, JSON.stringify(single))
+  assert.deepEqual(started, [vm.id, independent.id, second.id])
+  assert.deepEqual(
+    batch.items.map(({ id }) => id),
+    [vm.id, second.id],
+  )
+})
 
 test('independent installs share kernel cache and exclude pulls until the last install leaves', async (t) => {
   setInstallConcurrency(t, '2')
