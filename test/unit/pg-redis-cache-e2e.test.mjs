@@ -1224,6 +1224,32 @@ test('F05 BillingCache + ApiKeyStore post-commit leaseGen ACK, stale ACK rejecti
       .rows[0]
     assert.equal(Number(persisted3.requests), 2, 'replayed op_id must not double-charge PG')
     assert.ok(Math.abs(Number(persisted3.quota_used) - 1.25) < 1e-6)
+
+    // 4. Duplicate opIds inside a single _applyUsageBatchToPg call must charge strictly once
+    const key4 = store.create({ name: 'f05-single-batch-dedup' })
+    await store._applyUsageBatchToPg(
+      tdb.pgPool,
+      [
+        {
+          keyId: key4.id,
+          ops: [
+            { opId: 'dup-in-batch-1', requests: 2, quota_requests_used: 0, tokens_in: 50, tokens_out: 10, cost: 1.25 },
+            { opId: 'dup-in-batch-1', requests: 2, quota_requests_used: 0, tokens_in: 50, tokens_out: 10, cost: 1.25 },
+          ],
+        },
+        {
+          keyId: key4.id,
+          ops: [
+            { opId: 'dup-in-batch-1', requests: 2, quota_requests_used: 0, tokens_in: 50, tokens_out: 10, cost: 1.25 },
+          ],
+        },
+      ],
+      new Date().toISOString(),
+    )
+    const persisted4 = (await tdb.pgPool.query('SELECT requests, quota_used FROM api_keys WHERE id = $1', [key4.id]))
+      .rows[0]
+    assert.equal(Number(persisted4.requests), 2, 'duplicate opId within one PG batch must charge only once')
+    assert.ok(Math.abs(Number(persisted4.quota_used) - 1.25) < 1e-6)
   } finally {
     store.stopUsageFlusher()
     const leftover = await rawRedis.keys(`${prefix}*`).catch(() => [])

@@ -36,9 +36,16 @@ const PG_NOTIFY_MAX_PAYLOAD_BYTES: usize = 7_500;
 const KEY_GEN_TTL_MS: u64 = 3_600_000;
 
 const INVALIDATE_KEY_WITH_GEN_LUA: &str = r#"
+local numDel = tonumber(ARGV[2]) or 0
+for i = 1, (#KEYS - 1 - numDel) do
+  local cur = redis.call('GET', KEYS[1 + numDel + i]) or '0'
+  if cur ~= ARGV[2 + i] then
+    return -1
+  end
+end
 local g = redis.call('INCR', KEYS[1])
 redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]))
-for i = 2, #KEYS do
+for i = 2, 1 + numDel do
   if KEYS[i] ~= '' then
     redis.call('DEL', KEYS[i])
   end
@@ -1521,8 +1528,16 @@ impl GatewayCache {
             parsed_nums.push(n);
             expected_versions.push(n.to_string());
         }
+        let fetched_at = Instant::now();
         let mut active = Vec::new();
         for (p, &ep) in prefixes.iter().zip(parsed_nums.iter().skip(1)) {
+            self.epochs.insert(
+                p.clone(),
+                EpochEntry {
+                    epoch: ep,
+                    synced_at: Some(fetched_at),
+                },
+            );
             if ep > 0 {
                 active.push(format!("{p}={ep}"));
             }
@@ -1653,24 +1668,61 @@ impl GatewayCache {
         }
         let l2_ok = if !self.is_redis_configured() {
             true
-        } else if let Some(mut conn) = self.redis_connection() {
-            let rkey = self.resolve_redis_key(key, extra_prefixes).await;
+        } else {
             let raw_rkey = self.redis_key(key);
+            let local_tag = self.compute_epoch_tag_local(key, extra_prefixes);
+            let local_rkey = if local_tag.is_empty() {
+                raw_rkey.clone()
+            } else {
+                format!("{}v:{}:{}", self.key_prefix, local_tag, key)
+            };
             let gen_key = self.gen_redis_key(key);
             let script = invalidate_key_with_gen_script();
-            let inv_res: Option<i64> = self
-                .redis_op(async {
-                    let mut inv = script.key(&gen_key);
-                    inv.key(&rkey);
-                    if raw_rkey != rkey {
-                        inv.key(&raw_rkey);
+            let mut ok = false;
+            for _attempt in 0..3 {
+                let Some(mut conn) = self.redis_connection() else {
+                    break;
+                };
+                let Some(ver) = self.read_key_version(key, extra_prefixes).await else {
+                    break;
+                };
+                let mut del_keys = Vec::with_capacity(3);
+                del_keys.push(ver.rkey.clone());
+                if !del_keys.contains(&raw_rkey) {
+                    del_keys.push(raw_rkey.clone());
+                }
+                if !del_keys.contains(&local_rkey) {
+                    del_keys.push(local_rkey.clone());
+                }
+                let epoch_keys = &ver.version_keys[1..];
+                let expected_epochs = &ver.expected_versions[1..];
+                let num_del = del_keys.len();
+                let inv_res: Option<i64> = self
+                    .redis_op(async {
+                        let mut inv = script.key(&gen_key);
+                        for dk in &del_keys {
+                            inv.key(dk);
+                        }
+                        for ek in epoch_keys {
+                            inv.key(ek);
+                        }
+                        inv.arg(KEY_GEN_TTL_MS).arg(num_del);
+                        for ee in expected_epochs {
+                            inv.arg(ee);
+                        }
+                        inv.invoke_async(&mut conn).await
+                    })
+                    .await;
+                match inv_res {
+                    Some(g) if g >= 0 => {
+                        ok = true;
+                        break;
                     }
-                    inv.arg(KEY_GEN_TTL_MS).invoke_async(&mut conn).await
-                })
-                .await;
-            inv_res.is_some()
-        } else {
-            false
+                    Some(_) => continue,
+                    None => break,
+                }
+            }
+            ok
         };
         // Second L1 eviction after L2 DEL closes the L2->L1 backfill race during the Redis DEL await.
         self.delete_l1(key);
@@ -2585,6 +2637,72 @@ mod tests {
         assert!(
             cache
                 .get::<String>(key2, &["apikey:", "apikey:auth:"], Duration::from_secs(30))
+                .await
+                .is_none()
+        );
+
+        // 3. Stale-epoch invalidate Lua aborts (-1) and preserves current-epoch Redis entry;
+        // invalidate_key_checked refreshes epochs via read_key_version so stale local epochs cannot miss current entry.
+        let key3 = "apikey:auth:gen_race_3";
+        let stale_ver3 = cache
+            .read_key_version(key3, &["apikey:", "apikey:auth:"])
+            .await
+            .expect("stale_ver3");
+        let (_rm3, bump_ok3) = cache
+            .invalidate_prefixes_async_checked(&["apikey:".to_string()], Some("bump_for_key3"))
+            .await;
+        assert!(bump_ok3);
+        let cur_ver3 = cache
+            .read_key_version(key3, &["apikey:", "apikey:auth:"])
+            .await
+            .expect("cur_ver3");
+        let ep3 = cache.invalidate_epoch();
+        let wrote3 = cache
+            .set_checked_if_epoch_and_gen(
+                key3,
+                &"fresh-epoch-value".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["apikey:", "apikey:auth:"],
+                ep3,
+                Some(&cur_ver3),
+            )
+            .await;
+        assert_eq!(wrote3, CheckedSetOutcome::Written);
+
+        // Attempt INVALIDATE_KEY_WITH_GEN_LUA with stale expected epochs -> must return -1 and preserve cur_ver3.rkey.
+        let mut raw_conn = cache.redis_connection().expect("redis conn");
+        let script = invalidate_key_with_gen_script();
+        let mut inv = script.key(&cache.gen_redis_key(key3));
+        inv.key(&cur_ver3.rkey);
+        for ek in &stale_ver3.version_keys[1..] {
+            inv.key(ek);
+        }
+        inv.arg(KEY_GEN_TTL_MS).arg(1usize);
+        for ee in &stale_ver3.expected_versions[1..] {
+            inv.arg(ee);
+        }
+        let lua_res: i64 = inv.invoke_async(&mut raw_conn).await.expect("lua eval");
+        assert_eq!(lua_res, -1, "stale-epoch invalidate must abort with -1");
+        assert_eq!(
+            cache
+                .get::<String>(key3, &["apikey:", "apikey:auth:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("fresh-epoch-value"),
+            "current-epoch entry must remain intact after aborted stale-epoch invalidate"
+        );
+
+        // Even if local cache.epochs lags behind Redis (epoch=0), invalidate_key_checked refreshes via read_key_version and deletes current-epoch key.
+        cache.epochs.clear();
+        assert!(
+            cache
+                .invalidate_key_checked(key3, &["apikey:", "apikey:auth:"])
+                .await
+        );
+        assert!(
+            cache
+                .get::<String>(key3, &["apikey:", "apikey:auth:"], Duration::from_secs(30))
                 .await
                 .is_none()
         );

@@ -43,9 +43,16 @@ return 0
 const KEY_GEN_TTL_MS = 3_600_000
 
 const INVALIDATE_KEY_WITH_GEN_LUA = `
+local numDel = tonumber(ARGV[2]) or 0
+for i = 1, (#KEYS - 1 - numDel) do
+  local cur = redis.call('GET', KEYS[1 + numDel + i]) or '0'
+  if cur ~= ARGV[2 + i] then
+    return -1
+  end
+end
 local g = redis.call('INCR', KEYS[1])
 redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]))
-for i = 2, #KEYS do
+for i = 2, 1 + numDel do
   if KEYS[i] ~= '' then
     redis.call('DEL', KEYS[i])
   end
@@ -340,6 +347,7 @@ export class MultiTierCacheClient {
     this.invalidationListeners = new Set()
     this._epochs = new Map() // prefix -> { epoch: number, syncedAt: number }
     this._epochSyncTtlMs = EPOCH_SYNC_TTL_MS
+    this._invalidationEpoch = 0
     this._localLocks = new Map() // fullKey -> { token: string, expiresAt: number }
     this._luaShaCache = new Map() // script -> sha1 hex
     this._redisReconnectTimer = null
@@ -465,6 +473,7 @@ export class MultiTierCacheClient {
   }
 
   _invalidateAllLocalAfterReconnect(reason) {
+    this._invalidationEpoch += 1
     this.l1.clear()
     for (const entry of this.inflight.values()) entry.invalidated = true
     this.inflight.clear()
@@ -801,6 +810,7 @@ export class MultiTierCacheClient {
       for (const k of allKeys) this.l1.delete(k)
       for (const p of allPrefixes) this.l1.deleteByPrefix(p)
       this._markInflightInvalidated(allKeys, allPrefixes)
+      this._invalidationEpoch += 1
 
       const now = Date.now()
       if (payload.epochs && typeof payload.epochs === 'object') {
@@ -882,10 +892,9 @@ export class MultiTierCacheClient {
     }
   }
 
-  async _computeEpochTag(key, extraPrefixes = null) {
+  _computeEpochTagLocal(key, extraPrefixes = null) {
     const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
     if (!prefixes.length) return ''
-    await this._syncEpochsFromRedis(prefixes)
     const active = []
     for (const p of prefixes) {
       const ep = this._epochs.get(p)?.epoch || 0
@@ -893,6 +902,13 @@ export class MultiTierCacheClient {
     }
     if (!active.length) return ''
     return crypto.createHash('sha1').update(active.join('|')).digest('hex').slice(0, 10)
+  }
+
+  async _computeEpochTag(key, extraPrefixes = null) {
+    const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
+    if (!prefixes.length) return ''
+    await this._syncEpochsFromRedis(prefixes)
+    return this._computeEpochTagLocal(key, extraPrefixes)
   }
 
   /** Return the current Redis invalidation generation counter for `key` (`'0'` if unset/no-Redis, `null` on error). */
@@ -925,9 +941,11 @@ export class MultiTierCacheClient {
         const n = Number.parseInt(String(raw ?? '0'), 10)
         return String(Number.isFinite(n) && n >= 0 ? n : 0)
       })
+      const fetchedAt = Date.now()
       const active = []
       for (let i = 0; i < prefixes.length; i += 1) {
         const ep = Number.parseInt(expectedVersions[i + 1], 10) || 0
+        this._epochs.set(prefixes[i], { epoch: ep, syncedAt: fetchedAt })
         if (ep > 0) active.push(`${prefixes[i]}=${ep}`)
       }
       const tag = active.length ? crypto.createHash('sha1').update(active.join('|')).digest('hex').slice(0, 10) : ''
@@ -1052,12 +1070,18 @@ export class MultiTierCacheClient {
     if (l1Res.hit) return { hit: true, value: l1Res.value, tier: 'l1' }
 
     if (useL2 && this.hasRedis) {
+      const epBefore = this._invalidationEpoch
       let rKey = null
       try {
         rKey = await this.resolveRedisKey(key, prefixes)
-        if (!this.hasRedis) return { hit: false, value: undefined, tier: null }
+        if (!this.hasRedis || this._invalidationEpoch !== epBefore) {
+          return { hit: false, value: undefined, tier: null }
+        }
         const { raw, pttl } = await this._readL2WithPttl(rKey)
         this._recordRedisSuccess()
+        if (this._invalidationEpoch !== epBefore) {
+          return { hit: false, value: undefined, tier: null }
+        }
         if (raw != null) {
           let parsed
           try {
@@ -1327,6 +1351,7 @@ export class MultiTierCacheClient {
       [...cleanKeys, ...cleanBypassSeed],
       bypassAllL2 ? [...cleanPrefixes, 'apikey:'] : cleanPrefixes,
     )
+    this._invalidationEpoch += 1
     this.invalidations += 1
 
     const keyEpochPrefixes =
@@ -1350,30 +1375,53 @@ export class MultiTierCacheClient {
     if (this.hasRedis && cleanKeys.length) {
       for (const k of cleanKeys) {
         try {
-          const targets = preBumpByKey.get(k) || new Set()
-          targets.add(this._redisKey(k))
-          targets.add(await this.resolveRedisKey(k, keyEpochPrefixes))
-          if (keyEpochPrefixes) {
-            // Also delete the default auto-prefix versioned key when writer omitted extraPrefixes.
-            targets.add(await this.resolveRedisKey(k))
-          }
           if (typeof this.redis.eval === 'function') {
-            const genKey = `${this.prefix}gen:${k}`
-            const rKeys = [...targets]
-            const invRes = await this.redis.eval(
-              INVALIDATE_KEY_WITH_GEN_LUA,
-              1 + rKeys.length,
-              genKey,
-              ...rKeys,
-              String(KEY_GEN_TTL_MS),
-            )
-            if (invRes == null) {
-              failedL2Keys.add(k)
+            let keyOk = false
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              const ver = await this.readKeyVersion(k, keyEpochPrefixes)
+              if (!ver) break
+              const targets = new Set(preBumpByKey.get(k) || [])
+              targets.add(ver.rKey)
+              targets.add(this._redisKey(k))
+              if (keyEpochPrefixes) {
+                const defaultTag = this._computeEpochTagLocal(k, null)
+                targets.add(defaultTag ? `${this.prefix}v:${defaultTag}:${k}` : this._redisKey(k))
+              }
+              const rKeys = [...targets]
+              const genKey = ver.versionKeys[0] || `${this.prefix}gen:${k}`
+              const epochKeys = ver.versionKeys.slice(1)
+              const expectedEpochs = ver.expectedVersions.slice(1)
+              const invRes = await this.redis.eval(
+                INVALIDATE_KEY_WITH_GEN_LUA,
+                1 + rKeys.length + epochKeys.length,
+                genKey,
+                ...rKeys,
+                ...epochKeys,
+                String(KEY_GEN_TTL_MS),
+                String(rKeys.length),
+                ...expectedEpochs,
+              )
+              if (invRes == null) {
+                this._recordRedisFailure()
+                break
+              }
+              this._recordRedisSuccess()
+              if (Number(invRes) >= 0) {
+                keyOk = true
+                break
+              }
             }
+            if (!keyOk) failedL2Keys.add(k)
           } else {
+            const targets = new Set(preBumpByKey.get(k) || [])
+            targets.add(this._redisKey(k))
+            targets.add(await this.resolveRedisKey(k, keyEpochPrefixes))
+            if (keyEpochPrefixes) {
+              targets.add(await this.resolveRedisKey(k))
+            }
             await this.redis.del(...targets)
+            this._recordRedisSuccess()
           }
-          this._recordRedisSuccess()
         } catch {
           this._recordRedisFailure()
           failedL2Keys.add(k)
@@ -1384,6 +1432,7 @@ export class MultiTierCacheClient {
     }
 
     // Re-evict L1 after Redis DEL to close the L2->L1 backfill race during DEL await.
+    this._invalidationEpoch += 1
     for (const k of cleanKeys) this.l1.delete(k)
     for (const p of cleanPrefixes) this.l1.deleteByPrefix(p)
     if (effectiveBypassAllL2) this.l1.deleteByPrefix('apikey:')

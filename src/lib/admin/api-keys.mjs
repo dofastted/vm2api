@@ -1794,11 +1794,15 @@ export class ApiKeyStore {
   async _applyUsageBatchToPg(pgPool, entries, nowIsoStr) {
     if (!Array.isArray(entries) || entries.length === 0) return []
     const opRows = []
+    const seenOpIds = new Set()
     if (typeof pgPool?.connect === 'function') {
       for (const entry of entries) {
         if (Array.isArray(entry.ops) && entry.ops.length > 0) {
           for (const op of entry.ops) {
             if (op?.opId) {
+              const opId = String(op.opId)
+              if (seenOpIds.has(opId)) continue
+              seenOpIds.add(opId)
               opRows.push({ keyId: String(entry.keyId), op })
             }
           }
@@ -1844,10 +1848,15 @@ export class ApiKeyStore {
             $11::text[]
           ) AS t(op_id, api_key_id, requests, quota_requests_used, tokens_in, tokens_out, cache_read_tokens, cache_creation_tokens, cost, last_used_at)
         ),
+        dedup_ops AS (
+          SELECT DISTINCT ON (op_id) *
+          FROM input_ops
+          ORDER BY op_id
+        ),
         inserted_ops AS (
           INSERT INTO billing_applied_ops (op_id, api_key_id, applied_at)
           SELECT o.op_id, o.api_key_id, ($1::text)
-          FROM input_ops o
+          FROM dedup_ops o
           ON CONFLICT (op_id) DO NOTHING
           RETURNING op_id
         ),
@@ -1862,7 +1871,7 @@ export class ApiKeyStore {
             SUM(o.cache_creation_tokens)::bigint AS cache_creation_tokens,
             SUM(o.cost)::double precision AS cost,
             MAX(o.last_used_at) AS last_used_at
-          FROM input_ops o
+          FROM dedup_ops o
           INNER JOIN inserted_ops i ON i.op_id = o.op_id
           GROUP BY o.api_key_id
         )

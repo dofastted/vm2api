@@ -180,7 +180,9 @@ export class ApiKeyCache {
   /** Fast synchronous L1 lookup for hot-path auth middleware. */
   getSync(keyHash) {
     if (!keyHash || !this.cache?.enabled) return { hit: false, value: null }
-    const key = `${PREFIX}${keyHash}`
+    const hash = String(keyHash)
+    if (this.isL2Bypassed(hash)) return { hit: false, value: null }
+    const key = `${PREFIX}${hash}`
     const res = this.cache.getL1(key)
     if (res.hit) {
       const unpacked = this._unwrap(res.value)
@@ -188,12 +190,12 @@ export class ApiKeyCache {
       this.cache.l1?.delete(key)
       return { hit: false, value: null }
     }
-    const neg = this.negCache.get(String(keyHash))
+    const neg = this.negCache.get(hash)
     if (neg.hit) return { hit: true, value: null }
     return { hit: false, value: null }
   }
 
-  /** Populate L1 (+ async L2 fire-and-forget for positive entries only; negative stays L1-only). */
+  /** Populate L1 only (guarded L2 writes go through get()). */
   putSync(keyHash, record) {
     if (!keyHash || !this.cache?.enabled) return
     const hash = String(keyHash)
@@ -207,14 +209,6 @@ export class ApiKeyCache {
     this.negCache.delete(hash)
     const wrapped = this._wrap(record)
     this.cache.setL1(key, wrapped, this.l1TtlMs, 0, true)
-    this.cache
-      .set(key, wrapped, {
-        ttlMs: this.l2TtlMs,
-        l1TtlMs: this.l1TtlMs,
-        jitter: true,
-        prefixes: [DOMAIN_PREFIX, PREFIX],
-      })
-      .catch(() => {})
   }
 
   /**
@@ -228,20 +222,22 @@ export class ApiKeyCache {
       return typeof loader === 'function' ? loader() : null
     }
 
-    // 1. Positive L1
     const key = `${PREFIX}${hash}`
-    const l1Res = this.cache.getL1(key)
-    if (l1Res.hit) {
-      const unpacked = this._unwrap(l1Res.value)
-      if (unpacked.valid) return unpacked.value
-      this.cache.l1?.delete(key)
+    const bypassL2 = this.isL2Bypassed(hash)
+
+    // 1 & 2. Positive and negative L1 (skipped while L2 bypass / fail-closed window is active)
+    if (!bypassL2) {
+      const l1Res = this.cache.getL1(key)
+      if (l1Res.hit) {
+        const unpacked = this._unwrap(l1Res.value)
+        if (unpacked.valid) return unpacked.value
+        this.cache.l1?.delete(key)
+      }
+
+      if (this.negCache.get(hash).hit) return null
     }
 
-    // 2. Negative L1 (bounded, never hits Redis)
-    if (this.negCache.get(hash).hit) return null
-
     // 3. Redis L2 (skipped while L2 bypass marker is active after a failed DEL)
-    const bypassL2 = this.isL2Bypassed(hash)
     if (this.cache.hasRedis && !bypassL2) {
       const l2Res = await this.cache.get(key, {
         useL2: true,

@@ -1960,22 +1960,17 @@ impl GatewayAuthStore {
                     let _ = tx.commit().await;
                     return Ok(None);
                 };
-                let handed_off_ids: Vec<String> = self
+                let pending_op_ids: Vec<String> = self
                     .pending_overlay
                     .get(rec.id.as_str())
-                    .map(|map| {
-                        map.iter()
-                            .filter(|(_, entry)| entry.handed_off)
-                            .map(|(op_id, _)| op_id.clone())
-                            .collect()
-                    })
+                    .map(|map| map.keys().cloned().collect())
                     .unwrap_or_default();
-                let applied_op_ids: Vec<String> = if handed_off_ids.is_empty() {
+                let applied_op_ids: Vec<String> = if pending_op_ids.is_empty() {
                     Vec::new()
                 } else {
                     tx.query(
                         "SELECT op_id FROM billing_applied_ops WHERE op_id = ANY($1::text[])",
-                        &[&handed_off_ids],
+                        &[&pending_op_ids],
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?
@@ -3194,28 +3189,10 @@ impl AuthStore for GatewayAuthStore {
         }
 
         // All lock-free attempts raced with concurrent overlay retirement or cache invalidation:
-        // serialize against `retire_local_overlay_ops` and read authoritative PG baseline.
-        if self.has_handed_off_ops_for_hash(&hash) {
-            return self
-                .authenticate_with_mvcc_reconcile(&hash, &cache_key, now_ms)
-                .await;
-        }
-        let _r = self.quota_consistency_lock.read().await;
-        if self.has_handed_off_ops_for_hash(&hash) {
-            drop(_r);
-            return self
-                .authenticate_with_mvcc_reconcile(&hash, &cache_key, now_ms)
-                .await;
-        }
-        let Some(rec) = self.load_key_by_hash_from_db(&hash).await? else {
-            self.cache.set_neg_cached(hash, self.neg_ttl);
-            return Ok(None);
-        };
-        self.cache.delete_neg_cached(&hash);
-        let effective = self.apply_overlay_to_record(rec, now_ms);
-        self.key_snapshots
-            .insert(effective.id.to_string(), effective.clone());
-        Ok(Some(effective))
+        // reconcile against an authoritative REPEATABLE READ PG snapshot with pending_overlay op_ids.
+        return self
+            .authenticate_with_mvcc_reconcile(&hash, &cache_key, now_ms)
+            .await;
     }
 
     async fn acquire_concurrency(

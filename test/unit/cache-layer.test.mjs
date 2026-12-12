@@ -242,7 +242,7 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         return 0
       }
       // Leader lock renew
-      if (script.includes("redis.call('PEXPIRE', KEYS[1]")) {
+      if (script.includes("redis.call('PEXPIRE', KEYS[1]") && !script.includes("redis.call('INCR', KEYS[1])")) {
         const cur = await this.get(keys[0])
         if (cur === String(args[0])) {
           await this.pexpire(keys[0], Number(args[1]))
@@ -250,11 +250,17 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         }
         return 0
       }
-      // Atomic per-key generation bump + DEL
+      // Atomic per-key generation bump + DEL with prefix-epoch verification
       if (script.includes("redis.call('INCR', KEYS[1])") && script.includes("redis.call('DEL', KEYS[i])")) {
+        const numDel = Number(args[1]) || 0
+        const numEpoch = Math.max(0, keys.length - 1 - numDel)
+        for (let i = 1; i <= numEpoch; i += 1) {
+          const cur = (await this.get(keys[1 + numDel + i - 1])) ?? '0'
+          if (String(cur) !== String(args[2 + i - 1])) return -1
+        }
         const g = await this.incr(keys[0])
         await this.pexpire(keys[0], Number(args[0]))
-        for (let i = 1; i < keys.length; i += 1) {
+        for (let i = 1; i <= numDel; i += 1) {
           if (keys[i]) await this.del(keys[i])
         }
         return g
@@ -2044,6 +2050,104 @@ test('ApiKeyCache honors remote bypass_l2_keys / bypass_all_l2 and SET_IF_GEN_LU
       stale: false,
     }))
     assert.equal(freshAfterRace.stale, false, 'stale backfill after concurrent invalidation must never stick in L2')
+
+    // 4. In-flight MultiTierCacheClient.get beaten by remote bypass_l2_keys/bypass_all_l2 must neither backfill L1 nor hit
+    const raceKey = 'apikey:auth:hash_inflight_bypass'
+    const raceVer = await clientA.readKeyVersion(raceKey, ['apikey:', 'apikey:auth:'])
+    await clientA.set(
+      raceKey,
+      { v: 1, status: 'active' },
+      { prefixes: ['apikey:', 'apikey:auth:'], expectedVersion: raceVer },
+    )
+    clientB.l1.clear()
+    const origReadL2 = clientB._readL2WithPttl.bind(clientB)
+    let releaseReadL2
+    const readInflight = new Promise((resolve) => {
+      releaseReadL2 = resolve
+    })
+    clientB._readL2WithPttl = async (rKey) => {
+      const res = await origReadL2(rKey)
+      await readInflight
+      return res
+    }
+    const pendingGet = clientB.get(raceKey, { useL2: true, prefixes: ['apikey:', 'apikey:auth:'] })
+    await new Promise((r) => setImmediate(r))
+    clientB._handleRemoteInvalidation(
+      JSON.stringify({
+        origin: clientA.instanceId,
+        keys: [raceKey],
+        prefixes: [],
+        bypass_l2_keys: [raceKey],
+      }),
+    )
+    releaseReadL2()
+    const inflightRes = await pendingGet
+    assert.equal(inflightRes.hit, false, 'in-flight L2 read beaten by invalidation must miss')
+    assert.equal(clientB.l1.get(raceKey).hit, false, 'in-flight L2 read beaten by invalidation must not poison L1')
+    clientB._readL2WithPttl = origReadL2
+
+    // While bypassed, ApiKeyCache must skip L1 positive/negative entries in both getSync() and get()
+    akB.markL2Stale('hash_l1_byp')
+    clientB.l1.set('apikey:auth:hash_l1_byp', { __v: akB._wrap({ id: 'old' }).__v, data: { id: 'old' } }, 30_000)
+    // Put directly via _wrap into L1 to test valid-version L1 entry under active bypass
+    clientB.l1.set('apikey:auth:hash_l1_byp', akB._wrap({ id: 'old_valid' }), 30_000)
+    assert.equal(akB.getSync('hash_l1_byp').hit, false, 'getSync must fail closed when key L2 is bypassed')
+    const bypassedGet = await akB.get('hash_l1_byp', async () => ({ id: 'fresh_db' }))
+    assert.equal(bypassedGet.id, 'fresh_db', 'get must ignore L1 while bypass is active')
+
+    // 5. Stale-epoch invalidate Lua returns -1 without deleting newer-epoch entry; invalidate() retries live epoch
+    const epochKey = 'apikey:auth:hash_epoch_guard'
+    await akA.get('hash_epoch_guard', async () => ({ id: 'ke1', status: 'active' }))
+    const staleVer = await clientA.readKeyVersion(epochKey, ['apikey:', 'apikey:auth:'])
+    // Advance prefix epoch via clientA prefix invalidation, then populate newer-epoch value
+    await clientA.invalidate({ prefixes: ['apikey:'], broadcast: false })
+    clientB.l1.clear()
+    await akB.get('hash_epoch_guard', async () => ({ id: 'ke1', status: 'updated_v2' }))
+    const curVer = await clientB.readKeyVersion(epochKey, ['apikey:', 'apikey:auth:'])
+    const staleEvalRes = await sharedRedis.eval(
+      await (async () => {
+        // Call with stale expected epoch -> Lua must return -1 and preserve curVer.rKey
+        return `
+local numDel = tonumber(ARGV[2]) or 0
+for i = 1, (#KEYS - 1 - numDel) do
+  local cur = redis.call('GET', KEYS[1 + numDel + i]) or '0'
+  if cur ~= ARGV[2 + i] then
+    return -1
+  end
+end
+local g = redis.call('INCR', KEYS[1])
+redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]))
+for i = 2, 1 + numDel do
+  if KEYS[i] ~= '' then
+    redis.call('DEL', KEYS[i])
+  end
+end
+return g
+`
+      })(),
+      1 + 1 + staleVer.versionKeys.slice(1).length,
+      staleVer.versionKeys[0],
+      curVer.rKey,
+      ...staleVer.versionKeys.slice(1),
+      '3600000',
+      '1',
+      ...staleVer.expectedVersions.slice(1),
+    )
+    assert.equal(staleEvalRes, -1, 'stale-epoch invalidate Lua must abort with -1')
+    assert.ok(await sharedRedis.get(curVer.rKey), 'current-epoch Redis entry must survive stale-epoch invalidate')
+
+    // 6. putSync must populate L1 only and never issue unguarded L2 Redis SET
+    const rSetBefore = sharedRedis.set
+    let unguardedL2Writes = 0
+    sharedRedis.set = async (...args) => {
+      if (String(args[0]).includes('hash_putsync_l1_only')) unguardedL2Writes += 1
+      return rSetBefore.apply(sharedRedis, args)
+    }
+    akA.putSync('hash_putsync_l1_only', { id: 'kps1', status: 'active' })
+    await new Promise((r) => setImmediate(r))
+    sharedRedis.set = rSetBefore
+    assert.equal(akA.getSync('hash_putsync_l1_only').hit, true)
+    assert.equal(unguardedL2Writes, 0, 'putSync must not perform unguarded fire-and-forget L2 writes')
   } finally {
     await clientA.close()
     await clientB.close()
