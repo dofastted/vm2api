@@ -860,6 +860,7 @@ export class AccountQuota {
   }
 
   _writeSessionWindow(acc, { defer = false } = {}) {
+    this.onWindowUpdate?.(acc)
     const asyncMode = defer && this._useAsyncQuotaWriteBehind()
     if (!asyncMode && (!this.runtimeRepo?.updateWindow || !acc)) return
     if (!acc) return

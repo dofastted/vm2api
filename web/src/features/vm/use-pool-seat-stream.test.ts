@@ -1,6 +1,7 @@
 import type { PoolProxySnapshot, PoolSeatSnapshot, Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
+  mergeQuotaVm,
   mergePoolQueue,
   mergeProxyVm,
   mergeSeatVm,
@@ -9,6 +10,22 @@ import {
 } from './use-pool-seat-stream'
 
 describe('seat stream frames', () => {
+  it('updates only the reported VM and replaces the Codex window used by the meter', () => {
+    const vm = {
+      id: 'a',
+      codex_usage: { windows: [{ id: '5h', used_percent: 80 }] },
+    } as Vm
+    const delta = {
+      utilization_5h: 0,
+      windows: [{ id: '5h', used_percent: 0 }],
+    }
+    expect(mergeQuotaVm(vm, { b: delta })).toBe(vm)
+    const updated = mergeQuotaVm(vm, { a: delta })
+    expect(updated.codex_usage?.windows?.[0].used_percent).toBe(0)
+    expect(updated.codex_usage?.quota?.utilization_5h).toBe(0)
+    expect(vm.codex_usage?.windows?.[0].used_percent).toBe(80)
+  })
+
   it('recognizes the caches the seat stream writes', () => {
     expect(isLiveSeatQueryKey(['panel', 'vms'])).toBe(true)
     expect(isLiveSeatQueryKey(['panel', 'dashboard'])).toBe(true)
