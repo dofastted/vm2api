@@ -4838,9 +4838,12 @@ impl SchedulerEngine {
     /// - Shared `AtomicBool` claim guard so at most ONE pool can claim the request.
     /// - `<10ms` event-driven `CooldownWakeupHeap` wakeup when any node's 429/529/quota cooldown expires.
     ///
-    /// Slot-switch tickets (R5) first take the pool's switch lane (`sticky_max_waiting`, wait up
-    /// to `sticky_wait_timeout_ms`); when that lane is full they fall back to the regular
-    /// `queue_max` lane with the regular wait, so a switch is never rejected earlier than before.
+    /// Slot-switch tickets (R5) first take the pool's switch lane (capped by `sticky_max_waiting`);
+    /// when that lane is full they fall back to the regular `queue_max` lane, so a switch is never
+    /// rejected earlier than before. Either way a switch ticket waits the regular `plan.wait_ms`:
+    /// it is looking for any servable node, not waiting for its old one, so the sticky wait
+    /// (`sticky_wait_timeout_ms`) does not apply and it never hangs longer than a regular queue
+    /// ticket would (decision 4).
     async fn wait_joint_pool_queues(
         &self,
         plans: &[WaitablePoolPlan],
@@ -4859,16 +4862,16 @@ impl SchedulerEngine {
 
         for (plan_idx, plan) in plans.iter().enumerate() {
             let queue = self.pool_queues.get_or_create(&plan.pool.id);
-            let (counted_in, wait_ms) = if is_slot_switch
+            let counted_in = if is_slot_switch
                 && queue.try_acquire_switch_depth_slot(plan.pool.sticky_max_waiting)
             {
-                (DepthCounter::SwitchLane, plan.pool.sticky_wait_timeout_ms)
+                DepthCounter::SwitchLane
             } else if queue.try_acquire_depth_slot(plan.pool.queue_max) {
-                (DepthCounter::Queue, plan.wait_ms)
+                DepthCounter::Queue
             } else {
                 continue;
             };
-            max_wait_ms = max_wait_ms.max(wait_ms);
+            max_wait_ms = max_wait_ms.max(plan.wait_ms);
             let priority =
                 if plan.continuing_node.is_some() || !queued_req.continuing_node_keys.is_empty() {
                     TicketPriority::Continuing

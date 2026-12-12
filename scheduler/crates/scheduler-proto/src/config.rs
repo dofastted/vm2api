@@ -636,10 +636,12 @@ pub struct PoolConfig {
     /// SessionGate overflow) becomes dispatchable. `0` is treated as 1ms.
     #[serde(default = "default_slot_switch_enqueue_buffer_ms")]
     pub slot_switch_enqueue_buffer_ms: u64,
-    /// Slot-switch queue lane depth (StickyWait); overflow falls back to `queue_max`.
+    /// Slot-switch queue lane depth; overflow falls back to `queue_max`. A ticket in this lane
+    /// waits the regular queue wait, like any other queue ticket.
     #[serde(default = "default_sticky_max_waiting")]
     pub sticky_max_waiting: u32,
-    /// Slot-switch queue lane wait timeout (StickyWait).
+    /// Reserved for the §5 StickyWait on a busy L1 node; currently read by nothing. Slot-switch
+    /// tickets do NOT use it: they wait the regular queue wait (decision 4).
     #[serde(default = "default_sticky_wait_timeout_ms")]
     pub sticky_wait_timeout_ms: u64,
     /// R7: leave a live L1 stick when its node's quality EWMA crosses a threshold.

@@ -184,7 +184,8 @@ pub enum BanRecoveryState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueKind {
-    /// Slot-switch sub-queue (R4/R5: `sticky_max_waiting` / `sticky_wait_timeout_ms`).
+    /// Slot-switch sub-queue (R4/R5: capped by `sticky_max_waiting`, waits as long as a regular
+    /// queue ticket).
     Switch,
     /// Recovery wait: no seat to wait for, only a restriction about to end (#3755).
     Recovery,

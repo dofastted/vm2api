@@ -1671,7 +1671,7 @@ fn build_single_seat_engine() -> Arc<SchedulerEngine> {
 }
 
 #[tokio::test]
-async fn switch_queue_lane_uses_sticky_wait_limits_and_overflows_to_capacity_queue() {
+async fn switch_queue_lane_caps_at_sticky_max_waiting_and_overflows_to_capacity_queue() {
     let engine = build_single_seat_engine();
     let acquire_on = |engine: Arc<SchedulerEngine>, sid: &'static str| async move {
         engine
@@ -1725,7 +1725,7 @@ async fn switch_queue_lane_uses_sticky_wait_limits_and_overflows_to_capacity_que
         .expect("queue depths reached");
     };
 
-    // a: switch lane (sticky_max_waiting = 1, waits up to 5s).
+    // a: switch lane (sticky_max_waiting = 1).
     let ha = tokio::spawn(switch_429(
         Arc::clone(&engine),
         leases[0].lease_id.clone(),
@@ -1750,20 +1750,7 @@ async fn switch_queue_lane_uses_sticky_wait_limits_and_overflows_to_capacity_que
     .unwrap_err();
     assert_eq!(err_d.code(), ErrorCode::PoolQueueFull);
 
-    // c times out on the regular wait (not rejected as queue-full) ...
-    let err_c = hc.await.unwrap().unwrap_err();
-    assert_eq!(err_c.code(), ErrorCode::PoolExhausted);
-    assert!(t_c.elapsed() >= Duration::from_millis(300));
-    // ... while a, in the switch lane, is still waiting past the regular 300ms wait.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        !ha.is_finished(),
-        "switch lane waits sticky_wait_timeout_ms"
-    );
-    assert_eq!(engine.pool_switch_queue_depth("pool_1"), 1);
-    assert_eq!(engine.pool_queue_depth("pool_1"), 0);
-
-    // Releasing vm2 hands its seat to the waiting switch ticket.
+    // Releasing vm2 hands its seat to the first ticket in line: a, in the switch lane.
     release_ok_lease(&engine, leases[1].lease_id.clone());
     let a = tokio::time::timeout(Duration::from_secs(2), ha)
         .await
@@ -1776,8 +1763,88 @@ async fn switch_queue_lane_uses_sticky_wait_limits_and_overflows_to_capacity_que
         Some(SlotSwitchCause::RateLimited)
     );
     assert_eq!(engine.pool_switch_queue_depth("pool_1"), 0);
+
+    // c times out on the regular wait (not rejected as queue-full).
+    let err_c = hc.await.unwrap().unwrap_err();
+    assert_eq!(err_c.code(), ErrorCode::PoolExhausted);
+    assert!(t_c.elapsed() >= Duration::from_millis(300));
+    assert_eq!(engine.pool_switch_queue_depth("pool_1"), 0);
     assert_eq!(engine.pool_queue_depth("pool_1"), 0);
     release_ok_lease(&engine, a.lease_id);
+    assert_eq!(engine.health().active_leases, 0);
+}
+
+/// Decision 4: a switch ticket is looking for any servable node, not waiting for its old one,
+/// so in the switch lane it waits the regular queue wait (`queue_wait_ms` here), never the
+/// pool's `sticky_wait_timeout_ms`.
+#[tokio::test]
+async fn switch_lane_wait_never_exceeds_regular_queue_wait() {
+    // queue_wait_ms = 300, sticky_wait_timeout_ms = 5_000, sticky_max_waiting = 1.
+    let engine = build_single_seat_engine();
+    let mut leases = Vec::new();
+    for sid in ["sess-w-a", "sess-w-b", "sess-w-c", "sess-w-d"] {
+        leases.push(
+            engine
+                .acquire(make_req(
+                    &format!("req_{sid}"),
+                    "pool_1",
+                    ModelFamily::Claude,
+                    sid,
+                ))
+                .await
+                .unwrap(),
+        );
+    }
+    let mut next = make_req("req_sess-w-a", "pool_1", ModelFamily::Claude, "sess-w-a");
+    next.attempt_no = 2;
+    let t0 = std::time::Instant::now();
+    let hs = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let lease = leases[0].lease_id.clone();
+        async move {
+            engine
+                .switch(SwitchRequest {
+                    release_lease_id: lease,
+                    failure: FailureReport {
+                        http_status: 429,
+                        error_class: ErrorClass::RateLimit429,
+                        retry_after_sec: Some(60),
+                        ..Default::default()
+                    },
+                    next_attempt: next,
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.pool_switch_queue_depth("pool_1") != 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the switch ticket enters the switch lane");
+    assert_eq!(engine.pool_queue_depth("pool_1"), 0);
+
+    // No seat frees up: the switch ticket gives up after the regular wait, well before 5s.
+    let res = tokio::time::timeout(Duration::from_secs(2), hs)
+        .await
+        .expect("a switch-lane ticket must not wait sticky_wait_timeout_ms")
+        .unwrap();
+    let elapsed = t0.elapsed();
+    match res {
+        Err(ScheduleError::PoolExhausted { explain, .. }) => {
+            assert_eq!(explain.queue_kind, Some(QueueKind::Switch))
+        }
+        other => panic!("expected PoolExhausted from the switch lane, got {other:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "still waits the regular queue wait, got {elapsed:?}"
+    );
+    assert_eq!(engine.pool_switch_queue_depth("pool_1"), 0);
+    for l in &leases[1..] {
+        release_ok_lease(&engine, l.lease_id.clone());
+    }
     assert_eq!(engine.health().active_leases, 0);
 }
 
