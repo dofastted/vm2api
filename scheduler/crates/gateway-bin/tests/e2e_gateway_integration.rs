@@ -13388,4 +13388,73 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
         srv1.abort();
         srv2.abort();
     }
+
+    // --- Case 9: Mixed / conflicting / nested-details / standalone-modelUsage 503 envelopes must NEVER replay onto slot 2 ---
+    for (label, body) in [
+        (
+            "nested_error_details_usage",
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "overloaded_error",
+                    "code": "overloaded",
+                    "message": "busy",
+                    "details": { "modelUsage": { "claude-sonnet-4-6": { "inputTokens": 42 } }, "total_cost_usd": 0.01 }
+                }
+            }),
+        ),
+        (
+            "conflicting_type_and_unknown_code",
+            json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "code": "upstream_error", "message": "failed" }
+            }),
+        ),
+        (
+            "standalone_model_usage_only",
+            json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "code": "overloaded", "message": "busy" },
+                "modelUsage": { "claude-sonnet-4-6": { "inputTokens": 120, "outputTokens": 45 } }
+            }),
+        ),
+        (
+            "generic_service_unavailable",
+            json!({
+                "type": "error",
+                "error": { "code": "service_unavailable", "message": "unavailable" }
+            }),
+        ),
+    ] {
+        let tmp = TempDir::new(label);
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let s1 = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::new(AtomicUsize::new(0));
+        let srv1 = spawn_json_slot(
+            sock1.clone(),
+            Arc::clone(&s1),
+            StatusCode::SERVICE_UNAVAILABLE,
+            body,
+        )
+        .await;
+        let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&s2)).await;
+        let (app, engine) = build_agent_app(tmp.path.clone(), sock1, sock2, json!({})).await;
+        let resp = app
+            .oneshot(
+                Request::post("/v1/agent/sessions")
+                    .header("x-api-key", "sk-agent-r3-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hi","stream":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{label}");
+        assert_eq!(s1.load(Ordering::SeqCst), 1, "{label}");
+        assert_eq!(s2.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(engine.health().active_leases, 0, "{label}");
+        srv1.abort();
+        srv2.abort();
+    }
 }

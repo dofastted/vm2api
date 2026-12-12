@@ -1205,8 +1205,24 @@ impl AgentSessionClient {
     }
 }
 
+fn is_known_crag_license_code(s: &str) -> bool {
+    matches!(
+        s,
+        "license_required"
+            | "license_expired"
+            | "license_not_yet_valid"
+            | "license_invalid"
+            | "license_binding_mismatch"
+            | "license_unconfigured"
+            | "license_crag_host_over_quota"
+            | "license_crag_host_usage_unverified"
+            | "license_crag_kvm_sync_failed"
+            | "license_crag_slot_sync_failed"
+    )
+}
+
 /// Extract CRAG license rejection code across all supported wire formats
-/// (aligned with `extractCragLicenseCode` in `src/lib/core/errors.mjs`).
+/// (aligned 1:1 with `CRAG_LICENSE_CODE_RE` & `extractCragLicenseCode` in `src/lib/core/errors.mjs`).
 pub fn extract_crag_license_code(body: &Value) -> Option<CompactString> {
     let candidates = [
         body.get("error")
@@ -1219,11 +1235,7 @@ pub fn extract_crag_license_code(body: &Value) -> Option<CompactString> {
     ];
     for c in candidates.into_iter().flatten() {
         let trimmed = c.trim();
-        if !trimmed.is_empty()
-            && trimmed
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("license_"))
-        {
+        if is_known_crag_license_code(trimmed) {
             return Some(CompactString::from(trimmed));
         }
     }
@@ -1283,9 +1295,23 @@ fn is_strict_pre_execution_error_envelope(status: u16, val: &Value) -> bool {
     if !err_obj.keys().all(|k| {
         matches!(
             k.as_str(),
-            "type" | "code" | "message" | "param" | "details" | "retry_after"
+            "type" | "code" | "message" | "param" | "retry_after"
         )
     }) {
+        return false;
+    }
+    for k in ["type", "code", "message", "param"] {
+        if err_obj
+            .get(k)
+            .is_some_and(|v| !v.is_string() && !v.is_null())
+        {
+            return false;
+        }
+    }
+    if err_obj
+        .get("retry_after")
+        .is_some_and(|v| !v.is_number() && !v.is_string() && !v.is_null())
+    {
         return false;
     }
     let code = err_obj
@@ -1298,6 +1324,9 @@ fn is_strict_pre_execution_error_envelope(status: u16, val: &Value) -> bool {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    if code.is_empty() && etype.is_empty() {
+        return false;
+    }
     let msg_lower = err_obj
         .get("message")
         .and_then(Value::as_str)
@@ -1322,8 +1351,8 @@ fn is_strict_pre_execution_error_envelope(status: u16, val: &Value) -> bool {
     {
         return false;
     }
-    match status {
-        429 => {
+    let (code_ok, type_ok) = match status {
+        429 => (
             matches!(
                 code.as_str(),
                 "rate_limited"
@@ -1334,30 +1363,17 @@ fn is_strict_pre_execution_error_envelope(status: u16, val: &Value) -> bool {
                     | "quota_exceeded"
                     | "runtime_queue_full"
                     | "slot_busy"
-            ) || matches!(etype.as_str(), "rate_limit_error" | "overloaded_error")
-        }
-        529 => {
+            ),
+            matches!(etype.as_str(), "rate_limit_error" | "overloaded_error"),
+        ),
+        529 | 503 => (
             matches!(
                 code.as_str(),
-                "overloaded"
-                    | "overloaded_error"
-                    | "runtime_queue_full"
-                    | "slot_busy"
-                    | "service_unavailable"
-            ) || etype == "overloaded_error"
-        }
-        503 => {
-            matches!(
-                code.as_str(),
-                "overloaded"
-                    | "overloaded_error"
-                    | "runtime_queue_full"
-                    | "slot_busy"
-                    | "service_unavailable"
-                    | "temporarily_unavailable"
-            ) || etype == "overloaded_error"
-        }
-        401 | 403 => {
+                "overloaded" | "overloaded_error" | "runtime_queue_full" | "slot_busy"
+            ),
+            etype == "overloaded_error",
+        ),
+        401 | 403 => (
             matches!(
                 code.as_str(),
                 "authentication_error"
@@ -1368,16 +1384,19 @@ fn is_strict_pre_execution_error_envelope(status: u16, val: &Value) -> bool {
                     | "account_disabled"
                     | "account_suspended"
                     | "token_expired"
-            ) || matches!(etype.as_str(), "authentication_error" | "permission_error")
-        }
-        402 => {
+            ),
+            matches!(etype.as_str(), "authentication_error" | "permission_error"),
+        ),
+        402 => (
             matches!(
                 code.as_str(),
                 "billing_error" | "insufficient_quota" | "quota_exceeded" | "payment_required"
-            ) || etype == "billing_error"
-        }
-        _ => false,
-    }
+            ),
+            etype == "billing_error",
+        ),
+        _ => return false,
+    };
+    (code.is_empty() || code_ok) && (etype.is_empty() || type_ok)
 }
 
 fn resolve_effective_session_ids(
@@ -3271,5 +3290,70 @@ mod tests {
         )
         .await;
         assert!(r_explicit_503.pre_execution_rejection);
+
+        // 9. Round-3 tightenings: `error.details`, conflicting `type`+`code`, standalone `modelUsage`
+        //    (without cost or execution_interrupted message), generic `service_unavailable`, and
+        //    non-allowlisted `license_custom_unknown` must all fail closed.
+        let r_details = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "overloaded_error",
+                    "code": "overloaded",
+                    "message": "busy",
+                    "details": { "modelUsage": { "claude-sonnet-4-6": { "inputTokens": 5 } } }
+                }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_details.pre_execution_rejection);
+
+        let r_conflict = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "code": "upstream_error", "message": "failed" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_conflict.pre_execution_rejection);
+
+        let r_model_usage_only = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "code": "overloaded", "message": "busy" },
+                "modelUsage": { "claude-sonnet-4-6": { "inputTokens": 120, "outputTokens": 45 } }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_model_usage_only.pre_execution_rejection);
+
+        let r_service_unavail = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "service_unavailable", "message": "unavailable" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_service_unavail.pre_execution_rejection);
+
+        assert_eq!(
+            extract_crag_license_code(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "license_custom_unknown", "message": "nope" }
+            })),
+            None
+        );
     }
 }
