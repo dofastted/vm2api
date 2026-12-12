@@ -4260,7 +4260,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_flat_tool_wire_mapping() {
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.20");
+    assert_eq!(baseline["crag_version"], "6.0.21");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["flat_1to1"], true);
     assert_eq!(tools["forbid_mcp_ext_prefix"], true);
