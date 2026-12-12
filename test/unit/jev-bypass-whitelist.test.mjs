@@ -1,15 +1,15 @@
-import assert from 'node:assert'
+import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { isJevBypassKey } from '../../src/lib/protocol/jev-intercept.mjs'
+import { isJevBypassApiKeyId } from '../../src/lib/protocol/jev-intercept.mjs'
 
-test('Jev bypass keys work with fingerprints', () => {
-  const config = { bypass_keys: ['f76632c4815a'] } // Example SHA256 first 12 chars
-  const key = 'secret-key-123'
-  // Calculate expected fingerprint: jevKeyFingerprint('secret-key-123')
-  // For this test, I will assume it's 'f76632c4815a' or calculate it dynamically.
+test('JEV bypass matches only the configured authenticated API key record ID', () => {
+  const config = { bypass_api_key_id: 'api-key-selected' }
+  assert.equal(isJevBypassApiKeyId('api-key-selected', config), true)
+  assert.equal(isJevBypassApiKeyId('api-key-other', config), false)
+  assert.equal(isJevBypassApiKeyId('', config), false)
+  assert.equal(isJevBypassApiKeyId(null, config), false)
+})
 
-  // Actually, I should use the real fingerprint function if possible.
-  // I will skip the real fingerprint calculation for now and just use the mock logic to verify bypass works.
-  assert.strictEqual(isJevBypassKey('some-key', { bypass_keys: ['abc'] }), false)
-  // Need the real fingerprint to test positive case.
+test('legacy fingerprint bypass settings are inert', () => {
+  assert.equal(isJevBypassApiKeyId('api-key-selected', { bypass_keys: ['api-key-selected'] }), false)
 })

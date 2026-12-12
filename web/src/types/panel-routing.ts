@@ -313,6 +313,8 @@ export type JevInterceptConfig = {
   account_types: string[]
   account_plan_types: string[]
   account_ids: string[]
+  /** Single server-authenticated API Key record exempt from hard regex, distill, and JEV. */
+  bypass_api_key_id?: string
   account_scope?: JevScopeInventory
   provider: 'jev' | 'laya' | 'modernbert'
   providers?: {

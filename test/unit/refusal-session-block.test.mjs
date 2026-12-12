@@ -1967,6 +1967,28 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "ä¸Šæ
       )
       assert.equal(preDefault.error.body.error.details.retryable, false, `${tc.name} default`)
 
+      if (tc.name === 'upstream_400') {
+        assert.match(recorded.ban.reason, /^upstream_400/)
+        const exemptKeyRequest = await runUnifiedPreDispatch({
+          inbound: body,
+          body,
+          headers: { 'x-session-id': tc.sid },
+          identity,
+          req: { apiKeyRecord: { id: 'jev-bypass-key' } },
+          policy,
+          jev: { ...jev, bypass_api_key_id: 'jev-bypass-key' },
+          repo: guards,
+          devices,
+          sessions,
+          requestId: `req-${tc.name}-selected-key-banned-session`,
+          channel: 'gemini',
+          now: now + 61_000,
+        })
+        assert.equal(exemptKeyRequest.action, 'block')
+        assert.equal(exemptKeyRequest.status, 400)
+        assert.equal(exemptKeyRequest.error.body.error.code, 'refusal_guard')
+      }
+
       for (const [presetId, pattern] of commercialPolicies) {
         const presetPolicy = {
           ...policy,

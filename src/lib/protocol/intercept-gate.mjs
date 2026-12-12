@@ -22,7 +22,6 @@ import {
   isUpstream400Reason,
   isUpstreamSessionBlockReason,
   makeGeminiUpstreamUnsupportedClientError,
-  matchRefusalSession,
   matchStoredRefusal,
   refusalFingerprint,
   refusalGuardError,
@@ -42,7 +41,7 @@ import {
   isJailbreakForceBanHardRule,
   isPolicyBlockMemory,
   isThinkingLeakHardRule,
-  isJevBypassKey,
+  isJevBypassApiKeyId,
   jevDocument,
   jevAccountInScope,
   jevModelDocument,
@@ -1349,6 +1348,7 @@ export async function evaluateProtocolIntercept({
   body = inbound,
   headers,
   identity = refusalAuditIdentity({ inbound, body, headers }),
+  apiKeyId = '',
   official = false,
   classifier = null,
   zeroInject = false,
@@ -1381,12 +1381,6 @@ export async function evaluateProtocolIntercept({
   const isAutoModeClassifier = classifier?.purpose === 'auto_mode_classifier'
   const geminiScope = isGeminiChannelScope({ channel, inbound, body })
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
-
-  const authHeader = headers?.['authorization']
-  const bypassKey = authHeader ? (authHeader.startsWith('Bearer ') ? authHeader.substring(7) : authHeader) : null
-  if (bypassKey && isJevBypassKey(bypassKey, policy?.jev_intercept)) {
-    return pass('jev-bypass', 'bypass')
-  }
 
   const reject = (fields) => block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, ...fields })
   const interceptOpts = { interceptSession, ctx: bodyCtx }
@@ -1542,7 +1536,44 @@ export async function evaluateProtocolIntercept({
     if (!account) outside = 'scope-wait'
     else if (!jevAccountInScope(jev, account)) outside = 'scope'
   }
+  if (!skipMandatory && policy?.enabled && repo && typeof repo.get === 'function') {
+    const scan = getScanPair()
+    let match = matchStoredRefusal({
+      inbound: scan.inbound,
+      body: scan.inbound ?? scan.body,
+      headers,
+      repo,
+      devices: devices?.findBan ? null : devices,
+      similarityEnabled: policy.similarity_enabled,
+      similarity: similarityRatio(policy.similarity),
+      deviceBlockEnabled: policy.device_block_enabled,
+    })
+    // Our own Jev/regex block used to be stored here and then blocked every retry.
+    if (match && match.kind !== 'device' && isPolicyBlockMemory(match.row?.error_message)) match = null
+    if (match) {
+      const error = refusalGuardError(requestId, match, policy)
+      return reject({
+        kind: match.kind,
+        via: 'refusal-guard',
+        final_state:
+          match.kind === 'device' ? 'refusal_device' : match.kind === 'similar' ? 'refusal_similar' : 'refusal_guard',
+        error,
+        errorMessage: error.body?.error?.message,
+        intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: match.kind }),
+        deviceId: match.deviceId,
+        fingerprint: match.fingerprint,
+        banDevice: match.kind !== 'device' && !isThirdPartyClientMessage(match.row?.error_message),
+        reason:
+          match.kind === 'device' ? 'refusal_device' : match.kind === 'similar' ? 'refusal_similar' : 'refusal_guard',
+      })
+    }
+  }
+
   const hardEnabled = !mandatoryOnly && !outside
+  const bypassApiKey = isJevBypassApiKeyId(apiKeyId, jev)
+  if (mandatoryOnly || outside) return pass(outside || 'unchecked')
+  if (bypassApiKey) return pass('jev-bypass')
+
   let scanned = false
   if (hardEnabled) {
     const scan = getScanPair()
@@ -1632,40 +1663,6 @@ export async function evaluateProtocolIntercept({
       }
     }
   }
-
-  if (!skipMandatory && policy?.enabled && repo && typeof repo.get === 'function') {
-    const scan = getScanPair()
-    let match = matchStoredRefusal({
-      inbound: scan.inbound,
-      body: scan.inbound ?? scan.body,
-      headers,
-      repo,
-      devices: devices?.findBan ? null : devices,
-      similarityEnabled: policy.similarity_enabled,
-      similarity: similarityRatio(policy.similarity),
-      deviceBlockEnabled: policy.device_block_enabled,
-    })
-    // Our own Jev/regex block used to be stored here and then blocked every retry.
-    if (match && match.kind !== 'device' && isPolicyBlockMemory(match.row?.error_message)) match = null
-    if (match) {
-      const error = refusalGuardError(requestId, match, policy)
-      return reject({
-        kind: match.kind,
-        via: 'refusal-guard',
-        final_state:
-          match.kind === 'device' ? 'refusal_device' : match.kind === 'similar' ? 'refusal_similar' : 'refusal_guard',
-        error,
-        errorMessage: error.body?.error?.message,
-        intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: match.kind }),
-        deviceId: match.deviceId,
-        fingerprint: match.fingerprint,
-        banDevice: match.kind !== 'device' && !isThirdPartyClientMessage(match.row?.error_message),
-        reason:
-          match.kind === 'device' ? 'refusal_device' : match.kind === 'similar' ? 'refusal_similar' : 'refusal_guard',
-      })
-    }
-  }
-  if (mandatoryOnly || outside) return pass(outside || 'unchecked')
 
   if (jev?.enabled) {
     const scan = getScanPair()

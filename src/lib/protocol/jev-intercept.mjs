@@ -604,6 +604,8 @@ export function defaultJevConfig() {
     fail_open: true,
     dedup_sec: 60,
     max_state_chars: 16000,
+    bypass_api_key_id: '',
+    // Kept only so older stored settings still normalize; fingerprints never grant bypass.
     bypass_keys: [],
     expand_base64: true,
     strip_reminders: true,
@@ -1157,6 +1159,9 @@ export function normalizeJevConfig(raw) {
     expand_base64: raw.expand_base64 !== false,
     strip_reminders: raw.strip_reminders !== false,
     distill_question_removed: raw.distill_question_removed === true,
+    bypass_api_key_id:
+      typeof raw.bypass_api_key_id === 'string' ? raw.bypass_api_key_id.trim().slice(0, 200) : '',
+    // Legacy fingerprints remain inert; this field is intentionally never consulted for auth.
     bypass_keys: Array.isArray(raw.bypass_keys)
       ? raw.bypass_keys.map((k) => String(k || '').trim()).filter(Boolean)
       : [],
@@ -1203,6 +1208,7 @@ export function publicJevConfig(cfg) {
     fail_open: c.fail_open,
     dedup_sec: c.dedup_sec,
     max_state_chars: c.max_state_chars,
+    bypass_api_key_id: c.bypass_api_key_id,
     expand_base64: c.expand_base64,
     strip_reminders: c.strip_reminders,
     defaults: {
@@ -1287,6 +1293,16 @@ export function validateJevPatch(body = {}) {
     if (!Number.isInteger(timeout) || timeout < TIMEOUT_MIN || timeout > TIMEOUT_MAX) {
       problems.push(`timeout_ms 必须是 ${TIMEOUT_MIN}–${TIMEOUT_MAX} 的整数`)
     }
+  }
+  if (Object.hasOwn(body, 'bypass_api_key_id')) {
+    if (typeof body.bypass_api_key_id !== 'string') {
+      problems.push('bypass_api_key_id 必须是字符串')
+    } else if (body.bypass_api_key_id.trim().length > 200) {
+      problems.push('bypass_api_key_id 最长 200 个字符')
+    }
+  }
+  if (Object.hasOwn(body, 'bypass_keys')) {
+    problems.push('bypass_keys 已停用，请使用 bypass_api_key_id')
   }
   if (Object.hasOwn(body, 'patterns')) {
     if (!Array.isArray(body.patterns)) problems.push('patterns 必须是字符串数组')
@@ -1506,8 +1522,11 @@ export function applyJevPatch(settings, body = {}) {
             ? [body.api_key]
             : []
           : current.api_keys,
+    bypass_api_key_id: Object.hasOwn(body, 'bypass_api_key_id')
+      ? body.bypass_api_key_id.trim()
+      : current.bypass_api_key_id,
+    bypass_keys: current.bypass_keys,
     patterns: Object.hasOwn(body, 'patterns') ? body.patterns : current.patterns,
-    bypass_keys: Object.hasOwn(body, 'bypass_keys') ? body.bypass_keys : current.bypass_keys,
     rules: Object.hasOwn(body, 'rules') ? body.rules : current.rules,
     prescreen: Object.hasOwn(body, 'prescreen')
       ? {
@@ -1527,12 +1546,10 @@ export function applyJevPatch(settings, body = {}) {
   return { ok: true, config: publicJevConfig(next) }
 }
 
-export function isJevBypassKey(key, config) {
-  if (!key) return false
-  const c = normalizeJevConfig(config)
-  if (!c.bypass_keys || c.bypass_keys.length === 0) return false
-  const fingerprint = jevKeyFingerprint(key)
-  return c.bypass_keys.includes(fingerprint)
+export function isJevBypassApiKeyId(apiKeyId, config) {
+  if (typeof apiKeyId !== 'string' || !apiKeyId.trim()) return false
+  const configuredId = normalizeJevConfig(config).bypass_api_key_id
+  return Boolean(configuredId && apiKeyId === configuredId)
 }
 
 export function policyBlockError(requestId, opts = {}) {
