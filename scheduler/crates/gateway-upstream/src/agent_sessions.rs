@@ -376,6 +376,10 @@ pub struct AgentSessionNonStreamResponse {
     pub headers: HeaderMap,
     pub body: serde_json::Value,
     pub terminal_usage: Option<AgentSessionTerminalUsage>,
+    /// `true` only when a non-2xx JSON response is an unambiguous pre-execution rejection
+    /// (pure `{ "error": { ... } }` envelope with zero terminal result, events, usage, or
+    /// local `license_*` denial markers).
+    pub pre_execution_rejection: bool,
 }
 
 pub struct AgentSessionStreamResponse {
@@ -1149,37 +1153,78 @@ impl AgentSessionClient {
                     headers,
                     body: body_val,
                     terminal_usage,
+                    pre_execution_rejection: false,
                 },
             ));
         }
 
-        // Upstream non-2xx: preserve parsed JSON error body (e.g. `license_invalid`) or synthesize `invalid_kernel_response`.
-        let error_body = match parsed {
+        // Upstream non-2xx: inspect for any terminal result or execution artifacts so partial or
+        // completed turns are never blindly replayed across slots, and synthesize
+        // `invalid_kernel_response` fail-closed when non-JSON.
+        match parsed {
             Some(mut val) => {
+                let observed_model = extract_observed_model(&val).or(initial_model);
+                let raw_result = find_non_stream_result_event(&val);
+                let terminal_usage = raw_result
+                    .and_then(|r| extract_agent_session_terminal_usage(r, observed_model));
+                let has_execution_artifacts = raw_result.is_some()
+                    || val
+                        .get("events")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                    || val.get("usage").is_some_and(Value::is_object)
+                    || val.get("result").is_some_and(|r| !r.is_null())
+                    || val.get("content").is_some_and(|c| !c.is_null())
+                    || val
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .is_some_and(|m| !m.is_empty());
+                let is_pure_error_envelope = val.as_object().is_some_and(|obj| {
+                    obj.get("error").is_some_and(Value::is_object)
+                        && obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_none_or(|t| t == "error")
+                });
+                let is_local_license_err = val
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.starts_with("license_"));
+                let pre_execution_rejection =
+                    is_pure_error_envelope && !has_execution_artifacts && !is_local_license_err;
                 rewrite_public_agent_session_in_place(&mut val, public_sid);
-                val
+                Ok(AgentSessionDispatchResult::Json(
+                    AgentSessionNonStreamResponse {
+                        status: if status == 0 { 502 } else { status },
+                        headers,
+                        body: val,
+                        terminal_usage,
+                        pre_execution_rejection,
+                    },
+                ))
             }
             None => {
                 let preview = truncate_chars(&String::from_utf8_lossy(&buf), 300);
-                serde_json::json!({
+                let error_body = serde_json::json!({
                     "type": "error",
                     "error": {
                         "type": "api_error",
                         "code": "invalid_kernel_response",
                         "message": preview,
                     }
-                })
+                });
+                Ok(AgentSessionDispatchResult::Json(
+                    AgentSessionNonStreamResponse {
+                        status: if status == 0 { 502 } else { status },
+                        headers,
+                        body: error_body,
+                        terminal_usage: None,
+                        pre_execution_rejection: false,
+                    },
+                ))
             }
-        };
-
-        Ok(AgentSessionDispatchResult::Json(
-            AgentSessionNonStreamResponse {
-                status: if status == 0 { 502 } else { status },
-                headers,
-                body: error_body,
-                terminal_usage: None,
-            },
-        ))
+        }
     }
 }
 
@@ -2862,5 +2907,119 @@ mod tests {
             .expect("post-send reset must fail");
         assert!(!reset_err.pre_send_slot_failure);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn non_stream_non_2xx_classifies_pre_execution_rejections_vs_execution_artifacts() {
+        async fn dispatch_raw_response(
+            status_line: &str,
+            content_type: &str,
+            body_bytes: Vec<u8>,
+        ) -> AgentSessionNonStreamResponse {
+            let sock = temp_uds_socket("non2xx-classify");
+            let listener = UnixListener::bind(&sock.0).expect("bind sock");
+            let hdr = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            let srv = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&body_bytes).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
+            let res = client
+                .dispatch_classified(
+                    &vm,
+                    sample_dispatch_req(
+                        "p-non2xx",
+                        "master",
+                        false,
+                        serde_json::json!({"prompt": "hi", "stream": false}),
+                    ),
+                )
+                .await
+                .expect("non-2xx response should return Json variant");
+            srv.abort();
+            match res {
+                AgentSessionDispatchResult::Json(resp) => resp,
+                AgentSessionDispatchResult::Streaming(_) => panic!("expected Json"),
+            }
+        }
+
+        // 1. 503 with terminal `result` + `usage`: NOT pre_execution_rejection, extracts usage.
+        let r_result = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "result": "tool ran then failed",
+                "model": "claude-sonnet-4-6",
+                "usage": { "input_tokens": 11, "output_tokens": 7 }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_result.pre_execution_rejection);
+        let usage = r_result
+            .terminal_usage
+            .expect("terminal usage extracted on 503 result");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
+
+        // 2. 503 with non-empty `events`: NOT pre_execution_rejection.
+        let r_events = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "error": { "type": "api_error", "code": "overloaded", "message": "partial" },
+                "events": [{ "type": "assistant", "message": { "content": [] } }]
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_events.pre_execution_rejection);
+
+        // 3. 429 pure error envelope: pre_execution_rejection == true, terminal_usage == None.
+        let r_pure_429 = dispatch_raw_response(
+            "429 Too Many Requests",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "rate_limit_error", "code": "rate_limited", "message": "busy" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(r_pure_429.pre_execution_rejection);
+        assert!(r_pure_429.terminal_usage.is_none());
+
+        // 4. 403 `license_invalid` error envelope: NOT pre_execution_rejection.
+        let r_license = dispatch_raw_response(
+            "403 Forbidden",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "authentication_error", "code": "license_invalid", "message": "bad license" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_license.pre_execution_rejection);
+
+        // 5. 503 non-JSON body: NOT pre_execution_rejection (fail-closed).
+        let r_non_json = dispatch_raw_response(
+            "503 Service Unavailable",
+            "text/plain",
+            b"upstream reset mid-body".to_vec(),
+        )
+        .await;
+        assert!(!r_non_json.pre_execution_rejection);
     }
 }

@@ -3438,10 +3438,17 @@ async fn handle_agent_sessions_http_inner(
         {
             Ok(AgentSessionDispatchResult::Json(non_stream)) => {
                 let fail_status = non_stream.status;
-                // Only pre-execution auth/quota/rate-limit/capacity rejections may fail over across
-                // slots; 500/502/504 or responses carrying terminal usage have unknown or committed
-                // turn state on the first slot and must never be replayed.
-                let retryable_err = non_stream.terminal_usage.is_none()
+                let err_code_opt = non_stream
+                    .body
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                // Only unambiguous pre-execution error envelopes on retryable statuses may fail over
+                // across slots; responses carrying terminal usage, execution artifacts, non-JSON
+                // bodies, `license_*` denials, or 500/502/504 must never be replayed.
+                let retryable_err = non_stream.pre_execution_rejection
+                    && non_stream.terminal_usage.is_none()
                     && matches!(fail_status, 401 | 402 | 403 | 429 | 503 | 529);
                 if retryable_err && attempt_idx < max_attempts {
                     let retry_after = non_stream
@@ -3457,13 +3464,7 @@ async fn handle_agent_sessions_http_inner(
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("Agent session upstream error")
                         .to_owned();
-                    let err_code = non_stream
-                        .body
-                        .get("error")
-                        .and_then(|e| e.get("code"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("agent_session_error")
-                        .to_owned();
+                    let err_code = err_code_opt.unwrap_or_else(|| "agent_session_error".to_owned());
                     pending_switch_fail = Some((
                         FailureReport {
                             http_status: fail_status,
@@ -3508,21 +3509,37 @@ async fn handle_agent_sessions_http_inner(
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<u64>().ok())
                         .filter(|&n| n > 0);
-                    let _ = guard.release_failure(
-                        ReleaseOutcome::Error,
-                        FailureReport {
-                            http_status: non_stream.status,
-                            error_class: agent_error_class_for_status(non_stream.status),
-                            error_signature: Some("agent_session_error".to_owned()),
-                            error_message: None,
-                            retry_after_sec: retry_after,
-                            quota_headers: None,
-                            cooldown_scope: None,
-                            exit_id: vm_exit_id.clone(),
-                            ..Default::default()
-                        },
-                        Some(ttft_ms),
-                    );
+                    let is_license_err = err_code_opt
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("license_"));
+                    if is_license_err {
+                        let _ = guard.release_aborted(Some(
+                            err_code_opt
+                                .as_deref()
+                                .unwrap_or("license_denied")
+                                .to_owned(),
+                        ));
+                    } else {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: non_stream.status,
+                                error_class: agent_error_class_for_status(non_stream.status),
+                                error_signature: Some(
+                                    err_code_opt
+                                        .clone()
+                                        .unwrap_or_else(|| "agent_session_error".to_owned()),
+                                ),
+                                error_message: None,
+                                retry_after_sec: retry_after,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                exit_id: vm_exit_id.clone(),
+                                ..Default::default()
+                            },
+                            Some(ttft_ms),
+                        );
+                    }
                     if matches!(non_stream.status, 429 | 529) {
                         billing_ctx
                             .record_outcome(
@@ -3960,21 +3977,30 @@ async fn handle_agent_sessions_http_inner(
                         message,
                     } => {
                         if let Some(guard) = active_lease.take() {
-                            let _ = guard.release_failure(
-                                ReleaseOutcome::Error,
-                                FailureReport {
-                                    http_status,
-                                    error_class: agent_error_class_for_status(http_status),
-                                    error_signature: Some(code.to_string()),
-                                    error_message: Some(message.clone()),
-                                    retry_after_sec: None,
-                                    quota_headers: None,
-                                    cooldown_scope: None,
-                                    exit_id: vm_exit_id.clone(),
-                                    ..Default::default()
-                                },
-                                None,
-                            );
+                            if code.starts_with("license_") || http_status < 500 {
+                                let _ = guard.release_aborted(Some(code.to_string()));
+                            } else {
+                                let blocked_error_class = if http_status == 504 {
+                                    ErrorClass::Timeout
+                                } else {
+                                    ErrorClass::Server5xx
+                                };
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status,
+                                        error_class: blocked_error_class,
+                                        error_signature: Some(code.to_string()),
+                                        error_message: Some(message.clone()),
+                                        retry_after_sec: None,
+                                        quota_headers: None,
+                                        cooldown_scope: None,
+                                        exit_id: vm_exit_id.clone(),
+                                        ..Default::default()
+                                    },
+                                    None,
+                                );
+                            }
                         }
                         let canonical = CanonicalStreamError {
                             code: code.clone(),
