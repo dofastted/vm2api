@@ -11,7 +11,7 @@ use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{AsyncConnectionConfig, FromRedisValue, IntoConnectionInfo, ProtocolVersion, PushKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -35,9 +35,7 @@ const LISTENER_HEARTBEAT_SECS: u64 = 30;
 const PG_NOTIFY_MAX_PAYLOAD_BYTES: usize = 7_500;
 const KEY_GEN_TTL_MS: u64 = 3_600_000;
 const DEFAULT_L2_SKIP_TTL: Duration = Duration::from_secs(60);
-const MAX_ABORTED_WRITE_TOKENS: usize = 256;
-const WRITE_TOKEN_ENVELOPE_PREFIX: &str = "\x1evm2wt:";
-const WRITE_TOKEN_ENVELOPE_SEP: char = '\x1e';
+const MAX_PENDING_KEY_INVALIDATIONS: usize = 256;
 
 const INVALIDATE_KEY_WITH_GEN_LUA: &str = r#"
 local numDel = tonumber(ARGV[2]) or 0
@@ -68,12 +66,10 @@ redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
 return 1
 "#;
 
-const DEL_IF_EQ_LUA: &str = r#"
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  return redis.call('DEL', KEYS[1])
-end
-return 0
-"#;
+fn set_if_gen_script() -> &'static redis::Script {
+    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| redis::Script::new(SET_IF_GEN_LUA))
+}
 
 #[derive(Clone, Debug)]
 pub struct L2KeyVersion {
@@ -85,16 +81,6 @@ pub struct L2KeyVersion {
 fn invalidate_key_with_gen_script() -> &'static redis::Script {
     static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
     SCRIPT.get_or_init(|| redis::Script::new(INVALIDATE_KEY_WITH_GEN_LUA))
-}
-
-fn set_if_gen_script() -> &'static redis::Script {
-    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
-    SCRIPT.get_or_init(|| redis::Script::new(SET_IF_GEN_LUA))
-}
-
-fn del_if_eq_script() -> &'static redis::Script {
-    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
-    SCRIPT.get_or_init(|| redis::Script::new(DEL_IF_EQ_LUA))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,56 +106,124 @@ struct L1Entry {
     payload: Arc<String>,
     expires_at: Option<Instant>,
     write_seq: u64,
-    write_token: Option<String>,
 }
 
 #[derive(Debug)]
-struct BoundedTokenSet {
+struct PendingKeyInvalidationSet {
     max_items: usize,
-    set: HashSet<String>,
+    next_seq: u64,
+    entries: HashMap<String, (u64, Vec<String>)>,
     order: VecDeque<String>,
-    evictions: u64,
 }
 
-impl BoundedTokenSet {
+impl PendingKeyInvalidationSet {
     fn new(max_items: usize) -> Self {
         Self {
             max_items: max_items.max(1),
-            set: HashSet::new(),
+            next_seq: 0,
+            entries: HashMap::new(),
             order: VecDeque::new(),
-            evictions: 0,
         }
     }
 
-    fn insert(&mut self, token: &str) {
-        if token.is_empty() || self.set.contains(token) {
-            return;
-        }
-        while self.order.len() >= self.max_items {
-            if let Some(oldest) = self.order.pop_front() {
-                self.set.remove(&oldest);
-                self.evictions = self.evictions.wrapping_add(1);
+    fn merge_extra(existing: &mut Vec<String>, extra_prefixes: &[&str]) {
+        for &p in extra_prefixes {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !existing.iter().any(|cur| cur == trimmed) {
+                existing.push(trimmed.to_string());
             }
         }
-        let owned = token.to_string();
-        self.set.insert(owned.clone());
-        self.order.push_back(owned);
     }
 
-    fn contains(&self, token: &str) -> bool {
-        !token.is_empty() && self.set.contains(token)
-    }
-
-    fn evictions(&self) -> u64 {
-        self.evictions
-    }
-
-    fn clear(&mut self) {
-        if !self.set.is_empty() {
-            self.evictions = self.evictions.wrapping_add(1);
+    fn insert(&mut self, key: &str, extra_prefixes: &[&str]) -> (u64, Vec<String>, bool) {
+        if key.is_empty() {
+            return (0, Vec::new(), false);
         }
-        self.set.clear();
-        self.order.clear();
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let seq = self.next_seq;
+        if let Some((cur_seq, cur_extra)) = self.entries.get_mut(key) {
+            *cur_seq = seq;
+            Self::merge_extra(cur_extra, extra_prefixes);
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.to_string());
+            return (seq, Vec::new(), false);
+        }
+
+        let mut clean_extra = Vec::new();
+        Self::merge_extra(&mut clean_extra, extra_prefixes);
+        let mut escalated_prefixes = Vec::new();
+        let mut overflow_unprefixed = false;
+
+        while self.entries.len() >= self.max_items {
+            while let Some(front) = self.order.front() {
+                if self.entries.contains_key(front) {
+                    break;
+                }
+                self.order.pop_front();
+            }
+            let prefixed_idx = self.order.iter().position(|candidate| {
+                let extra_refs: Vec<&str> = self
+                    .entries
+                    .get(candidate)
+                    .map(|(_, ext)| ext.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                !GatewayCache::extract_key_prefixes(candidate, &extra_refs).is_empty()
+            });
+            if let Some(idx) = prefixed_idx {
+                if let Some(old_key) = self.order.remove(idx) {
+                    if let Some((_, old_extra)) = self.entries.remove(&old_key) {
+                        let extra_refs: Vec<&str> = old_extra.iter().map(String::as_str).collect();
+                        for p in GatewayCache::extract_key_prefixes(&old_key, &extra_refs) {
+                            if !escalated_prefixes.contains(&p) {
+                                escalated_prefixes.push(p);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(old_key) = self.order.pop_front() {
+                self.entries.remove(&old_key);
+                overflow_unprefixed = true;
+            } else {
+                break;
+            }
+        }
+
+        let owned = key.to_string();
+        self.entries.insert(owned.clone(), (seq, clean_extra));
+        self.order.push_back(owned);
+        (seq, escalated_prefixes, overflow_unprefixed)
+    }
+
+    fn get(&self, key: &str) -> Option<(u64, Vec<String>)> {
+        self.entries.get(key).cloned()
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        !key.is_empty() && self.entries.contains_key(key)
+    }
+
+    fn keys_snapshot(&self) -> Vec<(String, Vec<String>)> {
+        self.entries
+            .iter()
+            .map(|(k, (_, ext))| (k.clone(), ext.clone()))
+            .collect()
+    }
+
+    fn remove_if_seq(&mut self, key: &str, expected_seq: u64) -> bool {
+        let matches = self
+            .entries
+            .get(key)
+            .is_some_and(|(seq, _)| *seq == expected_seq);
+        if !matches {
+            return false;
+        }
+        self.entries.remove(key);
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        true
     }
 }
 
@@ -196,6 +250,7 @@ struct EpochEntry {
     speculative_epoch: Option<u64>,
     pending_redis_bump: bool,
     pending_bump_seq: u64,
+    flushed_global_bypass_seq: u64,
     synced_at: Option<Instant>,
 }
 
@@ -304,8 +359,6 @@ pub struct RemoteInvalidationPayload {
     pub bypass_all_l2: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub committed_billing_ops: Vec<(String, String)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aborted_write_tokens: Vec<(String, String)>,
 }
 
 fn redis_urls_equivalent(a: &str, b: &str) -> bool {
@@ -577,7 +630,8 @@ pub struct GatewayCache {
     l1_invalidation_gate: Arc<RwLock<()>>,
     l1_write_seq: AtomicU64,
     active_set_owners: DashMap<String, u64>,
-    aborted_write_tokens: Mutex<BoundedTokenSet>,
+    pending_key_invalidations: Mutex<PendingKeyInvalidationSet>,
+    global_bypass_seq: AtomicU64,
     #[cfg(test)]
     fail_next_epoch_mget: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -634,7 +688,10 @@ impl GatewayCache {
             l1_invalidation_gate: Arc::new(RwLock::new(())),
             l1_write_seq: AtomicU64::new(0),
             active_set_owners: DashMap::new(),
-            aborted_write_tokens: Mutex::new(BoundedTokenSet::new(MAX_ABORTED_WRITE_TOKENS)),
+            pending_key_invalidations: Mutex::new(PendingKeyInvalidationSet::new(
+                MAX_PENDING_KEY_INVALIDATIONS,
+            )),
+            global_bypass_seq: AtomicU64::new(0),
             #[cfg(test)]
             fail_next_epoch_mget: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -993,7 +1050,6 @@ impl GatewayCache {
             let n = self.l1.len() + self.neg_l1.len();
             self.l1.clear();
             self.neg_l1.clear();
-            self.aborted_write_tokens.lock().clear();
             for mut entry in self.epochs.iter_mut() {
                 entry.synced_at = None;
             }
@@ -1039,19 +1095,9 @@ impl GatewayCache {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .collect();
-        let clean_aborted_tokens: Vec<(String, String)> = payload
-            .aborted_write_tokens
-            .drain(..)
-            .filter_map(|(k, tok)| {
-                let ck = k.trim().to_string();
-                let ctok = tok.trim().to_string();
-                (!ck.is_empty() && !ctok.is_empty()).then_some((ck, ctok))
-            })
-            .collect();
         payload.keys = clean_keys.clone();
         payload.prefixes = clean_prefixes.clone();
         payload.bypass_l2_keys = clean_bypass_keys.clone();
-        payload.aborted_write_tokens = clean_aborted_tokens.clone();
 
         if clean_keys.is_empty()
             && clean_prefixes.is_empty()
@@ -1059,53 +1105,14 @@ impl GatewayCache {
             && clean_bypass_keys.is_empty()
             && !payload.bypass_all_l2
             && payload.committed_billing_ops.is_empty()
-            && clean_aborted_tokens.is_empty()
         {
             return 0;
-        }
-
-        if clean_keys.is_empty()
-            && clean_prefixes.is_empty()
-            && payload.epochs.is_empty()
-            && clean_bypass_keys.is_empty()
-            && !payload.bypass_all_l2
-            && payload.committed_billing_ops.is_empty()
-        {
-            let mut removed = 0usize;
-            {
-                let _g = self.l1_invalidation_gate.write();
-                for (k, tok) in &clean_aborted_tokens {
-                    self.record_aborted_write_token(tok);
-                    if self
-                        .l1
-                        .remove_if(k, |_, cur| cur.write_token.as_deref() == Some(tok.as_str()))
-                        .is_some()
-                    {
-                        removed += 1;
-                    }
-                }
-            }
-            let payload_listeners = self.remote_payload_listeners.read().clone();
-            for listener in payload_listeners {
-                listener(&payload);
-            }
-            return removed;
         }
 
         let mut removed = 0usize;
         {
             let _g = self.l1_invalidation_gate.write();
             self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
-            for (k, tok) in &clean_aborted_tokens {
-                self.record_aborted_write_token(tok);
-                if self
-                    .l1
-                    .remove_if(k, |_, cur| cur.write_token.as_deref() == Some(tok.as_str()))
-                    .is_some()
-                {
-                    removed += 1;
-                }
-            }
             for k in clean_keys.iter().chain(clean_bypass_keys.iter()) {
                 if self.l1.remove(k).is_some() {
                     removed += 1;
@@ -1129,6 +1136,9 @@ impl GatewayCache {
             let now = Instant::now();
             for k in &clean_bypass_keys {
                 self.mark_key_l2_skipped(k, DEFAULT_L2_SKIP_TTL);
+                if self.is_redis_configured() {
+                    removed += self.mark_key_invalidation_pending_locked(k, &[]);
+                }
             }
             let mut applied_epoch_prefixes: BTreeSet<&str> = BTreeSet::new();
             if !payload.epochs.is_empty() {
@@ -1161,6 +1171,7 @@ impl GatewayCache {
                             speculative_epoch: None,
                             pending_redis_bump: false,
                             pending_bump_seq: 0,
+                            flushed_global_bypass_seq: 0,
                             synced_at: Some(now),
                         });
                 }
@@ -1175,7 +1186,7 @@ impl GatewayCache {
             }
             if payload.bypass_all_l2 && self.is_redis_configured() {
                 if clean_prefixes.is_empty() {
-                    *self.l2_skip_all_until.lock() = Some(now + DEFAULT_L2_SKIP_TTL);
+                    removed += self.mark_global_bypass_locked(now);
                 } else {
                     for p in &clean_prefixes {
                         let (evicted, _) = self.invalidate_prefix_local(p, true);
@@ -1277,7 +1288,6 @@ impl GatewayCache {
             bypass_l2_keys: clean_bypass_keys.clone(),
             bypass_all_l2,
             committed_billing_ops: committed_billing_ops.to_vec(),
-            aborted_write_tokens: Vec::new(),
         };
         let Ok(msg) = serde_json::to_string(&payload) else {
             return;
@@ -1323,7 +1333,6 @@ impl GatewayCache {
                             bypass_l2_keys: Vec::new(),
                             bypass_all_l2: bypass_all_l2 || !clean_bypass_keys.is_empty(),
                             committed_billing_ops: Vec::new(),
-                            aborted_write_tokens: Vec::new(),
                         };
                         serde_json::to_string(&compact)
                             .ok()
@@ -1420,6 +1429,7 @@ impl GatewayCache {
                     speculative_epoch: None,
                     pending_redis_bump: false,
                     pending_bump_seq: 0,
+                    flushed_global_bypass_seq: 0,
                     synced_at,
                 });
         }
@@ -1430,6 +1440,68 @@ impl GatewayCache {
             self.l2_skip_keys_until
                 .insert(key.to_string(), Instant::now() + ttl);
         }
+    }
+
+    /// Caller must hold `l1_invalidation_gate` write guard.
+    fn mark_global_bypass_locked(&self, now: Instant) -> usize {
+        *self.l2_skip_all_until.lock() = Some(now + DEFAULT_L2_SKIP_TTL);
+        if !self.is_redis_configured() {
+            return 0;
+        }
+        self.global_bypass_seq.fetch_add(1, Ordering::AcqRel);
+        let mut removed = self.l1.len() + self.neg_l1.len();
+        self.l1.clear();
+        self.neg_l1.clear();
+        let mut to_mark: BTreeSet<String> = ALL_CACHE_PREFIXES
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
+        for entry in self.epochs.iter() {
+            to_mark.insert(entry.key().clone());
+        }
+        for p in to_mark {
+            let (evicted, _) = self.invalidate_prefix_local(&p, true);
+            removed += evicted;
+        }
+        removed
+    }
+
+    /// Caller must hold `l1_invalidation_gate` write guard.
+    fn mark_key_invalidation_pending_locked(&self, key: &str, extra_prefixes: &[&str]) -> usize {
+        if !self.is_redis_configured() || key.is_empty() {
+            return 0;
+        }
+        let (_, escalated_prefixes, overflow_unprefixed) = self
+            .pending_key_invalidations
+            .lock()
+            .insert(key, extra_prefixes);
+        let mut removed = 0usize;
+        for p in escalated_prefixes {
+            let (evicted, _) = self.invalidate_prefix_local(&p, true);
+            removed += evicted;
+        }
+        if overflow_unprefixed {
+            removed += self.mark_global_bypass_locked(Instant::now());
+        }
+        removed
+    }
+
+    fn has_pending_invalidation_for(&self, key: &str, prefixes: &[String]) -> bool {
+        if self.pending_key_invalidations.lock().contains(key) {
+            return true;
+        }
+        let gseq = self.global_bypass_seq.load(Ordering::Acquire);
+        for p in prefixes {
+            if let Some(entry) = self.epochs.get(p.as_str()) {
+                if entry.pending_redis_bump || (gseq > 0 && entry.flushed_global_bypass_seq < gseq)
+                {
+                    return true;
+                }
+            } else if gseq > 0 {
+                return true;
+            }
+        }
+        false
     }
 
     fn is_key_l2_skipped(&self, key: &str) -> bool {
@@ -1479,6 +1551,7 @@ impl GatewayCache {
         ep_u64: u64,
         now: Instant,
         seq_before: u64,
+        gseq_before: u64,
         same_inv_epoch: bool,
     ) -> (bool, bool) {
         let mut res = (true, true);
@@ -1489,6 +1562,7 @@ impl GatewayCache {
                     cur.confirmed_epoch = cur.confirmed_epoch.max(ep_u64);
                     cur.speculative_epoch = None;
                     cur.pending_redis_bump = false;
+                    cur.flushed_global_bypass_seq = cur.flushed_global_bypass_seq.max(gseq_before);
                     cur.synced_at = same_inv_epoch.then_some(now);
                     res = (true, true);
                 } else if cur.pending_redis_bump {
@@ -1504,6 +1578,7 @@ impl GatewayCache {
                     cur.confirmed_epoch = next_confirmed;
                     cur.speculative_epoch = None;
                     cur.pending_redis_bump = false;
+                    cur.flushed_global_bypass_seq = cur.flushed_global_bypass_seq.max(gseq_before);
                     if advanced && same_inv_epoch && cur.synced_at.is_some() {
                         cur.synced_at = Some(now);
                     }
@@ -1515,6 +1590,7 @@ impl GatewayCache {
                 speculative_epoch: None,
                 pending_redis_bump: false,
                 pending_bump_seq: seq_before,
+                flushed_global_bypass_seq: gseq_before,
                 synced_at: same_inv_epoch.then_some(now),
             });
         res
@@ -1543,30 +1619,54 @@ impl GatewayCache {
         if !self.is_redis_configured() || prefixes.is_empty() {
             return (true, 0);
         }
+        let gseq_before = self.global_bypass_seq.load(Ordering::Acquire);
+        let mut self_bumps: u64 = 0;
         let (pending, inv_ep_before): (Vec<(String, u64)>, u64) = {
-            let _g = self.l1_invalidation_gate.read();
+            let _g = self.l1_invalidation_gate.write();
             let mut seen = BTreeSet::new();
-            let list = prefixes
-                .iter()
-                .filter(|p| !p.is_empty() && seen.insert((*p).clone()))
-                .filter_map(|p| {
-                    self.epochs
-                        .get(p.as_str())
-                        .filter(|e| e.pending_redis_bump)
-                        .map(|e| (p.clone(), e.pending_bump_seq))
-                })
-                .collect();
+            let mut list = Vec::new();
+            let mut registered_any = false;
+            for p in prefixes {
+                if p.is_empty() || !seen.insert(p.clone()) {
+                    continue;
+                }
+                let existing = self.epochs.get(p.as_str()).map(|e| {
+                    (
+                        e.pending_redis_bump,
+                        e.pending_bump_seq,
+                        e.flushed_global_bypass_seq,
+                    )
+                });
+                match existing {
+                    Some((true, seq, _)) => list.push((p.clone(), seq)),
+                    Some((false, _, flushed)) if gseq_before > 0 && flushed < gseq_before => {
+                        let (_, seq) = self.invalidate_prefix_local(p, true);
+                        registered_any = true;
+                        list.push((p.clone(), seq));
+                    }
+                    None if gseq_before > 0 => {
+                        let (_, seq) = self.invalidate_prefix_local(p, true);
+                        registered_any = true;
+                        list.push((p.clone(), seq));
+                    }
+                    _ => {}
+                }
+            }
+            if registered_any {
+                self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+                self_bumps = self_bumps.wrapping_add(1);
+            }
             (list, self.invalidate_epoch.load(Ordering::Acquire))
         };
         if pending.is_empty() {
-            return (true, 0);
+            return (true, self_bumps);
         }
         #[cfg(test)]
         if self.fail_next_prefix_flush.swap(false, Ordering::AcqRel) {
-            return (false, 0);
+            return (false, self_bumps);
         }
         let Some(mut conn) = self.redis_connection() else {
-            return (false, 0);
+            return (false, self_bumps);
         };
         let mut pipe = redis::pipe();
         for (p, _) in &pending {
@@ -1576,7 +1676,7 @@ impl GatewayCache {
             .redis_op(async { pipe.query_async(&mut conn).await })
             .await;
         let Some(vals) = vals.filter(|v| v.len() == pending.len()) else {
-            return (false, 0);
+            return (false, self_bumps);
         };
         before_state_update().await;
         let now = Instant::now();
@@ -1586,8 +1686,14 @@ impl GatewayCache {
         let mut any_evict = false;
         for ((p, seq_before), ep) in pending.into_iter().zip(vals.into_iter()) {
             let ep_u64 = ep.max(1) as u64;
-            let (cleared, should_evict) =
-                self.complete_pending_prefix_bump(&p, ep_u64, now, seq_before, same_inv_epoch);
+            let (cleared, should_evict) = self.complete_pending_prefix_bump(
+                &p,
+                ep_u64,
+                now,
+                seq_before,
+                gseq_before,
+                same_inv_epoch,
+            );
             if !cleared {
                 all_cleared = false;
             }
@@ -1596,13 +1702,138 @@ impl GatewayCache {
                 let _ = self.evict_l1_by_prefix(&p);
             }
         }
-        let self_bumps = if any_evict {
+        if any_evict {
             self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
-            1
-        } else {
-            0
-        };
+            self_bumps = self_bumps.wrapping_add(1);
+        }
         (all_cleared, self_bumps)
+    }
+
+    async fn flush_pending_key_invalidation_counting(
+        &self,
+        key: &str,
+        extra_prefixes: &[&str],
+    ) -> (bool, u64) {
+        if !self.is_redis_configured() || key.is_empty() {
+            return (true, 0);
+        }
+        let Some((seq_before, stored_extra)) = self.pending_key_invalidations.lock().get(key)
+        else {
+            return (true, 0);
+        };
+        let mut merged_extra: Vec<String> =
+            Vec::with_capacity(extra_prefixes.len() + stored_extra.len());
+        for &p in extra_prefixes {
+            let t = p.trim();
+            if !t.is_empty() && !merged_extra.iter().any(|cur| cur == t) {
+                merged_extra.push(t.to_string());
+            }
+        }
+        for p in &stored_extra {
+            if !p.is_empty() && !merged_extra.iter().any(|cur| cur == p) {
+                merged_extra.push(p.clone());
+            }
+        }
+        let merged_refs: Vec<&str> = merged_extra.iter().map(String::as_str).collect();
+        let all_prefixes = Self::extract_key_prefixes(key, &merged_refs);
+        let (pref_ok, mut total_bumps) = self
+            .flush_pending_prefix_bumps_counting(&all_prefixes)
+            .await;
+        if !pref_ok {
+            return (false, total_bumps);
+        }
+        let raw_rkey = self.redis_key(key);
+        let local_tag = self.compute_epoch_tag_local(key, &merged_refs);
+        let local_rkey = if local_tag.is_empty() {
+            raw_rkey.clone()
+        } else {
+            format!("{}v:{}:{}", self.key_prefix, local_tag, key)
+        };
+        let gen_key = self.gen_redis_key(key);
+        let script = invalidate_key_with_gen_script();
+        let mut ok = false;
+        for _attempt in 0..3 {
+            let Some(mut conn) = self.redis_connection() else {
+                break;
+            };
+            let Some(ver) = self
+                .read_key_version_raw_with_hook(key, &merged_refs, || async {})
+                .await
+            else {
+                break;
+            };
+            let mut del_keys = Vec::with_capacity(3);
+            for candidate in [&ver.rkey, &raw_rkey, &local_rkey] {
+                if !del_keys.contains(candidate) {
+                    del_keys.push(candidate.clone());
+                }
+            }
+            let epoch_keys = &ver.version_keys[1..];
+            let expected_epochs = &ver.expected_versions[1..];
+            let num_del = del_keys.len();
+            let inv_res: Option<i64> = self
+                .redis_op(async {
+                    let mut inv = script.key(&gen_key);
+                    for dk in &del_keys {
+                        inv.key(dk);
+                    }
+                    for ek in epoch_keys {
+                        inv.key(ek);
+                    }
+                    inv.arg(KEY_GEN_TTL_MS).arg(num_del);
+                    for ee in expected_epochs {
+                        inv.arg(ee);
+                    }
+                    inv.invoke_async(&mut conn).await
+                })
+                .await;
+            match inv_res {
+                Some(g) if g >= 0 => {
+                    ok = true;
+                    break;
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        if !ok {
+            return (false, total_bumps);
+        }
+        let _g = self.l1_invalidation_gate.write();
+        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+        total_bumps = total_bumps.wrapping_add(1);
+        self.l1.remove(key);
+        self.neg_l1.remove(key);
+        if let Some(hash) = key.strip_prefix("apikey:auth:") {
+            self.neg_l1.remove(hash);
+        }
+        let cleared = self
+            .pending_key_invalidations
+            .lock()
+            .remove_if_seq(key, seq_before);
+        (cleared, total_bumps)
+    }
+
+    pub async fn flush_all_pending_invalidations(&self) {
+        if !self.is_redis_configured() || !self.has_redis() {
+            return;
+        }
+        let pending_prefixes: Vec<String> = self
+            .epochs
+            .iter()
+            .filter(|e| e.value().pending_redis_bump)
+            .map(|e| e.key().clone())
+            .collect();
+        if !pending_prefixes.is_empty() {
+            let _ = self.flush_pending_prefix_bumps(&pending_prefixes).await;
+        }
+        let pending_keys = self.pending_key_invalidations.lock().keys_snapshot();
+        for (k, extra) in pending_keys {
+            let extra_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
+            let _ = self
+                .flush_pending_key_invalidation_counting(&k, &extra_refs)
+                .await;
+        }
     }
 
     async fn sync_epochs_from_redis(&self, prefixes: &[String]) -> bool {
@@ -1703,7 +1934,7 @@ impl GatewayCache {
         before_lookup: F,
     ) -> Option<Arc<String>> {
         let _g = self.l1_invalidation_gate.read();
-        if self.is_key_l2_skipped(key) {
+        if self.is_key_l2_skipped(key) || self.pending_key_invalidations.lock().contains(key) {
             return None;
         }
         before_lookup();
@@ -1728,28 +1959,6 @@ impl GatewayCache {
         serde_json::from_str(&raw).ok()
     }
 
-    fn wrap_redis_envelope(write_token: &str, json: &str) -> String {
-        format!("{WRITE_TOKEN_ENVELOPE_PREFIX}{write_token}{WRITE_TOKEN_ENVELOPE_SEP}{json}")
-    }
-
-    fn unwrap_redis_envelope(raw: &str) -> Result<(Option<String>, &str), ()> {
-        if let Some(rest) = raw.strip_prefix(WRITE_TOKEN_ENVELOPE_PREFIX) {
-            let sep = rest.find(WRITE_TOKEN_ENVELOPE_SEP).ok_or(())?;
-            let tok = &rest[..sep];
-            let write_token = (!tok.is_empty()).then(|| tok.to_string());
-            return Ok((write_token, &rest[sep + 1..]));
-        }
-        Ok((None, raw))
-    }
-
-    fn format_write_token(&self, seq: u64) -> String {
-        format!("{}:{seq}", self.instance_id)
-    }
-
-    fn record_aborted_write_token(&self, token: &str) {
-        self.aborted_write_tokens.lock().insert(token);
-    }
-
     fn next_l1_write_seq(&self) -> u64 {
         self.l1_write_seq
             .fetch_add(1, Ordering::AcqRel)
@@ -1763,7 +1972,6 @@ impl GatewayCache {
         payload: String,
         ttl: Duration,
         owner_seq: Option<u64>,
-        write_token: Option<String>,
     ) {
         if !self.l1.contains_key(&key) && self.l1.len() >= self.l1_max_items {
             self.evict_l1_if_full();
@@ -1785,25 +1993,20 @@ impl GatewayCache {
                 payload: Arc::new(payload),
                 expires_at,
                 write_seq,
-                write_token,
             },
         );
     }
 
     /// Caller must hold `l1_invalidation_gate` write guard.
-    fn remove_owned_l1_locked(&self, key: &str, my_seq: Option<u64>, write_token: Option<&str>) {
-        self.l1.remove_if(key, |_, cur| {
-            my_seq.is_some_and(|seq| cur.write_seq == seq)
-                || write_token.is_some_and(|tok| cur.write_token.as_deref() == Some(tok))
-        });
-        if let Some(seq) = my_seq {
-            self.active_set_owners.remove_if(key, |_, v| *v == seq);
-        }
+    fn remove_owned_l1_locked(&self, key: &str, owner_seq: u64) {
+        self.l1.remove_if(key, |_, cur| cur.write_seq == owner_seq);
+        self.active_set_owners
+            .remove_if(key, |_, v| *v == owner_seq);
     }
 
     pub fn set_l1_raw(&self, key: impl Into<String>, payload: String, ttl: Duration) {
         let _g = self.l1_invalidation_gate.write();
-        self.set_l1_raw_locked(key.into(), payload, ttl, None, None);
+        self.set_l1_raw_locked(key.into(), payload, ttl, None);
     }
 
     pub fn set_l1<T: Serialize>(&self, key: impl Into<String>, value: &T, ttl: Duration) {
@@ -1909,9 +2112,8 @@ impl GatewayCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        self.get_with_hooks(key, extra_prefixes, max_l1_ttl, after_flush, |_, _| async {
-        })
-        .await
+        self.get_with_hooks(key, extra_prefixes, max_l1_ttl, after_flush, |_| async {})
+            .await
     }
 
     async fn get_with_hooks<T: DeserializeOwned, F1, Fut1, F2, Fut2>(
@@ -1925,7 +2127,7 @@ impl GatewayCache {
     where
         F1: FnOnce() -> Fut1,
         Fut1: std::future::Future<Output = ()>,
-        F2: FnOnce(&str, Option<&str>) -> Fut2,
+        F2: FnOnce(&str) -> Fut2,
         Fut2: std::future::Future<Output = ()>,
     {
         if self.is_key_l2_skipped(key) {
@@ -1939,20 +2141,29 @@ impl GatewayCache {
             return None;
         }
         after_flush().await;
-        if self.is_key_l2_skipped(key) {
+        if !self
+            .flush_pending_key_invalidation_counting(key, extra_prefixes)
+            .await
+            .0
+        {
+            return None;
+        }
+        if self.is_key_l2_skipped(key) || self.pending_key_invalidations.lock().contains(key) {
             return None;
         }
         let ep_before = self.invalidate_epoch.load(Ordering::Acquire);
-        let aborted_evictions_before = self.aborted_write_tokens.lock().evictions();
         let mut conn = self.redis_connection()?;
         let rkey = self.resolve_redis_key_checked(key, extra_prefixes).await?;
-        if self.invalidate_epoch.load(Ordering::Acquire) != ep_before || self.is_key_l2_skipped(key)
+        if self.invalidate_epoch.load(Ordering::Acquire) != ep_before
+            || self.is_key_l2_skipped(key)
+            || self.pending_key_invalidations.lock().contains(key)
         {
             return None;
         }
         let pipe_res: Option<(Option<String>, i64)> = self
             .redis_op(async {
                 redis::pipe()
+                    .atomic()
                     .cmd("GET")
                     .arg(&rkey)
                     .cmd("PTTL")
@@ -1964,41 +2175,23 @@ impl GatewayCache {
         let Some((Some(raw), pttl)) = pipe_res else {
             return None;
         };
-        let Ok((write_token, payload_str)) = Self::unwrap_redis_envelope(&raw) else {
-            self.record_l2_error();
-            let _: Option<()> = self
-                .redis_op(async { redis::cmd("DEL").arg(&rkey).query_async(&mut conn).await })
-                .await;
-            return None;
-        };
-        before_l1_backfill(payload_str, write_token.as_deref()).await;
-        match serde_json::from_str::<T>(payload_str) {
+        before_l1_backfill(&raw).await;
+        match serde_json::from_str::<T>(&raw) {
             Ok(parsed) => {
                 let _g = self.l1_invalidation_gate.write();
-                let tokens = self.aborted_write_tokens.lock();
                 if self.invalidate_epoch.load(Ordering::Acquire) != ep_before
                     || self.is_key_l2_skipped(key)
-                    || tokens.evictions() != aborted_evictions_before
-                    || write_token
-                        .as_deref()
-                        .is_some_and(|tok| tokens.contains(tok))
+                    || self.pending_key_invalidations.lock().contains(key)
                 {
                     return None;
                 }
-                drop(tokens);
                 if pttl != -2 {
                     let backfill_ttl = if pttl > 0 {
                         Duration::from_millis(pttl as u64).min(max_l1_ttl)
                     } else {
                         max_l1_ttl
                     };
-                    self.set_l1_raw_locked(
-                        key.to_string(),
-                        payload_str.to_string(),
-                        backfill_ttl,
-                        None,
-                        write_token,
-                    );
+                    self.set_l1_raw_locked(key.to_string(), raw, backfill_ttl, None);
                 }
                 Some(parsed)
             }
@@ -2088,11 +2281,44 @@ impl GatewayCache {
         F2: FnOnce() -> Fut2,
         Fut2: std::future::Future<Output = ()>,
     {
+        self.set_checked_with_all_hooks(
+            key,
+            value,
+            l1_ttl,
+            l2_ttl,
+            extra_prefixes,
+            after_flush,
+            || async {},
+            after_redis_set,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn set_checked_with_all_hooks<T: Serialize, F1, Fut1, F2, Fut2, F3, Fut3>(
+        &self,
+        key: &str,
+        value: &T,
+        l1_ttl: Duration,
+        l2_ttl: Duration,
+        extra_prefixes: &[&str],
+        after_flush: F1,
+        before_eval: F2,
+        after_redis_set: F3,
+    ) -> bool
+    where
+        F1: FnOnce() -> Fut1,
+        Fut1: std::future::Future<Output = ()>,
+        F2: FnOnce() -> Fut2,
+        Fut2: std::future::Future<Output = ()>,
+        F3: FnOnce() -> Fut3,
+        Fut3: std::future::Future<Output = ()>,
+    {
         let Ok(json) = serde_json::to_string(value) else {
             return false;
         };
+        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
         let my_seq = self.next_l1_write_seq();
-        let write_token = self.format_write_token(my_seq);
         let _owner_guard = ActiveSetOwnerGuard {
             owners: &self.active_set_owners,
             key: key.to_string(),
@@ -2104,175 +2330,141 @@ impl GatewayCache {
                 return false;
             }
             let ep = self.invalidate_epoch.load(Ordering::Acquire);
-            self.set_l1_raw_locked(
-                key.to_string(),
-                json.clone(),
-                l1_ttl,
-                Some(my_seq),
-                Some(write_token.clone()),
-            );
+            self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
             ep
         };
         if l2_ttl.is_zero() || !self.is_redis_configured() {
             return true;
         }
-        let Some(mut conn) = self.redis_connection() else {
+        if !self.has_redis() {
+            let _g = self.l1_invalidation_gate.write();
+            if self.invalidate_epoch.load(Ordering::Acquire) != ep_start
+                || self.is_key_l2_skipped(key)
+                || self.has_pending_invalidation_for(key, &prefixes)
+            {
+                self.remove_owned_l1_locked(key, my_seq);
+            }
             return false;
-        };
-        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
-        let (flushed_ok, self_bumps) = self.flush_pending_prefix_bumps_counting(&prefixes).await;
+        }
+        let (pref_ok, pref_bumps) = self.flush_pending_prefix_bumps_counting(&prefixes).await;
         after_flush().await;
-        let expected_ep = ep_start.wrapping_add(self_bumps);
-        if !flushed_ok {
+        if !pref_ok {
+            let expected_ep = ep_start.wrapping_add(pref_bumps);
             let _g = self.l1_invalidation_gate.write();
             if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
                 || self.is_key_l2_skipped(key)
+                || self.has_pending_invalidation_for(key, &prefixes)
             {
-                self.remove_owned_l1_locked(key, Some(my_seq), Some(&write_token));
+                self.remove_owned_l1_locked(key, my_seq);
             }
             return false;
         }
-        if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+        let (key_ok, key_bumps) = self
+            .flush_pending_key_invalidation_counting(key, extra_prefixes)
+            .await;
+        let total_bumps = pref_bumps.wrapping_add(key_bumps);
+        let expected_ep = ep_start.wrapping_add(total_bumps);
+        if !key_ok
+            || self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
+            || self.has_pending_invalidation_for(key, &prefixes)
         {
             let _g = self.l1_invalidation_gate.write();
-            self.remove_owned_l1_locked(key, Some(my_seq), Some(&write_token));
+            self.remove_owned_l1_locked(key, my_seq);
             return false;
         }
-        let Some(rkey) = self.resolve_redis_key_checked(key, extra_prefixes).await else {
+        let Some(ver) = self
+            .read_key_version_raw_with_hook(key, extra_prefixes, || async {})
+            .await
+        else {
             let _g = self.l1_invalidation_gate.write();
             if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
                 || self.is_key_l2_skipped(key)
+                || self.has_pending_invalidation_for(key, &prefixes)
             {
-                self.remove_owned_l1_locked(key, Some(my_seq), Some(&write_token));
+                self.remove_owned_l1_locked(key, my_seq);
             }
             return false;
         };
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
+            || self.has_pending_invalidation_for(key, &prefixes)
         {
             let _g = self.l1_invalidation_gate.write();
-            self.remove_owned_l1_locked(key, Some(my_seq), Some(&write_token));
+            self.remove_owned_l1_locked(key, my_seq);
+            return false;
+        }
+        before_eval().await;
+        let Some(mut conn) = self.redis_connection() else {
+            let _g = self.l1_invalidation_gate.write();
+            if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+                || self.is_key_l2_skipped(key)
+                || self.has_pending_invalidation_for(key, &prefixes)
+            {
+                self.remove_owned_l1_locked(key, my_seq);
+            }
+            return false;
+        };
+        if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+            || self.is_key_l2_skipped(key)
+            || self.has_pending_invalidation_for(key, &prefixes)
+        {
+            let _g = self.l1_invalidation_gate.write();
+            self.remove_owned_l1_locked(key, my_seq);
             return false;
         }
         let px = l2_ttl.as_millis().max(1) as u64;
-        let envelope = Self::wrap_redis_envelope(&write_token, &json);
-        let set_res: Option<()> = self
+        let script = set_if_gen_script();
+        let set_res: Option<i32> = self
             .redis_op(async {
-                redis::cmd("SET")
-                    .arg(&rkey)
-                    .arg(&envelope)
-                    .arg("PX")
-                    .arg(px)
-                    .query_async(&mut conn)
-                    .await
+                let mut inv = script.key(&ver.rkey);
+                for vk in &ver.version_keys {
+                    inv.key(vk);
+                }
+                inv.arg(&json).arg(px);
+                for ev in &ver.expected_versions {
+                    inv.arg(ev);
+                }
+                inv.invoke_async(&mut conn).await
             })
             .await;
-        if set_res.is_none() {
-            if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
-                || self.is_key_l2_skipped(key)
-            {
-                self.cleanup_aborted_set_write(key, &rkey, &envelope, Some(my_seq), &write_token)
-                    .await;
-            }
-            return false;
-        }
-        after_redis_set().await;
-        if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
-            || self.is_key_l2_skipped(key)
-        {
-            self.cleanup_aborted_set_write(key, &rkey, &envelope, Some(my_seq), &write_token)
-                .await;
-            return false;
-        }
-        if self_bumps > 0 {
-            let need_inv = {
+        match set_res {
+            Some(0) => {
                 let _g = self.l1_invalidation_gate.write();
-                if self.invalidate_epoch.load(Ordering::Acquire) == expected_ep
-                    && !self.is_key_l2_skipped(key)
+                self.remove_owned_l1_locked(key, my_seq);
+                false
+            }
+            None => {
+                let _g = self.l1_invalidation_gate.write();
+                if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+                    || self.is_key_l2_skipped(key)
+                    || self.has_pending_invalidation_for(key, &prefixes)
                 {
-                    if self
+                    self.remove_owned_l1_locked(key, my_seq);
+                }
+                false
+            }
+            Some(_) => {
+                after_redis_set().await;
+                let _g = self.l1_invalidation_gate.write();
+                if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+                    || self.is_key_l2_skipped(key)
+                    || self.has_pending_invalidation_for(key, &prefixes)
+                {
+                    self.remove_owned_l1_locked(key, my_seq);
+                    return false;
+                }
+                if total_bumps > 0
+                    && self
                         .active_set_owners
                         .get(key)
                         .is_some_and(|v| *v == my_seq)
-                    {
-                        self.set_l1_raw_locked(
-                            key.to_string(),
-                            json.clone(),
-                            l1_ttl,
-                            Some(my_seq),
-                            Some(write_token.clone()),
-                        );
-                    }
-                    false
-                } else {
-                    true
+                {
+                    self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
                 }
-            };
-            if need_inv {
-                self.cleanup_aborted_set_write(key, &rkey, &envelope, Some(my_seq), &write_token)
-                    .await;
-                return false;
+                true
             }
         }
-        true
-    }
-
-    async fn cleanup_aborted_set_write(
-        &self,
-        key: &str,
-        rkey: &str,
-        expected_envelope: &str,
-        owner_seq: Option<u64>,
-        write_token: &str,
-    ) {
-        {
-            let _g = self.l1_invalidation_gate.write();
-            self.record_aborted_write_token(write_token);
-            self.remove_owned_l1_locked(key, owner_seq, Some(write_token));
-        }
-        if !rkey.is_empty() {
-            if let Some(mut conn) = self.redis_connection() {
-                let script = del_if_eq_script();
-                let _: Option<i32> = self
-                    .redis_op(async {
-                        script
-                            .key(rkey)
-                            .arg(expected_envelope)
-                            .invoke_async(&mut conn)
-                            .await
-                    })
-                    .await;
-            }
-        }
-        if !write_token.is_empty() {
-            let abort_payload = RemoteInvalidationPayload {
-                origin: Some(self.instance_id.clone()),
-                keys: Vec::new(),
-                prefixes: Vec::new(),
-                epochs: BTreeMap::new(),
-                bypass_l2_keys: Vec::new(),
-                bypass_all_l2: false,
-                committed_billing_ops: Vec::new(),
-                aborted_write_tokens: vec![(key.to_string(), write_token.to_string())],
-            };
-            if let Ok(msg) = serde_json::to_string(&abort_payload) {
-                if let Some(mut conn) = self.redis_connection() {
-                    let channel = self.invalidation_channel();
-                    let _: Option<i64> = self
-                        .redis_op(async {
-                            redis::cmd("PUBLISH")
-                                .arg(&channel)
-                                .arg(&msg)
-                                .query_async(&mut conn)
-                                .await
-                        })
-                        .await;
-                }
-            }
-        }
-        let _g = self.l1_invalidation_gate.write();
-        self.remove_owned_l1_locked(key, owner_seq, Some(write_token));
     }
 
     fn gen_redis_key(&self, key: &str) -> String {
@@ -2323,9 +2515,42 @@ impl GatewayCache {
         if !self.flush_pending_prefix_bumps(&prefixes).await {
             return None;
         }
+        if !self
+            .flush_pending_key_invalidation_counting(key, extra_prefixes)
+            .await
+            .0
+        {
+            return None;
+        }
+        self.read_key_version_raw_with_hook(key, extra_prefixes, after_mget)
+            .await
+    }
+
+    async fn read_key_version_raw_with_hook<F, Fut>(
+        &self,
+        key: &str,
+        extra_prefixes: &[&str],
+        after_mget: F,
+    ) -> Option<L2KeyVersion>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if !self.is_redis_configured() {
+            return Some(L2KeyVersion {
+                rkey: self.redis_key(key),
+                version_keys: Vec::new(),
+                expected_versions: Vec::new(),
+            });
+        }
+        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
         let Some(mut conn) = self.redis_connection() else {
             return None;
         };
+        #[cfg(test)]
+        if self.fail_next_epoch_mget.swap(false, Ordering::AcqRel) {
+            return None;
+        }
         let mut version_keys = Vec::with_capacity(1 + prefixes.len());
         version_keys.push(self.gen_redis_key(key));
         for p in &prefixes {
@@ -2456,8 +2681,10 @@ impl GatewayCache {
         if l2_ttl.is_zero() || !self.has_redis() {
             let is_fresh = {
                 let _g = self.l1_invalidation_gate.write();
-                if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch {
-                    self.set_l1_raw_locked(key.to_string(), json, l1_ttl, None, None);
+                if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch
+                    && !self.pending_key_invalidations.lock().contains(key)
+                {
+                    self.set_l1_raw_locked(key.to_string(), json, l1_ttl, None);
                     true
                 } else {
                     false
@@ -2475,16 +2702,21 @@ impl GatewayCache {
         let Some(ver) = expected_version else {
             return CheckedSetOutcome::RedisUnavailable;
         };
-        if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
+        if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch
+            || self.pending_key_invalidations.lock().contains(key)
+        {
             return CheckedSetOutcome::StaleGeneration;
         }
         let Some(mut conn) = self.redis_connection() else {
             return CheckedSetOutcome::RedisUnavailable;
         };
         before_eval().await;
+        if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch
+            || self.pending_key_invalidations.lock().contains(key)
+        {
+            return CheckedSetOutcome::StaleGeneration;
+        }
         let px = l2_ttl.as_millis().max(1) as u64;
-        let write_token = self.format_write_token(self.next_l1_write_seq());
-        let envelope = Self::wrap_redis_envelope(&write_token, &json);
         let script = set_if_gen_script();
         let set_res: Option<i32> = self
             .redis_op(async {
@@ -2492,7 +2724,7 @@ impl GatewayCache {
                 for vk in &ver.version_keys {
                     inv.key(vk);
                 }
-                inv.arg(&envelope).arg(px);
+                inv.arg(&json).arg(px);
                 for ev in &ver.expected_versions {
                     inv.arg(ev);
                 }
@@ -2501,26 +2733,16 @@ impl GatewayCache {
             .await;
         match set_res {
             Some(0) => CheckedSetOutcome::StaleGeneration,
-            None => {
-                if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
-                    self.cleanup_aborted_set_write(key, &ver.rkey, &envelope, None, &write_token)
-                        .await;
-                }
-                CheckedSetOutcome::RedisUnavailable
-            }
+            None => CheckedSetOutcome::RedisUnavailable,
             Some(_) => {
                 after_eval().await;
                 let is_fresh = {
                     let _g = self.l1_invalidation_gate.write();
-                    if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch {
+                    if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch
+                        && !self.pending_key_invalidations.lock().contains(key)
+                    {
                         self.l2_skip_keys_until.remove(key);
-                        self.set_l1_raw_locked(
-                            key.to_string(),
-                            json.clone(),
-                            l1_ttl,
-                            None,
-                            Some(write_token.clone()),
-                        );
+                        self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, None);
                         true
                     } else {
                         false
@@ -2529,8 +2751,6 @@ impl GatewayCache {
                 if is_fresh {
                     CheckedSetOutcome::Written
                 } else {
-                    self.cleanup_aborted_set_write(key, &ver.rkey, &envelope, None, &write_token)
-                        .await;
                     CheckedSetOutcome::StaleGeneration
                 }
             }
@@ -2564,8 +2784,16 @@ impl GatewayCache {
         if let Some(hash) = key.strip_prefix("apikey:auth:") {
             self.delete_neg_cached(hash);
         }
+        let seq_before = self
+            .pending_key_invalidations
+            .lock()
+            .get(key)
+            .map(|(s, _)| s);
+        let all_prefixes = Self::extract_key_prefixes(key, extra_prefixes);
         let l2_ok = if !self.is_redis_configured() {
             true
+        } else if !self.flush_pending_prefix_bumps(&all_prefixes).await {
+            false
         } else {
             let raw_rkey = self.redis_key(key);
             let local_tag = self.compute_epoch_tag_local(key, extra_prefixes);
@@ -2581,7 +2809,10 @@ impl GatewayCache {
                 let Some(mut conn) = self.redis_connection() else {
                     break;
                 };
-                let Some(ver) = self.read_key_version(key, extra_prefixes).await else {
+                let Some(ver) = self
+                    .read_key_version_raw_with_hook(key, extra_prefixes, || async {})
+                    .await
+                else {
                     break;
                 };
                 before_eval(attempt).await;
@@ -2628,8 +2859,12 @@ impl GatewayCache {
             if self.is_redis_configured() {
                 if l2_ok {
                     self.l2_skip_keys_until.remove(key);
+                    if let Some(sb) = seq_before {
+                        self.pending_key_invalidations.lock().remove_if_seq(key, sb);
+                    }
                 } else {
                     self.mark_key_l2_skipped(key, DEFAULT_L2_SKIP_TTL);
+                    let _ = self.mark_key_invalidation_pending_locked(key, extra_prefixes);
                 }
             }
             self.l1.remove(key);
@@ -2689,6 +2924,7 @@ impl GatewayCache {
                         ep_u64,
                         now,
                         *seq_before,
+                        0,
                         same_inv_epoch,
                     );
                     if should_evict {
@@ -2766,6 +3002,7 @@ impl GatewayCache {
                     speculative_epoch: Some(1),
                     pending_redis_bump,
                     pending_bump_seq: init_seq,
+                    flushed_global_bypass_seq: 0,
                     synced_at: None,
                 }
             });
@@ -2934,6 +3171,7 @@ pub fn spawn_pg_notify_listener(
             backoff_ms = LISTENER_BACKOFF_MIN_MS;
             if std::mem::take(&mut had_disconnect) {
                 cache.invalidate_all_after_reconnect("pg_notify_reconnect");
+                cache.flush_all_pending_invalidations().await;
             }
             tracing::info!(channel = PG_NOTIFY_CHANNEL, "pg notify listener active");
 
@@ -3084,6 +3322,7 @@ pub fn spawn_redis_invalidation_subscriber(
             backoff_ms = LISTENER_BACKOFF_MIN_MS;
             if std::mem::take(&mut had_disconnect) {
                 cache.invalidate_all_after_reconnect("redis_pubsub_reconnect");
+                cache.flush_all_pending_invalidations().await;
             }
             tracing::info!(channel = %channel, "redis invalidation subscriber active");
 
@@ -3819,17 +4058,24 @@ mod tests {
         assert_eq!(stale_outcome, CheckedSetOutcome::StaleGeneration);
         assert!(cache.get_l1::<String>(key3).is_none());
 
-        // 5b. Guarded set keeps L1 empty while SET_IF_GEN_LUA is pending, and cleans up L2 if invalidated right after EVAL.
+        // 5b. Guarded set keeps L1 empty while SET_IF_GEN_LUA is pending, rejects before_eval invalidation with StaleGeneration,
+        // and fences after_eval failed-DEL bypass_l2_keys via persistent pending_key_invalidations.
         let pend_hook_key = "apikey:auth:pend_hook_k";
         let pend_hook_ver = cache
             .read_key_version(pend_hook_key, &["apikey:", "apikey:auth:"])
             .await
             .expect("pend_hook_ver");
         let pend_hook_ep = cache.invalidate_epoch();
-        let pend_outcome = cache_ref
+        let peer_inv_5b = GatewayCache::connect(GatewayCacheConfig {
+            redis_url: Some(redis_url.clone()),
+            key_prefix: cache.key_prefix.clone(),
+            ..GatewayCacheConfig::default()
+        })
+        .await;
+        let pend_before_outcome = cache_ref
             .set_checked_if_epoch_and_gen_with_hook(
                 pend_hook_key,
-                &"should-not-stick".to_string(),
+                &"should-not-stick-before".to_string(),
                 Duration::from_secs(30),
                 Duration::from_secs(30),
                 &["apikey:", "apikey:auth:"],
@@ -3840,24 +4086,67 @@ mod tests {
                         cache_ref.get_l1::<String>(pend_hook_key).is_none(),
                         "L1 must stay empty before Redis SET_IF_GEN_LUA runs"
                     );
+                    assert!(
+                        peer_inv_5b
+                            .invalidate_key_checked(pend_hook_key, &["apikey:", "apikey:auth:"])
+                            .await
+                    );
                 },
+                || async {},
+            )
+            .await;
+        assert_eq!(pend_before_outcome, CheckedSetOutcome::StaleGeneration);
+        assert!(cache.get_l1::<String>(pend_hook_key).is_none());
+        let no_stick_l2: Option<String> = redis::cmd("GET")
+            .arg(&pend_hook_ver.rkey)
+            .query_async(&mut raw_conn)
+            .await
+            .expect("raw get pend_hook_ver");
+        assert!(no_stick_l2.is_none());
+
+        let pend_hook_ver2 = cache
+            .read_key_version(pend_hook_key, &["apikey:", "apikey:auth:"])
+            .await
+            .expect("pend_hook_ver2");
+        let pend_hook_ep2 = cache.invalidate_epoch();
+        let pend_outcome = cache_ref
+            .set_checked_if_epoch_and_gen_with_hook(
+                pend_hook_key,
+                &"should-not-stick".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["apikey:", "apikey:auth:"],
+                pend_hook_ep2,
+                Some(&pend_hook_ver2),
+                || async {},
                 || async {
                     cache_ref.apply_remote_invalidation(
-                        r#"{"origin":"peer-r13c","keys":["apikey:auth:pend_hook_k"]}"#,
+                        r#"{"origin":"peer-r13c","keys":["apikey:auth:pend_hook_k"],"bypass_l2_keys":["apikey:auth:pend_hook_k"]}"#,
                     );
                 },
             )
             .await;
         assert_eq!(pend_outcome, CheckedSetOutcome::StaleGeneration);
         assert!(cache.get_l1::<String>(pend_hook_key).is_none());
+        cache.l2_skip_keys_until.remove(pend_hook_key);
+        assert!(
+            cache
+                .get::<String>(
+                    pend_hook_key,
+                    &["apikey:", "apikey:auth:"],
+                    Duration::from_secs(30)
+                )
+                .await
+                .is_none()
+        );
         let cleaned_l2: Option<String> = redis::cmd("GET")
-            .arg(&pend_hook_ver.rkey)
+            .arg(&pend_hook_ver2.rkey)
             .query_async(&mut raw_conn)
             .await
-            .expect("raw get pend_hook_ver");
+            .expect("raw get pend_hook_ver2");
         assert!(
             cleaned_l2.is_none(),
-            "post-EVAL invalidation must clean up L2 entry"
+            "post-EVAL bypass_l2_keys must flush pending_key_invalidations and clean L2 entry"
         );
 
         // 6. Real Redis -1 retry success (1 mismatch -> attempt 2 succeeds) & 3-attempt exhaustion.
@@ -3965,14 +4254,10 @@ mod tests {
             .query_async(&mut raw_conn)
             .await
             .expect("raw get after 3 mismatches");
-        let kept_unwrapped = kept_raw
-            .as_deref()
-            .and_then(|s| GatewayCache::unwrap_redis_envelope(s).ok())
-            .map(|(_tok, p)| p);
         assert_eq!(
-            kept_unwrapped,
+            kept_raw.as_deref(),
             Some("\"keep-on-exhaust\""),
-            "every aborted -1 attempt must preserve the live Redis key"
+            "every aborted -1 attempt must preserve the live Redis key as pure JSON"
         );
 
         // 7. Live Redis open-breaker (!has_redis() on usable connection) fails open to L1 and flushes pending offline prefix bump on recovery.
@@ -4118,7 +4403,6 @@ mod tests {
             bypass_l2_keys: vec!["dash:exact_only_r16".to_string()],
             bypass_all_l2: false,
             committed_billing_ops: Vec::new(),
-            aborted_write_tokens: Vec::new(),
         };
         peer_cache.apply_remote_invalidation(&serde_json::to_string(&exact_only_payload).unwrap());
         assert!(
@@ -4207,7 +4491,6 @@ mod tests {
             bypass_l2_keys: Vec::new(),
             bypass_all_l2: true,
             committed_billing_ops: Vec::new(),
-            aborted_write_tokens: Vec::new(),
         };
         peer_cache.apply_remote_invalidation(&serde_json::to_string(&peer_payload).unwrap());
         assert!(peer_cache.get_l1::<String>("dash:peer_r15").is_none());
@@ -4336,7 +4619,6 @@ mod tests {
                         bypass_l2_keys: vec!["dash:inflight_skip_r16".to_string()],
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
                     };
                     peer_ref.apply_remote_invalidation(&serde_json::to_string(&p).unwrap());
                 },
@@ -4387,6 +4669,7 @@ mod tests {
                 speculative_epoch: None,
                 pending_redis_bump: false,
                 pending_bump_seq: 0,
+                flushed_global_bypass_seq: 0,
                 synced_at: Some(partial_now),
             },
         );
@@ -4397,6 +4680,7 @@ mod tests {
                 speculative_epoch: None,
                 pending_redis_bump: false,
                 pending_bump_seq: 0,
+                flushed_global_bypass_seq: 0,
                 synced_at: Some(partial_now),
             },
         );
@@ -4422,7 +4706,6 @@ mod tests {
             bypass_l2_keys: Vec::new(),
             bypass_all_l2: false,
             committed_billing_ops: Vec::new(),
-            aborted_write_tokens: Vec::new(),
         };
         partial_peer.apply_remote_invalidation(&serde_json::to_string(&partial_payload).unwrap());
         assert!(
@@ -4551,7 +4834,6 @@ mod tests {
                     bypass_l2_keys: Vec::new(),
                     bypass_all_l2: false,
                     committed_billing_ops: Vec::new(),
-                    aborted_write_tokens: Vec::new(),
                 };
                 combo_ref
                     .apply_remote_invalidation(&serde_json::to_string(&partial_payload).unwrap());
@@ -4732,7 +5014,6 @@ mod tests {
                     bypass_l2_keys: Vec::new(),
                     bypass_all_l2: false,
                     committed_billing_ops: Vec::new(),
-                    aborted_write_tokens: Vec::new(),
                 };
                 ss_ref.apply_remote_invalidation(&serde_json::to_string(&partial_payload).unwrap());
             })
@@ -4780,7 +5061,6 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
                     };
                     hook_set_ref
                         .apply_remote_invalidation(&serde_json::to_string(&remote).unwrap());
@@ -4807,7 +5087,6 @@ mod tests {
             bypass_l2_keys: vec!["dash:skip_set_r19".to_string()],
             bypass_all_l2: false,
             committed_billing_ops: Vec::new(),
-            aborted_write_tokens: Vec::new(),
         };
         same_seq_peer.apply_remote_invalidation(&serde_json::to_string(&skip_set_payload).unwrap());
         assert!(
@@ -4911,7 +5190,6 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: true,
                         committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
                     };
                     ff_ref.apply_remote_invalidation(
                         &serde_json::to_string(&bypass_payload).unwrap(),
@@ -4949,7 +5227,6 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: true,
                         committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
                     };
                     ff_owned_ref.apply_remote_invalidation(
                         &serde_json::to_string(&bypass_payload).unwrap(),
@@ -4992,7 +5269,6 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
                     };
                     peer_r21_a
                         .apply_remote_invalidation(&serde_json::to_string(&entity_inv).unwrap());
@@ -5025,14 +5301,7 @@ mod tests {
             .query_async(&mut r21_conn)
             .await
             .expect("redis get post_race_key");
-        let post_race_unwrapped = post_race_redis
-            .as_deref()
-            .and_then(|s| GatewayCache::unwrap_redis_envelope(s).ok());
-        assert!(
-            post_race_unwrapped
-                .as_ref()
-                .is_some_and(|(t, p)| t.is_some() && *p == "\"newer-B\"")
-        );
+        assert_eq!(post_race_redis.as_deref(), Some("\"newer-B\""));
 
         // Case 6 (Round-21): Post-SET unrelated invalidation + concurrent newer write B with identical payload
         // must also keep B in both L1 and Redis.
@@ -5055,7 +5324,6 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
                     };
                     peer_r21_same
                         .apply_remote_invalidation(&serde_json::to_string(&entity_inv).unwrap());
@@ -5087,21 +5355,11 @@ mod tests {
             .query_async(&mut r21_conn)
             .await
             .expect("redis get post_same_key");
-        let post_same_unwrapped = post_same_redis
-            .as_deref()
-            .and_then(|s| GatewayCache::unwrap_redis_envelope(s).ok());
-        assert!(
-            post_same_unwrapped
-                .as_ref()
-                .is_some_and(|(t, p)| t.is_some() && *p == "\"same-val\"")
-        );
+        assert_eq!(post_same_redis.as_deref(), Some("\"same-val\""));
 
-        // Case 7 (Round-21): Post-SET solo invalidation (no concurrent B) must remove own stale write from L1 and Redis.
+        // Case 7 (Round-21/24): Post-SET solo bypass_all_l2 invalidation clears own L1, bumps global_bypass_seq,
+        // and causes subsequent read (even after l2_skip_all_until expires) to flush epoch INCR and miss.
         let post_solo_key = "dash:r21_post_set_solo";
-        let post_solo_rkey = same_seq_peer
-            .resolve_redis_key_checked(post_solo_key, &["dash:"])
-            .await
-            .expect("resolve post_solo_rkey");
         let peer_r21_solo = &same_seq_peer;
         let post_solo_ok = same_seq_peer
             .set_checked_with_hooks(
@@ -5120,7 +5378,6 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: true,
                         committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
                     };
                     peer_r21_solo.apply_remote_invalidation(
                         &serde_json::to_string(&bypass_payload).unwrap(),
@@ -5137,18 +5394,16 @@ mod tests {
             same_seq_peer.get_l1::<String>(post_solo_key).is_none(),
             "solo aborted write must be removed from L1"
         );
-        let post_solo_redis: Option<String> = redis::cmd("GET")
-            .arg(&post_solo_rkey)
-            .query_async(&mut r21_conn)
-            .await
-            .expect("redis get post_solo_key");
         assert!(
-            post_solo_redis.is_none(),
-            "solo aborted write must be removed from Redis"
+            same_seq_peer
+                .get::<String>(post_solo_key, &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "global bypass seq flush must orphan solo aborted Redis entry across epoch bump"
         );
         assert!(same_seq_peer.active_set_owners.is_empty());
 
-        // Case 8 (Round-22): Cross-replica identical-bytes write B after A aborts must preserve B in Redis & B's L1.
+        // Case 8 (Round-22/24): Cross-replica identical-bytes write B after A aborts must preserve B in Redis & B's L1 as pure JSON.
         let replica_b = GatewayCache::connect(GatewayCacheConfig {
             redis_url: Some(redis_url.clone()),
             key_prefix: same_seq_peer.key_prefix.clone(),
@@ -5175,7 +5430,6 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
                     };
                     peer_r22_xrep
                         .apply_remote_invalidation(&serde_json::to_string(&entity_inv).unwrap());
@@ -5207,370 +5461,257 @@ mod tests {
             .query_async(&mut r21_conn)
             .await
             .expect("redis get xrep_key");
-        let xrep_unwrapped = xrep_redis
-            .as_deref()
-            .and_then(|s| GatewayCache::unwrap_redis_envelope(s).ok());
-        assert!(
-            xrep_unwrapped
-                .as_ref()
-                .is_some_and(|(t, p)| t.is_some() && *p == "\"same-cross-replica\"")
-        );
+        assert_eq!(xrep_redis.as_deref(), Some("\"same-cross-replica\""));
 
-        // Case 9 (Round-22): Concurrent read backfilling A's aborted value into L1 before A cleans up
-        // must NOT prevent cleanup of L1 or Redis.
-        let bf_before_key = "dash:r22_backfill_before";
-        let peer_r22_bf1 = &same_seq_peer;
-        let bf_before_ok = same_seq_peer
-            .set_checked_with_hooks(
-                bf_before_key,
-                &"stale-backfill".to_string(),
+        // Case 9 (Round-24): Unguarded set_checked uses SET_IF_GEN_LUA; concurrent exact-key invalidate
+        // before EVAL returns StaleGeneration (0) so zero stale bytes ever land in Redis or L1.
+        let r24_pre_key = "dash:r24_pre_eval_inv";
+        let rep_b_c9 = &replica_b;
+        let pre_eval_ok = same_seq_peer
+            .set_checked_with_all_hooks(
+                r24_pre_key,
+                &"stale-pre-eval".to_string(),
                 Duration::from_secs(30),
                 Duration::from_secs(30),
                 &["dash:"],
                 || async {},
                 || async move {
-                    let key_inv = RemoteInvalidationPayload {
-                        origin: Some("origin-r22-bf1".to_string()),
-                        keys: vec![bf_before_key.to_string()],
-                        prefixes: Vec::new(),
-                        epochs: BTreeMap::new(),
-                        bypass_l2_keys: Vec::new(),
-                        bypass_all_l2: false,
-                        committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
-                    };
-                    peer_r22_bf1
-                        .apply_remote_invalidation(&serde_json::to_string(&key_inv).unwrap());
-                    let fetched = peer_r22_bf1
-                        .get::<String>(bf_before_key, &["dash:"], Duration::from_secs(30))
-                        .await;
-                    assert_eq!(fetched.as_deref(), Some("stale-backfill"));
-                },
-            )
-            .await;
-        assert!(!bf_before_ok, "aborted write A must return false");
-        assert!(
-            same_seq_peer.get_l1::<String>(bf_before_key).is_none(),
-            "cleanup must evict L1 entry backfilled with A's aborted write token"
-        );
-        let bf_before_rkey = same_seq_peer
-            .resolve_redis_key_checked(bf_before_key, &["dash:"])
-            .await
-            .expect("resolve bf_before_rkey");
-        let bf_before_redis: Option<String> = redis::cmd("GET")
-            .arg(&bf_before_rkey)
-            .query_async(&mut r21_conn)
-            .await
-            .expect("redis get bf_before_key");
-        assert!(
-            bf_before_redis.is_none(),
-            "cleanup must delete Redis entry even after L2->L1 backfill"
-        );
-
-        // Case 10 (Round-22/23): Deterministic barrier 5-step race - in-flight read captures stale payload & token
-        // before cleanup, pauses until cleanup completes, then resumes and rejects backfill.
-        let bf_during_key = "dash:r22_backfill_during";
-        let bf_during_rkey = same_seq_peer
-            .resolve_redis_key_checked(bf_during_key, &["dash:"])
-            .await
-            .expect("resolve bf_during_rkey");
-        let (tx_captured, rx_captured) = tokio::sync::oneshot::channel::<String>();
-        let (tx_release, rx_release) = tokio::sync::oneshot::channel::<()>();
-        let tx_captured_arc = Arc::new(tokio::sync::Mutex::new(Some(tx_captured)));
-        let rx_captured_arc = Arc::new(tokio::sync::Mutex::new(Some(rx_captured)));
-        let rx_release_arc = Arc::new(tokio::sync::Mutex::new(Some(rx_release)));
-        let peer_r22_bf2 = Arc::new(same_seq_peer);
-        let peer_for_task = Arc::clone(&peer_r22_bf2);
-        let reader_handle = Arc::new(tokio::sync::Mutex::new(None));
-        let reader_handle_hook = Arc::clone(&reader_handle);
-
-        let bf_during_ok = peer_r22_bf2
-            .set_checked_with_hooks(
-                bf_during_key,
-                &"stale-during-race".to_string(),
-                Duration::from_secs(30),
-                Duration::from_secs(30),
-                &["dash:"],
-                || async {},
-                || async move {
-                    let key_inv = RemoteInvalidationPayload {
-                        origin: Some("origin-r22-bf2".to_string()),
-                        keys: vec![bf_during_key.to_string()],
-                        prefixes: Vec::new(),
-                        epochs: BTreeMap::new(),
-                        bypass_l2_keys: Vec::new(),
-                        bypass_all_l2: false,
-                        committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
-                    };
-                    peer_for_task
-                        .apply_remote_invalidation(&serde_json::to_string(&key_inv).unwrap());
-                    let rx_rel = rx_release_arc.lock().await.take().expect("rx_release");
-                    let tx_cap = Arc::clone(&tx_captured_arc);
-                    let peer_reader = Arc::clone(&peer_for_task);
-                    let handle = tokio::spawn(async move {
-                        peer_reader
-                            .get_with_hooks::<String, _, _, _, _>(
-                                bf_during_key,
-                                &["dash:"],
-                                Duration::from_secs(30),
-                                || async {},
-                                move |payload, tok| {
-                                    let payload_owned = payload.to_string();
-                                    let tok_owned = tok.map(str::to_string);
-                                    async move {
-                                        assert_eq!(payload_owned, "\"stale-during-race\"");
-                                        let tok_str = tok_owned.expect("captured write token");
-                                        if let Some(tx) = tx_cap.lock().await.take() {
-                                            let _ = tx.send(tok_str);
-                                        }
-                                        let _ = rx_rel.await;
-                                    }
-                                },
-                            )
+                    assert!(
+                        rep_b_c9
+                            .invalidate_key_checked(r24_pre_key, &["dash:"])
                             .await
-                    });
-                    *reader_handle_hook.lock().await = Some(handle);
-                    let rx_cap = rx_captured_arc.lock().await.take().expect("rx_captured");
-                    let captured_tok = rx_cap
-                        .await
-                        .expect("reader must capture stale payload & token");
-                    assert!(captured_tok.starts_with(&format!("{}:", peer_for_task.instance_id)));
+                    );
                 },
-            )
-            .await;
-        assert!(!bf_during_ok);
-        let _ = tx_release.send(());
-        let read_res = reader_handle
-            .lock()
-            .await
-            .take()
-            .expect("reader handle")
-            .await
-            .expect("join reader");
-        assert!(
-            read_res.is_none(),
-            "in-flight reader resuming after A's cleanup must reject stale aborted token"
-        );
-        assert!(
-            peer_r22_bf2.get_l1::<String>(bf_during_key).is_none(),
-            "stale in-flight backfill must not populate L1"
-        );
-        let bf_during_redis: Option<String> = redis::cmd("GET")
-            .arg(&bf_during_rkey)
-            .query_async(&mut r21_conn)
-            .await
-            .expect("redis get bf_during_key");
-        assert!(bf_during_redis.is_none());
-        assert!(peer_r22_bf2.active_set_owners.is_empty());
-
-        // Case 11 (Round-23): Live Redis Pub/Sub cross-replica peer read fencing evicts peer's backfilled L1
-        // without clobbering newer identical-bytes peer writes.
-        let replica_b_arc = Arc::new(replica_b);
-        let (sub_shutdown_tx, sub_shutdown_rx) = tokio::sync::watch::channel(false);
-        let (peer_fenced_tx, peer_fenced_rx) = tokio::sync::oneshot::channel::<String>();
-        let peer_fenced_tx_arc = Arc::new(std::sync::Mutex::new(Some(peer_fenced_tx)));
-        let peer_bf_key = "dash:r23_peer_backfill";
-        let peer_fenced_tx_listener = Arc::clone(&peer_fenced_tx_arc);
-        replica_b_arc.register_remote_payload_listener(move |payload| {
-            if let Some((_, tok)) = payload
-                .aborted_write_tokens
-                .iter()
-                .find(|(k, _)| k == peer_bf_key)
-            {
-                if let Ok(mut guard) = peer_fenced_tx_listener.lock() {
-                    if let Some(tx) = guard.take() {
-                        let _ = tx.send(tok.clone());
-                    }
-                }
-            }
-        });
-        let sub_handle = spawn_redis_invalidation_subscriber(
-            redis_url.clone(),
-            Arc::clone(&replica_b_arc),
-            sub_shutdown_rx,
-        );
-        let inv_channel = replica_b_arc.invalidation_channel();
-        for _ in 0..100 {
-            let numsub: (String, i64) = redis::cmd("PUBSUB")
-                .arg("NUMSUB")
-                .arg(&inv_channel)
-                .query_async(&mut r21_conn)
-                .await
-                .unwrap_or_else(|_| (inv_channel.clone(), 0));
-            if numsub.1 >= 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let peer_a_c11 = Arc::clone(&peer_r22_bf2);
-        let rep_b_c11 = Arc::clone(&replica_b_arc);
-        let peer_bf_ok = peer_r22_bf2
-            .set_checked_with_hooks(
-                peer_bf_key,
-                &"stale-peer-bf".to_string(),
-                Duration::from_secs(30),
-                Duration::from_secs(30),
-                &["dash:"],
                 || async {},
-                || async move {
-                    let key_inv = RemoteInvalidationPayload {
-                        origin: Some("origin-r23-peer-bf".to_string()),
-                        keys: vec![peer_bf_key.to_string()],
-                        prefixes: Vec::new(),
-                        epochs: BTreeMap::new(),
-                        bypass_l2_keys: Vec::new(),
-                        bypass_all_l2: false,
-                        committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
-                    };
-                    let raw_inv = serde_json::to_string(&key_inv).unwrap();
-                    peer_a_c11.apply_remote_invalidation(&raw_inv);
-                    rep_b_c11.apply_remote_invalidation(&raw_inv);
-                    let peer_hit = rep_b_c11
-                        .get::<String>(peer_bf_key, &["dash:"], Duration::from_secs(30))
-                        .await;
-                    assert_eq!(peer_hit.as_deref(), Some("stale-peer-bf"));
-                },
             )
             .await;
-        assert!(!peer_bf_ok);
-        let fenced_tok = tokio::time::timeout(Duration::from_secs(3), peer_fenced_rx)
-            .await
-            .expect("peer subscriber timeout")
-            .expect("peer fenced token");
-        assert!(fenced_tok.starts_with(&format!("{}:", peer_r22_bf2.instance_id)));
         assert!(
-            replica_b_arc.get_l1::<String>(peer_bf_key).is_none(),
-            "peer L1 entry backfilled before A cleanup must be evicted via aborted_write_tokens"
+            !pre_eval_ok,
+            "unguarded set_checked beaten by key invalidation before EVAL must abort"
         );
-        let peer_bf_rkey = replica_b_arc
-            .resolve_redis_key_checked(peer_bf_key, &["dash:"])
+        assert!(same_seq_peer.get_l1::<String>(r24_pre_key).is_none());
+        let r24_pre_rkey = replica_b
+            .resolve_redis_key_checked(r24_pre_key, &["dash:"])
             .await
-            .expect("resolve peer_bf_rkey");
-        let peer_bf_redis: Option<String> = redis::cmd("GET")
-            .arg(&peer_bf_rkey)
+            .expect("resolve r24_pre_rkey");
+        let r24_pre_redis: Option<String> = redis::cmd("GET")
+            .arg(&r24_pre_rkey)
             .query_async(&mut r21_conn)
             .await
-            .expect("redis get peer_bf_key");
-        assert!(peer_bf_redis.is_none());
+            .expect("get r24_pre_rkey");
+        assert!(r24_pre_redis.is_none());
+        assert!(same_seq_peer.active_set_owners.is_empty());
 
-        // Newer identical-bytes write on replica_b survives receiving peer A's older aborted token.
+        // Case 10 (Round-24): Persistent pending_key_invalidations survives l2_skip_keys_until expiry and reconnect;
+        // once Redis recovers, first get() flushes INVALIDATE_KEY_WITH_GEN_LUA, deletes stale L2, bumps gen:key,
+        // and blocks delayed stale SET_IF_GEN_LUA.
+        let persist_cache = GatewayCache::connect(GatewayCacheConfig {
+            redis_url: Some(redis_url.clone()),
+            key_prefix: format!("vm2test:r24pend:{}:", uuid::Uuid::new_v4().simple()),
+            ..GatewayCacheConfig::default()
+        })
+        .await;
+        let r24_pend_key = "dash:r24_persist_pend";
         assert!(
-            replica_b_arc
+            persist_cache
                 .set_checked(
-                    "dash:r23_peer_safe_same",
-                    &"same-peer-safe".to_string(),
+                    r24_pend_key,
+                    &"stale-persist".to_string(),
                     Duration::from_secs(30),
                     Duration::from_secs(30),
                     &["dash:"],
                 )
                 .await
         );
-        let safe_abort_payload = RemoteInvalidationPayload {
-            origin: Some("other-replica".to_string()),
-            keys: Vec::new(),
-            prefixes: Vec::new(),
-            epochs: BTreeMap::new(),
-            bypass_l2_keys: Vec::new(),
-            bypass_all_l2: false,
-            committed_billing_ops: Vec::new(),
-            aborted_write_tokens: vec![(
-                "dash:r23_peer_safe_same".to_string(),
-                "other-replica:99999".to_string(),
-            )],
-        };
-        replica_b_arc
-            .apply_remote_invalidation(&serde_json::to_string(&safe_abort_payload).unwrap());
-        assert_eq!(
-            replica_b_arc.get_l1::<String>("dash:r23_peer_safe_same"),
-            Some("same-peer-safe".to_string()),
-            "peer identical-bytes write with distinct token must survive remote abort"
+        let stale_ver_c10 = persist_cache
+            .read_key_version(r24_pend_key, &["dash:"])
+            .await
+            .expect("stale_ver_c10");
+        let stale_ep_c10 = persist_cache.invalidate_epoch();
+        persist_cache.delete_l1(r24_pend_key);
+        let byp_msg_c10 = serde_json::json!({
+            "origin": "peer-r24-pend",
+            "keys": [r24_pend_key],
+            "prefixes": [],
+            "bypass_l2_keys": [r24_pend_key],
+        })
+        .to_string();
+        persist_cache.apply_remote_invalidation(&byp_msg_c10);
+        // Simulate skip TTL expiry AND reconnect L1 wipe while pending_key_invalidations must remain intact.
+        persist_cache.l2_skip_keys_until.clear();
+        persist_cache.invalidate_all_after_reconnect("test_reconnect_keeps_pending_key");
+        persist_cache.set_l1(
+            r24_pend_key,
+            &"poison-l1".to_string(),
+            Duration::from_secs(30),
         );
-        let _ = sub_shutdown_tx.send(true);
-        let _ = sub_handle.await;
-
-        // Case 12 (Round-23): 256-token FIFO overflow evicts the aborted token while a reader is paused,
-        // so the reader's eviction-epoch check still rejects the stale backfill cleanly.
-        let fifo_key = "dash:r23_fifo_overflow";
-        let (tx_fifo_cap, rx_fifo_cap) = tokio::sync::oneshot::channel::<String>();
-        let (tx_fifo_rel, rx_fifo_rel) = tokio::sync::oneshot::channel::<()>();
-        let tx_fifo_cap_arc = Arc::new(tokio::sync::Mutex::new(Some(tx_fifo_cap)));
-        let rx_fifo_cap_arc = Arc::new(tokio::sync::Mutex::new(Some(rx_fifo_cap)));
-        let rx_fifo_rel_arc = Arc::new(tokio::sync::Mutex::new(Some(rx_fifo_rel)));
-        let fifo_handle = Arc::new(tokio::sync::Mutex::new(None));
-        let fifo_handle_hook = Arc::clone(&fifo_handle);
-        let peer_fifo_hook = Arc::clone(&peer_r22_bf2);
-
-        let fifo_set_ok = peer_r22_bf2
-            .set_checked_with_hooks(
-                fifo_key,
-                &"stale-fifo".to_string(),
-                Duration::from_secs(30),
-                Duration::from_secs(30),
-                &["dash:"],
-                || async {},
-                || async move {
-                    let key_inv = RemoteInvalidationPayload {
-                        origin: Some("origin-r23-fifo".to_string()),
-                        keys: vec![fifo_key.to_string()],
-                        prefixes: Vec::new(),
-                        epochs: BTreeMap::new(),
-                        bypass_l2_keys: Vec::new(),
-                        bypass_all_l2: false,
-                        committed_billing_ops: Vec::new(),
-                        aborted_write_tokens: Vec::new(),
-                    };
-                    peer_fifo_hook
-                        .apply_remote_invalidation(&serde_json::to_string(&key_inv).unwrap());
-                    let rx_rel = rx_fifo_rel_arc.lock().await.take().expect("rx_fifo_rel");
-                    let tx_cap = Arc::clone(&tx_fifo_cap_arc);
-                    let reader = Arc::clone(&peer_fifo_hook);
-                    let handle = tokio::spawn(async move {
-                        reader
-                            .get_with_hooks::<String, _, _, _, _>(
-                                fifo_key,
-                                &["dash:"],
-                                Duration::from_secs(30),
-                                || async {},
-                                move |payload, tok| {
-                                    let payload_owned = payload.to_string();
-                                    let tok_owned = tok.map(str::to_string);
-                                    async move {
-                                        assert_eq!(payload_owned, "\"stale-fifo\"");
-                                        let tok_str = tok_owned.expect("fifo token");
-                                        if let Some(tx) = tx_cap.lock().await.take() {
-                                            let _ = tx.send(tok_str);
-                                        }
-                                        let _ = rx_rel.await;
-                                    }
-                                },
-                            )
-                            .await
-                    });
-                    *fifo_handle_hook.lock().await = Some(handle);
-                    let rx_cap = rx_fifo_cap_arc.lock().await.take().expect("rx_fifo_cap");
-                    let _ = rx_cap.await.expect("fifo reader captured token");
-                },
-            )
-            .await;
-        assert!(!fifo_set_ok);
-        for idx in 0..MAX_ABORTED_WRITE_TOKENS {
-            peer_r22_bf2.record_aborted_write_token(&format!("overflow:{idx}"));
-        }
-        let _ = tx_fifo_rel.send(());
-        let fifo_read_res = fifo_handle
-            .lock()
-            .await
-            .take()
-            .expect("fifo handle")
-            .await
-            .expect("join fifo reader");
         assert!(
-            fifo_read_res.is_none(),
-            "paused read outliving 256-token FIFO history must fail closed"
+            persist_cache.get_l1::<String>(r24_pend_key).is_none(),
+            "get_l1 must stay suppressed after reconnect/TTL expiry while pending_key_invalidations holds key"
         );
-        assert!(peer_r22_bf2.get_l1::<String>(fifo_key).is_none());
-        assert!(peer_r22_bf2.active_set_owners.is_empty());
+        // Simulate Redis circuit open: get() must still fail closed.
+        for _ in 0..DEFAULT_CIRCUIT_FAILURE_THRESHOLD {
+            persist_cache.record_l2_error();
+        }
+        assert!(persist_cache.is_redis_circuit_open());
+        assert!(
+            persist_cache
+                .get::<String>(r24_pend_key, &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none()
+        );
+        // Circuit recovers -> next get() flushes INVALIDATE_KEY_WITH_GEN_LUA, deletes L2, bumps gen:key.
+        persist_cache.record_l2_success();
+        assert!(!persist_cache.is_redis_circuit_open());
+        assert!(
+            persist_cache
+                .get::<String>(r24_pend_key, &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "recovery get must flush pending_key_invalidations and miss stale Redis value"
+        );
+        let pend_redis_after: Option<String> = redis::cmd("GET")
+            .arg(&stale_ver_c10.rkey)
+            .query_async(&mut r21_conn)
+            .await
+            .expect("get stale_ver_c10");
+        assert!(pend_redis_after.is_none());
+        assert!(
+            persist_cache.read_key_gen(r24_pend_key).await.unwrap_or(0) >= 1,
+            "recovery flush must bump gen:key"
+        );
+        assert_eq!(
+            persist_cache
+                .set_checked_if_epoch_and_gen(
+                    r24_pend_key,
+                    &"delayed-stale-write".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    stale_ep_c10,
+                    Some(&stale_ver_c10),
+                )
+                .await,
+            CheckedSetOutcome::StaleGeneration,
+            "delayed guarded write with pre-flush gen must be rejected"
+        );
+
+        // Case 11 (Round-24): 256-entry PendingKeyInvalidationSet FIFO overflow escalates evicted key's
+        // prefix to pending_redis_bump = true and survives reconnect/TTL expiry.
+        let fifo_cache = GatewayCache::connect(GatewayCacheConfig {
+            redis_url: Some(redis_url.clone()),
+            key_prefix: format!("vm2test:r24fifo:{}:", uuid::Uuid::new_v4().simple()),
+            ..GatewayCacheConfig::default()
+        })
+        .await;
+        let fifo_old_key = "dash:r24_fifo_victim";
+        assert!(
+            fifo_cache
+                .set_checked(
+                    fifo_old_key,
+                    &"stale-fifo-victim".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        fifo_cache.delete_l1(fifo_old_key);
+        let victim_msg = serde_json::json!({
+            "origin": "peer-fifo",
+            "keys": [fifo_old_key],
+            "prefixes": [],
+            "bypass_l2_keys": [fifo_old_key],
+        })
+        .to_string();
+        fifo_cache.apply_remote_invalidation(&victim_msg);
+        for idx in 0..MAX_PENDING_KEY_INVALIDATIONS {
+            let overflow_k = format!("entity:r24_fill_{idx}");
+            let fill_msg = serde_json::json!({
+                "origin": "peer-fifo",
+                "keys": [overflow_k],
+                "prefixes": [],
+                "bypass_l2_keys": [overflow_k],
+            })
+            .to_string();
+            fifo_cache.apply_remote_invalidation(&fill_msg);
+        }
+        assert!(
+            fifo_cache
+                .epochs
+                .get("dash:")
+                .is_some_and(|e| e.pending_redis_bump),
+            "evicted prefixed key must escalate its dash: prefix to pending_redis_bump"
+        );
+        fifo_cache.l2_skip_keys_until.clear();
+        fifo_cache.invalidate_all_after_reconnect("fifo_reconnect");
+        assert!(
+            fifo_cache
+                .get::<String>(fifo_old_key, &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "escalated dash: prefix bump must orphan stale victim across reconnect"
+        );
+        assert!(
+            fifo_cache
+                .epochs
+                .get("dash:")
+                .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= 1)
+        );
+
+        // Case 12 (Round-24): Prefixless bypass_all_l2 increments global_bypass_seq for custom prefixes
+        // across reconnect & skip expiry, AND atomic MULTI/EXEC GET+PTTL caps L1 TTL.
+        let global_cache = GatewayCache::connect(GatewayCacheConfig {
+            redis_url: Some(redis_url.clone()),
+            key_prefix: format!("vm2test:r24glob:{}:", uuid::Uuid::new_v4().simple()),
+            ..GatewayCacheConfig::default()
+        })
+        .await;
+        let custom_key = "customr24:item";
+        assert!(
+            global_cache
+                .set_checked(
+                    custom_key,
+                    &"stale-custom".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_millis(1200),
+                    &["customr24:"],
+                )
+                .await
+        );
+        global_cache.delete_l1(custom_key);
+        let pttl_hit = global_cache
+            .get::<String>(custom_key, &["customr24:"], Duration::from_secs(30))
+            .await;
+        assert_eq!(pttl_hit.as_deref(), Some("stale-custom"));
+        let ttl_entry = global_cache.l1.get(custom_key).expect("backfilled l1");
+        let rem_ms = ttl_entry
+            .expires_at
+            .map(|e| e.saturating_duration_since(Instant::now()).as_millis())
+            .unwrap_or(0);
+        drop(ttl_entry);
+        assert!(
+            rem_ms > 0 && rem_ms <= 1250,
+            "atomic MULTI/EXEC PTTL must cap L1 TTL"
+        );
+        global_cache.apply_remote_invalidation(
+            r#"{"origin":"peer-global","keys":[],"prefixes":[],"bypass_all_l2":true}"#,
+        );
+        *global_cache.l2_skip_all_until.lock() = None;
+        global_cache.invalidate_all_after_reconnect("global_reconnect");
+        assert!(
+            global_cache
+                .get::<String>(custom_key, &["customr24:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "global_bypass_seq must bump customr24: epoch on Redis after reconnect"
+        );
+        assert!(
+            global_cache
+                .epochs
+                .get("customr24:")
+                .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= 1)
+        );
+        assert!(same_seq_peer.active_set_owners.is_empty());
     }
 }

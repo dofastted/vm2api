@@ -3172,6 +3172,16 @@ impl AuthStore for GatewayAuthStore {
                                     .await;
                                 if !l2_ok {
                                     self.mark_l2_stale(&hash);
+                                    self.cache
+                                        .publish_invalidation_payload(
+                                            std::slice::from_ref(&cache_key),
+                                            &[],
+                                            std::slice::from_ref(&cache_key),
+                                            false,
+                                            &[],
+                                            Some(&self.db),
+                                        )
+                                        .await;
                                 }
                             }
                         }

@@ -34,20 +34,8 @@ const USAGE_NUMERIC_FIELDS = [
 
 // Atomically subtract cost from cached balance only if key exists (avoids resurrecting evicted keys)
 const DEDUCT_BALANCE_LUA = `
-local raw = redis.call('GET', KEYS[1])
-if not raw then
-  return nil
-end
-local rs = string.char(30)
-local cur = raw
-if string.sub(raw, 1, 7) == rs .. 'vm2wt:' then
-  local sep = string.find(raw, rs, 8, true)
-  if not sep then
-    return nil
-  end
-  cur = string.sub(raw, sep + 1)
-end
-if not tonumber(cur) then
+local cur = redis.call('GET', KEYS[1])
+if not cur or not tonumber(cur) then
   return nil
 end
 local next = tonumber(cur) - tonumber(ARGV[1])
