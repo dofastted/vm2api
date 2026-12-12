@@ -2944,7 +2944,10 @@ mod tests {
             .expect("flush_pending");
         handed_over.enqueue_usage(usage_row("req_after_handover"));
         let st = handed_over.stats();
-        assert_eq!(st.pending_usage, 1, "row finished after handover must be queued");
+        assert_eq!(
+            st.pending_usage, 1,
+            "row finished after handover must be queued"
+        );
         assert_eq!(st.dropped_usage, 0);
 
         let shut_down = GatewayLogSink::new(lazy_test_pg_db(), cfg());
