@@ -29,8 +29,9 @@ use crate::{PlatformPreSanitizer, SanitizeError};
 use compact_str::CompactString;
 use gateway_ir::{
     AttemptDraft, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock, FlatItem,
-    FlatMedia, FlatRole, FlatTextVisitor, MediaKind, MediaSource, OfficialHarnessKind, SlotContext,
-    SystemDirective, TextVisitorScope, ToolChoice, transform_with_protection,
+    FlatMedia, FlatRole, FlatTextVisitor, MediaKind, MediaSource, OfficialHarnessKind, SealedBlob,
+    SlotContext, SystemDirective, TextVisitorScope, ToolChoice, VendorProto,
+    transform_with_protection,
 };
 use regex::{Captures, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -310,6 +311,8 @@ pub struct GeminiWafConfig {
     #[serde(default)]
     pub inbound_system_mode: InboundSystemMode,
     #[serde(default)]
+    pub preserve_thought_signatures: bool,
+    #[serde(default)]
     pub system_prompt_rules: Vec<InboundSystemPromptRule>,
     #[serde(default)]
     pub global_prompt: Option<String>,
@@ -356,6 +359,7 @@ impl Default for GeminiWafConfig {
         Self {
             system_placement: SystemPlacementMode::UserAttachment,
             inbound_system_mode: InboundSystemMode::Default,
+            preserve_thought_signatures: false,
             system_prompt_rules: Vec::new(),
             global_prompt: None,
             persona_preset: None,
@@ -502,6 +506,12 @@ impl GeminiWafConfig {
     }
 
     fn apply_compatibility_fields(&mut self, compat: &serde_json::Map<String, Value>) {
+        if let Some(preserve) = compat
+            .get("craggemini_preserve_thought_signatures")
+            .and_then(Value::as_bool)
+        {
+            self.preserve_thought_signatures = preserve;
+        }
         if let Some(preset) = compat
             .get("craggemini_persona_preset")
             .or_else(|| compat.get("persona_preset"))
@@ -1736,6 +1746,10 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         }
 
         let cfg = self.resolve_effective_config(draft);
+        draft.preserve_thinking_signatures = cfg.preserve_thought_signatures;
+        if !cfg.preserve_thought_signatures {
+            strip_gemini_thought_signatures(draft);
+        }
 
         // Step A (Classify): capture compact exemption, `had_caller_leading_system` (excluding any
         // pre-existing operator `global_prompt`), and detect/strip official `agy_cli` / harness
@@ -1817,6 +1831,44 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         }
 
         Ok(())
+    }
+}
+
+fn strip_gemini_thought_signatures(draft: &mut AttemptDraft) {
+    for index in 0..draft.items().len() {
+        let signature = match &draft.items()[index].block {
+            FlatBlock::Text { signature, .. }
+            | FlatBlock::Thinking { signature, .. }
+            | FlatBlock::ToolCall { signature, .. } => signature,
+            _ => continue,
+        };
+        if !signature
+            .as_ref()
+            .is_some_and(|sig| sig.proto == VendorProto::Gemini)
+        {
+            continue;
+        }
+        let item = &mut draft.items_mut()[index];
+        match &mut item.block {
+            FlatBlock::Text { signature, .. } | FlatBlock::ToolCall { signature, .. } => {
+                *signature = None
+            }
+            FlatBlock::Thinking {
+                signature, sealed, ..
+            } => {
+                *signature = None;
+                if let Some(SealedBlob::Opaque {
+                    proto: VendorProto::Gemini,
+                    payload: Value::Object(part),
+                }) = sealed
+                {
+                    part.remove("thoughtSignature");
+                    part.remove("thought_signature");
+                }
+            }
+            _ => continue,
+        }
+        item.readonly_protected = item.block.has_readonly_asset();
     }
 }
 
@@ -7265,6 +7317,7 @@ mod tests {
         ctx.persona_preset = Some(CompactString::const_new("official_full"));
 
         GeminiWafPreSanitizer::new(GeminiWafConfig {
+            preserve_thought_signatures: true,
             system_placement: SystemPlacementMode::System,
             ..GeminiWafConfig::default()
         })

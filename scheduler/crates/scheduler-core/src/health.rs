@@ -8,14 +8,15 @@ use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::lease::ActiveLease;
 use crate::node_state::{
-    ModelCooldownEntry, NodeRuntimeState, is_dataplane_hard_unschedulable_reason,
+    ModelCooldownEntry, NodeRuntimeState, TRANSIENT_BAN_MS, TransientBanHold,
+    is_dataplane_hard_unschedulable_reason,
 };
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
     ErrorClass, FailureReport, LeaseId, NodeKey, NodePenaltyDto, NodeType, PenaltyDeleteKeyDto,
-    Provider, QuotaHeaders, RequestId, SchedulerEventKind, UnrestResponse,
+    Provider, QuotaHeaders, RequestId, SchedulerEventKind, TransientBanCause, UnrestResponse,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -26,6 +27,7 @@ pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
 pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
+pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
@@ -87,6 +89,10 @@ pub struct PoisonNodeSnapshot {
     pub prev_consecutive_failures: u32,
     pub prev_sink_seq: u64,
     pub prev_sink_is_rate_limit: bool,
+    pub prev_sink_expires_at_ms: u64,
+    pub prev_transient_ban_until_ms: u64,
+    pub prev_transient_ban_cause: Option<TransientBanCause>,
+    pub prev_transient_ban_hold: Option<TransientBanHold>,
     pub prev_model_cooldown: Option<ModelCooldownEntry>,
     pub persisted_node_penalty: bool,
     pub persisted_model_penalty: bool,
@@ -126,6 +132,95 @@ fn has_independent_poison_hits(hits: &[PoisonNodeSnapshot]) -> bool {
     false
 }
 
+/// Returns `true` when an HTTP 403 `ErrorClass::AuthError` carries account/credential-level
+/// evidence (or no specific payload signature at all), so multiple broken/banned/unauthorized
+/// credentials fail over cleanly without triggering `PoisonAbort` cooldown rollback (#3526).
+///
+/// Generic non-account 403 rejections (e.g., request-payload rejections classified as `AuthError`
+/// by HTTP 403 callers) remain eligible for multi-node `PoisonAbort` detection across `>= 2`
+/// independent healthy nodes.
+fn is_account_level_403_auth_error(failure: &FailureReport) -> bool {
+    if failure.wording_only_ban
+        || failure
+            .upstream_reason
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || failure
+            .action_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+
+    let sig = failure
+        .error_signature
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let msg = failure
+        .error_message
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if sig.is_empty() && msg.is_empty() {
+        return true;
+    }
+
+    let sig_lower = sig.to_ascii_lowercase();
+    if matches!(
+        sig_lower.as_str(),
+        "upstream_403"
+            | "upstream_403_empty"
+            | "permission_denied"
+            | "permission_error"
+            | "auth_error"
+            | "authentication_error"
+            | "unauthorized"
+            | "unauthenticated"
+    ) {
+        return true;
+    }
+
+    let hay = format!("{sig_lower} {}", msg.to_ascii_lowercase());
+    const ACCOUNT_AUTH_TOKENS: &[&str] = &[
+        "auth_error",
+        "authentication",
+        "unauthorized",
+        "unauthenticated",
+        "not authorized",
+        "invalid_api_key",
+        "invalid api key",
+        "oauth",
+        "token_revoked",
+        "token_invalidated",
+        "invalid_grant",
+        "refresh_failed",
+        "credential",
+        "reauth",
+        "account",
+        "organization",
+        "workspace",
+        "verification_required",
+        "validation_required",
+        "verify your account",
+        "location_unsupported",
+        "unsupported_region",
+        "terms of service",
+        "tos_violation",
+        "suspended",
+        "banned",
+        "ban_suspected",
+        "permanent_ban",
+        "ineligible",
+        "billing",
+        "subscription",
+        "principal_identity_drift",
+        "service has been disabled",
+    ];
+    ACCOUNT_AUTH_TOKENS.iter().any(|tok| hay.contains(tok))
+}
+
 /// Apply upstream quota response headers to a node's runtime state.
 pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
@@ -135,7 +230,55 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
     }
+    if let Some(r5) = headers.reset_5h_at_ms.filter(|&ts| ts > 0) {
+        st.quota_reset_5h_at_ms = Some(r5);
+    }
+    if let Some(r7) = headers.reset_7d_at_ms.filter(|&ts| ts > 0) {
+        st.quota_reset_7d_at_ms = Some(r7);
+    }
     st.sync_fast(&node_rt.fast);
+}
+
+/// Inspect the soonest future cooldown / temporary park / quota reset timestamp on `node_rt`
+/// for registering event-driven `CooldownWakeupHeap` triggers.
+pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Option<u64> {
+    let st = node_rt.inner.lock();
+    let mut best: Option<u64> = None;
+    let mut consider = |ts: u64| {
+        if ts > now_ms {
+            best = Some(match best {
+                Some(prev) => prev.min(ts),
+                None => ts,
+            });
+        }
+    };
+    consider(st.node_cooldown_until_ms);
+    // Expiry of the fixed transient ban window: wake RecoveryWait tickets and resolve it.
+    consider(st.transient_ban_until_ms);
+    if let Some(tu) = st.temp_unschedulable_until_ms {
+        consider(tu);
+    }
+    for mc in st.model_cooldowns.values() {
+        consider(mc.until_ms);
+    }
+    for mc in st.model_group_cooldowns.values() {
+        consider(mc.until_ms);
+    }
+    if let Some(r5) = st.quota_reset_5h_at_ms {
+        consider(r5);
+    }
+    if let Some(r7) = st.quota_reset_7d_at_ms {
+        consider(r7);
+    }
+    for q in st.model_group_quotas.values() {
+        if let Some(p) = q.paused_until_ms {
+            consider(p);
+        }
+        if let Some(r) = q.reset_at_ms {
+            consider(r);
+        }
+    }
+    best
 }
 
 /// Compute normalized SHA-256 error signature stripping UUIDs, request IDs, timestamps,
@@ -343,6 +486,10 @@ pub fn apply_failure(
                 prev_consecutive_failures: st.consecutive_failures,
                 prev_sink_seq: st.sink_seq,
                 prev_sink_is_rate_limit: st.sink_is_rate_limit,
+                prev_sink_expires_at_ms: st.sink_expires_at_ms,
+                prev_transient_ban_until_ms: st.transient_ban_until_ms,
+                prev_transient_ban_cause: st.transient_ban_cause,
+                prev_transient_ban_hold: st.transient_ban_hold.clone(),
                 prev_model_cooldown: st.model_cooldowns.get(&model_snap_key).cloned(),
                 persisted_node_penalty: false,
                 persisted_model_penalty: false,
@@ -355,15 +502,24 @@ pub fn apply_failure(
 
     // 3. Apply cooldown / Sink state transitions under single non-nested NodeMutable lock.
     let mut emit_sunk = false;
+    let mut emit_ban: Option<TransientBanCause> = None;
     let mut emit_cooldown_detail: Option<String> = None;
     let mut penalty_to_persist: Option<NodePenaltyDto> = None;
 
     {
         let mut st = node_rt.inner.lock();
+        let was_ban_probe = st.is_half_open_probe_lease(&lease.lease_id);
         match effective_class {
             ErrorClass::RateLimit429 => {
                 let scope = resolve_cooldown_scope(lease, failure, true);
-                let retry_ms = failure.retry_after_sec.map(|s| s.saturating_mul(1000));
+                let header_reset_ms = failure
+                    .quota_headers
+                    .as_ref()
+                    .and_then(|q| q.resets_at_ms)
+                    .filter(|&r| r > now_ms)
+                    .map(|r| r.saturating_sub(now_ms).max(1_000));
+                let retry_ms = header_reset_ms
+                    .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)));
                 let quota_near_limit = snap
                     .and_then(|s| s.get_node(&lease.node_key).map(|node| (s, node)))
                     .map(|(s, node)| is_quota_near_limit_for_cooldown(s, node, &st, now_ms))
@@ -373,7 +529,8 @@ pub fn apply_failure(
                 let apply_cooldown = lease.node_type == NodeType::GeminiEnv
                     || api_endpoint_timed_cooldown
                     || failure.cooldown_scope.is_some()
-                    || retry_ms.is_some_and(|ms| ms > 5_000)
+                    || header_reset_ms.is_some()
+                    || retry_ms.is_some_and(|ms| ms >= 2_000)
                     || quota_near_limit;
 
                 // Sink on 429 (global restricted_band = 1) EXCEPT when an ApiEndpoint enters a
@@ -382,10 +539,12 @@ pub fn apply_failure(
                 if api_endpoint_timed_cooldown {
                     st.sink_seq = 0;
                     st.sink_is_rate_limit = false;
+                    st.sink_expires_at_ms = 0;
                 } else {
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
                     st.sink_is_rate_limit = true;
+                    st.sink_expires_at_ms = 0;
                     emit_sunk = true;
                 }
 
@@ -788,10 +947,11 @@ pub fn apply_failure(
             }
             ErrorClass::Timeout => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                st.sink_seq = seq;
-                emit_sunk = true;
-
+                // §12-1 with ted's Q3 = B: a pre-commit timeout no longer sinks the node. The
+                // c91ba3827 snowball guard keeps the staging: below the escalation threshold, or
+                // while a committed healthy stream is still in flight on this node, only the
+                // model is cooled (no sink, no node ban). Escalation bans the whole node for 30s
+                // (Unavailable); its expiry is resolved against the real recovery state (§13.2).
                 if st.consecutive_failures < PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD
                     || st.has_committed_in_flight()
                 {
@@ -858,6 +1018,9 @@ pub fn apply_failure(
                         }
                     }
                 } else {
+                    // Node-level escalation: 30s transient ban on top of the existing ladder.
+                    st.apply_transient_ban(TransientBanCause::Timeout, now_ms);
+                    emit_ban = Some(TransientBanCause::Timeout);
                     let step = if lease.is_probe_one {
                         st.node_cooldown_step
                     } else {
@@ -904,12 +1067,23 @@ pub fn apply_failure(
             | ErrorClass::Client4xx
             | ErrorClass::Unknown => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                // Always sink failing nodes within their tier so repeated 5xx / proxy / transport
-                // faults (even with `retry_after_sec: Some(0)`) move to sub-bucket 2 instead of
-                // staying first-choice in sub-bucket 0.
-                let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                st.sink_seq = seq;
-                emit_sunk = true;
+                if effective_class == ErrorClass::Server5xx {
+                    // §12-1: 5xx (even with `retry_after_sec: Some(0)`) bans the node for 30s
+                    // instead of sinking it; expiry is resolved against the real recovery state.
+                    st.apply_transient_ban(TransientBanCause::Server5xx, now_ms);
+                    emit_ban = Some(TransientBanCause::Server5xx);
+                } else {
+                    // Sink proxy / transport / unknown faults within their tier so repeated
+                    // failures (even with `retry_after_sec: Some(0)`) move to sub-bucket 2
+                    // instead of staying first-choice in sub-bucket 0.
+                    let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    st.sink_seq = seq;
+                    if !st.sink_is_rate_limit {
+                        st.sink_expires_at_ms =
+                            now_ms.saturating_add(TRANSIENT_SINK_RECOVERY_WINDOW_MS);
+                    }
+                    emit_sunk = true;
+                }
 
                 if failure.retry_after_sec != Some(0) {
                     let step = if lease.is_probe_one {
@@ -960,6 +1134,24 @@ pub fn apply_failure(
             | ErrorClass::KernelBusy
             | ErrorClass::PermanentBan => {}
         }
+        // Q1 = B: the single half-open probe failed with a transient fault -> ban again for 30s.
+        // The node is already banned, so Q3's model-level staging (and Transport's sink-only
+        // penalty) does not apply to its probe. Quota / auth / request faults keep their own
+        // handling; the node stays half-open and the next probe still passes those gates.
+        if was_ban_probe
+            && emit_ban.is_none()
+            && matches!(
+                effective_class,
+                ErrorClass::Timeout
+                    | ErrorClass::Server5xx
+                    | ErrorClass::Transport
+                    | ErrorClass::Unknown
+            )
+        {
+            let cause = st.transient_ban_cause.unwrap_or(TransientBanCause::Timeout);
+            st.apply_transient_ban(cause, now_ms);
+            emit_ban = Some(cause);
+        }
         st.sync_fast(&node_rt.fast);
     }
 
@@ -970,12 +1162,13 @@ pub fn apply_failure(
     // 4. Poison request multi-node rollback detection (403 or 5xx on >=2 distinct healthy nodes
     //    with the exact same normalized error signature while provider was healthy in last 5 min).
     //    Exclude `Overloaded529` and account-level `AuthError` so multiple broken/banned credentials
-    //    returning identical 403 bodies fail over cleanly instead of aborting and rolling back cooldowns.
+    //    returning identical 403 bodies fail over cleanly instead of aborting and rolling back cooldowns,
+    //    while non-account 403 request rejections (mapped to `AuthError` by HTTP 403 callers) still
+    //    trigger multi-node `PoisonAbort` and rollback.
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
-        && !matches!(
-            effective_class,
-            ErrorClass::Overloaded529 | ErrorClass::AuthError
-        )
+        && effective_class != ErrorClass::Overloaded529
+        && !(effective_class == ErrorClass::AuthError
+            && (failure.http_status != 403 || is_account_level_403_auth_error(failure)))
         && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 
@@ -1029,6 +1222,10 @@ pub fn apply_failure(
                     st.consecutive_failures = h.prev_consecutive_failures;
                     st.sink_seq = h.prev_sink_seq;
                     st.sink_is_rate_limit = h.prev_sink_is_rate_limit;
+                    st.sink_expires_at_ms = h.prev_sink_expires_at_ms;
+                    st.transient_ban_until_ms = h.prev_transient_ban_until_ms;
+                    st.transient_ban_cause = h.prev_transient_ban_cause;
+                    st.transient_ban_hold = h.prev_transient_ban_hold.clone();
                     match &h.prev_model_cooldown {
                         Some(prev_mc) => {
                             st.model_cooldowns.insert(h.model.clone(), prev_mc.clone());
@@ -1081,6 +1278,18 @@ pub fn apply_failure(
             Some(lease.node_key.clone()),
             Some(lease.request_id.clone()),
             Some(sunk_reason.to_owned()),
+        );
+    }
+    if let Some(cause) = emit_ban {
+        events.emit(
+            SchedulerEventKind::NodeCooldown,
+            Some(lease.resolved_pool_id.clone()),
+            Some(lease.node_key.clone()),
+            Some(lease.request_id.clone()),
+            Some(format!(
+                "transient_ban cause={} dur_ms={TRANSIENT_BAN_MS}",
+                cause.as_str()
+            )),
         );
     }
     if let Some(detail) = emit_cooldown_detail {
@@ -1198,6 +1407,7 @@ pub fn record_healthy_recovery(
     quota_group: Option<&str>,
     is_probe_one: bool,
     committed_lease_id: Option<&LeaseId>,
+    success_lease_id: Option<&LeaseId>,
     node_rt: &NodeRuntimeState,
     delta_ring: &DirtyDeltaRing,
     now_ms: u64,
@@ -1213,8 +1423,15 @@ pub fn record_healthy_recovery(
                 st.committed_leases.insert(lid.clone());
             }
         }
+        // Q1 = B: the half-open probe succeeded -> the transient ban is released.
+        if let Some(lid) = success_lease_id {
+            if st.release_transient_ban_on_probe_success(lid) {
+                cleared_active_cooldown = true;
+            }
+        }
         st.sink_seq = 0;
         st.sink_is_rate_limit = false;
+        st.sink_expires_at_ms = 0;
         st.consecutive_failures = 0;
         if !st.schedulable
             && st.unschedulable_reason.as_deref() == Some("no_ready_api_key")
@@ -1326,6 +1543,7 @@ pub fn unrest_node(
             if st.sink_seq > 0 {
                 st.sink_seq = 0;
                 st.sink_is_rate_limit = false;
+                st.sink_expires_at_ms = 0;
                 sink_cleared = true;
             }
             match model_scope
@@ -1346,10 +1564,14 @@ pub fn unrest_node(
                     }
                 }
                 None => {
-                    if st.node_cooldown_until_ms > 0 || st.permanent_unschedulable {
+                    if st.node_cooldown_until_ms > 0
+                        || st.permanent_unschedulable
+                        || st.has_transient_ban()
+                    {
                         cleared_cooldowns += 1;
                         cleared_scopes.push(CompactString::const_new("*"));
                     }
+                    st.clear_transient_ban();
                     st.node_cooldown_until_ms = 0;
                     st.node_cooldown_reason = None;
                     st.node_cooldown_step = 0;
@@ -1571,6 +1793,7 @@ mod tests {
             None,
             false,
             Some(&lid),
+            None,
             &rt,
             &delta_ring,
             1_000,
@@ -2050,6 +2273,7 @@ mod tests {
             Some("pro"),
             true,
             None,
+            None,
             &node,
             &delta,
             2_000,
@@ -2264,6 +2488,7 @@ mod tests {
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         };
 
         let (cls_during, _) = crate::admission::classify_node(
@@ -2364,6 +2589,7 @@ mod tests {
             &lease.model,
             None,
             false,
+            None,
             None,
             &node,
             &delta_ring,

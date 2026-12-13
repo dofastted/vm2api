@@ -40,7 +40,8 @@ import {
   fetchChatgptModelCatalog,
   refreshCodexAccessToken,
   resolveCodexCatalogVersion,
-  CODEX_USER_AGENT,
+  CODEX_CATALOG_ORIGINATOR,
+  CODEX_CATALOG_VERSION_CACHE_FILE,
 } from '../protocol/codex-models.mjs'
 import { codexUserAgentOverride } from '../protocol/codex-route.mjs'
 import { isGptSeriesId } from '../protocol/gpt-ids.mjs'
@@ -183,6 +184,11 @@ function isSharedCodexSingleWriter({ fetchImpl, codexKernelOps } = {}) {
   return modeFn() === 'shared'
 }
 
+function catalogVersionCachePath(projectRoot) {
+  const dataDir = String(process.env.KIN_DATA_DIR || '').trim() || path.join(projectRoot, 'data')
+  return path.join(dataDir, CODEX_CATALOG_VERSION_CACHE_FILE)
+}
+
 /**
  * Pull ChatGPT GPT/Codex ids into model_policy.
  * rotate=true (panel sync) may refresh OAuth via refresh_token (per-slot/ABI 1)
@@ -208,12 +214,7 @@ export async function syncCodexCatalog({
   }
   const catalogVersion = await resolveCodexCatalogVersion({
     configuredVersion: catalogClientVersion,
-    cachePath: path.join(
-      String(process.env.KIN_DATA_DIR || '').trim() || path.join(projectRoot, 'data'),
-      'codex-catalog-client.json',
-    ),
-    // Unit callers can provide the already resolved version while keeping
-    // their fetch mock reserved for ChatGPT catalog traffic.
+    cachePath: catalogVersionCachePath(projectRoot),
   })
   if (!catalogVersion.ok) {
     return {
@@ -1313,6 +1314,22 @@ export async function runVmTestChat(opts = {}) {
   let headers
   let identitySource = 'slot'
   if (codex) {
+    const catalogVersion = await resolveCodexCatalogVersion({
+      configuredVersion: opts.catalogClientVersion ?? routing.codex?.catalog_client_version,
+      cachePath: catalogVersionCachePath(projectRoot),
+    })
+    if (!catalogVersion.ok) {
+      const message = '无法获取 Codex catalog client 版本'
+      push('error', message)
+      return done({
+        ok: false,
+        vm_id: vmId,
+        model,
+        error: { code: catalogVersion.error, message },
+        log,
+        duration_ms: Date.now() - started,
+      })
+    }
     inbound = {
       model,
       input: codexTextInput(prompt),
@@ -1322,7 +1339,7 @@ export async function runVmTestChat(opts = {}) {
     if (effort) inbound.reasoning = { effort }
     if (serviceTier) inbound.service_tier = serviceTier
     headers = {
-      'user-agent': CODEX_USER_AGENT,
+      'user-agent': `${CODEX_CATALOG_ORIGINATOR}/${catalogVersion.version} (linux x86_64)`,
       'x-codex-installation-id': String(vm.device_id || vm.id),
       'session-id': `kin-test-${vmId}`,
       accept: 'text/event-stream',

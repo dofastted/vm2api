@@ -458,6 +458,19 @@ function memberDigest(file) {
   return entry
 }
 
+export function cragV2MemberMatches(file, digest) {
+  return memberDigest(file).digest === digest
+}
+
+function safeCragMemberPath(rel) {
+  return (
+    !rel.includes('\\') &&
+    !rel.includes('\0') &&
+    !rel.includes(':') &&
+    rel.split('/').every((part) => part && part !== '.' && part !== '..')
+  )
+}
+
 export function verifyCragV2Tree(
   dir,
   {
@@ -553,12 +566,7 @@ export function verifyCragV2Tree(
   }
   const present = new Set(listed.filter((rel) => rel !== 'manifest.json'))
   for (const rel of expected) {
-    if (
-      rel.includes('\\') ||
-      rel.includes('\0') ||
-      rel.includes(':') ||
-      rel.split('/').some((part) => !part || part === '.' || part === '..')
-    ) {
+    if (!safeCragMemberPath(rel)) {
       return { ok: false, code: 'crag_v2_manifest_invalid', error: `CRAG v2 manifest path is unsafe: ${rel}` }
     }
     if (!/^[a-f0-9]{64}$/.test(manifest.sha256[rel])) {
@@ -822,20 +830,51 @@ function restoreDirectoryContents(backup, dest) {
   }
 }
 
-export function stageCragV2Tree(src, dest, { arch, allowUnbundledStore, sharedClaudeStoreRoot } = {}) {
+export function linkOrCopyCragFile(src, dest) {
+  try {
+    fs.linkSync(src, dest)
+    return true
+  } catch {
+    fs.copyFileSync(src, dest)
+    return false
+  }
+}
+
+function backupCragTree(src, dest) {
+  const stat = fs.lstatSync(src)
+  if (stat.isFile()) {
+    linkOrCopyCragFile(src, dest)
+    return
+  }
+  if (!stat.isDirectory()) {
+    fs.cpSync(src, dest, { dereference: false })
+    return
+  }
+  fs.mkdirSync(dest)
+  for (const name of fs.readdirSync(src)) backupCragTree(path.join(src, name), path.join(dest, name))
+}
+
+export function stageCragV2Tree(src, dest, verifyOpts = {}) {
+  if (fs.lstatSync(dest, { throwIfNoEntry: false })) {
+    const source = verifyCragV2Tree(src, verifyOpts)
+    if (!source.ok) return source
+    const delta = publishCragV2Delta(src, dest, source.manifest, verifyOpts)
+    if (delta) return delta
+  }
+
   const parent = path.dirname(dest)
   const staging = fs.mkdtempSync(path.join(parent, `.${path.basename(dest)}.new-`))
   let backup = ''
   try {
-    fs.cpSync(src, staging, { recursive: true, dereference: false })
+    fs.cpSync(src, staging, {
+      recursive: true,
+      dereference: false,
+      mode: fs.constants.COPYFILE_FICLONE,
+      filter: () => true,
+    })
     // mkdtemp is 0700. The slot user is not root, so it cannot exec the bootstrap inside it.
     fs.chmodSync(staging, 0o755)
-    const verifyOpts = {
-      ...(arch ? { arch } : {}),
-      ...(allowUnbundledStore !== undefined ? { allowUnbundledStore } : {}),
-      ...(sharedClaudeStoreRoot ? { sharedClaudeStoreRoot } : {}),
-    }
-    const verified = verifyCragV2Tree(staging, Object.keys(verifyOpts).length ? verifyOpts : undefined)
+    const verified = verifyCragV2Tree(staging, verifyOpts)
     if (!verified.ok) {
       fs.rmSync(staging, { recursive: true, force: true })
       return verified
@@ -850,9 +889,16 @@ export function stageCragV2Tree(src, dest, { arch, allowUnbundledStore, sharedCl
     if (!had) fs.renameSync(staging, dest)
     else {
       backup = `${staging}.bak`
-      fs.cpSync(dest, backup, { recursive: true, dereference: false })
+      try {
+        backupCragTree(dest, backup)
+      } catch (error) {
+        fs.rmSync(backup, { recursive: true, force: true })
+        throw error
+      }
       try {
         publishCragTree(staging, dest, verified.claudePath)
+        const published = verifyCragV2Tree(dest, { ...verifyOpts, allowPreviousClaude: true })
+        if (!published.ok) throw Object.assign(new Error(published.error), { code: published.code })
       } catch (error) {
         restoreDirectoryContents(backup, dest)
         fs.rmSync(backup, { recursive: true, force: true })
@@ -863,7 +909,11 @@ export function stageCragV2Tree(src, dest, { arch, allowUnbundledStore, sharedCl
     }
   } catch (error) {
     fs.rmSync(staging, { recursive: true, force: true })
-    return { ok: false, code: 'crag_v2_stage_failed', error: String(error?.message || error) }
+    return {
+      ok: false,
+      code: error?.code?.startsWith('crag_v2_') ? error.code : 'crag_v2_stage_failed',
+      error: String(error?.message || error),
+    }
   }
   return {
     ok: true,
@@ -889,32 +939,191 @@ function activeClaudeDirOfTree(dir) {
   }
 }
 
-function publishCragTree(src, dest, nextClaudePath = '') {
+function cragTreeRemovals(dest, next, nextClaudePath) {
+  if (!fs.lstatSync(dest).isDirectory()) throw new Error('CRAG v2 destination is not a directory')
+  const listed = listCragV2Files(dest)
+  if (!Array.isArray(listed)) throw new Error(listed.error)
   const prevDir = activeClaudeDirOfTree(dest)
   const nextDir = String(nextClaudePath || '').split('/')[0]
   const upgradedVersion = Boolean(prevDir && nextDir && prevDir !== nextDir)
-  const next = new Set(listCragV2Files(src))
-  for (const rel of next) replaceFile(path.join(src, rel), path.join(dest, rel))
-  for (const rel of listCragV2Files(dest)) {
-    if (next.has(rel)) continue
-    // On an official Claude version upgrade, retain only the immediately previous
-    // active directory so running slots survive until restart and clean up older
-    // superseded versions. On a same-version resync, keep any previously retained
-    // directory intact because a running slot may still exec it before restart.
-    const keepPrevious = upgradedVersion
-      ? retainedClaudePath(rel, nextClaudePath) && rel.startsWith(`${prevDir}/`)
-      : retainedClaudePath(rel, nextClaudePath)
-    if (keepPrevious) continue
-    fs.rmSync(path.join(dest, rel), { force: true })
-  }
+  const obsoleteDirs = new Set()
   if (upgradedVersion) {
     for (const entry of fs.readdirSync(dest, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !CRAG_CLAUDE_DIR_RE.test(entry.name)) continue
-      if (entry.name === nextDir || entry.name === prevDir) continue
-      try {
-        fs.rmSync(path.join(dest, entry.name), { recursive: true, force: true })
-      } catch {}
+      if (
+        entry.isDirectory() &&
+        CRAG_CLAUDE_DIR_RE.test(entry.name) &&
+        entry.name !== nextDir &&
+        entry.name !== prevDir
+      ) {
+        obsoleteDirs.add(entry.name)
+      }
     }
+  }
+  const files = listed.filter((rel) => {
+    if (next.has(rel) || obsoleteDirs.has(rel.split('/')[0])) return false
+    return !retainedClaudePath(rel, nextClaudePath)
+  })
+  return { files, obsoleteDirs }
+}
+
+function publishCragTree(src, dest, nextClaudePath = '') {
+  const next = new Set(listCragV2Files(src))
+  const { files, obsoleteDirs } = cragTreeRemovals(dest, next, nextClaudePath)
+  for (const rel of next) replaceFile(path.join(src, rel), path.join(dest, rel))
+  for (const rel of files) fs.rmSync(path.join(dest, rel), { force: true })
+  for (const rel of obsoleteDirs) fs.rmSync(path.join(dest, rel), { recursive: true, force: true })
+}
+
+export function publishCragV2Delta(src, dest, manifest, verifyOpts = {}) {
+  const liveOpts = { ...verifyOpts, allowPreviousClaude: true }
+  const current = verifyCragV2Tree(dest, liveOpts)
+  if (!current.ok) return null
+  let staging = ''
+  let backup = ''
+  const applied = []
+  const createdDirs = []
+  const commit = () => {
+    if (backup) fs.rmSync(backup, { recursive: true, force: true })
+    backup = ''
+  }
+  const rollback = () => {
+    if (!backup) return
+    while (applied.length) {
+      const { rel, existed } = applied.at(-1)
+      const file = path.join(dest, rel)
+      if (existed) fs.renameSync(path.join(backup, rel), file)
+      else fs.rmSync(file, { force: true })
+      applied.pop()
+    }
+    while (createdDirs.length) {
+      fs.rmdirSync(createdDirs.at(-1))
+      createdDirs.pop()
+    }
+    commit()
+  }
+  const ensureLiveDir = (dir) => {
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false })
+    if (stat?.isDirectory()) return
+    if (stat) throw new Error('CRAG v2 destination parent is not a directory')
+    ensureLiveDir(path.dirname(dir))
+    fs.mkdirSync(dir)
+    createdDirs.push(dir)
+  }
+  try {
+    if (!fs.lstatSync(src).isDirectory()) throw new Error('CRAG v2 source is not a directory')
+    const listed = listCragV2Files(src)
+    if (!Array.isArray(listed)) return listed
+    const available = new Set(listed)
+    if (!available.has('manifest.json')) throw new Error('CRAG v2 source manifest is missing')
+    const manifestBytes = fs.readFileSync(path.join(src, 'manifest.json'))
+    if (JSON.stringify(JSON.parse(manifestBytes)) !== JSON.stringify(manifest)) {
+      throw new Error('CRAG v2 source manifest changed before publication')
+    }
+    const manifestSha = crypto.createHash('sha256').update(manifestBytes).digest('hex')
+    const nextClaudePath = resolveManifestClaudePath(manifest)?.path
+    const next = new Set([...listed, ...Object.keys(manifest.sha256)])
+    const write = [...next].filter((rel) => rel !== 'manifest.json')
+    write.push('manifest.json')
+    const changed = new Map()
+    for (const rel of write) {
+      if (!safeCragMemberPath(rel)) throw new Error('CRAG v2 manifest path is unsafe')
+      const live = path.join(dest, rel)
+      const memberSha = Object.hasOwn(manifest.sha256, rel) ? manifest.sha256[rel] : null
+      if (
+        memberSha &&
+        current.manifest.sha256[rel] === memberSha &&
+        fs.lstatSync(live, { throwIfNoEntry: false })?.isFile()
+      )
+        continue
+      if (!available.has(rel)) {
+        return { ok: false, code: 'crag_v2_hash_mismatch', error: `CRAG v2 package missing ${rel}` }
+      }
+      const source = path.join(src, rel)
+      if (
+        !memberSha &&
+        rel !== 'manifest.json' &&
+        !(verifyOpts.allowPreviousClaude && retainedClaudePath(rel, nextClaudePath))
+      ) {
+        return { ok: false, code: 'crag_v2_hash_mismatch', error: `CRAG v2 package has unlisted file ${rel}` }
+      }
+      if (!memberSha && filesEqual(source, live)) continue
+      changed.set(rel, rel === 'manifest.json' ? manifestSha : (memberSha ?? memberDigest(source).digest))
+    }
+
+    const copyPaths = new Set([''])
+    for (const rel of changed.keys()) {
+      let current = rel
+      while (!copyPaths.has(current)) {
+        copyPaths.add(current)
+        current = path.posix.dirname(current)
+        if (current === '.') break
+      }
+    }
+    staging = fs.mkdtempSync(path.join(path.dirname(dest), `.${path.basename(dest)}.new-`))
+    fs.cpSync(src, staging, {
+      recursive: true,
+      dereference: false,
+      mode: fs.constants.COPYFILE_FICLONE,
+      filter: (source) => copyPaths.has(path.relative(src, source).split(path.sep).join('/')),
+    })
+    for (const [rel, expected] of changed) {
+      const staged = path.join(staging, rel)
+      const stat = fs.lstatSync(staged)
+      if (!stat.isFile() || !cragV2MemberMatches(staged, expected)) {
+        return { ok: false, code: 'crag_v2_hash_mismatch', error: `CRAG v2 hash mismatch: ${rel}` }
+      }
+      if ((stat.mode & 0o7777) !== 0o755) fs.chmodSync(staged, 0o755)
+    }
+
+    const { files, obsoleteDirs } = cragTreeRemovals(dest, next, nextClaudePath)
+    backup = `${staging}.bak`
+    fs.mkdirSync(backup)
+    const saved = new Set()
+    for (const rel of [...changed.keys(), ...files]) {
+      const live = path.join(dest, rel)
+      const stat = fs.lstatSync(live, { throwIfNoEntry: false })
+      if (!stat) continue
+      if (!stat.isFile()) throw new Error(`CRAG v2 destination member is not a file: ${rel}`)
+      const out = path.join(backup, rel)
+      fs.mkdirSync(path.dirname(out), { recursive: true })
+      if (!linkOrCopyCragFile(live, out) && !cragV2MemberMatches(out, memberDigest(live).digest)) {
+        throw new Error(`CRAG v2 undo copy failed verification: ${rel}`)
+      }
+      saved.add(rel)
+    }
+    for (const rel of obsoleteDirs) {
+      fs.renameSync(path.join(dest, rel), path.join(backup, rel))
+      applied.push({ rel, existed: true })
+    }
+    for (const rel of files) {
+      fs.rmSync(path.join(dest, rel), { force: true })
+      applied.push({ rel, existed: saved.has(rel) })
+    }
+    for (const rel of changed.keys()) {
+      const live = path.join(dest, rel)
+      ensureLiveDir(path.dirname(live))
+      fs.renameSync(path.join(staging, rel), live)
+      applied.push({ rel, existed: saved.has(rel) })
+    }
+    if (!cragV2MemberMatches(path.join(dest, 'manifest.json'), manifestSha)) {
+      throw Object.assign(new Error('CRAG v2 published manifest changed'), { code: 'crag_v2_hash_mismatch' })
+    }
+    const published = verifyCragV2Tree(dest, liveOpts)
+    if (!published.ok) throw Object.assign(new Error(published.error), { code: published.code })
+    return { ok: true, rollback, commit }
+  } catch (error) {
+    try {
+      rollback()
+    } catch {
+      return { ok: false, code: 'crag_v2_stage_failed', error: 'CRAG v2 publication failed; undo backup retained' }
+    }
+    return {
+      ok: false,
+      code: error?.code?.startsWith('crag_v2_') ? error.code : 'crag_v2_stage_failed',
+      error: String(error?.message || error),
+    }
+  } finally {
+    if (staging) fs.rmSync(staging, { recursive: true, force: true })
   }
 }
 
@@ -1931,8 +2140,8 @@ function replaceFile(src, dest) {
   if (!src || src === dest || sameFile(src, dest)) return false
   if (filesEqual(src, dest)) return false
   fs.mkdirSync(path.dirname(dest), { recursive: true })
-  const tmp = path.join(path.dirname(dest), `.${path.basename(dest)}.${process.pid}.new`)
-  fs.copyFileSync(src, tmp)
+  const tmp = path.join(path.dirname(dest), `.${path.basename(dest)}.${crypto.randomUUID()}.new`)
+  fs.copyFileSync(src, tmp, fs.constants.COPYFILE_EXCL)
   try {
     fs.chmodSync(tmp, 0o755)
   } catch {}
@@ -1976,15 +2185,16 @@ function chownTree(root, uid, gid) {
   const g = Number(gid)
   if (!Number.isInteger(u) || !Number.isInteger(g) || u < 0 || g < 0) return
   const walk = (p) => {
-    try {
-      fs.chownSync(p, u, g)
-    } catch {}
     let st
     try {
       st = fs.lstatSync(p)
     } catch {
       return
     }
+    try {
+      const owner = st.isSymbolicLink() ? fs.statSync(p) : st
+      if (owner.uid !== u || owner.gid !== g) fs.chownSync(p, u, g)
+    } catch {}
     if (!st.isDirectory()) return
     let names = []
     try {

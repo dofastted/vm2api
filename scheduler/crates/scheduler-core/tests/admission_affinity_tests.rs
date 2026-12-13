@@ -101,6 +101,7 @@ fn base_req(
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     }
 }
 
@@ -6206,6 +6207,860 @@ async fn idle_first_exemption_learns_machine_id_when_a_known_session_is_seen_aga
 }
 
 #[tokio::test]
+async fn queue_recovery_wait_wakes_via_cooldown_heap_and_clears_transient_tried_while_preserving_hard_excludes()
+ {
+    let clock = Arc::new(scheduler_core::ManualClock::new(100_000));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_q_rec"),
+        queue_max: 8,
+        queue_wait_ms: 2_500,
+        recovery_wait_ms: 2_500,
+        members: vec![
+            member_cfg("api_endpoint:ep1", NodeType::ApiEndpoint, "ep1", 1),
+            member_cfg("api_endpoint:ep2", NodeType::ApiEndpoint, "ep2", 2),
+        ],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_q"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![
+                node_cfg(
+                    "api_endpoint:ep1",
+                    NodeType::ApiEndpoint,
+                    "ep1",
+                    Provider::Anthropic,
+                    10,
+                    2,
+                    4,
+                ),
+                node_cfg(
+                    "api_endpoint:ep2",
+                    NodeType::ApiEndpoint,
+                    "ep2",
+                    Provider::Anthropic,
+                    5,
+                    2,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Put both ep1 and ep2 into 1s 429 cooldown (`until = 101_000`).
+    for (i, expected_nk) in ["api_endpoint:ep1", "api_endpoint:ep2"]
+        .into_iter()
+        .enumerate()
+    {
+        let l = eng
+            .acquire(base_req(
+                &format!("seed-{i}"),
+                "pool_q_rec",
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                &format!("s-seed-{i}"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(l.selected_node.node_key, expected_nk);
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(429),
+            error_class: Some(ErrorClass::RateLimit429),
+            error_signature: Some("rate_limit_error".to_owned()),
+            error_message: None,
+            retry_after_sec: Some(1),
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+            ..Default::default()
+        });
+    }
+
+    // Request carries ep1 in hard `exclude_nodes` and ep2 in `transient_tried_nodes`.
+    // When both are in 429 cooldown, request enters queue wait; upon recovery wake,
+    // `transient_tried_nodes` clears so ep2 is chosen, while hard-excluded ep1 stays skipped.
+    let mut wait_req = base_req(
+        "req_wait_rec",
+        "pool_q_rec",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_wait_rec",
+        None,
+    );
+    wait_req.exclude_nodes = vec![CompactString::const_new("api_endpoint:ep1")];
+    wait_req.transient_tried_nodes = vec![CompactString::const_new("api_endpoint:ep2")];
+
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move { eng.acquire(wait_req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(eng.live_snapshot().pools[0].queue_depth, 1);
+
+    clock.advance_ms(1_100);
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("api_endpoint:ep1"),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("api_endpoint:ep2"),
+                ..Default::default()
+            },
+        ],
+    });
+
+    let acq = waiter
+        .await
+        .unwrap()
+        .expect("waiter must recover via queue");
+    assert_eq!(acq.selected_node.node_key, "api_endpoint:ep2");
+    assert_eq!(
+        acq.explain.affinity.why,
+        Some(AffinityWhy::PoolFullQueueWake)
+    );
+    release_ok(&eng, &acq.lease_id);
+}
+
+/// #3755 RecoveryWait: a request whose only way forward is a cooldown about to end waits in the
+/// recovery queue and is woken by the `CooldownWakeupHeap` alone (no release, telemetry or unrest
+/// event); R9 reports `queue_kind = recovery`.
+#[tokio::test]
+async fn recovery_wait_wakes_on_cooldown_expiry() {
+    let clock = Arc::new(scheduler_core::ManualClock::new(100_000));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_qk"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_qk"),
+                queue_max: 8,
+                queue_wait_ms: 2_500,
+                recovery_wait_ms: 2_500,
+                members: vec![member_cfg(
+                    "api_endpoint:ep1",
+                    NodeType::ApiEndpoint,
+                    "ep1",
+                    1,
+                )],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg(
+                "api_endpoint:ep1",
+                NodeType::ApiEndpoint,
+                "ep1",
+                Provider::Anthropic,
+                10,
+                2,
+                4,
+            )],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let l = eng
+        .acquire(base_req(
+            "seed",
+            "pool_qk",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-seed",
+            None,
+        ))
+        .await
+        .unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: l.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: Some("rate_limit_error".to_owned()),
+        retry_after_sec: Some(1),
+        ..Default::default()
+    });
+
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move {
+            eng.acquire(base_req(
+                "req_qk",
+                "pool_qk",
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                "s_qk",
+                None,
+            ))
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished());
+    assert_eq!(eng.live_snapshot().pools[0].queue_depth, 1);
+    // Only the clock moves past the cooldown: the heap's own timer must wake the ticket.
+    clock.advance_ms(1_100);
+    let acq = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("woken by the cooldown heap")
+        .unwrap()
+        .expect("waiter recovers via queue");
+    assert_eq!(acq.selected_node.node_key, "api_endpoint:ep1");
+    assert_eq!(
+        acq.explain.affinity.why,
+        Some(AffinityWhy::PoolFullQueueWake)
+    );
+    assert_eq!(acq.explain.queue_kind, Some(QueueKind::Recovery));
+    release_ok(&eng, &acq.lease_id);
+}
+
+#[tokio::test]
+async fn handoff_pool_orders_waiters_by_tier_band_role_reset_and_enforces_band0_stage1_with_aging_promotion()
+ {
+    // Part A: Strict `(restricted_band ASC, member_role ASC, weight_tier DESC, Auto7dReset soonest)` ordering.
+    let eng_rank = SchedulerEngine::new(EngineOptions::default());
+    let mut stdby = member_cfg("claude_vm:stdby_t10", NodeType::ClaudeVm, "stdby_t10", 2);
+    stdby.member_role = MemberRole::Standby;
+    eng_rank.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_rank"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_rank"),
+                members: vec![
+                    member_cfg("claude_vm:b1_t10", NodeType::ClaudeVm, "b1_t10", 1),
+                    stdby,
+                    member_cfg("claude_vm:act_t5", NodeType::ClaudeVm, "act_t5", 3),
+                    member_cfg("claude_vm:act_t10", NodeType::ClaudeVm, "act_t10", 4),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:b1_t10",
+                    NodeType::ClaudeVm,
+                    "b1_t10",
+                    Provider::Anthropic,
+                    10,
+                    2,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:stdby_t10",
+                    NodeType::ClaudeVm,
+                    "stdby_t10",
+                    Provider::Anthropic,
+                    10,
+                    2,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:act_t5",
+                    NodeType::ClaudeVm,
+                    "act_t5",
+                    Provider::Anthropic,
+                    5,
+                    2,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:act_t10",
+                    NodeType::ClaudeVm,
+                    "act_t10",
+                    Provider::Anthropic,
+                    10,
+                    2,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:b1_t10"),
+            quota_util_5h_pct: Some(88.0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+
+    let acq_rank = eng_rank
+        .acquire(base_req(
+            "r_rank",
+            "pool_rank",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_rank",
+            None,
+        ))
+        .await
+        .unwrap();
+    let order_keys: Vec<&str> = acq_rank
+        .explain
+        .order
+        .iter()
+        .map(|o| o.node.as_str())
+        .collect();
+    assert_eq!(
+        order_keys,
+        vec![
+            "claude_vm:act_t10",
+            "claude_vm:act_t5",
+            "claude_vm:stdby_t10",
+            "claude_vm:b1_t10",
+        ]
+    );
+    release_ok(&eng_rank, &acq_rank.lease_id);
+
+    // Part B: `Auto7dReset` + `SoonestWindowReset` picks node resetting sooner.
+    let mut n_late = node_cfg(
+        "claude_vm:n_late",
+        NodeType::ClaudeVm,
+        "n_late",
+        Provider::Anthropic,
+        10,
+        2,
+        4,
+    );
+    n_late.weight_tier_mode = WeightTierMode::Auto7dReset;
+    let mut n_soon = node_cfg(
+        "claude_vm:n_soon",
+        NodeType::ClaudeVm,
+        "n_soon",
+        Provider::Anthropic,
+        10,
+        2,
+        4,
+    );
+    n_soon.weight_tier_mode = WeightTierMode::Auto7dReset;
+    let now_wall = scheduler_core::now_ms();
+    let eng_7d = SchedulerEngine::new(EngineOptions::default());
+    eng_7d.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_7d"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_7d"),
+                members: vec![
+                    member_cfg("claude_vm:n_late", NodeType::ClaudeVm, "n_late", 1),
+                    member_cfg("claude_vm:n_soon", NodeType::ClaudeVm, "n_soon", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![n_late, n_soon],
+            ..Default::default()
+        },
+        initial_telemetry: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:n_late"),
+                quota_reset_7d_at_ms: Some(Some(now_wall + 5 * 86_400_000)),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:n_soon"),
+                quota_reset_7d_at_ms: Some(Some(now_wall + 3_600_000)),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let acq_7d = eng_7d
+        .acquire(base_req(
+            "r_7d",
+            "pool_7d",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_7d",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(acq_7d.selected_node.node_key, "claude_vm:n_soon");
+    release_ok(&eng_7d, &acq_7d.lease_id);
+
+    // Part C: `PoolAdmissionQueue` 5s aging promotion lets aged Normal beat newer Continuing.
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_000_000));
+    let eng_age = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    eng_age.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_age"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_age"),
+                queue_max: 8,
+                queue_wait_ms: 3_000,
+                recovery_wait_ms: 3_000,
+                members: vec![member_cfg("claude_vm:age1", NodeType::ClaudeVm, "age1", 1)],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg(
+                "claude_vm:age1",
+                NodeType::ClaudeVm,
+                "age1",
+                Provider::Anthropic,
+                10,
+                1,
+                4,
+            )],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Seed continuing session pin for `s_cont`, then hold the single concurrency slot.
+    let seed = eng_age
+        .acquire(base_req(
+            "seed_cont",
+            "pool_age",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_cont",
+            None,
+        ))
+        .await
+        .unwrap();
+    eng_age.commit(CommitRequest {
+        lease_id: seed.lease_id.clone(),
+    });
+    release_ok(&eng_age, &seed.lease_id);
+
+    let holder = eng_age
+        .acquire(base_req(
+            "hold",
+            "pool_age",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_hold",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let w_norm = tokio::spawn({
+        let eng = Arc::clone(&eng_age);
+        let tx = wake_tx.clone();
+        async move {
+            let acq = eng
+                .acquire(base_req(
+                    "w_norm",
+                    "pool_age",
+                    "claude-sonnet-4",
+                    ModelFamily::Claude,
+                    "s_norm",
+                    None,
+                ))
+                .await
+                .unwrap();
+            let _ = tx.send("normal");
+            acq
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    clock.advance_ms(5_100);
+    let w_cont = tokio::spawn({
+        let eng = Arc::clone(&eng_age);
+        let tx = wake_tx;
+        async move {
+            let acq = eng
+                .acquire(base_req(
+                    "w_cont",
+                    "pool_age",
+                    "claude-sonnet-4",
+                    ModelFamily::Claude,
+                    "s_cont",
+                    None,
+                ))
+                .await
+                .unwrap();
+            let _ = tx.send("continuing");
+            acq
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(eng_age.live_snapshot().pools[0].queue_depth, 2);
+
+    release_ok(&eng_age, &holder.lease_id);
+    let first = wake_rx.recv().await.unwrap();
+    assert_eq!(
+        first, "normal",
+        "Normal ticket aged >= 5,000ms must outrank newer Continuing ticket on handoff"
+    );
+    let norm_acq = w_norm.await.unwrap();
+    release_ok(&eng_age, &norm_acq.lease_id);
+    let second = wake_rx.recv().await.unwrap();
+    assert_eq!(second, "continuing");
+    let cont_acq = w_cont.await.unwrap();
+    release_ok(&eng_age, &cont_acq.lease_id);
+}
+
+#[tokio::test]
+async fn slot_switch_releases_l1_keeps_l2_until_expiry() {
+    // §12-3: a slot switch releases only the L1 session pin; the L2 device binding stays on
+    // its home until `expires_at_ms`, even after the switched turn commits elsewhere.
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_000_000));
+    let eng = SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    );
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_sw_atom"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_sw_atom"),
+                machine_ttl_seconds: 60,
+                members: vec![
+                    member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                    member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm1",
+                    NodeType::ClaudeVm,
+                    "vm1",
+                    Provider::Anthropic,
+                    10,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:vm2",
+                    NodeType::ClaudeVm,
+                    "vm2",
+                    Provider::Anthropic,
+                    5,
+                    4,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Turn 1: binds BOTH L1 (session) and L2 (machine) to vm1.
+    let t1 = eng
+        .acquire(base_req(
+            "t1_atom",
+            "pool_sw_atom",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_atom",
+            Some("m_atom"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t1.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    release_ok(&eng, &t1.lease_id);
+
+    let l1_before = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s_atom")),
+        ..Default::default()
+    });
+    assert_eq!(l1_before.bindings[0].node_key, "claude_vm:vm1");
+    let l2_before = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m_atom")),
+        ..Default::default()
+    });
+    assert_eq!(l2_before.bindings[0].node_key, "claude_vm:vm1");
+
+    // Turn 2: acquires vm1, then switches on 429 -> unbinds L1 from vm1 (L2 stays), bumps
+    // reset_generation!
+    let t2 = eng
+        .acquire(base_req(
+            "t2_atom",
+            "pool_sw_atom",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_atom",
+            Some("m_atom"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm1");
+
+    let mut next_req = base_req(
+        "t2_atom",
+        "pool_sw_atom",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_atom",
+        Some("m_atom"),
+    );
+    next_req.attempt_no = 2;
+    next_req.transient_tried_nodes = vec![CompactString::const_new("claude_vm:vm1")];
+    let switched = eng
+        .switch(SwitchRequest {
+            release_lease_id: t2.lease_id,
+            failure: FailureReport {
+                http_status: 429,
+                error_class: ErrorClass::RateLimit429,
+                error_signature: Some("rate_limit_error".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: next_req,
+        })
+        .await
+        .unwrap();
+    assert_eq!(switched.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        switched.prior_node_key.as_deref(),
+        Some("claude_vm:vm1"),
+        "switch preserves prior_node_key hint for gateway slot_switched detection"
+    );
+    assert!(
+        switched.reset_generation >= 1,
+        "switch must bump reset_generation watermark"
+    );
+
+    // L1 binding to vm1 is released immediately upon switch; L2 stays on vm1.
+    let l1_mid = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s_atom")),
+        ..Default::default()
+    });
+    assert!(
+        l1_mid
+            .bindings
+            .iter()
+            .all(|b| b.node_key != "claude_vm:vm1"),
+        "L1 session stick must unbind from vm1 on switch: {:?}",
+        l1_mid.bindings
+    );
+    let l2_mid = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m_atom")),
+        ..Default::default()
+    });
+    assert_eq!(
+        l2_mid
+            .bindings
+            .iter()
+            .map(|b| b.node_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["claude_vm:vm1"],
+        "L2 machine stick must stay on vm1 after a slot switch"
+    );
+
+    eng.commit(CommitRequest {
+        lease_id: switched.lease_id.clone(),
+    });
+    release_ok(&eng, &switched.lease_id);
+    let machine_home = |eng: &SchedulerEngine| {
+        eng.query_sticky(&StickyQuery {
+            scope_kind: Some(StickyScopeKind::Machine),
+            machine_id: Some(CompactString::const_new("m_atom")),
+            ..Default::default()
+        })
+        .bindings
+        .iter()
+        .map(|b| b.node_key.to_string())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        machine_home(&eng),
+        vec!["claude_vm:vm1".to_owned()],
+        "committing the switched turn on vm2 must not move the live L2 home"
+    );
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained
+            .sticky_reset_watermarks
+            .iter()
+            .any(|w| w.scope_key == "session:s_atom" && w.reset_generation >= 1),
+        "switch must persist bumped session reset watermark: {:?}",
+        drained.sticky_reset_watermarks
+    );
+
+    // The binding ends at its own `expires_at_ms`; after that the next fresh session from the
+    // machine binds wherever it lands.
+    clock.advance_ms(59_000);
+    assert_eq!(machine_home(&eng), vec!["claude_vm:vm1".to_owned()]);
+    clock.advance_ms(2_000);
+    assert!(
+        machine_home(&eng).is_empty(),
+        "L2 must lapse at expires_at_ms"
+    );
+    let t3 = eng
+        .acquire(base_req(
+            "t3_atom",
+            "pool_sw_atom",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_atom_new",
+            Some("m_atom"),
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: t3.lease_id.clone(),
+    });
+    release_ok(&eng, &t3.lease_id);
+    assert_eq!(
+        machine_home(&eng),
+        vec![t3.selected_node.node_key.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn account_invalid_clears_l2() {
+    // Only an invalid account (auth_dead / permanent ban / operator disable) or node removal may
+    // drop L2; every other hard-unavailable state releases L1 only (§12-3).
+    let bind = |reason: Option<&'static str>, permanent: bool| async move {
+        let eng = SchedulerEngine::new(EngineOptions::default());
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep_inv"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("pool_inv"),
+                    members: vec![
+                        member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                        member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                    ],
+                    ..Default::default()
+                }],
+                nodes: vec![
+                    node_cfg(
+                        "claude_vm:vm1",
+                        NodeType::ClaudeVm,
+                        "vm1",
+                        Provider::Anthropic,
+                        10,
+                        4,
+                        4,
+                    ),
+                    node_cfg(
+                        "claude_vm:vm2",
+                        NodeType::ClaudeVm,
+                        "vm2",
+                        Provider::Anthropic,
+                        5,
+                        4,
+                        4,
+                    ),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let t1 = eng
+            .acquire(base_req(
+                "t1_inv",
+                "pool_inv",
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                "s_inv",
+                Some("m_inv"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(t1.selected_node.node_key, "claude_vm:vm1");
+        eng.commit(CommitRequest {
+            lease_id: t1.lease_id.clone(),
+        });
+        release_ok(&eng, &t1.lease_id);
+        if permanent {
+            eng.release(ReleaseRequest {
+                lease_id: eng
+                    .acquire(base_req(
+                        "t2_inv",
+                        "pool_inv",
+                        "claude-sonnet-4",
+                        ModelFamily::Claude,
+                        "s_inv",
+                        Some("m_inv"),
+                    ))
+                    .await
+                    .unwrap()
+                    .lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(403),
+                error_class: Some(ErrorClass::PermanentBan),
+                error_signature: Some("permission_error".to_owned()),
+                error_message: Some("This organization has been disabled.".to_owned()),
+                ..Default::default()
+            });
+        } else {
+            eng.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::DataPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    schedulable: Some(false),
+                    unschedulable_reason: Some(reason.map(CompactString::const_new)),
+                    ..Default::default()
+                }],
+            });
+        }
+        let count = |scope| {
+            eng.query_sticky(&StickyQuery {
+                scope_kind: Some(scope),
+                ..Default::default()
+            })
+            .bindings
+            .iter()
+            .filter(|b| b.node_key == "claude_vm:vm1")
+            .count()
+        };
+        (
+            count(StickyScopeKind::Session),
+            count(StickyScopeKind::Machine),
+        )
+    };
+
+    // Account invalid -> L1 and L2 both cleared.
+    for reason in ["auth_dead", "verification_required", "manual_off"] {
+        assert_eq!(bind(Some(reason), false).await, (0, 0), "{reason}");
+    }
+    assert_eq!(bind(None, true).await, (0, 0), "permanent ban");
+    // Hard-unavailable but account still valid -> only L1 released.
+    for reason in ["proxy_not_ready", "env_offline", "ban_suspected"] {
+        assert_eq!(bind(Some(reason), false).await, (0, 1), "{reason}");
+    }
+}
+
+#[tokio::test]
 async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement() {
     use scheduler_core::admission::{
         classify_anthropic_model_tier, model_matches_allowlist, model_matches_pool_allowlist,
@@ -6394,4 +7249,698 @@ async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement() {
         &static_node,
         &req_denied_static,
     ));
+}
+
+// ---------------------------------------------------------------------------------------------
+// R7 sticky escape on the in-memory quality EWMA (design §4.2 / §12-3, sub2api thresholds).
+// ---------------------------------------------------------------------------------------------
+
+fn release_ok_with_ttft(engine: &SchedulerEngine, lease_id: &str, ttft_ms: u64) {
+    engine.release(ReleaseRequest {
+        lease_id: CompactString::from(lease_id),
+        outcome: ReleaseOutcome::Ok,
+        ttft_ms: Some(ttft_ms),
+        ..Default::default()
+    });
+}
+
+/// Node-attributed failure that only sinks the node (no ban, no cooldown): the L1 node stays
+/// admitted, so the escape decision is driven by the EWMA alone.
+fn release_transport_failure(engine: &SchedulerEngine, lease_id: &str) {
+    engine.release(ReleaseRequest {
+        lease_id: CompactString::from(lease_id),
+        outcome: ReleaseOutcome::Error,
+        error_class: Some(ErrorClass::Transport),
+        retry_after_sec: Some(0),
+        ..Default::default()
+    });
+}
+
+fn escape_pool(id: &str, nodes: &[(&str, &str)]) -> PoolConfig {
+    PoolConfig {
+        id: CompactString::from(id),
+        unbound_idle_first_window_seconds: 0,
+        slot_switch_enqueue_buffer_ms: 40,
+        members: nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (key, nid))| member_cfg(key, NodeType::ClaudeVm, nid, i as i32 + 1))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn escape_node(key: &str, id: &str, tier: u16) -> BackendNodeConfig {
+    node_cfg(key, NodeType::ClaudeVm, id, Provider::Anthropic, tier, 4, 4)
+}
+
+fn boot_escape_engine(pools: Vec<PoolConfig>, nodes: Vec<BackendNodeConfig>) -> SchedulerEngine {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools,
+            nodes,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    eng
+}
+
+/// Turn 1 of `sid` pinned onto `home` (L1 + L2 for `mid`), released with `ttft_ms`.
+async fn pin_session_with_ttft(
+    eng: &SchedulerEngine,
+    pool: &str,
+    home: &str,
+    sid: &str,
+    mid: Option<&str>,
+    ttft_ms: Option<u64>,
+) {
+    let mut r = base_req(
+        &format!("{sid}-t1"),
+        pool,
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        sid,
+        mid,
+    );
+    r.api_key_scope.allowed_node_keys = vec![CompactString::from(home)];
+    let t1 = eng.acquire(r).await.unwrap();
+    assert_eq!(t1.selected_node.node_key, home);
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    match ttft_ms {
+        Some(ms) => release_ok_with_ttft(eng, &t1.lease_id, ms),
+        None => release_ok(eng, &t1.lease_id),
+    }
+}
+
+#[tokio::test]
+async fn sticky_escape_on_ttft_ewma() {
+    let eng = boot_escape_engine(
+        vec![escape_pool(
+            "pool_ttft",
+            &[("claude_vm:vm1", "vm1"), ("claude_vm:vm2", "vm2")],
+        )],
+        vec![
+            escape_node("claude_vm:vm1", "vm1", 8),
+            escape_node("claude_vm:vm2", "vm2", 8),
+        ],
+    );
+    pin_session_with_ttft(
+        &eng,
+        "pool_ttft",
+        "claude_vm:vm1",
+        "s1",
+        Some("m1"),
+        Some(15_000),
+    )
+    .await;
+
+    // EWMA == threshold (15000ms) is not "strictly above": the session stays home.
+    let t2 = eng
+        .acquire(base_req(
+            "s1-t2",
+            "pool_ttft",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(t2.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(t2.explain.sticky_escape.is_none());
+    assert!(t2.explain.slot_switch.is_none());
+    eng.commit(CommitRequest {
+        lease_id: t2.lease_id.clone(),
+    });
+    // 0.2 * 40000 + 0.8 * 15000 = 20000ms > 15000ms.
+    release_ok_with_ttft(&eng, &t2.lease_id, 40_000);
+    let q = eng.node_quality("claude_vm:vm1").unwrap();
+    assert!((q.ttft_ms.unwrap() - 20_000.0).abs() < 1e-6);
+    assert_eq!(q.error_rate, 0.0);
+
+    let started = std::time::Instant::now();
+    let t3 = eng
+        .acquire(base_req(
+            "s1-t3",
+            "pool_ttft",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t3.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        t3.explain.sticky_escape,
+        Some(StickyEscapeExplain {
+            node: CompactString::const_new("claude_vm:vm1"),
+            reason: StickyEscapeReason::Ttft,
+            error_rate: 0.0,
+            ttft_ms: Some(20_000),
+        })
+    );
+    // R4/R5: the escape is a slot switch and waits out the enqueue buffer.
+    let sw = t3
+        .explain
+        .slot_switch
+        .clone()
+        .expect("escape must be a slot switch");
+    assert_eq!(sw.cause, SlotSwitchCause::StickyEscape);
+    assert_eq!(sw.buffer_ms, 40);
+    assert_eq!(sw.dispatchable_at_ms, sw.entered_at_ms + 40);
+    assert!(started.elapsed() >= Duration::from_millis(40));
+    // The prior home is reported so the gateway runs the slot-switch sanitize; the pin is
+    // released, not borrowed (no stand-in).
+    assert_eq!(t3.prior_node_key.as_deref(), Some("claude_vm:vm1"));
+    assert!(!t3.stood_in);
+    assert!(!t3.keep_session_pin);
+    // The L1 stick was released at escape time (before the new slot commits).
+    let released = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        ..Default::default()
+    });
+    assert!(
+        released.bindings.is_empty(),
+        "escape must release L1 before the switch: {:?}",
+        released.bindings
+    );
+    eng.commit(CommitRequest {
+        lease_id: t3.lease_id.clone(),
+    });
+    release_ok(&eng, &t3.lease_id);
+
+    // Only L1 moved; the live L2 device stick stays on vm1 until it expires (R3).
+    let ss = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        ..Default::default()
+    });
+    assert_eq!(ss.bindings.len(), 1);
+    assert_eq!(ss.bindings[0].node_key, "claude_vm:vm2");
+    let ms = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m1")),
+        ..Default::default()
+    });
+    assert_eq!(ms.bindings.len(), 1);
+    assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
+
+    // The next turn is an ordinary L1 hit on the new home.
+    let t4 = eng
+        .acquire(base_req(
+            "s1-t4",
+            "pool_ttft",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t4.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(t4.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(t4.explain.sticky_escape.is_none());
+    release_ok(&eng, &t4.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_escape_on_error_rate() {
+    let eng = boot_escape_engine(
+        vec![escape_pool(
+            "pool_err",
+            &[("claude_vm:vm3", "vm3"), ("claude_vm:vm4", "vm4")],
+        )],
+        vec![
+            escape_node("claude_vm:vm3", "vm3", 8),
+            escape_node("claude_vm:vm4", "vm4", 8),
+        ],
+    );
+    pin_session_with_ttft(&eng, "pool_err", "claude_vm:vm3", "s1", None, None).await;
+
+    // Three node-attributed failures from OTHER sessions on vm3 (release path).
+    let only_vm3 = |rid: &str, sid: &str| {
+        let mut r = base_req(
+            rid,
+            "pool_err",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            sid,
+            None,
+        );
+        r.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm3")];
+        r
+    };
+    for i in 0..3 {
+        let l = eng
+            .acquire(only_vm3(&format!("x{i}"), &format!("other-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(l.selected_node.node_key, "claude_vm:vm3");
+        release_transport_failure(&eng, &l.lease_id);
+    }
+    // A request fault is the client's, not the node's: it must not count.
+    let rf = eng.acquire(only_vm3("rf", "other-rf")).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: rf.lease_id.clone(),
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(400),
+        error_class: Some(ErrorClass::RequestProtocol),
+        ..Default::default()
+    });
+    // 0.2, 0.36, 0.488: not above 0.5 yet -> a dry-run keeps s1 home.
+    let q = eng.node_quality("claude_vm:vm3").unwrap();
+    assert!((q.error_rate - 0.488).abs() < 1e-9, "got {}", q.error_rate);
+    assert_eq!(q.samples, 4);
+    let dry = eng
+        .explain(base_req(
+            "s1-dry",
+            "pool_err",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        dry.selected_node.unwrap().node_key,
+        "claude_vm:vm3",
+        "0.488 must not escape"
+    );
+    assert!(dry.explain.sticky_escape.is_none());
+
+    // Fourth failure through `/schedule/switch` (Try Loop path): 0.5904 > 0.5.
+    let x = eng.acquire(only_vm3("x3", "other-3")).await.unwrap();
+    let mut next = base_req(
+        "x3",
+        "pool_err",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "other-3",
+        None,
+    );
+    next.attempt_no = 2;
+    next.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm4")];
+    let switched = eng
+        .switch(SwitchRequest {
+            release_lease_id: x.lease_id.clone(),
+            failure: FailureReport {
+                error_class: ErrorClass::Transport,
+                retry_after_sec: Some(0),
+                ..Default::default()
+            },
+            next_attempt: next,
+        })
+        .await
+        .unwrap();
+    assert_eq!(switched.selected_node.node_key, "claude_vm:vm4");
+    release_ok(&eng, &switched.lease_id);
+    let q = eng.node_quality("claude_vm:vm3").unwrap();
+    assert!((q.error_rate - 0.5904).abs() < 1e-9, "got {}", q.error_rate);
+    assert_eq!(q.ttft_ms, None);
+
+    let t2 = eng
+        .acquire(base_req(
+            "s1-t2",
+            "pool_err",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm4");
+    let esc = t2.explain.sticky_escape.clone().unwrap();
+    assert_eq!(esc.node, "claude_vm:vm3");
+    assert_eq!(esc.reason, StickyEscapeReason::ErrorRate);
+    assert!((esc.error_rate - 0.5904).abs() < 1e-9);
+    assert_eq!(esc.ttft_ms, None);
+    assert_eq!(
+        t2.explain.slot_switch.as_ref().map(|s| s.cause),
+        Some(SlotSwitchCause::StickyEscape)
+    );
+    assert_eq!(t2.prior_node_key.as_deref(), Some("claude_vm:vm3"));
+    release_ok(&eng, &t2.lease_id);
+}
+
+/// Decision 3 (Q4 = B): a full L1 node is NOT a sticky escape. With escape enabled and a free
+/// same-tier node available, the default `SpillImmediately` policy still borrows a stand-in
+/// without waiting and without the slot-switch buffer, keeps L1 and L2 on the home node, and the
+/// session goes back home once the home node is free. The explain reports `SessionSpillBusy`, not
+/// `sticky_escape`.
+#[tokio::test]
+async fn sticky_escape_concurrency_full() {
+    let mut pool = escape_pool(
+        "pool_cf",
+        &[("claude_vm:vm1", "vm1"), ("claude_vm:vm2", "vm2")],
+    );
+    // Large enough that a buffered switch would be unmistakable in the elapsed time.
+    pool.slot_switch_enqueue_buffer_ms = 500;
+    assert!(pool.sticky_escape_enabled);
+    assert_eq!(
+        pool.session_overflow_policy,
+        SessionOverflowPolicy::SpillImmediately
+    );
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![
+            // Home: one seat, so a single other session fills it.
+            node_cfg(
+                "claude_vm:vm1",
+                NodeType::ClaudeVm,
+                "vm1",
+                Provider::Anthropic,
+                8,
+                1,
+                1,
+            ),
+            escape_node("claude_vm:vm2", "vm2", 8),
+        ],
+    );
+    pin_session_with_ttft(
+        &eng,
+        "pool_cf",
+        "claude_vm:vm1",
+        "s1",
+        Some("m1"),
+        Some(1_000),
+    )
+    .await;
+
+    // Another session takes vm1's only seat.
+    let mut hold = base_req(
+        "hold",
+        "pool_cf",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-other",
+        None,
+    );
+    hold.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let holder = eng.acquire(hold).await.unwrap();
+    assert_eq!(holder.selected_node.node_key, "claude_vm:vm1");
+
+    let started = std::time::Instant::now();
+    let t2 = eng
+        .acquire(base_req(
+            "s1-t2",
+            "pool_cf",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    // No wait and no slot-switch buffer.
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "busy spill must not wait out the switch buffer: {:?}",
+        started.elapsed()
+    );
+    assert!(t2.explain.slot_switch.is_none());
+    // A stand-in borrow, not an escape.
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm2");
+    assert!(t2.stood_in);
+    assert!(t2.keep_session_pin);
+    assert!(t2.preserve_machine_home);
+    assert!(t2.explain.sticky_escape.is_none());
+    assert!(
+        t2.explain
+            .affinity
+            .notes
+            .iter()
+            .any(|n| n.why == AffinityWhy::SessionSpillBusy && n.node == "claude_vm:vm1"),
+        "busy home must be reported as SessionSpillBusy: {:?}",
+        t2.explain.affinity.notes
+    );
+    eng.commit(CommitRequest {
+        lease_id: t2.lease_id.clone(),
+    });
+    release_ok(&eng, &t2.lease_id);
+    release_ok(&eng, &holder.lease_id);
+
+    // Busy is not a failure sample: vm1 only saw s1's turn 1 and the holder, both successful.
+    let q = eng.node_quality("claude_vm:vm1").unwrap();
+    assert_eq!(q.error_rate, 0.0);
+    assert_eq!(q.samples, 2);
+
+    // L1 and L2 both stay on vm1.
+    let ss = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        ..Default::default()
+    });
+    assert_eq!(ss.bindings.len(), 1);
+    assert_eq!(ss.bindings[0].node_key, "claude_vm:vm1");
+    let ms = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m1")),
+        ..Default::default()
+    });
+    assert_eq!(ms.bindings.len(), 1);
+    assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
+
+    // vm1 is free again: the session goes home as an ordinary L1 hit.
+    let t3 = eng
+        .acquire(base_req(
+            "s1-t3",
+            "pool_cf",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t3.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(t3.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(!t3.stood_in);
+    assert!(t3.explain.sticky_escape.is_none());
+    assert!(t3.explain.slot_switch.is_none());
+    release_ok(&eng, &t3.lease_id);
+}
+
+/// R9: `quality` is the selected node's in-memory EWMA at decision time; absent before the node
+/// has a sample, and the JSON omits the key then.
+#[tokio::test]
+async fn explain_quality_reports_selected_node_ewma() {
+    let eng = boot_escape_engine(
+        vec![escape_pool(
+            "pool_q",
+            &[("claude_vm:vm1", "vm1"), ("claude_vm:vm2", "vm2")],
+        )],
+        vec![
+            escape_node("claude_vm:vm1", "vm1", 8),
+            escape_node("claude_vm:vm2", "vm2", 8),
+        ],
+    );
+    let mut r1 = base_req(
+        "q1",
+        "pool_q",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s1",
+        None,
+    );
+    r1.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let t1 = eng.acquire(r1).await.unwrap();
+    assert!(t1.explain.quality.is_none());
+    assert!(
+        serde_json::to_value(&t1.explain)
+            .unwrap()
+            .get("quality")
+            .is_none()
+    );
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    release_ok_with_ttft(&eng, &t1.lease_id, 2_000);
+
+    // A node-attributed failure on vm1 from another session: 0.2 * 1 + 0.8 * 0 = 0.2.
+    let mut other = base_req(
+        "q-other",
+        "pool_q",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-other",
+        None,
+    );
+    other.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let o = eng.acquire(other).await.unwrap();
+    release_transport_failure(&eng, &o.lease_id);
+
+    let t2 = eng
+        .acquire(base_req(
+            "q2",
+            "pool_q",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm1");
+    let q = t2.explain.quality.clone().expect("vm1 has samples");
+    assert!((q.error_rate_ewma - 0.2).abs() < 1e-9, "{q:?}");
+    assert_eq!(q.ttft_ewma_ms, Some(2_000));
+    assert_eq!(q.samples, 2);
+    release_ok(&eng, &t2.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_escape_stays_in_priority_group_and_skips_tool_loops_strict_and_disabled() {
+    let mut strict = escape_pool(
+        "p_strict",
+        &[("claude_vm:s1", "s1"), ("claude_vm:s2", "s2")],
+    );
+    strict.session_overflow_policy = SessionOverflowPolicy::Strict;
+    let mut off = escape_pool("p_off", &[("claude_vm:o1", "o1"), ("claude_vm:o2", "o2")]);
+    off.sticky_escape_enabled = false;
+    let eng = boot_escape_engine(
+        vec![
+            escape_pool("p_tier", &[("claude_vm:hi", "hi"), ("claude_vm:lo", "lo")]),
+            escape_pool("p_tool", &[("claude_vm:t1", "t1"), ("claude_vm:t2", "t2")]),
+            strict,
+            off,
+        ],
+        vec![
+            escape_node("claude_vm:hi", "hi", 9),
+            escape_node("claude_vm:lo", "lo", 5),
+            escape_node("claude_vm:t1", "t1", 8),
+            escape_node("claude_vm:t2", "t2", 8),
+            escape_node("claude_vm:s1", "s1", 8),
+            escape_node("claude_vm:s2", "s2", 8),
+            escape_node("claude_vm:o1", "o1", 8),
+            escape_node("claude_vm:o2", "o2", 8),
+        ],
+    );
+    for (pool, home, sid) in [
+        ("p_tier", "claude_vm:hi", "sess-tier"),
+        ("p_tool", "claude_vm:t1", "sess-tool"),
+        ("p_strict", "claude_vm:s1", "sess-strict"),
+        ("p_off", "claude_vm:o1", "sess-off"),
+    ] {
+        pin_session_with_ttft(&eng, pool, home, sid, None, Some(30_000)).await;
+        assert!(eng.node_quality(home).unwrap().ttft_ms.unwrap() > 15_000.0);
+    }
+
+    let turn = |rid: &str, pool: &str, sid: &str| {
+        base_req(rid, pool, "claude-sonnet-4", ModelFamily::Claude, sid, None)
+    };
+    let stays = |resp: &AcquireResponse, home: &str| {
+        assert_eq!(resp.selected_node.node_key, home);
+        assert_eq!(resp.explain.affinity.why, Some(AffinityWhy::SessionHit));
+        assert!(resp.explain.sticky_escape.is_none());
+        assert!(resp.explain.slot_switch.is_none());
+    };
+
+    // P4: the only free peer is a lower weight tier -> quality never pushes the session down.
+    let r = eng
+        .acquire(turn("tier-t2", "p_tier", "sess-tier"))
+        .await
+        .unwrap();
+    stays(&r, "claude_vm:hi");
+    release_ok(&eng, &r.lease_id);
+
+    // Mid-tool-loop continuation stays home; the next fresh user turn escapes.
+    let mut tool = turn("tool-t2", "p_tool", "sess-tool");
+    tool.is_tool_continuation = true;
+    let r = eng.acquire(tool).await.unwrap();
+    stays(&r, "claude_vm:t1");
+    release_ok(&eng, &r.lease_id);
+    // `/explain` reports the escape but is read-only: no L1 release, no buffer.
+    let dry = eng
+        .explain(turn("tool-dry", "p_tool", "sess-tool"))
+        .await
+        .unwrap();
+    assert_eq!(dry.selected_node.unwrap().node_key, "claude_vm:t2");
+    assert_eq!(
+        dry.explain.sticky_escape.as_ref().map(|e| e.reason),
+        Some(StickyEscapeReason::Ttft)
+    );
+    assert!(dry.explain.slot_switch.is_none());
+    let r = eng
+        .acquire(turn("tool-t3", "p_tool", "sess-tool"))
+        .await
+        .unwrap();
+    assert_eq!(r.selected_node.node_key, "claude_vm:t2");
+    assert_eq!(
+        r.explain.sticky_escape.as_ref().map(|e| e.reason),
+        Some(StickyEscapeReason::Ttft)
+    );
+    release_ok(&eng, &r.lease_id);
+
+    // `Strict` overflow pools and pools with escape disabled keep the L1 stick.
+    let r = eng
+        .acquire(turn("strict-t2", "p_strict", "sess-strict"))
+        .await
+        .unwrap();
+    stays(&r, "claude_vm:s1");
+    release_ok(&eng, &r.lease_id);
+    let r = eng
+        .acquire(turn("off-t2", "p_off", "sess-off"))
+        .await
+        .unwrap();
+    stays(&r, "claude_vm:o1");
+    release_ok(&eng, &r.lease_id);
+}
+
+#[tokio::test]
+async fn quality_ewma_is_leader_only_memory_and_resets_on_role_change() {
+    let eng = boot_escape_engine(
+        vec![escape_pool("p_role", &[("claude_vm:r1", "r1")])],
+        vec![escape_node("claude_vm:r1", "r1", 8)],
+    );
+    let acquire_release = |rid: &'static str| {
+        let eng = &eng;
+        async move {
+            let l = eng
+                .acquire(base_req(
+                    rid,
+                    "p_role",
+                    "claude-sonnet-4",
+                    ModelFamily::Claude,
+                    rid,
+                    None,
+                ))
+                .await
+                .unwrap();
+            release_ok_with_ttft(eng, &l.lease_id, 30_000);
+        }
+    };
+
+    acquire_release("lead-1").await;
+    assert_eq!(eng.node_quality("claude_vm:r1").unwrap().samples, 1);
+
+    // A demoted (standby) engine neither keeps nor maintains the EWMA.
+    assert_eq!(eng.set_role(Role::Standby), Role::Leader);
+    assert!(eng.node_quality("claude_vm:r1").is_none());
+    acquire_release("standby-1").await;
+    assert!(eng.node_quality("claude_vm:r1").is_none());
+
+    // A new Leader term starts from zero.
+    assert_eq!(eng.set_role(Role::Leader), Role::Standby);
+    assert!(eng.node_quality("claude_vm:r1").is_none());
+    acquire_release("lead-2").await;
+    let q = eng.node_quality("claude_vm:r1").unwrap();
+    assert_eq!(q.samples, 1);
+    assert_eq!(q.ttft_ms, Some(30_000.0));
+
+    // Re-asserting the same role is not a term change.
+    assert_eq!(eng.set_role(Role::Leader), Role::Leader);
+    assert_eq!(eng.node_quality("claude_vm:r1").unwrap().samples, 1);
 }

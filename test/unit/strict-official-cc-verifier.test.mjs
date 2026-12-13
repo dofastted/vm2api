@@ -99,6 +99,74 @@ function compatibilityBody(client, messages, fingerprintText, extraTools = []) {
   }
 }
 
+for (const tc of compatibilityCases.cliNaming.cases) {
+  test(`CLI 2.1.346 naming: ${tc.name}`, () => {
+    const headers = makeDirectHeaders({ 'user-agent': compatibilityCases.cliNaming.userAgent, ...tc.headers })
+    const body = structuredClone(compatibilityCases.cliNaming.body)
+    body.metadata = { user_id: VALID_USER_ID }
+    if (tc.seal) body.system[0].text += ' cch=00000;'
+    if (tc.prompt) body.system[2].text = tc.prompt
+    if (tc.repeatPrompt) body.system[2].text = body.system[2].text.repeat(tc.repeatPrompt)
+    if (tc.tools) body.tools = tc.tools
+    if (tc.omitTools) delete body.tools
+    if (tc.omitIdentity) body.system.splice(1, 1)
+    if (tc.extraBlock) body.system.push({ type: 'text', text: tc.extraBlock })
+    if (tc.append) body.system[2].text += tc.append
+    const rawBodyBytes = Buffer.from(sealClaudeCodeCch(JSON.stringify(body)))
+    const parsed = JSON.parse(rawBodyBytes)
+    const routing = { compatibility: { claude_code_only: true } }
+    const verdict = verifyOfficialClaudeCode(headers, parsed, { routing, rawBodyBytes })
+    assert.deepEqual(verdict.failReasons, tc.failure ? [tc.failure] : [])
+    assert.equal(verdict.tier, tc.tier ?? 'spoofed_cc')
+    assert.equal(verdict.official, !tc.failure)
+    assert.equal(verdict.auxiliary, tc.tier === 'official_auxiliary')
+    assert.equal(verdict.allowPassthrough, !tc.failure)
+    assert.equal(isClaudeCodeFamilyRequest(headers, parsed, { routing, rawBodyBytes }), !tc.failure)
+  })
+}
+
+for (const scenario of compatibilityCases.proxiedEntrypoints) {
+  const { entrypoint, version = '2.1.332', cch = 'sealed', badFp3, omitUserId, failure } = scenario
+  test(`proxied entrypoint ${entrypoint} ${version} cch=${cch}: ${failure || 'official_proxied'}`, () => {
+    const text = 'Please explain the synthetic relay regression.'
+    const body = compatibilityBody({ version, entrypoint }, [{ role: 'user', content: text }], text)
+    const fp3 = badFp3 ? '000' : computeFingerprintFromTextUtf16(text, version)
+    body.system[0].text = `x-anthropic-billing-header: cc_version=${version}.${fp3}; cc_entrypoint=${entrypoint};`
+    if (cch !== 'omitted') body.system[0].text += ` cch=${cch === 'sealed' ? '00000' : cch};`
+    if (omitUserId) delete body.metadata.user_id
+    const raw = JSON.stringify(body)
+    const rawBodyBytes = Buffer.from(cch === 'sealed' ? sealClaudeCodeCch(raw) : raw)
+    const headers = { 'user-agent': 'litellm/1.100.5' }
+    const routing = { compatibility: { claude_code_only: true, detect_proxied_official_cc: true } }
+    const parsed = JSON.parse(rawBodyBytes)
+    const verdict = verifyOfficialClaudeCode(headers, parsed, { detectProxiedOfficialCc: true, rawBodyBytes })
+    assert.equal(isClaudeCodeFamilyRequest(headers, parsed, { routing, rawBodyBytes }), !failure)
+    assert.equal(verdict.billing.fp3Verified, !badFp3)
+    assert.equal(verdict.billing.cchVerified, cch === 'sealed')
+    assert.deepEqual(verdict.failReasons, failure ? [failure] : [])
+    assert.equal(verdict.tier, failure ? 'third_party' : 'official_proxied')
+    assert.equal(verdict.allowPassthrough, !failure)
+  })
+}
+
+test('proxied t3-code entrypoint passes the verifier and is still identified by the T3 Code client block', async () => {
+  const { detectBlockableClient } = await import('../../src/lib/identity/blocked-clients.mjs')
+  const version = '2.1.332'
+  const text = 'Please explain the synthetic relay regression.'
+  const t3Tool = { name: 'mcp__t3-code__send_to_user', input_schema: { type: 'object' } }
+  const body = compatibilityBody({ version, entrypoint: 't3-code' }, [{ role: 'user', content: text }], text, [t3Tool])
+  body.system[0].text = `${body.system[0].text} cch=00000;`
+  const rawBodyBytes = Buffer.from(sealClaudeCodeCch(JSON.stringify(body)))
+  const parsed = JSON.parse(rawBodyBytes)
+  const verdict = verifyOfficialClaudeCode({ 'user-agent': 'synthetic-relay/1.0' }, parsed, {
+    detectProxiedOfficialCc: true,
+    rawBodyBytes,
+  })
+  assert.deepEqual(verdict.failReasons, [])
+  assert.equal(verdict.tier, 'official_proxied')
+  assert.equal(detectBlockableClient(parsed)?.id, 't3_code')
+})
+
 for (const client of compatibilityCases.clients) {
   for (const tc of compatibilityCases.localCommands) {
     test(`local command fp3 compatibility: ${client.userAgent} / ${tc.name}`, () => {
@@ -1458,13 +1526,14 @@ test('Windows PowerShell mode satisfies shell core-tool requirement alongside Ba
   assert.equal(proxiedOk.official, true, JSON.stringify(proxiedOk))
   assert.equal(proxiedOk.tier, 'official_proxied')
 
-  // Boundary 1: Read and Edit are still individually required even with PowerShell
+  // Boundary 1: Without the Agent SDK UA marker, PowerShell still requires both Read and Edit.
+  const nonSdkHeaders = { ...desktopHeaders, 'user-agent': 'claude-cli/2.1.334 (external, claude-desktop-3p)' }
   for (const [label, tools] of [
     ['pwsh_no_read', [{ name: 'PowerShell' }, { name: 'Edit' }, { name: 'Glob' }]],
     ['pwsh_no_edit', [{ name: 'PowerShell' }, { name: 'Read' }, { name: 'Glob' }]],
   ]) {
     assert.equal(hasStandardOfficialCoreTools(tools), false, label)
-    const res = verifyOfficialClaudeCode(desktopHeaders, { ...desktopBody, tools })
+    const res = verifyOfficialClaudeCode(nonSdkHeaders, { ...desktopBody, tools })
     assert.equal(res.official, false, label)
     assert.ok(res.failReasons.includes('missing_standard_tools'), label)
   }
@@ -1480,6 +1549,77 @@ test('Windows PowerShell mode satisfies shell core-tool requirement alongside Ba
   assert.equal(spoofedRes.official, false)
   assert.equal(spoofedRes.tier, 'spoofed_cc')
   assert.ok(spoofedRes.failReasons.includes('fp3_mismatch'))
+})
+
+test('Agent SDK main CLI accepts an official-only shell and Read without Edit (#3931)', () => {
+  const version = '2.1.340'
+  const prompt = 'Inspect the repository without changing any files.'
+  const headers = makeDirectHeaders({ 'user-agent': `claude-cli/${version} (external, sdk-cli, agent-sdk/0.3.330)` })
+  const identity = { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }
+  const billing = { type: 'text', text: billingLine(version, prompt, 'sdk-cli', 'cch=00000;') }
+  const tools = ['Bash', 'Read', 'Glob', 'Grep'].map((name) => ({ name, input_schema: { type: 'object' } }))
+  const body = {
+    model: 'claude-sonnet-4-6',
+    max_tokens: 4096,
+    system: [billing, identity],
+    tools,
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: prompt }],
+  }
+  const routing = { compatibility: { claude_code_only: true, detect_proxied_official_cc: true } }
+  const verify = (candidateHeaders, candidateBody) => {
+    const rawBodyBytes = Buffer.from(sealClaudeCodeCch(JSON.stringify(candidateBody)))
+    return verifyOfficialClaudeCode(candidateHeaders, JSON.parse(rawBodyBytes), {
+      rawBodyBytes,
+      detectProxiedOfficialCc: true,
+    })
+  }
+
+  for (const shell of ['Bash', 'PowerShell']) {
+    const candidate = { ...body, tools: [{ ...tools[0], name: shell }, ...tools.slice(1)] }
+    const result = verify(headers, candidate)
+    assert.equal(result.tier, 'official_direct', `${shell}: ${result.failReasons}`)
+    assert.equal(result.allowPassthrough, true, shell)
+    assert.equal(isClaudeCodeFamilyRequest(headers, sealClaudeCodeCch(candidate), { routing }), true, shell)
+  }
+
+  const missingTools = 'missing_standard_tools'
+  for (const [label, headerChanges, bodyChanges, reason, tier = 'spoofed_cc'] of [
+    ['no Agent SDK', { 'user-agent': `claude-cli/${version} (external, sdk-cli)` }, {}, missingTools],
+    ['no Read', {}, { tools: tools.filter((tool) => tool.name !== 'Read') }, missingTools],
+    ['no shell', {}, { tools: tools.slice(1) }, missingTools],
+    ['non-official tool', {}, { tools: [...tools, { name: 'read_file' }] }, missingTools],
+    [
+      'no fp3',
+      {},
+      {
+        system: [
+          { ...billing, text: `x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=sdk-cli; cch=00000;` },
+          identity,
+        ],
+      },
+      missingTools,
+    ],
+    ['no billing', {}, { system: [identity] }, missingTools],
+    ['fp3 mismatch', {}, { messages: [{ role: 'user', content: 'A different first user message.' }] }, 'fp3_mismatch'],
+    [
+      'entrypoint mismatch',
+      {},
+      { system: [{ ...billing, text: billingLine(version, prompt, 'cli', 'cch=00000;') }, identity] },
+      'billing_entrypoint_mismatch',
+    ],
+    [
+      'different official prefix',
+      {},
+      { system: [billing, { ...identity, text: "You are Claude Code, built on Anthropic's Claude Agent SDK." }] },
+      missingTools,
+    ],
+    ['proxied', { 'user-agent': 'Go-http-client/2.0' }, {}, missingTools, 'third_party'],
+  ]) {
+    const result = verify({ ...headers, ...headerChanges }, { ...body, ...bodyChanges })
+    assert.equal(result.tier, tier, `${label}: ${result.failReasons}`)
+    assert.ok(result.failReasons.includes(reason), `${label}: ${result.failReasons}`)
+  }
 })
 
 test('Desktop Chat & Cowork local-agent accepts official-only non-core toolsets while keeping spoofer boundaries (#3054)', () => {

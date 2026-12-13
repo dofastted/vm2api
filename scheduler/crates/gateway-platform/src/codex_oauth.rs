@@ -26,6 +26,9 @@ use gateway_ir::{
     ToolChoice, VendorProto,
 };
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
+use gateway_proto::wire::openai_responses::{
+    codex_encrypted_content_allowed_on_account, record_codex_encrypted_content_owner,
+};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -205,16 +208,22 @@ impl CodexOAuthBuilder {
             .or_else(|| draft.passthrough().prompt_cache_key.clone())
             .or_else(|| draft.facts().session_key.clone());
 
+        let switched_or_purified = ctx.slot_switched || ctx.session_purified;
         let session = CodexKernelSession {
             session_id,
-            previous_response_id: draft.passthrough().previous_response_id.clone(),
+            previous_response_id: if switched_or_purified {
+                None
+            } else {
+                draft.passthrough().previous_response_id.clone()
+            },
         };
 
-        let headers = build_codex_kernel_headers(
+        let headers = build_codex_kernel_headers_for_slot(
             &self.envelope_config.inbound_headers,
             &draft.passthrough().extra_fields,
             &payload,
             &session,
+            Some(ctx),
         );
 
         let account = self.envelope_config.account.clone().or_else(|| {
@@ -238,7 +247,7 @@ impl CodexOAuthBuilder {
 
         let mut opts = self.envelope_config.options.clone();
         let extra = &draft.passthrough().extra_fields;
-        if opts.installation_id.is_none() {
+        if opts.installation_id.is_none() && !switched_or_purified {
             opts.installation_id = extra
                 .get("installation_id")
                 .and_then(Value::as_str)
@@ -251,7 +260,9 @@ impl CodexOAuthBuilder {
         if opts.telemetry_runtime.is_none() {
             opts.telemetry_runtime = extra.get("telemetry_runtime").cloned();
         }
-        if opts.ws_replay.is_none() {
+        if ctx.slot_switched {
+            opts.ws_replay = None;
+        } else if opts.ws_replay.is_none() {
             opts.ws_replay = extra.get("ws_replay").cloned();
         }
 
@@ -302,7 +313,7 @@ impl PlatformBuilder for CodexOAuthBuilder {
                 .unwrap_or(false);
 
         let (instructions, input) =
-            build_responses_instructions_and_input(draft, instructions_kept);
+            build_responses_instructions_and_input_for_slot(draft, instructions_kept, Some(ctx));
 
         let target_scope = if !ctx.slot_id.is_empty() {
             ctx.slot_id.as_str()
@@ -446,6 +457,31 @@ pub fn build_codex_kernel_headers(
     payload: &CodexOAuthPayload,
     session: &CodexKernelSession,
 ) -> BTreeMap<String, String> {
+    build_codex_kernel_headers_for_slot(inbound_headers, extra_fields, payload, session, None)
+}
+
+fn sanitize_turn_metadata_on_switch(raw: &str) -> Option<String> {
+    let mut val = serde_json::from_str::<Value>(raw.trim()).ok()?;
+    let obj = val.as_object_mut()?;
+    for key in [
+        "turn_id",
+        "thread_id",
+        "session_id",
+        "window_id",
+        "installation_id",
+    ] {
+        obj.remove(key);
+    }
+    serde_json::to_string(&val).ok()
+}
+
+pub fn build_codex_kernel_headers_for_slot(
+    inbound_headers: &HeaderMap,
+    extra_fields: &BTreeMap<String, Value>,
+    payload: &CodexOAuthPayload,
+    session: &CodexKernelSession,
+    slot_ctx: Option<&SlotContext>,
+) -> BTreeMap<String, String> {
     let extra_hdrs = extra_fields
         .get("inbound_headers")
         .and_then(Value::as_object);
@@ -484,6 +520,33 @@ pub fn build_codex_kernel_headers(
         .filter(|s| !s.is_empty())
     {
         out.insert("session-id".to_owned(), sid.to_owned());
+    }
+
+    let switched_or_purified = slot_ctx.is_some_and(|c| c.slot_switched || c.session_purified);
+    if switched_or_purified {
+        out.remove("x-codex-turn-state");
+        out.remove("x-codex-installation-id");
+        out.remove("x-client-request-id");
+        if let Some(raw_meta) = out.remove("x-codex-turn-metadata") {
+            if let Some(sanitized_meta) = sanitize_turn_metadata_on_switch(&raw_meta) {
+                out.insert("x-codex-turn-metadata".to_owned(), sanitized_meta);
+            }
+        }
+        if let Some(sid) = session
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if out.contains_key("thread-id") {
+                out.insert("thread-id".to_owned(), sid.to_owned());
+            }
+            if out.contains_key("x-codex-window-id") {
+                out.insert("x-codex-window-id".to_owned(), format!("{sid}:0"));
+            }
+        } else {
+            out.remove("x-codex-window-id");
+        }
     }
 
     let model = payload.model.trim();
@@ -777,9 +840,18 @@ pub(crate) fn build_responses_tool_choice(draft: &AttemptDraft, has_tools: bool)
 
 /// Shared flat-IR-to-Responses `instructions` + `input[]` builder used by both
 /// [`CodexOAuthBuilder`] and [`crate::api_direct::OpenAiApiDirectBuilder`] (`Responses` mode).
+#[allow(dead_code)]
 pub(crate) fn build_responses_instructions_and_input(
     draft: &AttemptDraft,
     instructions_kept: bool,
+) -> (Option<String>, Vec<Value>) {
+    build_responses_instructions_and_input_for_slot(draft, instructions_kept, None)
+}
+
+pub(crate) fn build_responses_instructions_and_input_for_slot(
+    draft: &AttemptDraft,
+    instructions_kept: bool,
+    slot_ctx: Option<&SlotContext>,
 ) -> (Option<String>, Vec<Value>) {
     let mut leading_sys: Vec<String> = Vec::new();
     let mut leading_dev: Vec<String> = Vec::new();
@@ -908,9 +980,11 @@ pub(crate) fn build_responses_instructions_and_input(
                         }
                     }
                     FlatBlock::Thinking { text, sealed, .. } => {
-                        if let Some(opaque_val) =
-                            sealed_thinking_to_responses_item(text.as_deref(), sealed.as_ref())
-                        {
+                        if let Some(opaque_val) = sealed_thinking_to_responses_item_for_slot(
+                            text.as_deref(),
+                            sealed.as_ref(),
+                            slot_ctx,
+                        ) {
                             flush_user(
                                 &mut input,
                                 &mut pending_user_parts,
@@ -938,9 +1012,11 @@ pub(crate) fn build_responses_instructions_and_input(
                         }
                     }
                     FlatBlock::Thinking { text, sealed, .. } => {
-                        if let Some(reasoning_val) =
-                            sealed_thinking_to_responses_item(text.as_deref(), sealed.as_ref())
-                        {
+                        if let Some(reasoning_val) = sealed_thinking_to_responses_item_for_slot(
+                            text.as_deref(),
+                            sealed.as_ref(),
+                            slot_ctx,
+                        ) {
                             flush_asst(&mut input, &mut pending_asst_texts);
                             input.push(reasoning_val);
                         }
@@ -1126,11 +1202,22 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
     }
 }
 
+#[allow(dead_code)]
 fn sealed_thinking_to_responses_item(
     text: Option<&str>,
     sealed: Option<&SealedBlob>,
 ) -> Option<Value> {
+    sealed_thinking_to_responses_item_for_slot(text, sealed, None)
+}
+
+fn sealed_thinking_to_responses_item_for_slot(
+    text: Option<&str>,
+    sealed: Option<&SealedBlob>,
+    slot_ctx: Option<&SlotContext>,
+) -> Option<Value> {
     let sealed_blob = sealed?;
+    let switched_or_purified = slot_ctx.is_some_and(|c| c.slot_switched || c.session_purified);
+    let target_account_id = slot_ctx.map(|c| c.account_id.as_str()).unwrap_or("");
     match sealed_blob {
         SealedBlob::ResponsesEncryptedContent {
             item_id,
@@ -1144,6 +1231,13 @@ fn sealed_thinking_to_responses_item(
                 .as_deref()
                 .is_some_and(|id| id.trim().starts_with("rs_gemini_"))
             {
+                return None;
+            }
+            if !codex_encrypted_content_allowed_on_account(
+                encrypted_content,
+                target_account_id,
+                switched_or_purified,
+            ) {
                 return None;
             }
             let summary_arr: Vec<Value> = if !summary.is_empty() {
@@ -1178,6 +1272,21 @@ fn sealed_thinking_to_responses_item(
                 .and_then(Value::as_str)
                 .is_some_and(|id| id.trim().starts_with("rs_gemini_"))
             {
+                return None;
+            }
+            if let Some(enc) = payload
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if !codex_encrypted_content_allowed_on_account(
+                    enc,
+                    target_account_id,
+                    switched_or_purified,
+                ) {
+                    return None;
+                }
+            } else if switched_or_purified {
                 return None;
             }
             Some(payload.clone())
@@ -1227,6 +1336,7 @@ struct ToolCallItemState {
 /// `tool_arguments_mismatch` guard, and `response.completed`/`incomplete`/`failed`).
 #[derive(Debug, Default)]
 pub struct ResponsesUpstreamEventDecoder {
+    origin_account_id: Option<CompactString>,
     message_started: bool,
     terminated: bool,
     emitted_stop: bool,
@@ -1249,6 +1359,14 @@ pub type CodexUpstreamEventDecoder = ResponsesUpstreamEventDecoder;
 impl ResponsesUpstreamEventDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_account_id(mut self, account_id: impl Into<CompactString>) -> Self {
+        let acct = account_id.into();
+        if !acct.trim().is_empty() {
+            self.origin_account_id = Some(acct);
+        }
+        self
     }
 
     pub fn has_emitted_stop(&self) -> bool {
@@ -1678,6 +1796,9 @@ impl ResponsesUpstreamEventDecoder {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
+                    if let Some(acct) = self.origin_account_id.as_deref() {
+                        record_codex_encrypted_content_owner(enc, acct);
+                    }
                     if !self.reasoning_slots[r_idx].sealed_emitted {
                         self.ensure_message_started(out);
                         self.reasoning_slots[r_idx].sealed_emitted = true;

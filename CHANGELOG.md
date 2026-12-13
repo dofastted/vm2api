@@ -1,5 +1,77 @@
 # Changelog
 
+## 2.0.189 — 2026-12-13 · 保留上游 Gemini/CRAGGemini 响应思考签名（#4095）、钉选 CRAG 6.0.23（#4089）、并发满时 count_tokens 本地估算回退（#4085）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.188` 之后至 `origin/dev`（`57bbcfc6f`）合入的 3 个修复 PR（#4085、#4089、#4095）。**升级后需要做的事**：无新增 PostgreSQL 迁移；`deploy/payload.json` 将 `crag_release` 升级为 `payload-2026.12.13-crag-6.0.23`（同步修复 `count_tokens` 的 `tool-provenance` 400），升级控制面后按需热更新 CRAG 槽位内核；如使用 CRAGGemini，配套升级至 CF R2 签名包 `payload-2026.12.13-gemini-0.6.29` 以完整恢复 ACP 响应方向的 `thoughtSignature`。
+
+- **保留上游 Gemini / CRAGGemini 响应方向的 `thoughtSignature`**（#4095，dofastted）：
+  - 改前：上游返回 `thoughtSignature` 后，Rust 网关仅在原生 Gemini 协议出站时保留；OpenAI Chat 出站（流式/非流式）与入站解析均丢失 `extra_content.google.thought_signature`，OpenAI Responses 出站忽略 `ThinkingSignature`/`TextSignature` 不写入 `reasoning.encrypted_content`，Anthropic 协议未将工具调用附带的 Gemini 签名补发到未关闭的 `thinking` 块，`gemini_native.rs` 也未兜底读取 `functionCall.thoughtSignature`。
+  - 改后：补齐 OpenAI Chat（`extra_content.google.thought_signature` 流式/非流式及入站回环）、OpenAI Responses（`reasoning.encrypted_content` 流式/非流式）、Anthropic（向未关闭 `thinking` 块补发 `signature_delta` 及非流式对齐）与 `gemini_native.rs` 兜底解码，请求回路原样透传上游签名；入站/切槽开关（#4060）逻辑保持不变。
+- **钉选 CRAG 6.0.23，修复 `count_tokens` 的 `tool-provenance` 400**（#4089，dofastted，Refs #4056）：
+  - 改前：CRAG 6.0.22 在 `count_tokens` 中可能重新加入上游不支持的 `tool-provenance` beta。
+  - 改后：同步 `deploy/payload.json`、推荐目录与协议基线至 `payload-2026.12.13-crag-6.0.23`（内核 `dofastted/crag#98`），保留 6.0.22 可选回滚，授权公钥与 Claude 2.1.337 基线不变。
+- **仅在原池并发满时为 `calibrated` `count_tokens` 回退本地估算**（#4085，holeenlu / dofastted，修 #4074）：
+  - 改前：Anthropic `count_tokens` 不排队，Claude VM 并发满时 `calibrated` 请求直接返回 `503 pool_exhausted` 并引发并行重试。
+  - 改后：仅原池首次 acquire、候选非空、无排除且仅 `SeatsFull` 的 `calibrated` 计数复用本地估算返回 200；`passthrough` 与诊断钉选保留原有错误语义，不改 IPC 契约。
+- **验证与未验证项**：#4085、#4089、#4095 均已通过各自目标 Rust/Node 回归、手破反例及 GitHub CI 门禁（#4095 CI run `49078232421` `rust`/`ci` 全绿）。**未验证**：本次发版尚未部署生产机 `ph24`/`claudeify`，ARM64 镜像与 32 项发布资产由 `release.yml` 流水线构建并核对。
+
+## 2.0.188 — 2026-12-13 · 身份识别边界对齐：中转 Claude Code 允许缺省 cch（#4084）、识别 Claude CLI 2.1.346 零工具会话命名（#4086）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.187` 之后至 `origin/dev`（`6dd4ffd10`）合入的身份识别功能域 2 个 PR（#4084、#4086）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json` 与配置项，按常规流程升级即可。
+
+- **中转官方 Claude Code 允许缺省 `cch`，对齐 Node 与 Rust 校验口径**（#4084，dofastted，修 #4072）：
+  - 改前：同时开启 `claude_code_only` 与 `detect_proxied_official_cc` 时，Rust 侧对经中转的 Claude Code `>= 2.1.296` 额外强制要求 `cch`，缺省时即使 `fp3` 已验证仍被拒绝。
+  - 改后：移除 Tier 3a 重复的 `cch` 必选检查与仅用于该检查的版本比较函数；按 Node 口径统一，缺省 `cch` 与有效 `cch` 均判为 `official_proxied`，传入原始字节时零值与不匹配仍分别拒绝为 `cch_zero` 与 `cch_mismatch`。计费头解析、`fp3`、入口、身份与工具校验及直连路径保持不变。
+- **识别 Claude CLI 2.1.346 零工具会话命名请求**（#4086，dofastted，修 #4041）：
+  - 改前：Claude CLI 2.1.346 的零工具会话命名请求在仅允许 Claude Code 模式下触发 `missing_standard_tools`，中转路径将命名提示块误判为 `foreign_system_block`。
+  - 改后：Node 与 Rust 双端仅为 `billing` + 官方身份 + 命名提示三块且零工具的请求新增识别（匹配完整 `2-4 words` 开头与 JSON `name` 结尾，限制 512 字节并排除 NUL）；直连无论是否携带 code beta 均归为 `official_auxiliary`，中转仍按 Tier 3a 校验并返回 `official_proxied`。旧标题及独立锚点、其余工具门槛、UA、克隆、会话与计费校验保持不变。
+- **验证与未验证项**：PR #4084（合入提交 `6af8bcada`）与 PR #4086（合入 `origin/dev` 冲突解决后提交 `6dd4ffd10`，CI run `49076187600` 含 `rust` / `backend` / `ci` 全绿，本地定向单测 `test/unit/strict-official-cc-verifier.test.mjs` 229/229 通过）均通过 Node/Rust 双端测试、手破反例与 CI 门禁。**未验证**：未使用生产原始报文或在生产机 `ph24` 实槽上做线上回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
+
+## 2.0.187 — 2026-12-13 · Rust 调度器重构与队列容错、Codex 0.177.3 / `kin-codex-kernel` v0.5.9、CRAG 并行安装与探针优化、Gemini 并发与工具回填修复、风控/身份/思考签名/出口巡检与工程契约门禁汇总发布
+
+本版按 `dev → main` 正式合流发版，打包 `v2.0.186` 之后至 `origin/dev`（`c8499c6c1`）已验收合入的全部 24 个 PR 以及 Rust 调度器 R1–R9 重构提交（`2e1b1867c`），并保留已回流 `dev` 的 `v2.0.184`–`v2.0.186` 紧急修复。**升级后需要做的事**：无新增 PostgreSQL 迁移；`deploy/payload.json` 将通用载荷 `release` 升级为 `payload-2026.12.12-codex-kernel-0.5.9`（`bin/kin-codex-kernel` 更新为 v0.5.9，`crag_release` 维持 `payload-2026.12.12-crag-6.0.22`），升级控制面后按需更新 Codex / CRAG 槽位内核。
+
+- **Rust 调度器与蓝绿切换**：
+  - **Rust 调度器重构（R1–R9）与双模恢复队列 / 跨号 429 故障转移 / 四合一原子重置 / SessionGate 溢出**（#3755、`2e1b1867c`，dofastted）：引入 30s 瞬时熔断与半开恢复门控（R1+R2）、L1 会话与 L2 设备粘性分离释放（R3）、带 `StickyWait` 车道的缓冲换槽队列与常规队列等待口径（R4+R5 / Decision 4）、按配额余量优先选槽（R6）、按 TTFT/错误率 EWMA 逃逸坏粘性并限制 64 节点探测上限（R7+R8）以及调度决策可观测说明（R9）。
+  - **非账户 403 请求拒答恢复触发多节点 `PoisonAbort` 与冷却回滚**（#4088，dofastted）：区分携带账户/凭证/封禁/验证证据的 403 `AuthError` 与非账户 403 请求拒答，保留 #3526 异常凭证防回滚保护的同时修复 `L2-15a` 跨节点毒请求回滚。
+  - **非 429 瞬时降权设置有界恢复窗口**（#4063，dofastted，修 #3686）：避免非 429 瞬时错误导致节点长期滞留降权态。
+  - **蓝绿让权时 `LogSink` 只刷不关**（#4018，panjinhe）：旧颜色排空期间完成的请求不再丢失用量记录。
+- **Codex、CRAG 与槽位/出口运维**：
+  - **Codex 默认客户端 0.177.3、钉选 `kin-codex-kernel` v0.5.9、回退目录加入 `gpt-6.3-astra`**（#4011，dofastted）：同步更新 `deploy/payload.json` 指向 `payload-2026.12.12-codex-kernel-0.5.9`。
+  - **批量 CRAG 内核更新并行安装与增量暂存**（#4059，dofastted）：只暂存变化成员，非阻塞停止 Docker 槽位。
+  - **CRAG 探针指数退避、单次失败重试与 `known_revision` 协商**（#4076，dofastted）：降低重复探针开销与瞬时抖动影响。
+  - **槽位容器回到绑定出口网络后自动解除 `proxy_rebind_egress_stale` 冻结**（#3967，dofastted）：后台巡检改用异步 `execFile`、3s 超时与 4 路并发上限，并在交接停止及二次换绑时围栏防误清。
+  - **跳过 Anthropic 短前缀隐式缓存标记的 `dev` 侧合入**（#4033，dofastted）：与 `v2.0.185` 热修复对齐并在 `v2.0.186` 回流后保持 CRAG 6.0.22 钉选。
+- **Gemini 推理、并发与终端回归**：
+  - **隔离并发回合并在取消确认后释放租约**（#4062，dofastted）：避免 Gemini 并发请求串扰与取消后租约提前释放。
+  - **按调用 ID 校验并行工具整批回填**（#4066，dofastted，修 #4034）。
+  - **未封禁时不再把上游 400 误报为会话封锁**（#4065，dofastted，修 #4031）。
+  - **Google「请缩短提示/对话历史」400 归为 `context_too_long`，不再封会话**（#4012，dofastted，修 #4010）。
+  - **补齐 Gemini OAuth 终端分片与失败回执前端回归**（#4067，dofastted，修 #3981）。
+- **风控、身份边界、思考签名与面板体验**：
+  - **单 API Key 支持豁免 JEV、硬正则与蒸馏拦截，同时强制保留 Refusal Guard**（#4040，dofastted）。
+  - **独立配置 Anthropic 与 Google 思考签名策略**（#4060，dofastted）：默认剥离，开启时支持跨槽保留同账号有效签名。
+  - **对已验证的成功回复追加疑似正文拒答审计**（#4064，dofastted，修 #4027）。
+  - **补齐 `reasoning_extraction` 文案、替换上游 400 客户端提示并使 `session_block_minutes` 动态生效**（#3869，dofastted）。
+  - **代理官方 CC 路径放行 `orca` / `t3-code` / `lobehub` 入口**（#4020，dofastted，修 #3977）；**只读 Agent SDK 官方 CLI 会话无需 `Edit` 工具亦可放行**（#4021，dofastted，修 #3931）。
+  - **前端将过期 Codex 配额窗口标为待刷新**（#4047，dumplin233）；**代理列表新增按名称自然排序**（#4051，dumplin233）。
+- **工程契约与测试基础设施**：
+  - **路由归属、表写入归属、调度器 IPC 与业务边界契约及 CI 门禁**（#3896，dofastted）。
+  - **隔离 WebSocket 配额与粘性路由测试的 PostgreSQL 夹具**（#4045，dumplin233）。
+- **验证与未验证项**：`origin/dev` 集成门禁 CI（run `49069237457`，含 `backend` / 契约门禁 / PG18 单测与 `ci`）、#4088 Rust CI（run `49074278376`）与本地 `L2-15a`（`failover-runner.test.mjs` 136/136）及各 PR 合前五段验收与 CI 均通过；`deploy/payload.json` 全部资产大小与 SHA-256 已对照远端 Release `SHA256SUMS` 核对一致。**未验证**：未在生产机 `ph24` 实槽/真实上游流量上做线上部署回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
+
+## 2.0.186 — 2026-12-12 · P0 紧急独立修复：Anthropic 长对话工具续接 409（#4043，回流 #4044）
+
+- 绑定 `payload-2026.12.12-crag-6.0.22`（CRAG 6.0.22），修复长对话触发上下文压缩时合法空摘要起始值被误判断流并返回 `409 partial_provider_output_nonretryable` 的问题；已随 #4044 回流 `dev` 并保留 Codex 0.5.9 钉选。
+
+## 2.0.185 — 2026-12-12 · Anthropic 短请求缓存修复与 CRAG 6.0.21（#4035、#4037，回流 #4039）
+
+- 官方最简提示词池中未显式设置 `cache_control` 且低于 512 token 门槛的短请求不再自动添加缓存断点，并绑定 `payload-2026.12.12-crag-6.0.21`；已随 #4039 回流 `dev`。
+
+## 2.0.184 — 2026-12-12 · Gemini 大图内联校验栈溢出热修复（#4028，回流 #4029、#4030）
+
+- 修复 #3820：移除重复的 Base64 校验以避免合法大型内联图片在账号选择前触发栈溢出并误报 `gemini_host_unavailable`，保留非法图片 400 错误；已随 #4029 / #4030 回流 `dev`。
+
 ## 2.0.183 — 2026-12-12 · 历史里引用了本次未声明工具的 `tool_reference` 不再把整次请求打成 400（#4013）、Rust 数据面入站闸门拒绝补写终态日志（#4009，接管 #4004）
 
 本版按用户 12-12 “加急处理、修好第一时间合并发版”的要求发出 #4013，并带上 v2.0.182 之后已合入 `dev` 的 #4009。**升级后需要做的事**：没有 PG 迁移，不改 `deploy/payload.json`，不改配置。
