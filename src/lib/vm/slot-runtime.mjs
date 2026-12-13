@@ -41,7 +41,7 @@ import { vmNodeId } from '../cluster/placement.mjs'
 import { hostProxyUrlForVm, slotHost } from './slot-host.mjs'
 import { checkCragLicense } from './crag-license.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
-import { destroySlotDesktop, followSlotDesktop, stopSlotDesktop } from './slot-desktop.mjs'
+import { destroySlotDesktop, followSlotDesktop, removeMigratedDesktopProfile, stopSlotDesktop } from './slot-desktop.mjs'
 
 export { runtimeKind, isHostRuntime, isHostCodexSlot, usesHostCodexRuntime }
 
@@ -123,6 +123,9 @@ export async function destroySlot(vm, opts) {
   if (isCodexVm(vm)) {
     await (opts?.ops?.stopCodexKernel || stopCodexKernel)(vm.id)
     if (isHostRuntime(vm)) {
+      if (vm.runtime?.migrated_from === 'docker' && vm.runtime.desktop_profile) {
+        await (opts?.ops?.removeMigratedDesktopProfile || removeMigratedDesktopProfile)(vm)
+      }
       const runtime = {
         ...(vm.runtime || {}),
         type: RUNTIME_HOST,

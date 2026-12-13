@@ -19,6 +19,7 @@ import {
   desktopNames,
   desktopUnsupported,
   dropInheritedVolume,
+  removeMigratedDesktopProfile,
   ensureSlotDesktop,
   singleFlight,
   volumeOwnership,
@@ -318,6 +319,23 @@ async function fakeEngine(t, { volumes = {}, containers = {} } = {}) {
   const { localDocker } = await import('../../src/lib/cluster/docker-remote.mjs')
   return { connect: localDocker(socket), volumes, requests }
 }
+
+test('migrated profiles are removed only for the original occupant', async (t) => {
+  const vm = {
+    id: 'vm-20',
+    created_at: '2026-12-03T00:00:00Z',
+    runtime: { type: 'host', migrated_from: 'docker', desktop_profile: { container: 'custom' } },
+  }
+  const name = 'custom-desktop-home'
+  const labels = { 'kin.companion.vm': vm.id, 'kin.companion.vm.created_at': '2026-12-04T00:00:00Z' }
+  const engine = await fakeEngine(t, { volumes: { [name]: { Labels: labels } } })
+  await removeMigratedDesktopProfile(vm, engine)
+  assert.ok(engine.volumes[name])
+  labels['kin.companion.vm.created_at'] = vm.created_at
+  await removeMigratedDesktopProfile(vm, engine)
+  assert.equal(engine.volumes[name], undefined)
+  await removeMigratedDesktopProfile(vm, engine)
+})
 
 test('volumeOwnership classifies by the companion label', () => {
   const vm = { id: 'vm-20', created_at: '2026-12-03T00:00:00Z' }

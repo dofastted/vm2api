@@ -286,6 +286,15 @@ export async function stopSlotDesktop(vm, { connect = slotHost(vm).dockerApi() }
   return { ok: true }
 }
 
+// Migration keeps the browser profile for rollback. Only remove a volume still
+// owned by this occupant, even if another slot has since reused the container name.
+export async function removeMigratedDesktopProfile(vm, { connect = slotHost(vm).dockerApi() } = {}) {
+  const { volume } = desktopNames({ id: vm.id, runtime: vm.runtime.desktop_profile })
+  const current = await inspectVolumeOrNull(connect, volume)
+  if (current?.Labels?.['kin.companion.vm'] !== vm.id || volumeOwnership(vm, current) !== 'own') return
+  await removeVolume(connect, volume)
+}
+
 /** Slot reset / delete: drop the companion and its browser profile. */
 export async function destroySlotDesktop(vm, { connect = slotHost(vm).dockerApi() } = {}) {
   if (skipDesktopCleanup(vm)) return { ok: true, skipped: true }

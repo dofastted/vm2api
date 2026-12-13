@@ -255,6 +255,7 @@ test('migrateCodexSlotToHost removes legacy shell container, preserves installat
   assert.deepEqual(migrated.vm.runtime, {
     type: 'host',
     migrated_from: 'docker',
+    desktop_profile: { container: 'kin-vm-codex-mig' },
     migrated_at: '2026-12-03T12:00:00.000Z',
     stopped: false,
   })
@@ -272,6 +273,14 @@ test('migrateCodexSlotToHost removes legacy shell container, preserves installat
   assert.equal(second.ok, true)
   assert.equal(second.already_host, true)
   assert.equal(second.migrated, false)
+  const removed = []
+  await destroySlot(onDisk, {
+    ops: {
+      stopCodexKernel: async () => {},
+      removeMigratedDesktopProfile: async (slot) => removed.push(slot.runtime.desktop_profile.container),
+    },
+  })
+  assert.deepEqual(removed, ['kin-vm-codex-mig'])
 
   const rejected = await migrateCodexSlotToHost({ id: 'vm-claude', platform: 'anthropic' }, { projectRoot: root })
   assert.equal(rejected.ok, false)

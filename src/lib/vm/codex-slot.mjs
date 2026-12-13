@@ -751,6 +751,10 @@ function stripStaleContainerFields(record, { oldType, migratedAt, installationId
     migrated_at: migratedAt,
     stopped: !running,
   }
+  if (oldType === 'docker' && record.desktop) {
+    // Keep the original volume address for explicit reset/delete, never for host startup.
+    next.runtime.desktop_profile = { container: record.runtime?.container || null }
+  }
   delete next.runtime_type
   delete next.container
   delete next.machine
