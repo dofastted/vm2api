@@ -2059,6 +2059,39 @@ const CONFIRMED_BAN_UNSCHEDULABLE_REASONS = new Set(['account_suspended', 'accou
 // checks; `location_unsupported` can be proxy/metadata noise and requires actual inference proof.
 const BLOCKING_CHECK_ELIGIBILITIES = new Set(['verification_required', 'ineligible'])
 
+// Only a full /refresh can confirm an active tier. The host can retain an old
+// 'ok' snapshot on transient failures (checked_at advances, data_at does not).
+function confirmedGeminiEligibility(env, checkStartedAtMs) {
+  const account = env.account
+  const checkedAt = Date.parse(account.checked_at)
+  if (
+    !Number.isFinite(checkStartedAtMs) ||
+    !Number.isFinite(checkedAt) ||
+    checkedAt < Math.floor(checkStartedAtMs / 1000) * 1000 ||
+    (account.data_at != null && Date.parse(account.data_at) !== checkedAt) ||
+    env.auth_method !== 'oauth' ||
+    env.oauth_imported ||
+    env.token_refresh_failed ||
+    account.state !== 'ok' ||
+    typeof account.plan_id !== 'string' ||
+    !account.plan_id.trim() ||
+    account.tos_accepted !== true ||
+    account.eligibility ||
+    account.ineligible ||
+    account.error_code ||
+    account.error_message ||
+    account.upstream_reason ||
+    account.reason ||
+    account.validation_url ||
+    account.appeal_url ||
+    (account.http_status != null && account.http_status !== 200)
+  ) {
+    return null
+  }
+  // Do not supersede a fault reported while this refresh was in flight.
+  return { eligibility: 'eligible', observed_at_ms: Math.min(checkStartedAtMs, checkedAt) }
+}
+
 function confirmedGeminiCheckBanReason(account) {
   if (!account || typeof account !== 'object') return null
   const errCode = String(account.error_code || '')
@@ -2107,6 +2140,7 @@ export function reconcileGeminiAccountCheck(
     getSchedulerRuntime = null,
     ownerUserId = null,
     manual = false,
+    checkStartedAtMs = null,
   } = {},
 ) {
   const healthRt = (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : schedulerRuntime) || null
@@ -2435,6 +2469,7 @@ export function reconcileGeminiAccountCheck(
           node_key: formatNodeKey('gemini_env', envId),
           source: 'kernel_health',
           http_status: 200,
+          ...(isSched ? confirmedGeminiEligibility(refreshed, checkStartedAtMs) : null),
         })
         .catch(() => {})
     }
@@ -2624,6 +2659,7 @@ export async function checkGeminiAccounts({
     }
     try {
       const egressOptions = proxyEgressOptionsFor(pool, env.proxy_id, { ownerUserId })
+      const checkStartedAtMs = now()
       const refreshed = await callHost('refresh', {
         id: env.id,
         proxy_id: env.proxy_id,
@@ -2633,6 +2669,7 @@ export async function checkGeminiAccounts({
       })
       report.checked += 1
       const { changed } = reconcileGeminiAccountCheck(env.id, refreshed, {
+        checkStartedAtMs,
         slotPrefs,
         geminiScheduler,
         slotRegistry,
@@ -6753,6 +6790,7 @@ export function createGeminiPanelHandler({
         const ownerUserId = envOwnerOf(id)
         const proxyUrl = proxyFor(pool, environment.proxy_id, { ownerUserId })
         const egressOptions = proxyEgressOptionsFor(pool, environment.proxy_id, { ownerUserId })
+        const checkStartedAtMs = now()
         let refreshed = await callHost('refresh', {
           id,
           proxy_id: environment.proxy_id,
@@ -6770,6 +6808,7 @@ export function createGeminiPanelHandler({
           }
         }
         reconcileGeminiAccountCheck(id, refreshed, {
+          checkStartedAtMs,
           slotPrefs,
           geminiScheduler,
           slotRegistry,

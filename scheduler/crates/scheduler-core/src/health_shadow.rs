@@ -639,9 +639,21 @@ impl CredentialHealthTracker {
                 codex::observe(origin, &raw)
             }
             Platform::Gemini => {
+                // Only forward a dated, explicit recheck for an existing finding.
+                // A missing timestamp must not turn a replay into a fresh check.
+                let eligibility = req.eligibility.as_deref().filter(|&value| {
+                    value != "eligible"
+                        || (node_type == NodeType::GeminiEnv
+                            && req.observed_at_ms.is_some_and(|at| at <= now_ms)
+                            && self.verdict_for(&req.node_key, now_ms).is_some_and(|v| {
+                                v.findings
+                                    .iter()
+                                    .any(|f| f.code == ReasonCode::AccountIneligible)
+                            }))
+                });
                 let raw = gemini::Evidence {
                     http,
-                    eligibility: req.eligibility.as_ref().map(|s| s.to_string()),
+                    eligibility: eligibility.map(str::to_owned),
                     upstream_reason: req.upstream_reason.as_ref().map(|s| s.to_string()),
                     validation_url: req.validation_url.clone(),
                     appeal_url: req.appeal_url.clone(),
@@ -811,11 +823,13 @@ impl CredentialHealthTracker {
     ) -> ObserveOutcome {
         let platform = channel.platform();
         self.count_obs(platform);
-        let prev = self
-            .states
-            .get(node_key)
-            .map(|e| e.value().clone())
-            .unwrap_or_else(|| HealthState::new(channel));
+        // Serialize read/reduce/persist for the same node: a recheck must not
+        // publish a stale clone over a concurrent inference rejection.
+        let entry = self.states.entry(node_key.clone());
+        let prev = match &entry {
+            dashmap::mapref::entry::Entry::Occupied(e) => e.get().clone(),
+            dashmap::mapref::entry::Entry::Vacant(_) => HealthState::new(channel),
+        };
         let tr = apply(prev, observation, now_ms);
         let accepted = tr.events.len();
         let entered_quarantine = tr.events.iter().any(|ev| {
@@ -842,6 +856,7 @@ impl CredentialHealthTracker {
         };
         let mode = cfg.credential_health.mode_for_node_type(node_type);
         if mode == CredentialHealthMode::Enforce && entered_quarantine && breaker_tripped {
+            drop(entry);
             return ObserveOutcome {
                 verdict: self.verdict_for(node_key.as_str(), now_ms),
                 breaker_tripped: true,
@@ -860,7 +875,7 @@ impl CredentialHealthTracker {
                 accepted > 0,
             );
         }
-        self.states.insert(node_key.clone(), tr.state);
+        entry.insert(tr.state);
         ObserveOutcome {
             verdict: Some(v),
             breaker_tripped,
@@ -1706,6 +1721,78 @@ mod tests {
             cnode.health_verdict.as_ref().unwrap()["capacity"][0]["scope"]["id"],
             "claude-fable-5"
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_metadata_recheck_releases_only_the_matching_lock_after_hydration() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let node = test_node("recheck", NodeType::GeminiEnv, Provider::Google);
+        let new_engine = || {
+            let engine = setup_engine(
+                clock.clone(),
+                CredentialHealthPolicy::default(),
+                vec![node.clone()],
+            );
+            engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+            engine
+        };
+        let engine = new_engine();
+        let probe = HealthObserveRequest {
+            node_key: node.node_key.clone(),
+            source: CompactString::const_new("kernel_health"),
+            http_status: Some(403),
+            error_code: Some(CompactString::const_new("gemini_account_ineligible")),
+            ..Default::default()
+        };
+        assert_eq!(engine.observe_health(probe.clone()).accepted, 1);
+        let persisted = engine
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .credential_health_upserts;
+        let restored = new_engine();
+        assert_eq!(restored.hydrate_credential_health_states(&persisted), 1);
+        clock.advance_ms(300_000);
+        for runtime in [&engine, &restored] {
+            let telemetry = |on| {
+                runtime.update_telemetry(TelemetryBatchRequest {
+                    source: TelemetrySource::ControlPlane,
+                    nodes: vec![NodeTelemetryUpdate {
+                        node_key: node.node_key.clone(),
+                        schedulable: Some(on),
+                        unschedulable_reason: Some(
+                            (!on).then(|| CompactString::const_new("manual_off")),
+                        ),
+                        ..Default::default()
+                    }],
+                });
+            };
+            let mut ok = HealthObserveRequest {
+                http_status: Some(200),
+                error_code: None,
+                ..probe.clone()
+            };
+            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
+            telemetry(true);
+            assert!(!runtime.live_snapshot().nodes[0].schedulable);
+            ok.eligibility = Some(CompactString::const_new("eligible"));
+            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
+            ok.observed_at_ms = Some(310_001);
+            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
+            ok.observed_at_ms = Some(10_000);
+            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
+            ok.observed_at_ms = Some(310_000);
+            assert_eq!(runtime.observe_health(ok.clone()).accepted, 1);
+            assert_eq!(runtime.observe_health(ok).accepted, 0);
+            let delta = runtime.drain_persistence(DrainRequest::default()).unwrap();
+            assert_eq!(delta.credential_health_deletes.len(), 1);
+            assert_eq!(delta.credential_health_deletes[0].axis, "credential");
+            // Recheck is not a force-enable. The next control-plane snapshot still decides.
+            assert!(!runtime.live_snapshot().nodes[0].schedulable);
+            telemetry(false);
+            assert!(!runtime.live_snapshot().nodes[0].schedulable);
+            telemetry(true);
+            assert!(runtime.live_snapshot().nodes[0].schedulable);
+        }
     }
 
     #[tokio::test]
