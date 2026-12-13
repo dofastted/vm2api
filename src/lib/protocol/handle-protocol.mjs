@@ -884,13 +884,17 @@ export function createHandleProtocol(deps) {
       }
     }
     const details = result?.explain || result?.body?.error?.details || {}
-    const policyRefusal = Boolean(!opaqueCrag429 && logBag.risk_upstream_reason)
+    const effectiveRiskReason = !opaqueCrag429
+      ? logBag.risk_upstream_reason || logBag.risk_upstream_400_reason || ''
+      : ''
+    const policyRefusal = Boolean(effectiveRiskReason)
     const mapped = policyRefusal
       ? upstreamRiskClientError(
-          logBag.risk_upstream_reason,
+          effectiveRiskReason,
           logBag.risk_request_id,
           logBag._riskPolicy || null,
           logBag._riskPunishment,
+          { expiresAt: logBag._riskExpiresAt || '' },
         )
       : strictPassthrough
         ? passthroughUpstreamError(result?.status || 503, result?.body, result?.headers || {})

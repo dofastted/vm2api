@@ -8,7 +8,11 @@ import {
   stageViaFilter,
 } from './model'
 import { endpointOptions, modelOptions, poolOptions } from './policy-options'
-import { formatBanReasonLabel, upstream400CategoryLabel } from './upstream-400'
+import {
+  formatBanReasonLabel,
+  formatUpstream400ActionLabel,
+  upstream400CategoryLabel,
+} from './upstream-400'
 
 describe('risk audit navigation', () => {
   it.each(['distill', 'hard-regex', 'refusal'])(
@@ -81,8 +85,17 @@ describe('risk audit navigation', () => {
     expect(
       formatBanReasonLabel('gemini_upstream_unsupported:context_too_long')
     ).toContain('上游不支持 · 上下文或 Token 超限')
+    expect(formatBanReasonLabel('upstream:reasoning_extraction')).toContain(
+      'Reasoning Extraction'
+    )
     expect(upstream400CategoryLabel('upstream_overloaded')).toBe(
       '上游过载或瞬时容量抖动'
+    )
+    expect(
+      formatUpstream400ActionLabel('session_10m', { session_block_minutes: 1 })
+    ).toBe('已封锁会话 1 分钟')
+    expect(formatUpstream400ActionLabel('session_10m')).toBe(
+      '已封锁会话 10 分钟'
     )
   })
 
