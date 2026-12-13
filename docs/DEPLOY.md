@@ -267,6 +267,15 @@ location / {
 
 > **注意**：`kin-scheduler` 仅随 Docker 控制面镜像预编译，不随 `deploy/payload.json` 或 GitHub Release 附件分发。本机 Node / systemd 部署若缺少可执行 `bin/kin-scheduler`，控制面虽能启动（`/health` 返回 `200`），但所有推理数据面将按 fail-closed 统一返回 `503`（`scheduler_unavailable`）。
 
+## Codex 升级后新模型仍报 model_not_found
+
+如果旧模型可以推理，而 `gpt-6.3-astra` 返回 `The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.`，先核对运行中的 Codex 内核和出站 UA。这个错误也可能由旧客户端版本触发，仅凭该消息无法确定账号权限。
+
+1. 使用包含 [#4011](https://github.com/dofastted/vm2api/pull/4011) 的构建。该修复钉选 `kin-codex-kernel 0.5.9`，将内置客户端版本更新为 `0.177.3`。在槽位详情中检查实际运行的 `kernel.codex_health.worker_version`，确认升级后的进程已加载目标内核。仅看到控制面版本变化不足以确认内核已更新。
+2. 检查设置中的 **Codex User-Agent**（`codex.user_agent`）。存量配置可能仍固定为 `codex_cli_rs/0.170.0 (linux x86_64)`，升级会保留手动值。希望跟随内核版本时，将该项保存为 `auto`。需要保留自定义值时，由管理员核对兼容性，升级程序不会自动覆盖它。
+3. **Codex 目录客户端版本**（`codex.catalog_client_version`）只用于模型目录和面板测试的入站 UA。修改这一项不会覆盖手动配置的推理出站 UA。测试日志中的 `入站 ua` 也不能证明上游实际收到的版本。
+4. 在同一账号槽位上分别测试原有可用模型和目标模型，确认目标请求返回成功及正确的模型名。目录中出现模型不等于推理成功。更新内核并核对 UA 后仍失败时，再检查该账号的模型权限及上游返回的请求 ID。
+
 ## 不停服升级（蓝绿）
 
 普通升级要重启控制面，期间请求挂住、长流可能被砍。单机可以改用蓝绿：haproxy 在前，两个颜色轮流接班，切换约 1 秒、旧实例在后台跑完长流。见 [BLUEGREEN.md](BLUEGREEN.md)。
