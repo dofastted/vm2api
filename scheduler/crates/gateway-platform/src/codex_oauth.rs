@@ -1204,6 +1204,22 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
                 }
             }
         }
+        // Inline audio has its own Responses part (`input_audio` + base64 `data` / `wav`|`mp3`
+        // `format`); only non-inline sources fall back to the `input_file` shape below.
+        MediaKind::Audio if matches!(media.source, MediaSource::Base64 { .. }) => {
+            let MediaSource::Base64 { data } = &media.source else {
+                unreachable!("guarded by the match arm above")
+            };
+            let fmt = responses_audio_format(media.media_type.as_str());
+            let data = data
+                .split_once(";base64,")
+                .map_or(data.as_str(), |(_, b64)| b64)
+                .trim();
+            json!({
+                "type": "input_audio",
+                "input_audio": { "data": data, "format": fmt },
+            })
+        }
         MediaKind::Document | MediaKind::Audio | MediaKind::Video => {
             let mut obj = Map::new();
             obj.insert("type".to_owned(), Value::String("input_file".to_owned()));
@@ -1247,6 +1263,25 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
             }
             Value::Object(obj)
         }
+    }
+}
+
+/// Responses `input_audio.format` only accepts `wav` / `mp3`; map the inbound MIME onto them.
+fn responses_audio_format(media_type: &str) -> &'static str {
+    let raw = media_type
+        .trim()
+        .trim_start_matches("audio/")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if raw.eq_ignore_ascii_case("mp3")
+        || raw.eq_ignore_ascii_case("mpeg")
+        || raw.eq_ignore_ascii_case("mpga")
+    {
+        "mp3"
+    } else {
+        "wav"
     }
 }
 
@@ -3052,6 +3087,88 @@ mod tests {
             resolve_codex_fast_alias("openai/gpt-模型-FAST"),
             ("openai/gpt-模型".to_owned(), Some("priority".to_owned()))
         );
+    }
+
+    /// Issue #4128: inline audio was rendered as `input_file`, which Responses rejects/ignores
+    /// for audio. Only non-inline audio sources may keep the `input_file` fallback.
+    #[test]
+    fn flat_media_audio_renders_as_responses_input_audio() {
+        let audio = |media_type: &str, source: MediaSource| FlatMedia {
+            kind: MediaKind::Audio,
+            media_type: CompactString::from(media_type),
+            source,
+            detail: None,
+            filename: None,
+            context: None,
+            citations: None,
+        };
+
+        // 1) Inline base64 WAV -> `input_audio` with the bare base64 payload.
+        let wav = flat_media_to_responses_part(&audio(
+            "audio/wav",
+            MediaSource::Base64 {
+                data: "UklGRg==".to_owned(),
+            },
+        ));
+        assert_eq!(wav["type"], "input_audio");
+        assert_eq!(wav["input_audio"]["data"], "UklGRg==");
+        assert_eq!(wav["input_audio"]["format"], "wav");
+
+        // 2) MP3 aliases normalize onto `mp3`; a `data:` prefix is stripped from `data`.
+        let mp3 = flat_media_to_responses_part(&audio(
+            "audio/mpeg",
+            MediaSource::Base64 {
+                data: "data:audio/mpeg;base64,SUQz".to_owned(),
+            },
+        ));
+        assert_eq!(mp3["input_audio"]["format"], "mp3");
+        assert_eq!(mp3["input_audio"]["data"], "SUQz");
+
+        // 3) Unknown audio MIME still forwards as the only accepted default rather than dropping.
+        let unknown = flat_media_to_responses_part(&audio(
+            "audio/flac",
+            MediaSource::Base64 {
+                data: "ZkxhQw==".to_owned(),
+            },
+        ));
+        assert_eq!(unknown["type"], "input_audio");
+        assert_eq!(unknown["input_audio"]["format"], "wav");
+
+        // 4) Non-inline audio keeps the pre-existing `input_file` shape.
+        let remote = flat_media_to_responses_part(&audio(
+            "audio/wav",
+            MediaSource::Url {
+                url: "https://e.test/a.wav".to_owned(),
+            },
+        ));
+        assert_eq!(remote["type"], "input_file");
+        assert_eq!(remote["file_url"], "https://e.test/a.wav");
+
+        // 5) Images and documents are untouched by this arm.
+        let img = flat_media_to_responses_part(&FlatMedia {
+            kind: MediaKind::Image,
+            media_type: CompactString::const_new("image/png"),
+            source: MediaSource::Base64 {
+                data: "iVBORw0KGgo=".to_owned(),
+            },
+            detail: None,
+            filename: None,
+            context: None,
+            citations: None,
+        });
+        assert_eq!(img["type"], "input_image");
+        let doc = flat_media_to_responses_part(&FlatMedia {
+            kind: MediaKind::Document,
+            media_type: CompactString::const_new("application/pdf"),
+            source: MediaSource::Base64 {
+                data: "JVBERi0=".to_owned(),
+            },
+            detail: None,
+            filename: None,
+            context: None,
+            citations: None,
+        });
+        assert_eq!(doc["type"], "input_file");
     }
 
     #[test]

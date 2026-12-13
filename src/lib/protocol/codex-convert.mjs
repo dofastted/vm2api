@@ -73,6 +73,31 @@ function imageUrlOf(part) {
   return ''
 }
 
+/** Responses accepts inline audio as `input_audio` with base64 `data` + `wav`/`mp3` `format`. */
+export const CODEX_AUDIO_FORMATS = Object.freeze(['wav', 'mp3'])
+
+/**
+ * Chat `input_audio` → Responses `input_audio`. Chat carries `{ data, format }`;
+ * some clients send a `data:audio/wav;base64,…` URL, whose MIME names the format.
+ */
+function audioPartOf(part) {
+  const audio = part?.input_audio && typeof part.input_audio === 'object' ? part.input_audio : part
+  const raw = typeof audio?.data === 'string' ? audio.data.trim() : ''
+  if (!raw) return null
+  let data = raw
+  let format = typeof audio?.format === 'string' ? audio.format.trim().toLowerCase() : ''
+  const dataUrl = /^data:audio\/([a-z0-9.+-]+);base64,(.*)$/is.exec(raw)
+  if (dataUrl) {
+    if (!format) format = dataUrl[1].toLowerCase()
+    data = dataUrl[2].trim()
+  }
+  if (format.startsWith('audio/')) format = format.slice('audio/'.length)
+  if (format === 'mpeg' || format === 'mpga') format = 'mp3'
+  if (format === 'x-wav' || format === 'wave') format = 'wav'
+  if (!data) return null
+  return { type: 'input_audio', input_audio: { data, format: format || 'wav' } }
+}
+
 function userContentParts(content) {
   if (typeof content === 'string') return content ? [{ type: 'input_text', text: content }] : []
   if (!Array.isArray(content)) {
@@ -91,10 +116,35 @@ function userContentParts(content) {
       if (url) parts.push({ type: 'input_image', image_url: url })
       continue
     }
+    if (part.type === 'input_audio' || part.type === 'audio') {
+      // Keep the audio in conversation order; validation happens in `codexAudioRejection`.
+      const audio = audioPartOf(part)
+      if (audio) parts.push(audio)
+      continue
+    }
     const text = part.text || ''
     if (text) parts.push({ type: 'input_text', text })
   }
   return parts
+}
+
+/**
+ * Audio that cannot be forwarded must fail loudly instead of being dropped.
+ * Returns the rejection code for the first offending inbound Chat audio part, or ''.
+ */
+export function codexAudioRejection(body = {}) {
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const part of message.content) {
+      if (!part || typeof part !== 'object') continue
+      if (part.type !== 'input_audio' && part.type !== 'audio') continue
+      const audio = audioPartOf(part)
+      if (!audio) return 'invalid_audio_input'
+      if (!CODEX_AUDIO_FORMATS.includes(audio.input_audio.format)) return 'unsupported_audio_format'
+    }
+  }
+  return ''
 }
 
 function toolArguments(call) {
@@ -431,6 +481,18 @@ export function toCodexResponses(protocol, body, convert = {}) {
     }
   }
   if (protocol === 'openai.chat' && convert.chat_to_codex !== false) {
+    // Unforwardable audio is a locatable 400, never a silently truncated 200.
+    const audioReject = codexAudioRejection(normalized)
+    if (audioReject) {
+      return {
+        ok: false,
+        code: audioReject,
+        message:
+          audioReject === 'unsupported_audio_format'
+            ? `input_audio.format must be one of ${CODEX_AUDIO_FORMATS.join(', ')}`
+            : 'input_audio requires base64 data',
+      }
+    }
     return { ok: true, body: stripUnsupportedCodexFields(chatToCodexResponses(normalized)), converted: true }
   }
   if (protocol === 'openai.completions' && convert.completions_to_codex !== false) {
