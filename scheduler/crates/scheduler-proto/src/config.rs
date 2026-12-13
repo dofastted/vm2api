@@ -37,8 +37,55 @@ fn default_queue_wait_ms() -> u64 {
     15_000
 }
 
+pub const DEFAULT_RECOVERY_WAIT_MS: u64 = 30_000;
+
+pub fn default_recovery_wait_ms() -> u64 {
+    DEFAULT_RECOVERY_WAIT_MS
+}
+
 fn default_queue_max() -> u32 {
     50
+}
+
+/// §13.4: every slot-switch ticket waits this long before it becomes dispatchable (never 0).
+pub const DEFAULT_SLOT_SWITCH_ENQUEUE_BUFFER_MS: u64 = 1;
+
+pub fn default_slot_switch_enqueue_buffer_ms() -> u64 {
+    DEFAULT_SLOT_SWITCH_ENQUEUE_BUFFER_MS
+}
+
+/// §5 StickyWait suggested value (sub2api `sticky_session_max_waiting`), reused by the
+/// slot-switch queue lane (R5).
+pub const DEFAULT_STICKY_MAX_WAITING: u32 = 3;
+
+pub fn default_sticky_max_waiting() -> u32 {
+    DEFAULT_STICKY_MAX_WAITING
+}
+
+/// §5 StickyWait suggested value (sub2api `sticky_session_wait_timeout` = 120s).
+pub const DEFAULT_STICKY_WAIT_TIMEOUT_MS: u64 = 120_000;
+
+pub fn default_sticky_wait_timeout_ms() -> u64 {
+    DEFAULT_STICKY_WAIT_TIMEOUT_MS
+}
+
+/// R7 (design §4.2 / §12-3): sticky escape is on by default (sub2api `sticky_escape_enabled`).
+pub fn default_sticky_escape_enabled() -> bool {
+    true
+}
+
+/// R7: escape an L1 stick whose TTFT EWMA is above this (sub2api `sticky_escape_ttft_ms`).
+pub const DEFAULT_STICKY_ESCAPE_TTFT_MS: u64 = 15_000;
+
+pub fn default_sticky_escape_ttft_ms() -> u64 {
+    DEFAULT_STICKY_ESCAPE_TTFT_MS
+}
+
+/// R7: escape an L1 stick whose error-rate EWMA is above this (sub2api `sticky_escape_error_rate`).
+pub const DEFAULT_STICKY_ESCAPE_ERROR_RATE: f64 = 0.5;
+
+pub fn default_sticky_escape_error_rate() -> f64 {
+    DEFAULT_STICKY_ESCAPE_ERROR_RATE
 }
 
 fn default_machine_ttl_seconds() -> u64 {
@@ -520,6 +567,14 @@ impl CredentialHealthPolicy {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GeminiTurnBinding {
+    #[serde(default)]
+    pub api_key: bool,
+    #[serde(default)]
+    pub resources: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     #[serde(default)]
     pub config_version: u64,
@@ -531,6 +586,8 @@ pub struct ConfigSnapshot {
     pub pools: Vec<PoolConfig>,
     #[serde(default)]
     pub nodes: Vec<BackendNodeConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gemini_turn_bindings: BTreeMap<NodeKey, GeminiTurnBinding>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -581,8 +638,32 @@ pub struct PoolConfig {
     pub session_queue_timeout_ms: u64,
     #[serde(default = "default_queue_wait_ms")]
     pub queue_wait_ms: u64,
+    #[serde(default = "default_recovery_wait_ms")]
+    pub recovery_wait_ms: u64,
     #[serde(default = "default_queue_max")]
     pub queue_max: u32,
+    /// Buffer before a slot-switch ticket (ban / sticky escape / cross-account 429 /
+    /// SessionGate overflow) becomes dispatchable. `0` is treated as 1ms.
+    #[serde(default = "default_slot_switch_enqueue_buffer_ms")]
+    pub slot_switch_enqueue_buffer_ms: u64,
+    /// Slot-switch queue lane depth; overflow falls back to `queue_max`. A ticket in this lane
+    /// waits the regular queue wait, like any other queue ticket.
+    #[serde(default = "default_sticky_max_waiting")]
+    pub sticky_max_waiting: u32,
+    /// Reserved for the §5 StickyWait on a busy L1 node; currently read by nothing. Slot-switch
+    /// tickets do NOT use it: they wait the regular queue wait (decision 4).
+    #[serde(default = "default_sticky_wait_timeout_ms")]
+    pub sticky_wait_timeout_ms: u64,
+    /// R7: leave a live L1 stick when its node's quality EWMA crosses a threshold.
+    /// `Strict` overflow pools never escape.
+    #[serde(default = "default_sticky_escape_enabled")]
+    pub sticky_escape_enabled: bool,
+    /// R7: TTFT EWMA threshold (ms); escape when the EWMA is strictly above it.
+    #[serde(default = "default_sticky_escape_ttft_ms")]
+    pub sticky_escape_ttft_ms: u64,
+    /// R7: error-rate EWMA threshold (0..=1); escape when the EWMA is strictly above it.
+    #[serde(default = "default_sticky_escape_error_rate")]
+    pub sticky_escape_error_rate: f64,
     #[serde(default = "default_true")]
     pub machine_sticky_enabled: bool,
     #[serde(default = "default_machine_ttl_seconds")]
@@ -654,7 +735,14 @@ impl Default for PoolConfig {
             session_queue_max: default_session_queue_max(),
             session_queue_timeout_ms: default_session_queue_timeout_ms(),
             queue_wait_ms: default_queue_wait_ms(),
+            recovery_wait_ms: default_recovery_wait_ms(),
             queue_max: default_queue_max(),
+            slot_switch_enqueue_buffer_ms: default_slot_switch_enqueue_buffer_ms(),
+            sticky_max_waiting: default_sticky_max_waiting(),
+            sticky_wait_timeout_ms: default_sticky_wait_timeout_ms(),
+            sticky_escape_enabled: default_sticky_escape_enabled(),
+            sticky_escape_ttft_ms: default_sticky_escape_ttft_ms(),
+            sticky_escape_error_rate: default_sticky_escape_error_rate(),
             machine_sticky_enabled: true,
             machine_ttl_seconds: default_machine_ttl_seconds(),
             session_sticky_enabled: true,

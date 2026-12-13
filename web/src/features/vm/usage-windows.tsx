@@ -302,17 +302,27 @@ export function VmUsageWindows({
   className?: string
 }) {
   const hasToken = Boolean(vm.has_token)
+  const codex = isCodexVm(vm)
   return (
     <div className={cn('grid min-w-0 gap-1', className)}>
-      {vmWindows(vm).map((w) => (
-        <WindowRow
-          key={w.key}
-          w={w}
-          now={now}
-          hasToken={hasToken}
-          quiet={quiet}
-        />
-      ))}
+      {vmWindows(vm).map((w) => {
+        const resetAt = codex
+          ? expiresAtToMs(
+              vm.codex_usage?.windows?.find((row) => row.id === w.key)
+                ?.reset_at ?? w.reset
+            )
+          : 0
+        const expired = w.pct != null && resetAt > 0 && resetAt <= now
+        return (
+          <WindowRow
+            key={w.key}
+            w={expired ? { ...w, pct: null, note: '待刷新', reset: null } : w}
+            now={now}
+            hasToken={hasToken}
+            quiet={quiet}
+          />
+        )
+      })}
       {quotaActions ? <VmQuotaActions vm={vm} now={now} /> : null}
     </div>
   )

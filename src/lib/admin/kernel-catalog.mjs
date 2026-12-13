@@ -51,9 +51,31 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.13-crag-6.0.23',
+    label:
+      '6.0.23（推荐）修复 count_tokens 因 tool-provenance 被拒返回 400，保留正常推理的 beta 顺序（crag#98 / #4056）',
+    size: 204047981,
+    manifestSha256: 'b91e4ace59b1e77f08d724157ef99a9f1bb67bfabb864689e95b79c06d9a325b',
+    sha256: '9b9f001bf1b559867c45021156b4b16dbe06fe468e57af7203d375134c193386',
+  },
+  {
+    tag: 'payload-2026.12.12-crag-6.0.22',
+    label: '6.0.22 修复 Anthropic 长对话压缩后工具续接误报 409，保留真正断流时的重放保护（crag#96）',
+    size: 204047372,
+    manifestSha256: 'c36bab592975768b1d74073753ac6235fba2ac443f245d085e3971dd6fa908c2',
+    sha256: 'a5f2b01226f987e5d956253ce1bcb277c6f14b21c967919efe1f35f14038ac51',
+  },
+  {
+    tag: 'payload-2026.12.12-crag-6.0.21',
+    label: '6.0.21 官方最简提示词下，短请求不再自动添加缓存断点，保留显式缓存和长前缀行为（crag#95），密钥零轮换',
+    size: 204047980,
+    manifestSha256: 'af144d75a193e2fff1e00d3d45d85817889299f7c6533885b00853ce1fb49859',
+    sha256: 'd5ad167d50df0bb1a5408700fedef38993104825b139c55ddde01594e365f7d5',
+  },
+  {
     tag: 'payload-2026.12.11-crag-6.0.20',
     label:
-      '6.0.20（推荐）支持 --resume 续接 diagnostics.previous_message_id 透传（crag#93）并修复 compaction/sideQuery 省略 tools 时残留 tool_reference 触发 400（crag#94 / #3880），密钥零轮换',
+      '6.0.20 支持 --resume 续接 diagnostics.previous_message_id 透传（crag#93）并修复 compaction/sideQuery 省略 tools 时残留 tool_reference 触发 400（crag#94 / #3880），密钥零轮换',
     size: 204042582,
     manifestSha256: '73b675f4bf7757ed67a0826868dbf5754d221061528992c272244aed3e1cda92',
     sha256: '55ed1456ecea6f9ef537b50848bc6a8d588b6cc8d7fb8ec175ba2ffa75a9b5a5',
@@ -535,16 +557,16 @@ export const CRAG_PINNED_RELEASES = [
 ]
 
 /**
- * One installer per kernel cache. The release only clears its own reservation, so a
- * forced cancel can free the cache early without a late `finally` freeing the next one.
+ * Multiple installers may share a cache; publication waits until all reservations are released.
  */
 export function reserveKernelInstallCache(projectRoot, kernel) {
   const key = path.resolve(baseFor(projectRoot, kernel))
-  if (installingCaches.has(key)) return null
+  const holders = installingCaches.get(key) || new Set()
   const token = Symbol(key)
-  installingCaches.set(key, token)
+  holders.add(token)
+  installingCaches.set(key, holders)
   return () => {
-    if (installingCaches.get(key) === token) installingCaches.delete(key)
+    if (holders.delete(token) && holders.size === 0) installingCaches.delete(key)
   }
 }
 

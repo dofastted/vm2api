@@ -11,7 +11,7 @@ use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
-    NodeQuotaOverride, NodeTelemetryUpdate, ScopedSessionKey, TelemetrySource,
+    NodeQuotaOverride, NodeTelemetryUpdate, ScopedSessionKey, TelemetrySource, TransientBanCause,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -29,8 +29,22 @@ pub const FLAG_PROBE_IN_FLIGHT: u16 = 1 << 8;
 /// Set when cold maps/overrides/cooldowns need inspection OR before first `sync_fast`.
 pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
 /// Set when `sink_seq > 0` was caused by HTTP 429 rate-limiting (global `restricted_band = 1`).
-/// Pre-commit timeout `sink_seq` leaves this clear so it only demotes within its own tier.
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
+
+/// Effective `sink_seq` at `now_ms`.
+///
+/// A non-429 sink carries `sink_expires_at_ms != 0` and
+/// stops demoting the node once that instant has passed, so it can win a trial request again
+/// without waiting for a success or an operator `unrest`. `expires_at_ms == 0` never expires
+/// (429 sinks and every sink written before this field existed).
+#[inline]
+fn effective_sink_seq_at(sink_seq: u64, expires_at_ms: u64, now_ms: u64) -> u64 {
+    if sink_seq > 0 && expires_at_ms != 0 && now_ms >= expires_at_ms {
+        0
+    } else {
+        sink_seq
+    }
+}
 
 /// Flags that make a node immediately unavailable (regardless of request type).
 pub const HARD_UNAVAIL_FLAGS: u16 =
@@ -94,12 +108,15 @@ pub struct AtomicNodeFast {
     pub rpm_oldest_ms: AtomicU64,
     pub node_cooldown_until_ms: AtomicU64,
     pub sink_seq: AtomicU64,
+    /// Mirror of `NodeMutable::sink_expires_at_ms` (`0` = the sink never expires).
+    pub sink_expires_at_ms: AtomicU64,
     pub quota_5h_bps: AtomicU32,
     pub quota_7d_bps: AtomicU32,
     pub quota_fable_7d_bps: AtomicU32,
     pub quota_reset_7d_at_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
+    pub soonest_reset_at_ms: AtomicU64,
 }
 
 impl Default for AtomicNodeFast {
@@ -117,12 +134,14 @@ impl Default for AtomicNodeFast {
             rpm_oldest_ms: AtomicU64::new(0),
             node_cooldown_until_ms: AtomicU64::new(0),
             sink_seq: AtomicU64::new(0),
+            sink_expires_at_ms: AtomicU64::new(0),
             quota_5h_bps: AtomicU32::new(0),
             quota_7d_bps: AtomicU32::new(0),
             quota_fable_7d_bps: AtomicU32::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
+            soonest_reset_at_ms: AtomicU64::new(0),
         }
     }
 }
@@ -207,7 +226,11 @@ impl AtomicNodeFast {
     }
 
     #[inline]
-    pub fn snapshot_metrics_fast(&self, cap: &NodeCapacityConfig) -> NodeMetricsSnapshot {
+    pub fn snapshot_metrics_fast(
+        &self,
+        cap: &NodeCapacityConfig,
+        now_ms: u64,
+    ) -> NodeMetricsSnapshot {
         let (in_f, ext, cached_max, flags) = self.load_packed();
         let eff_max = if cached_max == u16::MAX {
             cap.max_concurrency
@@ -232,7 +255,15 @@ impl AtomicNodeFast {
             max_rpm: cap.max_rpm.unwrap_or(0),
             quota_util_5h_pct: (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0,
             quota_util_7d_pct: (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0,
-            sink_seq: self.sink_seq.load(Ordering::Acquire),
+            soonest_reset_at_ms: match self.soonest_reset_at_ms.load(Ordering::Acquire) {
+                0 => None,
+                ts => Some(ts),
+            },
+            sink_seq: effective_sink_seq_at(
+                self.sink_seq.load(Ordering::Acquire),
+                self.sink_expires_at_ms.load(Ordering::Acquire),
+                now_ms,
+            ),
             kernel_busy: (flags & FLAG_KERNEL_BUSY) != 0,
         }
     }
@@ -300,6 +331,9 @@ pub struct NodeMutable {
     // Health / cooldown / sink state
     pub sink_seq: u64,
     pub sink_is_rate_limit: bool,
+    /// When a non-429 sink stops demoting the node;
+    /// `0` = never expires (429 sinks always leave this at `0`).
+    pub sink_expires_at_ms: u64,
     pub permanent_unschedulable: bool,
     pub permanent_reason: Option<CompactString>,
     pub node_cooldown_until_ms: u64,
@@ -310,6 +344,51 @@ pub struct NodeMutable {
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
+
+    // R1/R2 transient ban (Timeout / Server5xx, design §12-1 / §13.2). In-memory only.
+    /// End of the fixed ban window; `0` = not banned. Unavailable while `now < until`.
+    pub transient_ban_until_ms: u64,
+    pub transient_ban_cause: Option<TransientBanCause>,
+    /// Post-expiry decision recorded by `SchedulerEngine::resolve_transient_ban`; `None` while
+    /// the window is running or until the expired window has been resolved (still banned).
+    pub transient_ban_hold: Option<TransientBanHold>,
+    /// Lease currently probing a half-open node (in flight while it is in `live_leases`).
+    pub ban_probe_lease: Option<LeaseId>,
+    pub ban_last_probe_at_ms: u64,
+    /// Why an expired window was extended (`credential_auto`, `node_cooldown`, `quota_park`);
+    /// `None` inside the original 30s window.
+    pub transient_ban_wait: Option<&'static str>,
+}
+
+/// Fixed transient ban for Timeout / Server5xx (ted, design §13.2: "ban 30秒").
+pub const TRANSIENT_BAN_MS: u64 = 30_000;
+/// Minimum gap between two half-open probes on the same node (ted, Q1 = B).
+pub const BAN_PROBE_MIN_INTERVAL_MS: u64 = 1_000;
+
+/// What an expired transient ban is still waiting for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TransientBanHold {
+    /// credential-health still holds an Account-scoped `Recovery::Probe` finding: one real
+    /// request may probe the node (at most one in flight, >= 1s apart); success releases it.
+    HalfOpen,
+    /// Not released: `Recovery::UserAction` / `Recovery::Manual`, or (off/shadow) an invalid
+    /// account / permanent ban. Re-evaluated on every sweep.
+    Held(&'static str),
+}
+
+/// Scheduling view of the transient ban at `now`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransientBanPhase {
+    Clear,
+    /// Unavailable. `until_ms` is `Some` inside the fixed window, `None` when held or not yet
+    /// resolved after expiry.
+    Banned {
+        until_ms: Option<u64>,
+    },
+    /// Half-open: dispatchable only as the single probe.
+    HalfOpen {
+        probe_ready: bool,
+    },
 }
 
 impl Default for NodeMutable {
@@ -359,6 +438,7 @@ impl Default for NodeMutable {
             recent_sessions: SmallVec::new(),
             sink_seq: 0,
             sink_is_rate_limit: false,
+            sink_expires_at_ms: 0,
             permanent_unschedulable: false,
             permanent_reason: None,
             node_cooldown_until_ms: 0,
@@ -369,11 +449,103 @@ impl Default for NodeMutable {
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
             last_probe_at_ms: 0,
+            transient_ban_until_ms: 0,
+            transient_ban_cause: None,
+            transient_ban_hold: None,
+            ban_probe_lease: None,
+            ban_last_probe_at_ms: 0,
+            transient_ban_wait: None,
         }
     }
 }
 
 impl NodeMutable {
+    /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
+    pub fn apply_transient_ban(&mut self, cause: TransientBanCause, now_ms: u64) {
+        self.transient_ban_until_ms = now_ms.saturating_add(TRANSIENT_BAN_MS).max(1);
+        self.transient_ban_cause = Some(cause);
+        self.transient_ban_hold = None;
+        self.ban_probe_lease = None;
+        self.ban_last_probe_at_ms = 0;
+        self.transient_ban_wait = None;
+    }
+
+    pub fn clear_transient_ban(&mut self) {
+        self.transient_ban_until_ms = 0;
+        self.transient_ban_cause = None;
+        self.transient_ban_hold = None;
+        self.ban_probe_lease = None;
+        self.ban_last_probe_at_ms = 0;
+        self.transient_ban_wait = None;
+    }
+
+    #[inline]
+    pub fn has_transient_ban(&self) -> bool {
+        self.transient_ban_until_ms != 0
+    }
+
+    #[inline]
+    pub fn ban_probe_in_flight(&self) -> bool {
+        self.ban_probe_lease
+            .as_ref()
+            .is_some_and(|l| self.live_leases.contains(l))
+    }
+
+    pub fn transient_ban_phase(&self, now_ms: u64) -> TransientBanPhase {
+        if self.transient_ban_until_ms == 0 {
+            return TransientBanPhase::Clear;
+        }
+        if now_ms < self.transient_ban_until_ms {
+            return TransientBanPhase::Banned {
+                until_ms: Some(self.transient_ban_until_ms),
+            };
+        }
+        match self.transient_ban_hold {
+            Some(TransientBanHold::HalfOpen) => TransientBanPhase::HalfOpen {
+                probe_ready: !self.ban_probe_in_flight()
+                    && (self.ban_last_probe_at_ms == 0
+                        || now_ms.saturating_sub(self.ban_last_probe_at_ms)
+                            >= BAN_PROBE_MIN_INTERVAL_MS),
+            },
+            Some(TransientBanHold::Held(_)) | None => TransientBanPhase::Banned { until_ms: None },
+        }
+    }
+
+    /// `true` unless the node is ban-free or a half-open probe may be dispatched right now.
+    #[inline]
+    pub fn transient_ban_blocks_dispatch(&self, now_ms: u64) -> bool {
+        !matches!(
+            self.transient_ban_phase(now_ms),
+            TransientBanPhase::Clear | TransientBanPhase::HalfOpen { probe_ready: true }
+        )
+    }
+
+    /// Record a successful reservation: if the node is half-open, that lease becomes its probe.
+    pub fn note_reserved_for_transient_ban(&mut self, lease_id: &LeaseId, now_ms: u64) {
+        if matches!(
+            self.transient_ban_phase(now_ms),
+            TransientBanPhase::HalfOpen { probe_ready: true }
+        ) {
+            self.ban_probe_lease = Some(lease_id.clone());
+            self.ban_last_probe_at_ms = now_ms.max(1);
+        }
+    }
+
+    /// `true` when `lease_id` is the probe of a half-open transient ban.
+    #[inline]
+    pub fn is_half_open_probe_lease(&self, lease_id: &LeaseId) -> bool {
+        self.ban_probe_lease.as_ref() == Some(lease_id)
+            && self.transient_ban_hold == Some(TransientBanHold::HalfOpen)
+    }
+
+    /// The half-open probe `lease_id` succeeded: release the ban. Returns `true` if released.
+    pub fn release_transient_ban_on_probe_success(&mut self, lease_id: &LeaseId) -> bool {
+        if self.is_half_open_probe_lease(lease_id) {
+            self.clear_transient_ban();
+            return true;
+        }
+        false
+    }
     #[inline]
     pub fn effective_crag_license_ok(&self) -> bool {
         self.crag_license_ok || self.bypass_crag_license_gate
@@ -432,6 +604,7 @@ impl NodeMutable {
             || self.quota_override_live.is_some()
             || !self.model_allowlist_live.is_empty()
             || self.active_hours_window_live.is_some()
+            || self.transient_ban_until_ms != 0
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -478,6 +651,8 @@ impl NodeMutable {
         fast.node_cooldown_until_ms
             .store(self.node_cooldown_until_ms, Ordering::Release);
         fast.sink_seq.store(self.sink_seq, Ordering::Release);
+        fast.sink_expires_at_ms
+            .store(self.sink_expires_at_ms, Ordering::Release);
         fast.quota_5h_bps.store(
             (self.quota_util_5h_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
             Ordering::Release,
@@ -502,6 +677,9 @@ impl NodeMutable {
             .unwrap_or(0);
         fast.last_recent_session_ms
             .store(max_recent, Ordering::Release);
+        let soonest = self.compute_soonest_reset_unfiltered();
+        fast.soonest_reset_at_ms
+            .store(soonest.unwrap_or(0), Ordering::Release);
     }
 
     /// Record a live sticky session sighting in O(1) bounded top-4 recent slots.
@@ -559,6 +737,9 @@ impl NodeMutable {
             .unwrap_or(0);
         fast.last_recent_session_ms
             .store(max_recent, Ordering::Release);
+        let soonest = self.compute_soonest_reset_unfiltered();
+        fast.soonest_reset_at_ms
+            .store(soonest.unwrap_or(0), Ordering::Release);
     }
 
     pub fn remove_recent_session(&mut self, session_id: &str, fast: &AtomicNodeFast) {
@@ -1021,6 +1202,40 @@ impl NodeMutable {
         self.rpm_ring.iter().filter(|&&ts| ts >= cutoff).count() as u32
     }
 
+    pub fn compute_soonest_reset_at(&self, now_ms: u64) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for ts in [self.quota_reset_5h_at_ms, self.quota_reset_7d_at_ms]
+            .into_iter()
+            .flatten()
+        {
+            if ts > now_ms {
+                best = Some(match best {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
+        }
+        for q in self.model_group_quotas.values() {
+            if let Some(ts) = q.reset_at_ms.filter(|&t| t > now_ms) {
+                best = Some(match best {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
+        }
+        best
+    }
+
+    fn compute_soonest_reset_unfiltered(&self) -> Option<u64> {
+        self.compute_soonest_reset_at(0)
+    }
+
+    /// `sink_seq` as ranking sees it at `now_ms` (an expired non-429 sink reads as `0`).
+    #[inline]
+    pub fn effective_sink_seq(&self, now_ms: u64) -> u64 {
+        effective_sink_seq_at(self.sink_seq, self.sink_expires_at_ms, now_ms)
+    }
+
     pub fn snapshot_metrics_at(
         &self,
         cap: &NodeCapacityConfig,
@@ -1039,7 +1254,8 @@ impl NodeMutable {
             max_rpm: cap.max_rpm.unwrap_or(0),
             quota_util_5h_pct: self.effective_quota_5h_pct(now_ms),
             quota_util_7d_pct: self.effective_quota_7d_pct(now_ms),
-            sink_seq: self.sink_seq,
+            soonest_reset_at_ms: self.compute_soonest_reset_at(now_ms),
+            sink_seq: self.effective_sink_seq(now_ms),
             kernel_busy: self.kernel_busy,
         }
     }
@@ -1059,6 +1275,7 @@ impl NodeMutable {
             max_rpm: cap.max_rpm.unwrap_or(0),
             quota_util_5h_pct: self.quota_util_5h_pct,
             quota_util_7d_pct: self.quota_util_7d_pct,
+            soonest_reset_at_ms: self.compute_soonest_reset_unfiltered(),
             sink_seq: self.sink_seq,
             kernel_busy: self.kernel_busy,
         }
@@ -1159,6 +1376,7 @@ pub struct NodeMetricsSnapshot {
     pub max_rpm: u32,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
+    pub soonest_reset_at_ms: Option<u64>,
     pub sink_seq: u64,
     pub kernel_busy: bool,
 }

@@ -1067,6 +1067,33 @@ export function CragGeminiPanel({
         </section>
       </div>
 
+      <div className='flex items-center justify-between gap-4 rounded-2xl border border-border/75 bg-card px-5 py-4'>
+        <div className='space-y-1'>
+          <Label htmlFor='google-preserve-thought-signatures'>
+            保留思考签名（thoughtSignature）
+          </Label>
+          <p
+            id='google-thought-signatures-description'
+            className='text-xs leading-5 text-muted-foreground'
+          >
+            仅对 Google
+            账号通道生效。开启后，入站和切槽时都保留签名；关闭后，两处都移除签名。不影响
+            API Key 直连。
+          </p>
+        </div>
+        <Switch
+          id='google-preserve-thought-signatures'
+          aria-describedby='google-thought-signatures-description'
+          checked={compat.craggemini_preserve_thought_signatures === true}
+          onCheckedChange={(preserve) =>
+            onChange({
+              ...compat,
+              craggemini_preserve_thought_signatures: preserve,
+            })
+          }
+        />
+      </div>
+
       <GoogleWafSanitizerPanel
         config={wafConfig ?? DEFAULT_GEMINI_WAF_CONFIG}
         catalog={wafCatalog}

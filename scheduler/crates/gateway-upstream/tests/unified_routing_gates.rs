@@ -1149,7 +1149,11 @@ mod pre_first_frame_failure_exits {
         assert_eq!(eng_to.health().active_leases, 0);
         let (node_cd_to, sink_to, _, consec_to) = eng_to.node_health_snapshot("gemini_env:genv_to");
         assert_eq!(node_cd_to, 0);
-        assert!(sink_to > 0 && consec_to == 1);
+        // A first pre-commit timeout is model-scoped (ted's Q3 = B): one model cooldown, no sink
+        // and no 30s node ban.
+        assert!(sink_to == 0 && consec_to == 1);
+        assert_eq!(eng_to.transient_ban_snapshot("gemini_env:genv_to").0, 0);
+        assert_eq!(eng_to.live_snapshot().nodes[0].active_model_cooldowns, 1);
         assert!(
             evs_to
                 .iter()
@@ -1169,8 +1173,13 @@ mod pre_first_frame_failure_exits {
         assert_eq!(eng_503.health().active_leases, 0);
         let (cd_503, sink_503, _, _) = eng_503.node_health_snapshot("gemini_env:genv_503");
         assert!(
-            cd_503 > 0 && sink_503 > 0,
-            "generic SSE 503 counterexample must map to Server5xx cooldown"
+            cd_503 > 0 && sink_503 == 0,
+            "generic SSE 503 counterexample must map to Server5xx cooldown (ban, not sink)"
+        );
+        assert_eq!(
+            eng_503.transient_ban_snapshot("gemini_env:genv_503").1,
+            Some(scheduler_proto::TransientBanCause::Server5xx),
+            "generic SSE 503 counterexample must start the 30s Server5xx ban"
         );
 
         // D. Non-streaming `stream = false` SSE 403 TOS_VIOLATION -> `PermanentBan`

@@ -2948,3 +2948,167 @@ test('createGeminiCragSubscription.orders bootstraps placeholder direct-credit c
   assert.equal(res.orders[0].order_id, 'ord-direct-1')
   assert.deepEqual(seenActions, ['status', 'recover', 'orders'])
 })
+
+test('createGeminiCragSubscription retries transient 503 once, supports known_revision fallback, and backs off expired probes with 1st-failure grace', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-backoff-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '66666666666666666666666666666666\n')
+  const dataDir = path.join(root, 'data')
+
+  const statusBodies = []
+  let statusMode = 'ok'
+  let failOnce503 = false
+  let remoteRevision = 1
+  let remoteExpiresAt = now - 60
+
+  const makeEnt = (hostId) =>
+    signToken(authority, 'CRAGH2', {
+      version: 2,
+      product: CRAG_GEMINI_PRODUCT,
+      host_id: hostId,
+      revision: remoteRevision,
+      issued_at: now - 3600,
+      expires_at: remoteExpiresAt,
+      slot_limit: 5,
+      roster: [],
+    })
+
+  const fetchImpl = async (url, options) => {
+    const action = String(url).split('/').pop()
+    const body = JSON.parse(options.body)
+    if (action === 'redeem') {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        async json() {
+          return {
+            ok: true,
+            data: { entitlement: makeEnt(body.host_id), slot_limit: 5, used_slots: 0, available_slots: 5 },
+          }
+        },
+      }
+    }
+    if (action === 'status') {
+      statusBodies.push(body)
+      if (failOnce503) {
+        failOnce503 = false
+        return {
+          ok: false,
+          status: 503,
+          headers: new Map([['retry-after', '0']]),
+          async json() {
+            throw new Error('503 upstream')
+          },
+        }
+      }
+      if (statusMode === 'fail') {
+        return {
+          ok: false,
+          status: 503,
+          headers: new Map(),
+          async json() {
+            throw new Error('503 outage')
+          },
+        }
+      }
+      if (statusMode === 'reject-kr' && body.known_revision !== undefined) {
+        return {
+          ok: false,
+          status: 400,
+          headers: new Map(),
+          async json() {
+            return { ok: false, error: { code: 'invalid_request' } }
+          },
+        }
+      }
+      if (body.known_revision === remoteRevision && statusMode === 'unchanged') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          async json() {
+            return {
+              ok: true,
+              data: { unchanged: true, revision: remoteRevision, expires_at: remoteExpiresAt, slot_limit: 5 },
+            }
+          },
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        async json() {
+          return {
+            ok: true,
+            data: { entitlement: makeEnt(body.host_id), slot_limit: 5, used_slots: 0, available_slots: 5 },
+          }
+        },
+      }
+    }
+    throw new Error(`unexpected action ${action}`)
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir,
+    resolveAuthority: () => ({
+      publicKey: authority.publicKey,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    callHost: async () => ({}),
+    fetchImpl,
+    machineIdFile: machineIdPath,
+    transientRetryDelayMs: 5,
+    expiryBackoffMs: [35, 110, 220],
+    expiryJitterRatio: 0,
+  })
+  const voucher = `CRAGR1.${crypto.randomBytes(32).toString('base64url')}`
+  await sub.redeem(voucher)
+
+  // 1. status({ sync: true }) retries once on 503 and succeeds on 2nd chance.
+  failOnce503 = true
+  const synced = await sub.status({ sync: true })
+  assert.equal(synced.revision, 1)
+  assert.equal(statusBodies.length, 2)
+
+  // 2. Expired background probe uses known_revision and backs off with 1st-failure grace.
+  statusBodies.length = 0
+  statusMode = 'fail'
+  await assert.rejects(() => sub.refreshExpiredEntitlement(), { code: 'gemini_subscription_authority_unavailable' })
+  assert.equal(statusBodies.length, 1)
+  assert.equal(statusBodies[0].known_revision, 1)
+
+  // Within 35ms grace window -> suppressed.
+  await sub.refreshExpiredEntitlement()
+  assert.equal(statusBodies.length, 1)
+
+  // After 45ms -> 2nd failure escalates to 110ms.
+  await new Promise((r) => setTimeout(r, 45))
+  await assert.rejects(() => sub.refreshExpiredEntitlement(), { code: 'gemini_subscription_authority_unavailable' })
+  assert.equal(statusBodies.length, 2)
+
+  // After 45ms (< 110ms) -> suppressed.
+  await new Promise((r) => setTimeout(r, 45))
+  await sub.refreshExpiredEntitlement()
+  assert.equal(statusBodies.length, 2)
+
+  // 3. After > 110ms, old Authority rejecting known_revision with 400 degrades cleanly and refreshes renewal.
+  statusBodies.length = 0
+  statusMode = 'reject-kr'
+  remoteRevision = 2
+  remoteExpiresAt = now + 86400
+  await new Promise((r) => setTimeout(r, 80))
+  const refreshed = await sub.refreshExpiredEntitlement()
+  assert.equal(refreshed.refreshed, true)
+  assert.equal(refreshed.status.active, true)
+  assert.equal(refreshed.status.revision, 2)
+  assert.equal(statusBodies.length, 2)
+  assert.equal(statusBodies[0].known_revision, 1)
+  assert.equal(statusBodies[1].known_revision, undefined)
+})

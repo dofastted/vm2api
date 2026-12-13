@@ -50,6 +50,7 @@ import { uploadIntervalOf } from '@/features/settings/telemetry-interval'
 import { TelemetryPane } from '@/features/settings/telemetry-pane'
 import { ProtocolPane } from './protocol-pane'
 import { RedactionPane } from './redaction-pane'
+import { ThinkingSignaturesPane } from './thinking-signatures-pane'
 
 export function SettingsPage() {
   const { tab: raw } = useParams({ from: '/_authenticated/settings/$tab' })
@@ -450,6 +451,17 @@ export function SettingsPage() {
                         ...patch,
                       },
                     }))
+                  }
+                />
+              ) : null}
+              {tab === 'thinking-signatures' ? (
+                <ThinkingSignaturesPane
+                  compat={
+                    (draft.compatibility as
+                      Record<string, unknown> | undefined) || {}
+                  }
+                  onChange={(next) =>
+                    setDraft((current) => ({ ...current, compatibility: next }))
                   }
                 />
               ) : null}

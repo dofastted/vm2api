@@ -4230,8 +4230,6 @@ export function parseInboundToGemini(protocol, body, { routeModel = null, routeS
 export const MAX_ANTIGRAVITY_TURN_TEXT_BYTES = DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES
 export const MAX_ANTIGRAVITY_OOM_TEXT_BYTES = DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES
 
-const BASE64_CHUNK_RE = /^(?:[A-Za-z0-9+/_-]{4})*(?:[A-Za-z0-9+/_-]{2}(?:==)?|[A-Za-z0-9+/_-]{3}=?)?$/
-
 function assertValidAntigravityMedia(media) {
   if (!media || typeof media !== 'object') return
   if (media.url) {
@@ -4254,9 +4252,7 @@ function assertValidAntigravityMedia(media) {
     err.details = { reason: 'unsupported_media_type', media_type: mime || 'application/octet-stream' }
     throw err
   }
-  const cleanData = typeof media.data === 'string' ? media.data.replace(/\s+/g, '') : ''
-  const canonicalData = canonicalizeInlineBase64(cleanData)
-  if (!canonicalData || canonicalData.length < 4 || !BASE64_CHUNK_RE.test(cleanData)) {
+  if (!canonicalizeInlineBase64(media.data)) {
     const err = makeProtocolError(400, 'gemini_invalid_request', 'Invalid base64 image payload.')
     err.details = { reason: 'invalid_media' }
     throw err
@@ -4287,6 +4283,32 @@ export function validateAntigravityTargetAdmission(
   } = {},
 ) {
   const parsed = ir || parseInboundToGemini(protocol, rawBody, { routeModel })
+  const lastAssistantIndex = parsed.messages?.findLastIndex((message) => message?.role === 'assistant') ?? -1
+  if (lastAssistantIndex >= 0) {
+    const calls = (parsed.messages[lastAssistantIndex].parts || []).filter((part) => part?.kind === 'tool_call')
+    const ids = calls.map((call) => call.id)
+    if (ids.length > 1 && ids.every((id) => typeof id === 'string' && id.length > 0)) {
+      const results = parsed.messages
+        .slice(lastAssistantIndex + 1)
+        .flatMap((message) => message?.parts || [])
+        .filter((part) => part?.kind === 'tool_result')
+      const expected = new Set(ids)
+      if (
+        results.length &&
+        (expected.size !== ids.length ||
+          results.length !== ids.length ||
+          results.some((result) => !expected.delete(result.callId)))
+      ) {
+        const err = makeProtocolError(
+          400,
+          'gemini_invalid_request',
+          'A tool batch requires exactly one result for every tool_use id.',
+        )
+        err.details = { reason: 'unmatched_tool_result' }
+        throw err
+      }
+    }
+  }
   const effectivePolicy =
     acpPolicy ||
     resolveEffectiveAgyAcpPolicy({
