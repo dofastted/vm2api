@@ -9658,3 +9658,865 @@ async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight_and_stages
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and_shares_budget() {
+    use async_trait::async_trait;
+    use gateway_bin::GatewayDataPlane;
+    use gateway_risk::{CragLicenseVerifier, NoopPreDispatchGate, PreDispatchGate};
+    use gateway_store::{
+        ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+        InflightMeta, RequestAttemptRow, RequestDebugRow, RoutingSnapshot, StoreError, UsageLogRow,
+        VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragUdsClient, FailoverRunner,
+        PriceCatalog,
+    };
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+    use std::time::Instant;
+
+    struct ConfigurableUnifiedAuth {
+        auth_delay_ms: AtomicU64,
+        conc_delay_ms: AtomicU64,
+        rpm_limit: AtomicU32,
+        rollback_rpm_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AuthStore for ConfigurableUnifiedAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            let ms = self.auth_delay_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            if raw_key == "sk-unified-ingress-dl" {
+                Ok(Some(ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak_unified_dl"),
+                    role: CompactString::const_new("user"),
+                    status: CompactString::const_new("active"),
+                    rpm: self.rpm_limit.load(Ordering::SeqCst),
+                    max_concurrency: Some(4),
+                    ..Default::default()
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+
+        async fn check_and_incr_rpm(
+            &self,
+            _key_id: &str,
+            limit: u32,
+            now_ms: u64,
+        ) -> Result<gateway_store::RpmCheckResult, StoreError> {
+            Ok(gateway_store::RpmCheckResult {
+                allowed: true,
+                current: 1,
+                limit,
+                retry_after_sec: 0,
+                reset_at_ms: now_ms + 60_000,
+            })
+        }
+
+        async fn rollback_rpm(&self, _key_id: &str, _reset_at_ms: u64) {
+            self.rollback_rpm_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _max: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            let ms = self.conc_delay_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            Ok(ConcurrencyPermit::new(key_id, "slot-unified-dl", None))
+        }
+
+        async fn record_billing_delta(&self, _delta: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    struct StubFleet {
+        vms: HashMap<String, Arc<VmRuntimeRecord>>,
+        routing: RwLock<Arc<RoutingSnapshot>>,
+    }
+    impl FleetSnapshotStore for StubFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            self.routing.read().unwrap().clone()
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.get(vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.values().cloned().collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            vec![]
+        }
+        fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound("no token".into()))
+        }
+    }
+
+    #[derive(Default)]
+    struct DummySink;
+    #[async_trait]
+    impl LogSink for DummySink {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    struct StubLicense;
+    impl CragLicenseVerifier for StubLicense {
+        fn check_slot(
+            &self,
+            _: &Path,
+            _: &VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let tmp = TempDir::new("unified-ingress-dl");
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_delay_ms = Arc::new(AtomicU64::new(0));
+    let up_hits_srv = Arc::clone(&upstream_hits);
+    let up_delay_srv = Arc::clone(&upstream_delay_ms);
+    let mock_upstream = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let hits = Arc::clone(&up_hits_srv);
+            let delay = Arc::clone(&up_delay_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let ms = delay.load(Ordering::SeqCst);
+                if ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"id":"msg_dl_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}"#,
+                    ))
+                    .unwrap()
+            }
+        }),
+    );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_srv = tokio::spawn(async move {
+        let _ = axum::serve(up_listener, mock_upstream).await;
+    });
+
+    let mut vms = HashMap::new();
+    vms.insert(
+        "vm-dl".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-dl"),
+            node_key: CompactString::const_new("claude_vm:vm-dl"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("http_mock"),
+            proxy_url: Some(format!("http://{up_addr}")),
+            account_id: Some(CompactString::const_new("acct-dl")),
+            schedulable: true,
+            proxy_ready: true,
+            ..Default::default()
+        }),
+    );
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StubFleet {
+        vms,
+        routing: RwLock::new(Arc::new(RoutingSnapshot {
+            version: 1,
+            loaded_at_ms: 1,
+            raw: json!({
+                "failover": {
+                    "max_account_switches": 0,
+                    "total_retry_deadline_ms": 150
+                }
+            }),
+        })),
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-unified-dl"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("claude_vm:vm-dl"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-dl"),
+                provider: Provider::Anthropic,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-dl"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-dl"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 1,
+                    prompt_mask_override: None,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let rollback_rpm_calls = Arc::new(AtomicUsize::new(0));
+    let auth_concrete = Arc::new(ConfigurableUnifiedAuth {
+        auth_delay_ms: AtomicU64::new(0),
+        conc_delay_ms: AtomicU64::new(0),
+        rpm_limit: AtomicU32::new(0),
+        rollback_rpm_calls: Arc::clone(&rollback_rpm_calls),
+    });
+    let auth_store: Arc<dyn AuthStore> = auth_concrete.clone();
+    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let api_direct = Arc::new(ApiDirectClient::new(Duration::from_secs(5)));
+    let crag_client = Arc::new(CragUdsClient::new(
+        tmp.path.clone(),
+        fleet.clone(),
+        Arc::new(StubLicense),
+    ));
+    let pre_dispatch: Arc<dyn PreDispatchGate> = Arc::new(NoopPreDispatchGate);
+    let failover = Arc::new(FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::clone(&auth_store),
+        fleet.clone(),
+        Arc::clone(&log_sink),
+        Arc::clone(&pre_dispatch),
+        Arc::clone(&crag_client),
+        api_direct,
+    ));
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store,
+        fleet_store: fleet,
+        pre_dispatch,
+        failover,
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag_client)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::clone(&handover),
+            DataplaneMode::Anthropic,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all()),
+    );
+
+    let msg_body = || {
+        Bytes::from_static(
+            br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+    };
+
+    // Subcase A: Slow body upload (>150ms) returns 504 with zero upstream dispatches.
+    let slow_body = Body::from_stream(stream::once(async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        Ok::<Bytes, Infallible>(msg_body())
+    }));
+    let t_body = Instant::now();
+    let resp_body = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-unified-ingress-dl")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(slow_body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_body.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        t_body.elapsed() < Duration::from_millis(350),
+        "slow body exceeded pre-commit deadline: {:?}",
+        t_body.elapsed()
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+
+    // Subcase B: Slow auth lookup (>150ms) returns 504 with zero upstream dispatches.
+    auth_concrete.auth_delay_ms.store(450, Ordering::SeqCst);
+    auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
+    let t_auth = Instant::now();
+    let resp_auth = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-unified-ingress-dl")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(msg_body()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_auth.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        t_auth.elapsed() < Duration::from_millis(350),
+        "slow auth exceeded pre-commit deadline: {:?}",
+        t_auth.elapsed()
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+
+    // Subcase C: Slow concurrency permit + detached RPM rollback returns 504 immediately and rolls back RPM.
+    auth_concrete.auth_delay_ms.store(0, Ordering::SeqCst);
+    auth_concrete.conc_delay_ms.store(450, Ordering::SeqCst);
+    auth_concrete.rpm_limit.store(100, Ordering::SeqCst);
+    let t_conc = Instant::now();
+    let resp_conc = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-unified-ingress-dl")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(msg_body()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_conc.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        t_conc.elapsed() < Duration::from_millis(350),
+        "slow conc exceeded pre-commit deadline: {:?}",
+        t_conc.elapsed()
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+    assert!(handover.wait_inflight_drain(Duration::from_secs(2)).await);
+    assert_eq!(rollback_rpm_calls.load(Ordering::SeqCst), 1);
+
+    // Subcase D: Fast ingress leaves enough shared budget for 80ms upstream (within 150ms) -> 200 OK.
+    auth_concrete.auth_delay_ms.store(0, Ordering::SeqCst);
+    auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
+    auth_concrete.rpm_limit.store(0, Ordering::SeqCst);
+    upstream_delay_ms.store(80, Ordering::SeqCst);
+    let hits_before_ok = upstream_hits.load(Ordering::SeqCst);
+    let resp_ok = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-unified-ingress-dl")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(msg_body()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_ok + 1);
+    assert_eq!(engine.health().active_leases, 0);
+
+    // Subcase E: Shared budget across ingress + upstream: 90ms auth + 120ms upstream = 210ms > 150ms -> 502/504!
+    auth_concrete.auth_delay_ms.store(90, Ordering::SeqCst);
+    auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
+    upstream_delay_ms.store(120, Ordering::SeqCst);
+    let t_shared = Instant::now();
+    let resp_shared = app
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-unified-ingress-dl")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(msg_body()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let resp_shared_status = resp_shared.status();
+    let resp_shared_body =
+        String::from_utf8_lossy(&resp_shared.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(
+        matches!(
+            resp_shared_status,
+            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+        ),
+        "expected 502/504 timeout on shared budget, got {resp_shared_status}: {resp_shared_body}"
+    );
+    let resp_shared_lower = resp_shared_body.to_ascii_lowercase();
+    assert!(
+        resp_shared_lower.contains("deadline") || resp_shared_lower.contains("timeout"),
+        "expected deadline/timeout wording, got: {resp_shared_body}"
+    );
+    assert!(
+        t_shared.elapsed() < Duration::from_millis(300),
+        "runner failed to inherit ingress deadline: {:?}",
+        t_shared.elapsed()
+    );
+    assert_eq!(engine.health().active_leases, 0);
+
+    up_srv.abort();
+}
+
+#[tokio::test]
+async fn unified_native_anthropic_nonstream_stalled_billing_stages_overlay_and_respects_deadline() {
+    use async_trait::async_trait;
+    use gateway_bin::GatewayDataPlane;
+    use gateway_risk::{CragLicenseVerifier, NoopPreDispatchGate, PreDispatchGate};
+    use gateway_store::{
+        ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+        InflightMeta, RequestAttemptRow, RequestDebugRow, RoutingSnapshot, StoreError, UsageLogRow,
+        VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragUdsClient, FailoverRunner,
+        PriceCatalog,
+    };
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, RwLock};
+    use std::time::Instant;
+
+    struct StubFleet {
+        vms: HashMap<String, Arc<VmRuntimeRecord>>,
+        routing: RwLock<Arc<RoutingSnapshot>>,
+    }
+    impl FleetSnapshotStore for StubFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            self.routing.read().unwrap().clone()
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.get(vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.values().cloned().collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            vec![]
+        }
+        fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound("no token".into()))
+        }
+    }
+
+    #[derive(Default)]
+    struct DummySink;
+    #[async_trait]
+    impl LogSink for DummySink {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    struct StubLicense;
+    impl CragLicenseVerifier for StubLicense {
+        fn check_slot(
+            &self,
+            _: &Path,
+            _: &VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let tmp = TempDir::new("unified-native-stalled-billing");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let mock_upstream = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let hits = Arc::clone(&hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"id":"msg_native_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"native-ok"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":7}}"#,
+                    ))
+                    .unwrap()
+            }
+        }),
+    );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_srv = tokio::spawn(async move {
+        let _ = axum::serve(up_listener, mock_upstream).await;
+    });
+
+    let mut vms = HashMap::new();
+    vms.insert(
+        "vm-nb".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-nb"),
+            node_key: CompactString::const_new("claude_vm:vm-nb"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("http_mock"),
+            proxy_url: Some(format!("http://{up_addr}")),
+            account_id: Some(CompactString::const_new("acct-nb")),
+            schedulable: true,
+            proxy_ready: true,
+            ..Default::default()
+        }),
+    );
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StubFleet {
+        vms,
+        routing: RwLock::new(Arc::new(RoutingSnapshot {
+            version: 1,
+            loaded_at_ms: 1,
+            raw: json!({
+                "failover": {
+                    "max_account_switches": 0,
+                    "total_retry_deadline_ms": 150
+                }
+            }),
+        })),
+    });
+
+    let active_conc = Arc::new(AtomicUsize::new(0));
+    let billing_done = Arc::new(AtomicUsize::new(0));
+    let billing_entered_count = Arc::new(AtomicUsize::new(0));
+    let billing_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_open = Arc::new(AtomicBool::new(false));
+    let gate_notify = Arc::new(tokio::sync::Notify::new());
+    let mut keys = HashMap::new();
+    keys.insert(
+        "sk-unified-capped".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_unified_capped"),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            quota_requests: 1,
+            max_concurrency: Some(1),
+            ..Default::default()
+        },
+    );
+
+    struct StalledNativeBillingAuth {
+        keys: Mutex<HashMap<String, ApiKeyAuthRecord>>,
+        overlay_req_used: Mutex<HashMap<String, i64>>,
+        persisted_req_used: Mutex<HashMap<String, i64>>,
+        active_conc: Arc<AtomicUsize>,
+        billing_done: Arc<AtomicUsize>,
+        billing_entered_count: Arc<AtomicUsize>,
+        billing_entered: Arc<tokio::sync::Notify>,
+        gate_open: Arc<AtomicBool>,
+        gate_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl AuthStore for StalledNativeBillingAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            let Some(mut rec) = self.keys.lock().unwrap().get(raw_key).cloned() else {
+                return Ok(None);
+            };
+            let persisted = *self
+                .persisted_req_used
+                .lock()
+                .unwrap()
+                .get(rec.id.as_str())
+                .unwrap_or(&0);
+            let overlay = *self
+                .overlay_req_used
+                .lock()
+                .unwrap()
+                .get(rec.id.as_str())
+                .unwrap_or(&0);
+            rec.quota_requests_used = rec.effective_quota_requests_used() + persisted + overlay;
+            let limit = rec.effective_quota_requests();
+            if limit > 0 && rec.quota_requests_used >= limit {
+                rec.status = CompactString::const_new("quota_exhausted");
+            }
+            Ok(Some(rec))
+        }
+
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            max: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            let cur = self.active_conc.load(Ordering::SeqCst);
+            if max > 0 && cur >= max as usize {
+                return Err(StoreError::ConcurrencyLimitExceeded {
+                    key_id: key_id.to_owned(),
+                    max,
+                });
+            }
+            self.active_conc.fetch_add(1, Ordering::SeqCst);
+            let active_drop = Arc::clone(&self.active_conc);
+            Ok(ConcurrencyPermit::new(
+                key_id,
+                "slot-native-billing",
+                Some(Box::new(move || {
+                    active_drop.fetch_sub(1, Ordering::SeqCst);
+                })),
+            ))
+        }
+
+        fn stage_billing_overlay(&self, delta: &BillingDelta) -> bool {
+            let mut map = self.overlay_req_used.lock().unwrap();
+            *map.entry(delta.api_key_id.to_string()).or_insert(0) += delta.requests as i64;
+            true
+        }
+
+        async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+            let staged = self.stage_billing_overlay(&delta);
+            self.record_billing_delta_with_stage(delta, staged).await
+        }
+
+        async fn record_billing_delta_with_stage(
+            &self,
+            delta: BillingDelta,
+            already_staged: bool,
+        ) -> Result<(), StoreError> {
+            if !already_staged {
+                let _ = self.stage_billing_overlay(&delta);
+            }
+            self.billing_entered_count.fetch_add(1, Ordering::SeqCst);
+            self.billing_entered.notify_waiters();
+            loop {
+                let notified = self.gate_notify.notified();
+                if self.gate_open.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            {
+                let mut persisted = self.persisted_req_used.lock().unwrap();
+                *persisted.entry(delta.api_key_id.to_string()).or_insert(0) +=
+                    delta.requests as i64;
+            }
+            {
+                let mut overlay = self.overlay_req_used.lock().unwrap();
+                let entry = overlay.entry(delta.api_key_id.to_string()).or_insert(0);
+                *entry = (*entry - delta.requests as i64).max(0);
+            }
+            self.billing_done.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let auth: Arc<dyn AuthStore> = Arc::new(StalledNativeBillingAuth {
+        keys: Mutex::new(keys),
+        overlay_req_used: Mutex::new(HashMap::new()),
+        persisted_req_used: Mutex::new(HashMap::new()),
+        active_conc: Arc::clone(&active_conc),
+        billing_done: Arc::clone(&billing_done),
+        billing_entered_count: Arc::clone(&billing_entered_count),
+        billing_entered: Arc::clone(&billing_entered),
+        gate_open: Arc::clone(&gate_open),
+        gate_notify: Arc::clone(&gate_notify),
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-unified-nb"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("claude_vm:vm-nb"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-nb"),
+                provider: Provider::Anthropic,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-nb"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-nb"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 1,
+                    prompt_mask_override: None,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let api_direct = Arc::new(ApiDirectClient::new(Duration::from_secs(5)));
+    let crag_client = Arc::new(CragUdsClient::new(
+        tmp.path.clone(),
+        fleet.clone(),
+        Arc::new(StubLicense),
+    ));
+    let pre_dispatch: Arc<dyn PreDispatchGate> = Arc::new(NoopPreDispatchGate);
+    let failover = Arc::new(FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::clone(&auth),
+        fleet.clone(),
+        Arc::clone(&log_sink),
+        Arc::clone(&pre_dispatch),
+        Arc::clone(&crag_client),
+        api_direct,
+    ));
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store: auth,
+        fleet_store: fleet,
+        pre_dispatch,
+        failover,
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag_client)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::clone(&handover),
+            DataplaneMode::Anthropic,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all()),
+    );
+
+    let req1 = Request::post("/v1/messages")
+        .header("x-api-key", "sk-unified-capped")
+        .header("anthropic-version", "2023-06-01")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"nb-1"}]}"#,
+        ))
+        .unwrap();
+    let t0 = Instant::now();
+    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < Duration::from_millis(350),
+        "native Anthropic non-stream response stalled on billing flush: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(billing_done.load(Ordering::SeqCst), 0);
+    assert_eq!(handover.in_flight_count(), 1);
+
+    let mut drain_fut = Box::pin(handover.wait_inflight_drain(Duration::from_secs(2)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut drain_fut)
+            .await
+            .is_err(),
+        "wait_inflight_drain must wait while detached unified billing task is still stalled"
+    );
+
+    // Follow-up request while billing gate is STILL closed sees staged overlay and rejects with 429!
+    let resp2 = app
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-unified-capped")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"nb-2"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    gate_open.store(true, Ordering::SeqCst);
+    gate_notify.notify_waiters();
+    assert!(drain_fut.await);
+    assert_eq!(handover.in_flight_count(), 0);
+    assert_eq!(billing_done.load(Ordering::SeqCst), 1);
+
+    up_srv.abort();
+}
