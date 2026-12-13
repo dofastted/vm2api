@@ -15,6 +15,7 @@ import { RateLimitService } from '../../src/lib/pool/rate-limit-service.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { activateFixture, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { consumeNativeHandoffStream, createNativeHandoffState } from '../../src/lib/protocol/native-handoff.mjs'
 import {
   applyClaudeSSELineToMessage,
@@ -1007,6 +1008,20 @@ unixTest('a complete-looking public stream cannot override a real native error o
   }
 })
 
+test('compaction stop survives native handoff but still needs a terminal event', () => {
+  const finish = (stopReason, sawMessageStop) => {
+    const result = summary({ schema_version: 2, provider_complete: true, stop_reason: stopReason })
+    const body = message(result, [{ type: 'compaction', content: 'Summary.' }])
+    const state = createNativeHandoffState()
+    state.observeResult(result)
+    return state.finish(body, { stream: true, sawMessageStop })
+  }
+
+  assert.equal(finish('compaction', true).stop_reason, 'compaction')
+  assert.throws(() => finish('compaction', false), { code: 'native_handoff_incomplete' })
+  assert.throws(() => finish('unexpected_stop', true), { code: 'native_handoff_invalid' })
+})
+
 test('outer assistant assembly preserves authoritative native result, refusal tools and failure state', () => {
   const providerResult = summary({ stop_reason: 'refusal' })
   const received = {
@@ -1845,13 +1860,12 @@ unixTest(
     )
     t.after(() => fx.close())
 
+    const testDb = await openTestDatabase({ prefix: 'native_handoff' })
+    t.after(() => testDb.close())
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-nh-1845-'))
-    const logStore = new RequestLogStore({ dataDir, mode: 'debug' })
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+    const logStore = new RequestLogStore({ dataDir, mode: 'debug', db: testDb.db })
     const attemptsRepo = new RequestAttemptsRepo(logStore.db)
-    t.after(() => {
-      logStore.db.close()
-      fs.rmSync(dataDir, { recursive: true, force: true })
-    })
 
     const scheduler = {
       async selectAndReserve() {
