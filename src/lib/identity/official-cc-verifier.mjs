@@ -471,7 +471,10 @@ export function hasVerifiedDesktopHeaders(headers = {}) {
 /**
  * Verify the complete direct Claude Code header bundle (H1 + H2, plus optional H3 beta).
  */
-export function verifyDirectClaudeCodeHeaders(reqOrHeaders = {}, { requireCodeBeta = true } = {}) {
+export function verifyDirectClaudeCodeHeaders(
+  reqOrHeaders = {},
+  { requireCodeBeta = true, allowVerifiedCoworkLocalAgent = false } = {},
+) {
   const h = normalizeHeaders(reqOrHeaders)
   const failReasons = []
   const ua = headerStr(h, 'user-agent')
@@ -481,7 +484,7 @@ export function verifyDirectClaudeCodeHeaders(reqOrHeaders = {}, { requireCodeBe
 
   if (!uaMatch) {
     failReasons.push('ua_syntax')
-  } else if (uaEntrypoint === 'local-agent' && !hasVerifiedDesktopHeaders(h)) {
+  } else if (uaEntrypoint === 'local-agent' && !hasVerifiedDesktopHeaders(h) && !allowVerifiedCoworkLocalAgent) {
     failReasons.push('desktop_headers_missing')
   }
 
@@ -591,9 +594,7 @@ export function textMatchesCloneSignature(rawText) {
   return null
 }
 
-function isVerifiedProxiedCoworkLocalAgent(headers, body, blocks) {
-  const ua = headerStr(headers, 'user-agent')
-  if (!ua || CLAUDE_CLI_PREFIX_RE.test(ua)) return false
+function hasVerifiedCoworkLocalAgentEnvelope(body, blocks) {
   if (!blocks.length) return false
   if (!/^x-anthropic-billing-header:[ \t]*/i.test(blocks[0])) return false
   if (!/\bcc_entrypoint=local-agent(?=;|\s|$)/i.test(blocks[0].split(/\r?\n/, 1)[0])) return false
@@ -602,6 +603,23 @@ function isVerifiedProxiedCoworkLocalAgent(headers, body, blocks) {
   const second = String(blocks[1] || '').trimStart()
   if (!OFFICIAL_IDENTITY_PREFIXES.some((prefix) => second.startsWith(prefix))) return false
   return blocks.some(isCoworkApplicationDetailsBlock)
+}
+
+function isVerifiedDirectCoworkLocalAgent(headers, body, blocks) {
+  if (headerStr(headers, 'anthropic-client-platform') || headerStr(headers, 'anthropic-client-version')) {
+    return false
+  }
+  const ua = headerStr(headers, 'user-agent')
+  const match = STRICT_CLAUDE_CLI_UA_RE.exec(ua)
+  if (!match || match[2] !== 'local-agent') return false
+  if (!DESKTOP_AGENT_SDK_RE.test(ua)) return false
+  return hasVerifiedCoworkLocalAgentEnvelope(body, blocks) && blocks.some(isDesktopAgentApplicationDetailsBlock)
+}
+
+function isVerifiedProxiedCoworkLocalAgent(headers, body, blocks) {
+  const ua = headerStr(headers, 'user-agent')
+  if (!ua || CLAUDE_CLI_PREFIX_RE.test(ua)) return false
+  return hasVerifiedCoworkLocalAgentEnvelope(body, blocks)
 }
 
 /**
@@ -655,6 +673,7 @@ export function detectCloneHarness(reqOrHeaders = {}, body = {}) {
   // (or verified proxied Cowork envelope on non-claude-cli relay traffic).
   if (/\bcc_entrypoint\s*=\s*local-agent\b/i.test(combined)) {
     if (hasVerifiedDesktopHeaders(h)) return null
+    if (isVerifiedDirectCoworkLocalAgent(h, body, cleanedBlocks)) return null
     if (isVerifiedProxiedCoworkLocalAgent(h, body, cleanedBlocks)) return null
     return 'omp_local_agent'
   }
@@ -1068,9 +1087,19 @@ export function findSecurityMonitorSystemBlock(system) {
   return null
 }
 
+function isDesktopAgentApplicationDetailsBlock(text) {
+  const t = String(text || '').trimStart()
+  return (
+    t.startsWith('<application_details>') && t.includes('Claude is operating as an agent inside the Claude desktop app')
+  )
+}
+
 function isCoworkApplicationDetailsBlock(text) {
   const t = String(text || '').trimStart()
-  return t.startsWith('<application_details>') && t.includes('Claude is powering Cowork mode')
+  return (
+    (t.startsWith('<application_details>') && t.includes('Claude is powering Cowork mode')) ||
+    isDesktopAgentApplicationDetailsBlock(t)
+  )
 }
 
 function isOfficialAgentPromptText(text) {
@@ -1331,7 +1360,11 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
 
   // --- Direct CC Path (UA starts with claude-cli/) — NEVER falls back to Tier 3 ---
   if (uaStartsWithClaudeCli) {
-    const headerCheck = verifyDirectClaudeCodeHeaders(h, { requireCodeBeta: false })
+    const directCoworkLocalAgent = isVerifiedDirectCoworkLocalAgent(h, safeBody, blocks)
+    const headerCheck = verifyDirectClaudeCodeHeaders(h, {
+      requireCodeBeta: false,
+      allowVerifiedCoworkLocalAgent: directCoworkLocalAgent,
+    })
     if (!headerCheck.ok) {
       return makeResult('spoofed_cc', headerCheck.failReasons)
     }
@@ -1388,7 +1421,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     }
     const hasDesktopLocalAgentTools =
       !hasCoreTools &&
-      hasVerifiedDesktopHeaders(h) &&
+      (hasVerifiedDesktopHeaders(h) || directCoworkLocalAgent) &&
       (!billing.present || billing.entrypoint === 'local-agent') &&
       hasOfficialOnlyToolSet(tools)
     const hasAgentSdkMainCliTools =
