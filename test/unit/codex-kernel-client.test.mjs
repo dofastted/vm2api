@@ -30,6 +30,11 @@ import {
   writeCodexKernelConfig,
   shouldRecycleCodexKernel,
 } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
+import {
+  nodeEgressProxyUrl,
+  startNodeEgressSocks,
+  stopNodeEgressSocks,
+} from '../../src/lib/cluster/node-egress-socks.mjs'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -272,6 +277,45 @@ test('a node slot on local egress keeps the node forwarder instead of this host 
   const cfg = JSON.parse(fs.readFileSync(written.configPath, 'utf8'))
   assert.equal(cfg.proxy_url, 'socks5h://127.0.0.1:19001')
   assert.equal(cfg.proxy_required, true)
+})
+
+// #4019: the startup reconcile submits whole batches without a per-slot proxy
+// override. Without the node forwarder a node slot on local egress is built as
+// `proxy_required: true, proxy_url: ''` and the kernel rejects the whole batch
+// with `invalid_request: proxy required`, so the host slots in that batch never
+// register either and 404 with `account_unknown` when serving.
+test('a node slot on local egress without an explicit override takes that node forwarder', async (t) => {
+  setEnv(t, { HTTPS_PROXY: 'http://proxy.test:8443' })
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  await startNodeEgressSocks({
+    clientFor: () => {
+      throw new Error('node link not used in this test')
+    },
+  })
+  t.after(() => stopNodeEgressSocks())
+  const written = writeCodexKernelConfig(root, { ...LOCAL_CODEX, node_id: 'node-a' }, { token: 'secret' })
+  const cfg = JSON.parse(fs.readFileSync(written.configPath, 'utf8'))
+  assert.equal(cfg.proxy_url, nodeEgressProxyUrl('node-a'))
+  assert.match(cfg.proxy_url, /^socks5h:\/\/node-a:/)
+  assert.equal(cfg.proxy_required, true)
+
+  // The host slot in the same batch keeps the deployment proxy, not a forwarder.
+  const hostWritten = writeCodexKernelConfig(root, { ...LOCAL_CODEX, id: 'vm-codex-host' }, { token: 'secret' })
+  const hostCfg = JSON.parse(fs.readFileSync(hostWritten.configPath, 'utf8'))
+  assert.equal(hostCfg.proxy_url, 'http://proxy.test:8443')
+  assert.equal(hostCfg.proxy_required, true)
+})
+
+test('a node slot on local egress fails closed when the node forwarder is not up', (t) => {
+  setEnv(t, { HTTPS_PROXY: 'http://proxy.test:8443' })
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  // No startNodeEgressSocks(): an unavailable forwarder must raise, never fall
+  // back to this host's own route.
+  assert.throws(() => writeCodexKernelConfig(root, { ...LOCAL_CODEX, node_id: 'node-a' }, { token: 'secret' }), {
+    code: 'node_egress_unavailable',
+  })
 })
 
 test('codex kernel starts without inherited proxy variables', async (t) => {
