@@ -1571,7 +1571,7 @@ pub fn classify_node(
                 && cd_until <= now_ms
                 && (earliest_held_exp == 0 || earliest_held_exp > now_ms)
             {
-                let metrics = rt.fast.snapshot_metrics_fast(&node.capacity);
+                let metrics = rt.fast.snapshot_metrics_fast(&node.capacity, now_ms);
                 let rpm_needs_prune = metrics.max_rpm > 0 && metrics.recent_rpm >= metrics.max_rpm;
                 let has_policy = has_explicit_quota_policy(snap, node);
                 if !rpm_needs_prune
