@@ -1083,6 +1083,16 @@ function isOfficialAgentPromptText(text) {
   return false
 }
 
+function isCliNamingBlock(text) {
+  const prompt = text.trim()
+  return (
+    prompt.startsWith('Generate a short kebab-case name (2-4 words) ') &&
+    prompt.endsWith('Return JSON with a "name" field.') &&
+    !prompt.includes('\0') &&
+    Buffer.byteLength(prompt) <= 512
+  )
+}
+
 function isOfficialTitleBlock(text) {
   const t = String(text || '').trimStart()
   return OFFICIAL_TITLE_PREFIXES.some((p) => t.startsWith(p))
@@ -1142,6 +1152,7 @@ export function isForeignOfficialSystemBlock(block, { isSecurityMonitor = false,
   if (isOfficialAgentPromptText(trimmed)) return false
   if (classifySystemText(text) !== 'other') return false
   if (/^[ \t]*# Environment\b/m.test(text)) return false
+  if (allowTitle && isCliNamingBlock(text)) return false
   if (isAnchoredOfficialPrefix(text, { allowChild: true, allowTitle })) return false
   if (isCoworkApplicationDetailsBlock(text)) return false
   if (
@@ -1311,6 +1322,13 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     return makeResult(uaStartsWithClaudeCli ? 'spoofed_cc' : 'third_party')
   }
 
+  const isCliNaming =
+    zeroTools &&
+    billing.present &&
+    blocks.length === 3 &&
+    isAnchoredOfficialPrefix(blocks[1], { allowChild: false, allowTitle: false }) &&
+    isCliNamingBlock(blocks[2])
+
   // --- Direct CC Path (UA starts with claude-cli/) — NEVER falls back to Tier 3 ---
   if (uaStartsWithClaudeCli) {
     const headerCheck = verifyDirectClaudeCodeHeaders(h, { requireCodeBeta: false })
@@ -1359,7 +1377,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     const isExplicitAuxClass =
       AUXILIARY_REQUEST_CLASSES.has(requestClass) &&
       isAnchoredOfficialPrefix(anchorBlock, { allowChild: true, allowTitle: zeroTools })
-    if (!headerCheck.hasCodeBeta && (isExplicitAuxClass || (zeroTools && isChildOrTitleOnly))) {
+    if (isCliNaming || (!headerCheck.hasCodeBeta && (isExplicitAuxClass || (zeroTools && isChildOrTitleOnly)))) {
       return makeResult('official_auxiliary')
     }
 
@@ -1414,6 +1432,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     AUXILIARY_REQUEST_CLASSES.has(proxiedRequestClass) &&
     isAnchoredOfficialPrefix(proxiedAnchorBlock, { allowChild: true, allowTitle: zeroTools })
   const isProxiedAux =
+    isCliNaming ||
     isSecurityMonitor ||
     isSideQueryBody(safeBody, billing, blocks) ||
     isProxiedExplicitAuxClass ||

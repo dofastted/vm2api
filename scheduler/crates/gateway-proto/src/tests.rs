@@ -1162,6 +1162,85 @@ fn shared_golden_fixture_official_cc_compatibility_parity() {
 }
 
 #[test]
+fn cli_2_1_346_naming_shared_golden() {
+    let fixture = official_cc_compatibility_fixture();
+    let naming = &fixture["cliNaming"];
+    let session = "11111111-2222-4333-8444-555555555555";
+    let user_id = json!({"device_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90".repeat(2), "account_uuid": "", "session_id": session});
+    let routing = json!({ "compatibility": { "claude_code_only": true } });
+    for case in naming["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut headers =
+            build_headers_with_ua(naming["userAgent"].as_str().unwrap(), session, true);
+        if let Some(overrides) = case["headers"].as_object() {
+            for (key, value) in overrides {
+                headers.insert(
+                    http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value.as_str().unwrap()).unwrap(),
+                );
+            }
+        }
+        let mut body = naming["body"].clone();
+        body["metadata"] = json!({ "user_id": user_id.to_string() });
+        if let Some(tools) = case.get("tools") {
+            body["tools"] = tools.clone();
+        }
+        if case["omitTools"] == true {
+            body.as_object_mut().unwrap().remove("tools");
+        }
+        let blocks = body["system"].as_array_mut().unwrap();
+        if case["seal"] == true {
+            blocks[0]["text"] = json!(format!(
+                "{} cch=00000;",
+                blocks[0]["text"].as_str().unwrap()
+            ));
+        }
+        if let Some(prompt) = case.get("prompt") {
+            blocks[2]["text"] = prompt.clone();
+        }
+        if let Some(count) = case["repeatPrompt"].as_u64() {
+            blocks[2]["text"] = json!(blocks[2]["text"].as_str().unwrap().repeat(count as usize));
+        }
+        if case["omitIdentity"] == true {
+            blocks.remove(1);
+        }
+        if let Some(text) = case["extraBlock"].as_str() {
+            blocks.push(json!({"type":"text", "text":text}));
+        }
+        if let Some(suffix) = case["append"].as_str() {
+            blocks[2]["text"] = json!(format!("{}{suffix}", blocks[2]["text"].as_str().unwrap()));
+        }
+        let req = parse_anthropic_inbound(seal_cch_in_raw_json(&body.to_string())).unwrap();
+        let failure = case["failure"].as_str();
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (_, actual) => panic!("{name}: expected {failure:?}, got {actual:?}"),
+        };
+        let tier = match case["tier"].as_str() {
+            Some("official_auxiliary") => OfficialCcTier::OfficialAuxiliary,
+            Some("official_proxied") => OfficialCcTier::OfficialProxied,
+            None => OfficialCcTier::SpoofedCc,
+            other => panic!("unexpected tier {other:?}"),
+        };
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{name}"
+        );
+        assert_eq!(verdict.tier, tier, "{name}");
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(
+            verdict.auxiliary,
+            tier == OfficialCcTier::OfficialAuxiliary,
+            "{name}"
+        );
+        assert_eq!(verdict.allow_passthrough, failure.is_none(), "{name}");
+    }
+}
+
+#[test]
 fn proxied_entrypoint_compatibility_and_t3_code_block() {
     let fixture = official_cc_compatibility_fixture();
     let cases = fixture["proxiedEntrypoints"].as_array().unwrap();
