@@ -203,6 +203,7 @@ pub struct FailoverConfig {
     pub provider_result_v2: bool,
     pub tls_mode: UpstreamTlsMode,
     pub keep_session_home: bool,
+    pub signature_repair: bool,
     pub home_slot_busy_retry_ms: u64,
     pub home_slot_busy_max_wait_ms: u64,
 }
@@ -227,6 +228,7 @@ impl Default for FailoverConfig {
             provider_result_v2: true,
             tls_mode: UpstreamTlsMode::Default,
             keep_session_home: false,
+            signature_repair: false,
             home_slot_busy_retry_ms: 2_000,
             home_slot_busy_max_wait_ms: 0,
         }
@@ -319,6 +321,12 @@ impl FailoverConfig {
         }
         if let Some(b) = fo.get("keep_session_home").and_then(|v| v.as_bool()) {
             out.keep_session_home = b;
+        }
+        if let Some(enabled) = fo
+            .get("signature_repair")
+            .and_then(serde_json::Value::as_bool)
+        {
+            out.signature_repair = enabled;
         }
         if let Some(n) = fo.get("home_slot_busy_retry_ms").and_then(json_nonneg_u64) {
             out.home_slot_busy_retry_ms = n;
@@ -4594,17 +4602,20 @@ mod keep_session_home_tests {
     fn failover_config_parses_keep_session_home_and_slot_busy_settings() {
         let base = FailoverConfig::default();
         assert!(!base.keep_session_home);
+        assert!(!base.signature_repair);
         assert_eq!(base.home_slot_busy_retry_ms, 2_000);
         assert_eq!(base.home_slot_busy_max_wait_ms, 0);
 
         let resolved = base.resolve_with_routing(&serde_json::json!({
             "failover": {
                 "keep_session_home": true,
+                "signature_repair": true,
                 "home_slot_busy_retry_ms": 250,
                 "home_slot_busy_max_wait_ms": 4500
             }
         }));
         assert!(resolved.keep_session_home);
+        assert!(resolved.signature_repair);
         assert_eq!(resolved.home_slot_busy_retry_ms, 250);
         assert_eq!(resolved.home_slot_busy_max_wait_ms, 4500);
     }

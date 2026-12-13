@@ -383,17 +383,17 @@ export function ProtocolPane({
           />
         </SettingRow>
         <SettingRow
-          label='CRAG 丢弃外来 thinking'
+          label='旧版 Node：CRAG 丢弃外来 thinking'
           desc={
             cragDropForeignThinkingFromCompat(compat) === 'all'
               ? '全部：不是本账号签发的块都丢（含签名无记录的）。签名记录不完整时（清库、记录开始前的老会话）会误丢本账号 thinking 并让提示缓存失效。'
               : cragDropForeignThinkingFromCompat(compat) === 'foreign_only'
                 ? '仅他账号：只丢明确记在别账号名下的块；签名无记录的保留，切换实例后不必先撞一次签名 400。'
-                : '关：原样重放调用方历史，等上游回 thinking 签名 400 再修。'
+                : '关：旧版 Node 不按账号过滤。Rust 网关的保留策略请在「设置 → 思考签名」中配置。'
           }
         >
           <ChipGroup
-            label='CRAG 丢弃外来 thinking'
+            label='旧版 Node：CRAG 丢弃外来 thinking'
             value={cragDropForeignThinkingFromCompat(compat)}
             options={[
               ['off', '关'],

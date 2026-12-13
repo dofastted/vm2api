@@ -1506,9 +1506,23 @@ test('craggemini_system_placement SSOT default, alias normalization, strict vali
   const initialGet = await invokePanel('/api/panel/routing', 'GET')
   assert.equal(initialGet.status, 200)
   assert.equal(initialGet.body?.data?.compatibility?.craggemini_system_placement, 'contents')
+  assert.equal(shipped.compatibility.craggemini_preserve_thought_signatures, false)
+  assert.equal(initialGet.body.data.compatibility.craggemini_preserve_thought_signatures, false)
+  for (const enabled of [true, false]) {
+    const saved = await invokePanel('/api/panel/routing', 'PUT', {
+      compatibility: { craggemini_preserve_thought_signatures: enabled },
+    })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.body.data.compatibility.craggemini_preserve_thought_signatures, enabled)
+    assert.equal(runtime.loadRoutingConfig().compatibility.craggemini_preserve_thought_signatures, enabled)
+  }
 
   // Reject legacy alias & invalid value on PUT with 400 and no disk mutation
   const beforeInvalid = fs.readFileSync(routingFile, 'utf8')
+  const invalidSignature = await invokePanel('/admin/routing', 'PUT', {
+    compatibility: { craggemini_preserve_thought_signatures: 'false' },
+  })
+  assert.equal(invalidSignature.status, 400)
   const badPut = await invokePanel('/api/panel/routing', 'PUT', {
     compatibility: { craggemini_system_placement: 'user_attachment' },
   })

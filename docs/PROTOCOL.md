@@ -126,7 +126,7 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 
 `routing.compatibility.preserve_pruned_tool_results: true` 可为槽位推理开启 DSH 工具结果裁剪保护；缺省关闭，API 直连端点不启用。`routing.compatibility.tool_result_prune_cache_mib` 配置进程内缓存总上限（支持 `16` / `32` / `64` / `128` MiB，缺省 `32`），保存后热生效；面板在「设置 → 协议 → 工具调用历史」里可配。它不会修改客户端配置或路由粘性。
 
-`routing.compatibility.crag_drop_foreign_thinking` 让 CRAG print 在发出前丢掉不是本账号签发的 thinking 块，三态：
+旧版 Node 链路的 `routing.compatibility.crag_drop_foreign_thinking` 让 CRAG print 在发出前丢掉不是本账号签发的 thinking 块，三态（不控制 Rust 网关的「思考签名」）：
 
 - `false`（缺省）：不丢，原样重放调用方历史，等上游回 thinking 签名 400 再修。
 - `'foreign_only'`：只丢 `thinking_signature_owners` 里**记在别账号**上的块；没有记录的保留。换槽后不必先撞一次签名 400，也不会因签名记录不完整（清库、记录开始前的老会话）误丢本账号的 thinking。
@@ -210,7 +210,7 @@ CRAG 声明 `provider_managed_tools_v1` 且支持对应工具时使用独立的 
 
 ## thinking 历史与签名
 
-出站前 `stripInvalidThinkingBlocks` 保留可回放的历史思维块：
+旧版 Node 链路在出站前用 `stripInvalidThinkingBlocks` 保留可回放的历史思维块（Rust 网关的独立开关见下文）：
 
 1. `thinking` 即使文本为空，只要有完整签名也保留；这是 `display: omitted` 的正常响应形态。
 2. Opus / Sonnet / Haiku 5.5：非空且非 dummy 的签名都算有效，不看长度；`redacted_thinking` 有 `data` 就留，没有 `data` 时再看签名。历史里只要有一块无效，整段 thinking / `redacted_thinking` 都拆掉，只留正文；拆完没有内容的轮删掉。全部有效时不拆。
@@ -229,7 +229,14 @@ native CLI 对已有缓存 marker 的 wire system 直接保留块边界、显式
 
 长度够的签名原样转发，由 Anthropic 验。5.5 的非 dummy 签名在非保留路径原样转发，不按 24 字符预过滤；保留路径仍要求不少于 24。签名是 opaque 加密内容，当前模型 / 账户 / 会话前缀不匹配时可能被丢弃或返回 400 `Invalid \`signature\` in \`thinking\` block`。网关不伪造真实签名，也不给缺签名的块补空字段。切换账号时不改写已有签名；`cli-node` 仍按现有登录 / fallback 逻辑清理签名块。
 
-`routing.failover.signature_repair=true`（设置页「探测 → 签名修复」）才走 `signature_repairable` 的 `repair-and-retry`（剥 thinking 历史 + 删 `body.thinking` 后重试一次），客户端只看到 200。关闭时包括 cli-hop 在内都原样透传 400；`cli-node` 自身行为不受该面板开关改变。
+### Rust 网关：思考签名设置
+
+「设置 → 思考签名」分别控制 Rust 网关的 Anthropic 和 Google 历史签名，两项默认关闭。保存后从下一次请求生效，既有会话的前缀缓存也按保留策略隔离。开关不改变模型新返回的签名。
+
+- `routing.compatibility.preserve_thinking_signatures`：Anthropic 账号与 API 直连。关闭时剥离历史 `thinking.signature` 和 `redacted_thinking`，包括同账号签发的内容；不发送无签名的思考块。开启时保留 Anthropic 原签名和 `redacted_thinking`，切槽及后续轮次也不按账号归属过滤。不同厂商的签名不能混用。
+- `routing.compatibility.craggemini_preserve_thought_signatures`：Google 账号清洗链路，详见下文「Google 思考签名」。
+
+`routing.failover.signature_repair`（设置 → 账号池 → 重试与切号）是独立的错误恢复开关，默认关闭。开启后，保留签名的 Anthropic 请求遇到上游 `400 Invalid signature in thinking` 时，在同一槽位剥离历史签名重试一次，最终结果取决于重试。已剥离的请求不会重复修复。`cli-node` 自身行为不受该面板开关改变。
 
 `routing.compatibility.thinking_display` 默认 `summarized`（设置 → 协议 → thinking 显示；缺省即开，显式 `passthrough` 关闭）。只改已经打开的 thinking（`adaptive` / `enabled`）：`omitted`、`updates`，以及 Opus 4.7+、5 系列、Haiku 5.5、Fable、Mythos 上没写 display 的请求，出站改成 `summarized`。其它值、`disabled`、没开 thinking 不动。改写在 beta 计算之前，所以被改掉的 `updates` 不再带 `thinking-display-updates-2026-08-18`。`passthrough` 时 `updates` 仍只在出站 beta 声明该 token 时保留，否则降成 `omitted`。分类器请求不经过这条出站改写。
 
@@ -291,6 +298,12 @@ Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要�
 - **Fail-Closed 400 准入**：单轮合并 `user` 文本上限 `190,000` UTF-8 字节（超限返回 `400 gemini_invalid_request`，`reason: "prompt_part_too_long"`）；仅允许内联 base64 图片（`image/png`、`image/jpeg`、`image/webp`、`image/gif`），PDF、音视频、BMP、外链 URL、`fileData`/`file_id`、`resource_link`、`item_reference`、孤立工具结果、非图片生成模型的 `candidateCount > 1` / `n > 1`、`logprobs`、`logit_bias`、`prediction`、`background: true`、顶层 `prompt` 与不支持的服务端工具均在选号前返回 `400`，不产生上游 hop 或账号熔断。未知顶层扩展字段按 7 天观测窗口剥离并记入 `hop_meta.acp_calibration.unknown_top_fields_observed`。
   仅 `/v1/responses` 的流式请求在尚未输出时，若 `400 gemini_invalid_request` 的 `details.reason = "prompt_part_too_long"` 且 `limit`、`actual` 均为安全整数、`actual > limit`，（本地预准入与 CRAGGemini 的 `prompt_part_too_long` 信封里的顶层 `limit` / `actual` 都映射成这组 `details`；缺少或非整数则保持原 HTTP 400）改以 HTTP 200 SSE 返回唯一的 `response.failed`（`response.error.code = "context_length_exceeded"`），供客户端压缩历史后重试；不返回 `response.completed` 或 `[DONE]`，仍记失败且不生成用量、不计费。
 - **会话与回包一致性**：无显式会话种子、无客户端工具且非状态化 `/v1/responses`（`store: false` 或非 Responses 协议）的单轮请求附带 `X-Craggemini-Session-Ephemeral: 1`，不污染常驻会话池；`/v1/responses` 携带 `previous_response_id` 且仅提交增量输入时，若映射缺失/过期或跨账号无完整历史，立即返回 `404 conversation_not_found`（`retryable: false`），不静默丢失前序上下文。直连透传与回退双路径统一强制 `stopSequences`、`maxOutputTokens`、`thinking.display = "omitted"`、`disableParallelTools` 与 `stream_options.include_usage` 口径，绝不向客户端暴露底层原生会话 ID。
+
+### Google 思考签名
+
+「设置 → 思考签名 → 保留 Google 思考签名」和「系统提示词 → Google → 保留思考签名（thoughtSignature）」共用 `routing.compatibility.craggemini_preserve_thought_signatures`，默认关闭。Rust 网关的 Google 账号清洗链路在入站、切槽重试和切槽后续轮次使用同一策略：关闭时移除历史思考、文本和函数调用上的 Gemini 签名；开启时保留真实签名，不按槽位归属过滤。兼容 `thought_signature`，不生成占位签名，不改工具参数中的同名业务字段。
+
+该开关独立于 WAF，不影响切槽时的会话重置、Google API Key 直连、Google AI Plan、Anthropic 签名或返回给客户端的新签名。
 
 ### Gemini 流终态验证
 

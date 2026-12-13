@@ -288,6 +288,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
         ctx: &SlotContext,
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
         let is_crag = ctx.channel == TargetChannel::GeminiCrag;
+        let preserve_signatures = is_crag && draft.preserve_thinking_signatures;
         let raw_model = ctx
             .model_override
             .as_deref()
@@ -389,7 +390,8 @@ impl PlatformBuilder for GeminiNativeBuilder {
 
             match &item.block {
                 FlatBlock::Text { text, signature } => {
-                    let valid_sig = valid_gemini_signature_str(signature.as_ref(), ctx);
+                    let valid_sig =
+                        valid_gemini_signature_str(signature.as_ref(), ctx, preserve_signatures);
                     if !text.is_empty() || valid_sig.is_some() {
                         let mut part = Map::new();
                         part.insert("text".to_owned(), Value::String(text.clone()));
@@ -449,7 +451,8 @@ impl PlatformBuilder for GeminiNativeBuilder {
                             continue;
                         }
                     }
-                    let valid_sig = valid_gemini_signature_str(signature.as_ref(), ctx);
+                    let valid_sig =
+                        valid_gemini_signature_str(signature.as_ref(), ctx, preserve_signatures);
                     let drop_unverified_thought =
                         ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
                     if drop_unverified_thought && valid_sig.is_none() {
@@ -497,7 +500,9 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                         let mut part = Map::new();
                         part.insert("functionCall".to_owned(), Value::Object(fc));
-                        if let Some(sig) = valid_gemini_signature_str(signature.as_ref(), ctx) {
+                        if let Some(sig) =
+                            valid_gemini_signature_str(signature.as_ref(), ctx, preserve_signatures)
+                        {
                             part.insert("thoughtSignature".to_owned(), Value::String(sig));
                         }
                         push_part(&mut raw_turns, "model", Value::Object(part));
@@ -1114,16 +1119,31 @@ fn gemini_wire_func_name_with_limit(raw: &str, max_len: usize) -> String {
     gateway_proto::wire::gemini::make_gemini_wire_tool_name(raw, max_len, None)
 }
 
-fn valid_gemini_signature_str(sig: Option<&VendorSignature>, ctx: &SlotContext) -> Option<String> {
-    let s = sig?;
-    if !s.matches_account(VendorProto::Gemini, &ctx.account_id) {
+fn valid_gemini_signature_str(
+    sig: Option<&VendorSignature>,
+    ctx: &SlotContext,
+    preserve: bool,
+) -> Option<String> {
+    let signature = sig?;
+    let trimmed = signature.raw_signature.trim();
+    if signature.proto != VendorProto::Gemini
+        || trimmed.is_empty()
+        || gateway_proto::wire::gemini::is_forged_gemini_thought_signature(trimmed)
+        || gateway_proto::wire::gemini::is_mock_thought_signature(trimmed)
+    {
+        return None;
+    }
+    if preserve {
+        return Some(signature.raw_signature.clone());
+    }
+    if !signature.matches_account(VendorProto::Gemini, &ctx.account_id) {
         return None;
     }
     let require_known_owner =
         ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
     if require_known_owner {
         let target_acct = ctx.account_id.trim();
-        let owner = s
+        let owner = signature
             .origin_account_id
             .as_deref()
             .map(str::trim)
@@ -1131,10 +1151,6 @@ fn valid_gemini_signature_str(sig: Option<&VendorSignature>, ctx: &SlotContext) 
         if target_acct.is_empty() || owner != Some(target_acct) {
             return None;
         }
-    }
-    let trimmed = s.raw_signature.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE) {
-        return None;
     }
     Some(trimmed.to_owned())
 }

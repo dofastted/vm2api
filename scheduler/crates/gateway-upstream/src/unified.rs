@@ -4570,8 +4570,13 @@ fn run_sanitizer_with_prefix_cache(
                     } else {
                         String::new()
                     };
+                    let signature_tag = if anthropic_cfg.preserve_thinking_signatures {
+                        ":keep-sig"
+                    } else {
+                        ":strip-sig"
+                    };
                     format!(
-                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}",
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
                         slot_ctx.slot_id, slot_ctx.account_id
                     )
                 })
@@ -4589,6 +4594,13 @@ fn run_sanitizer_with_prefix_cache(
             let is_official_agy =
                 draft.facts().client_origin.is_agy_cli() && slot_ctx.official_passthrough;
             let ch = SanitizerChannel::from_gemini_ingress(is_direct, is_official_agy);
+            let signature_tag = if is_direct {
+                ""
+            } else if gemini_cfg.preserve_thought_signatures {
+                ":keep-sig"
+            } else {
+                ":strip-sig"
+            };
             let scoped_key = session_seed
                 .filter(|s| !s.is_empty() && !slot_ctx.slot_switched)
                 .map(|seed| {
@@ -4604,7 +4616,7 @@ fn run_sanitizer_with_prefix_cache(
                         String::new()
                     };
                     format!(
-                        "{key_scope}:{}:{seed}{pur_tag}{rg_tag}",
+                        "{key_scope}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
                         slot_ctx.account_id
                     )
                 })
@@ -6279,8 +6291,9 @@ impl FailoverRunner {
 
         // Prepare shared lazy `Arc<NormalizedFlatRequest>` holder (parsed at most ONCE across all attempts).
         let (redaction_enabled, native_redactor) = build_redactor_from_routing(&routing_snap.raw);
-        let anthropic_sanitizer_cfg =
+        let mut anthropic_sanitizer_cfg =
             AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
+        let preserve_thinking_signatures = anthropic_sanitizer_cfg.preserve_thinking_signatures;
         let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
         let official_cc_passthrough_enabled = routing_snap
             .raw
@@ -7062,6 +7075,8 @@ impl FailoverRunner {
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
                 slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
+                anthropic_sanitizer_cfg.preserve_thinking_signatures =
+                    preserve_thinking_signatures && !thinking_sig_retried;
                 let make_pre_dispatch_log_snap =
                     |upstream_status: Option<i32>| LastAttemptLogSnapshot {
                         upstream_error_message: None,
@@ -7865,16 +7880,13 @@ impl FailoverRunner {
                         }
                     }
 
-                    // Anthropic `400 Invalid signature in thinking block` -> strip unrecorded
-                    // thinking signatures and retry once on the same slot!
-                    if matches!(
+                    if should_repair_thinking_signature(
+                        eff_cfg.signature_repair,
+                        draft.preserve_thinking_signatures,
                         target_channel,
-                        TargetChannel::CcNativeCrag
-                            | TargetChannel::CcNativeShm
-                            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
-                    ) && !thinking_sig_retried
-                        && is_invalid_thinking_signature_400(up_status, &err_text)
-                    {
+                        up_status,
+                        &err_text,
+                    ) {
                         thinking_sig_retried = true;
                         continue;
                     }
@@ -13689,6 +13701,24 @@ fn lookup_session_last_message_id(
     })
 }
 
+fn should_repair_thinking_signature(
+    repair_enabled: bool,
+    preserved: bool,
+    channel: TargetChannel,
+    status: StatusCode,
+    body_text: &str,
+) -> bool {
+    repair_enabled
+        && preserved
+        && matches!(
+            channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        )
+        && is_invalid_thinking_signature_400(status, body_text)
+}
+
 fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
     status == StatusCode::BAD_REQUEST
         && body_text
@@ -15234,6 +15264,195 @@ mod tests {
         );
         assert_eq!(extract_upstream_error_type("crag-uds"), None);
         assert_eq!(extract_upstream_error_type(""), None);
+    }
+
+    #[test]
+    fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_switched_turns() {
+        let owned = "sig_ant_policy_owner_a_111122223333";
+        record_anthropic_signature_owner(owned, "policy-a");
+        let body = json!({
+            "model":"claude-sonnet-4-6", "max_tokens":2048,
+            "thinking":{"type":"enabled","budget_tokens":1024},
+            "messages":[
+                {"role":"user","content":"hello"},
+                {"role":"assistant","content":[
+                    {"type":"thinking","thinking":"plan","signature":owned},
+                    {"type":"redacted_thinking","data":"sealed_policy_data"},
+                    {"type":"text","text":"answer"}
+                ]},
+                {"role":"user","content":"continue"}
+            ]
+        });
+        let parsed = Arc::new(
+            parse_normalized_for_endpoint(
+                &InboundEndpointKind::AnthropicMessages,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap(),
+        );
+        for channel in [
+            TargetChannel::CcNativeCrag,
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        ] {
+            let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+            for (account, switched, purified) in [
+                ("policy-a", false, false),
+                ("policy-b", true, true),
+                ("policy-b", false, true),
+            ] {
+                let mut ctx = SlotContext::new(channel, "slot");
+                ctx.account_id = account.into();
+                ctx.slot_switched = switched;
+                ctx.session_purified = purified;
+                ctx.needs_signature_strip = purified;
+                for setting in [None, Some(true), Some(false)] {
+                    let mut routing = json!({"compatibility":{"craggemini_preserve_thought_signatures":setting != Some(true)}});
+                    if let Some(enabled) = setting {
+                        routing["compatibility"]["preserve_thinking_signatures"] = json!(enabled);
+                    }
+                    let mut draft = AttemptDraft::from_shared(parsed.clone());
+                    let pending = run_sanitizer_with_prefix_cache(
+                        &cache,
+                        channel,
+                        &mut draft,
+                        &ctx,
+                        &AnthropicSanitizerConfig::from_routing_json(&routing),
+                        &GeminiWafConfig::from_routing_json(&routing),
+                        "key",
+                        Some("ant-policy"),
+                        1,
+                    )
+                    .unwrap();
+                    if let Some((kind, mut commit)) = pending {
+                        assert!(cache.lock().unwrap().confirm_for_channel(
+                            kind,
+                            &mut commit,
+                            1,
+                            None
+                        ));
+                    }
+                    let wire = if channel.is_api_direct() {
+                        serde_json::to_string(
+                            &AnthropicApiDirectBuilder::default()
+                                .fill(&draft, &ctx)
+                                .unwrap()
+                                .payload,
+                        )
+                        .unwrap()
+                    } else {
+                        serde_json::to_string(
+                            &CcNativeBuilder::new().fill(&draft, &ctx).unwrap().payload,
+                        )
+                        .unwrap()
+                    };
+                    assert!(wire.contains("answer"));
+                    for value in [owned, "sealed_policy_data"] {
+                        assert_eq!(
+                            wire.contains(value),
+                            setting == Some(true),
+                            "{channel:?} {account} {setting:?} {value}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_thought_signature_policy_applies_on_ingress_switch_and_followup() {
+        let endpoint = InboundEndpointKind::Gemini {
+            path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+        };
+        let owned = "sig_gem_policy_owner_a_111122223333";
+        gateway_proto::wire::gemini::record_gemini_signature_owner(owned, "policy-a");
+        let body = json!({"contents":[
+            {"role":"user","parts":[{"text":"read file"}]},
+            {"role":"model","parts":[
+                {"text":"plan","thought":true,"thoughtSignature":owned},
+                {"text":"reading","thought_signature":"sig_policy_text"},
+                {"thoughtSignature":"sig_policy_bare"},
+                {"text":"pending","thoughtSignature":"skip_thought_signature_validator"},
+                {"functionCall":{"name":"read_file","id":"call_1","args":{"thoughtSignature":"user data"}},"thoughtSignature":"sig_policy_call"}
+            ]},
+            {"role":"user","parts":[{"functionResponse":{"name":"read_file","id":"call_1","response":{"result":"done"}}}]}
+        ]});
+        let parsed = Arc::new(
+            parse_normalized_for_endpoint(
+                &endpoint,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap(),
+        );
+        let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+        for (account, switched, purified) in [
+            ("policy-a", false, false),
+            ("policy-b", true, true),
+            ("policy-b", false, true),
+        ] {
+            let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot");
+            ctx.account_id = account.into();
+            ctx.slot_switched = switched;
+            ctx.session_purified = purified;
+            ctx.needs_signature_strip = purified;
+            for setting in [None, Some(true), Some(false)] {
+                let mut routing = json!({"gemini":{"waf_sanitizer":{"enabled":false}}});
+                if let Some(enabled) = setting {
+                    routing["compatibility"] =
+                        json!({"craggemini_preserve_thought_signatures":enabled});
+                }
+                let mut draft = AttemptDraft::from_shared(parsed.clone());
+                let pending = run_sanitizer_with_prefix_cache(
+                    &cache,
+                    ctx.channel,
+                    &mut draft,
+                    &ctx,
+                    &AnthropicSanitizerConfig::default(),
+                    &GeminiWafConfig::from_routing_json(&routing),
+                    "key",
+                    Some("gem-policy"),
+                    1,
+                )
+                .unwrap();
+                if let Some((channel, mut commit)) = pending {
+                    assert!(cache.lock().unwrap().confirm_for_channel(
+                        channel,
+                        &mut commit,
+                        1,
+                        None
+                    ));
+                }
+                let preserve = setting == Some(true);
+                let cleaned = serde_json::to_string(draft.items()).unwrap();
+                let outbound = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+                let wire = serde_json::to_string(&outbound.payload).unwrap();
+                for signature in [
+                    owned,
+                    "sig_policy_text",
+                    "sig_policy_bare",
+                    "sig_policy_call",
+                ] {
+                    assert_eq!(
+                        cleaned.contains(signature),
+                        preserve,
+                        "ingress: {setting:?}, {account}, {signature}"
+                    );
+                    assert_eq!(
+                        wire.contains(signature),
+                        preserve,
+                        "outbound: {setting:?}, {account}, {signature}"
+                    );
+                }
+                assert!(wire.contains("reading") && wire.contains("read_file"));
+                assert!(!wire.contains("skip_thought_signature_validator"));
+                assert!(wire.contains(r#""thoughtSignature":"user data""#));
+                assert_eq!(
+                    outbound.headers.get("x-craggemini-session-reset").is_some(),
+                    switched
+                );
+            }
+        }
     }
 
     #[test]
@@ -17607,8 +17826,8 @@ mod tests {
                 log[2].1
             );
             assert!(
-                log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
-                "Anthropic Turn 3 post-switch must preserve ant-b's own verified signature: {}",
+                !log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
+                "Anthropic default policy must also strip ant-b's own verified signature: {}",
                 log[2].1
             );
         }
@@ -21425,6 +21644,19 @@ mod tests {
 
     #[test]
     fn invalid_thinking_signature_400_detector_matches_anthropic_error() {
+        let should_repair = |repair, preserved, channel| {
+            should_repair_thinking_signature(
+                repair,
+                preserved,
+                channel,
+                StatusCode::BAD_REQUEST,
+                "Invalid signature in thinking block",
+            )
+        };
+        assert!(should_repair(true, true, TargetChannel::CcNativeCrag));
+        assert!(!should_repair(false, true, TargetChannel::CcNativeCrag));
+        assert!(!should_repair(true, false, TargetChannel::CcNativeCrag));
+        assert!(!should_repair(true, true, TargetChannel::GeminiCrag));
         assert!(is_invalid_thinking_signature_400(
             StatusCode::BAD_REQUEST,
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}"#

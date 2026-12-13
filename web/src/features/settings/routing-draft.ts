@@ -368,6 +368,11 @@ export function changedRoutingSections(
   return changed
 }
 
+const SIGNATURE_KEYS = [
+  'preserve_thinking_signatures',
+  'craggemini_preserve_thought_signatures',
+] as const
+
 const SECTION_TAB_HINT: Record<string, SettingsTabId> = {
   sticky: 'sticky',
   pool: 'pool',
@@ -437,6 +442,11 @@ export function dirtySettingsTabLabels(
       const scRest = { ...sc }
       delete dcRest.min_max_tokens
       delete scRest.min_max_tokens
+      for (const key of SIGNATURE_KEYS) {
+        if (!sameJson(dc[key], sc[key])) tabs.add('thinking-signatures')
+        delete dcRest[key]
+        delete scRest[key]
+      }
       if (!sameJson(dcRest, scRest)) tabs.add('protocol')
       continue
     }
@@ -477,22 +487,41 @@ export function buildRoutingSavePayload(
 
   if (changedSections.has('compatibility')) {
     const compat = objOf(body, 'compatibility')
-    body.compatibility = {
-      ...compat,
-      cache_ttl: cacheTtlFromCompat(compat),
-      count_tokens: countTokensEnabledFromCompat(compat),
-      count_tokens_mode: countTokensModeFromCompat(compat),
-      detect_proxied_official_cc: detectProxiedOfficialCcFromCompat(compat),
-      claude_code_only: compat.claude_code_only === true,
-      official_cc_passthrough: compat.official_cc_passthrough === true,
-      cch_enabled: cchEnabledFromCompat(compat),
-      thinking_display: thinkingDisplayFromCompat(compat),
-      crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
-        cragDropForeignThinkingFromCompat(compat)
-      ),
-      preserve_pruned_tool_results: preservePrunedToolResultsFromCompat(compat),
-      tool_result_prune_cache_mib: toolResultPruneCacheMibFromCompat(compat),
+    const previous = objOf(server, 'compatibility')
+    const signaturePatch: Obj = {}
+    const other = { ...compat }
+    const otherPrevious = { ...previous }
+    for (const key of SIGNATURE_KEYS) {
+      if (
+        Object.prototype.hasOwnProperty.call(compat, key) &&
+        !sameJson(compat[key], previous[key])
+      ) {
+        signaturePatch[key] = compat[key] === true
+      }
+      delete other[key]
+      delete otherPrevious[key]
     }
+    body.compatibility = sameJson(other, otherPrevious)
+      ? signaturePatch
+      : {
+          ...other,
+          ...signaturePatch,
+          cache_ttl: cacheTtlFromCompat(compat),
+          count_tokens: countTokensEnabledFromCompat(compat),
+          count_tokens_mode: countTokensModeFromCompat(compat),
+          detect_proxied_official_cc: detectProxiedOfficialCcFromCompat(compat),
+          claude_code_only: compat.claude_code_only === true,
+          official_cc_passthrough: compat.official_cc_passthrough === true,
+          cch_enabled: cchEnabledFromCompat(compat),
+          thinking_display: thinkingDisplayFromCompat(compat),
+          crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
+            cragDropForeignThinkingFromCompat(compat)
+          ),
+          preserve_pruned_tool_results:
+            preservePrunedToolResultsFromCompat(compat),
+          tool_result_prune_cache_mib:
+            toolResultPruneCacheMibFromCompat(compat),
+        }
   }
   if (changedSections.has('inference')) {
     const inference = objOf(body, 'inference')
