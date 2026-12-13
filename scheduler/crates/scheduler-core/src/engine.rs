@@ -2382,7 +2382,7 @@ impl SchedulerEngine {
         explicit_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
         let t_total = Instant::now();
-        let req_deadline = combine_req_deadline(explicit_deadline, None);
+        let req_deadline = combine_req_deadline(explicit_deadline, req.max_wait_ms);
 
         if !dry_run {
             if let Some(reply) = self.cached_acquire_reply(&req.request_id, req.attempt_no)? {
@@ -2622,7 +2622,7 @@ impl SchedulerEngine {
     ) -> Result<AcquireResponse, ScheduleError> {
         let t_total = Instant::now();
         let now = self.now_ms();
-        let req_deadline = combine_req_deadline(explicit_deadline, None);
+        let req_deadline = combine_req_deadline(explicit_deadline, req.next_attempt.max_wait_ms);
         if let Some(reply) =
             self.cached_acquire_reply(&req.next_attempt.request_id, req.next_attempt.attempt_no)?
         {

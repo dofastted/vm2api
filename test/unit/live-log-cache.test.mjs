@@ -171,6 +171,34 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
         }
         return next
       }
+      if (script.includes("redis.call('INCR', KEYS[1])") && script.includes("redis.call('DEL', KEYS[i])")) {
+        const numDel = Number(args[1]) || 0
+        const numEpoch = Math.max(0, keys.length - 1 - numDel)
+        for (let i = 1; i <= numEpoch; i += 1) {
+          const e = getEntry(keys[1 + numDel + i - 1])
+          const cur = e && e.type === 'str' ? e.value : '0'
+          if (String(cur) !== String(args[2 + i - 1])) return -1
+        }
+        const g = await this.incr(keys[0])
+        await this.pexpire(keys[0], Number(args[0]))
+        for (let i = 1; i <= numDel; i += 1) {
+          if (keys[i]) await this.del(keys[i])
+        }
+        return g
+      }
+      if (script.includes("redis.call('GET', KEYS[i]) or '0'") && script.includes("redis.call('SET', KEYS[1]")) {
+        for (let i = 1; i < keys.length; i += 1) {
+          const e = getEntry(keys[i])
+          const cur = e && e.type === 'str' ? e.value : '0'
+          if (String(cur) !== String(args[i + 1])) return 0
+        }
+        if (script.includes("'NX'") && getEntry(keys[0])) return 0
+        await this.set(keys[0], args[0], 'PX', Number(args[1]))
+        if (script.includes("redis.call('INCR', KEYS[2])") && keys[1]) {
+          await this.incr(keys[1])
+        }
+        return 1
+      }
       const [inflightKey, reqKey, sessConcKey, recentZsetKey, recentReqKey] = keys
       const [reqId, completedAtRaw, recentJson, recentTtlRaw, hasSess] = args
       const completedAt = Number(completedAtRaw) || 0

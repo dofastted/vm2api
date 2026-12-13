@@ -23,6 +23,8 @@ pub enum GatewayError {
     },
     #[error("upstream transport error: {0}")]
     Upstream(String),
+    #[error("upstream timeout: {0}")]
+    UpstreamTimeout(String),
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
 }
@@ -36,12 +38,17 @@ impl GatewayError {
             Self::Proto(_) => 400,
             Self::Blocked { http_status, .. } => *http_status,
             Self::Upstream(_) => 502,
+            Self::UpstreamTimeout(_) => 504,
             Self::NotImplemented(_) => 501,
         }
     }
 
     pub fn is_blocked(&self) -> bool {
         matches!(self, Self::Blocked { .. })
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::UpstreamTimeout(_))
     }
 }
 
@@ -108,7 +115,12 @@ impl UpstreamStreamError {
 
 impl From<UpstreamStreamError> for GatewayError {
     fn from(err: UpstreamStreamError) -> Self {
-        Self::Upstream(err.to_string())
+        match err.kind {
+            UpstreamTransportKind::Timeout | UpstreamTransportKind::IdleTimeout => {
+                Self::UpstreamTimeout(err.to_string())
+            }
+            _ => Self::Upstream(err.to_string()),
+        }
     }
 }
 
