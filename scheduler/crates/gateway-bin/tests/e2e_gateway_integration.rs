@@ -13105,11 +13105,12 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
         })
     }
 
-    async fn build_agent_app(
+    async fn build_agent_app_with_restoring(
         tmp_path: PathBuf,
         sock1: PathBuf,
         sock2: PathBuf,
         routing_raw: Value,
+        restoring: Arc<std::sync::atomic::AtomicBool>,
     ) -> (Router, Arc<SchedulerEngine>) {
         let tok1 = tmp_path.join("tok-1");
         let tok2 = tmp_path.join("tok-2");
@@ -13195,9 +13196,26 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
                 "127.0.0.1:1",
                 Some(dp),
             )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
+            .with_dataplane_platforms(DataplanePlatforms::all())
+            .with_restoring(restoring),
         );
         (app, engine)
+    }
+
+    async fn build_agent_app(
+        tmp_path: PathBuf,
+        sock1: PathBuf,
+        sock2: PathBuf,
+        routing_raw: Value,
+    ) -> (Router, Arc<SchedulerEngine>) {
+        build_agent_app_with_restoring(
+            tmp_path,
+            sock1,
+            sock2,
+            routing_raw,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
     }
 
     // --- Case 6a: Upstream 403 with `error.type = license_invalid` must NOT replay and must NOT cool down slot ---
@@ -13686,6 +13704,83 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
         assert_eq!(s1.load(Ordering::SeqCst), 1, "path={path}");
         assert_eq!(s2.load(Ordering::SeqCst), 0, "path={path}");
         assert_eq!(engine.health().active_leases, 0, "path={path}");
+        srv1.abort();
+        srv2.abort();
+    }
+
+    // --- Case 13: Restore-in-progress 429 guard rejects all canonical & normalized Agent Sessions
+    //     routes with zero upstream dispatches, and dispatches normally once restore clears ---
+    {
+        let tmp = TempDir::new("agent-restore-guard");
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let s1 = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::new(AtomicUsize::new(0));
+        let srv1 = spawn_ok_slot(sock1.clone(), Arc::clone(&s1)).await;
+        let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&s2)).await;
+        let restoring = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (app, engine) = build_agent_app_with_restoring(
+            tmp.path.clone(),
+            sock1,
+            sock2,
+            json!({}),
+            Arc::clone(&restoring),
+        )
+        .await;
+
+        for path in [
+            "/v1/agent/sessions",
+            "/agent/sessions",
+            "/v1/./agent/sessions",
+            "/v1/foo/../agent/sessions",
+            "/%2e/v1/agent/sessions",
+            "/a/%2e%2e/v1/agent/sessions",
+            "/%2e/agent/sessions",
+            "/a/%2e%2e/agent/sessions",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("x-api-key", "sk-agent-r3-test")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"prompt":"hi","stream":false}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "path={path}");
+            assert_eq!(
+                resp.headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "path={path}"
+            );
+            let raw = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(val["error"]["code"], "restore_in_progress", "path={path}");
+            assert_eq!(s1.load(Ordering::SeqCst), 0, "path={path}");
+            assert_eq!(s2.load(Ordering::SeqCst), 0, "path={path}");
+            assert_eq!(engine.health().active_leases, 0, "path={path}");
+        }
+
+        restoring.store(false, Ordering::Release);
+        let ok_resp = app
+            .oneshot(
+                Request::post("/%2e/v1/agent/sessions")
+                    .header("x-api-key", "sk-agent-r3-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hi","stream":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(s1.load(Ordering::SeqCst), 1);
+        assert_eq!(s2.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.health().active_leases, 0);
+
         srv1.abort();
         srv2.abort();
     }
