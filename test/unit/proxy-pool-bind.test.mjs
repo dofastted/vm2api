@@ -10,20 +10,28 @@ import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 // ProxyPool persists to PostgreSQL; each test gets its own migrated store as the process-global one.
 let testDb = null
+const pools = []
 beforeEach(async () => {
   testDb = await openTestDatabase({ global: true, prefix: 'proxy_pool_bind' })
 })
 afterEach(async () => {
-  await testDb?.close()
-  testDb = null
+  try {
+    for (const pool of pools) pool.stopScheduler()
+    await Promise.all(pools.map((pool) => pool.flush()))
+  } finally {
+    pools.length = 0
+    await testDb?.close()
+    testDb = null
+  }
 })
 
 function tmpDir(prefix = 'kin-px-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }
 
-function makePool() {
-  const pool = new ProxyPool({ dataDir: tmpDir() })
+function makePool(options = {}) {
+  const pool = new ProxyPool(options)
+  pools.push(pool)
   pool.stopScheduler()
   return pool
 }
@@ -31,8 +39,7 @@ function makePool() {
 test('proxy pool persists custom dns_primary and rejects invalid URLs without changing it', async (t) => {
   const dir = tmpDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const pool = new ProxyPool({ dataDir: dir })
-  pool.stopScheduler()
+  const pool = makePool({ dataDir: dir })
   assert.equal(pool.updateConfig({ dns_primary: '8.8.8.8:53' }).ok, true)
   const primary = 'https://cloudflare-dns.com:8443/dns-query?key=a%2Cb'
   assert.equal(pool.updateConfig({ dns_primary: primary }).ok, true)
@@ -51,16 +58,14 @@ test('proxy pool persists custom dns_primary and rejects invalid URLs without ch
   }
   // Saves go to PostgreSQL asynchronously: wait for them before reading the store back.
   await pool.flush()
-  const reopened = new ProxyPool({ dataDir: dir })
-  reopened.stopScheduler()
+  const reopened = makePool({ dataDir: dir })
   assert.equal(reopened.snapshot().config.dns_primary, primary)
 })
 
 test('DNS type suppression persists both toggle states and rejects non-booleans', async (t) => {
   const dir = tmpDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const pool = new ProxyPool({ dataDir: dir })
-  pool.stopScheduler()
+  const pool = makePool({ dataDir: dir })
   assert.equal(pool.snapshot().config.dns_disable_svcb_https, false)
   assert.equal(pool.updateConfig({ dns_disable_svcb_https: true }).ok, true)
   for (const value of ['false', 1, null, [], {}]) {
@@ -70,13 +75,11 @@ test('DNS type suppression persists both toggle states and rejects non-booleans'
     assert.equal(pool.snapshot().config.dns_primary, 'auto')
   }
   await pool.flush()
-  const reopened = new ProxyPool({ dataDir: dir })
-  reopened.stopScheduler()
+  const reopened = makePool({ dataDir: dir })
   assert.equal(reopened.snapshot().config.dns_disable_svcb_https, true)
   assert.equal(reopened.updateConfig({ dns_disable_svcb_https: false }).ok, true)
   await reopened.flush()
-  const disabled = new ProxyPool({ dataDir: dir })
-  disabled.stopScheduler()
+  const disabled = makePool({ dataDir: dir })
   assert.equal(disabled.snapshot().config.dns_disable_svcb_https, false)
 })
 
@@ -105,7 +108,7 @@ test('bind_limit defaults to 5 and is configurable', () => {
   assert.equal(full.error, 'proxy_bind_limit')
   assert.equal(full.max, 5)
 
-  const cfg = pool.updateConfig({ bind_limit: 2 })
+  const cfg = pool.updateConfig({ enabled: false, bind_limit: 2 })
   pool.stopScheduler()
   assert.equal(cfg.ok, true)
   assert.equal(pool.bindLimit(), 2)
@@ -197,7 +200,7 @@ test('unbound proxy probes do not check or repair unused egress networks', async
   const dir = tmpDir()
   let checks = 0
   let repairs = 0
-  const pool = new ProxyPool({
+  const pool = makePool({
     dataDir: dir,
     egressCheck: () => {
       checks += 1
@@ -231,8 +234,7 @@ test('unbound proxy probes do not check or repair unused egress networks', async
 
 test('probeOne marks egress_down after SOCKS greeting if helper is dead', async () => {
   const socks = await listenSocks()
-  const pool = new ProxyPool({
-    dataDir: tmpDir(),
+  const pool = makePool({
     egressCheck: () => ({ ok: false, reason: 'not_running' }),
   })
   pool.stopScheduler()
@@ -251,8 +253,7 @@ test('probeOne marks egress_down after SOCKS greeting if helper is dead', async 
 test('probeOne repairs egress then passes', async () => {
   const socks = await listenSocks()
   let healthy = false
-  const pool = new ProxyPool({
-    dataDir: tmpDir(),
+  const pool = makePool({
     egressCheck: () => ({ ok: healthy }),
     repairEgress: () => {
       healthy = true
@@ -282,8 +283,7 @@ test('startScheduler immediately repairs enabled egress', async () => {
   const socks = await listenSocks()
   let healthy = false
   let repairs = 0
-  const pool = new ProxyPool({
-    dataDir: tmpDir(),
+  const pool = makePool({
     egressCheck: () => ({ ok: healthy, reason: healthy ? null : 'not_running' }),
     repairEgress: () => {
       repairs += 1
@@ -306,8 +306,7 @@ test('startScheduler immediately repairs enabled egress', async () => {
 
 test('egress_down does not mark a live SOCKS proxy dead', async () => {
   const socks = await listenSocks()
-  const pool = new ProxyPool({
-    dataDir: tmpDir(),
+  const pool = makePool({
     egressCheck: () => ({ ok: false, reason: 'not_running' }),
   })
   pool.stopScheduler()
@@ -410,7 +409,7 @@ test('a failed host helper only restricts its local consumers and healthy probes
   })
   let aHealthy = false
   let observationPending = false
-  const pool = new ProxyPool({
+  const pool = makePool({
     dataDir: path.join(root, 'data'),
     usesHostEgress: (vmId) => vmId !== 'vm-remote' && vmId !== 'vm-codex',
     egressCheck: (p) => ({
@@ -482,7 +481,7 @@ test('a probe fault does not abort healthy exits or manufacture a failed observa
     b.server.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
-  const pool = new ProxyPool({
+  const pool = makePool({
     dataDir: dir,
     egressCheck: (p) => {
       if (p.port === a.port) throw new Error('internal probe failure')
@@ -504,7 +503,7 @@ test('a manual disable wins against an in-flight successful probe', async (t) =>
   const dir = tmpDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   let resumeCount = 0
-  const pool = new ProxyPool({
+  const pool = makePool({
     dataDir: dir,
     onEnableVm: () => {
       resumeCount += 1
@@ -528,8 +527,7 @@ test('TCP connect without a SOCKS5 reply is not healthy', async () => {
   const server = net.createServer((socket) => socket.destroy())
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const addr = server.address()
-  const pool = new ProxyPool({ dataDir: tmpDir() })
-  pool.stopScheduler()
+  const pool = makePool()
   try {
     pool.importLines(`${addr.address}:${addr.port}`)
     const row = pool.state.proxies[0]
@@ -549,8 +547,7 @@ test('silent TCP accept is not_socks5 instead of a healthy timeout', async () =>
   const server = net.createServer(() => {})
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const addr = server.address()
-  const pool = new ProxyPool({ dataDir: tmpDir() })
-  pool.stopScheduler()
+  const pool = makePool()
   pool.state.config.probe_timeout_ms = 200
   try {
     pool.importLines(`${addr.address}:${addr.port}`)
@@ -572,8 +569,7 @@ test('HTTP banner is not_socks5', async () => {
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const addr = server.address()
-  const pool = new ProxyPool({ dataDir: tmpDir() })
-  pool.stopScheduler()
+  const pool = makePool()
   try {
     pool.importLines(`${addr.address}:${addr.port}`)
     const result = await pool._probeSocks(pool.state.proxies[0])
@@ -596,8 +592,7 @@ test('a SOCKS reply with a wrong version byte or an unsupported method is not_so
     })
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
     const addr = server.address()
-    const pool = new ProxyPool({ dataDir: tmpDir() })
-    pool.stopScheduler()
+    const pool = makePool()
     pool.state.config.probe_timeout_ms = 300
     try {
       pool.importLines(`${addr.address}:${addr.port}`)
@@ -669,7 +664,7 @@ test('split SOCKS5 method reply still counts as healthy', async () => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const addr = server.address()
   const chunks = []
-  const pool = new ProxyPool({ dataDir: tmpDir() })
+  const pool = makePool()
   const connect = net.connect
   net.connect = (...args) => {
     const socket = connect.apply(net, args)
@@ -702,8 +697,7 @@ test('split SOCKS5 method reply still counts as healthy', async () => {
 })
 test('probeAll resurrects a probe-killed proxy', async () => {
   const socks = await listenSocks()
-  const pool = new ProxyPool({ dataDir: tmpDir() })
-  pool.stopScheduler()
+  const pool = makePool()
   try {
     pool.importLines(`${socks.host}:${socks.port}`)
     const p = pool.state.proxies[0]
@@ -740,8 +734,7 @@ test('ensureLocal adds a single local egress row', () => {
 
 test('local egress probe stays direct when kin-egress is down', async () => {
   const disabled = []
-  const pool = new ProxyPool({
-    dataDir: tmpDir(),
+  const pool = makePool({
     egressCheck: () => ({ ok: false, reason: 'local_network_missing' }),
     onDisableVm: (vmId) => disabled.push(vmId),
   })
@@ -762,8 +755,7 @@ test('local egress probe stays direct when kin-egress is down', async () => {
 test('the SVCB/HTTPS override lives on each proxy and the pool switch applies it in bulk', async (t) => {
   const dir = tmpDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const pool = new ProxyPool({ dataDir: dir })
-  pool.stopScheduler()
+  const pool = makePool({ dataDir: dir })
   pool.ensureLocal()
   pool.importLines('10.0.0.1:1080\n10.0.0.2:1080')
   const [a, b] = pool.snapshot().proxies.filter((p) => p.id !== 'px-local')
@@ -813,8 +805,7 @@ test('the SVCB/HTTPS override lives on each proxy and the pool switch applies it
   assert.equal(added.dns_disable_svcb_https, true)
 
   await pool.flush()
-  const reopened = new ProxyPool({ dataDir: dir })
-  reopened.stopScheduler()
+  const reopened = makePool({ dataDir: dir })
   assert.equal(reopened.getProxyByIdWithAuth(a.id).dns_disable_svcb_https, false)
   assert.equal(reopened.getProxyByIdWithAuth(b.id).dns_disable_svcb_https, true)
 })
@@ -822,15 +813,14 @@ test('the SVCB/HTTPS override lives on each proxy and the pool switch applies it
 test('the pool-level config switch reports which proxies it flipped', (t) => {
   const dir = tmpDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const pool = new ProxyPool({ dataDir: dir })
-  pool.stopScheduler()
+  const pool = makePool({ dataDir: dir })
   pool.importLines('10.0.0.1:1080\n10.0.0.2:1080')
   const ids = pool
     .snapshot()
     .proxies.map((p) => p.id)
     .sort()
 
-  const result = pool.updateConfig({ dns_disable_svcb_https: true })
+  const result = pool.updateConfig({ enabled: false, dns_disable_svcb_https: true })
   assert.equal(result.ok, true)
   assert.equal(result.config.dns_disable_svcb_https, true)
   assert.deepEqual([...result.dns_disable_svcb_https_changed].sort(), ids)

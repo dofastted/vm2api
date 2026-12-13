@@ -158,15 +158,35 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
 }))
 
 describe('settings Gemini entry & scheduling config pane', () => {
-  it('registers Gemini scheduling tab under 调度 while keeping Gemini 维护 under 运维', () => {
+  it('keeps every deep link in one scope and groups both Gemini pages under Google', () => {
     expect(settingsTabId('gemini-config')).toBe('gemini-config')
     expect(settingsTabId('gemini')).toBe('gemini')
-    const scheduling = SETTINGS_NAV_GROUPS.find((g) => g.label === '调度')
-    const ops = SETTINGS_NAV_GROUPS.find((g) => g.label === '运维')
-    expect(scheduling?.items.some((item) => item.id === 'gemini-config')).toBe(
-      true
+    expect(settingsTabId('unknown')).toBe('sticky')
+    const scopes = Object.fromEntries(
+      SETTINGS_NAV_GROUPS.map(({ label, items }) => [
+        label,
+        items.map(({ id }) => id),
+      ])
     )
-    expect(ops?.items.some((item) => item.id === 'gemini')).toBe(true)
+    expect(Object.keys(scopes)).toEqual([
+      '共享配置',
+      'Anthropic',
+      'Google',
+      'OpenAI',
+    ])
+    expect(scopes.Google).toEqual(
+      expect.arrayContaining(['gemini-config', 'gemini'])
+    )
+    expect(scopes.Anthropic).toEqual(
+      expect.arrayContaining(['protocol', 'quota', 'init'])
+    )
+    expect(scopes.OpenAI).toContain('openai')
+    expect(scopes.共享配置).toEqual(
+      expect.arrayContaining(['sticky', 'pool', 'request-size'])
+    )
+    expect(Object.values(scopes).flat().sort()).toEqual(
+      SETTINGS_TABS.map(([id]) => id).sort()
+    )
     expect(SETTINGS_TABS.find(([id]) => id === 'gemini-config')?.[1]).toBe(
       'Gemini'
     )

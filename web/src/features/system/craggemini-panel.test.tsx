@@ -2,7 +2,6 @@ import { Children, isValidElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { setSession } from '@/lib/session'
-import { systemPromptSaveBody } from './compat-patch'
 import { CragGeminiPanel } from './craggemini-panel'
 import {
   CRAGGEMINI_RULE_MAX_COUNT,
@@ -50,36 +49,19 @@ function elements(
 }
 
 describe('Google system prompt panel', () => {
-  it('saves the Google thoughtSignature toggle independently of inbound system mode', () => {
-    for (const enabled of [false, true]) {
-      const compat = {
-        craggemini_inbound_system_mode: 'strict_pure',
-        ...(enabled ? { craggemini_preserve_thought_signatures: true } : {}),
-      }
-      const onChange = vi.fn()
-      const toggle = elements(CragGeminiPanel({ compat, onChange })).find(
-        (element) => element.props.id === 'google-preserve-thought-signatures'
-      )
-      expect(toggle?.props.checked).toBe(enabled)
-      const change = toggle?.props.onCheckedChange as (next: boolean) => void
-      change(!enabled)
-      const next = onChange.mock.calls[0][0]
-      expect(next).toEqual({
-        ...compat,
-        craggemini_preserve_thought_signatures: !enabled,
+  it('omits the Google thoughtSignature toggle after moving it to Settings -> Thinking Signatures', () => {
+    const toggle = elements(
+      CragGeminiPanel({
+        compat: {
+          craggemini_inbound_system_mode: 'strict_pure',
+          craggemini_preserve_thought_signatures: true,
+        },
+        onChange: vi.fn(),
       })
-      const body = systemPromptSaveBody(
-        { compatibility: next },
-        { compatibility: compat }
-      )
-      expect(body.compatibility.craggemini_preserve_thought_signatures).toBe(
-        !enabled
-      )
-      expect(body.compatibility).not.toHaveProperty(
-        'craggemini_inbound_system_mode'
-      )
-      expect(body).not.toHaveProperty('gemini')
-    }
+    ).find(
+      (element) => element.props.id === 'google-preserve-thought-signatures'
+    )
+    expect(toggle).toBeUndefined()
   })
 
   it('defaults to official_full, renders clean Google copy with zero CRAG/Antigravity/agy jargon, and hides raw JSON by default', () => {

@@ -92,11 +92,11 @@ describe('max_tokens mode display', () => {
     expect(html).toContain('启用默认抬升与间隔补齐')
   })
 
-  it('renders signature repair as read-only status with link to pool settings', () => {
+  it('renders signature repair as read-only status with link to thinking-signatures settings', () => {
     const offHtml = renderHealthPane({ failover: { signature_repair: false } })
     expect(offHtml).toContain('当前：已关闭')
-    expect(offHtml).toContain('前往「账号池 → 重试与切号」调整')
-    expect(offHtml).toContain('href="/settings/pool"')
+    expect(offHtml).toContain('前往「设置 → 思考签名」调整')
+    expect(offHtml).toContain('href="/settings/thinking-signatures"')
     expect(offHtml).not.toContain('aria-label="签名修复"')
 
     const onHtml = renderHealthPane({ failover: { signature_repair: true } })

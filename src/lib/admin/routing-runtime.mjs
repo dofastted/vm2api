@@ -28,7 +28,7 @@ import {
   streamIdleTimeoutMs,
 } from '../core/config.mjs'
 
-import { accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
+import { TIER_KEYS, accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
 import { resolveSlotTier } from '../pool/slot-model-gate.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
@@ -1053,10 +1053,17 @@ export function createRoutingRuntime(ctx) {
         }
       }
     }
+    // A save that does not carry a tier field must not push that field to the slots:
+    // editing only `max_rpm` (or a patch with no `tiers` at all, as the usage-profile and
+    // dataplane saves send) would otherwise also overwrite every inherited `maxConcurrency`.
+    const includesTierField = (field) => TIER_KEYS.some((tier) => Object.hasOwn(body.tiers?.[tier] ?? {}, field))
+    const notApplied = { default: 0, pro: 0, max: 0, skipped: 0 }
     try {
       return {
-        concurrency: applyRoutingTierConcurrency(routingConfig.tiers),
-        rpm: applyRoutingTierRpm(routingConfig.tiers),
+        concurrency: includesTierField('max_concurrency')
+          ? applyRoutingTierConcurrency(routingConfig.tiers)
+          : notApplied,
+        rpm: includesTierField('max_rpm') ? applyRoutingTierRpm(routingConfig.tiers) : notApplied,
         session_slots: sessionSlotsApplied,
         openai_quota: hasCodexQuota
           ? applyRoutingOpenAIQuota(routingConfig.codex.quota)
