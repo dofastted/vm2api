@@ -231,7 +231,7 @@ import {
   vmOwnerId,
 } from './resource-owner.mjs'
 import { buildUserVmDirectory, parseUserVmPage } from './user-vm-directory.mjs'
-import { servePoolSeatStream } from './pool-seat-stream.mjs'
+import { createQuotaFeed, servePoolSeatStream } from './pool-seat-stream.mjs'
 import { logsToCsv, logsToJsonl, validateLoggingRoutingPatch } from './request-log.mjs'
 import {
   listVms,
@@ -1358,6 +1358,29 @@ export function createPanelHandler(ctx) {
   const routingConfigPath = ctx.routingConfigPath
   const stickyRouter = ctx.stickyRouter
   const accountQuota = ctx.accountQuota
+  const quotaFeed = createQuotaFeed(() => getCacheRuntime()?.dashboard?.invalidateNamespace('panel-vms'))
+  // `onWindowUpdate` is a single-slot callback assignment, not an event subscription: the last
+  // `createPanelHandler` to run wins. Production builds exactly one handler (`src/server.mjs`),
+  // so this stays a 1:1 binding; tests that build several handlers share one store and therefore
+  // only ever feed the newest handler's `quotaFeed`. Turn these into `on(...)` subscriptions before
+  // any second production handler is introduced, or the earlier one goes silently deaf.
+  if (accountQuota) {
+    accountQuota.onWindowUpdate = (acc) => {
+      const id = acc?.vm_id
+      if (!id) return
+      quotaFeed.update(id, () => {
+        const vm = getVm(cfg.paths.project, id)
+        if (!vm || isCodexVm(vm)) return null
+        const current = panel.findAccount(accountQuota, vm)
+        const uuid = vm.account_uuid || vm.claude?.account_uuid
+        if (!current || (uuid && uuid !== current.account_id)) return null
+        return { quota: panel.quotaFromAccount(current, accountQuota.config) }
+      })
+    }
+  }
+  if (ctx.codexRuntimeStore) {
+    ctx.codexRuntimeStore.onWindowUpdate = (id, read) => quotaFeed.update(id, read)
+  }
   const proxyPool = ctx.proxyPool
   const apiKeyStore = ctx.apiKeyStore
   const apiEndpointStore = ctx.apiEndpointStore
@@ -5382,7 +5405,7 @@ export function createPanelHandler(ctx) {
           ident.role === 'admin' ? String(url.searchParams.get('supplier_id') || '').trim() || null : null
         const bypass = url.searchParams.get('refresh') === '1'
         const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
-          'panel',
+          'panel-vms',
           {
             ep: 'vms',
             scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
@@ -5442,6 +5465,7 @@ export function createPanelHandler(ctx) {
         return servePoolSeatStream({
           req,
           res,
+          quotaFeed,
           hubKey: ctx,
           getScheduler: () => ctx.poolScheduler,
           getSchedulerRuntime: resolveSchedulerRuntime,

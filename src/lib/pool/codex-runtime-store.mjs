@@ -466,6 +466,9 @@ export class CodexRuntimeStore {
     if (!norm) return null
     const decoded = decodeCodexRuntimeRow(norm)
     this._l1.set(id, decoded)
+    if (this.onWindowUpdate && decoded.extra && Object.keys(decoded.extra).length) {
+      this.onWindowUpdate(id, () => buildCodexUsageView(extraToCodexSnapshot(decoded.extra)))
+    }
 
     const isCritical = Boolean(critical || this._isCriticalTransition(prev, decoded, now))
     if (mirrorRedis) this._mirrorRedisAsync(id, decoded)

@@ -2350,6 +2350,7 @@ const integrationTokenStore = new IntegrationTokenStore()
 const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
+  codexRuntimeStore,
   getDb,
   getSchedulerRuntime: () => schedulerRuntime,
   get schedulerRuntime() {
