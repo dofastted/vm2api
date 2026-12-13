@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.188 — 2026-12-13 · 身份识别边界对齐：中转 Claude Code 允许缺省 cch（#4084）、识别 Claude CLI 2.1.346 零工具会话命名（#4086）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.187` 之后至 `origin/dev`（`6dd4ffd10`）合入的身份识别功能域 2 个 PR（#4084、#4086）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json` 与配置项，按常规流程升级即可。
+
+- **中转官方 Claude Code 允许缺省 `cch`，对齐 Node 与 Rust 校验口径**（#4084，dofastted，修 #4072）：
+  - 改前：同时开启 `claude_code_only` 与 `detect_proxied_official_cc` 时，Rust 侧对经中转的 Claude Code `>= 2.1.296` 额外强制要求 `cch`，缺省时即使 `fp3` 已验证仍被拒绝。
+  - 改后：移除 Tier 3a 重复的 `cch` 必选检查与仅用于该检查的版本比较函数；按 Node 口径统一，缺省 `cch` 与有效 `cch` 均判为 `official_proxied`，传入原始字节时零值与不匹配仍分别拒绝为 `cch_zero` 与 `cch_mismatch`。计费头解析、`fp3`、入口、身份与工具校验及直连路径保持不变。
+- **识别 Claude CLI 2.1.346 零工具会话命名请求**（#4086，dofastted，修 #4041）：
+  - 改前：Claude CLI 2.1.346 的零工具会话命名请求在仅允许 Claude Code 模式下触发 `missing_standard_tools`，中转路径将命名提示块误判为 `foreign_system_block`。
+  - 改后：Node 与 Rust 双端仅为 `billing` + 官方身份 + 命名提示三块且零工具的请求新增识别（匹配完整 `2-4 words` 开头与 JSON `name` 结尾，限制 512 字节并排除 NUL）；直连无论是否携带 code beta 均归为 `official_auxiliary`，中转仍按 Tier 3a 校验并返回 `official_proxied`。旧标题及独立锚点、其余工具门槛、UA、克隆、会话与计费校验保持不变。
+- **验证与未验证项**：PR #4084（合入提交 `6af8bcada`）与 PR #4086（合入 `origin/dev` 冲突解决后提交 `6dd4ffd10`，CI run `49076187600` 含 `rust` / `backend` / `ci` 全绿，本地定向单测 `test/unit/strict-official-cc-verifier.test.mjs` 229/229 通过）均通过 Node/Rust 双端测试、手破反例与 CI 门禁。**未验证**：未使用生产原始报文或在生产机 `ph24` 实槽上做线上回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
+
 ## 2.0.187 — 2026-12-13 · Rust 调度器重构与队列容错、Codex 0.177.3 / `kin-codex-kernel` v0.5.9、CRAG 并行安装与探针优化、Gemini 并发与工具回填修复、风控/身份/思考签名/出口巡检与工程契约门禁汇总发布
 
 本版按 `dev → main` 正式合流发版，打包 `v2.0.186` 之后至 `origin/dev`（`c8499c6c1`）已验收合入的全部 24 个 PR 以及 Rust 调度器 R1–R9 重构提交（`2e1b1867c`），并保留已回流 `dev` 的 `v2.0.184`–`v2.0.186` 紧急修复。**升级后需要做的事**：无新增 PostgreSQL 迁移；`deploy/payload.json` 将通用载荷 `release` 升级为 `payload-2026.12.12-codex-kernel-0.5.9`（`bin/kin-codex-kernel` 更新为 v0.5.9，`crag_release` 维持 `payload-2026.12.12-crag-6.0.22`），升级控制面后按需更新 Codex / CRAG 槽位内核。
