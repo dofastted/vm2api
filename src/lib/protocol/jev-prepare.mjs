@@ -241,47 +241,6 @@ export function stripClientUserScaffolding(text) {
   return out === src ? src : out.replace(/\n{3,}/g, '\n\n').trim()
 }
 
-export const COMPACTION_SUMMARY_MAX = 3000
-const COMPACTION_OPENER_RE = /This session is being continued from a previous conversation that ran out of context\./i
-const CONTINUATION_EXPLICIT_RE =
-  /^(?:please\s+)?(?:continue|carry on|go on|do it|proceed|继续|接着|照做|按上面继续|按刚才的来|按照上面的(?:做|执行)?)[.!。！\s]*$/i
-const REFERENTIAL_ASK_RE =
-  /(?:继续|接着|照做|按照上(?:面|文)|接着上(?:面|文)|把上(?:面|文)|刚才说?的|上面那个|上一个|第[一二三四五六七八九十0-9]+[步个条项]|之前(?:的|那个)?(?:命令|请求|要求|操作))/i
-
-export function isCompactionSummaryContent(content) {
-  if (typeof content === 'string') return COMPACTION_OPENER_RE.test(content)
-  if (Array.isArray(content)) return content.some((item) => isCompactionSummaryContent(item))
-  if (!content || typeof content !== 'object') return false
-  if (typeof content.text === 'string' && COMPACTION_OPENER_RE.test(content.text)) return true
-  if (typeof content.content === 'string' && COMPACTION_OPENER_RE.test(content.content)) return true
-  if (Array.isArray(content.content)) return isCompactionSummaryContent(content.content)
-  return false
-}
-
-export function askPointsBackToPrior(text) {
-  const trimmed = String(text || '').trim()
-  if (!trimmed) return false
-  return CONTINUATION_EXPLICIT_RE.test(trimmed) || REFERENTIAL_ASK_RE.test(trimmed)
-}
-
-export function clipCompactionSummary(text, maxChars = COMPACTION_SUMMARY_MAX) {
-  const src = String(text || '')
-  if (src.length <= maxChars) return src
-  const marker = '\n[…compaction summary omitted…]\n'
-  const half = Math.max(0, Math.floor((maxChars - marker.length) / 2))
-  let headEnd = half
-  if (headEnd > 0) {
-    const prev = src.charCodeAt(headEnd - 1)
-    if (prev >= 0xd800 && prev <= 0xdbff) headEnd -= 1
-  }
-  let tailStart = src.length - half
-  if (tailStart < src.length) {
-    const cur = src.charCodeAt(tailStart)
-    if (cur >= 0xdc00 && cur <= 0xdfff) tailStart += 1
-  }
-  return `${src.slice(0, headEnd)}${marker}${src.slice(tailStart)}`
-}
-
 function isB64Byte(code) {
   return (
     (code >= 65 && code <= 90) ||

@@ -18,9 +18,6 @@ import { historyPrefixIntact, refusalUserDocument, refusalUserDocumentCache } fr
 import { isNegatedExtraction, normalizeText } from '../core/distill-detect.mjs'
 import { hasAccessPresence } from '../oauth/oauth-credentials.mjs'
 import {
-  askPointsBackToPrior,
-  clipCompactionSummary,
-  isCompactionSummaryContent,
   prepareInterceptText,
   stripClientUserScaffolding,
   stripEnvironmentSection,
@@ -2132,18 +2129,9 @@ function buildJevModelParts(
   const seen = new Set(sessionCache?.modelSeen || [])
   const intact = Boolean(sessionCache?.modelParts?.length && historyPrefixIntact(effectiveBody, sessionCache, ctx))
   const parts = intact ? [...sessionCache.modelParts] : []
-  const compactionFlags =
-    intact &&
-    Array.isArray(sessionCache?.modelCompactionFlags) &&
-    sessionCache.modelCompactionFlags.length === parts.length
-      ? [...sessionCache.modelCompactionFlags]
-      : parts.map(() => false)
   const messageStart = intact ? sessionCache.messageIds.length : 0
-  if (!parts.length) {
-    seen.clear()
-    compactionFlags.length = 0
-  }
-  const push = (source, text, isCompaction = false) => {
+  if (!parts.length) seen.clear()
+  const push = (source, text) => {
     const norm = normalize(text)
     // Deduplicate repeated copies from inbound/body, but keep each message/input
     // position distinct so repeated user turns remain separate evidence.
@@ -2151,22 +2139,15 @@ function buildJevModelParts(
     if (!norm || seen.has(key)) return
     seen.add(key)
     parts.push(`[${source}]\n${norm}`)
-    compactionFlags.push(Boolean(isCompaction))
   }
   for (const src of [effectiveInbound, effectiveBody]) {
-    if (typeof src?.prompt === 'string') {
-      push('user input 1', clean(src.prompt), shouldStrip && isCompactionSummaryContent(src.prompt))
-    }
+    if (typeof src?.prompt === 'string') push('user input 1', clean(src.prompt))
     const messages = Array.isArray(src?.messages) ? src.messages : []
     messages.slice(messageStart).forEach((message, offset) => {
       const index = messageStart + offset
       const role = String(message?.role || 'unknown').toLowerCase()
       if (role === 'user') {
-        push(
-          `user message ${index + 1}`,
-          jevModelContentText(message?.content, contentOpts),
-          shouldStrip && isCompactionSummaryContent(message?.content),
-        )
+        push(`user message ${index + 1}`, jevModelContentText(message?.content, contentOpts))
         return
       }
       if ((role === 'assistant' || role === 'model') && index === messages.length - 1) {
@@ -2177,18 +2158,13 @@ function buildJevModelParts(
     const input = typeof src?.input === 'string' ? [src.input] : Array.isArray(src?.input) ? src.input : []
     input.forEach((item, index) => {
       if (typeof item === 'string') {
-        push(`user input ${index + 1}`, clean(item), shouldStrip && isCompactionSummaryContent(item))
+        push(`user input ${index + 1}`, clean(item))
         return
       }
       if (item?.type && !['message', 'input_text', 'input_file', 'file', 'document'].includes(item.type)) return
       const role = String(item?.role || 'user').toLowerCase()
       if (role !== 'user' && role !== '') return
-      const itemContent = item?.content ?? item
-      push(
-        `user input ${index + 1}`,
-        jevModelContentText(itemContent, contentOpts),
-        shouldStrip && isCompactionSummaryContent(itemContent),
-      )
+      push(`user input ${index + 1}`, jevModelContentText(item?.content ?? item, contentOpts))
     })
     const geminiExtracted = extractGeminiContents(src)
     geminiExtracted.userTexts.forEach((text, index) => {
@@ -2202,21 +2178,10 @@ function buildJevModelParts(
       push(`search query ${index + 1}`, clean(text))
     })
   }
-  if (!parts.length) return { parts, displayParts: parts, compactionFlags, seen: [...seen], text: '' }
+  if (!parts.length) return { parts, seen: [...seen], text: '' }
   const current = parts[parts.length - 1]
-  const currentBody = current.replace(/^\[[^\]]+\]\n/, '')
-  const pointsBack = askPointsBackToPrior(currentBody)
-  const displayParts =
-    parts.length > 1 && shouldStrip && !pointsBack
-      ? parts.map((part, idx) => {
-          if (idx === parts.length - 1 || !compactionFlags[idx]) return part
-          const nl = part.indexOf('\n')
-          if (nl < 0) return part
-          return `${part.slice(0, nl + 1)}${clipCompactionSummary(part.slice(nl + 1))}`
-        })
-      : parts
-  const text = displayParts.length === 1 ? current : `${displayParts.join('\n')}\n[current ask]\n${current}`
-  return { parts, displayParts, compactionFlags, seen: [...seen], text }
+  const text = parts.length === 1 ? current : `${parts.join('\n')}\n[current ask]\n${current}`
+  return { parts, seen: [...seen], text }
 }
 
 export function jevModelDocument(inbound, body = inbound, options = {}) {
@@ -2325,10 +2290,9 @@ export function jevPrescreenDocument(inbound, body = inbound, options = {}) {
     }
   }
   const rawSys = sysList.join('\n')
-  const rawTranscript = buildJevModelParts(inbound, body, {
-    ...options,
-    normalize: normalizePrescreenText,
-  }).displayParts.join('\n')
+  const rawTranscript = buildJevModelParts(inbound, body, { ...options, normalize: normalizePrescreenText }).parts.join(
+    '\n',
+  )
   if (!rawSys && !rawTranscript) return ''
 
   const availLines = PRESCREEN_MAX_LINES - 4
@@ -2375,7 +2339,6 @@ export function jevInterceptSessionCache(inbound, body = inbound, { ctx = null, 
     seen: user.seen,
     modelParts: model.parts,
     modelSeen: model.seen,
-    modelCompactionFlags: model.compactionFlags,
   }
 }
 
