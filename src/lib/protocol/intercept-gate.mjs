@@ -21,6 +21,7 @@ import {
   GEMINI_429_SESSION_BLOCK_MS,
   GEMINI_429_SESSION_REASON,
   GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+  geminiResourceExhausted429Flavour,
   isGemini429Reason,
   isGeminiResourceExhausted429,
   isGeminiUpstream429,
@@ -737,6 +738,31 @@ export function mergeLogErrorDetails(logBag, patch) {
   logBag.error_details = { ...(logBag.error_details || {}), ...patch }
 }
 
+const GEMINI_429_UPSTREAM_MESSAGE_MAX = 300
+
+/**
+ * Log-only breakdown of a Gemini `RESOURCE_EXHAUSTED` 429 (#4054).
+ *
+ * `error_code` stays `refusal_guard` and the ban is unchanged; these fields exist so a quota
+ * run-out and an upstream content/abuse rejection — identical wording, identical status — can be
+ * told apart in `usage_logs` without reading `refusal_device_blocks`.
+ */
+export function gemini429FlavourDetails(result) {
+  const flavour = geminiResourceExhausted429Flavour(result)
+  if (!flavour) return {}
+  const body = result?.body && typeof result.body === 'object' ? result.body : null
+  const error = body?.error && typeof body.error === 'object' ? body.error : null
+  const status = error?.status ?? body?.status
+  const message = error?.message ?? body?.message ?? result?.upstreamError?.message
+  return {
+    gemini_429_kind: flavour,
+    ...(typeof status === 'string' && status.trim() ? { gemini_429_upstream_status_text: status.trim() } : {}),
+    ...(typeof message === 'string' && message.trim()
+      ? { gemini_429_upstream_message: message.trim().slice(0, GEMINI_429_UPSTREAM_MESSAGE_MAX) }
+      : {}),
+  }
+}
+
 export function recordUpstream400SessionBlock({
   inbound,
   body = inbound,
@@ -1026,6 +1052,9 @@ export function recordGeminiUpstream429Risk({
     gemini_429_session_blocked: sessionBlocked,
     gemini_429_scope: 'gemini',
     upstream_status: 429,
+    // #4054: a quota run-out and an upstream content rejection both arrive as
+    // `RESOURCE_EXHAUSTED` with the same ban; only the log can tell them apart.
+    ...gemini429FlavourDetails(result),
     ...(ban?.expires_at ? { expires_at: ban.expires_at } : {}),
     ...(logBag?._jevPassed ? { gate_miss: true } : {}),
     ...jevScoreDetails(logBag?._jevPassScores),
