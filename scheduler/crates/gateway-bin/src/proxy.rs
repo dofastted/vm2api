@@ -470,8 +470,10 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     }
 
     // 3b. Restore-in-progress 429 guard (`src/server.mjs:2669` `backupService.isRestoring`)
+    let is_agent_sessions = is_agent_sessions_request(&method, req.uri());
     if state.restoring.load(Ordering::Acquire)
-        && (path.starts_with("/v1/")
+        && (is_agent_sessions
+            || path.starts_with("/v1/")
             || path.starts_with("/v1beta/")
             || path == "/messages"
             || path == "/chat/completions"
@@ -619,7 +621,8 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
 
     // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
     //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
-    if method == Method::POST && (path == "/v1/agent/sessions" || path == "/agent/sessions") {
+    //     Uses WHATWG URL path normalization matching Node so dot-segments cannot bypass Rust.
+    if is_agent_sessions {
         if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
             return handle_agent_sessions_http(&state, req, inflight).await;
         }
@@ -3043,11 +3046,12 @@ async fn handle_agent_sessions_http_inner(
                 parent_pub,
             ))
         });
-    let max_attempts = dp
-        .failover
-        .config()
+    let eff_failover_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let max_attempts = eff_failover_cfg
         .max_account_switches
         .saturating_add(1)
+        .min(eff_failover_cfg.max_total_attempts.max(1))
+        .min(eff_failover_cfg.effective_account_cap())
         .clamp(1, 16);
     let client_ip = extract_client_ip(&parts.headers).map(|s| s.to_string());
     let user_agent = parts
@@ -3431,10 +3435,28 @@ async fn handle_agent_sessions_http_inner(
             max_request_bytes: body_limit,
         };
 
-        match dp.agent_sessions.dispatch(&vm, dispatch_req).await {
+        match dp
+            .agent_sessions
+            .dispatch_classified(&vm, dispatch_req)
+            .await
+        {
             Ok(AgentSessionDispatchResult::Json(non_stream)) => {
                 let fail_status = non_stream.status;
-                let retryable_err = matches!(fail_status, 401 | 402 | 403 | 429 | 500..=599);
+                let err_code_opt = non_stream
+                    .body
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                // Only responses carrying an explicit `x-crag-execution-phase: pre_execution`
+                // kernel header AND a strict pre-execution error envelope on retryable statuses may
+                // fail over across slots (or map 429/529 to 503 `pool_capacity_exhausted`);
+                // generic non-2xx errors without that marker, responses carrying terminal usage,
+                // execution artifacts, non-JSON bodies, `license_*` denials, or 500/502/504 must
+                // never be replayed.
+                let retryable_err = non_stream.pre_execution_rejection
+                    && non_stream.terminal_usage.is_none()
+                    && matches!(fail_status, 401 | 402 | 403 | 429 | 503 | 529);
                 if retryable_err && attempt_idx < max_attempts {
                     let retry_after = non_stream
                         .headers
@@ -3449,13 +3471,7 @@ async fn handle_agent_sessions_http_inner(
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("Agent session upstream error")
                         .to_owned();
-                    let err_code = non_stream
-                        .body
-                        .get("error")
-                        .and_then(|e| e.get("code"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("agent_session_error")
-                        .to_owned();
+                    let err_code = err_code_opt.unwrap_or_else(|| "agent_session_error".to_owned());
                     pending_switch_fail = Some((
                         FailureReport {
                             http_status: fail_status,
@@ -3500,22 +3516,35 @@ async fn handle_agent_sessions_http_inner(
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<u64>().ok())
                         .filter(|&n| n > 0);
-                    let _ = guard.release_failure(
-                        ReleaseOutcome::Error,
-                        FailureReport {
-                            http_status: non_stream.status,
-                            error_class: agent_error_class_for_status(non_stream.status),
-                            error_signature: Some("agent_session_error".to_owned()),
-                            error_message: None,
-                            retry_after_sec: retry_after,
-                            quota_headers: None,
-                            cooldown_scope: None,
-                            exit_id: vm_exit_id.clone(),
-                            ..Default::default()
-                        },
-                        Some(ttft_ms),
-                    );
-                    if matches!(non_stream.status, 429 | 529) {
+                    if let Some(lic_code) =
+                        gateway_upstream::extract_crag_license_code(&non_stream.body)
+                    {
+                        let _ = guard.release_aborted(Some(lic_code.to_string()));
+                    } else {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: non_stream.status,
+                                error_class: agent_error_class_for_status(non_stream.status),
+                                error_signature: Some(
+                                    err_code_opt
+                                        .clone()
+                                        .unwrap_or_else(|| "agent_session_error".to_owned()),
+                                ),
+                                error_message: None,
+                                retry_after_sec: retry_after,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                exit_id: vm_exit_id.clone(),
+                                ..Default::default()
+                            },
+                            Some(ttft_ms),
+                        );
+                    }
+                    if non_stream.pre_execution_rejection
+                        && non_stream.terminal_usage.is_none()
+                        && matches!(non_stream.status, 429 | 529)
+                    {
                         billing_ctx
                             .record_outcome(
                                 503,
@@ -3622,10 +3651,9 @@ async fn handle_agent_sessions_http_inner(
                     message,
                 }) = &first_event
                 {
-                    if matches!(*err_status, 401 | 402 | 403 | 429 | 500..=599)
-                        && attempt_idx < max_attempts
-                    {
-                        pending_switch_fail = Some((
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
                             FailureReport {
                                 http_status: *err_status,
                                 error_class: agent_error_class_for_status(*err_status),
@@ -3638,37 +3666,9 @@ async fn handle_agent_sessions_http_inner(
                                 ..Default::default()
                             },
                             None,
-                            code.clone(),
-                            message.clone(),
-                        ));
-                        record_failed_agent_node(
-                            &sel_node_key,
-                            *err_status,
-                            queue_recovered,
-                            &node_attempt_counts,
-                            &mut hard_exclude_nodes,
-                            &mut transient_tried_nodes,
                         );
-                        continue;
                     }
                     if matches!(*err_status, 429 | 529) {
-                        if let Some(guard) = active_lease.take() {
-                            let _ = guard.release_failure(
-                                ReleaseOutcome::Error,
-                                FailureReport {
-                                    http_status: *err_status,
-                                    error_class: agent_error_class_for_status(*err_status),
-                                    error_signature: Some(code.to_string()),
-                                    error_message: Some(message.clone()),
-                                    retry_after_sec: None,
-                                    quota_headers: None,
-                                    cooldown_scope: None,
-                                    exit_id: vm_exit_id.clone(),
-                                    ..Default::default()
-                                },
-                                None,
-                            );
-                        }
                         billing_ctx
                             .record_outcome(
                                 503,
@@ -3680,6 +3680,32 @@ async fn handle_agent_sessions_http_inner(
                             .await;
                         return agent_capacity_503(None);
                     }
+                    let canonical = CanonicalStreamError {
+                        code: code.clone(),
+                        message: message.clone(),
+                        status: *err_status,
+                        retryable: matches!(*err_status, 408 | 429 | 500..=599),
+                        is_context_length_exceeded: false,
+                    };
+                    let rendered = write_error_as(proto, &canonical);
+                    let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                        DebugResponseCapture::from_bytes(
+                            rendered.status.as_u16(),
+                            &rendered.headers,
+                            &rendered.body,
+                            billing_ctx.log_cfg.max_debug_body_chars,
+                        )
+                    });
+                    billing_ctx
+                        .record_outcome(
+                            *err_status,
+                            None,
+                            Some(code.as_str()),
+                            Some(message.as_str()),
+                            resp_cap,
+                        )
+                        .await;
+                    return rendered_to_axum_response(rendered);
                 }
                 if matches!(status, 429 | 529) {
                     let retry_after = stream_resp
@@ -3919,58 +3945,9 @@ async fn handle_agent_sessions_http_inner(
                     .body(Body::from_stream(body_stream))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
-            Err(GatewayError::Blocked {
-                http_status,
-                code,
-                message,
-            }) => {
-                if let Some(guard) = active_lease.take() {
-                    let _ = guard.release_failure(
-                        ReleaseOutcome::Error,
-                        FailureReport {
-                            http_status,
-                            error_class: ErrorClass::Client4xx,
-                            error_signature: Some(code.to_string()),
-                            error_message: Some(message.clone()),
-                            retry_after_sec: None,
-                            quota_headers: None,
-                            cooldown_scope: None,
-                            exit_id: vm_exit_id.clone(),
-                            ..Default::default()
-                        },
-                        None,
-                    );
-                }
-                let canonical = CanonicalStreamError {
-                    code: code.clone(),
-                    message: message.clone(),
-                    status: http_status,
-                    retryable: false,
-                    is_context_length_exceeded: false,
-                };
-                let rendered = write_error_as(proto, &canonical);
-                let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
-                    DebugResponseCapture::from_bytes(
-                        rendered.status.as_u16(),
-                        &rendered.headers,
-                        &rendered.body,
-                        billing_ctx.log_cfg.max_debug_body_chars,
-                    )
-                });
-                billing_ctx
-                    .record_outcome(
-                        http_status,
-                        None,
-                        Some(code.as_str()),
-                        Some(message.as_str()),
-                        resp_cap,
-                    )
-                    .await;
-                return rendered_to_axum_response(rendered);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if attempt_idx < max_attempts {
+            Err(dispatch_err) => {
+                if dispatch_err.pre_send_slot_failure && attempt_idx < max_attempts {
+                    let msg = dispatch_err.error.to_string();
                     pending_switch_fail = Some((
                         FailureReport {
                             http_status: 502,
@@ -3997,50 +3974,120 @@ async fn handle_agent_sessions_http_inner(
                     );
                     continue;
                 }
-                if let Some(guard) = active_lease.take() {
-                    let _ = guard.release_failure(
-                        ReleaseOutcome::Error,
-                        FailureReport {
-                            http_status: 502,
-                            error_class: ErrorClass::Transport,
-                            error_signature: Some("agent_session_dispatch_failed".to_owned()),
-                            error_message: Some(msg.clone()),
-                            retry_after_sec: None,
-                            quota_headers: None,
-                            cooldown_scope: None,
-                            exit_id: vm_exit_id,
-                            ..Default::default()
-                        },
-                        None,
-                    );
+                match dispatch_err.error {
+                    GatewayError::Blocked {
+                        http_status,
+                        code,
+                        message,
+                    } => {
+                        let is_non_slot_blocked = code.starts_with("license_")
+                            || code == "body_too_large"
+                            || http_status < 500;
+                        if let Some(guard) = active_lease.take() {
+                            if is_non_slot_blocked {
+                                // Local validation (e.g. 413 body_too_large) and license/client 4xx
+                                // must never penalize or cool down slot health.
+                                let _ = guard.release_aborted(Some(code.to_string()));
+                            } else {
+                                let blocked_error_class = if http_status == 504 {
+                                    ErrorClass::Timeout
+                                } else {
+                                    ErrorClass::Server5xx
+                                };
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status,
+                                        error_class: blocked_error_class,
+                                        error_signature: Some(code.to_string()),
+                                        error_message: Some(message.clone()),
+                                        retry_after_sec: None,
+                                        quota_headers: None,
+                                        cooldown_scope: None,
+                                        exit_id: vm_exit_id.clone(),
+                                        ..Default::default()
+                                    },
+                                    None,
+                                );
+                            }
+                        }
+                        let canonical = CanonicalStreamError {
+                            code: code.clone(),
+                            message: message.clone(),
+                            status: http_status,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        let rendered = write_error_as(proto, &canonical);
+                        let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                            DebugResponseCapture::from_bytes(
+                                rendered.status.as_u16(),
+                                &rendered.headers,
+                                &rendered.body,
+                                billing_ctx.log_cfg.max_debug_body_chars,
+                            )
+                        });
+                        billing_ctx
+                            .record_outcome(
+                                http_status,
+                                None,
+                                Some(code.as_str()),
+                                Some(message.as_str()),
+                                resp_cap,
+                            )
+                            .await;
+                        return rendered_to_axum_response(rendered);
+                    }
+                    e => {
+                        let msg = e.to_string();
+                        if let Some(guard) = active_lease.take() {
+                            let _ = guard.release_failure(
+                                ReleaseOutcome::Error,
+                                FailureReport {
+                                    http_status: 502,
+                                    error_class: ErrorClass::Transport,
+                                    error_signature: Some(
+                                        "agent_session_dispatch_failed".to_owned(),
+                                    ),
+                                    error_message: Some(msg.clone()),
+                                    retry_after_sec: None,
+                                    quota_headers: None,
+                                    cooldown_scope: None,
+                                    exit_id: vm_exit_id,
+                                    ..Default::default()
+                                },
+                                None,
+                            );
+                        }
+                        let canonical = CanonicalStreamError {
+                            code: CompactString::const_new("upstream_error"),
+                            message: msg.clone(),
+                            status: 502,
+                            retryable: true,
+                            is_context_length_exceeded: false,
+                        };
+                        let rendered = write_error_as(proto, &canonical);
+                        let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                            DebugResponseCapture::from_bytes(
+                                rendered.status.as_u16(),
+                                &rendered.headers,
+                                &rendered.body,
+                                billing_ctx.log_cfg.max_debug_body_chars,
+                            )
+                        });
+                        billing_ctx
+                            .record_outcome(
+                                502,
+                                None,
+                                Some("upstream_error"),
+                                Some(msg.as_str()),
+                                resp_cap,
+                            )
+                            .await;
+                        warn!(error = %msg, "agent session dispatch error");
+                        return rendered_to_axum_response(rendered);
+                    }
                 }
-                let canonical = CanonicalStreamError {
-                    code: CompactString::const_new("upstream_error"),
-                    message: msg.clone(),
-                    status: 502,
-                    retryable: true,
-                    is_context_length_exceeded: false,
-                };
-                let rendered = write_error_as(proto, &canonical);
-                let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
-                    DebugResponseCapture::from_bytes(
-                        rendered.status.as_u16(),
-                        &rendered.headers,
-                        &rendered.body,
-                        billing_ctx.log_cfg.max_debug_body_chars,
-                    )
-                });
-                billing_ctx
-                    .record_outcome(
-                        502,
-                        None,
-                        Some("upstream_error"),
-                        Some(msg.as_str()),
-                        resp_cap,
-                    )
-                    .await;
-                warn!(error = %msg, "agent session dispatch error");
-                return rendered_to_axum_response(rendered);
             }
         }
     }
@@ -4823,5 +4870,65 @@ fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: boo
     }
     if !preserve_upgrade {
         headers.remove(header::UPGRADE);
+    }
+}
+
+pub(crate) fn is_agent_sessions_request(method: &Method, uri: &http::Uri) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let raw_target = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    let normalized_path = reqwest::Url::parse("http://127.0.0.1")
+        .ok()
+        .and_then(|base| base.join(raw_target).ok())
+        .map(|u| u.path().to_owned());
+    matches!(
+        normalized_path.as_deref().unwrap_or_else(|| uri.path()),
+        "/v1/agent/sessions" | "/agent/sessions"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_agent_sessions_request_normalizes_dot_segments_and_rejects_non_canonical_shapes() {
+        for raw in [
+            "/v1/agent/sessions",
+            "/agent/sessions",
+            "/v1/agent/sessions?foo=bar",
+            "/v1/./agent/sessions",
+            "/v1/foo/../agent/sessions",
+            "/%2e/agent/sessions",
+            "/a/%2e%2e/agent/sessions",
+            "/%2e/v1/./foo/../agent/sessions?x=1",
+        ] {
+            let uri: http::Uri = raw.parse().unwrap();
+            assert!(
+                is_agent_sessions_request(&Method::POST, &uri),
+                "expected {raw} to match Agent Sessions"
+            );
+            assert!(
+                !is_agent_sessions_request(&Method::GET, &uri),
+                "expected GET {raw} not to match"
+            );
+        }
+        for raw in [
+            "/v1/agent/sessions/",
+            "/agent/sessions/",
+            "/v1/Agent/Sessions",
+            "/v1/agent/sessions/extra",
+            "/v1/messages",
+        ] {
+            let uri: http::Uri = raw.parse().unwrap();
+            assert!(
+                !is_agent_sessions_request(&Method::POST, &uri),
+                "expected {raw} NOT to match Agent Sessions"
+            );
+        }
     }
 }
