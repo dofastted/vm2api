@@ -192,6 +192,7 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
           const cur = e && e.type === 'str' ? e.value : '0'
           if (String(cur) !== String(args[i + 1])) return 0
         }
+        if (script.includes("'NX'") && getEntry(keys[0])) return 0
         await this.set(keys[0], args[0], 'PX', Number(args[1]))
         return 1
       }

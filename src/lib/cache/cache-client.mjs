@@ -75,6 +75,19 @@ redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
 return 1
 `
 
+const SET_IF_GEN_NX_LUA = `
+for i = 2, #KEYS do
+  local cur = redis.call('GET', KEYS[i]) or '0'
+  if cur ~= ARGV[i + 1] then
+    return 0
+  end
+end
+if redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX') then
+  return 1
+end
+return 0
+`
+
 /** Deterministic JSON serialization with recursively sorted object keys. */
 export function stableStringify(value) {
   if (value === null || value === undefined) return 'null'
@@ -1755,10 +1768,11 @@ export class MultiTierCacheClient {
             // Active self-heal on corrupted JSON in Redis (conditional on current value & no newer write)
             this.l2Errors += 1
             const canHeal = !this._activeSetOwners.has(key) && this._isL1KeyWriteUnchanged(key, writeSeqSnap)
+            let healDeleted = false
             if (canHeal) {
-              await this._deleteRedisIfValueEq(rKey, raw)
+              healDeleted = await this._deleteRedisIfValueEq(rKey, raw)
             }
-            return missDetail(!canHeal)
+            return missDetail(!canHeal || !healDeleted)
           }
           this.l2Hits += 1
           const cap = Math.max(500, Number(maxL1TtlMs) || Math.min(this.cacheConfig.defaultTtlMs, 30_000))
@@ -1801,6 +1815,8 @@ export class MultiTierCacheClient {
       expectedGen = null,
       expectedVersion = null,
       expectedInvalidationEpoch = null,
+      expectedWriteSeq = null,
+      onlyIfAbsent = false,
     } = {},
   ) {
     if (!this.enabled) return false
@@ -1809,9 +1825,17 @@ export class MultiTierCacheClient {
       l1TtlMs != null
         ? Math.min(effectiveTtl > 0 ? effectiveTtl : Infinity, this._applyJitter(l1TtlMs, 0, jitter))
         : effectiveTtl
-    const isGuarded = expectedVersion != null || expectedGen != null || expectedInvalidationEpoch != null
+    const isGuarded =
+      expectedVersion != null ||
+      expectedGen != null ||
+      expectedInvalidationEpoch != null ||
+      expectedWriteSeq != null ||
+      onlyIfAbsent
     const invEp = expectedInvalidationEpoch != null ? expectedInvalidationEpoch : this._invalidationEpoch
     const keyPrefixes = this._effectiveKeyPrefixes(key, prefixes)
+    const writeSeqBlocked = () =>
+      expectedWriteSeq != null &&
+      (this._activeSetOwners.has(key) || !this._isL1KeyWriteUnchanged(key, expectedWriteSeq))
 
     if (!isGuarded) {
       const epStart = this._invalidationEpoch
@@ -1929,7 +1953,9 @@ export class MultiTierCacheClient {
       }
     }
 
-    if (this._invalidationEpoch !== invEp || this._hasPendingInvalidationFor(key, keyPrefixes)) return false
+    if (this._invalidationEpoch !== invEp || this._hasPendingInvalidationFor(key, keyPrefixes) || writeSeqBlocked()) {
+      return false
+    }
     if (useL2 && this.hasRedis && effectiveTtl > 0) {
       if (typeof this.redis.eval !== 'function') {
         return false
@@ -1959,12 +1985,14 @@ export class MultiTierCacheClient {
           !rKey ||
           !this.hasRedis ||
           this._invalidationEpoch !== invEp ||
-          this._hasPendingInvalidationFor(key, keyPrefixes)
+          this._hasPendingInvalidationFor(key, keyPrefixes) ||
+          writeSeqBlocked()
         ) {
           return false
         }
+        const setScript = onlyIfAbsent ? SET_IF_GEN_NX_LUA : SET_IF_GEN_LUA
         const res = await this.redis.eval(
-          SET_IF_GEN_LUA,
+          setScript,
           1 + versionKeys.length,
           rKey,
           ...versionKeys,
@@ -1976,7 +2004,11 @@ export class MultiTierCacheClient {
         if (Number(res) !== 1) {
           return false
         }
-        if (this._invalidationEpoch !== invEp || this._hasPendingInvalidationFor(key, keyPrefixes)) {
+        if (
+          this._invalidationEpoch !== invEp ||
+          this._hasPendingInvalidationFor(key, keyPrefixes) ||
+          writeSeqBlocked()
+        ) {
           return false
         }
         this._l2SkipKeysUntil.delete(key)
@@ -1990,7 +2022,8 @@ export class MultiTierCacheClient {
     if (
       this._invalidationEpoch !== invEp ||
       this._isKeyL2Skipped(key) ||
-      this._hasPendingInvalidationFor(key, keyPrefixes)
+      this._hasPendingInvalidationFor(key, keyPrefixes) ||
+      writeSeqBlocked()
     ) {
       return false
     }
@@ -2003,8 +2036,12 @@ export class MultiTierCacheClient {
    */
   async getOrLoad(key, loader, opts = {}) {
     if (!this.enabled) return loader()
-    const cached = await this.get(key, opts)
-    if (cached.hit) return cached.value
+    let detail = await this._getDetailed(key, opts)
+    if (!detail.result.hit && detail.superseded) {
+      detail = await this._getDetailed(key, opts)
+    }
+    if (detail.result.hit) return detail.result.value
+    if (detail.superseded) return loader()
 
     const existing = this.inflight.get(key)
     if (existing) {
@@ -2015,6 +2052,7 @@ export class MultiTierCacheClient {
     const token = { invalidated: false, promise: null }
     const promise = (async () => {
       const useL2 = opts.useL2 !== false
+      const writeSeqBefore = this._snapshotL1KeyWrite(key)
       const verBefore = useL2 && this.hasRedis ? await this.readKeyVersion(key, opts.prefixes ?? null) : null
       const invEpBefore = this._invalidationEpoch
       const value = await loader()
@@ -2023,6 +2061,8 @@ export class MultiTierCacheClient {
           ...opts,
           expectedVersion: verBefore,
           expectedInvalidationEpoch: invEpBefore,
+          expectedWriteSeq: writeSeqBefore,
+          onlyIfAbsent: !this._isKeyL2Skipped(key),
         })
       }
       return value
@@ -2077,80 +2117,102 @@ export class MultiTierCacheClient {
       return tag
     }
 
+    let skipCacheWrite = false
+    let onlyIfAbsent = !bypass && !this._isKeyL2Skipped(key)
+
     if (!bypass) {
-      const detail = await this._getDetailed(key, { useL2, prefixes, maxL1TtlMs: l1Cap })
+      let detail = await this._getDetailed(key, { useL2, prefixes, maxL1TtlMs: l1Cap })
       let cached = detail.result
+      let shouldReread = false
       if (cached.hit) {
-        let env = cached.value
-        let validEnvelope = env && typeof env === 'object' && 'v' in env && typeof env.ts === 'number'
-        if (!validEnvelope && detail.superseded) {
-          // A concurrent write superseded this delayed read; never delete newer L1 or L2 entries.
-          const newerL1 = !this._pendingKeyInvalidations.has(key) ? this.l1.get(key) : { hit: false }
-          if (
-            newerL1.hit &&
-            newerL1.value &&
-            typeof newerL1.value === 'object' &&
-            'v' in newerL1.value &&
-            typeof newerL1.value.ts === 'number'
-          ) {
-            env = newerL1.value
-            validEnvelope = true
+        const env = cached.value
+        const validEnvelope = env && typeof env === 'object' && 'v' in env && typeof env.ts === 'number'
+        if (!validEnvelope) {
+          if (detail.superseded) {
+            shouldReread = true
           } else {
-            cached = { hit: false, value: undefined, tier: null }
-          }
-        }
-        if (cached.hit && !validEnvelope) {
-          // Corrupted or non-SWR envelope: evict conditionally so newer concurrent writes survive.
-          if (detail.l1WriteSeq != null) {
-            this._removeOwnedL1(key, detail.l1WriteSeq)
-          }
-          if (detail.rKey && detail.raw != null) {
-            await this._deleteRedisIfValueEq(detail.rKey, detail.raw)
-          } else if (useL2 && this.hasRedis) {
-            const expectedRaw = JSON.stringify(env)
-            if (expectedRaw !== undefined) {
-              const rKey = await this._resolveRedisKeyChecked(key, prefixes).catch(() => null)
-              if (rKey) {
-                await this._deleteRedisIfValueEq(rKey, expectedRaw)
+            const l1EvictedOrAbsent = detail.l1WriteSeq != null ? this._removeOwnedL1(key, detail.l1WriteSeq) : true
+            let l2EvictedOrUnused = true
+            if (detail.rKey && detail.raw != null) {
+              l2EvictedOrUnused = await this._deleteRedisIfValueEq(detail.rKey, detail.raw)
+            } else if (useL2 && this.hasRedis) {
+              const expectedRaw = JSON.stringify(env)
+              if (expectedRaw !== undefined) {
+                const rKey = await this._resolveRedisKeyChecked(key, prefixes).catch(() => null)
+                l2EvictedOrUnused = rKey ? await this._deleteRedisIfValueEq(rKey, expectedRaw) : false
               }
             }
-          }
-        } else if (cached.hit && validEnvelope) {
-          const age = Math.max(0, now - env.ts)
-          if (age <= freshWindow) {
-            return withMeta ? { value: env.v, etag: etagOf(env), cacheStatus: 'hit' } : env.v
-          }
-          if (age <= hardTtl) {
-            this.swrStaleHits += 1
-            if (!this.swrRefreshing.has(key)) {
-              this.swrRefreshes += 1
-              const bgToken = { invalidated: false, promise: null }
-              const bg = (async () => {
-                const verBefore = useL2 && this.hasRedis ? await this.readKeyVersion(key, prefixes) : null
-                const invEpBefore = this._invalidationEpoch
-                const freshVal = await loader()
-                if (!bgToken.invalidated && (freshVal !== undefined || cacheUndefined)) {
-                  await this.set(key, envelopeOf(freshVal), {
-                    ttlMs: hardTtl,
-                    l1TtlMs: l1Cap,
-                    jitter,
-                    useL2,
-                    prefixes,
-                    expectedVersion: verBefore,
-                    expectedInvalidationEpoch: invEpBefore,
-                  })
-                }
-              })()
-                .catch(() => {})
-                .finally(() => {
-                  if (this.swrRefreshing.get(key) === bgToken) this.swrRefreshing.delete(key)
-                })
-              bgToken.promise = bg
-              this.swrRefreshing.set(key, bgToken)
+            if (!l1EvictedOrAbsent || !l2EvictedOrUnused) {
+              shouldReread = true
+            } else {
+              cached = { hit: false, value: undefined, tier: null }
             }
-            return withMeta ? { value: env.v, etag: etagOf(env), cacheStatus: 'stale' } : env.v
           }
         }
+      } else if (detail.superseded) {
+        shouldReread = true
+      }
+
+      if (shouldReread) {
+        detail = await this._getDetailed(key, { useL2, prefixes, maxL1TtlMs: l1Cap })
+        cached = detail.result
+        if (cached.hit) {
+          const env = cached.value
+          const validEnvelope = env && typeof env === 'object' && 'v' in env && typeof env.ts === 'number'
+          if (!validEnvelope) {
+            cached = { hit: false, value: undefined, tier: null }
+            skipCacheWrite = true
+          }
+        } else if (detail.superseded) {
+          skipCacheWrite = true
+        }
+        onlyIfAbsent = !this._isKeyL2Skipped(key)
+      }
+
+      if (cached.hit) {
+        const env = cached.value
+        const age = Math.max(0, now - env.ts)
+        if (age <= freshWindow) {
+          return withMeta ? { value: env.v, etag: etagOf(env), cacheStatus: 'hit' } : env.v
+        }
+        if (age <= hardTtl) {
+          this.swrStaleHits += 1
+          if (!this.swrRefreshing.has(key)) {
+            this.swrRefreshes += 1
+            const bgToken = { invalidated: false, promise: null }
+            const bg = (async () => {
+              const writeSeqBefore = this._snapshotL1KeyWrite(key)
+              const verBefore = useL2 && this.hasRedis ? await this.readKeyVersion(key, prefixes) : null
+              const invEpBefore = this._invalidationEpoch
+              const freshVal = await loader()
+              if (!bgToken.invalidated && (freshVal !== undefined || cacheUndefined)) {
+                await this.set(key, envelopeOf(freshVal), {
+                  ttlMs: hardTtl,
+                  l1TtlMs: l1Cap,
+                  jitter,
+                  useL2,
+                  prefixes,
+                  expectedVersion: verBefore,
+                  expectedInvalidationEpoch: invEpBefore,
+                  expectedWriteSeq: writeSeqBefore,
+                })
+              }
+            })()
+              .catch(() => {})
+              .finally(() => {
+                if (this.swrRefreshing.get(key) === bgToken) this.swrRefreshing.delete(key)
+              })
+            bgToken.promise = bg
+            this.swrRefreshing.set(key, bgToken)
+          }
+          return withMeta ? { value: env.v, etag: etagOf(env), cacheStatus: 'stale' } : env.v
+        }
+        onlyIfAbsent = false
+      }
+
+      if (skipCacheWrite) {
+        const value = await loader()
+        return withMeta ? { value, etag: computeEtag(value), cacheStatus: bypass ? 'bypass' : 'miss' } : value
       }
 
       const existing = this.inflight.get(key)
@@ -2170,6 +2232,7 @@ export class MultiTierCacheClient {
 
     const token = { invalidated: false, promise: null, etag: null }
     const promise = (async () => {
+      const writeSeqBefore = this._snapshotL1KeyWrite(key)
       const verBefore = useL2 && this.hasRedis ? await this.readKeyVersion(key, prefixes) : null
       const invEpBefore = this._invalidationEpoch
       const value = await loader()
@@ -2184,6 +2247,8 @@ export class MultiTierCacheClient {
           prefixes,
           expectedVersion: verBefore,
           expectedInvalidationEpoch: invEpBefore,
+          expectedWriteSeq: writeSeqBefore,
+          onlyIfAbsent,
         })
       }
       return value
@@ -2424,6 +2489,7 @@ export class MultiTierCacheClient {
   /** Safe batched L2 MGET for logical keys with epoch resolution (Fail-Open: returns null if Redis unavailable). */
   async mget(keys, { prefixes = null } = {}) {
     if (!this.enabled || !this.hasRedis || !Array.isArray(keys) || !keys.length) return null
+    const writeSeqSnaps = keys.map((k) => this._snapshotL1KeyWrite(k))
     try {
       const allPrefixes = [...new Set(keys.flatMap((k) => this._effectiveKeyPrefixes(k, prefixes)))]
       if (allPrefixes.length && !(await this._flushPendingPrefixBumps(allPrefixes))) return null
@@ -2437,18 +2503,27 @@ export class MultiTierCacheClient {
       if (!Array.isArray(rawList) || this._invalidationEpoch !== epBefore) {
         return null
       }
-      return rawList.map((raw, idx) => {
-        if (raw == null || this._isKeyL2Skipped(keys[idx]) || this._pendingKeyInvalidations.has(keys[idx])) {
+      const heals = []
+      const parsedList = rawList.map((raw, idx) => {
+        const key = keys[idx]
+        if (raw == null || this._isKeyL2Skipped(key) || this._pendingKeyInvalidations.has(key)) {
           return null
         }
         try {
           return JSON.parse(raw)
         } catch {
           this.l2Errors += 1
-          this.redis.del(rKeys[idx]).catch(() => {})
+          const canHeal = !this._activeSetOwners.has(key) && this._isL1KeyWriteUnchanged(key, writeSeqSnaps[idx])
+          if (canHeal) {
+            heals.push(this._deleteRedisIfValueEq(rKeys[idx], raw))
+          }
           return null
         }
       })
+      if (heals.length) {
+        await Promise.all(heals)
+      }
+      return parsedList
     } catch {
       this._recordRedisFailure()
       return null

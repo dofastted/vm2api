@@ -265,12 +265,13 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         }
         return g
       }
-      // Atomic generation/epoch-guarded L2 backfill SET
+      // Atomic generation/epoch-guarded L2 backfill SET (supports optional NX)
       if (script.includes("redis.call('GET', KEYS[i]) or '0'") && script.includes("redis.call('SET', KEYS[1]")) {
         for (let i = 1; i < keys.length; i += 1) {
           const cur = (await this.get(keys[i])) ?? '0'
           if (String(cur) !== String(args[i + 1])) return 0
         }
+        if (script.includes("'NX'") && (await this.get(keys[0])) != null) return 0
         await this.set(keys[0], args[0], 'PX', Number(args[1]))
         return 1
       }
@@ -4137,7 +4138,7 @@ return g
             await clientA.set(swrNonKey, 'bad', { prefixes: ['dash:'], ttlMs: 30_000 })
             clientC.l1.delete(swrNonKey)
             const pause16b = makePausedMulti()
-            const swr16bPromise = clientC.getOrSetSWR(swrNonKey, async () => undefined, {
+            const swr16bPromise = clientC.getOrSetSWR(swrNonKey, async () => 'loader-should-not-overwrite', {
               prefixes: ['dash:'],
               ttlMs: 30_000,
               freshTtlMs: 15_000,
@@ -4146,46 +4147,39 @@ return g
             const newerNonSwr = { raw: 'newer-non-swr' }
             await clientC.set(swrNonKey, newerNonSwr, { prefixes: ['dash:'], ttlMs: 30_000 })
             pause16b.release()
-            await swr16bPromise
+            const swr16bVal = await swr16bPromise
+            assert.equal(swr16bVal, 'loader-should-not-overwrite')
             assert.deepEqual(clientC.getL1(swrNonKey).value, newerNonSwr)
             assert.deepEqual(JSON.parse(await sharedRedis.get(swrNonRKey)), newerNonSwr)
 
-            // 16c. Delayed getOrSetSWR reads `'bad'` while a peer overwrites Redis directly (without local L1 write)
+            // 16c. Delayed getOrSetSWR reads `'bad'` while a peer overwrites Redis directly (with returning loader)
             const swrPeerKey = 'dash:r27_swr_peer_redis_write'
             const swrPeerRKey = await clientA.resolveRedisKey(swrPeerKey, ['dash:'])
             await clientA.set(swrPeerKey, 'bad', { prefixes: ['dash:'], ttlMs: 30_000 })
             clientC.l1.delete(swrPeerKey)
             const pause16c = makePausedMulti()
-            const swr16cPromise = clientC.getOrSetSWR(swrPeerKey, async () => 'loader-overwrote', {
-              prefixes: ['dash:'],
-              ttlMs: 30_000,
-              freshTtlMs: 15_000,
-            })
+            let loader16cCalls = 0
+            const swr16cPromise = clientC.getOrSetSWR(
+              swrPeerKey,
+              async () => {
+                loader16cCalls += 1
+                return 'loader-overwrote'
+              },
+              {
+                prefixes: ['dash:'],
+                ttlMs: 30_000,
+                freshTtlMs: 15_000,
+              },
+            )
             await pause16c.arrived
             const peerEnv = { v: 'peer-new', ts: Date.now() }
             await sharedRedis.set(swrPeerRKey, JSON.stringify(peerEnv), 'PX', 30_000)
             pause16c.release()
-            await swr16cPromise
-            // Wait a microtask tick to ensure any conditional delete completed cleanly
-            assert.notEqual(await sharedRedis.get(swrPeerRKey), null)
-
-            // Wait: 16c assertion when loader returns undefined so loader itself does not overwrite peerEnv
-            const swrPeerKey2 = 'dash:r27_swr_peer_redis_preserve'
-            const swrPeerRKey2 = await clientA.resolveRedisKey(swrPeerKey2, ['dash:'])
-            await clientA.set(swrPeerKey2, 'bad', { prefixes: ['dash:'], ttlMs: 30_000 })
-            clientC.l1.delete(swrPeerKey2)
-            const pause16c2 = makePausedMulti()
-            const swr16c2Promise = clientC.getOrSetSWR(swrPeerKey2, async () => undefined, {
-              prefixes: ['dash:'],
-              ttlMs: 30_000,
-              freshTtlMs: 15_000,
-            })
-            await pause16c2.arrived
-            const peerEnv2 = { v: 'peer-new-2', ts: Date.now() }
-            await sharedRedis.set(swrPeerRKey2, JSON.stringify(peerEnv2), 'PX', 30_000)
-            pause16c2.release()
-            await swr16c2Promise
-            assert.deepEqual(JSON.parse(await sharedRedis.get(swrPeerRKey2)), peerEnv2)
+            const swr16cVal = await swr16cPromise
+            assert.equal(swr16cVal, 'peer-new')
+            assert.equal(loader16cCalls, 0)
+            assert.deepEqual(clientC.getL1(swrPeerKey).value, peerEnv)
+            assert.deepEqual(JSON.parse(await sharedRedis.get(swrPeerRKey)), peerEnv)
 
             // 16d. Delayed get() reads corrupted JSON `'{bad'` while concurrent write updates Redis to '{"ok":1}'
             const corruptProtectKey = 'dash:r27_corrupt_json_race'
@@ -4215,6 +4209,201 @@ return g
             assert.equal(healedVal, 'healed-ok')
             assert.equal(clientC.getL1(swrCtrlKey).value.v, 'healed-ok')
             assert.equal(JSON.parse(await sharedRedis.get(swrCtrlRKey)).v, 'healed-ok')
+
+            // 16f. Malformed JSON read in getOrSetSWR + concurrent local writer (valid SWR & non-SWR)
+            const corruptSwrLocalKey = 'dash:r28_swr_corrupt_local_valid'
+            const corruptSwrLocalRKey = await clientA.resolveRedisKey(corruptSwrLocalKey, ['dash:'])
+            await sharedRedis.set(corruptSwrLocalRKey, '{bad', 'PX', 30_000)
+            clientC.l1.delete(corruptSwrLocalKey)
+            const pause16f1 = makePausedMulti()
+            let loader16f1Calls = 0
+            const p16f1 = clientC.getOrSetSWR(
+              corruptSwrLocalKey,
+              async () => {
+                loader16f1Calls += 1
+                return 'loader-should-not-run'
+              },
+              { prefixes: ['dash:'], ttlMs: 30_000, freshTtlMs: 15_000 },
+            )
+            await pause16f1.arrived
+            const localValidEnv = { v: 'local-after-corrupt', ts: Date.now() }
+            await clientC.set(corruptSwrLocalKey, localValidEnv, { prefixes: ['dash:'], ttlMs: 30_000 })
+            pause16f1.release()
+            assert.equal(await p16f1, 'local-after-corrupt')
+            assert.equal(loader16f1Calls, 0)
+            assert.deepEqual(clientC.getL1(corruptSwrLocalKey).value, localValidEnv)
+            assert.deepEqual(JSON.parse(await sharedRedis.get(corruptSwrLocalRKey)), localValidEnv)
+
+            const corruptSwrLocalNonKey = 'dash:r28_swr_corrupt_local_nonswr'
+            const corruptSwrLocalNonRKey = await clientA.resolveRedisKey(corruptSwrLocalNonKey, ['dash:'])
+            await sharedRedis.set(corruptSwrLocalNonRKey, '{bad', 'PX', 30_000)
+            clientC.l1.delete(corruptSwrLocalNonKey)
+            const pause16f2 = makePausedMulti()
+            const p16f2 = clientC.getOrSetSWR(corruptSwrLocalNonKey, async () => 'loader-fallback-val', {
+              prefixes: ['dash:'],
+              ttlMs: 30_000,
+              freshTtlMs: 15_000,
+            })
+            await pause16f2.arrived
+            const localNonSwrVal = { raw: 'local-non-swr' }
+            await clientC.set(corruptSwrLocalNonKey, localNonSwrVal, { prefixes: ['dash:'], ttlMs: 30_000 })
+            pause16f2.release()
+            assert.equal(await p16f2, 'loader-fallback-val')
+            assert.deepEqual(clientC.getL1(corruptSwrLocalNonKey).value, localNonSwrVal)
+            assert.deepEqual(JSON.parse(await sharedRedis.get(corruptSwrLocalNonRKey)), localNonSwrVal)
+
+            // 16g. Malformed JSON read in getOrSetSWR + concurrent Redis peer writer (valid SWR & non-SWR)
+            const corruptSwrPeerKey = 'dash:r28_swr_corrupt_peer_valid'
+            const corruptSwrPeerRKey = await clientA.resolveRedisKey(corruptSwrPeerKey, ['dash:'])
+            await sharedRedis.set(corruptSwrPeerRKey, '{bad', 'PX', 30_000)
+            clientC.l1.delete(corruptSwrPeerKey)
+            const pause16g1 = makePausedMulti()
+            let loader16g1Calls = 0
+            const p16g1 = clientC.getOrSetSWR(
+              corruptSwrPeerKey,
+              async () => {
+                loader16g1Calls += 1
+                return 'loader-should-not-run'
+              },
+              { prefixes: ['dash:'], ttlMs: 30_000, freshTtlMs: 15_000 },
+            )
+            await pause16g1.arrived
+            const peerValidEnv = { v: 'peer-after-corrupt', ts: Date.now() }
+            await sharedRedis.set(corruptSwrPeerRKey, JSON.stringify(peerValidEnv), 'PX', 30_000)
+            pause16g1.release()
+            assert.equal(await p16g1, 'peer-after-corrupt')
+            assert.equal(loader16g1Calls, 0)
+            assert.deepEqual(JSON.parse(await sharedRedis.get(corruptSwrPeerRKey)), peerValidEnv)
+
+            const corruptSwrPeerNonKey = 'dash:r28_swr_corrupt_peer_nonswr'
+            const corruptSwrPeerNonRKey = await clientA.resolveRedisKey(corruptSwrPeerNonKey, ['dash:'])
+            await sharedRedis.set(corruptSwrPeerNonRKey, '{bad', 'PX', 30_000)
+            clientC.l1.delete(corruptSwrPeerNonKey)
+            const pause16g2 = makePausedMulti()
+            const p16g2 = clientC.getOrSetSWR(corruptSwrPeerNonKey, async () => 'loader-fallback-val', {
+              prefixes: ['dash:'],
+              ttlMs: 30_000,
+              freshTtlMs: 15_000,
+            })
+            await pause16g2.arrived
+            const peerNonSwrVal = { raw: 'peer-non-swr' }
+            await sharedRedis.set(corruptSwrPeerNonRKey, JSON.stringify(peerNonSwrVal), 'PX', 30_000)
+            pause16g2.release()
+            assert.equal(await p16g2, 'loader-fallback-val')
+            assert.deepEqual(JSON.parse(await sharedRedis.get(corruptSwrPeerNonRKey)), peerNonSwrVal)
+
+            // 16h. Concurrent write during loader() in getOrSetSWR and getOrLoad must not overwrite local or peer writes
+            for (const mode of ['local', 'peer']) {
+              const swrLoadRaceKey = `dash:r28_swr_loader_race_${mode}`
+              const swrLoadRaceRKey = await clientA.resolveRedisKey(swrLoadRaceKey, ['dash:'])
+              let releaseLoader = null
+              let arrivedLoader = null
+              const loaderStarted = new Promise((r) => {
+                arrivedLoader = r
+              })
+              const swrLoadPromise = clientC.getOrSetSWR(
+                swrLoadRaceKey,
+                async () => {
+                  arrivedLoader()
+                  await new Promise((r) => {
+                    releaseLoader = r
+                  })
+                  return 'stale-loader-swr'
+                },
+                { prefixes: ['dash:'], ttlMs: 30_000, freshTtlMs: 15_000 },
+              )
+              await loaderStarted
+              const raceEnv = { v: `winner-swr-${mode}`, ts: Date.now() }
+              if (mode === 'local') {
+                await clientC.set(swrLoadRaceKey, raceEnv, { prefixes: ['dash:'], ttlMs: 30_000 })
+              } else {
+                await sharedRedis.set(swrLoadRaceRKey, JSON.stringify(raceEnv), 'PX', 30_000)
+              }
+              releaseLoader()
+              assert.equal(await swrLoadPromise, 'stale-loader-swr')
+              assert.deepEqual(JSON.parse(await sharedRedis.get(swrLoadRaceRKey)), raceEnv)
+              if (mode === 'local') {
+                assert.deepEqual(clientC.getL1(swrLoadRaceKey).value, raceEnv)
+              } else {
+                assert.equal(clientC.getL1(swrLoadRaceKey).hit, false)
+              }
+
+              const loadRaceKey = `dash:r28_getorload_race_${mode}`
+              const loadRaceRKey = await clientA.resolveRedisKey(loadRaceKey, ['dash:'])
+              let releaseLoad = null
+              let arrivedLoad = null
+              const loadStarted = new Promise((r) => {
+                arrivedLoad = r
+              })
+              const loadPromise = clientC.getOrLoad(
+                loadRaceKey,
+                async () => {
+                  arrivedLoad()
+                  await new Promise((r) => {
+                    releaseLoad = r
+                  })
+                  return 'stale-getorload'
+                },
+                { prefixes: ['dash:'], ttlMs: 30_000 },
+              )
+              await loadStarted
+              const winnerVal = `winner-getorload-${mode}`
+              if (mode === 'local') {
+                await clientC.set(loadRaceKey, winnerVal, { prefixes: ['dash:'], ttlMs: 30_000 })
+              } else {
+                await sharedRedis.set(loadRaceRKey, JSON.stringify(winnerVal), 'PX', 30_000)
+              }
+              releaseLoad()
+              assert.equal(await loadPromise, 'stale-getorload')
+              assert.equal(JSON.parse(await sharedRedis.get(loadRaceRKey)), winnerVal)
+              if (mode === 'local') {
+                assert.equal(clientC.getL1(loadRaceKey).value, winnerVal)
+              } else {
+                assert.equal(clientC.getL1(loadRaceKey).hit, false)
+              }
+            }
+
+            // 17) Round-28: mget() malformed-JSON self-heal uses compare-and-delete fenced by writeSeq
+            const mgetBadKey = 'dash:r28_mget_corrupt_race'
+            const mgetOkKey = 'dash:r28_mget_ok'
+            const mgetBadRKey = await clientA.resolveRedisKey(mgetBadKey, ['dash:'])
+            await sharedRedis.set(mgetBadRKey, '{bad-mget', 'PX', 30_000)
+            await clientA.set(mgetOkKey, { ok: 2 }, { prefixes: ['dash:'], ttlMs: 30_000 })
+            const origMgetR28 = clientC.redis.mget.bind(clientC.redis)
+            let releaseMgetR28 = null
+            const mgetArrivedR28 = new Promise((resolve) => {
+              clientC.redis.mget = async (...rk) => {
+                if (rk.some((k) => String(k).includes(':epoch:'))) {
+                  return origMgetR28(...rk)
+                }
+                clientC.redis.mget = origMgetR28
+                const rawVals = await origMgetR28(...rk)
+                await new Promise((r) => {
+                  releaseMgetR28 = r
+                  resolve()
+                })
+                return rawVals
+              }
+            })
+            const mgetPromise = clientC.mget([mgetBadKey, mgetOkKey], { prefixes: ['dash:'] })
+            await mgetArrivedR28
+            await sharedRedis.set(mgetBadRKey, JSON.stringify({ ok: 'newer' }), 'PX', 30_000)
+            releaseMgetR28()
+            const mgetVals = await mgetPromise
+            assert.deepEqual(mgetVals, [null, { ok: 2 }])
+            assert.deepEqual(
+              JSON.parse(await sharedRedis.get(mgetBadRKey)),
+              { ok: 'newer' },
+              'delayed mget malformed-JSON heal must not delete newer Redis value',
+            )
+
+            // Uncontested mget malformed-JSON control still cleans up Redis
+            const mgetCtrlKey = 'dash:r28_mget_corrupt_ctrl'
+            const mgetCtrlRKey = await clientA.resolveRedisKey(mgetCtrlKey, ['dash:'])
+            await sharedRedis.set(mgetCtrlRKey, '{bad-ctrl', 'PX', 30_000)
+            const mgetCtrlVals = await clientC.mget([mgetCtrlKey], { prefixes: ['dash:'] })
+            assert.deepEqual(mgetCtrlVals, [null])
+            assert.equal(await sharedRedis.get(mgetCtrlRKey), null)
           } finally {
             sharedRedis.multi = origMulti11iR26
           }
