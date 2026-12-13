@@ -405,10 +405,15 @@ export function dirtySettingsTabLabels(
       const df = objOf(draft, 'failover')
       const sf = objOf(server, 'failover')
       if (!sameJson(df.max_request_mib, sf.max_request_mib)) tabs.add('quota')
+      if (!sameJson(df.signature_repair, sf.signature_repair)) {
+        tabs.add('thinking-signatures')
+      }
       const dfRest = { ...df }
       const sfRest = { ...sf }
       delete dfRest.max_request_mib
       delete sfRest.max_request_mib
+      delete dfRest.signature_repair
+      delete sfRest.signature_repair
       if (!sameJson(dfRest, sfRest)) tabs.add('pool')
       continue
     }
@@ -447,6 +452,13 @@ export function dirtySettingsTabLabels(
         delete dcRest[key]
         delete scRest[key]
       }
+      if (
+        !sameJson(dc.crag_drop_foreign_thinking, sc.crag_drop_foreign_thinking)
+      ) {
+        tabs.add('thinking-signatures')
+      }
+      delete dcRest.crag_drop_foreign_thinking
+      delete scRest.crag_drop_foreign_thinking
       if (!sameJson(dcRest, scRest)) tabs.add('protocol')
       continue
     }
@@ -501,6 +513,23 @@ export function buildRoutingSavePayload(
       delete other[key]
       delete otherPrevious[key]
     }
+    if (
+      Object.prototype.hasOwnProperty.call(
+        compat,
+        'crag_drop_foreign_thinking'
+      ) &&
+      !sameJson(
+        compat.crag_drop_foreign_thinking,
+        previous.crag_drop_foreign_thinking
+      )
+    ) {
+      signaturePatch.crag_drop_foreign_thinking =
+        cragDropForeignThinkingToCompat(
+          cragDropForeignThinkingFromCompat(compat)
+        )
+    }
+    delete other.crag_drop_foreign_thinking
+    delete otherPrevious.crag_drop_foreign_thinking
     body.compatibility = sameJson(other, otherPrevious)
       ? signaturePatch
       : {
@@ -522,6 +551,23 @@ export function buildRoutingSavePayload(
           tool_result_prune_cache_mib:
             toolResultPruneCacheMibFromCompat(compat),
         }
+  }
+  if (changedSections.has('failover') && server) {
+    const failover = objOf(body, 'failover')
+    const previous = objOf(server, 'failover')
+    const rest = { ...failover }
+    const restPrevious = { ...previous }
+    delete rest.signature_repair
+    delete restPrevious.signature_repair
+    if (
+      Object.prototype.hasOwnProperty.call(failover, 'signature_repair') &&
+      !sameJson(failover.signature_repair, previous.signature_repair) &&
+      sameJson(rest, restPrevious)
+    ) {
+      body.failover = {
+        signature_repair: failover.signature_repair === true,
+      }
+    }
   }
   if (changedSections.has('inference')) {
     const inference = objOf(body, 'inference')
