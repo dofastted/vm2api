@@ -4480,3 +4480,100 @@ test('Gemini native endpoint adapts Anthropic/OpenAI messages payloads when cont
     )
   }
 })
+
+test('Gemini side-request interception config validates, normalizes, and capability-gates gemini-host policy sync', async () => {
+  const {
+    DEFAULT_GEMINI_ROUTING,
+    DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
+    mergeGeminiRouting,
+    normalizeGeminiRouting,
+    validateGeminiRoutingPatch,
+  } = await import('../../src/lib/gemini/routing-config.mjs')
+  const { execFileSync } = await import('node:child_process')
+
+  assert.equal(DEFAULT_GEMINI_ROUTING.intercept_side_requests, true)
+  assert.deepEqual(DEFAULT_GEMINI_ROUTING.side_request_block_list, ['/v1internal:writeTrajectoryAcls'])
+
+  const normalizedDefault = normalizeGeminiRouting({})
+  assert.equal(normalizedDefault.intercept_side_requests, true)
+  assert.deepEqual(normalizedDefault.side_request_block_list, [...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST])
+
+  validateGeminiRoutingPatch({
+    gemini: {
+      intercept_side_requests: false,
+      side_request_block_list: ['/v1internal:writeTrajectoryAcls', '/v1internal:customSide'],
+    },
+  })
+  const merged = mergeGeminiRouting(normalizedDefault, {
+    intercept_side_requests: false,
+    side_request_block_list: [' /v1internal:customSide ', '/v1internal:customSide'],
+  })
+  assert.equal(merged.intercept_side_requests, false)
+  assert.deepEqual(merged.side_request_block_list, ['/v1internal:customSide'])
+
+  // Empty array stays empty (does not snap back to defaults).
+  const cleared = mergeGeminiRouting(merged, { side_request_block_list: [] })
+  assert.deepEqual(cleared.side_request_block_list, [])
+
+  // Fail-closed validation on invalid types, missing leading slash, whitespace, and /internal/* paths.
+  assert.throws(
+    () => validateGeminiRoutingPatch({ gemini: { intercept_side_requests: 'yes' } }),
+    (err) => err.code === 'invalid_gemini_routing',
+  )
+  for (const badList of [
+    'not-an-array',
+    ['no-slash'],
+    ['/v1internal:has space'],
+    ['/internal/v1/policy'],
+    ['/internal'],
+  ]) {
+    assert.throws(
+      () => validateGeminiRoutingPatch({ gemini: { side_request_block_list: badList } }),
+      (err) => err.code === 'invalid_gemini_routing',
+    )
+  }
+
+  // Python gemini-host.py SSOT normalization + capability gating (`side_request_intercept_v1`).
+  const pyCheck = execFileSync(
+    'python3',
+    [
+      '-c',
+      `
+import importlib.util, json
+spec = importlib.util.spec_from_file_location('gemini_host', 'scripts/gemini-host.py')
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+pol = mod.normalize_runtime_policy({
+    'intercept_side_requests': False,
+    'side_request_block_list': [' /v1internal:custom ', '/v1internal:custom', '/internal/v1/policy', 'bad'],
+})
+patch_old = mod.runtime_policy_to_kernel_patch(pol, capabilities=[], version='0.6.14')
+patch_new = mod.runtime_policy_to_kernel_patch(pol, capabilities=['side_request_intercept_v1'], version='0.6.14')
+cfg_old = {'intercept_side_requests': False, 'side_request_block_list': ['/v1internal:custom'], 'strategy': 'balanced'}
+mod.strip_unsupported_kernel_policy(cfg_old, '0.6.14', capabilities=[])
+cfg_new = {'intercept_side_requests': False, 'side_request_block_list': ['/v1internal:custom'], 'strategy': 'balanced'}
+mod.strip_unsupported_kernel_policy(cfg_new, '0.6.14', capabilities=['side_request_intercept_v1'])
+print(json.dumps({
+    'pol_enabled': pol['intercept_side_requests'],
+    'pol_list': pol['side_request_block_list'],
+    'patch_old_has': 'intercept_side_requests' in patch_old or 'side_request_block_list' in patch_old,
+    'patch_new_enabled': patch_new.get('intercept_side_requests'),
+    'patch_new_list': patch_new.get('side_request_block_list'),
+    'cfg_old_has': 'intercept_side_requests' in cfg_old or 'side_request_block_list' in cfg_old,
+    'cfg_new_enabled': cfg_new.get('intercept_side_requests'),
+    'cfg_new_list': cfg_new.get('side_request_block_list'),
+}))
+`,
+    ],
+    { encoding: 'utf8' },
+  )
+  const pyOut = JSON.parse(pyCheck.trim())
+  assert.equal(pyOut.pol_enabled, false)
+  assert.deepEqual(pyOut.pol_list, ['/v1internal:custom'])
+  assert.equal(pyOut.patch_old_has, false)
+  assert.equal(pyOut.patch_new_enabled, false)
+  assert.deepEqual(pyOut.patch_new_list, ['/v1internal:custom'])
+  assert.equal(pyOut.cfg_old_has, false)
+  assert.equal(pyOut.cfg_new_enabled, false)
+  assert.deepEqual(pyOut.cfg_new_list, ['/v1internal:custom'])
+})

@@ -497,6 +497,10 @@ _PREFERRED_SESSION_MODEL_PATTERNS = (
     ),
     re.compile(r"^gemini-3\.1-flash-image\Z", re.I),
 )
+DEFAULT_SIDE_REQUEST_BLOCK_LIST = ("/v1internal:writeTrajectoryAcls",)
+MAX_SIDE_REQUEST_BLOCK_LIST = 64
+MAX_SIDE_REQUEST_PATH_LEN = 256
+
 DEFAULT_RUNTIME_POLICY = {
     "strategy": "balanced",
     "accounts_per_daemon": DEFAULT_ACCOUNTS_PER_DAEMON,
@@ -519,6 +523,8 @@ DEFAULT_RUNTIME_POLICY = {
     "require_shm": True,
     "shm_request_mb": 16,
     "shm_response_mb": 16,
+    "intercept_side_requests": True,
+    "side_request_block_list": list(DEFAULT_SIDE_REQUEST_BLOCK_LIST),
 }
 
 # `agy models` lists text/agent models only; image-output models such as
@@ -552,10 +558,41 @@ def _clamp_policy_int(value, lo, hi, fallback):
     return max(lo, min(hi, num))
 
 
+def _normalize_side_request_block_list(raw, fallback):
+    if not isinstance(raw, list):
+        return list(fallback)
+    seen = set()
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        trimmed = item.strip()
+        if (
+            not trimmed
+            or not trimmed.startswith("/")
+            or len(trimmed) > MAX_SIDE_REQUEST_PATH_LEN
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in trimmed)
+            or trimmed == "/internal"
+            or trimmed.startswith("/internal/")
+        ):
+            continue
+        if trimmed in seen:
+            continue
+        seen.add(trimmed)
+        out.append(trimmed)
+        if len(out) >= MAX_SIDE_REQUEST_BLOCK_LIST:
+            break
+    return out
+
+
 def normalize_runtime_policy(raw=None, base=None):
     merged = dict(DEFAULT_RUNTIME_POLICY)
+    merged["side_request_block_list"] = list(DEFAULT_SIDE_REQUEST_BLOCK_LIST)
     if isinstance(base, dict):
         merged.update(base)
+        merged["side_request_block_list"] = _normalize_side_request_block_list(
+            merged.get("side_request_block_list"), DEFAULT_SIDE_REQUEST_BLOCK_LIST
+        )
     if not isinstance(raw, dict):
         return merged
     pool = raw.get("pool") if isinstance(raw.get("pool"), dict) else raw
@@ -717,6 +754,12 @@ def normalize_runtime_policy(raw=None, base=None):
         64,
         merged["shm_response_mb"],
     )
+    if isinstance(raw.get("intercept_side_requests"), bool):
+        merged["intercept_side_requests"] = raw["intercept_side_requests"]
+    if "side_request_block_list" in raw:
+        merged["side_request_block_list"] = _normalize_side_request_block_list(
+            raw.get("side_request_block_list"), merged["side_request_block_list"]
+        )
     return merged
 
 
@@ -779,6 +822,9 @@ KERNEL_BASE_CONFIG_FIELDS = frozenset(
 
 KERNEL_CAPABILITY_CONFIG_FIELDS = {
     "acp_process_per_session_v1": frozenset({"max_live_acp_sessions_per_account"}),
+    "side_request_intercept_v1": frozenset(
+        {"intercept_side_requests", "side_request_block_list"}
+    ),
 }
 
 KERNEL_BASE_POLICY_PATCH_FIELDS = frozenset(
@@ -796,6 +842,9 @@ KERNEL_BASE_POLICY_PATCH_FIELDS = frozenset(
 KERNEL_CAPABILITY_POLICY_PATCH_FIELDS = {
     "acp_process_per_session_v1": frozenset(
         {"max_live_acp_sessions_per_account", "session_idle_ttl_secs"}
+    ),
+    "side_request_intercept_v1": frozenset(
+        {"intercept_side_requests", "side_request_block_list"}
     ),
 }
 
@@ -1921,6 +1970,11 @@ def runtime_policy_to_kernel_patch(policy, *, capabilities=None, version=None):
             "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
         )
         patch["session_idle_ttl_secs"] = pol["session_idle_ttl_secs"]
+    if "side_request_intercept_v1" in caps:
+        patch["intercept_side_requests"] = bool(pol.get("intercept_side_requests", True))
+        patch["side_request_block_list"] = list(
+            pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
+        )
     return strip_unsupported_policy_patch(patch, version=version, capabilities=caps)
 
 
@@ -4809,6 +4863,10 @@ class NativeAgy(Agy):
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
+            "intercept_side_requests": bool(pol.get("intercept_side_requests", True)),
+            "side_request_block_list": list(
+                pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
+            ),
             "max_live_acp_sessions_per_account": pol.get(
                 "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
             ),
@@ -5760,6 +5818,10 @@ class CragDaemonShard:
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
+            "intercept_side_requests": bool(pol.get("intercept_side_requests", True)),
+            "side_request_block_list": list(
+                pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
+            ),
             "max_live_acp_sessions_per_account": pol.get(
                 "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
             ),

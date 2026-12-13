@@ -841,6 +841,9 @@ export type RoutingFailoverConfig = {
 export type GeminiRoutingConfig = {
   enabled?: boolean
   official_passthrough?: boolean
+  default_google_search?: boolean
+  intercept_side_requests?: boolean
+  side_request_block_list?: string[]
   protocols?: Record<string, boolean>
   pool?: GeminiRoutingPoolConfig
   sticky?: {
