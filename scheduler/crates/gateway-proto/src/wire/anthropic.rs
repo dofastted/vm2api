@@ -2579,6 +2579,14 @@ fn extract_origin_account_from_block_or_sig(
     lookup_anthropic_signature_owner(sig_str)
 }
 
+fn parse_anthropic_inbound_signature(bobj: &Map<String, Value>, s: &str) -> VendorSignature {
+    if let Some(gem_owner) = crate::wire::gemini::lookup_gemini_signature_owner(s) {
+        return VendorSignature::new(VendorProto::Gemini, Some(gem_owner), s);
+    }
+    let owner = extract_origin_account_from_block_or_sig(bobj, s);
+    VendorSignature::new(VendorProto::Anthropic, owner, s)
+}
+
 fn parse_inline_tool_op(btype: &str, bobj: &Map<String, Value>) -> Option<InlineToolOp> {
     match btype {
         "tool_addition" => {
@@ -2764,10 +2772,7 @@ fn parse_anthropic_content_block(
                 .get("signature")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let owner = extract_origin_account_from_block_or_sig(bobj, s);
-                    VendorSignature::new(VendorProto::Anthropic, owner, s)
-                });
+                .map(|s| parse_anthropic_inbound_signature(bobj, s));
             push_anthropic_text_segments(role, text, sig, cc, seen_assistant, req);
         }
         "thinking" => {
@@ -2780,10 +2785,7 @@ fn parse_anthropic_content_block(
                 .get("signature")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let owner = extract_origin_account_from_block_or_sig(bobj, s);
-                    VendorSignature::new(VendorProto::Anthropic, owner, s)
-                });
+                .map(|s| parse_anthropic_inbound_signature(bobj, s));
             req.items.push(FlatItem {
                 turn_index: 0,
                 role: FlatRole::Assistant,
@@ -2879,10 +2881,8 @@ fn parse_anthropic_content_block(
                 .get("signature")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let owner = extract_origin_account_from_block_or_sig(bobj, s);
-                    VendorSignature::new(VendorProto::Anthropic, owner, s)
-                });
+                .map(|s| parse_anthropic_inbound_signature(bobj, s));
+            let has_sig = sig.is_some();
             req.items.push(FlatItem {
                 turn_index: 0,
                 role: FlatRole::Assistant,
@@ -2896,7 +2896,7 @@ fn parse_anthropic_content_block(
                 cache_ttl,
                 cache_scope,
                 is_system_context: false,
-                readonly_protected: false,
+                readonly_protected: has_sig,
             });
         }
         "tool_result" => {
@@ -7090,6 +7090,57 @@ mod tests {
         assert!(
             !mock_sse.contains("signature_delta"),
             "mock thoughtSignature must not emit signature_delta: {mock_sse}"
+        );
+    }
+
+    #[test]
+    fn anthropic_wire_parser_recognizes_recorded_gemini_thought_signature_on_roundtrip() {
+        let gem_sig = "CiQBIx_recorded_gemini_sig_anthropic_roundtrip_v1";
+        let anth_sig = "EqoBCgIYAiIA_recorded_anthropic_sig_roundtrip_v1";
+        crate::wire::gemini::record_gemini_signature_owner(gem_sig, "gem-acct-1");
+        record_anthropic_signature_owner(anth_sig, "anth-acct-1");
+
+        let body = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "messages": [
+                { "role": "user", "content": "28+16=?" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "44" },
+                        { "type": "thinking", "thinking": "", "signature": gem_sig },
+                        { "type": "thinking", "thinking": "old claude", "signature": anth_sig }
+                    ]
+                },
+                { "role": "user", "content": "-14=?" }
+            ]
+        }))
+        .unwrap();
+
+        let headers = HeaderMap::new();
+        let req = AnthropicWireParser.parse(&body, &headers).unwrap();
+        let thinking_sigs: Vec<(VendorProto, Option<&str>, &str)> = req
+            .items
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(sig),
+                    ..
+                } => Some((
+                    sig.proto,
+                    sig.origin_account_id.as_deref(),
+                    sig.raw_signature.as_str(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            thinking_sigs,
+            vec![
+                (VendorProto::Gemini, Some("gem-acct-1"), gem_sig),
+                (VendorProto::Anthropic, Some("anth-acct-1"), anth_sig),
+            ]
         );
     }
 }
