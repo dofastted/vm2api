@@ -83,6 +83,10 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     expect(
       defaultHtml.match(/role="radio"[^>]*aria-checked="true"/g)
     ).toHaveLength(1)
+    expect(defaultHtml).toContain('实时示范：当前设置下思考签名是否存在')
+    expect(defaultHtml).toContain('已移除 signature')
+    expect(defaultHtml).toContain('已移除 thoughtSignature')
+    expect(defaultHtml).toContain('始终有签名')
     const server = {
       compatibility: {
         preserve_thinking_signatures: false,
@@ -93,6 +97,9 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       failover: { signature_repair: true, max_same_account_retries: 2 },
     }
     const html = render(server.compatibility, server.failover)
+    expect(html).toContain('已移除 signature')
+    expect(html).toContain('保留原 thoughtSignature')
+    expect(html).toContain('已开启自动修复')
     expect(html).toMatch(
       /data-state="unchecked"[^>]*aria-label="保留 Anthropic 思考签名"/
     )
