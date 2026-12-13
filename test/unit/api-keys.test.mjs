@@ -8,6 +8,7 @@ import { ApiKeyStore, generateApiKey, maskApiKey, makeApiKeyGateError } from '..
 import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
+import { resolveEmbeddedControlPlanePolicy } from '../../src/lib/http/graceful-shutdown.mjs'
 
 async function tmpStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-keys-'))
@@ -853,4 +854,40 @@ test('custom pool binding with group_type=anthropic does not fail VM guard and i
   })
   assert.equal(updated.group_type, 'anthropic')
   await getCacheRuntime().entity.invalidatePoolAccess(created.id)
+})
+
+test('embedded all: Node does not claim Rust billing deltas, including on shutdown', async (t) => {
+  const base = await tmpStore(t)
+  const policy = resolveEmbeddedControlPlanePolicy({ KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'all' })
+  const store = new ApiKeyStore({ db: base.db, rustOwnsUsageQueue: policy.rustOwnsUsageQueue })
+  const rec = store.create({ name: 'usage-owner', quota: 3 })
+  const billing = getCacheRuntime().billing
+  const claim = t.mock.method(billing, 'claimDirtyKeyUsage', async () => ({
+    entries: [],
+    redisClaims: [],
+    localEntries: [],
+  }))
+  const enqueue = t.mock.method(billing, 'accumulateKeyUsage', async () => true)
+  store.startUsageFlusher()
+  assert.equal(store._usageTimer, null)
+  store.recordUsage(rec, { input_tokens: 31, output_tokens: 7 }, { officialCost: 1.25 })
+  await store.flushPendingUsage()
+  await store.close()
+  assert.equal(claim.mock.callCount(), 0)
+  assert.equal(enqueue.mock.callCount(), 0)
+  const persisted = base.repo.getById(rec.id)
+  assert.equal(persisted.requests, 1)
+  assert.equal(persisted.quota_used, 1.25)
+})
+
+test('usage queue ownership follows embedded full-platform policy only', () => {
+  const env = { KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'all' }
+  assert.equal(resolveEmbeddedControlPlanePolicy(env).rustOwnsUsageQueue, true)
+  for (const override of [
+    { KIN_GATEWAY_EMBEDDED: '0' },
+    { KIN_RUST_DATAPLANE_MODE: 'shadow' },
+    { KIN_RUST_DATAPLANE_PLATFORMS: 'codex,gemini' },
+  ]) {
+    assert.equal(resolveEmbeddedControlPlanePolicy({ ...env, ...override }).rustOwnsUsageQueue, false)
+  }
 })
