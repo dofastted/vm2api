@@ -2,6 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { validTimezone } from '../../src/lib/core/timezone.mjs'
 import { GeminiOwnersRepo } from '../../src/lib/db/repos/gemini-owners-repo.mjs'
+import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 
 function fakeDb() {
   const rows = new Map()
@@ -174,4 +177,272 @@ test('a lookup that lands while an async write is in flight does not outlive the
   release()
   await clear
   assert.equal(repo.getOwner('env-a'), null)
+})
+
+test('GET /api/panel/gemini batch-prefetches PG stores, reuses unchanged views across +1 account, and surfaces Rust live inflight & OAuth effective_max_concurrency=1', async () => {
+  const envs = Array.from({ length: 55 }, (_, i) => ({
+    id: `gemini-${String(i).padStart(24, '0')}`,
+    name: `acct-${i}`,
+    proxy_id: 'proxy-1',
+    auth_state: 'authorized',
+    auth_method: i === 0 ? 'api_key' : 'oauth',
+    runtime_ready: true,
+    max_concurrency: 20,
+    active_slots: 0,
+    models: ['gemini-2.5-pro'],
+    models_discovered: true,
+    account: { state: 'ok', email: `u${i}@example.com` },
+    created_at: '2026-12-13T00:00:00Z',
+    updated_at: '2026-12-13T00:00:00Z',
+  }))
+  const counts = {
+    settingsGet: 0,
+    proxySnap: 0,
+    supplierMap: 0,
+    supplierGet: 0,
+    slotPrefetch: 0,
+    slotSyncResolve: 0,
+    lcPrefetch: 0,
+    lcSyncGet: 0,
+    liveFetch: 0,
+  }
+  const settingsData = new Map([
+    ['gemini_slot_prefs', {}],
+    ['gemini_config', { telemetry_enabled: true }],
+  ])
+  const settingsRepo = {
+    get(key, fallback) {
+      counts.settingsGet += 1
+      return settingsData.has(key) ? structuredClone(settingsData.get(key)) : fallback
+    },
+    set(key, value) {
+      settingsData.set(key, structuredClone(value))
+    },
+  }
+  const slotPrefs = createGeminiSlotPrefs(settingsRepo)
+  const proxyPool = {
+    snapshot() {
+      counts.proxySnap += 1
+      return { proxies: [{ id: 'proxy-1', enabled: true, status: 'ok', owner_user_id: null }] }
+    },
+    getProxyByIdWithAuth() {
+      return { id: 'proxy-1', url: 'socks5://203.0.113.10:1080' }
+    },
+  }
+  const supplierTagStore = {
+    mapFor() {
+      counts.supplierMap += 1
+      return new Map()
+    },
+    get() {
+      counts.supplierGet += 1
+      return null
+    },
+  }
+  const slotRegistry = {
+    async prefetchSlotIdentitiesAsync(items) {
+      counts.slotPrefetch += 1
+      const map = new Map()
+      for (const item of items) {
+        map.set(item.id, { slot_id: item.id, slot_code: 'g-01', slot_seq: 1 })
+      }
+      return map
+    },
+    resolveSlotIdentity() {
+      counts.slotSyncResolve += 1
+      return { slot_code: 'g-01', slot_seq: 1 }
+    },
+  }
+  const lifecycleTracker = {
+    async prefetchSlotLifecycleSummariesAsync(items) {
+      counts.lcPrefetch += 1
+      const map = new Map()
+      for (const item of items) {
+        map.set(item.id, { lifecycle_id: `lc-${item.id}`, requests: 1, total_cost: 0, total_tokens: 10 })
+      }
+      return map
+    },
+    getSlotLifecycleSummary() {
+      counts.lcSyncGet += 1
+      return { lifecycle_id: 'lc-sync', requests: 1, total_cost: 0, total_tokens: 10 }
+    },
+  }
+  const liveNodes = [
+    {
+      node_key: `gemini_env:${envs[0].id}`,
+      node_type: 'gemini_env',
+      node_id: envs[0].id,
+      schedulable: true,
+      in_flight: 3,
+      max_concurrency: 12,
+      max_sessions: 20,
+    },
+    {
+      node_key: `gemini_env:${envs[1].id}`,
+      node_type: 'gemini_env',
+      node_id: envs[1].id,
+      schedulable: true,
+      in_flight: 1,
+      max_concurrency: 1,
+      max_sessions: 20,
+    },
+  ]
+  const schedulerRuntime = {
+    async fetchLiveSnapshot() {
+      counts.liveFetch += 1
+      return { ok: true, nodes: liveNodes, pools: [] }
+    },
+    liveNodeState() {
+      return null
+    },
+  }
+  const geminiScheduler = {
+    // Legacy Node counter stays 0 when Rust gateway serves requests.
+    inflightOf: () => 0,
+    environmentRestriction: () => ({ restriction: null, circuit: null, liveNode: null }),
+  }
+
+  let clock = 10_000
+  const handler = createGeminiPanelHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+    },
+    readBody: async (req) => req.body || {},
+    proxyPool: () => proxyPool,
+    geminiSlotPrefs: slotPrefs,
+    geminiScheduler,
+    supplierTagStore,
+    slotRegistry,
+    lifecycleTracker,
+    requireComputerProfile: false,
+    getSchedulerRuntime: () => schedulerRuntime,
+    callHost: async (op, payload) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          payload_mode: 'crag_subscription',
+          environments: envs.map((e) => ({ ...e })),
+        }
+      }
+      if (op === 'create') {
+        const created = {
+          id: `gemini-${String(envs.length).padStart(24, '0')}`,
+          name: payload.name,
+          proxy_id: payload.proxy_id,
+          auth_state: 'authorized',
+          auth_method: 'oauth',
+          runtime_ready: true,
+          max_concurrency: 20,
+          active_slots: 0,
+          models: ['gemini-2.5-pro'],
+          models_discovered: true,
+          account: { state: 'ok', email: `u${envs.length}@example.com` },
+          created_at: '2026-12-13T00:01:00Z',
+          updated_at: '2026-12-13T00:01:00Z',
+        }
+        envs.push(created)
+        return created
+      }
+      throw new Error(`unexpected op ${op}`)
+    },
+    inventorySwrMs: 2_000,
+    now: () => clock,
+  })
+
+  const runGet = async () => {
+    const req = { method: 'GET', url: '/api/panel/gemini', headers: {} }
+    const res = {
+      headers: {},
+      setHeader(k, v) {
+        this.headers[k] = v
+      },
+    }
+    await handler(req, res, '/api/panel/gemini')
+    return res
+  }
+
+  const first = await runGet()
+  assert.equal(first.statusCode, 200)
+  assert.equal(first.body.data.environments.length, 55)
+  // Batch PG prefetch ran once, zero per-env sync fallbacks, O(1) settings/proxy/supplier reads.
+  assert.equal(counts.slotPrefetch, 1)
+  assert.equal(counts.lcPrefetch, 1)
+  assert.equal(counts.slotSyncResolve, 0)
+  assert.equal(counts.lcSyncGet, 0)
+  assert.equal(counts.supplierMap, 1)
+  assert.equal(counts.supplierGet, 0)
+  assert.equal(counts.proxySnap, 1)
+  assert.ok(counts.settingsGet <= 2, `expected <=2 settings reads via snapshot, got ${counts.settingsGet}`)
+
+  // Rust live in_flight overrides legacy Node inflight=0, and OAuth effective_max_concurrency is 1.
+  const apiKeyRow = first.body.data.environments[0]
+  const oauthBusyRow = first.body.data.environments[1]
+  const oauthIdleRow = first.body.data.environments[2]
+  assert.equal(apiKeyRow.inflight, 3)
+  assert.equal(apiKeyRow.effective_max_concurrency, 12)
+  assert.equal(oauthBusyRow.inflight, 1)
+  assert.equal(oauthBusyRow.effective_max_concurrency, 1)
+  assert.equal(oauthBusyRow.restricted, true)
+  assert.ok(oauthBusyRow.restrict_reasons.includes('seats_full'))
+  assert.equal(oauthIdleRow.inflight, 0)
+  assert.equal(oauthIdleRow.effective_max_concurrency, 1)
+
+  // Adding 1 more account invalidates inventoryCache without rebuilding the 55 unchanged views.
+  const createReq = {
+    method: 'POST',
+    url: '/api/panel/gemini/environments',
+    headers: {},
+    body: { name: 'acct-55', proxy_id: 'proxy-1' },
+  }
+  const createRes = {
+    headers: {},
+    setHeader(k, v) {
+      this.headers[k] = v
+    },
+  }
+  await handler(createReq, createRes, '/api/panel/gemini/environments')
+  assert.equal(createRes.statusCode, 200)
+
+  const second = await runGet()
+  assert.equal(second.statusCode, 200)
+  assert.equal(second.body.data.environments.length, 56)
+  // The 55 untouched environment views are reused by reference (no full rebuild).
+  assert.equal(second.body.data.environments[2], first.body.data.environments[2])
+  assert.equal(second.body.data.environments[54], first.body.data.environments[54])
+})
+
+test('PoolScheduler.seatSnapshot emits live gemini_seats from Rust scheduler liveSnapshot', () => {
+  const scheduler = new PoolScheduler({ config: { queue_max: 50 } })
+  const snap = scheduler.seatSnapshot({
+    global_queue_depth: 0,
+    queue_max: 50,
+    pools: [],
+    nodes: [
+      {
+        node_key: 'gemini_env:gemini-001',
+        node_type: 'gemini_env',
+        node_id: 'gemini-001',
+        main_pool: 'google',
+        in_flight: 1,
+        max_concurrency: 1,
+        availability_state: 'available',
+        restricted: true,
+        restrict_reasons: ['seats_full'],
+      },
+    ],
+  })
+  assert.deepEqual(snap.gemini_seats['gemini-001'], {
+    seats_used: 1,
+    seats_max: 1,
+    queue_depth: 0,
+    inflight: 1,
+    sessions: [],
+    schedule_rank: null,
+    schedule_rank_reason: null,
+    main_pool: 'google',
+    availability_state: 'available',
+    restricted: true,
+    restrict_reasons: ['seats_full'],
+  })
 })

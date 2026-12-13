@@ -912,8 +912,8 @@ describe('Gemini VM page full UI alignment', () => {
       billing_ready: true,
       kernel_version: '0.4.9',
       max_concurrency: 10,
-      active_slots: 2,
-      inflight: 2,
+      active_slots: 1,
+      inflight: 1,
       created_at: null,
       updated_at: null,
       models_discovered: true,
@@ -1012,8 +1012,8 @@ describe('Gemini VM page full UI alignment', () => {
       ['5h', 75],
       ['7d', 40],
     ])
-    expect(gemini.seats_used).toBe(2)
-    expect(gemini.seats_max).toBe(10)
+    expect(gemini.seats_used).toBe(1)
+    expect(gemini.seats_max).toBe(1)
 
     const renderNode = (node: ReactNode) =>
       renderToStaticMarkup(
@@ -1032,7 +1032,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(table).toContain('>可用 1/2 模型</span>')
     expect(table).not.toContain('不适用')
     expect(table).not.toContain('CRAGAnti')
-    expect(table).toContain('2/10')
+    expect(table).toContain('1/1')
     expect(table).toContain('$12.34')
     expect(table).toContain('$29')
     expect(table).toContain('>Pro</span>')

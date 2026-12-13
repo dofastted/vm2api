@@ -10,6 +10,11 @@ import type {
 } from '@/types/panel-vm'
 import { panelFetch } from '@/lib/api'
 import { hasSession } from '@/lib/session'
+import type {
+  GeminiEnvironment,
+  GeminiInventory,
+} from '@/features/import/gemini-environments'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 
 type QuotaDelta = Pick<
@@ -107,6 +112,61 @@ function sameStringArray(a: string[] | undefined, b: string[] | undefined) {
   if (a === b) return true
   if (!a || !b || a.length !== b.length) return false
   return a.every((item, i) => item === b[i])
+}
+
+export function mergeGeminiEnvironmentSeat(
+  env: GeminiEnvironment,
+  snap: PoolSeatSnapshot
+): GeminiEnvironment {
+  const geminiSeats = snap.gemini_seats
+  if (!geminiSeats) return env
+  const live = geminiSeats[env.id]
+  if (!live) return env
+  const nextInflight = Number(live.inflight ?? live.seats_used) || 0
+  const nextEffectiveMax =
+    typeof live.seats_max === 'number' &&
+    Number.isFinite(live.seats_max) &&
+    live.seats_max > 0
+      ? live.seats_max
+      : env.effective_max_concurrency
+  const sameAvail =
+    live.availability_state === undefined ||
+    env.availability_state === live.availability_state
+  const sameRestr =
+    live.restricted === undefined || env.restricted === live.restricted
+  const sameRestrReasons =
+    live.restrict_reasons === undefined ||
+    sameStringArray(env.restrict_reasons, live.restrict_reasons)
+  const sameUnavailReasons =
+    live.unavailable_reasons === undefined ||
+    sameStringArray(env.unavailable_reasons, live.unavailable_reasons)
+  if (
+    env.inflight === nextInflight &&
+    env.effective_max_concurrency === nextEffectiveMax &&
+    sameAvail &&
+    sameRestr &&
+    sameRestrReasons &&
+    sameUnavailReasons
+  ) {
+    return env
+  }
+  return {
+    ...env,
+    inflight: nextInflight,
+    ...(nextEffectiveMax != null
+      ? { effective_max_concurrency: nextEffectiveMax }
+      : {}),
+    ...(live.availability_state !== undefined
+      ? { availability_state: live.availability_state }
+      : {}),
+    ...(live.restricted !== undefined ? { restricted: live.restricted } : {}),
+    ...(live.restrict_reasons !== undefined
+      ? { restrict_reasons: live.restrict_reasons }
+      : {}),
+    ...(live.unavailable_reasons !== undefined
+      ? { unavailable_reasons: live.unavailable_reasons }
+      : {}),
+  }
 }
 
 /** 席位快照只覆盖 Claude 行（`seats_max` 非空）的实时字段；缺席即空闲。 */
@@ -256,17 +316,39 @@ export function usePoolSeatStream() {
           }
         }
       )
+      if (queue?.gemini_seats) {
+        qc.setQueryData<GeminiInventory>(GEMINI_INVENTORY_KEY, (prev) => {
+          if (!prev?.available || !Array.isArray(prev.environments)) return prev
+          let changed = false
+          const environments = prev.environments.map((env) => {
+            const next = mergeGeminiEnvironmentSeat(env, queue)
+            if (next !== env) changed = true
+            return next
+          })
+          return changed ? { ...prev, environments } : prev
+        })
+      }
     }
 
     // Save deltas for in-flight polls only. Later polls may have newer data.
-    const applyQuota = (changes: Record<string, QuotaDelta>, target?: string) => {
+    const applyQuota = (
+      changes: Record<string, QuotaDelta>,
+      target?: string
+    ) => {
       applying = true
       try {
         for (const query of qc.getQueryCache().getAll()) {
           const key = query.queryKey
-          if (!isLiveSeatQueryKey(key) || (target && query.queryHash !== target)) continue
+          if (
+            !isLiveSeatQueryKey(key) ||
+            (target && query.queryHash !== target)
+          )
+            continue
           if (!target && query.state.fetchStatus === 'fetching') {
-            pending.set(query.queryHash, { ...pending.get(query.queryHash), ...changes })
+            pending.set(query.queryHash, {
+              ...pending.get(query.queryHash),
+              ...changes,
+            })
           }
           const merge = (vm: Vm) => mergeQuotaVm(vm, changes)
           if (key[1] === 'vm') {
@@ -316,7 +398,11 @@ export function usePoolSeatStream() {
       if (event.type !== 'updated' && event.type !== 'removed') return
       if (!isLiveSeatQueryKey(event.query.queryKey)) return
       const key = event.query.queryHash
-      if (event.type === 'removed' || event.action.type === 'error' || event.action.type === 'fetch') {
+      if (
+        event.type === 'removed' ||
+        event.action.type === 'error' ||
+        event.action.type === 'fetch'
+      ) {
         pending.delete(key)
         return
       }

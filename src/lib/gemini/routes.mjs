@@ -620,7 +620,7 @@ function hostRequest(socketPath, operation, payload = {}, { signal = null, conne
   const timeout =
     operation === 'models' || operation === 'refresh'
       ? 45000
-      : ['create', 'redeem', 'terminal-start'].includes(operation)
+      : ['create', 'list', 'redeem', 'terminal-start'].includes(operation)
         ? 60000
         : 30000
   const body = JSON.stringify(payload ?? {})
@@ -1201,12 +1201,36 @@ function isGeminiEnvCredentialHealthy(env) {
   const accountState = env.account?.state
   return !accountState || accountState === 'ok' || accountState === 'partial'
 }
+function resolveLiveInflight(inflight, value, liveNode) {
+  const nodeInflight = Number.isSafeInteger(inflight) && inflight >= 0 ? inflight : null
+  const hostActive = Number.isSafeInteger(value?.active_slots) && value.active_slots >= 0 ? value.active_slots : null
+  const rustRaw = liveNode?.source === 'rust-live' ? Number(liveNode.in_flight) : NaN
+  const rustInflight = Number.isSafeInteger(rustRaw) && rustRaw >= 0 ? rustRaw : null
+  if (rustInflight != null) {
+    return Math.max(rustInflight, nodeInflight ?? 0)
+  }
+  if (nodeInflight != null || hostActive != null) {
+    return Math.max(nodeInflight ?? 0, hostActive ?? 0)
+  }
+  return null
+}
+
+function resolveEffectiveMaxConcurrency(value, liveNode) {
+  const configured = parseConcurrency(value?.max_concurrency)
+  const liveRaw = Number(liveNode?.max_concurrency)
+  const liveMax = Number.isSafeInteger(liveRaw) && liveRaw > 0 ? liveRaw : null
+  if (configured == null && liveMax == null) return null
+  if (value?.auth_method !== 'api_key') return 1
+  return liveMax ?? configured
+}
+
 function environmentView(
   value,
   {
     id,
     proxyId,
     proxyPool,
+    proxyLookup = null,
     withProxyReady = false,
     billingReady = false,
     ownerUserId = null,
@@ -1238,21 +1262,16 @@ function environmentView(
   }
   const normalizedOwner = normalizeOwnerId(ownerUserId)
   const proxyUrl =
-    proxyPool && (withProxyReady || value.last_inference != null || completionEvidence)
-      ? inventoryProxyUrl(proxyPool, value.proxy_id, normalizedOwner)
+    (proxyLookup || proxyPool) && (withProxyReady || value.last_inference != null || completionEvidence)
+      ? proxyLookup
+        ? proxyLookup.urlOf(value.proxy_id, normalizedOwner)
+        : inventoryProxyUrl(proxyPool, value.proxy_id, normalizedOwner)
       : undefined
   // Compare with the current configured endpoint and credentials, not only the ID.
   // The digest is private to the host/control plane and is not projected out.
   const matchesProxy =
-    proxyUrl &&
-    value.last_inference != null &&
-    crypto.createHash('sha256').update(proxyUrl).digest('hex') === value.last_inference_proxy_sha256
-  const resolvedInflight =
-    Number.isSafeInteger(inflight) && inflight >= 0
-      ? inflight
-      : Number.isSafeInteger(value.active_slots) && value.active_slots >= 0
-        ? value.active_slots
-        : null
+    proxyUrl && value.last_inference != null && inventoryProxyDigest(proxyUrl) === value.last_inference_proxy_sha256
+  const resolvedInflight = resolveLiveInflight(inflight, value, liveNode)
   const rawModelsList = items(
     Array.isArray(value.models) && value.models.length
       ? value.models
@@ -1507,6 +1526,7 @@ function environmentView(
   const quotaStatus = summarizeGeminiQuota(value.account, rawEnabledModels, nowMs)
   const effectiveSchedulable = (slotPref ? slotPref.schedulable !== false : true) && !effectiveUnschedulable
   const resolvedMaxConc = parseConcurrency(value.max_concurrency)
+  const effectiveMaxConc = resolveEffectiveMaxConcurrency(value, liveNode)
   const unavailableReasons = new Set()
   if (Array.isArray(liveNode?.unavailable_reasons)) {
     for (const r of liveNode.unavailable_reasons) {
@@ -1582,7 +1602,7 @@ function environmentView(
       const r = String(restriction.reason || '').toLowerCase()
       restrictReasons.add(r.includes('quota') ? 'quota_gate_reached' : 'rate_limited_429')
     }
-    if (resolvedMaxConc != null && resolvedInflight != null && resolvedInflight >= resolvedMaxConc) {
+    if (effectiveMaxConc != null && resolvedInflight != null && resolvedInflight >= effectiveMaxConc) {
       restrictReasons.add('seats_full')
     }
   }
@@ -1653,9 +1673,8 @@ function environmentView(
     ...(value.oauth_imported === true && value.auth_method === 'oauth' ? { oauth_imported: true } : {}),
     kernel_version: text(value.kernel_version),
     runtime_ready: value.runtime_ready === true,
-    ...(parseConcurrency(value.max_concurrency) != null
-      ? { max_concurrency: parseConcurrency(value.max_concurrency) }
-      : {}),
+    ...(resolvedMaxConc != null ? { max_concurrency: resolvedMaxConc } : {}),
+    ...(effectiveMaxConc != null ? { effective_max_concurrency: effectiveMaxConc } : {}),
     ...(Number.isSafeInteger(value.active_slots) && value.active_slots >= 0
       ? { active_slots: value.active_slots }
       : {}),
@@ -1827,6 +1846,64 @@ function inventoryProxyUrl(proxyPool, proxyId, ownerUserId) {
     if (error?.code !== 'gemini_proxy_unavailable') throw error
     return undefined
   }
+}
+
+function createInventoryProxyLookup(proxyPool) {
+  const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+  if (!pool) return null
+  const byOwner = new Map()
+  const urlCache = new Map()
+  const indexForOwner = (ownerKey) => {
+    let map = byOwner.get(ownerKey)
+    if (!map) {
+      map = new Map()
+      const list = pool.snapshot?.({ ownerUserId: ownerKey || null })?.proxies || []
+      for (const entry of list) {
+        if (entry?.id) map.set(entry.id, entry)
+      }
+      byOwner.set(ownerKey, map)
+    }
+    return map
+  }
+  const urlOf = (proxyId, ownerUserId = null) => {
+    if (!validId(proxyId)) return undefined
+    const targetOwner = normalizeOwnerId(ownerUserId) || ''
+    const cacheKey = `${targetOwner}\0${proxyId}`
+    if (urlCache.has(cacheKey)) return urlCache.get(cacheKey)
+    let proxy = indexForOwner(targetOwner).get(proxyId) || null
+    if (!proxy && targetOwner) {
+      proxy = indexForOwner('').get(proxyId) || null
+    }
+    const pOwner = normalizeOwnerId(proxy?.owner_user_id) || ''
+    const ownerAllowed = targetOwner ? !pOwner || pOwner === targetOwner : !pOwner
+    let resolvedUrl
+    if (proxy?.enabled && proxy.status !== 'dead' && ownerAllowed && !proxy.blocked_reason) {
+      try {
+        const url = new URL(pool.getProxyByIdWithAuth?.(proxyId)?.url)
+        const isSocks = url.protocol === 'socks5:' || url.protocol === 'socks5h:'
+        const isHttp = url.protocol === 'http:'
+        const port = url.port || (isHttp ? '80' : '')
+        if (
+          (isSocks || isHttp) &&
+          isAllowedProxyHost(url.hostname) &&
+          port &&
+          (!url.pathname || url.pathname === '/') &&
+          !url.hash &&
+          !url.search
+        ) {
+          if (isHttp) {
+            const auth = url.username || url.password ? `${url.username}${url.password ? `:${url.password}` : ''}@` : ''
+            resolvedUrl = `http://${auth}${url.hostname}:${port}`
+          } else {
+            resolvedUrl = url.href.replace(/^socks5:/, 'socks5h:')
+          }
+        }
+      } catch {}
+    }
+    urlCache.set(cacheKey, resolvedUrl)
+    return resolvedUrl
+  }
+  return { urlOf }
 }
 
 async function readEnvironment(callHost, id) {
@@ -3379,6 +3456,7 @@ export function createGeminiPanelHandler({
   const deferredSyncEnvs = new Map() // envId -> latest env snapshot
   let deferredSyncScheduled = false
   let inventoryCache = null // { at, body, etag }
+  let lastProjectedEntry = null // retained across invalidations for per-env incremental view reuse
   let inventoryInflight = null // Promise<{ at, body, etag }>
   let inventoryRefreshBg = null
   let inventoryEpoch = 0
@@ -3391,16 +3469,17 @@ export function createGeminiPanelHandler({
     }
     syncedEnvFingerprints.set(envId, fp)
   }
-  const invalidateInventoryCache = (envId = null) => {
+  const invalidateInventoryCache = (envId = null, { clearAllFingerprints = false } = {}) => {
     inventoryEpoch += 1
     inventoryCache = null
     inventoryInflight = null
     if (envId) {
       syncedEnvFingerprints.delete(envId)
       deferredSyncEnvs.delete(envId)
-    } else {
+    } else if (clearAllFingerprints) {
       syncedEnvFingerprints.clear()
       deferredSyncEnvs.clear()
+      lastProjectedEntry = null
     }
   }
   const maintenance = createGeminiMaintenanceHandler({ json, readBody, projectRoot, subscription: cragSubscription })
@@ -3612,8 +3691,8 @@ export function createGeminiPanelHandler({
   const resolvedInventorySwrMs =
     inventorySwrMs != null ? Math.max(0, Number(inventorySwrMs) || 0) : isMockHost ? 0 : 2_000
   const resolvedInventoryStaleMs = resolvedInventorySwrMs > 0 ? Math.max(resolvedInventorySwrMs * 2, 4_000) : 0
-  const envSyncFingerprintOf = (env) => {
-    const pref = slotPrefs.get(env.id)
+  const envSyncFingerprintOf = (env, prefsSnap = null) => {
+    const pref = (prefsSnap || slotPrefs).get(env.id)
     const email = geminiEmailOf(env) || ''
     const displayName = pref.display_name || env.name || ''
     const owner = normalizeOwnerId(envOwnerOf(env.id)) || ''
@@ -3641,7 +3720,10 @@ export function createGeminiPanelHandler({
       } catch {}
     }
   }
-  const syncEnvsForRead = (envs, { fullList = false } = {}) => {
+  const syncEnvsForRead = (
+    envs,
+    { fullList = false, prefsSnap = null, slotIdentityById = null, lifecycleById = null } = {},
+  ) => {
     const list = Array.isArray(envs) ? envs.filter((e) => e?.id) : []
     if (fullList) {
       const liveIds = new Set(list.map((e) => e.id))
@@ -3656,16 +3738,22 @@ export function createGeminiPanelHandler({
     const unbackfilled = []
     for (const env of list) {
       const slotId = canonicalSlotId(env.id, 'gemini')
-      const hasSlot = !slotRegistry || Boolean(slotRegistry.resolveSlotIdentity?.(slotId))
-      const needsLifecycle =
-        Boolean(lifecycleTracker) &&
-        !lifecycleTracker.getSlotLifecycleSummary?.(slotId) &&
-        isGeminiEnvCredentialHealthy(env)
+      const hasSlot =
+        !slotRegistry ||
+        Boolean(
+          slotIdentityById
+            ? (slotIdentityById.get(slotId) ?? slotIdentityById.get(env.id))
+            : slotRegistry.resolveSlotIdentity?.(slotId),
+        )
+      const hasLifecycle = lifecycleById
+        ? Boolean(lifecycleById.get(slotId) ?? lifecycleById.get(env.id))
+        : Boolean(lifecycleTracker?.getSlotLifecycleSummary?.(slotId))
+      const needsLifecycle = Boolean(lifecycleTracker) && !hasLifecycle && isGeminiEnvCredentialHealthy(env)
       if (!hasSlot || needsLifecycle) {
         unbackfilled.push(env)
         continue
       }
-      const fp = envSyncFingerprintOf(env)
+      const fp = envSyncFingerprintOf(env, prefsSnap)
       if (syncedEnvFingerprints.get(env.id) === fp) continue
       deferredSyncEnvs.set(env.id, env)
       if (!deferredSyncScheduled) {
@@ -3750,16 +3838,122 @@ export function createGeminiPanelHandler({
       }
     } catch {}
   }
-  const liveInflightOf = (envId) => {
-    if (geminiScheduler?.inflightOf) return geminiScheduler.inflightOf(envId)
-    return null
-  }
-  const restrictionFor = (envId) => {
-    if (!envId) return { restriction: null, circuit: null }
-    if (geminiScheduler?.environmentRestriction) {
-      return geminiScheduler.environmentRestriction(envId)
+  const resolveLiveRuntime = () =>
+    (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime) || null
+  const normalizeLiveNodeEntry = (node, ts) => {
+    if (!node || typeof node !== 'object') return null
+    const nodeUntil = Number(node.node_cooldown_until_ms) || 0
+    const cooldownLeftMs = Number(node.cooldown_left_ms) || (nodeUntil > ts ? nodeUntil - ts : 0)
+    const inCooldown = cooldownLeftMs > 0 || nodeUntil > ts
+    const modelCooldowns = Array.isArray(node.model_cooldowns)
+      ? node.model_cooldowns.filter((m) => m && (Number(m.cooldown_until_ms) > ts || Number(m.cooldown_left_ms) > 0))
+      : []
+    return {
+      node_key: String(node.node_key || ''),
+      main_pool: node.main_pool || null,
+      availability_state:
+        node.availability_state ||
+        (node.schedulable !== false && !node.permanent_unschedulable ? 'available' : 'unavailable'),
+      restricted: Boolean(node.restricted),
+      restrict_reasons: Array.isArray(node.restrict_reasons) ? node.restrict_reasons : [],
+      unavailable_reasons: Array.isArray(node.unavailable_reasons) ? node.unavailable_reasons : [],
+      restriction_until_ms: Number(node.restriction_until_ms) || null,
+      effective_sub_weight: Number(node.effective_sub_weight) || null,
+      schedulable: node.schedulable !== false && !node.permanent_unschedulable,
+      permanent_unschedulable: Boolean(node.permanent_unschedulable),
+      permanent_reason: node.permanent_reason || null,
+      unschedulable_reason: node.permanent_reason || node.unschedulable_reason || null,
+      in_cooldown: inCooldown,
+      cooldown_until_ms: nodeUntil > ts ? nodeUntil : cooldownLeftMs > 0 ? ts + cooldownLeftMs : 0,
+      cooldown_left_ms: Math.max(0, cooldownLeftMs),
+      cooldown_reason: node.node_cooldown_reason || null,
+      model_cooldowns: modelCooldowns,
+      consecutive_failures: Number(node.consecutive_failures) || 0,
+      probe_in_flight: Boolean(node.probe_in_flight),
+      in_flight: Number(node.in_flight) || 0,
+      max_concurrency: Number(node.max_concurrency) || 0,
+      max_sessions: Number(node.max_sessions) || 0,
+      sessions: Array.isArray(node.sessions) ? node.sessions : [],
+      health_mode: node.health_mode ?? null,
+      health_verdict: node.health_verdict ?? null,
+      source: 'rust-live',
     }
-    return { restriction: null, circuit: null }
+  }
+  const indexLiveNodesByKey = (liveSnap, ts = now()) => {
+    const map = new Map()
+    if (!Array.isArray(liveSnap?.nodes)) return map
+    for (const node of liveSnap.nodes) {
+      if (!node?.node_key) continue
+      const normalized = normalizeLiveNodeEntry(node, ts)
+      if (normalized) map.set(String(node.node_key), normalized)
+    }
+    return map
+  }
+  const restrictionFromLiveNode = (live) => {
+    if (!live) return { restriction: null, circuit: null, liveUnschedulable: null, modelCooldowns: [], liveNode: null }
+    const modelCooldowns = Array.isArray(live.model_cooldowns) ? live.model_cooldowns : []
+    if (live.permanent_unschedulable === true) {
+      const reason = live.permanent_reason || live.unschedulable_reason || 'permanent_unschedulable'
+      return {
+        restriction: {
+          reason,
+          text:
+            reason === 'permanent_ban' || reason === 'account_suspended' || reason === 'account_tos_disabled'
+              ? '账号永久不可调度'
+              : '不可调度',
+          until: null,
+          permanent: true,
+        },
+        circuit: null,
+        liveUnschedulable: { reason, permanent: true },
+        modelCooldowns,
+        liveNode: live,
+      }
+    }
+    if (live.in_cooldown) {
+      return {
+        restriction: {
+          reason: live.cooldown_reason || 'cooldown',
+          text: live.cooldown_reason === 'quota' || live.cooldown_reason === 'quota_exhausted' ? '额度冷却' : '冷却中',
+          until: live.cooldown_until_ms || null,
+        },
+        circuit: null,
+        liveUnschedulable: null,
+        modelCooldowns,
+        liveNode: live,
+      }
+    }
+    if (live.probe_in_flight) {
+      return {
+        restriction: { reason: 'probe_in_flight', text: '探测恢复中', until: null },
+        circuit: null,
+        liveUnschedulable: null,
+        modelCooldowns,
+        liveNode: live,
+      }
+    }
+    return { restriction: null, circuit: null, liveUnschedulable: null, modelCooldowns, liveNode: live }
+  }
+  const liveInflightOf = (envId, liveNode = null) => {
+    const nodeInf = geminiScheduler?.inflightOf ? geminiScheduler.inflightOf(envId) : null
+    return resolveLiveInflight(nodeInf, null, liveNode)
+  }
+  const restrictionFor = (envId, liveNodesByKey = null) => {
+    if (!envId) return { restriction: null, circuit: null, liveNode: null }
+    if (liveNodesByKey instanceof Map) {
+      const hit = liveNodesByKey.get(formatNodeKey('gemini_env', envId))
+      if (hit) return restrictionFromLiveNode(hit)
+    }
+    if (geminiScheduler?.environmentRestriction) {
+      const state = geminiScheduler.environmentRestriction(envId)
+      if (state?.liveNode) return state
+      const directLive = resolveLiveRuntime()?.liveNodeState?.(formatNodeKey('gemini_env', envId), now()) || null
+      if (directLive) return restrictionFromLiveNode(directLive)
+      return state
+    }
+    const directLive = resolveLiveRuntime()?.liveNodeState?.(formatNodeKey('gemini_env', envId), now()) || null
+    if (directLive) return restrictionFromLiveNode(directLive)
+    return { restriction: null, circuit: null, liveNode: null }
   }
   const syncDiscoveredAgySlotModels = (env) => {
     if (!env || env.auth_method !== 'oauth' || !Array.isArray(env.models) || !env.models.length) return
@@ -3931,7 +4125,11 @@ export function createGeminiPanelHandler({
     return { cancelled: true, auto_stop: clear ? null : cancelledRecord }
   }
   const toEnvView = (value, opts = {}) => {
-    const runtimeState = restrictionFor(value?.id)
+    const runtimeState = Object.hasOwn(opts, 'runtimeState')
+      ? opts.runtimeState
+      : restrictionFor(value?.id, opts.liveNodesByKey || null)
+    const liveNode = Object.hasOwn(opts, 'liveNode') ? opts.liveNode : runtimeState.liveNode || null
+    const prefsSource = opts.prefsSnap || slotPrefs
     const supplierTag =
       supplierTagStore != null
         ? Object.hasOwn(opts, 'supplierTag')
@@ -3948,20 +4146,23 @@ export function createGeminiPanelHandler({
         : undefined
     return environmentView(value, {
       proxyPool,
+      proxyLookup: opts.proxyLookup || null,
       billingReady,
       ownerUserId: Object.hasOwn(opts, 'ownerUserId') ? opts.ownerUserId : envOwnerOf(value?.id),
-      inflight: Object.hasOwn(opts, 'inflight') ? opts.inflight : liveInflightOf(value?.id),
+      inflight: Object.hasOwn(opts, 'inflight') ? opts.inflight : liveInflightOf(value?.id, liveNode),
       completionEvidence: geminiScheduler?.completionEvidence,
       nowMs: now(),
-      slotPref: {
-        ...slotPrefs.resolved(value?.id),
-        subscription_expires_account: slotPrefs.get(value?.id).subscription_expires_account,
-      },
-      globalConfig: slotPrefs.getConfig(),
+      slotPref: Object.hasOwn(opts, 'slotPref')
+        ? opts.slotPref
+        : {
+            ...prefsSource.resolved(value?.id),
+            subscription_expires_account: prefsSource.get(value?.id).subscription_expires_account,
+          },
+      globalConfig: Object.hasOwn(opts, 'globalConfig') ? opts.globalConfig : prefsSource.getConfig(),
       restriction: runtimeState.restriction,
       circuit: runtimeState.circuit,
       liveUnschedulable: runtimeState.liveUnschedulable || null,
-      liveNode: runtimeState.liveNode || null,
+      liveNode,
       slotIdentity,
       ...(credentialLifecycle !== undefined ? { credentialLifecycle } : {}),
       ...(supplierTag !== undefined ? { supplierTag } : {}),
@@ -4083,7 +4284,11 @@ export function createGeminiPanelHandler({
       try {
         return await handleGeminiPanelUnlocked(req, res, pathname)
       } finally {
-        if (isWriteMethod) invalidateInventoryCache(resource ? resource[1] : null)
+        if (isWriteMethod) {
+          invalidateInventoryCache(resource ? resource[1] : null, {
+            clearAllFingerprints: pathname === `${PANEL_PATH}/config`,
+          })
+        }
       }
     }
     // Host operations yield. Serialize all configuration endpoints for the same
@@ -4375,20 +4580,39 @@ export function createGeminiPanelHandler({
           filterSupplierRaw != null && filterSupplierRaw !== '' ? String(filterSupplierRaw).trim() : null
         // Returns the whole-list stamp plus each environment's own row, so a change to one environment's
         // overlay (live inflight moves on every request) re-renders that environment only.
-        const computeInventoryOverlayStamp = (rawEnvs) => {
-          const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
-          const globalCfg = slotPrefs.getConfig()
+        const computeInventoryOverlayStamp = (
+          rawEnvs,
+          { prefsSnap = null, supplierById = undefined, proxyLookup = null, liveNodesByKey = null } = {},
+        ) => {
+          const resolvedPrefs =
+            prefsSnap || (typeof slotPrefs.snapshot === 'function' ? slotPrefs.snapshot() : slotPrefs)
+          const resolvedSuppliers =
+            supplierById !== undefined
+              ? supplierById
+              : typeof supplierTagStore?.mapFor === 'function'
+                ? supplierTagStore.mapFor('gemini')
+                : null
+          const resolvedProxyLookup =
+            proxyLookup || createInventoryProxyLookup(typeof proxyPool === 'function' ? proxyPool() : proxyPool)
+          const globalCfg = resolvedPrefs.getConfig()
           const items = [Boolean(globalCfg?.telemetry_enabled)]
           const rows = new Map()
+          const runtimeById = new Map()
           for (const rawEnv of Array.isArray(rawEnvs) ? rawEnvs : []) {
             const id = rawEnv?.id
             if (!id) continue
             const owner = normalizeOwnerId(envOwnerOf(id))
-            const supplier = supplierTagStore != null ? (supplierTagStore.get('gemini', id) ?? null) : null
-            const resolvedPref = slotPrefs.resolved(id)
-            const storedPref = slotPrefs.get(id)
-            const runtimeState = restrictionFor(id)
-            const proxyUrl = pool ? inventoryProxyUrl(pool, rawEnv.proxy_id, owner) : undefined
+            const supplier =
+              resolvedSuppliers != null
+                ? (resolvedSuppliers.get(id) ?? null)
+                : supplierTagStore != null
+                  ? (supplierTagStore.get('gemini', id) ?? null)
+                  : null
+            const resolvedPref = resolvedPrefs.resolved(id)
+            const storedPref = resolvedPrefs.get(id)
+            const runtimeState = restrictionFor(id, liveNodesByKey)
+            runtimeById.set(id, runtimeState)
+            const proxyUrl = resolvedProxyLookup ? resolvedProxyLookup.urlOf(rawEnv.proxy_id, owner) : undefined
             // A credential or endpoint change invalidates inference evidence even if both proxies are ready.
             const proxyDigest = proxyUrl ? inventoryProxyDigest(proxyUrl) : null
             const row = [
@@ -4396,7 +4620,7 @@ export function createGeminiPanelHandler({
               owner,
               supplier,
               proxyDigest,
-              liveInflightOf(id),
+              liveInflightOf(id, runtimeState?.liveNode || null),
               resolvedPref,
               storedPref?.subscription_expires_account ?? null,
               runtimeState?.restriction ?? null,
@@ -4407,30 +4631,79 @@ export function createGeminiPanelHandler({
             items.push(row)
             rows.set(id, JSON.stringify(row))
           }
-          return { stamp: JSON.stringify(items), global: JSON.stringify(items[0]), rows }
+          return {
+            stamp: JSON.stringify(items),
+            global: JSON.stringify(items[0]),
+            rows,
+            prefsSnap: resolvedPrefs,
+            supplierById: resolvedSuppliers,
+            proxyLookup: resolvedProxyLookup,
+            runtimeById,
+          }
         }
-        const projectInventoryEntry = ({ at, rawView, subscription, billingByEnvId, overlay, previous = null }) => {
-          syncEnvsForRead(rawView.environments, { fullList: true })
-          // Reprojecting a cached entry: environments whose overlay row did not change keep the view built
-          // for this same entry, exactly as the whole body was kept while the stamp did not change.
-          const reuse =
-            previous &&
-            previous.rawView === rawView &&
-            previous.billingByEnvId === billingByEnvId &&
-            previous.overlayGlobal === overlay.global
-              ? previous
-              : null
+        const projectInventoryEntry = ({
+          at,
+          rawView,
+          subscription,
+          billingByEnvId,
+          overlay,
+          slotIdentityById = null,
+          lifecycleById = null,
+          liveNodesByKey = null,
+          previous = null,
+        }) => {
+          syncEnvsForRead(rawView.environments, {
+            fullList: true,
+            prefsSnap: overlay.prefsSnap,
+            slotIdentityById,
+            lifecycleById,
+          })
+          // Reuse unchanged per-environment views even across fresh `list` responses
+          // (e.g. adding 1 account only renders that new account instead of rebuilding all 50+).
+          const prev = previous && previous.overlayGlobal === overlay.global ? previous : null
+          const sameRawRef = Boolean(prev && prev.rawView === rawView)
+          const sameBillingRef = Boolean(prev && prev.billingByEnvId === billingByEnvId)
           const viewsById = new Map()
+          const rawRowKeys = new Map()
+          const billingRowKeys = new Map()
           const envViews = rawView.environments.map((value) => {
             const id = value?.id
-            const kept = reuse && id ? reuse.viewsById?.get(id) : undefined
-            if (kept && reuse.overlayRows?.get(id) === overlay.rows.get(id)) {
+            const billingRow = id ? billingByEnvId.get(id) : undefined
+            const rawKey = sameRawRef ? prev.rawRowKeys?.get(id) : JSON.stringify(value)
+            const billingKey = sameBillingRef
+              ? prev.billingRowKeys?.get(id)
+              : billingRow
+                ? JSON.stringify(billingRow)
+                : ''
+            if (id) {
+              rawRowKeys.set(id, rawKey)
+              billingRowKeys.set(id, billingKey)
+            }
+            const kept = prev && id ? prev.viewsById?.get(id) : undefined
+            const canReuse =
+              Boolean(kept) &&
+              prev.overlayRows?.get(id) === overlay.rows.get(id) &&
+              (sameRawRef || prev.rawRowKeys?.get(id) === rawKey) &&
+              (sameBillingRef || prev.billingRowKeys?.get(id) === billingKey)
+            if (canReuse) {
               viewsById.set(id, kept)
               return kept
             }
+            const canonicalId = id ? canonicalSlotId(id, 'gemini') : id
+            const runtimeState = id ? overlay.runtimeById?.get(id) : undefined
             const view = toEnvView(value, {
               withProxyReady: true,
-              usage: geminiUsageView(billingByEnvId.get(value?.id)),
+              usage: geminiUsageView(billingRow),
+              prefsSnap: overlay.prefsSnap,
+              proxyLookup: overlay.proxyLookup,
+              ...(overlay.supplierById != null && id ? { supplierTag: overlay.supplierById.get(id) ?? null } : {}),
+              ...(runtimeState ? { runtimeState, liveNode: runtimeState.liveNode || null } : { liveNodesByKey }),
+              ...(slotIdentityById && canonicalId
+                ? { slotIdentity: slotIdentityById.get(canonicalId) ?? slotIdentityById.get(id) ?? null }
+                : {}),
+              ...(lifecycleTracker && lifecycleById && canonicalId
+                ? { credentialLifecycle: lifecycleById.get(canonicalId) ?? lifecycleById.get(id) ?? null }
+                : {}),
             })
             if (id) viewsById.set(id, view)
             return view
@@ -4446,7 +4719,7 @@ export function createGeminiPanelHandler({
             environments: envViews,
           }
           const body = { ok: true, data: fullInventory }
-          return {
+          const entry = {
             at,
             rawView,
             subscription,
@@ -4454,10 +4727,14 @@ export function createGeminiPanelHandler({
             overlayStamp: overlay.stamp,
             overlayGlobal: overlay.global,
             overlayRows: overlay.rows,
+            rawRowKeys,
+            billingRowKeys,
             viewsById,
             body,
             etag: computeEtag(body),
           }
+          lastProjectedEntry = entry
+          return entry
         }
         const loadBaseInventory = async (forceRefresh) => {
           const loadEpoch = inventoryEpoch
@@ -4475,19 +4752,38 @@ export function createGeminiPanelHandler({
               if (!Array.isArray(view?.environments)) throw hostError(PROTOCOL_ERROR)
             }
           }
-          const [subscription, billingByEnvId] = await Promise.all([
+          const envIds = view.environments.map((item) => item?.id).filter(Boolean)
+          const prefItems = envIds.map((envId) => ({ id: canonicalSlotId(envId, 'gemini'), provider: 'gemini' }))
+          const liveRt = resolveLiveRuntime()
+          const [subscription, billingByEnvId, slotIdentityById, lifecycleById, liveSnap] = await Promise.all([
             cragSubscription ? cragSubscription.status().catch(() => null) : null,
             indexGeminiBillingAccountsAsync(requestLog, {
               bypass: forceRefresh,
-              envIds: view.environments.map((item) => item?.id),
+              envIds,
             }),
+            typeof slotRegistry?.prefetchSlotIdentitiesAsync === 'function'
+              ? Promise.resolve(slotRegistry.prefetchSlotIdentitiesAsync(prefItems, { force: forceRefresh })).catch(
+                  () => null,
+                )
+              : null,
+            typeof lifecycleTracker?.prefetchSlotLifecycleSummariesAsync === 'function'
+              ? Promise.resolve(lifecycleTracker.prefetchSlotLifecycleSummariesAsync(prefItems)).catch(() => null)
+              : null,
+            typeof liveRt?.fetchLiveSnapshot === 'function'
+              ? Promise.resolve(liveRt.fetchLiveSnapshot({ force: forceRefresh })).catch(() => null)
+              : null,
           ])
+          const liveNodesByKey = indexLiveNodesByKey(liveSnap, now())
           const entry = projectInventoryEntry({
             at: now(),
             rawView: view,
             subscription,
             billingByEnvId,
-            overlay: computeInventoryOverlayStamp(view.environments),
+            overlay: computeInventoryOverlayStamp(view.environments, { liveNodesByKey }),
+            slotIdentityById,
+            lifecycleById,
+            liveNodesByKey,
+            previous: lastProjectedEntry,
           })
           if (resolvedInventorySwrMs > 0 && loadEpoch === inventoryEpoch) inventoryCache = entry
           return entry
@@ -4531,7 +4827,13 @@ export function createGeminiPanelHandler({
           cacheStatus = bypass ? 'bypass' : 'miss'
         }
         if (baseEntry?.rawView?.environments && (cacheStatus === 'hit' || cacheStatus === 'stale')) {
-          const current = computeInventoryOverlayStamp(baseEntry.rawView.environments)
+          const liveRt = resolveLiveRuntime()
+          const liveSnap =
+            typeof liveRt?.fetchLiveSnapshot === 'function'
+              ? await Promise.resolve(liveRt.fetchLiveSnapshot()).catch(() => null)
+              : null
+          const liveNodesByKey = indexLiveNodesByKey(liveSnap, now())
+          const current = computeInventoryOverlayStamp(baseEntry.rawView.environments, { liveNodesByKey })
           if (current.stamp !== baseEntry.overlayStamp) {
             const reprojected = projectInventoryEntry({
               at: baseEntry.at,
@@ -4539,6 +4841,7 @@ export function createGeminiPanelHandler({
               subscription: baseEntry.subscription,
               billingByEnvId: baseEntry.billingByEnvId,
               overlay: current,
+              liveNodesByKey,
               previous: baseEntry,
             })
             if (inventoryCache === baseEntry) inventoryCache = reprojected
