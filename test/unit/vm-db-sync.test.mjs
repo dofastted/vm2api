@@ -21,6 +21,7 @@ import {
   flushVmDbSyncAsync,
   resetVmDbSyncState,
   getVmDbSyncFailureCount,
+  startVmWatch,
 } from '../../src/lib/vm/vm-db-sync.mjs'
 import { setVmWriteHook, atomicWriteJson } from '../../src/lib/vm/vm-file.mjs'
 import { persistOauthToVm } from '../../src/lib/oauth/oauth-credentials.mjs'
@@ -594,4 +595,41 @@ test('decryptString enforces 3-part enc:v1 format, 12-byte IV, and 16-byte GCM a
   const shortIvB64 = crypto.randomBytes(8).toString('base64')
   const validTagB64 = crypto.randomBytes(16).toString('base64')
   assert.throws(() => decryptString(`enc:v1:${shortIvB64}:${validTagB64}:${ctB64}`, secret), /IV length/)
+})
+
+test('startVmWatch seeds an mtime baseline so an unmodified record is not re-synced as an external edit', async () => {
+  // Regression for the watcher treating records with no baseline as external edits: when a platform
+  // replays creation events for files that existed before `fs.watch` started (macOS FSEvents does;
+  // Linux inotify does not), the untouched file must not overwrite newer DB state.
+  seedVmFile('vm-seed-1', { name: 'file-on-disk' })
+  const file = path.join(project, 'vms', 'vm-seed-1.json')
+
+  initVmDbSync(project, { watch: false })
+  // `initVmDbSync` itself repairs proxy/SMBIOS fields on disk, so snapshot the record only after it
+  // settles; from here on nothing may rewrite the file.
+  const contentBefore = fs.readFileSync(file, 'utf8')
+  // Drop every baseline to reproduce "loaded with no mtime recorded" without touching the files.
+  resetVmDbSyncState()
+
+  // The DB row carries an OLDER file_mtime_ms than the record on disk: this is the only window the
+  // baseline protects, because `syncChangedVmFilesPgAsync`'s own `prevMtime < mtimeFloor` guard
+  // already covers a newer DB row on its own.
+  const repo = new VmsRepo(getDb())
+  repo.upsertFromVmJson({ id: 'vm-seed-1', name: 'panel-edited' }, { mtimeMs: 1 })
+  assert.equal(repo.get('vm-seed-1').vm.name, 'panel-edited')
+
+  assert.equal(startVmWatch(project), true)
+
+  // Replay the pre-existing file as a watch event without changing content or mtime: rewriting the
+  // identical atime/mtime pair wakes the watcher while leaving the compared mtime untouched.
+  const statBefore = fs.statSync(file)
+  fs.utimesSync(file, statBefore.atime, statBefore.mtime)
+  await new Promise((resolve) => setTimeout(resolve, 900))
+
+  assert.equal(fs.readFileSync(file, 'utf8'), contentBefore, 'probe must not rewrite the record')
+  assert.equal(
+    repo.get('vm-seed-1').vm.name,
+    'panel-edited',
+    'an unmodified record must not be synced over newer DB state',
+  )
 })

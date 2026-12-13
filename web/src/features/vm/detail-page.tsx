@@ -184,9 +184,11 @@ export function VmDetailBody({
   })
   usePoolSeatStream()
 
-  // 桌面依赖槽容器：Codex 槽没有容器，不显示该页签。
+  const desktopSupported =
+    detail.data?.desktop_supported ??
+    (!!detail.data?.vm && !isCodexVm(detail.data.vm))
   const tabs = vmDetailTabs(perms).filter(
-    (t) => t !== 'desktop' || (!!detail.data?.vm && !isCodexVm(detail.data.vm))
+    (t) => t !== 'desktop' || desktopSupported
   )
   const tab = visibleTab(wantedTab, tabs)
 

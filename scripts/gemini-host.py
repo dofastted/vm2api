@@ -1,6 +1,7 @@
 import argparse
 import base64
 import codecs
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import grp
@@ -30,6 +31,7 @@ import sys
 import termios
 import threading
 import time
+import zlib
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
@@ -6827,6 +6829,15 @@ class Host:
             except (OSError, RuntimeError):
                 pass
         self.inspect_payload()
+        if self.payload_mode == "crag_subscription" and self.environments:
+            boot_envs = [dict(e) for e in self.environments.values()]
+            threading.Thread(
+                target=self._prewarm_license_cache_unlocked,
+                args=(boot_envs,),
+                kwargs={"allow_swr": False},
+                name="gemini-license-boot-prewarm",
+                daemon=True,
+            ).start()
 
     def env_uid(self, env):
         return self.uid_base + (env["slot"] % MAX_NETNS_SLOTS)
@@ -10963,6 +10974,13 @@ class Host:
             self._license_status_cache = cache
         return lock, cache
 
+    def _license_inflight_map(self):
+        inflight = getattr(self, "_license_status_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._license_status_inflight = inflight
+        return inflight
+
     def _invalidate_license_cache(self, env_id=None):
         lock, cache = self._license_cache_state()
         with lock:
@@ -10970,6 +10988,31 @@ class Host:
                 cache.clear()
             else:
                 cache.pop(env_id, None)
+
+    @staticmethod
+    def _license_valid_ttl_secs(env_id):
+        # Spread valid TTL across 300..359s per env so 50+ accounts never expire
+        # in a single thundering-herd wave while hard file changes still invalidate immediately.
+        jitter = zlib.crc32(str(env_id).encode("utf-8")) % 60
+        return 300.0 + float(jitter)
+
+    @staticmethod
+    def _license_fp_swr_compatible(cached_fp, current_fp):
+        # Index 9 is the shared host `entitlement.code` stat token. When adding one
+        # new account updates the host roster file, already-verified environments
+        # with unchanged per-env/payload/revocation files can serve SWR on `list`
+        # and revalidate asynchronously instead of stalling >50 serial bwrap forks.
+        # Deleting `entitlement.code` (token becomes None) fails closed immediately.
+        if (
+            not isinstance(cached_fp, tuple)
+            or not isinstance(current_fp, tuple)
+            or len(cached_fp) != 13
+            or len(current_fp) != 13
+        ):
+            return False
+        if cached_fp[9] is None or current_fp[9] is None:
+            return False
+        return cached_fp[:9] == current_fp[:9] and cached_fp[10:] == current_fp[10:]
 
     def _license_status_fingerprint(self, env):
         env_id = env["id"]
@@ -10993,7 +11036,7 @@ class Host:
             self._stat_token(Path("/etc/machine-id")),
         )
 
-    def _get_cached_license_status(self, env):
+    def _get_cached_license_status(self, env, *, allow_swr=False):
         env_id = env["id"]
         fp = self._license_status_fingerprint(env)
         lock, cache = self._license_cache_state()
@@ -11004,18 +11047,50 @@ class Host:
             if entry is None:
                 return None, fp
             cached_fp, cached_at, status = entry
-            ttl = 30.0 if status.get("valid") is True else 5.0
-            if cached_fp != fp or (now_mono - cached_at) >= ttl:
-                return None, fp
+            is_valid = status.get("valid") is True
             expires_at = status.get("expires_at")
             if isinstance(expires_at, (int, float)) and now_wall >= expires_at:
                 return None, fp
             not_before = status.get("not_before")
             if isinstance(not_before, (int, float)) and now_wall < not_before:
                 return None, fp
-            return dict(status), fp
+            ttl = self._license_valid_ttl_secs(env_id) if is_valid else 5.0
+            if cached_fp == fp and (now_mono - cached_at) < ttl:
+                return dict(status), fp
+            if (
+                allow_swr
+                and is_valid
+                and self._license_fp_swr_compatible(cached_fp, fp)
+            ):
+                return dict(status), fp
+            return None, fp
 
-    def license_status(self, env, *, use_cache=True):
+    def _needs_license_refresh(self, env):
+        env_id = env["id"]
+        fp = self._license_status_fingerprint(env)
+        lock, cache = self._license_cache_state()
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        with lock:
+            entry = cache.get(env_id)
+            if entry is None:
+                return "missing"
+            cached_fp, cached_at, status = entry
+            is_valid = status.get("valid") is True
+            expires_at = status.get("expires_at")
+            if isinstance(expires_at, (int, float)) and now_wall >= expires_at:
+                return "missing"
+            not_before = status.get("not_before")
+            if isinstance(not_before, (int, float)) and now_wall < not_before:
+                return "missing"
+            ttl = self._license_valid_ttl_secs(env_id) if is_valid else 5.0
+            if cached_fp == fp and (now_mono - cached_at) < ttl:
+                return "fresh"
+            if is_valid and self._license_fp_swr_compatible(cached_fp, fp):
+                return "stale"
+            return "missing"
+
+    def license_status(self, env, *, use_cache=True, allow_swr=False):
         if env.get("auth_method", "oauth") == "api_key":
             return {
                 "product": "craggemini",
@@ -11026,65 +11101,95 @@ class Host:
             }
         fp = None
         if use_cache:
-            cached, fp = self._get_cached_license_status(env)
+            cached, fp = self._get_cached_license_status(env, allow_swr=allow_swr)
+            if cached is not None:
+                return cached
+        env_id = env["id"]
+        # Per-env singleflight so concurrent list/get requests do not fork duplicate
+        # bwrap license checks for the same environment.
+        leader = True
+        wait_event = None
+        if use_cache:
+            lock, _ = self._license_cache_state()
+            with lock:
+                inflight = self._license_inflight_map()
+                existing_event = inflight.get(env_id)
+                if existing_event is not None:
+                    leader = False
+                    wait_event = existing_event
+                else:
+                    wait_event = threading.Event()
+                    inflight[env_id] = wait_event
+        if not leader and wait_event is not None:
+            wait_event.wait(timeout=15.0)
+            cached, fp = self._get_cached_license_status(env, allow_swr=allow_swr)
             if cached is not None:
                 return cached
         try:
-            status = self.run_craggemini_license_cli(env, ["--license-status"])
-            status = reconcile_craggemini_license_status(
-                status,
-                expected_payload_key_id=(
-                    self._expected_payload_key_id()
-                    if self.payload_mode == "crag_subscription"
-                    else None
-                ),
-                permit_payload_key_id=(
-                    None
-                    if status.get("payload_key_id")
-                    else self._read_env_permit_payload_key_id(env)
-                ),
-                sync_pending=self._crag_host_sync_pending(),
-            )
-            status.setdefault("product", "craggemini")
-            status["seat_required"] = True
-        except Failure as error:
-            code = (
-                error.code
-                if error.code in LICENSE_ERROR_CODES
-                or error.code in SANDBOX_ERROR_CODES
-                or error.code in HOST_RESOURCE_ERROR_CODES
-                else "license_unconfigured"
-            )
-            status = {
-                "product": "craggemini",
-                "status": (
-                    "unlicensed"
-                    if code == "license_required"
-                    else "sync_pending"
-                    if code == "gemini_subscription_sync_pending"
-                    else "host_resource_exhausted"
-                    if code in HOST_RESOURCE_ERROR_CODES
-                    else "unconfigured"
-                ),
-                "valid": False,
-                "seat_required": True,
-                **(
-                    {"sync_pending": True}
-                    if code == "gemini_subscription_sync_pending"
-                    else {}
-                ),
-                "vm_id": env["id"],
-                "code": code,
-            }
-        if use_cache:
-            if fp is None:
-                fp = self._license_status_fingerprint(env)
-            lock, cache = self._license_cache_state()
-            with lock:
-                if len(cache) > MAX_ENVIRONMENTS * 2:
-                    cache.clear()
-                cache[env["id"]] = (fp, time.monotonic(), dict(status))
-        return status
+            try:
+                status = self.run_craggemini_license_cli(env, ["--license-status"])
+                status = reconcile_craggemini_license_status(
+                    status,
+                    expected_payload_key_id=(
+                        self._expected_payload_key_id()
+                        if self.payload_mode == "crag_subscription"
+                        else None
+                    ),
+                    permit_payload_key_id=(
+                        None
+                        if status.get("payload_key_id")
+                        else self._read_env_permit_payload_key_id(env)
+                    ),
+                    sync_pending=self._crag_host_sync_pending(),
+                )
+                status.setdefault("product", "craggemini")
+                status["seat_required"] = True
+            except Failure as error:
+                code = (
+                    error.code
+                    if error.code in LICENSE_ERROR_CODES
+                    or error.code in SANDBOX_ERROR_CODES
+                    or error.code in HOST_RESOURCE_ERROR_CODES
+                    else "license_unconfigured"
+                )
+                status = {
+                    "product": "craggemini",
+                    "status": (
+                        "unlicensed"
+                        if code == "license_required"
+                        else "sync_pending"
+                        if code == "gemini_subscription_sync_pending"
+                        else "host_resource_exhausted"
+                        if code in HOST_RESOURCE_ERROR_CODES
+                        else "unconfigured"
+                    ),
+                    "valid": False,
+                    "seat_required": True,
+                    **(
+                        {"sync_pending": True}
+                        if code == "gemini_subscription_sync_pending"
+                        else {}
+                    ),
+                    "vm_id": env["id"],
+                    "code": code,
+                }
+            if use_cache:
+                if fp is None:
+                    fp = self._license_status_fingerprint(env)
+                lock, cache = self._license_cache_state()
+                with lock:
+                    if len(cache) > MAX_ENVIRONMENTS * 2:
+                        cache.clear()
+                    cache[env["id"]] = (fp, time.monotonic(), dict(status))
+            return status
+        finally:
+            if use_cache and leader and wait_event is not None:
+                lock, _ = self._license_cache_state()
+                with lock:
+                    inflight = self._license_inflight_map()
+                    if inflight.get(env_id) is wait_event:
+                        inflight.pop(env_id, None)
+                wait_event.set()
 
     def license_release_candidate(self, env):
         if env.get("auth_method", "oauth") != "oauth":
@@ -11122,7 +11227,7 @@ class Host:
         self._invalidate_license_cache(identifier)
         return {"cleared": True}
 
-    def view(self, env):
+    def view(self, env, *, allow_license_swr=False):
         account = env.get("account", {})
         method = env.get("auth_method", "oauth")
         session = self.native_sessions.get(env["id"])
@@ -11145,7 +11250,7 @@ class Host:
             )
         )
         crag_license = (
-            self.license_status(env)
+            self.license_status(env, allow_swr=allow_license_swr)
             if self.payload_mode == "crag_subscription"
             else None
         )
@@ -11650,13 +11755,77 @@ class Host:
             self._sync_live_runtime_token(env)
         return view
 
-    def _prewarm_license_cache_unlocked(self, envs):
+    def _run_license_prewarm_batch(self, envs, *, max_workers=None):
+        if not envs:
+            return
+        if len(envs) == 1:
+            self.license_status(envs[0], use_cache=True, allow_swr=False)
+            return
+        workers = max_workers or min(8, max(2, os.cpu_count() or 4))
+        workers = max(1, min(workers, len(envs)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gemini-lic") as pool:
+            futures = [
+                pool.submit(self.license_status, env, use_cache=True, allow_swr=False)
+                for env in envs
+            ]
+            for fut in futures:
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+
+    def _schedule_bg_license_refresh(self, envs):
+        if not envs:
+            return
+        lock, _ = self._license_cache_state()
+        with lock:
+            bg_queued = getattr(self, "_license_bg_queued", None)
+            if bg_queued is None:
+                bg_queued = set()
+                self._license_bg_queued = bg_queued
+            todo = []
+            for env in envs:
+                env_id = env.get("id")
+                if env_id and env_id not in bg_queued:
+                    bg_queued.add(env_id)
+                    todo.append(env)
+        if not todo:
+            return
+
+        def _worker():
+            try:
+                self._run_license_prewarm_batch(todo, max_workers=4)
+            finally:
+                w_lock, _ = self._license_cache_state()
+                with w_lock:
+                    q = getattr(self, "_license_bg_queued", None)
+                    if q is not None:
+                        for item in todo:
+                            q.discard(item.get("id"))
+
+        threading.Thread(
+            target=_worker,
+            name="gemini-license-bg-refresh",
+            daemon=True,
+        ).start()
+
+    def _prewarm_license_cache_unlocked(self, envs, *, allow_swr=True):
+        blocking = []
+        bg_stale = []
         for env in envs:
             if env.get("auth_method", "oauth") == "api_key":
                 continue
-            cached, _ = self._get_cached_license_status(env)
-            if cached is None:
-                self.license_status(env, use_cache=True)
+            state = self._needs_license_refresh(env)
+            if state == "fresh":
+                continue
+            if state == "stale" and allow_swr:
+                bg_stale.append(env)
+            else:
+                blocking.append(env)
+        if bg_stale:
+            self._schedule_bg_license_refresh(bg_stale)
+        if blocking:
+            self._run_license_prewarm_batch(blocking)
 
     def _resolve_infer_target(self, body):
         with self.lock:
@@ -12588,7 +12757,7 @@ class Host:
                 if self.payload_mode == "crag_subscription":
                     envs_to_warm = [dict(e) for e in self.environments.values()]
             if envs_to_warm:
-                self._prewarm_license_cache_unlocked(envs_to_warm)
+                self._prewarm_license_cache_unlocked(envs_to_warm, allow_swr=True)
         elif operation == "get":
             env_to_warm = None
             with self.lock:
@@ -12601,7 +12770,7 @@ class Host:
                 ):
                     env_to_warm = dict(self.environments[identifier])
             if env_to_warm is not None:
-                self._prewarm_license_cache_unlocked([env_to_warm])
+                self._prewarm_license_cache_unlocked([env_to_warm], allow_swr=False)
         with self.lock:
             return self._locked_request(operation, body)
 
@@ -12708,7 +12877,10 @@ class Host:
                 "payload_issue": self.payload_issue,
                 "release_activated": self.payload_state == "installed",
                 "oauth_runtime_issue": self.oauth_runtime_issue(),
-                "environments": [self.view(env) for env in self.environments.values()],
+                "environments": [
+                    self.view(env, allow_license_swr=True)
+                    for env in self.environments.values()
+                ],
             }
         if operation == "telemetry-set":
             return self.set_telemetry(body)

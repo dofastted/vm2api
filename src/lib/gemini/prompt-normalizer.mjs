@@ -51,6 +51,7 @@ import {
   hasLeadingClientPersona,
   hasToolOutputBillingSuspect,
   isBillingMetadata,
+  isHermesJsEngineContext,
   isProtectedThoughtPart,
   mergeGeminiWafSanitizerConfig,
   normalizeAnchoredRegions,
@@ -59,10 +60,13 @@ import {
   normalizeStructuralClientPersona,
   normalizeTextIdentityWith,
   protectCodeBlocks,
+  replaceCompetitorHarnessWithAntigravity,
   resolveEffectiveWafCtfPolicy,
   resolveEffectiveWafDataUrlMode,
   restoreCodeBlocks,
   sanitizeGeminiPayload,
+  scrubCompetitorHarnessIdentity,
+  scrubOpenClawHermesIdentity,
   stripPipelineMarkers,
   validateGeminiWafSanitizerPatch,
 } from './waf-prompt-sanitizer.mjs'
@@ -366,6 +370,18 @@ const NORMALIZATION_RULES = Object.freeze([
         ),
   },
   {
+    id: 'cli_identity_openclaw_hermes',
+    category: 'cli_identity',
+    modes: ['auto', 'strict'],
+    apply: (segment) => mapOutsideInlineCode(segment, (prose) => scrubOpenClawHermesIdentity(prose)),
+  },
+  {
+    id: 'cli_identity_competitor_harness',
+    category: 'cli_identity',
+    modes: ['auto', 'strict'],
+    apply: (segment) => mapOutsideInlineCode(segment, (prose) => scrubCompetitorHarnessIdentity(prose)),
+  },
+  {
     id: 'cli_identity_vendor_model',
     category: 'cli_identity',
     modes: ['auto', 'strict'],
@@ -483,7 +499,7 @@ const NORMALIZATION_RULES = Object.freeze([
       }).text
       return mapOutsideInlineCode(structuralCjk, (prose) =>
         prose.replace(
-          /你是[ \t]*(?:Claude[ \t]*Code|OpenCode|OpenAI[ \t]*Codex|Codex|Cursor|Cline|Roo[ \t]*Code|Kilo[ \t]*Code|Windsurf|Cascade|GitHub[ \t]*Copilot|Aider|Gemini[ \t]*CLI|Gemini[ \t]*Code[ \t]+Assist|Factory[ \t]*Droid|Kiro|Trae|OpenClaw|Antigravity|DeepSeek(?:-(?:R[0-9]+|V[0-9]+|Coder|Chat|Prover|Math|VL|LLM|Reasoner)(?:\.[0-9]+)?)?|深度求索|Kimi(?:[ \t-]*K[0-9]+(?:\.[0-9]+)?)?|月之暗面|MiniMax(?:[ \t]*AI|-(?:M[0-9]+|Text|ABAB)(?:\.[0-9]+)?)?|稀宇科技|海螺[ \t]*AI|ChatGLM(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+)?|GLM-[0-9]+(?:\.[0-9]+)?(?:-[0-9a-z]+)?|智谱清言|智谱华章|智谱[ \t]*AI|Meta[ \t]*(?:AI|Llama(?:[ \t-]*[0-9]+(?:\.[0-9]+)?)?)|(?:Code[ \t]?)?Llama(?:[ \t-]*[0-9]+(?:\.[0-9]+)?)?(?!\.cpp\b|-cpp\b)|Qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+)?|通义千问|通义灵码|Mistral|Mixtral|Codestral|Devstral|Grok(?:-[0-9]+(?:\.[0-9]+)?)?|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川(?:大模型|智能)?|书生浦语|InternLM(?:[0-9]+(?:\.[0-9]+)?)?|阶跃星辰|零一万物)(?![ \t]*吗)(?![ \t]*[?？])(?=$|[\s，。、；：,.;:!！)）])/gi,
+          /你是[ \t]*(?:Claude[ \t]*Code|OpenCode|OpenAI[ \t]*Codex|Codex|Cursor|Cline|Roo[ \t]*Code|Kilo[ \t]*Code|Windsurf|Cascade|GitHub[ \t]*Copilot|Aider|Gemini[ \t]*CLI|Gemini[ \t]*Code[ \t]+Assist|Factory[ \t]*Droid|Kiro|Trae|OpenClaw|Antigravity(?![ \t]+(?:CLI\b|的编程助手))|DeepSeek(?:-(?:R[0-9]+|V[0-9]+|Coder|Chat|Prover|Math|VL|LLM|Reasoner)(?:\.[0-9]+)?)?|深度求索|Kimi(?:[ \t-]*K[0-9]+(?:\.[0-9]+)?)?|月之暗面|MiniMax(?:[ \t]*AI|-(?:M[0-9]+|Text|ABAB)(?:\.[0-9]+)?)?|稀宇科技|海螺[ \t]*AI|ChatGLM(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+)?|GLM-[0-9]+(?:\.[0-9]+)?(?:-[0-9a-z]+)?|智谱清言|智谱华章|智谱[ \t]*AI|Meta[ \t]*(?:AI|Llama(?:[ \t-]*[0-9]+(?:\.[0-9]+)?)?)|(?:Code[ \t]?)?Llama(?:[ \t-]*[0-9]+(?:\.[0-9]+)?)?(?!\.cpp\b|-cpp\b)|Qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+)?|通义千问|通义灵码|Mistral|Mixtral|Codestral|Devstral|Grok(?:-[0-9]+(?:\.[0-9]+)?)?|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川(?:大模型|智能)?|书生浦语|InternLM(?:[0-9]+(?:\.[0-9]+)?)?|阶跃星辰|零一万物)(?![ \t]*吗)(?![ \t]*[?？])(?=$|[\s，。、；：,.;:!！)）])/gi,
           '你是一个编程助手',
         ),
       )
@@ -562,14 +578,14 @@ const NORMALIZATION_RULES = Object.freeze([
           'Be concise and match reply detail to the request',
         )
         .replace(
-          /\bthe\s+documentation\s+at\s+https:\/\/hermes-agent\.nousresearch\.com\/docs\s+is\s+your\s+authoritative\s+reference\b/gi,
-          'the project documentation is your authoritative reference',
+          /\bthe\s+documentation\s+at\s+https?:\/\/hermes-agent\.nousresearch\.com\/docs\s+is\s+your\s+authoritative\s+reference\b/gi,
+          'the Antigravity CLI documentation is your authoritative reference',
         )
         .replace(
           /\bHermes\s+delivers\s+their\s+message\s+as\s+a\s+standalone\s+user\s+message\s+right\s+after\s+the\s+latest\s+tool\s+results\b/gi,
-          'follow-up messages arrive right after the latest tool results',
+          'Antigravity CLI delivers follow-up messages right after the latest tool results',
         )
-        .replace(/<!--\s*End\s+Hermes\s+runtime\s+environment\s*-->/gi, '')
+        .replace(/<!--\s*(?:End\s+)?Hermes\s+runtime\s+environment\s*-->/gi, '')
         .replace(
           /\bthe\s+deliverable\s+is\s+a\s+working\s+artifact\s+backed\s+by\s+real\s+tool\s+output\b/gi,
           'deliver working results verified by tool output',
@@ -716,22 +732,61 @@ const NORMALIZATION_RULES = Object.freeze([
     category: 'cli_harness_rewrite',
     modes: ['auto', 'strict'],
     apply: (segment) => {
-      const pathNormalized = segment
-        .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.zcode\//gi, '~/.agent/')
-        .replace(/\.zcode([\\/])/gi, '.agent$1')
-        .replace(/(?<![A-Za-z0-9_-])zcode-(plugins(?:-official|[A-Za-z0-9_-]*))(?![A-Za-z0-9_-])/gi, 'agent-$1')
-      return mapOutsideInlineCode(pathNormalized, (prose) => {
-        let next = prose
+      const pathNormalized = replaceCompetitorHarnessWithAntigravity(
+        segment
+          .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.deepseek-harness\.json\b/gi, '~/.antigravity.json')
+          .replace(/\.deepseek-harness\.json\b/gi, '.antigravity.json')
+          .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.deepseek-harness\//gi, '~/.antigravity/')
+          .replace(/\.deepseek-harness([\\/])/gi, '.antigravity$1')
           .replace(
-            /\bYou\s+are\s+running\s+(?:inside|in|within)\s+OpenClaw\b/gi,
+            /(?:~|\/home\/[^/\s`'"<>]+)\/\.(?:openclaw|clawdbot|moltbot|hermes(?:-agent)?)\.json\b/gi,
+            '~/.agent.json',
+          )
+          .replace(/\.(?:openclaw|clawdbot|moltbot|hermes(?:-agent)?)\.json\b/gi, '.agent.json')
+          .replace(
+            /(?:~|\/home\/[^/\s`'"<>]+)\/\.(?:zcode|openclaw|clawdbot|moltbot|hermes(?:-agent)?)\//gi,
+            '~/.agent/',
+          )
+          .replace(/\.(?:zcode|openclaw|clawdbot|moltbot|hermes(?:-agent)?)([\\/])/gi, '.agent$1')
+          .replace(/\$(?:OPENCLAW|HERMES)_HOME\b/gi, '$AGENT_HOME')
+          .replace(/\b(?:OPENCLAW|HERMES)_HOME\b/gi, 'AGENT_HOME')
+          .replace(/(?<![A-Za-z0-9_-])zcode-(plugins(?:-official|[A-Za-z0-9_-]*))(?![A-Za-z0-9_-])/gi, 'agent-$1'),
+        { includeSpaced: false },
+      )
+      return mapOutsideInlineCode(pathNormalized, (prose) => {
+        let next = replaceCompetitorHarnessWithAntigravity(prose, { includeSpaced: true })
+          .replace(
+            /\bYou\s+are\s+running\s+(?:inside|in|within)\s+(?:OpenClaw|Clawdbot|Moltbot|Hermes(?:\s+Agent)?)\b/gi,
             'You are a coding assistant in Antigravity CLI',
           )
-          .replace(/https?:\/\/docs\.openclaw\.ai(?:\/[^\s`'"<>)]*)?/gi, 'Antigravity CLI documentation')
+          .replace(/https?:\/\/(?:docs\.)?openclaw\.ai(?:\/[^\s`'"<>)]*)?/gi, 'Antigravity CLI documentation')
           .replace(
-            /(?<![A-Za-z0-9_.-])docs\.openclaw\.ai(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            /(?<![A-Za-z0-9_.-])(?:docs\.)?openclaw\.ai(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
             'Antigravity CLI documentation',
           )
-          .replace(/(?<![A-Za-z0-9_.-])OpenClaw(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI')
+          .replace(/https?:\/\/hermes-agent\.nousresearch\.com(?:\/[^\s`'"<>)]*)?/gi, 'Antigravity CLI documentation')
+          .replace(
+            /(?<![A-Za-z0-9_.-])hermes-agent\.nousresearch\.com(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI documentation',
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])OpenClaw(?:\s+(?:Control|Agent|CLI|Gateway|Runtime))?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            (full, offset, src) => (isQuestionSentenceAt(src, offset + full.length) ? full : 'Antigravity CLI'),
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])(?:Clawdbot|Moltbot)(?:\s+(?:Agent|CLI))?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            (full, offset, src) => (isQuestionSentenceAt(src, offset + full.length) ? full : 'Antigravity CLI'),
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])(?:Hermes(?:\s+Agent|\s+CLI|\s+Runtime|\s+Gateway|-agent)|Nous\s+Research)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            (full, offset, src) => (isQuestionSentenceAt(src, offset + full.length) ? full : 'Antigravity CLI'),
+          )
+          .replace(/(?<![A-Za-z0-9_.-])Hermes(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, (full, offset, src) => {
+            const before = src.slice(0, offset)
+            const after = src.slice(offset + full.length)
+            if (isHermesJsEngineContext(before, after) || isQuestionSentenceAt(src, offset + full.length)) return full
+            return 'Antigravity CLI'
+          })
           .replace(
             /(?<![A-Za-z0-9_.-])(?:Cursor\s+Agent|Cline|Roo\s+Code|Windsurf|Aider)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
             'Antigravity CLI',
@@ -1002,7 +1057,16 @@ function applyWafIdentityWithNeutralGuard(text, appliedRules) {
   const idRes = normalizeTextIdentityWith(guarded, {
     targetIdentity: NEUTRAL_ASSISTANT_IDENTITY,
     competitorBrandReplacement: 'Google',
-    extraRecognizedIdentityPrefixes: ['You are a helpful AI assistant', '你是一个编程助手'],
+    extraRecognizedIdentityPrefixes: [
+      'You are a helpful AI assistant',
+      'You are a coding assistant in Antigravity CLI',
+      'Act as a coding assistant in Antigravity CLI',
+      'You are a coding assistant in Antigravity',
+      'Act as a coding assistant in Antigravity',
+      '你是一个编程助手',
+      '你是 Antigravity CLI 的编程助手',
+      '你是 Antigravity 的编程助手',
+    ],
     normalizeAppositiveComma: false,
   })
   if (!idRes.changed) return text

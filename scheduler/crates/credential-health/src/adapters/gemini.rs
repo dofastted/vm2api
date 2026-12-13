@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use crate::{Observation, Platform, ReasonCode, ReasonCode::*, Signal, Source};
+use crate::{Channel, Observation, Platform, ReasonCode, ReasonCode::*, Signal, Source};
 
 use super::{HttpEvidence, Origin};
 
@@ -56,6 +56,16 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         return origin.observation(vec![path]);
     }
     let credential = match (origin.source, http.http_status, http.error_code.as_deref()) {
+        // A generic health 200 (including partial metadata) is not a validation.
+        (Source::KernelHealth, Some(200), None)
+            if origin.channel == Channel::GeminiHost
+                && raw.eligibility.as_deref() == Some("eligible")
+                && raw.upstream_reason.is_none()
+                && raw.validation_url.is_none()
+                && raw.appeal_url.is_none() =>
+        {
+            Some(CredentialValidated)
+        }
         (Source::Refresh, _, Some("oauth_revoked" | "invalid_grant")) => Some(CredentialRevoked),
         (_, Some(401 | 403), _)
             if http.wording_only_ban || http.error_code.as_deref() == Some("ban_suspected") =>

@@ -2364,6 +2364,7 @@ deadSlotReaper = createDeadSlotReaper({
 geminiScheduler.setDeadSlotReaper?.(deadSlotReaper)
 const integrationTokenStore = new IntegrationTokenStore()
 const handlePanel = createPanelHandler({
+  codexRuntimeStore,
   getDb,
   getSchedulerRuntime: () => schedulerRuntime,
   get schedulerRuntime() {

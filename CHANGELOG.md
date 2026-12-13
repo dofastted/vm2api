@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.0.192 — 2026-12-13 · Gemini 凭据扩容防超时与实时槽位（#4130）、Gemini WAF 与资格/签名修复（#4125、#4101、#4017、#4117、#4118、#4111）、Codex 音频/出口/流解码修复（#4132、#4131、#4107、#4115、#4104）、设置面板作用域重构与数据面/运维稳定项（#4108、#4119、#4124、#4126、#4123、#4121、#4116、#4112、#4120）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.191` 之后至 `origin/dev`（`25d55acda`）合入的全部 21 个 PR。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.191` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）及 `docker/`；本版更新了宿主机 Gemini 守护脚本 `scripts/gemini-host.py` 与 `scripts/gemini_host_account.py`（#4130、#4101、#4017），启用宿主机 `vm2api-gemini` 服务的实例升级控制面后请同步更新宿主机脚本并重启 `vm2api-gemini`。
+
+- **Gemini 凭据、WAF、资格复核与思考签名**：
+  - **修复 >50 Gemini 凭据列表超时归零与 +1 账号触发全量重建，并展示实时 Rust 执行位**（#4130，dofastted）：为 `scripts/gemini-host.py` 许可证缓存增加按 env 抖动的 300–359s TTL、席位增减 SWR 兼容校验与单 env singleflight，避免大批量凭据同步超时与重建风暴，同时面板实时反映 Rust 执行槽位。
+  - **Gemini WAF 识别并改写 `deepseek-harness` 系列与 OpenClaw / Hermes 身份**（#4125，dofastted）：Rust 与 Node 双端将 `deepseek-harness` 族大小写自适应替换为 `antigravity`，并将主流 OpenClaw / Hermes 身份改写为 Antigravity CLI。
+  - **完整复核通过后撤回仅由账号检查产生的「无服务资格」判定**（#4101，tianbocheng）：在 `credential_health.gemini=enforce` 下，完整刷新通过后向 Rust 上报资格复核证据以恢复误判账号。
+  - **阻止 sandbox ÜberProxy 403 HTML 页面将 Gemini 账号误判为无服务资格**（#4017，FaneLAU）：`scripts/gemini_host_account.py` 回退至 sandbox 端点遇到 ÜberProxy 403 时不再错误降级账号资格。
+  - **日志区分 Gemini 配额 429 与内容 429**（#4117，dofastted，修 #4054）：避免将内容类上游 429 与配额类 429 混记为同一错误原因。
+  - **Anthropic 协议与 Gemini `thoughtSignature` 双向闭环**（#4118、#4111，dofastted）：#4118 修复 Anthropic 入站回环识别已登记的 Gemini `thoughtSignature`；#4111 修复 Anthropic SSE 纯文本响应丢失 `thoughtSignature` 并统一思考签名设置页。
+- **Codex、网关协议与槽位运维**：
+  - **Chat → Codex 映射 `input_audio` 至 Responses 而非静默丢弃**（#4132，dofastted，修 #4128）：Node 与 Rust 双端将 Chat Completions `input_audio` 正确映射至 Codex Responses 协议。
+  - **为 Docker 承载的 Codex 槽位启用伴生桌面**（#4131，dofastted，接管 #4052 / dumplin233）：补齐伴生桌面支持并修复迁移切换与回归测试。
+  - **Codex 共享内核为节点本地出口槽位传入对应节点转发器**（#4107，dofastted，修 #4019）：解决远程节点 local 出口槽位启动批量注册被拒的问题。
+  - **Codex 截断 SSE 流 fail-closed 与无工具 Responses Lite 保留 `parallel_tool_calls=false`**（#4115，dofastted，接管 #4106；#4104，tianbocheng）。
+  - **槽位身份轮换后同步客机 `machine-id`、DB 监听预热基线与 JEV 客户端脚手架剥离**（#4121，dofastted，接管 #3520 / Niutopia；#4116，dofastted，接管 #3773；#4123，dofastted，接管 #2931 / Niutopia）。
+- **面板、设置重构、集成缓存与测试稳定性**：
+  - **按共享配置与 Anthropic / Google / OpenAI 三平台作用域重构设置导航，单列请求体上限**（#4108，dofastted）。
+  - **面板流式合并推送配额更新并失效 VM 列表缓存**（#4124，dofastted，接管 #4046）；**集成只读列表走共享缓存并补齐写后失效缺口**（#4119，dofastted，接管 #3922 / panjinhe）。
+  - **PG 集群端点唯一冲突映射为 409 并收窄路由分档保存字段范围**（#4126，dofastted，提取自 #3382 / DNAlec）。
+  - **测试稳定性加固**：修复 `panel-api-proxy` / `proxy-pool-bind` 缺 store 时挂起（#4112，dofastted，Refs #3828），无 PG 环境下也验证 Responses WebSocket 关闭回复（#4120，tianbocheng）。
+- **验证与未验证项**：`origin/dev` `25d55acda` 集成 push CI（run `49114524392`）与 `pr-rerun`（run `49114743984`）及上述 21 个 PR 均已通过各自验收与门禁；`deploy/payload.json` 与 `v2.0.191` 逐字节一致。**未验证**：发版切版提交尚未在生产机 `ph24`/`claudeify` 实槽上回放；ARM64 镜像与全套发布资产由 `release.yml` 流水线构建并烟测。
+
 ## 2.0.191 — 2026-12-13 · Codex 原生 Responses 保留持久思考档位（#4102）、清理旧 Node 测试并精简 Rust 优先 CI（#4103）与 9 项社区/数据面稳定性修复（#3462、#4042、#4050、#4068、#4069、#4070、#4071、#4079、#4080）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.190` 之后至 `origin/dev`（`5c259b95c`）合入的全部 11 个 PR（2 条本人项 + 9 条社区修复）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.190` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）及 `docker/`，按常规流程升级即可。

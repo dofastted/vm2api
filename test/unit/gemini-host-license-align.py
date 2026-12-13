@@ -215,4 +215,105 @@ assert (err_ctx_traj.code, err_ctx_traj.status, err_ctx_traj.retryable, err_ctx_
     400,
 )
 
+# 5. >50 OAuth environments: parallel bounded prewarm, SWR on entitlement roster update,
+#    and fail-closed invalidation when entitlement.code is removed or revoked is added.
+import threading
+import time as _time
+
+with tempfile.TemporaryDirectory(prefix="gemini-license-scale-") as tmp:
+    root = Path(tmp)
+    payload_dir = root / "payload"
+    payload_dir.mkdir()
+    (payload_dir / "manifest.json").write_text(json.dumps({"payload": {"key_id": KEY_B}}))
+    (payload_dir / "craggemini").write_bytes(b"bin")
+    (payload_dir / "craggemini.payload.enc").write_bytes(b"enc")
+    (payload_dir / "crag-license-public.pem").write_text("pem")
+    host_dir = root / "host-public"
+    host_dir.mkdir()
+    ent_file = host_dir / "entitlement.code"
+    ent_file.write_text("CRAGH2.v1\n")
+
+    host = object.__new__(impl.Host)
+    host.directory = root
+    host.payload = payload_dir
+    host.payload_mode = "crag_subscription"
+    host.verified_payload = "0.6.14"
+    host.crag_host_dir = host_dir
+
+    envs = []
+    for idx in range(55):
+        eid = f"gemini-{idx:024x}"
+        lic_dir = root / eid / "crag-license"
+        lic_dir.mkdir(parents=True)
+        (lic_dir / "registration.code").write_text(make_permit(KEY_B) + "\n")
+        (lic_dir / "device.json").write_text("{}")
+        envs.append({"id": eid, "auth_method": "oauth"})
+
+    stats = {"active": 0, "peak": 0, "total": 0}
+    call_lock = threading.Lock()
+
+    def fake_cli(env, extra_args, input_code=None):
+        with call_lock:
+            stats["active"] += 1
+            stats["total"] += 1
+            if stats["active"] > stats["peak"]:
+                stats["peak"] = stats["active"]
+        _time.sleep(0.015)
+        with call_lock:
+            stats["active"] -= 1
+        return {
+            "product": "craggemini",
+            "status": "valid",
+            "valid": True,
+            "seat": 1,
+            "payload_key_id": KEY_B,
+            "expires_at": int(_time.time()) + 3600,
+        }
+
+    with patch.object(host, "run_craggemini_license_cli", side_effect=fake_cli):
+        # Cold prewarm runs concurrently across >50 envs.
+        host._prewarm_license_cache_unlocked(envs, allow_swr=True)
+        assert stats["total"] == 55
+        assert stats["peak"] >= 2, f"expected parallel prewarm, got peak={stats['peak']}"
+
+        # Adding a 56th env updates entitlement.code; list SWR serves the 55 existing
+        # envs synchronously without re-forking them on the request path, while verifying
+        # only the newly added env synchronously.
+        new_eid = f"gemini-{55:024x}"
+        new_lic = root / new_eid / "crag-license"
+        new_lic.mkdir(parents=True)
+        (new_lic / "registration.code").write_text(make_permit(KEY_B) + "\n")
+        (new_lic / "device.json").write_text("{}")
+        new_env = {"id": new_eid, "auth_method": "oauth"}
+        envs_56 = [*envs, new_env]
+        ent_file.write_text("CRAGH2.v2-with-56-seats\n")
+
+        bg_scheduled = []
+        with patch.object(
+            host,
+            "_schedule_bg_license_refresh",
+            side_effect=lambda stale: bg_scheduled.extend(e["id"] for e in stale),
+        ):
+            before = stats["total"]
+            host._prewarm_license_cache_unlocked(envs_56, allow_swr=True)
+            assert stats["total"] - before == 1, f"expected only 1 blocking check for new env, got {stats['total'] - before}"
+            assert len(bg_scheduled) == 55
+            # Cached view under allow_swr=True succeeds with zero extra CLI forks.
+            for item in envs_56:
+                st = host.license_status(item, use_cache=True, allow_swr=True)
+                assert st["valid"] is True
+            assert stats["total"] - before == 1
+
+        # Fail-closed: deleting entitlement.code invalidates SWR immediately.
+        ent_file.unlink()
+        cached_after_del, _ = host._get_cached_license_status(envs[0], allow_swr=True)
+        assert cached_after_del is None, "deleting entitlement.code must invalidate SWR immediately"
+
+        # Fail-closed: adding revoked file invalidates SWR immediately.
+        ent_file.write_text("CRAGH2.v3\n")
+        host.license_status(envs[0], use_cache=True, allow_swr=False)
+        (host_dir / "revoked").write_text("1\n")
+        cached_after_revoke, _ = host._get_cached_license_status(envs[0], allow_swr=True)
+        assert cached_after_revoke is None, "creating revoked marker must invalidate SWR immediately"
+
 print("gemini-host-license-align: ok")

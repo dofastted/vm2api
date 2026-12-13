@@ -232,7 +232,7 @@ export async function readGeminiNativeHealth({ socketPath, internalToken, signal
             chunks.push(chunk)
           }
           const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-          resolve({ status: response.statusCode, ...parsed })
+          resolve({ ...parsed, status: response.statusCode })
         } catch (error) {
           reject(error)
         }
