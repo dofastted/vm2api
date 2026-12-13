@@ -194,6 +194,9 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
         }
         if (script.includes("'NX'") && getEntry(keys[0])) return 0
         await this.set(keys[0], args[0], 'PX', Number(args[1]))
+        if (script.includes("redis.call('INCR', KEYS[2])") && keys[1]) {
+          await this.incr(keys[1])
+        }
         return 1
       }
       const [inflightKey, reqKey, sessConcKey, recentZsetKey, recentReqKey] = keys

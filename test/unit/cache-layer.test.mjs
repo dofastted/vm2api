@@ -265,7 +265,7 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         }
         return g
       }
-      // Atomic generation/epoch-guarded L2 backfill SET (supports optional NX)
+      // Atomic generation/epoch-guarded L2 backfill SET (supports optional NX and gen bump)
       if (script.includes("redis.call('GET', KEYS[i]) or '0'") && script.includes("redis.call('SET', KEYS[1]")) {
         for (let i = 1; i < keys.length; i += 1) {
           const cur = (await this.get(keys[i])) ?? '0'
@@ -273,6 +273,11 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         }
         if (script.includes("'NX'") && (await this.get(keys[0])) != null) return 0
         await this.set(keys[0], args[0], 'PX', Number(args[1]))
+        if (script.includes("redis.call('INCR', KEYS[2])") && keys[1]) {
+          await this.incr(keys[1])
+          const genTtl = Math.max(Number(args[keys.length + 1]) || 3_600_000, Number(args[1]) || 0)
+          await this.pexpire(keys[1], genTtl)
+        }
         return 1
       }
       // Billing accumulate dirty usage (with _op: idempotency against delta & inflight hashes)
@@ -4713,6 +4718,114 @@ return g
             } finally {
               clientC._deleteRedisIfValueEq = origDelIfEqR29
             }
+
+            // 19) Round-30: Overlapping unguarded set() writers (same-instance & cross-replica) converge on winner B in both L1 and Redis
+            // 19a. Same-instance write A paused during _readKeyVersionRaw while write B completes -> A aborts before dispatch
+            const r30SameVerKey = 'dash:r30_same_readver_race'
+            const r30SameVerRKey = await clientA.resolveRedisKey(r30SameVerKey, ['dash:'])
+            const origReadVerRawR30 = clientC._readKeyVersionRaw.bind(clientC)
+            const origEvalSpyR30 = clientC.redis.eval.bind(clientC.redis)
+            let r30EvalDispatchedForA = false
+            clientC.redis.eval = async (script, numKeys, ...rest) => {
+              if (
+                script.includes("redis.call('SET', KEYS[1]") &&
+                String(rest[0] || '') === r30SameVerRKey &&
+                rest.some((arg) => typeof arg === 'string' && arg.includes('old-A'))
+              ) {
+                r30EvalDispatchedForA = true
+              }
+              return origEvalSpyR30(script, numKeys, ...rest)
+            }
+            let releaseVerPause = null
+            const arrivedVerPause = new Promise((resolve) => {
+              clientC._readKeyVersionRaw = async (k, extra) => {
+                if (k === r30SameVerKey) {
+                  clientC._readKeyVersionRaw = origReadVerRawR30
+                  const v = await origReadVerRawR30(k, extra)
+                  await new Promise((r) => {
+                    releaseVerPause = r
+                    resolve()
+                  })
+                  return v
+                }
+                return origReadVerRawR30(k, extra)
+              }
+            })
+            const p19aA = clientC.set(r30SameVerKey, { v: 'old-A' }, { prefixes: ['dash:'], ttlMs: 30_000 })
+            await arrivedVerPause
+            const p19aB = await clientC.set(r30SameVerKey, { v: 'winner-B' }, { prefixes: ['dash:'], ttlMs: 30_000 })
+            assert.equal(p19aB, true)
+            releaseVerPause()
+            assert.equal(await p19aA, false, 'superseded same-instance writer A must abort')
+            clientC._readKeyVersionRaw = origReadVerRawR30
+            clientC.redis.eval = origEvalSpyR30
+            assert.equal(r30EvalDispatchedForA, false, 'superseded writer A must not dispatch Redis SET_IF_GEN_LUA')
+            assert.deepEqual(clientC.getL1(r30SameVerKey).value, { v: 'winner-B' })
+            assert.deepEqual(JSON.parse(await sharedRedis.get(r30SameVerRKey)), { v: 'winner-B' })
+
+            // 19b. Same-instance write A paused right before redis.eval executes while write B completes -> Lua gen mismatch rejects A
+            const r30EvalPauseKey = 'dash:r30_same_eval_race'
+            const r30EvalPauseRKey = await clientA.resolveRedisKey(r30EvalPauseKey, ['dash:'])
+            let releaseEvalPause = null
+            const arrivedEvalPause = new Promise((resolve) => {
+              clientC.redis.eval = async (script, numKeys, ...rest) => {
+                if (script.includes("redis.call('SET', KEYS[1]") && String(rest[0] || '') === r30EvalPauseRKey) {
+                  clientC.redis.eval = origEvalSpyR30
+                  await new Promise((r) => {
+                    releaseEvalPause = r
+                    resolve()
+                  })
+                }
+                return origEvalSpyR30(script, numKeys, ...rest)
+              }
+            })
+            const p19bA = clientC.set(r30EvalPauseKey, { v: 'old-eval-A' }, { prefixes: ['dash:'], ttlMs: 30_000 })
+            await arrivedEvalPause
+            assert.equal(
+              await clientC.set(r30EvalPauseKey, { v: 'winner-eval-B' }, { prefixes: ['dash:'], ttlMs: 30_000 }),
+              true,
+            )
+            releaseEvalPause()
+            assert.equal(await p19bA, false)
+            clientC.redis.eval = origEvalSpyR30
+            assert.deepEqual(clientC.getL1(r30EvalPauseKey).value, { v: 'winner-eval-B' })
+            assert.deepEqual(JSON.parse(await sharedRedis.get(r30EvalPauseRKey)), { v: 'winner-eval-B' })
+
+            // 19c. Cross-replica overlapping writes: clientC write A paused during _readKeyVersionRaw while replica clientA write B completes
+            const r30XrepKey = 'dash:r30_xrep_set_race'
+            const r30XrepRKey = await clientA.resolveRedisKey(r30XrepKey, ['dash:'])
+            let releaseXrepPause = null
+            const arrivedXrepPause = new Promise((resolve) => {
+              clientC._readKeyVersionRaw = async (k, extra) => {
+                if (k === r30XrepKey) {
+                  clientC._readKeyVersionRaw = origReadVerRawR30
+                  const v = await origReadVerRawR30(k, extra)
+                  await new Promise((r) => {
+                    releaseXrepPause = r
+                    resolve()
+                  })
+                  return v
+                }
+                return origReadVerRawR30(k, extra)
+              }
+            })
+            const p19cA = clientC.set(r30XrepKey, { v: 'xrep-old-A' }, { prefixes: ['dash:'], ttlMs: 30_000 })
+            await arrivedXrepPause
+            assert.equal(
+              await clientA.set(r30XrepKey, { v: 'xrep-winner-B' }, { prefixes: ['dash:'], ttlMs: 30_000 }),
+              true,
+            )
+            releaseXrepPause()
+            assert.equal(
+              await p19cA,
+              false,
+              'cross-replica write A must fail SET_IF_GEN_LUA after replica B bumped key gen',
+            )
+            clientC._readKeyVersionRaw = origReadVerRawR30
+            assert.equal(clientC.getL1(r30XrepKey).hit, false, 'clientC must evict unconfirmed L1 entry A')
+            assert.deepEqual(clientA.getL1(r30XrepKey).value, { v: 'xrep-winner-B' })
+            assert.deepEqual(JSON.parse(await sharedRedis.get(r30XrepRKey)), { v: 'xrep-winner-B' })
+            assert.deepEqual((await clientC.get(r30XrepKey, { prefixes: ['dash:'] })).value, { v: 'xrep-winner-B' })
           } finally {
             sharedRedis.multi = origMulti11iR26
           }

@@ -72,6 +72,9 @@ for i = 2, #KEYS do
   end
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+local genTtl = math.max(tonumber(ARGV[#KEYS + 2]) or 3600000, tonumber(ARGV[2]) or 0)
+redis.call('INCR', KEYS[2])
+redis.call('PEXPIRE', KEYS[2], genTtl)
 return 1
 `
 
@@ -83,6 +86,9 @@ for i = 2, #KEYS do
   end
 end
 if redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX') then
+  local genTtl = math.max(tonumber(ARGV[#KEYS + 2]) or 3600000, tonumber(ARGV[2]) or 0)
+  redis.call('INCR', KEYS[2])
+  redis.call('PEXPIRE', KEYS[2], genTtl)
   return 1
 end
 return 0
@@ -1899,6 +1905,7 @@ export class MultiTierCacheClient {
       this._l1WriteSeq += 1
       const mySeq = this._l1WriteSeq
       this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
+      const isStillOwner = () => this._activeSetOwners.get(key) === mySeq
       let expectedEp = epStart
       try {
         if (useL2 && this.hasRedis && effectiveTtl > 0) {
@@ -1906,6 +1913,9 @@ export class MultiTierCacheClient {
           const prefRes = await this._flushPendingPrefixBumpsWithCount(keyPrefixes)
           let totalBumps = prefRes.selfEpochBumps
           expectedEp = epStart + totalBumps
+          if (!isStillOwner()) {
+            return false
+          }
           if (!prefRes.ok) {
             if (
               this._invalidationEpoch !== expectedEp ||
@@ -1920,6 +1930,7 @@ export class MultiTierCacheClient {
           totalBumps += keyRes.selfEpochBumps
           expectedEp = epStart + totalBumps
           if (
+            !isStillOwner() ||
             !keyRes.ok ||
             this._invalidationEpoch !== expectedEp ||
             this._isKeyL2Skipped(key) ||
@@ -1935,6 +1946,7 @@ export class MultiTierCacheClient {
           const ver = await this._readKeyVersionRaw(key, prefixes)
           if (!ver || !this.hasRedis) {
             if (
+              !isStillOwner() ||
               this._invalidationEpoch !== expectedEp ||
               this._isKeyL2Skipped(key) ||
               this._hasPendingInvalidationFor(key, keyPrefixes)
@@ -1944,6 +1956,7 @@ export class MultiTierCacheClient {
             return false
           }
           if (
+            !isStillOwner() ||
             this._invalidationEpoch !== expectedEp ||
             this._isKeyL2Skipped(key) ||
             this._hasPendingInvalidationFor(key, keyPrefixes)
@@ -1959,6 +1972,7 @@ export class MultiTierCacheClient {
             encoded,
             effectiveTtl,
             ...ver.expectedVersions,
+            KEY_GEN_TTL_MS,
           )
           this._recordRedisSuccess()
           if (Number(res) !== 1) {
@@ -1973,7 +1987,7 @@ export class MultiTierCacheClient {
             this._removeOwnedL1(key, mySeq)
             return false
           }
-          if (totalBumps > 0 && this._activeSetOwners.get(key) === mySeq) {
+          if (totalBumps > 0 && isStillOwner()) {
             this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
           } else {
             this._recordL1KeyWrite(key)
@@ -1982,6 +1996,7 @@ export class MultiTierCacheClient {
         }
         if (useL2 && !this.hasRedis && this._isRedisConfigured() && effectiveTtl > 0) {
           if (
+            !isStillOwner() ||
             this._invalidationEpoch !== expectedEp ||
             this._isKeyL2Skipped(key) ||
             this._hasPendingInvalidationFor(key, keyPrefixes)
@@ -2061,6 +2076,7 @@ export class MultiTierCacheClient {
           encoded,
           effectiveTtl,
           ...expectedVals,
+          KEY_GEN_TTL_MS,
         )
         this._recordRedisSuccess()
         if (Number(res) !== 1) {

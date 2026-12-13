@@ -64,6 +64,9 @@ for i = 2, #KEYS do
   end
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+local genTtl = math.max(tonumber(ARGV[#KEYS + 2]) or 3600000, tonumber(ARGV[2]) or 0)
+redis.call('INCR', KEYS[2])
+redis.call('PEXPIRE', KEYS[2], genTtl)
 return 1
 "#;
 
@@ -2455,6 +2458,11 @@ impl GatewayCache {
             self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
             ep
         };
+        let is_still_owner = || {
+            self.active_set_owners
+                .get(key)
+                .is_some_and(|v| *v == my_seq)
+        };
         if l2_ttl.is_zero() || !self.is_redis_configured() {
             return true;
         }
@@ -2470,6 +2478,11 @@ impl GatewayCache {
         }
         let (pref_ok, pref_bumps) = self.flush_pending_prefix_bumps_counting(&prefixes).await;
         after_flush().await;
+        if !is_still_owner() {
+            let _g = self.l1_invalidation_gate.write();
+            self.remove_owned_l1_locked(key, my_seq);
+            return false;
+        }
         if !pref_ok {
             let expected_ep = ep_start.wrapping_add(pref_bumps);
             let _g = self.l1_invalidation_gate.write();
@@ -2486,7 +2499,8 @@ impl GatewayCache {
             .await;
         let total_bumps = pref_bumps.wrapping_add(key_bumps);
         let expected_ep = ep_start.wrapping_add(total_bumps);
-        if !key_ok
+        if !is_still_owner()
+            || !key_ok
             || self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
             || self.has_pending_invalidation_for(key, &prefixes)
@@ -2500,7 +2514,8 @@ impl GatewayCache {
             .await
         else {
             let _g = self.l1_invalidation_gate.write();
-            if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+            if !is_still_owner()
+                || self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
                 || self.is_key_l2_skipped(key)
                 || self.has_pending_invalidation_for(key, &prefixes)
             {
@@ -2508,7 +2523,8 @@ impl GatewayCache {
             }
             return false;
         };
-        if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+        if !is_still_owner()
+            || self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
             || self.has_pending_invalidation_for(key, &prefixes)
         {
@@ -2519,7 +2535,8 @@ impl GatewayCache {
         before_eval().await;
         let Some(mut conn) = self.redis_connection() else {
             let _g = self.l1_invalidation_gate.write();
-            if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+            if !is_still_owner()
+                || self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
                 || self.is_key_l2_skipped(key)
                 || self.has_pending_invalidation_for(key, &prefixes)
             {
@@ -2527,7 +2544,8 @@ impl GatewayCache {
             }
             return false;
         };
-        if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+        if !is_still_owner()
+            || self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
             || self.has_pending_invalidation_for(key, &prefixes)
         {
@@ -2547,6 +2565,7 @@ impl GatewayCache {
                 for ev in &ver.expected_versions {
                     inv.arg(ev);
                 }
+                inv.arg(KEY_GEN_TTL_MS);
                 inv.invoke_async(&mut conn).await
             })
             .await;
@@ -2558,7 +2577,8 @@ impl GatewayCache {
             }
             None => {
                 let _g = self.l1_invalidation_gate.write();
-                if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+                if !is_still_owner()
+                    || self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
                     || self.is_key_l2_skipped(key)
                     || self.has_pending_invalidation_for(key, &prefixes)
                 {
@@ -2576,12 +2596,7 @@ impl GatewayCache {
                     self.remove_owned_l1_locked(key, my_seq);
                     return false;
                 }
-                if total_bumps > 0
-                    && self
-                        .active_set_owners
-                        .get(key)
-                        .is_some_and(|v| *v == my_seq)
-                {
+                if total_bumps > 0 && is_still_owner() {
                     self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
                 } else {
                     self.l1_key_write_seq.lock().record(key);
@@ -2854,6 +2869,7 @@ impl GatewayCache {
                 for ev in &ver.expected_versions {
                     inv.arg(ev);
                 }
+                inv.arg(KEY_GEN_TTL_MS);
                 inv.invoke_async(&mut conn).await
             })
             .await;
@@ -6383,5 +6399,134 @@ mod tests {
             Some("ctrl")
         );
         assert_eq!(r26_cache.get_l1::<String>(k_ctrl).as_deref(), Some("ctrl"));
+
+        // 15f (Round-30): Concurrent unguarded set_checked writers (same-instance & cross-replica) converge on winner B.
+        let k_same_race = "dash:r30_same_instance_set_race";
+        let same_race_c = Arc::clone(&r26_cache);
+        let paused_a_before_eval = Arc::new(tokio::sync::Notify::new());
+        let release_a_before_eval = Arc::new(tokio::sync::Notify::new());
+        let paused_a_sig = Arc::clone(&paused_a_before_eval);
+        let release_a_sig = Arc::clone(&release_a_before_eval);
+        let write_a_task = tokio::spawn(async move {
+            same_race_c
+                .set_checked_with_all_hooks(
+                    k_same_race,
+                    &"old-A".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    || async {},
+                    || async move {
+                        paused_a_sig.notify_one();
+                        release_a_sig.notified().await;
+                    },
+                    || async {},
+                )
+                .await
+        });
+        paused_a_before_eval.notified().await;
+        assert!(
+            r26_cache
+                .set_checked(
+                    k_same_race,
+                    &"winner-B".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        release_a_before_eval.notify_one();
+        let write_a_ok = write_a_task.await.unwrap();
+        assert!(!write_a_ok, "superseded same-instance writer A must abort");
+        assert_eq!(
+            r26_cache.get_l1::<String>(k_same_race).as_deref(),
+            Some("winner-B")
+        );
+        let rkey_same_race = r26_cache
+            .resolve_redis_key_checked(k_same_race, &["dash:"])
+            .await
+            .unwrap();
+        let same_race_redis: Option<String> = redis::cmd("GET")
+            .arg(&rkey_same_race)
+            .query_async(&mut r21_conn)
+            .await
+            .unwrap();
+        assert_eq!(same_race_redis.as_deref(), Some("\"winner-B\""));
+
+        let rep_b_r30 = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                redis_url: Some(redis_url.clone()),
+                key_prefix: r26_cache.key_prefix.clone(),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let k_xrep_race = "dash:r30_cross_replica_set_race";
+        let xrep_c = Arc::clone(&r26_cache);
+        let xrep_paused = Arc::new(tokio::sync::Notify::new());
+        let xrep_release = Arc::new(tokio::sync::Notify::new());
+        let xrep_paused_sig = Arc::clone(&xrep_paused);
+        let xrep_release_sig = Arc::clone(&xrep_release);
+        let xrep_a_task = tokio::spawn(async move {
+            xrep_c
+                .set_checked_with_all_hooks(
+                    k_xrep_race,
+                    &"xrep-old-A".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    || async {},
+                    || async move {
+                        xrep_paused_sig.notify_one();
+                        xrep_release_sig.notified().await;
+                    },
+                    || async {},
+                )
+                .await
+        });
+        xrep_paused.notified().await;
+        assert!(
+            rep_b_r30
+                .set_checked(
+                    k_xrep_race,
+                    &"xrep-winner-B".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        xrep_release.notify_one();
+        let xrep_a_ok = xrep_a_task.await.unwrap();
+        assert!(
+            !xrep_a_ok,
+            "stale cross-replica writer A must fail SET_IF_GEN_LUA after B incremented gen"
+        );
+        assert!(
+            r26_cache.get_l1::<String>(k_xrep_race).is_none(),
+            "stale replica A must evict its unconfirmed L1 entry"
+        );
+        assert_eq!(
+            rep_b_r30.get_l1::<String>(k_xrep_race).as_deref(),
+            Some("xrep-winner-B")
+        );
+        let rkey_xrep_race = rep_b_r30
+            .resolve_redis_key_checked(k_xrep_race, &["dash:"])
+            .await
+            .unwrap();
+        let xrep_race_redis: Option<String> = redis::cmd("GET")
+            .arg(&rkey_xrep_race)
+            .query_async(&mut r21_conn)
+            .await
+            .unwrap();
+        assert_eq!(xrep_race_redis.as_deref(), Some("\"xrep-winner-B\""));
+        assert_eq!(
+            r26_cache
+                .get::<String>(k_xrep_race, &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("xrep-winner-B")
+        );
     }
 }
