@@ -864,7 +864,10 @@ runAtActivation('quota-flusher', () => {
   }
 })
 
-const apiKeyStore = new ApiKeyStore({ dataDir: cfg.paths.data })
+const apiKeyStore = new ApiKeyStore({
+  dataDir: cfg.paths.data,
+  rustOwnsUsageQueue: embeddedControlPlanePolicy.rustOwnsUsageQueue,
+})
 runAtActivation('api-key-usage-flusher', () => {
   apiKeyStore.startUsageFlusher()
 })

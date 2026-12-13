@@ -23,7 +23,7 @@ use gateway_ir::{
     AttemptDraft, CanonicalStreamError, DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock,
     FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef, FlatUsage, MediaKind,
     MediaSource, OfficialHarnessKind, SealedBlob, SlotContext, SystemDirective, ThinkingMode,
-    ToolChoice, VendorProto,
+    ToolChoice, VendorProto, WireProtocol,
 };
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use gateway_proto::wire::openai_responses::{
@@ -60,6 +60,10 @@ pub const CODEX_ACTIVE_REASONING_EFFORTS: [&str; 6] =
 
 /// Default Codex reasoning effort when caller omits or supplies an unknown non-disabled effort.
 pub const DEFAULT_CODEX_REASONING_EFFORT: &str = "medium";
+
+/// Official Codex sends the persistent tier as `reasoning.effort: "disabled"`. It is a wire
+/// level, not an omission like `none` / `off`, so the native Responses dialect keeps it.
+pub const PERSISTENT_CODEX_REASONING_EFFORT: &str = "disabled";
 
 /// Standard UDS endpoint path on `kin-codex-kernel`.
 pub const CODEX_KERNEL_RESPONSES_PATH: &str = "/internal/v1/codex/responses";
@@ -646,11 +650,31 @@ fn build_codex_reasoning(
         }
     }
 
+    let extra = &draft.passthrough().extra_fields;
     if draft.params().thinking == ThinkingMode::Disabled {
-        return None;
+        // The inbound parser folds `none`, `off`, `0` and the official persistent tier
+        // `disabled` into `ThinkingMode::Disabled`. Only `disabled` stays on the wire, and
+        // only for the native Responses dialect; everything else still omits `reasoning`.
+        if draft.facts().inbound_proto != WireProtocol::OpenAiResponses {
+            return None;
+        }
+        let obj = extra.get("reasoning").and_then(Value::as_object)?;
+        let persistent = obj
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|effort| effort.eq_ignore_ascii_case(PERSISTENT_CODEX_REASONING_EFFORT));
+        if !persistent {
+            return None;
+        }
+        let mut obj = obj.clone();
+        obj.insert(
+            "effort".to_owned(),
+            Value::String(PERSISTENT_CODEX_REASONING_EFFORT.to_owned()),
+        );
+        return Some(Value::Object(obj));
     }
 
-    let extra = &draft.passthrough().extra_fields;
     let raw_effort = draft
         .params()
         .effort
@@ -2559,6 +2583,70 @@ mod tests {
         assert_eq!(env["headers"]["session-id"], "out-sess-77");
         assert_eq!(env["headers"]["openai-beta"], "responses=v1");
         assert!(env["headers"].get("authorization").is_none());
+    }
+
+    #[test]
+    fn native_responses_preserves_persistent_effort_in_codex_kernel_envelope() {
+        use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-7");
+        for (effort, expected) in [
+            ("disabled", Some("disabled")),
+            (" Disabled ", Some("disabled")),
+            ("xhigh", Some("xhigh")),
+            ("none", None),
+            ("off", None),
+            ("0", None),
+            ("persistent", Some("medium")),
+        ] {
+            let raw = json!({
+                "model": "gpt-6.3-astra", "input": "hello", "stream": true,
+                "reasoning": {"effort": effort, "summary": "auto"}
+            });
+            let request = OpenAiResponsesWireParser
+                .parse(raw.to_string().as_bytes(), &HeaderMap::new())
+                .unwrap();
+            let draft = AttemptDraft::from_shared(Arc::new(request));
+            let outbound = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap();
+            let envelope = outbound.transport_envelope.unwrap();
+            let reasoning = expected.map(|level| json!({"effort": level, "summary": "auto"}));
+            assert_eq!(
+                envelope["body"].get("reasoning"),
+                reasoning.as_ref(),
+                "{effort}"
+            );
+        }
+    }
+
+    #[test]
+    fn converted_dialects_still_omit_reasoning_when_thinking_is_disabled() {
+        // Only the native Responses dialect carries the persistent tier. A converted request
+        // whose thinking is disabled must keep omitting `reasoning` even when a stray
+        // `reasoning.effort: "disabled"` rides along in the passthrough extras.
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-8");
+        for proto in [
+            WireProtocol::Anthropic,
+            WireProtocol::OpenAiChat,
+            WireProtocol::Gemini,
+        ] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(proto, "openai/gpt-6.3-astra", false));
+            req.items = vec![FlatItem::user_text(0, "hello")];
+            req.params.thinking = ThinkingMode::Disabled;
+            req.passthrough.extra_fields.insert(
+                "reasoning".to_owned(),
+                json!({"effort": "disabled", "summary": "auto"}),
+            );
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let outbound = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap();
+            let envelope = outbound.transport_envelope.unwrap();
+            assert_eq!(
+                envelope["body"].get("reasoning"),
+                None,
+                "{}",
+                proto.as_str()
+            );
+        }
     }
 
     #[test]
