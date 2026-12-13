@@ -4287,3 +4287,196 @@ test('a Gemini RESOURCE_EXHAUSTED 429 is logged as quota or content without chan
   )
   assert.equal(longMessage.details.gemini_429_upstream_message.length, 300)
 })
+
+test('Gemini native endpoint adapts Anthropic/OpenAI messages payloads when contents is absent', async () => {
+  const {
+    buildGeminiRequest,
+    detectGeminiInboundBodyProtocol,
+    parseInboundToGemini,
+    validateAntigravityTargetAdmission,
+  } = await import('../../src/lib/protocol/gemini-convert.mjs')
+  const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+
+  // 1. Exact reported Anthropic/OpenAI-shaped payload on native Gemini route.
+  const reportedBody = {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'Compute 11*13. Reply only the integer.' }],
+  }
+  assert.equal(detectGeminiInboundBodyProtocol('gemini', reportedBody), 'anthropic')
+  const parsed = parseInboundToGemini('gemini', reportedBody, {
+    routeModel: 'gemini-4-neon',
+    routeStream: false,
+  })
+  assert.equal(parsed.protocol, 'gemini')
+  assert.equal(parsed.model, 'gemini-4-neon')
+  assert.equal(parsed.stream, false)
+  assert.equal(parsed.generationConfig.maxOutputTokens, 64)
+  assert.equal(parsed.messages.length, 1)
+  assert.equal(parsed.messages[0].role, 'user')
+  assert.equal(parsed.messages[0].parts[0].text, 'Compute 11*13. Reply only the integer.')
+
+  const built = buildGeminiRequest(parsed, { target: 'gemini' })
+  assert.equal(built.contents.length, 1)
+  assert.equal(built.contents[0].parts[0].text, 'Compute 11*13. Reply only the integer.')
+  assert.equal(built.generationConfig.maxOutputTokens, 64)
+
+  // 2. OpenAI Chat-shaped payload (tool role + max_completion_tokens) with model omitted in body.
+  const openAiBody = {
+    max_completion_tokens: 128,
+    messages: [
+      { role: 'system', content: 'Be terse.' },
+      { role: 'user', content: 'Call lookup.' },
+      {
+        role: 'assistant',
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"a"}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'ok' },
+    ],
+    tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }],
+  }
+  assert.equal(detectGeminiInboundBodyProtocol('gemini', openAiBody), 'openai-chat')
+  const parsedOai = parseInboundToGemini('gemini', openAiBody, {
+    routeModel: 'gemini-4-neon',
+    routeStream: true,
+  })
+  assert.equal(parsedOai.protocol, 'gemini')
+  assert.equal(parsedOai.model, 'gemini-4-neon')
+  assert.equal(parsedOai.stream, true)
+  assert.equal(parsedOai.system, 'Be terse.')
+  assert.equal(parsedOai.generationConfig.maxOutputTokens, 128)
+  assert.equal(parsedOai.tools.length, 1)
+
+  // 3. Full route-entry through createGeminiPublicHandler + canonicalization + admission.
+  const streamCalls = []
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    scheduler: {
+      async catalog() {
+        return { models: [{ id: 'gemini-4-neon', object: 'model', owned_by: 'google' }] }
+      },
+      async stream(opts) {
+        streamCalls.push(opts)
+        const canonicalized = canonicalizeInboundForAntigravity(opts.inboundProtocol, opts.rawInboundBody, {
+          policy: opts.promptPolicy,
+          headers: opts.inboundHeaders,
+          model: opts.model,
+        })
+        validateAntigravityTargetAdmission(opts.inboundProtocol, canonicalized.body, {
+          routeModel: opts.model,
+        })
+        const builtTarget = opts.targetBodyFor('antigravity', { upstreamModel: opts.model })
+        assert.ok(Array.isArray(builtTarget.contents) && builtTarget.contents.length > 0)
+        return {
+          text: '143',
+          parts: [{ kind: 'text', text: '143' }],
+          finishReason: 'stop',
+          sawFinish: true,
+          usage: { input_tokens: 12, output_tokens: 2, total_tokens: 14 },
+          account_id: 'gemini-a',
+          model: opts.model,
+        }
+      },
+    },
+  })
+  const makeRes = () => ({ setHeader() {}, once() {} })
+  const ok = await handle(
+    {
+      method: 'POST',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      headers: {},
+      body: reportedBody,
+      apiKeyKind: 'managed',
+      apiKeyRecord: { group_type: 'gemini' },
+      once() {},
+    },
+    makeRes(),
+  )
+  assert.equal(ok.status, 200)
+  assert.equal(ok.body.candidates[0].content.parts[0].text, '143')
+  assert.equal(streamCalls.length, 1)
+  assert.equal(streamCalls[0].inboundProtocol, 'anthropic')
+  assert.equal(streamCalls[0].rawInboundBody.model, 'gemini-4-neon')
+
+  // Body omitting model still resolves from URL and populates rawInboundBody.model for scheduler.
+  const okUrlModel = await handle(
+    {
+      method: 'POST',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      headers: {},
+      body: { contents: [], messages: [{ role: 'user', content: 'hi' }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { group_type: 'gemini' },
+      once() {},
+    },
+    makeRes(),
+  )
+  assert.equal(okUrlModel.status, 200)
+  assert.equal(streamCalls[1].inboundProtocol, 'anthropic')
+  assert.equal(streamCalls[1].rawInboundBody.model, 'gemini-4-neon')
+  assert.equal(streamCalls[1].rawInboundBody.contents, undefined)
+
+  // 4. Negative cases still fail closed with 400.
+  assert.throws(
+    () => parseInboundToGemini('gemini', { contents: [] }, { routeModel: 'gemini-4-neon', routeStream: false }),
+    (err) =>
+      err.status === 400 &&
+      err.code === 'gemini_invalid_request' &&
+      /contents must be a non-empty array/.test(err.message),
+  )
+  assert.throws(
+    () => parseInboundToGemini('gemini', { messages: [] }, { routeModel: 'gemini-4-neon', routeStream: false }),
+    (err) =>
+      err.status === 400 &&
+      err.code === 'gemini_invalid_request' &&
+      /contents must be a non-empty array/.test(err.message),
+  )
+  assert.throws(
+    () =>
+      parseInboundToGemini(
+        'gemini',
+        { contents: 'bad', messages: [{ role: 'user', content: 'hi' }] },
+        { routeModel: 'gemini-4-neon', routeStream: false },
+      ),
+    (err) =>
+      err.status === 400 &&
+      err.code === 'gemini_invalid_request' &&
+      /contents must be a non-empty array/.test(err.message),
+  )
+  assert.throws(
+    () =>
+      parseInboundToGemini(
+        'gemini',
+        { model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hi' }] },
+        { routeModel: 'gemini-4-neon', routeStream: false },
+      ),
+    (err) => err.status === 400 && err.code === 'gemini_invalid_model',
+  )
+
+  // 5. A wrapped `{ "request": { ... } }` envelope is NOT unwrapped on this Node path (it never was,
+  // not even for native `contents`), so a `messages` payload inside it stays fail-closed 400 and
+  // never reaches the scheduler. Keep it that way: unwrapping here without also feeding the
+  // unwrapped body to risk/JEV would open an "upstream sees it, risk does not" window — exactly the
+  // Rust Step 1 / Step 2 mismatch this test file's Rust counterpart now guards against.
+  for (const envelopeBody of [
+    { model: 'gemini-4-neon', request: { contents: [], messages: [{ role: 'user', content: 'PROBE-A-TEXT' }] } },
+    {
+      model: 'gemini-4-neon',
+      request: {
+        systemInstruction: { parts: [{ text: 'SYS-B' }] },
+        messages: [{ role: 'user', content: 'PROBE-B-TEXT' }],
+      },
+    },
+    { model: 'gemini-4-neon', request: { messages: [{ role: 'user', content: 'PROBE-C-TEXT' }] } },
+  ]) {
+    assert.equal(detectGeminiInboundBodyProtocol('gemini', envelopeBody), 'gemini')
+    assert.throws(
+      () => parseInboundToGemini('gemini', envelopeBody, { routeModel: 'gemini-4-neon', routeStream: false }),
+      (err) =>
+        err.status === 400 &&
+        err.code === 'gemini_invalid_request' &&
+        /contents must be a non-empty array/.test(err.message),
+    )
+  }
+})
