@@ -4493,33 +4493,37 @@ impl SchedulerEngine {
                     .await?;
                 explain.queue_kind = Some(queue_kind);
                 if let Some((won_idx, slot)) = won {
-                    let won = &waitable_pools[won_idx];
-                    let keep_pin =
-                        won.borrow_session_pin || (slot.stood_in && !req.session_affinity_first);
-                    explain.resolved_pool_id = won.pool.id.clone();
-                    explain.set_affinity(AffinityWhy::PoolFullQueueWake, &slot.node_key);
-                    let latest_snap = self.config.load();
-                    let target_pool = latest_snap.get_pool(&won.pool.id).unwrap_or(&won.pool);
-                    let node_cfg = latest_snap
-                        .get_node(&slot.node_key)
-                        .or_else(|| snap.get_node(&slot.node_key));
-                    if let Some(ncfg) = node_cfg {
-                        return Ok(self.finalize_reserved_slot(
-                            slot,
-                            ncfg,
-                            &latest_snap,
-                            target_pool,
-                            req,
-                            keep_pin,
-                            &mut gate_guard,
-                            gate_wait_ms,
-                            explain,
-                            false,
-                            t_total,
-                            event_kind,
-                        ));
-                    } else {
+                    if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         self.rollback_reserved_slot(&slot);
+                    } else {
+                        let won = &waitable_pools[won_idx];
+                        let keep_pin = won.borrow_session_pin
+                            || (slot.stood_in && !req.session_affinity_first);
+                        explain.resolved_pool_id = won.pool.id.clone();
+                        explain.set_affinity(AffinityWhy::PoolFullQueueWake, &slot.node_key);
+                        let latest_snap = self.config.load();
+                        let target_pool = latest_snap.get_pool(&won.pool.id).unwrap_or(&won.pool);
+                        let node_cfg = latest_snap
+                            .get_node(&slot.node_key)
+                            .or_else(|| snap.get_node(&slot.node_key));
+                        if let Some(ncfg) = node_cfg {
+                            return Ok(self.finalize_reserved_slot(
+                                slot,
+                                ncfg,
+                                &latest_snap,
+                                target_pool,
+                                req,
+                                keep_pin,
+                                &mut gate_guard,
+                                gate_wait_ms,
+                                explain,
+                                false,
+                                t_total,
+                                event_kind,
+                            ));
+                        } else {
+                            self.rollback_reserved_slot(&slot);
+                        }
                     }
                 }
             }
@@ -5186,19 +5190,25 @@ impl SchedulerEngine {
         }
 
         let started = tokio::time::Instant::now();
-        let mut overall_deadline = started + Duration::from_millis(max_wait_ms);
-        if let Some(d) = req_deadline {
-            overall_deadline = overall_deadline.min(d);
-        }
+        let pool_deadline = started + Duration::from_millis(max_wait_ms);
+        let overall_deadline = req_deadline.map_or(pool_deadline, |d| pool_deadline.min(d));
         let mut closed = vec![false; guards.len()];
 
         loop {
+            if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Ok((first_kind, None));
+            }
             for (i, (_, _, g)) in guards.iter_mut().enumerate() {
                 if closed[i] {
                     continue;
                 }
                 match g.rx.try_recv() {
                     Ok(slot) => {
+                        if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                            self.rollback_reserved_slot(&slot);
+                            guards[i].2.mark_completed();
+                            return Ok((first_kind, None));
+                        }
                         let (plan_idx, kind) = (guards[i].0, guards[i].1);
                         guards[i].2.mark_completed();
                         return Ok((kind, Some((plan_idx, slot))));
@@ -5214,13 +5224,24 @@ impl SchedulerEngine {
             }
 
             let now_tokio = tokio::time::Instant::now();
-            if now_tokio >= overall_deadline {
+            if req_deadline.is_some_and(|d| now_tokio >= d) {
+                return Ok((first_kind, None));
+            }
+            if now_tokio >= pool_deadline && now_tokio >= overall_deadline {
                 self.process_due_cooldown_wakeups();
+                if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    return Ok((first_kind, None));
+                }
                 for (i, (_, _, g)) in guards.iter_mut().enumerate() {
                     if closed[i] {
                         continue;
                     }
                     if let Ok(slot) = g.rx.try_recv() {
+                        if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                            self.rollback_reserved_slot(&slot);
+                            guards[i].2.mark_completed();
+                            return Ok((first_kind, None));
+                        }
                         let (plan_idx, kind) = (guards[i].0, guards[i].1);
                         guards[i].2.mark_completed();
                         return Ok((kind, Some((plan_idx, slot))));
@@ -5259,6 +5280,11 @@ impl SchedulerEngine {
                 (won_i, res) = recv_fut => {
                     match res {
                         Ok(slot) => {
+                            if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                                self.rollback_reserved_slot(&slot);
+                                guards[won_i].2.mark_completed();
+                                return Ok((first_kind, None));
+                            }
                             let (plan_idx, kind) = (guards[won_i].0, guards[won_i].1);
                             guards[won_i].2.mark_completed();
                             return Ok((kind, Some((plan_idx, slot))));

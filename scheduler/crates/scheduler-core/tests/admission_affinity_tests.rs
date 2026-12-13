@@ -8444,3 +8444,118 @@ async fn sticky_escape_respects_deadline_short_buffer_and_zero_budget() {
     );
     assert_eq!(eng.health().active_leases, 0);
 }
+
+#[tokio::test]
+async fn joint_queue_expired_explicit_deadline_rejects_cooldown_wakeup_handoff_and_releases_reservation()
+ {
+    let clock = Arc::new(scheduler_core::ManualClock::new(100_000));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_q_exp_dl"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_q_exp_dl"),
+                queue_max: 8,
+                queue_wait_ms: 5_000,
+                recovery_wait_ms: 5_000,
+                members: vec![member_cfg(
+                    "api_endpoint:ep1",
+                    NodeType::ApiEndpoint,
+                    "ep1",
+                    1,
+                )],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg(
+                "api_endpoint:ep1",
+                NodeType::ApiEndpoint,
+                "ep1",
+                Provider::Anthropic,
+                10,
+                2,
+                4,
+            )],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let seed = eng
+        .acquire(base_req(
+            "seed",
+            "pool_q_exp_dl",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-seed",
+            None,
+        ))
+        .await
+        .unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: seed.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: Some("rate_limit_error".to_owned()),
+        retry_after_sec: Some(1),
+        ..Default::default()
+    });
+
+    let clock_adv = Arc::clone(&clock);
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move {
+            eng.acquire_with_deadline(
+                base_req(
+                    "req_expired_dl",
+                    "pool_q_exp_dl",
+                    "claude-sonnet-4",
+                    ModelFamily::Claude,
+                    "s-wait",
+                    None,
+                ),
+                Some(tokio::time::Instant::now() + Duration::from_millis(60)),
+            )
+            .await
+        }
+    });
+
+    // Wait until the waiter is queued, then advance ManualClock past the 1s cooldown
+    // WITHOUT triggering cooldown_wakeups.notify. When the explicit 60ms deadline expires,
+    // wait_joint_pool_queues must reject any wakeup handoff and leave zero active leases.
+    for _ in 0..40 {
+        if eng.pool_queue_depth("pool_q_exp_dl") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(eng.pool_queue_depth("pool_q_exp_dl"), 1);
+    clock_adv.advance_ms(2_000);
+
+    let err = waiter.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, ScheduleError::PoolExhausted { .. }),
+        "expired explicit deadline must reject cooldown wakeup handoff, got {err:?}"
+    );
+    assert_eq!(eng.pool_queue_depth("pool_q_exp_dl"), 0);
+    assert_eq!(eng.health().active_leases, 0);
+
+    let follow = eng
+        .acquire(base_req(
+            "req_after_expired_dl",
+            "pool_q_exp_dl",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-after",
+            None,
+        ))
+        .await
+        .expect("no slot leak after expired deadline rejection");
+    release_ok(&eng, &follow.lease_id);
+}
