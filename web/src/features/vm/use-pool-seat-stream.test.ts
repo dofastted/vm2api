@@ -1,6 +1,8 @@
 import type { PoolProxySnapshot, PoolSeatSnapshot, Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
+  mergeGeminiEnvironmentSeat,
   mergeQuotaVm,
   mergePoolQueue,
   mergeProxyVm,
@@ -297,4 +299,47 @@ it('merges Rust two-state live fields (availability_state / restricted / restric
     ts: 3,
   })
   expect(same).toBe(next)
+})
+
+it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves identity when unchanged', () => {
+  const env = {
+    id: 'gemini-001',
+    name: 'G1',
+    proxy_id: 'proxy-1',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    billing_ready: true,
+    kernel_version: '0.6.14',
+    max_concurrency: 20,
+    effective_max_concurrency: 1,
+    inflight: 0,
+    created_at: null,
+    updated_at: null,
+    models: [],
+    account: null,
+  } as GeminiEnvironment
+  const frame: PoolSeatSnapshot = {
+    seats: {},
+    gemini_seats: {
+      'gemini-001': {
+        seats_used: 1,
+        seats_max: 1,
+        queue_depth: 0,
+        inflight: 1,
+        availability_state: 'available',
+        restricted: true,
+        restrict_reasons: ['seats_full'],
+      },
+    },
+    global_queue_depth: 0,
+    queue_max: 50,
+    ts: 10,
+  }
+  const updated = mergeGeminiEnvironmentSeat(env, frame)
+  expect(updated.inflight).toBe(1)
+  expect(updated.effective_max_concurrency).toBe(1)
+  expect(updated.restricted).toBe(true)
+  expect(updated.restrict_reasons).toEqual(['seats_full'])
+  expect(mergeGeminiEnvironmentSeat(updated, frame)).toBe(updated)
 })

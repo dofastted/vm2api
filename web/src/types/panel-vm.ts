@@ -1098,6 +1098,8 @@ export type PoolSeatLive = {
 /** `GET /api/panel/pool/stream` 的 `event: seats` 负载。 */
 export type PoolSeatSnapshot = PoolQueueSummary & {
   seats: Record<string, PoolSeatLive>
+  codex_seats?: Record<string, PoolSeatLive>
+  gemini_seats?: Record<string, PoolSeatLive>
   main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
   ts: number
 }
