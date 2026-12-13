@@ -6735,6 +6735,8 @@ class Host:
         self._token_refresh_backoff = {}
         self.active_infers = {}
         self.last_inference = {}
+        self._maintenance_draining = False
+        self._active_ops = 0
         self.runtime_policy = self._load_runtime_policy()
         self.network_scope = os.stat("/proc/self/ns/net").st_ino
         self.environments = (
@@ -8551,6 +8553,8 @@ class Host:
         return NATIVE_DEFAULT_MODEL
 
     def _schedule_warm_locked(self, identifier, model=None, force=False):
+        if getattr(self, "_maintenance_draining", False):
+            return False
         env = self.environments.get(identifier)
         if not self._can_keep_resident(env):
             return False
@@ -9693,6 +9697,7 @@ class Host:
                 _apply()
 
     def usage_probe_request(self, body, *, locked=False):
+        self._reject_if_maintenance_draining()
         if not isinstance(body, dict):
             raise Failure(400)
         identifier = body.get("id")
@@ -11829,6 +11834,7 @@ class Host:
 
     def _resolve_infer_target(self, body):
         with self.lock:
+            self._reject_if_maintenance_draining()
             descriptor = os.open(
                 self.directory / "maintenance.lock",
                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -11966,6 +11972,7 @@ class Host:
         }
 
     def token_refresh_request(self, body, *, locked=False):
+        self._reject_if_maintenance_draining()
         identifier = body.get("id") if isinstance(body, dict) else None
         if not isinstance(identifier, str) or not ID.fullmatch(identifier):
             raise Failure(400)
@@ -12774,6 +12781,117 @@ class Host:
         with self.lock:
             return self._locked_request(operation, body)
 
+    def _reject_if_maintenance_draining(self):
+        if getattr(self, "_maintenance_draining", False):
+            raise Failure(
+                503,
+                "gemini_maintenance_draining",
+                message="Gemini host is draining for maintenance; retry shortly.",
+            )
+
+    def _maintenance_activity_counts(self):
+        active_infers_map = getattr(self, "active_infers", {}) or {}
+        runs_map = getattr(self, "runs", {}) or {}
+        terminals_map = getattr(self, "terminals", {}) or {}
+        active_infers = sum(
+            len(slots) for slots in active_infers_map.values() if slots
+        )
+        active_runs = sum(
+            1
+            for entry in runs_map.values()
+            if isinstance(entry, dict) and entry.get("process") is not None
+        )
+        active_terminals = len(terminals_map)
+        active_ops = max(0, int(getattr(self, "_active_ops", 0) or 0))
+        busy = bool(active_terminals or active_infers or active_runs or active_ops)
+        return {
+            "busy": busy,
+            "active_infers": active_infers,
+            "active_runs": active_runs,
+            "active_terminals": active_terminals,
+            "active_ops": active_ops,
+        }
+
+    def _maintenance_drain(self, active=True):
+        self._maintenance_draining = bool(active)
+        stopped_idle = 0
+        if self._maintenance_draining:
+            active_infers_map = getattr(self, "active_infers", {}) or {}
+            runs_map = getattr(self, "runs", {}) or {}
+
+            def _env_is_active(env_id):
+                if active_infers_map.get(env_id):
+                    return True
+                run_entry = runs_map.get(env_id)
+                return bool(
+                    isinstance(run_entry, dict)
+                    and run_entry.get("process") is not None
+                )
+
+            for shard_id, shard in list(getattr(self, "daemon_shards", {}).items()):
+                members = getattr(shard, "members", ()) or ()
+                if any(_env_is_active(acc_id) for acc_id in members):
+                    continue
+                self._stop_shard(shard_id)
+                stopped_idle += 1
+            for identifier in list(getattr(self, "native_sessions", {})):
+                if _env_is_active(identifier):
+                    continue
+                self.stop_native_session(identifier)
+                stopped_idle += 1
+        return {
+            "draining": self._maintenance_draining,
+            "stopped_idle": stopped_idle,
+            **self._maintenance_activity_counts(),
+        }
+
+    def _maintenance_interrupt(self):
+        self._maintenance_draining = True
+        interrupted_infers = 0
+        interrupted_runs = 0
+        interrupted_terminals = 0
+        stopped_pools = 0
+        active_infers_map = getattr(self, "active_infers", {}) or {}
+        for identifier in list(active_infers_map):
+            slots = active_infers_map.get(identifier) or {}
+            for entry in list(slots.values()):
+                if isinstance(entry, dict):
+                    entry["maintenance_interrupted"] = True
+                    interrupted_infers += 1
+            self.cancel_infer(identifier)
+        for identifier in list(getattr(self, "runs", {})):
+            try:
+                self.stop_run(identifier)
+                interrupted_runs += 1
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for identifier in list(getattr(self, "terminals", {})):
+            try:
+                self.stop_terminal(identifier)
+                interrupted_terminals += 1
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for shard_id in list(getattr(self, "daemon_shards", {})):
+            try:
+                self._stop_shard(shard_id)
+                stopped_pools += 1
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for identifier in list(getattr(self, "native_sessions", {})):
+            try:
+                self.stop_native_session(identifier)
+                stopped_pools += 1
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return {
+            "draining": True,
+            "interrupted_infers": interrupted_infers,
+            "interrupted_runs": interrupted_runs,
+            "interrupted_terminals": interrupted_terminals,
+            "stopped_pools": stopped_pools,
+            **self._maintenance_activity_counts(),
+        }
+
     def _locked_request(self, operation, body):
         if operation in {
             "list",
@@ -12782,6 +12900,8 @@ class Host:
             "daemon-status",
             "maintenance-status",
             "maintenance-quiesce",
+            "maintenance-drain",
+            "maintenance-interrupt",
             "maintenance-sandbox",
             "test-chat-status",
             "test-chat-cancel",
@@ -12790,6 +12910,8 @@ class Host:
             "terminal-stop",
         }:
             return self._request(operation, body)
+        self._reject_if_maintenance_draining()
+        self._reject_if_maintenance_draining()
         descriptor = os.open(
             self.directory / "maintenance.lock",
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -12817,22 +12939,12 @@ class Host:
 
     def _request(self, operation, body):
         if operation == "maintenance-status":
-            return {
-                "busy": bool(
-                    self.terminals
-                    or any(self.active_infers.values())
-                    or any(self.running(key) for key in self.runs)
-                )
-            }
+            return {"busy": self._maintenance_activity_counts()["busy"]}
         if operation == "maintenance-sandbox":
             issue = self.probe_sandbox(force=bool(body.get("force")))
             return {"ok": issue is None, "code": issue}
         if operation == "maintenance-quiesce":
-            if (
-                self.terminals
-                or any(self.active_infers.values())
-                or any(self.running(key) for key in self.runs)
-            ):
+            if self._maintenance_activity_counts()["busy"]:
                 return {"busy": True}
             stopped = 0
             for shard_id in list(getattr(self, "daemon_shards", {})):
@@ -12842,6 +12954,10 @@ class Host:
                 self.stop_native_session(identifier)
                 stopped += 1
             return {"busy": False, "stopped": stopped}
+        if operation == "maintenance-drain":
+            return self._maintenance_drain(active=bool(body.get("active", True)))
+        if operation == "maintenance-interrupt":
+            return self._maintenance_interrupt()
         if operation == "daemon-status":
             return self.daemon_status()
         if operation == "apply-policy":
@@ -13660,6 +13776,7 @@ class Host:
             or not isinstance(infer_body, dict)
         ):
             raise Failure(400, "gemini_invalid_request")
+        self._reject_if_maintenance_draining()
         descriptor = os.open(
             self.directory / "maintenance.lock",
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -13766,16 +13883,40 @@ class Host:
             else:
                 final_state, final_code = self._stream_native_infer(ctx, handler)
         except Failure as error:
-            final_state = "cancelled" if cancel_event.is_set() else "failed"
-            final_code = error.code or "gemini_inference_failed"
-            handler.send_json_error(error.status, final_code)
+            if ctx["entry"].get("maintenance_interrupted"):
+                final_state = "cancelled"
+                final_code = "gemini_maintenance_draining"
+                handler.send_json_error(
+                    503,
+                    final_code,
+                    message="Gemini host is restarting for maintenance; retry shortly.",
+                    retry_after_ms=2000,
+                )
+            else:
+                final_state = "cancelled" if cancel_event.is_set() else "failed"
+                final_code = error.code or "gemini_inference_failed"
+                handler.send_json_error(error.status, final_code)
         except (BrokenPipeError, ConnectionResetError):
             final_state = "cancelled"
-            final_code = "gemini_inference_cancelled"
+            final_code = (
+                "gemini_maintenance_draining"
+                if ctx["entry"].get("maintenance_interrupted")
+                else "gemini_inference_cancelled"
+            )
         except (OSError, subprocess.SubprocessError, ValueError):
-            final_state = "failed"
-            final_code = "gemini_inference_failed"
-            handler.send_json_error(502, final_code)
+            if ctx["entry"].get("maintenance_interrupted"):
+                final_state = "cancelled"
+                final_code = "gemini_maintenance_draining"
+                handler.send_json_error(
+                    503,
+                    final_code,
+                    message="Gemini host is restarting for maintenance; retry shortly.",
+                    retry_after_ms=2000,
+                )
+            else:
+                final_state = "failed"
+                final_code = "gemini_inference_failed"
+                handler.send_json_error(502, final_code)
         finally:
             with self.lock:
                 slot_map = self.active_infers.get(identifier)
@@ -14517,6 +14658,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "ensure-payload",
                 "maintenance-status",
                 "maintenance-quiesce",
+                "maintenance-drain",
+                "maintenance-interrupt",
                 "maintenance-sandbox",
                 "proxy-probe",
                 "proxy-bind",
@@ -14548,6 +14691,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "install-payload",
                 "maintenance-status",
                 "maintenance-quiesce",
+                "maintenance-drain",
+                "maintenance-interrupt",
                 "maintenance-sandbox",
             ):
                 _, uid, _ = struct.unpack(
@@ -14561,6 +14706,11 @@ class ControlHandler(BaseHTTPRequestHandler):
                 if operation == "maintenance-sandbox":
                     if body and (
                         set(body) != {"force"} or type(body["force"]) is not bool
+                    ):
+                        raise Failure(400)
+                elif operation == "maintenance-drain":
+                    if body and (
+                        set(body) != {"active"} or type(body["active"]) is not bool
                     ):
                         raise Failure(400)
                 elif body:
@@ -14613,6 +14763,8 @@ class ControlHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
+            if status == 503 and payload.get("code") == "gemini_maintenance_draining":
+                self.send_header("Retry-After", "2")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)

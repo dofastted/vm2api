@@ -281,6 +281,7 @@ const RUN_ERRORS = {
     503,
     'CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 → Gemini 维护」检查载荷与宿主服务',
   ],
+  gemini_maintenance_draining: [503, 'Gemini 宿主服务正在维护重启，请稍后重试'],
   gemini_native_config_invalid: [
     503,
     'CRAGGemini 拒绝了当前运行配置（版本或字段不兼容），请前往「设置 → Gemini 维护」对齐宿主脚本与签名载荷版本后重试',

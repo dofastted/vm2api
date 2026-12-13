@@ -88,6 +88,18 @@ test('renders Chinese phase labels for applying and starting maintenance phases'
   const starting = renderWithPhase('starting')
   expect(starting).toContain('启动 Gemini 服务')
   expect(starting).not.toContain('>starting<')
+
+  const draining = renderWithPhase('draining')
+  expect(draining).toContain('排空在途请求')
+  expect(draining).not.toContain('>draining<')
+
+  const interrupting = renderWithPhase('interrupting')
+  expect(interrupting).toContain('强制中断')
+  expect(interrupting).not.toContain('>interrupting<')
+
+  const verifyingHealth = renderWithPhase('verifying_health')
+  expect(verifyingHealth).toContain('验证宿主服务健康')
+  expect(verifyingHealth).not.toContain('>verifying_health<')
 })
 
 test('maps check ids, check codes, and failed job error codes to Chinese with secondary code tags', () => {
