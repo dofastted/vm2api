@@ -30,7 +30,8 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
-      backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
+      backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' || steps.filter.outputs.embedded_usage == 'true' }}
+      embedded_usage: ${{ inputs.full || steps.filter.outputs.embedded_usage == 'true' }}
       rust_scheduler: ${{ inputs.full || steps.filter.outputs.rust_scheduler == 'true' }}
       go_worker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go_worker == 'true' }}
       go_legacy: ${{ steps.filter.outputs.go_legacy == 'true' }}
@@ -62,6 +63,17 @@ jobs:
               - 'package-lock.json'
               - 'pnpm-lock.yaml'
               - 'biome.json'
+              - '.github/workflows/test.yml'
+            embedded_usage:
+              - 'src/server.mjs'
+              - 'src/lib/admin/api-keys.mjs'
+              - 'src/lib/cache/billing-cache.mjs'
+              - 'src/lib/http/graceful-shutdown.mjs'
+              - 'scheduler/crates/gateway-store/src/auth.rs'
+              - 'scheduler/crates/gateway-store/src/cache.rs'
+              - 'scheduler/crates/gateway-store/tests/store_integration.rs'
+              - 'test/fixtures/embedded-usage-writer.mjs'
+              - 'test/unit/api-keys.test.mjs'
               - '.github/workflows/test.yml'
             rust_scheduler:
               - 'scheduler/**'
@@ -196,6 +208,7 @@ jobs:
         env:
           FULL: ${{ inputs.full }}
           CHANGED_TESTS: ${{ needs.changes.outputs.unit_tests }}
+          EMBEDDED_USAGE: ${{ needs.changes.outputs.embedded_usage }}
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
           VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: |
@@ -206,6 +219,11 @@ jobs:
           fi
           # Backend tests (pool-scheduler, api-channel-routing, scheduler-*, rust-kernel-health) spawn bin/kin-scheduler and bin/kin-gateway.
           (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --release --locked --bin kin-scheduler --bin kin-gateway && mkdir -p ../bin && cp target/release/kin-scheduler ../bin/kin-scheduler && cp target/release/kin-gateway ../bin/kin-gateway)
+          # The Rust-only job lacks Node dependencies and PG/Redis. Use DB 1 for the split-state case.
+          if [ "$EMBEDDED_USAGE" = true ]; then
+            (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 VM2API_TEST_REDIS_STATE_URL=redis://127.0.0.1:6379/1 \
+              cargo test --release --locked -p gateway-store --test store_integration embedded_usage_ -- --ignored)
+          fi
           if [ "$FULL" = true ]; then
             # Four workers for the four vCPUs a standard runner has.
             VM2API_TEST_CONCURRENCY=4 npm run test:unit
