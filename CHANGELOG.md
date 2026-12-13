@@ -2,10 +2,11 @@
 
 ## 2.0.187 — 2026-12-13 · Rust 调度器重构与队列容错、Codex 0.177.3 / `kin-codex-kernel` v0.5.9、CRAG 并行安装与探针优化、Gemini 并发与工具回填修复、风控/身份/思考签名/出口巡检与工程契约门禁汇总发布
 
-本版按 `dev → main` 正式合流发版，打包 `v2.0.186` 之后至 `origin/dev`（`a1be5c7cb`）已验收合入的全部 23 个 PR 以及 Rust 调度器 R1–R9 重构提交（`2e1b1867c`），并保留已回流 `dev` 的 `v2.0.184`–`v2.0.186` 紧急修复。**升级后需要做的事**：无新增 PostgreSQL 迁移；`deploy/payload.json` 将通用载荷 `release` 升级为 `payload-2026.12.12-codex-kernel-0.5.9`（`bin/kin-codex-kernel` 更新为 v0.5.9，`crag_release` 维持 `payload-2026.12.12-crag-6.0.22`），升级控制面后按需更新 Codex / CRAG 槽位内核。
+本版按 `dev → main` 正式合流发版，打包 `v2.0.186` 之后至 `origin/dev`（`c8499c6c1`）已验收合入的全部 24 个 PR 以及 Rust 调度器 R1–R9 重构提交（`2e1b1867c`），并保留已回流 `dev` 的 `v2.0.184`–`v2.0.186` 紧急修复。**升级后需要做的事**：无新增 PostgreSQL 迁移；`deploy/payload.json` 将通用载荷 `release` 升级为 `payload-2026.12.12-codex-kernel-0.5.9`（`bin/kin-codex-kernel` 更新为 v0.5.9，`crag_release` 维持 `payload-2026.12.12-crag-6.0.22`），升级控制面后按需更新 Codex / CRAG 槽位内核。
 
 - **Rust 调度器与蓝绿切换**：
   - **Rust 调度器重构（R1–R9）与双模恢复队列 / 跨号 429 故障转移 / 四合一原子重置 / SessionGate 溢出**（#3755、`2e1b1867c`，dofastted）：引入 30s 瞬时熔断与半开恢复门控（R1+R2）、L1 会话与 L2 设备粘性分离释放（R3）、带 `StickyWait` 车道的缓冲换槽队列与常规队列等待口径（R4+R5 / Decision 4）、按配额余量优先选槽（R6）、按 TTFT/错误率 EWMA 逃逸坏粘性并限制 64 节点探测上限（R7+R8）以及调度决策可观测说明（R9）。
+  - **非账户 403 请求拒答恢复触发多节点 `PoisonAbort` 与冷却回滚**（#4088，dofastted）：区分携带账户/凭证/封禁/验证证据的 403 `AuthError` 与非账户 403 请求拒答，保留 #3526 异常凭证防回滚保护的同时修复 `L2-15a` 跨节点毒请求回滚。
   - **非 429 瞬时降权设置有界恢复窗口**（#4063，dofastted，修 #3686）：避免非 429 瞬时错误导致节点长期滞留降权态。
   - **蓝绿让权时 `LogSink` 只刷不关**（#4018，panjinhe）：旧颜色排空期间完成的请求不再丢失用量记录。
 - **Codex、CRAG 与槽位/出口运维**：
@@ -30,7 +31,7 @@
 - **工程契约与测试基础设施**：
   - **路由归属、表写入归属、调度器 IPC 与业务边界契约及 CI 门禁**（#3896，dofastted）。
   - **隔离 WebSocket 配额与粘性路由测试的 PostgreSQL 夹具**（#4045，dumplin233）。
-- **验证与未验证项**：`origin/dev` 集成门禁 CI（run `49069237457`，含 `backend` / 契约门禁 / PG18 单测与 `ci`）及各 PR 合前五段验收与 CI 均通过；`deploy/payload.json` 全部资产大小与 SHA-256 已对照远端 Release `SHA256SUMS` 核对一致。**未验证**：未在生产机 `ph24` 实槽/真实上游流量上做线上部署回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
+- **验证与未验证项**：`origin/dev` 集成门禁 CI（run `49069237457`，含 `backend` / 契约门禁 / PG18 单测与 `ci`）、#4088 Rust CI（run `49074278376`）与本地 `L2-15a`（`failover-runner.test.mjs` 136/136）及各 PR 合前五段验收与 CI 均通过；`deploy/payload.json` 全部资产大小与 SHA-256 已对照远端 Release `SHA256SUMS` 核对一致。**未验证**：未在生产机 `ph24` 实槽/真实上游流量上做线上部署回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
 
 ## 2.0.186 — 2026-12-12 · P0 紧急独立修复：Anthropic 长对话工具续接 409（#4043，回流 #4044）
 
