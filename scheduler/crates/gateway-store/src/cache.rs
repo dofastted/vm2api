@@ -67,9 +67,21 @@ redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
 return 1
 "#;
 
+const DELETE_IF_EQ_LUA: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"#;
+
 fn set_if_gen_script() -> &'static redis::Script {
     static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
     SCRIPT.get_or_init(|| redis::Script::new(SET_IF_GEN_LUA))
+}
+
+fn delete_if_eq_script() -> &'static redis::Script {
+    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| redis::Script::new(DELETE_IF_EQ_LUA))
 }
 
 #[derive(Clone, Debug)]
@@ -2017,13 +2029,18 @@ impl GatewayCache {
         &self,
         key: &str,
     ) -> Result<T, (u64, u64)> {
-        let _g = self.l1_invalidation_gate.read();
-        if let Some(raw) = self.get_l1_raw_locked(key, || {}) {
+        let (raw, snap) = {
+            let _g = self.l1_invalidation_gate.read();
+            let raw = self.get_l1_raw_locked(key, || {});
+            let snap = self.l1_key_write_seq.lock().snapshot(key);
+            (raw, snap)
+        };
+        if let Some(raw) = raw {
             if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
                 return Ok(parsed);
             }
         }
-        Err(self.l1_key_write_seq.lock().snapshot(key))
+        Err(snap)
     }
 
     pub fn get_l1<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
@@ -2286,9 +2303,24 @@ impl GatewayCache {
             }
             Err(_) => {
                 self.record_l2_error();
-                let _: Option<()> = self
-                    .redis_op(async { redis::cmd("DEL").arg(&rkey).query_async(&mut conn).await })
-                    .await;
+                let can_heal = !self.active_set_owners.contains_key(key)
+                    && self.l1_key_write_seq.lock().is_unchanged(
+                        key,
+                        write_seq_snap.0,
+                        write_seq_snap.1,
+                    );
+                if can_heal {
+                    let del_script = delete_if_eq_script();
+                    let _: Option<i32> = self
+                        .redis_op(async {
+                            del_script
+                                .key(&rkey)
+                                .arg(&raw)
+                                .invoke_async(&mut conn)
+                                .await
+                        })
+                        .await;
+                }
                 None
             }
         }
@@ -3878,6 +3910,76 @@ mod tests {
         assert!(
             !tracker.is_unchanged("dash:target", snap_before.0, snap_before.1),
             "evicted write must still fail closed via evicted_watermark"
+        );
+    }
+
+    #[test]
+    fn get_l1_reentrant_deserialize_does_not_deadlock() {
+        use serde::de;
+        use std::cell::RefCell;
+
+        thread_local! {
+            static REENTRANT_CACHE: RefCell<Option<Arc<GatewayCache>>> = const { RefCell::new(None) };
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct ReentrantVal(String);
+
+        impl<'de> serde::Deserialize<'de> for ReentrantVal {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(deserializer).map_err(de::Error::custom)?;
+                REENTRANT_CACHE.with(|slot| {
+                    if let Some(cache) = slot.borrow().as_ref() {
+                        cache.set_l1(
+                            "dash:reentrant_side",
+                            &"ok".to_string(),
+                            Duration::from_secs(30),
+                        );
+                    }
+                });
+                Ok(Self(s))
+            }
+        }
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        cache.set_l1(
+            "dash:reentrant_key",
+            &"hello".to_string(),
+            Duration::from_secs(30),
+        );
+        REENTRANT_CACHE.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&cache)));
+
+        let got = cache.get_l1_or_snapshot_write_seq::<ReentrantVal>("dash:reentrant_key");
+        REENTRANT_CACHE.with(|slot| *slot.borrow_mut() = None);
+
+        assert_eq!(got, Ok(ReentrantVal("hello".to_string())));
+        assert_eq!(
+            cache.get_l1::<String>("dash:reentrant_side").as_deref(),
+            Some("ok")
+        );
+    }
+
+    #[test]
+    fn active_set_owner_guard_drop_records_write_seq_and_clears_owner() {
+        let owners = DashMap::new();
+        let key_write_seq = Mutex::new(BoundedKeyWriteSeq::new(64));
+        owners.insert("dash:guard_key".to_string(), 42);
+        let snap = key_write_seq.lock().snapshot("dash:guard_key");
+
+        {
+            let _guard = ActiveSetOwnerGuard {
+                owners: &owners,
+                key_write_seq: &key_write_seq,
+                key: "dash:guard_key".to_string(),
+                seq: 42,
+            };
+        }
+
+        assert!(owners.is_empty());
+        assert!(
+            !key_write_seq
+                .lock()
+                .is_unchanged("dash:guard_key", snap.0, snap.1)
         );
     }
 
@@ -6065,95 +6167,198 @@ mod tests {
             Some("new_l1")
         );
 
-        // 15c. Delayed L2 read pauses before backfill while an in-flight `set_checked` holds `active_set_owners`
-        // (even after mid-flight L1 removal); L2 read must skip backfill and leave L1 clean for the newer write.
-        let k_inflight = "dash:r26_get_vs_inflight_set";
+        // 15c-1. Active owner check BEFORE release: reader starts AFTER active_set_owners is installed
+        // and L1 is evicted (so `write_seq_snap` matches the writer's initial L1 write and remains
+        // `is_unchanged == true`), proving `!active_set_owners.contains_key` alone blocks stale backfill.
+        let k_active = "dash:r27_get_while_owner_active";
         assert!(
             r26_cache
                 .set_checked(
-                    k_inflight,
-                    &"old_inflight".to_string(),
+                    k_active,
+                    &"old_owner_live".to_string(),
                     Duration::from_secs(30),
                     Duration::from_secs(30),
                     &["dash:"],
                 )
                 .await
         );
-        r26_cache.delete_l1(k_inflight);
-        let l2_read_done = Arc::new(tokio::sync::Notify::new());
-        let set_paused = Arc::new(tokio::sync::Notify::new());
-        let get_done = Arc::new(tokio::sync::Notify::new());
+        r26_cache.delete_l1(k_active);
+        let owner_installed = Arc::new(tokio::sync::Notify::new());
+        let get_finished = Arc::new(tokio::sync::Notify::new());
 
-        let get_task = {
+        let set_active_task = {
             let cache = Arc::clone(&r26_cache);
-            let l2_read_done = Arc::clone(&l2_read_done);
-            let set_paused = Arc::clone(&set_paused);
-            let get_done = Arc::clone(&get_done);
+            let owner_installed = Arc::clone(&owner_installed);
+            let get_finished = Arc::clone(&get_finished);
             tokio::spawn(async move {
-                let res = cache
-                    .get_with_hooks::<String, _, _, _, _>(
-                        k_inflight,
-                        &["dash:"],
-                        Duration::from_secs(30),
-                        || async {},
-                        |_| {
-                            let l2_read_done = Arc::clone(&l2_read_done);
-                            let set_paused = Arc::clone(&set_paused);
-                            let get_done = Arc::clone(&get_done);
-                            async move {
-                                l2_read_done.notify_one();
-                                set_paused.notified().await;
-                                // Wait slightly after signaling in another closure? Instead, yield after return:
-                                // `set_paused` wakes after active_set_owners is installed & L1 evicted;
-                                // `get_with_hooks` runs backfill synchronously right after this future resolves.
-                                drop(get_done);
-                            }
-                        },
-                    )
-                    .await;
-                res
-            })
-        };
-        let set_task = {
-            let cache = Arc::clone(&r26_cache);
-            let l2_read_done = Arc::clone(&l2_read_done);
-            let set_paused = Arc::clone(&set_paused);
-            tokio::spawn(async move {
-                l2_read_done.notified().await;
                 let inner_cache = Arc::clone(&cache);
                 cache
                     .set_checked_with_all_hooks(
-                        k_inflight,
-                        &"new_inflight".to_string(),
+                        k_active,
+                        &"new_owner_live".to_string(),
                         Duration::from_secs(30),
                         Duration::from_secs(30),
                         &["dash:"],
                         || async {},
                         || async move {
-                            // Remove L1 mid-flight to test active_set_owners + write_seq fence cleanly.
-                            inner_cache.l1.remove(k_inflight);
-                            set_paused.notify_one();
-                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            // Evict L1 directly without bumping `l1_key_write_seq` while owner stays live.
+                            inner_cache.l1.remove(k_active);
+                            owner_installed.notify_one();
+                            get_finished.notified().await;
                         },
                         || async {},
                     )
                     .await
             })
         };
-        let (get_res, set_ok) = tokio::join!(get_task, set_task);
-        assert_eq!(get_res.unwrap().as_deref(), Some("old_inflight"));
-        assert!(set_ok.unwrap());
-        assert_ne!(
-            r26_cache.get_l1::<String>(k_inflight).as_deref(),
-            Some("old_inflight"),
-            "delayed L2 read must never backfill stale old_inflight over in-flight set"
+        owner_installed.notified().await;
+        assert!(r26_cache.active_set_owners.contains_key(k_active));
+        let active_get_res = r26_cache
+            .get::<String>(k_active, &["dash:"], Duration::from_secs(30))
+            .await;
+        assert_eq!(active_get_res.as_deref(), Some("old_owner_live"));
+        assert!(
+            r26_cache.l1.get(k_active).is_none(),
+            "active_set_owners check alone must prevent stale L2 backfill while write is in flight"
+        );
+        get_finished.notify_one();
+        assert!(set_active_task.await.unwrap());
+        assert_eq!(
+            r26_cache
+                .get::<String>(k_active, &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("new_owner_live")
+        );
+
+        // 15c-2. Release fence AFTER owner release: reader starts AFTER owner is installed and L1 evicted
+        // (same initial write seq), pauses at backfill while writer commits Redis (total_bumps == 0,
+        // L1 still empty) and releases `active_set_owners`; backfill resumes with `!active_set_owners`
+        // and only the release write-seq bump blocks stale L1 backfill.
+        let k_released = "dash:r27_get_after_owner_release";
+        assert!(
+            r26_cache
+                .set_checked(
+                    k_released,
+                    &"old_owner_released".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        r26_cache.delete_l1(k_released);
+        let owner_installed_rel = Arc::new(tokio::sync::Notify::new());
+        let l2_read_captured = Arc::new(tokio::sync::Notify::new());
+        let set_completed = Arc::new(tokio::sync::Notify::new());
+
+        let set_release_task = {
+            let cache = Arc::clone(&r26_cache);
+            let owner_installed_rel = Arc::clone(&owner_installed_rel);
+            let l2_read_captured = Arc::clone(&l2_read_captured);
+            tokio::spawn(async move {
+                let inner_cache = Arc::clone(&cache);
+                cache
+                    .set_checked_with_all_hooks(
+                        k_released,
+                        &"new_owner_released".to_string(),
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                        &["dash:"],
+                        || async {},
+                        || async move {
+                            inner_cache.l1.remove(k_released);
+                            owner_installed_rel.notify_one();
+                            l2_read_captured.notified().await;
+                        },
+                        || async {},
+                    )
+                    .await
+            })
+        };
+        owner_installed_rel.notified().await;
+        let get_release_task = {
+            let cache = Arc::clone(&r26_cache);
+            let l2_read_captured = Arc::clone(&l2_read_captured);
+            let set_completed = Arc::clone(&set_completed);
+            tokio::spawn(async move {
+                cache
+                    .get_with_hooks::<String, _, _, _, _>(
+                        k_released,
+                        &["dash:"],
+                        Duration::from_secs(30),
+                        || async {},
+                        |_| async move {
+                            l2_read_captured.notify_one();
+                            set_completed.notified().await;
+                        },
+                    )
+                    .await
+            })
+        };
+        let set_release_ok = set_release_task.await.unwrap();
+        assert!(set_release_ok);
+        assert!(!r26_cache.active_set_owners.contains_key(k_released));
+        assert!(r26_cache.l1.get(k_released).is_none());
+        set_completed.notify_one();
+        let get_release_res = get_release_task.await.unwrap();
+        assert_eq!(get_release_res.as_deref(), Some("old_owner_released"));
+        assert!(
+            r26_cache.l1.get(k_released).is_none(),
+            "release write-seq fence must block stale backfill after active_set_owners clears"
         );
         assert_eq!(
             r26_cache
-                .get::<String>(k_inflight, &["dash:"], Duration::from_secs(30))
+                .get::<String>(k_released, &["dash:"], Duration::from_secs(30))
                 .await
                 .as_deref(),
-            Some("new_inflight")
+            Some("new_owner_released")
+        );
+
+        // 15e. Corrupted JSON L2 self-heal uses atomic DEL_IF_EQ so newer concurrent Redis values survive.
+        let k_corrupt = "dash:r27_corrupt_redis";
+        let rkey_corrupt = r26_cache
+            .resolve_redis_key_checked(k_corrupt, &["dash:"])
+            .await
+            .unwrap();
+        {
+            let mut conn = r26_cache.redis_connection().unwrap();
+            let _: () = redis::cmd("SET")
+                .arg(&rkey_corrupt)
+                .arg("{bad-json")
+                .arg("PX")
+                .arg(30_000u64)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+        let corrupt_race_cache = Arc::clone(&r26_cache);
+        let corrupt_res = r26_cache
+            .get_with_hooks::<String, _, _, _, _>(
+                k_corrupt,
+                &["dash:"],
+                Duration::from_secs(30),
+                || async {},
+                |_| async move {
+                    let mut conn = corrupt_race_cache.redis_connection().unwrap();
+                    let _: () = redis::cmd("SET")
+                        .arg(&rkey_corrupt)
+                        .arg("\"fresh-concurrent\"")
+                        .arg("PX")
+                        .arg(30_000u64)
+                        .query_async(&mut conn)
+                        .await
+                        .unwrap();
+                },
+            )
+            .await;
+        assert!(corrupt_res.is_none());
+        assert_eq!(
+            r26_cache
+                .get::<String>(k_corrupt, &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("fresh-concurrent")
         );
 
         // 15d. Uncontested control: normal L2 get still backfills L1 cleanly.
