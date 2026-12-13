@@ -1392,6 +1392,7 @@ fn classify_retryable_gemini_turn_blocked(
         return None;
     }
     match code {
+        "gemini_maintenance_draining" => Some((ErrorClass::KernelBusy, false)),
         "gemini_operation_busy" | "gemini_turn_state_unavailable" => {
             Some((ErrorClass::KernelBusy, true))
         }
