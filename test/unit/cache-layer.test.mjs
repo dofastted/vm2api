@@ -4404,6 +4404,315 @@ return g
             const mgetCtrlVals = await clientC.mget([mgetCtrlKey], { prefixes: ['dash:'] })
             assert.deepEqual(mgetCtrlVals, [null])
             assert.equal(await sharedRedis.get(mgetCtrlRKey), null)
+
+            // 18) Round-29: Read-time write fence on valid stale/expired SWR, L1-only miss races, and mget() post-heal invalidation
+            // 18a. Superseded valid STALE SWR hit during L2 read -> re-reads winner, does not start stale bg refresh
+            const r29StaleReadKey = 'dash:r29_swr_stale_superseded_read'
+            const r29StaleReadRKey = await clientA.resolveRedisKey(r29StaleReadKey, ['dash:'])
+            const nowR29 = Date.now()
+            await clientA.set(
+              r29StaleReadKey,
+              { v: 'stale-v1', ts: nowR29 - 5_000 },
+              { prefixes: ['dash:'], ttlMs: 30_000 },
+            )
+            clientC.l1.delete(r29StaleReadKey)
+            const pause18a = makePausedMulti()
+            let loader18aCalls = 0
+            const p18a = clientC.getOrSetSWR(
+              r29StaleReadKey,
+              async () => {
+                loader18aCalls += 1
+                return 'stale-bg-overwrite'
+              },
+              { prefixes: ['dash:'], ttlMs: 30_000, freshTtlMs: 1_000, now: nowR29 },
+            )
+            await pause18a.arrived
+            const winner18a = { v: 'winner-18a', ts: nowR29 }
+            await clientC.set(r29StaleReadKey, winner18a, { prefixes: ['dash:'], ttlMs: 30_000 })
+            pause18a.release()
+            assert.equal(await p18a, 'winner-18a')
+            assert.equal(loader18aCalls, 0)
+            assert.deepEqual(clientC.getL1(r29StaleReadKey).value, winner18a)
+            assert.deepEqual(JSON.parse(await sharedRedis.get(r29StaleReadRKey)), winner18a)
+
+            // 18b. Valid STALE SWR hit followed by concurrent set() while bg refresh runs -> read-time writeSeq blocks bg overwrite
+            const r29StaleBgKey = 'dash:r29_swr_stale_bg_race'
+            const r29StaleBgRKey = await clientA.resolveRedisKey(r29StaleBgKey, ['dash:'])
+            await clientC.set(
+              r29StaleBgKey,
+              { v: 'stale-bg-v1', ts: nowR29 - 5_000 },
+              { prefixes: ['dash:'], ttlMs: 30_000 },
+            )
+            let enter18b
+            let release18b
+            const entered18b = new Promise((r) => {
+              enter18b = r
+            })
+            const gate18b = new Promise((r) => {
+              release18b = r
+            })
+            const ret18b = await clientC.getOrSetSWR(
+              r29StaleBgKey,
+              async () => {
+                enter18b()
+                await gate18b
+                return 'stale-bg-loser'
+              },
+              { prefixes: ['dash:'], ttlMs: 30_000, freshTtlMs: 1_000, now: nowR29 },
+            )
+            assert.equal(ret18b, 'stale-bg-v1')
+            await entered18b
+            const bg18bPromise = clientC.swrRefreshing.get(r29StaleBgKey)?.promise
+            const winner18b = { v: 'winner-18b', ts: nowR29 }
+            await clientC.set(r29StaleBgKey, winner18b, { prefixes: ['dash:'], ttlMs: 30_000 })
+            release18b()
+            await bg18bPromise
+            assert.deepEqual(clientC.getL1(r29StaleBgKey).value, winner18b)
+            assert.deepEqual(JSON.parse(await sharedRedis.get(r29StaleBgRKey)), winner18b)
+
+            // 18c. Superseded valid EXPIRED SWR hit during L2 read -> re-reads winner, skips expired foreground reload
+            const r29ExpReadKey = 'dash:r29_swr_expired_superseded_read'
+            const r29ExpReadRKey = await clientA.resolveRedisKey(r29ExpReadKey, ['dash:'])
+            await clientA.set(
+              r29ExpReadKey,
+              { v: 'expired-v1', ts: nowR29 - 20_000 },
+              { prefixes: ['dash:'], ttlMs: 30_000 },
+            )
+            clientC.l1.delete(r29ExpReadKey)
+            const pause18c = makePausedMulti()
+            let loader18cCalls = 0
+            const p18c = clientC.getOrSetSWR(
+              r29ExpReadKey,
+              async () => {
+                loader18cCalls += 1
+                return 'expired-fg-overwrite'
+              },
+              { prefixes: ['dash:'], ttlMs: 10_000, freshTtlMs: 1_000, now: nowR29 },
+            )
+            await pause18c.arrived
+            const winner18c = { v: 'winner-18c', ts: nowR29 }
+            await clientC.set(r29ExpReadKey, winner18c, { prefixes: ['dash:'], ttlMs: 30_000 })
+            pause18c.release()
+            assert.equal(await p18c, 'winner-18c')
+            assert.equal(loader18cCalls, 0)
+            assert.deepEqual(clientC.getL1(r29ExpReadKey).value, winner18c)
+            assert.deepEqual(JSON.parse(await sharedRedis.get(r29ExpReadRKey)), winner18c)
+
+            // 18d. Valid EXPIRED SWR hit followed by concurrent set() while foreground loader() awaits -> read-time writeSeq blocks overwrite
+            const r29ExpFgKey = 'dash:r29_swr_expired_fg_race'
+            const r29ExpFgRKey = await clientA.resolveRedisKey(r29ExpFgKey, ['dash:'])
+            await clientC.set(
+              r29ExpFgKey,
+              { v: 'expired-fg-v1', ts: nowR29 - 20_000 },
+              { prefixes: ['dash:'], ttlMs: 30_000 },
+            )
+            let enter18d
+            let release18d
+            const entered18d = new Promise((r) => {
+              enter18d = r
+            })
+            const gate18d = new Promise((r) => {
+              release18d = r
+            })
+            const p18d = clientC.getOrSetSWR(
+              r29ExpFgKey,
+              async () => {
+                enter18d()
+                await gate18d
+                return 'expired-fg-loser'
+              },
+              { prefixes: ['dash:'], ttlMs: 10_000, freshTtlMs: 1_000, now: nowR29 },
+            )
+            await entered18d
+            const winner18d = { v: 'winner-18d', ts: nowR29 }
+            await clientC.set(r29ExpFgKey, winner18d, { prefixes: ['dash:'], ttlMs: 30_000 })
+            release18d()
+            assert.equal(await p18d, 'expired-fg-loser')
+            assert.deepEqual(clientC.getL1(r29ExpFgKey).value, winner18d)
+            assert.deepEqual(JSON.parse(await sharedRedis.get(r29ExpFgRKey)), winner18d)
+
+            // 18e. L1-only (useL2: false) miss race in getOrLoad and getOrSetSWR (both between read/loader and during loader)
+            const origGetDetailed = clientC._getDetailed.bind(clientC)
+            try {
+              const l1LoadHookKey = 'dash:r29_l1_only_getorload_hook'
+              let hookLoadFired = false
+              clientC._getDetailed = async (k, o) => {
+                const d = await origGetDetailed(k, o)
+                if (!hookLoadFired && k === l1LoadHookKey) {
+                  hookLoadFired = true
+                  clientC._getDetailed = origGetDetailed
+                  await clientC.set(l1LoadHookKey, 'winner-l1-load-hook', { useL2: false, ttlMs: 30_000 })
+                }
+                return d
+              }
+              let l1LoadHookCalls = 0
+              const l1LoadHookRes = await clientC.getOrLoad(
+                l1LoadHookKey,
+                async () => {
+                  l1LoadHookCalls += 1
+                  return 'stale-l1-load'
+                },
+                { useL2: false, prefixes: ['dash:'], ttlMs: 30_000 },
+              )
+              assert.equal(l1LoadHookRes, 'winner-l1-load-hook')
+              assert.equal(l1LoadHookCalls, 0)
+              assert.equal(clientC.getL1(l1LoadHookKey).value, 'winner-l1-load-hook')
+
+              const l1SwrHookKey = 'dash:r29_l1_only_swr_hook'
+              let hookSwrFired = false
+              clientC._getDetailed = async (k, o) => {
+                const d = await origGetDetailed(k, o)
+                if (!hookSwrFired && k === l1SwrHookKey) {
+                  hookSwrFired = true
+                  clientC._getDetailed = origGetDetailed
+                  await clientC.set(
+                    l1SwrHookKey,
+                    { v: 'winner-l1-swr-hook', ts: nowR29 },
+                    { useL2: false, ttlMs: 30_000 },
+                  )
+                }
+                return d
+              }
+              let l1SwrHookCalls = 0
+              const l1SwrHookRes = await clientC.getOrSetSWR(
+                l1SwrHookKey,
+                async () => {
+                  l1SwrHookCalls += 1
+                  return 'stale-l1-swr'
+                },
+                { useL2: false, prefixes: ['dash:'], ttlMs: 30_000, freshTtlMs: 1_000, now: nowR29 },
+              )
+              assert.equal(l1SwrHookRes, 'winner-l1-swr-hook')
+              assert.equal(l1SwrHookCalls, 0)
+              assert.deepEqual(clientC.getL1(l1SwrHookKey).value, { v: 'winner-l1-swr-hook', ts: nowR29 })
+
+              // Concurrent set({ useL2: false }) during awaiting loader() in getOrLoad and getOrSetSWR
+              const l1LoadAwaitKey = 'dash:r29_l1_only_getorload_await'
+              let enterL1Load
+              let releaseL1Load
+              const enteredL1Load = new Promise((r) => {
+                enterL1Load = r
+              })
+              const gateL1Load = new Promise((r) => {
+                releaseL1Load = r
+              })
+              const pL1Load = clientC.getOrLoad(
+                l1LoadAwaitKey,
+                async () => {
+                  enterL1Load()
+                  await gateL1Load
+                  return 'stale-l1-load-await'
+                },
+                { useL2: false, prefixes: ['dash:'], ttlMs: 30_000 },
+              )
+              await enteredL1Load
+              await clientC.set(l1LoadAwaitKey, 'winner-l1-load-await', { useL2: false, ttlMs: 30_000 })
+              releaseL1Load()
+              assert.equal(await pL1Load, 'stale-l1-load-await')
+              assert.equal(clientC.getL1(l1LoadAwaitKey).value, 'winner-l1-load-await')
+
+              const l1SwrAwaitKey = 'dash:r29_l1_only_swr_await'
+              let enterL1Swr
+              let releaseL1Swr
+              const enteredL1Swr = new Promise((r) => {
+                enterL1Swr = r
+              })
+              const gateL1Swr = new Promise((r) => {
+                releaseL1Swr = r
+              })
+              const pL1Swr = clientC.getOrSetSWR(
+                l1SwrAwaitKey,
+                async () => {
+                  enterL1Swr()
+                  await gateL1Swr
+                  return 'stale-l1-swr-await'
+                },
+                { useL2: false, prefixes: ['dash:'], ttlMs: 30_000, freshTtlMs: 1_000, now: nowR29 },
+              )
+              await enteredL1Swr
+              const winnerL1SwrAwait = { v: 'winner-l1-swr-await', ts: nowR29 }
+              await clientC.set(l1SwrAwaitKey, winnerL1SwrAwait, { useL2: false, ttlMs: 30_000 })
+              releaseL1Swr()
+              assert.equal(await pL1Swr, 'stale-l1-swr-await')
+              assert.deepEqual(clientC.getL1(l1SwrAwaitKey).value, winnerL1SwrAwait)
+            } finally {
+              clientC._getDetailed = origGetDetailed
+            }
+
+            // 18f. Legitimate malformed SWR envelope present in BOTH L1 and L2 heals without self-blocking
+            const malL1L2Key = 'dash:r29_malformed_l1_l2_ctrl'
+            const malL1L2RKey = await clientA.resolveRedisKey(malL1L2Key, ['dash:'])
+            await clientC.set(malL1L2Key, 'bad-ctrl', { prefixes: ['dash:'], ttlMs: 30_000 })
+            assert.equal(clientC.getL1(malL1L2Key).value, 'bad-ctrl')
+            const malL1L2Healed = await clientC.getOrSetSWR(malL1L2Key, async () => 'healed-l1-l2', {
+              prefixes: ['dash:'],
+              ttlMs: 30_000,
+              freshTtlMs: 15_000,
+            })
+            assert.equal(malL1L2Healed, 'healed-l1-l2')
+            assert.equal(clientC.getL1(malL1L2Key).value.v, 'healed-l1-l2')
+            assert.equal(JSON.parse(await sharedRedis.get(malL1L2RKey)).v, 'healed-l1-l2')
+
+            // 18g. mget() post-heal epoch invalidation, sibling write, and sibling skip guards
+            const origDelIfEqR29 = clientC._deleteRedisIfValueEq.bind(clientC)
+            try {
+              const makePausedDel = () => {
+                let release = null
+                const arrived = new Promise((resolve) => {
+                  clientC._deleteRedisIfValueEq = async (rk, rawVal) => {
+                    clientC._deleteRedisIfValueEq = origDelIfEqR29
+                    await new Promise((r) => {
+                      release = r
+                      resolve()
+                    })
+                    return origDelIfEqR29(rk, rawVal)
+                  }
+                })
+                return { arrived, release: () => release() }
+              }
+
+              // Subcase A: epoch advances via invalidate() during heal -> mget() returns null
+              const mgInvBad = 'dash:r29_mget_inv_bad'
+              const mgInvSib = 'dash:r29_mget_inv_sib'
+              const mgInvBadRKey = await clientA.resolveRedisKey(mgInvBad, ['dash:'])
+              await sharedRedis.set(mgInvBadRKey, '{broken-a', 'PX', 30_000)
+              await clientA.set(mgInvSib, 'old-sibling-a', { prefixes: ['dash:'], ttlMs: 30_000 })
+              const p18gA = makePausedDel()
+              const mgPromiseA = clientC.mget([mgInvBad, mgInvSib], { prefixes: ['dash:'] })
+              await p18gA.arrived
+              await clientC.invalidate({ keys: [mgInvSib], prefixes: ['dash:'], broadcast: false })
+              p18gA.release()
+              assert.equal(await mgPromiseA, null, 'mget must return null when epoch advances during corrupt heal')
+
+              // Subcase B: sibling updated via set() during heal (epoch unchanged, writeSeq advances) -> sibling nulled
+              const mgWriteBad = 'dash:r29_mget_write_bad'
+              const mgWriteSib = 'dash:r29_mget_write_sib'
+              const mgWriteBadRKey = await clientA.resolveRedisKey(mgWriteBad, ['dash:'])
+              await sharedRedis.set(mgWriteBadRKey, '{broken-b', 'PX', 30_000)
+              await clientA.set(mgWriteSib, 'old-sibling-b', { prefixes: ['dash:'], ttlMs: 30_000 })
+              const p18gB = makePausedDel()
+              const mgPromiseB = clientC.mget([mgWriteBad, mgWriteSib], { prefixes: ['dash:'] })
+              await p18gB.arrived
+              await clientC.set(mgWriteSib, 'new-sibling-b', { prefixes: ['dash:'], ttlMs: 30_000 })
+              p18gB.release()
+              assert.deepEqual(await mgPromiseB, [null, null], 'mget must null sibling written during corrupt heal')
+
+              // Subcase C: sibling marked in _l2SkipKeysUntil during heal -> sibling nulled
+              const mgSkipBad = 'dash:r29_mget_skip_bad'
+              const mgSkipSib = 'dash:r29_mget_skip_sib'
+              const mgSkipBadRKey = await clientA.resolveRedisKey(mgSkipBad, ['dash:'])
+              await sharedRedis.set(mgSkipBadRKey, '{broken-c', 'PX', 30_000)
+              await clientA.set(mgSkipSib, 'old-sibling-c', { prefixes: ['dash:'], ttlMs: 30_000 })
+              const p18gC = makePausedDel()
+              const mgPromiseC = clientC.mget([mgSkipBad, mgSkipSib], { prefixes: ['dash:'] })
+              await p18gC.arrived
+              clientC._l2SkipKeysUntil.set(mgSkipSib, Date.now() + 30_000)
+              p18gC.release()
+              assert.deepEqual(await mgPromiseC, [null, null], 'mget must null skipped sibling during corrupt heal')
+              clientC._l2SkipKeysUntil.delete(mgSkipSib)
+            } finally {
+              clientC._deleteRedisIfValueEq = origDelIfEqR29
+            }
           } finally {
             sharedRedis.multi = origMulti11iR26
           }
