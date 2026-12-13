@@ -1166,18 +1166,23 @@ fn proxied_entrypoint_compatibility_and_t3_code_block() {
     let fixture = official_cc_compatibility_fixture();
     let cases = fixture["proxiedEntrypoints"].as_array().unwrap();
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "user-agent",
-        HeaderValue::from_static("synthetic-relay/1.0"),
-    );
-    let routing = json!({ "compatibility": { "claude_code_only": true } });
+    headers.insert("user-agent", HeaderValue::from_static("litellm/1.100.5"));
+    let routing = json!({
+        "compatibility": { "claude_code_only": true, "detect_proxied_official_cc": true }
+    });
     let block_t3_code = json!({
         "compatibility": { "claude_code_only": true, "blocked_clients": { "t3_code": true } }
     });
-    let version = "2.1.332";
     let text = "Please explain the synthetic relay regression.";
     for case in cases {
         let entrypoint = case["entrypoint"].as_str().unwrap();
+        let version = case["version"].as_str().unwrap_or("2.1.332");
+        let cch = case["cch"].as_str().unwrap_or("sealed");
+        let suffix = match cch {
+            "omitted" => String::new(),
+            "sealed" => " cch=00000;".to_owned(),
+            value => format!(" cch={value};"),
+        };
         let bad_fp3 = case["badFp3"] == true;
         let failure = case["failure"].as_str();
         let fp3 = if bad_fp3 {
@@ -1188,7 +1193,7 @@ fn proxied_entrypoint_compatibility_and_t3_code_block() {
         let mut body = json!({
             "model": "claude-sonnet-4-6",
             "system": [
-                {"type": "text", "text": format!("x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint}; cch=00000;")},
+                {"type": "text", "text": format!("x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint};{suffix}")},
                 {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
             ],
             "tools": [
@@ -1210,7 +1215,13 @@ fn proxied_entrypoint_compatibility_and_t3_code_block() {
                 "name": "mcp__t3-code__send_to_user", "input_schema": {"type": "object"}
             }));
         }
-        let req = parse_anthropic_inbound(seal_cch_in_raw_json(&body.to_string())).unwrap();
+        let raw = body.to_string();
+        let req = parse_anthropic_inbound(if cch == "sealed" {
+            seal_cch_in_raw_json(&raw)
+        } else {
+            Bytes::from(raw)
+        })
+        .unwrap();
         if entrypoint == "t3-code" {
             assert!(matches!(
                 evaluate_inbound_gates(&headers, &req, &block_t3_code, false),
@@ -1221,9 +1232,10 @@ fn proxied_entrypoint_compatibility_and_t3_code_block() {
         let verdict = match (failure, outcome) {
             (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
             (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
-            (expected, actual) => panic!("{entrypoint}: expected {expected:?}, got {actual:?}"),
+            (expected, actual) => panic!("{case}: expected {expected:?}, got {actual:?}"),
         };
         assert_eq!(verdict.billing.fp3_verified, !bad_fp3, "{entrypoint}");
+        assert_eq!(verdict.billing.cch_verified, cch == "sealed", "{case}");
         assert_eq!(
             verdict.fail_reasons,
             failure.map(CompactString::new).as_slice(),
@@ -1240,7 +1252,7 @@ fn proxied_entrypoint_compatibility_and_t3_code_block() {
 }
 
 #[test]
-fn security_2961_title_injection_and_tier3a_cch_hardening() {
+fn security_2961_title_injection_and_tier3a_optional_cch() {
     let session_id = "11111111-2222-4333-8444-555555555555";
     let device_id = "c".repeat(64);
     let user_text = "Summarize this session cleanly for title generation.";
@@ -1347,7 +1359,6 @@ fn security_2961_title_injection_and_tier3a_cch_hardening() {
     assert_eq!(v3.tier, OfficialCcTier::OfficialAuxiliary);
     assert!(v3.official);
 
-    // 4. Tier 3a `claude-desktop-3p` >= 2.1.296 WITHOUT `cch` MUST be rejected (`proxied_cch_required`).
     let mut relay_h = HeaderMap::new();
     relay_h.insert("user-agent", HeaderValue::from_static("custom-relay/1.0"));
     let fp3_desktop = compute_fingerprint_from_text_utf16(user_text, "2.1.335");
@@ -1375,15 +1386,9 @@ fn security_2961_title_injection_and_tier3a_cch_hardening() {
             ..Default::default()
         },
     );
-    assert!(!v_no_cch.official);
-    assert!(
-        v_no_cch
-            .fail_reasons
-            .iter()
-            .any(|r| r == "proxied_cch_required"),
-        "expected proxied_cch_required, got {:?}",
-        v_no_cch.fail_reasons
-    );
+    assert_eq!(v_no_cch.tier, OfficialCcTier::OfficialProxied);
+    assert!(v_no_cch.official);
+    assert!(!v_no_cch.billing.cch_verified);
 
     // 5. Same Tier 3a `claude-desktop-3p` WITH sealed `cch` passes as OfficialProxied.
     let with_cch_placeholder = json!({

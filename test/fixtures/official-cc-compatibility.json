@@ -5,6 +5,10 @@
     {"version":"2.1.332","entrypoint":"cli","userAgent":"synthetic-relay/1.0","proxied":true}
   ],
   "proxiedEntrypoints": [
+    {"entrypoint":"cli","version":"2.1.296","cch":"omitted"},
+    {"entrypoint":"cli","version":"2.1.296","cch":"00000","failure":"cch_zero"},
+    {"entrypoint":"cli","version":"2.1.296","cch":"abcde","failure":"cch_mismatch"},
+    {"entrypoint":"cli","version":"2.1.296","cch":"sealed"},
     {"entrypoint":"cli"},
     {"entrypoint":"foo-app","failure":"proxied_entrypoint_not_allowed"},
     {"entrypoint":"orca","badFp3":true,"failure":"fp3_mismatch"},
