@@ -730,6 +730,93 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
 }
 
 #[test]
+fn gemini_tier_recheck_never_launders_other_credential_faults_or_clears_capacity() {
+    let channel = Channel::GeminiHost;
+    let metadata = |at, raw| {
+        gemini::observe(
+            Origin {
+                channel,
+                source: Source::KernelHealth,
+                observed_at_ms: at,
+            },
+            &serde_json::from_value(raw).unwrap(),
+        )
+    };
+    let denied = metadata(2_000, json!({"http_status":403,"error_code":"ineligible"}));
+    let ok = metadata(3_000, json!({"http_status":200,"eligibility":"eligible"}));
+    let initial = |source, code| {
+        apply(
+            HealthState::new(channel),
+            Observation {
+                channel,
+                source,
+                observed_at_ms: 1_000,
+                signals: vec![Signal::account(code)],
+            },
+            1_000,
+        )
+        .state
+    };
+
+    for (source, code) in [
+        (Source::Inference, AccountIneligible),
+        (Source::Inference, AccountBanned),
+        (Source::Refresh, CredentialRevoked),
+        (Source::KernelHealth, VerifyAccount),
+        (Source::KernelHealth, Reauth),
+        (Source::Inference, LocationUnsupported),
+        (Source::Inference, ClientUnsupported),
+    ] {
+        let state = initial(source, code);
+        assert_eq!(apply(state.clone(), ok.clone(), 3_000).state, state);
+        let repeated = apply(state.clone(), denied.clone(), 2_000);
+        assert_eq!(
+            apply(repeated.state, ok.clone(), 3_000).state,
+            state,
+            "{code:?}"
+        );
+    }
+
+    let state = apply(initial(Source::Inference, RateLimited), denied, 2_000).state;
+    // Legacy snapshots may have a stronger, unrecovered failure underneath
+    // a newer metadata diagnosis. Repeated checks must not evict that evidence.
+    let mut slots = export_long_lived_slots(&state, 2_000);
+    let slot = slots
+        .iter_mut()
+        .find(|s| s.axis == Axis::Credential)
+        .unwrap();
+    slot.history.insert(
+        0,
+        Evidence {
+            source: Source::Inference,
+            code: AccountIneligible,
+            observed_at_ms: 1_000,
+        },
+    );
+    let mut mixed = hydrate_from_persisted(channel, &slots, 2_000);
+    for at in 2_001..2_005 {
+        mixed = apply(mixed, metadata(at, json!({"eligibility":"ineligible"})), at).state;
+    }
+    assert!(apply(mixed, ok.clone(), 3_000).events.is_empty());
+
+    for raw in [
+        json!({"http_status":200}),
+        json!({"http_status":200,"eligibility":"eligible","error_code":"unknown"}),
+        json!({"http_status":200,"eligibility":"eligible","validation_url":"pending"}),
+        json!({"http_status":403,"eligibility":"eligible"}),
+    ] {
+        assert_eq!(
+            apply(state.clone(), metadata(3_000, raw), 3_000).state,
+            state
+        );
+    }
+    let recovered = verdict(&apply(state, ok, 3_000).state, 3_000);
+    assert_eq!(recovered.credential, CredentialState::Valid);
+    assert_eq!(recovered.findings.len(), 1);
+    assert_eq!(recovered.findings[0].code, RateLimited);
+}
+
+#[test]
 fn gemini_503_model_capacity_exhausted_and_action_urls() {
     let origin = Origin {
         channel: Channel::GeminiHost,

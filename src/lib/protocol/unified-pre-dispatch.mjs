@@ -505,6 +505,7 @@ export async function runUnifiedPreDispatch({
     inbound,
     body,
     headers,
+    apiKeyId: req?.apiKeyRecord?.id || '',
     identity: resolvedIdentity,
     official,
     classifier,

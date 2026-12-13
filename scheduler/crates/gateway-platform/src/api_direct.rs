@@ -995,7 +995,9 @@ fn build_anthropic_direct_messages(
                                     }
                                     _ => !require_known_owner,
                                 };
-                                if acct_ok && !data.is_empty() {
+                                if (draft.preserve_thinking_signatures || acct_ok)
+                                    && !data.is_empty()
+                                {
                                     push_block(
                                         &mut out_messages,
                                         FlatRole::Assistant,
@@ -1028,8 +1030,10 @@ fn build_anthropic_direct_messages(
                         let owner_verified = !require_known_owner
                             || (!target_acct.is_empty()
                                 && sig.origin_account_id.as_deref() == Some(target_acct));
-                        if sig.matches_account(VendorProto::Anthropic, target_acct)
-                            && owner_verified
+                        if sig.proto == VendorProto::Anthropic
+                            && (draft.preserve_thinking_signatures
+                                || (sig.matches_account(VendorProto::Anthropic, target_acct)
+                                    && owner_verified))
                             && !sig.raw_signature.is_empty()
                         {
                             push_block(

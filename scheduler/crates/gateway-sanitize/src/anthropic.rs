@@ -126,6 +126,8 @@ pub struct AnthropicSanitizerConfig {
     pub rewrite_mcp_tools: bool,
     #[serde(default)]
     pub preserve_tool_names: bool,
+    #[serde(default)]
+    pub preserve_thinking_signatures: bool,
 }
 
 impl Default for AnthropicSanitizerConfig {
@@ -139,6 +141,7 @@ impl Default for AnthropicSanitizerConfig {
             custom_rules: Vec::new(),
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
+            preserve_thinking_signatures: false,
         }
     }
 }
@@ -167,10 +170,15 @@ impl AnthropicSanitizerConfig {
                     None
                 }
             });
-        let Some(src) = section else {
-            return Self::default();
-        };
-        Self::from_brand_sanitizer_map(src)
+        let mut config = section
+            .map(Self::from_brand_sanitizer_map)
+            .unwrap_or_default();
+        config.preserve_thinking_signatures = root
+            .get("compatibility")
+            .and_then(|compat| compat.get("preserve_thinking_signatures"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        config
     }
 
     /// Normalizes a `brand_sanitizer` JSON map using the exact limits and defaults from
@@ -283,6 +291,7 @@ impl AnthropicSanitizerConfig {
             custom_rules,
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
+            preserve_thinking_signatures: false,
         }
     }
 
@@ -1969,20 +1978,18 @@ impl AnthropicPreSanitizer {
         ctx: &SlotContext,
         cfg: &AnthropicSanitizerConfig,
     ) -> Result<(), SanitizeError> {
+        draft.preserve_thinking_signatures = cfg.preserve_thinking_signatures;
+        self.strip_incompatible_signatures(draft, ctx);
+
         // Hard exemption 1 (C2/C4): API-Direct never runs managed slot brand scrubbing,
         // persona rewrite, or slot boundary mapping, but MUST still filter incompatible
         // cross-account signatures and strip cross-slot stateful handles on account switch.
         if ctx.is_exempt_api_direct() {
-            self.strip_incompatible_signatures(draft, ctx);
             if ctx.slot_switched || ctx.session_purified || ctx.attempt > 1 {
                 self.strip_cross_slot_passthrough_handles(draft, ctx);
             }
             return Ok(());
         }
-
-        // Step 1: Cross-account & cross-vendor `Thinking` signature / `SealedBlob` filtering
-        // + open tool-call loop continuity downgrade.
-        self.strip_incompatible_signatures(draft, ctx);
 
         // Step 2: Session-switch purification (`c09a05fc2` / C1).
         // Even verified official CC passthrough MUST run this when `slot_switched`, `session_purified`, or `attempt > 1`!
@@ -2013,45 +2020,19 @@ impl AnthropicPreSanitizer {
     /// Filters foreign vendor/account signatures and non-Anthropic `SealedBlob`s on the draft,
     /// safely downgrading open tool-call loop `thinking` when historical signed continuity breaks.
     pub fn strip_incompatible_signatures(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
-        let target_acct = ctx.account_id.as_str();
+        let preserve = draft.preserve_thinking_signatures;
         let is_api_direct = ctx.is_exempt_api_direct();
 
-        let force_strip_unknown_owner =
+        let drop_unsigned_history =
             ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
 
         let is_sig_compatible = |sig: &gateway_ir::VendorSignature| -> bool {
-            if !sig.matches_account(VendorProto::Anthropic, target_acct) {
-                return false;
-            }
-            let has_known_owner = sig
-                .origin_account_id
-                .as_deref()
-                .is_some_and(|o| !o.is_empty());
-            if !has_known_owner
-                && (force_strip_unknown_owner
-                    || !is_plausible_anthropic_thinking_signature(&sig.raw_signature))
-            {
-                return false;
-            }
-            true
+            preserve && sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty()
         };
 
         let is_sealed_compatible = |blob: &SealedBlob| -> bool {
             match blob {
-                SealedBlob::AnthropicRedactedThinking {
-                    origin_account_id: Some(owner),
-                    ..
-                } if !owner.is_empty() && !target_acct.is_empty() => owner == target_acct,
-                SealedBlob::AnthropicRedactedThinking {
-                    data,
-                    origin_account_id,
-                } => {
-                    let has_known_owner =
-                        origin_account_id.as_deref().is_some_and(|o| !o.is_empty());
-                    has_known_owner
-                        || (!force_strip_unknown_owner
-                            && is_plausible_anthropic_thinking_signature(data))
-                }
+                SealedBlob::AnthropicRedactedThinking { data, .. } => preserve && !data.is_empty(),
                 SealedBlob::Opaque {
                     proto: VendorProto::Anthropic,
                     ..
@@ -2164,7 +2145,7 @@ impl AnthropicPreSanitizer {
                 let unsigned_and_unsealed = signature.is_none() && sealed.is_none();
 
                 if wipe_in_open_loop
-                    || ((!is_api_direct || force_strip_unknown_owner) && unsigned_and_unsealed)
+                    || ((!is_api_direct || drop_unsigned_history) && unsigned_and_unsealed)
                 {
                     // Preserve turn alternation if this Assistant turn had ONLY this Thinking block
                     // and carries non-empty reasoning text.
@@ -3267,22 +3248,6 @@ where
         }
     }
     None
-}
-
-fn is_plausible_anthropic_thinking_signature(raw: &str) -> bool {
-    let s = raw.trim();
-    if s.len() < 24 || s.len() % 4 != 0 {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    let pad_start = bytes.iter().rposition(|&b| b != b'=').map_or(0, |i| i + 1);
-    let pad_len = bytes.len() - pad_start;
-    if pad_len > 2 {
-        return false;
-    }
-    bytes[..pad_start]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 #[cfg(test)]
@@ -4501,10 +4466,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            remaining_sigs,
-            vec!["sig_verified_acct_b_owner_12345678"],
-            "Turn N+1 session_purified must strip residual unknown-owner sig while preserving verified acct-b sig"
+        assert!(
+            remaining_sigs.is_empty(),
+            "default strips even verified signatures after a switch"
         );
     }
 
@@ -4650,7 +4614,7 @@ mod tests {
     }
 
     #[test]
-    fn bogus_unrecorded_signature_stripped_while_same_account_known_owner_preserved() {
+    fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
         // 1. Unrecorded bogus signature (e.g. "forged_foreign_sig_xyz") is stripped even on
         //    primary slot (`slot_switched = false`, `session_purified = false`).
         let mut req_bogus = NormalizedFlatRequest::new(RoutingFacts::new(
@@ -4692,8 +4656,6 @@ mod tests {
             "unrecorded malformed signature must be stripped pre-dispatch"
         );
 
-        // 2. Recorded signature owned by Account A is preserved on Account A (even with
-        //    `session_purified = true`), and stripped on cross-account Account B.
         let mut req_owned = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-4-6",
@@ -4728,25 +4690,28 @@ mod tests {
             .sanitize(&mut draft_same, &ctx_same)
             .unwrap();
         assert!(
-            draft_same
+            !draft_same
                 .items()
                 .iter()
                 .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-            "same-account recorded signature must be preserved"
+            "default must strip even a same-account recorded signature"
         );
 
         let mut ctx_cross = SlotContext::new(TargetChannel::CcNativeCrag, "slot-b");
         ctx_cross.account_id = "acc-b".into();
         let mut draft_cross = AttemptDraft::from_shared(Arc::new(req_owned));
-        AnthropicPreSanitizer
-            .sanitize(&mut draft_cross, &ctx_cross)
-            .unwrap();
+        ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
+            preserve_thinking_signatures: true,
+            ..Default::default()
+        })
+        .sanitize(&mut draft_cross, &ctx_cross)
+        .unwrap();
         assert!(
-            !draft_cross
+            draft_cross
                 .items()
                 .iter()
                 .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-            "cross-account recorded signature must be stripped"
+            "enabled policy must retain recorded Anthropic signatures after changing accounts"
         );
     }
 }

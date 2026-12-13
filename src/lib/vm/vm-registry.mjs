@@ -1005,9 +1005,17 @@ export function setScheduleHold(projectRoot, id, reason, detail = null) {
   return writeSchedule(projectRoot, id, (vm) => applyHold(vm, reason, detail))
 }
 
-export function clearScheduleHold(projectRoot, id, reason, { tag = null } = {}) {
+/**
+ * `at` pins the exact hold the caller inspected: a caller that decided on a
+ * slow check (docker inspect) must not lift a hold a newer writer replaced
+ * with the same tag while it was checking.
+ */
+export function clearScheduleHold(projectRoot, id, reason, { tag = null, at = null, guard = null } = {}) {
   return writeSchedule(projectRoot, id, (vm) => {
     if (vm.schedule_hold?.reason !== reason) return false
+    if (tag != null && vm.schedule_hold.detail?.tag !== tag) return false
+    if (at != null && vm.schedule_hold.at !== at) return false
+    if (guard && !guard(vm)) return false
     applyClearHold(vm, reason, { tag })
   })
 }

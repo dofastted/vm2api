@@ -84,7 +84,7 @@ function hostError(code, status = 503, extra = null) {
 function defaultTimeoutFor(operation) {
   if (operation === 'models') return 40_000
   if (operation === GEMINI_HOST_USAGE_PROBE_OP) return 25_000
-  if (['create', 'redeem', 'terminal-start'].includes(operation)) return 60_000
+  if (['create', 'list', 'redeem', 'terminal-start'].includes(operation)) return 60_000
   return 30_000
 }
 

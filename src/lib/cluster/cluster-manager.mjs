@@ -55,6 +55,20 @@ import {
   SshLink,
 } from './ssh-link.mjs'
 
+// The endpoint uniqueness guard is enforced by the database, so a concurrent writer
+// still reaches it after the pre-check. PostgreSQL reports it as SQLSTATE 23505 on
+// `idx_cluster_nodes_endpoint`; the legacy SQLite driver reports it as message text.
+// Anything else is not an endpoint clash and must keep its original identity.
+function endpointWriteError(error) {
+  if (error?.code === '23505' && error?.constraint === 'idx_cluster_nodes_endpoint') {
+    return new ClusterError(409, 'node_exists', '该主机与用户已接入')
+  }
+  if (String(error?.message || '').includes('UNIQUE constraint failed: cluster_nodes.')) {
+    return new ClusterError(409, 'node_exists', '该主机与用户已接入')
+  }
+  return error
+}
+
 export const HEALTH_INTERVAL_MS = 30_000
 // Two missed cycles: a snapshot this old says nothing about the node right now.
 export const HEALTH_STALE_MS = 2 * HEALTH_INTERVAL_MS
@@ -741,12 +755,17 @@ export class ClusterManager {
     if (this.repo.findByEndpoint(spec.host, spec.port, spec.username)) {
       throw new ClusterError(409, 'node_exists', '该主机与用户已接入')
     }
-    const node = this.repo.insert({
-      ...spec,
-      id: `node-${crypto.randomBytes(4).toString('hex')}`,
-      host_key_alg: spec.host_key_alg || 'unknown',
-      created_by: createdBy,
-    })
+    let node
+    try {
+      node = this.repo.insert({
+        ...spec,
+        id: `node-${crypto.randomBytes(4).toString('hex')}`,
+        host_key_alg: spec.host_key_alg || 'unknown',
+        created_by: createdBy,
+      })
+    } catch (err) {
+      throw endpointWriteError(err)
+    }
     this._attach(node)
     this._nodesChanged()
     return { ...this._view(node), created_by: createdBy }
@@ -904,10 +923,7 @@ export class ClusterManager {
           ? this.repo.updateLabel(id, edit.spec.label, edit.node.updated_at)
           : this.repo.update(id, edit.spec, edit.node.updated_at)
       } catch (err) {
-        if (String(err.message).includes('UNIQUE constraint failed: cluster_nodes.')) {
-          throw new ClusterError(409, 'node_exists', '该主机与用户已接入')
-        }
-        throw err
+        throw endpointWriteError(err)
       }
       if (!saved) throw nodeEditConflict()
       if (candidate) {

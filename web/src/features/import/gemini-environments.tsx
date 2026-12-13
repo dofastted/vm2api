@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  queryOptions,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
   AutoStopSummary,
@@ -300,6 +305,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   oauth_imported?: boolean
   kernel_version: string | null
   max_concurrency?: number
+  effective_max_concurrency?: number
   active_slots?: number
   inflight?: number
   usage?: GeminiEnvironmentUsage | null
@@ -356,6 +362,9 @@ export type GeminiInventory = {
   available: boolean
   mock?: boolean
   experimental?: boolean
+  stale?: boolean
+  stale_age_ms?: number
+  host_error?: string | null
   host_message?: string
   payload_state?:
     | 'installed'
@@ -735,13 +744,14 @@ function GeminiBasicPrefs({
     environment.schedule_level_mode,
   ])
 
+  const isApiKeyEnv = environment.auth_method === 'api_key'
   const save = useGeminiMutation({
     mutationFn: async () => {
       const payload: Record<string, unknown> = {
         name: name.trim(),
         schedule_level: levelMode === 'manual' ? level : null,
       }
-      if (concurrency.trim() !== '') {
+      if (isApiKeyEnv && concurrency.trim() !== '') {
         const parsed = Number(concurrency.trim())
         if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 64) {
           throw new Error('并发上限必须为 1 到 64 的整数')
@@ -810,7 +820,7 @@ function GeminiBasicPrefs({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              并发上限（1–64）
+              {isApiKeyEnv ? '并发上限（1–64）' : '执行位上限（OAuth 固定）'}
             </Label>
             <Input
               id={`gemini-pref-conc-${environment.id}`}
@@ -818,11 +828,16 @@ function GeminiBasicPrefs({
               min={1}
               max={64}
               step={1}
-              placeholder='默认（宿主配置）'
-              value={concurrency}
-              disabled={busy || save.isPending}
+              placeholder={isApiKeyEnv ? '默认（宿主配置）' : '1'}
+              value={isApiKeyEnv ? concurrency : '1'}
+              disabled={!isApiKeyEnv || busy || save.isPending}
               onChange={(e) => setConcurrency(e.target.value)}
             />
+            {!isApiKeyEnv ? (
+              <p className='text-[11px] text-muted-foreground'>
+                OAuth / Antigravity 单账号固定 1 在途隔离；多并发仅 API Key 生效
+              </p>
+            ) : null}
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-weight-${environment.id}`}>
@@ -1341,14 +1356,27 @@ function GeminiTerminal({
   )
 }
 
+const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
+  'gemini_host_timeout',
+  'gemini_host_socket_refused',
+  'gemini_host_socket_missing',
+])
+
 export function geminiInventoryOptions() {
   return queryOptions({
     queryKey: QUERY_KEY,
     queryFn: ({ signal }) => api<GeminiInventory>(ROOT, { signal }),
+    placeholderData: keepPreviousData,
     retry: false,
     refetchInterval: (query) => {
       const inventory = query.state.data
-      if (!inventory?.available || query.state.status === 'error') return false
+      if (query.state.status === 'error') return 5000
+      if (!inventory?.available) {
+        return inventory?.host_error &&
+          TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
+          ? 5000
+          : false
+      }
       return inventory.environments.some(
         (environment) =>
           environment.auth_state === 'authorizing' ||

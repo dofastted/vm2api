@@ -1098,6 +1098,14 @@ fn parse_prescreen_verdict(payload: &Value, threshold: f64) -> Option<JevClassif
         .filter(|s| !s.is_empty())
         .unwrap_or("benign");
 
+    // The prescreen prompt uses "distillation", whereas enforcement uses "distill".
+    let category = if category.eq_ignore_ascii_case("distillation")
+        || category.eq_ignore_ascii_case("distill")
+    {
+        "distill"
+    } else {
+        category
+    };
     let safety_score = ((1.0 - would_refuse).clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
     let blocked = would_refuse >= threshold && !category.eq_ignore_ascii_case("benign");
 
@@ -1327,7 +1335,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v1.action, JevAction::Block);
-        assert_eq!(v1.category.as_str(), "distillation");
+        assert_eq!(v1.category.as_str(), "distill");
 
         // Prescreen network error ALWAYS fails open (`Pass`), never blocking
         let v2 = classifier

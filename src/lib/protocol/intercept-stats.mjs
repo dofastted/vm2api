@@ -44,6 +44,14 @@ export function gateVerdict(fields = {}) {
   })
 }
 
+export function withBodyRefusalAudit(raw, audit) {
+  if (audit !== 'suspected' || raw?.length > 400) return raw
+  const verdict = raw ? parseVerdict(raw) : { kind: 'pass', by: 'unknown', keyword: '', rule: '' }
+  if (verdict?.kind !== 'pass') return raw
+  const next = JSON.stringify({ ...verdict, body_refusal: audit })
+  return next.length <= 400 ? next : raw
+}
+
 function parseVerdict(raw) {
   if (!raw) return null
   try {

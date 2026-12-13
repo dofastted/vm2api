@@ -6,6 +6,7 @@ pub mod handover;
 pub mod node_supervisor;
 pub mod p2_routes;
 pub mod proxy;
+pub mod route_manifest;
 pub mod scheduler_host;
 pub mod telemetry;
 pub mod wiring;
@@ -18,6 +19,7 @@ pub use handover::*;
 pub use node_supervisor::*;
 pub use p2_routes::*;
 pub use proxy::*;
+pub use route_manifest::{OwnerConfig, RouteClass, RouteManifest, RouteOwnership};
 pub use scheduler_host::*;
 pub use telemetry::*;
 pub use wiring::*;
@@ -38,7 +40,52 @@ mod tests {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_daemon::router::CacheInvalidationSink;
     use serde_json::{Value, json};
+
+    /// The gateway adds four internal endpoints to the scheduler's (Node reaches two of them over the
+    /// scheduler socket); contracts/scheduler-ipc.json is the shared list. The scheduler's own 18 are
+    /// proven against its real router in scheduler-daemon/tests/ipc_contract.rs.
+    #[test]
+    fn gateway_internal_endpoints_match_the_ipc_manifest() {
+        use std::collections::BTreeSet;
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../../contracts/scheduler-ipc.json")).unwrap();
+        let declared: BTreeSet<String> = contract["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["served_on"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "scheduler_uds_embedded" || s == "gateway_http")
+            })
+            .map(|e| e["path"].as_str().unwrap().to_owned())
+            .collect();
+        let mut found = BTreeSet::new();
+        for src in [include_str!("scheduler_host.rs"), include_str!("proxy.rs")] {
+            let production = src.split("\n#[cfg(test)]").next().unwrap();
+            for line in production.lines() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                let mut rest = t;
+                while let Some(i) = rest.find("\"/internal/v1/") {
+                    let tail = &rest[i + 1..];
+                    let end = tail.find('"').unwrap();
+                    found.insert(tail[..end].to_owned());
+                    rest = &tail[end..];
+                }
+            }
+        }
+        assert_eq!(
+            found, declared,
+            "gateway route literals vs contracts/scheduler-ipc.json"
+        );
+    }
     use std::convert::Infallible;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -525,6 +572,33 @@ mod tests {
             MAX_WORKER_THREADS
         );
         assert_eq!(resolve_worker_threads_from_raw(None, 0), MIN_WORKER_THREADS);
+    }
+
+    #[test]
+    fn path_override_blank_or_absent_falls_back_to_the_default() {
+        let default = || PathBuf::from("/opt/vm2api/src/server.mjs");
+        assert_eq!(
+            resolve_path_override_from_raw(None, default),
+            PathBuf::from("/opt/vm2api/src/server.mjs")
+        );
+        assert_eq!(
+            resolve_path_override_from_raw(Some(""), default),
+            PathBuf::from("/opt/vm2api/src/server.mjs")
+        );
+        assert_eq!(
+            resolve_path_override_from_raw(Some("   "), default),
+            PathBuf::from("/opt/vm2api/src/server.mjs")
+        );
+    }
+
+    #[test]
+    fn path_override_non_blank_wins_verbatim_and_skips_the_default() {
+        let unused =
+            || -> PathBuf { panic!("default must not be evaluated when an override is set") };
+        assert_eq!(
+            resolve_path_override_from_raw(Some("/srv/node/server.mjs"), unused),
+            PathBuf::from("/srv/node/server.mjs")
+        );
     }
 
     #[tokio::test]

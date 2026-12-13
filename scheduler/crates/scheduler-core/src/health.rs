@@ -27,6 +27,7 @@ pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
 pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
+pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
@@ -88,6 +89,7 @@ pub struct PoisonNodeSnapshot {
     pub prev_consecutive_failures: u32,
     pub prev_sink_seq: u64,
     pub prev_sink_is_rate_limit: bool,
+    pub prev_sink_expires_at_ms: u64,
     pub prev_transient_ban_until_ms: u64,
     pub prev_transient_ban_cause: Option<TransientBanCause>,
     pub prev_transient_ban_hold: Option<TransientBanHold>,
@@ -128,6 +130,95 @@ fn has_independent_poison_hits(hits: &[PoisonNodeSnapshot]) -> bool {
         }
     }
     false
+}
+
+/// Returns `true` when an HTTP 403 `ErrorClass::AuthError` carries account/credential-level
+/// evidence (or no specific payload signature at all), so multiple broken/banned/unauthorized
+/// credentials fail over cleanly without triggering `PoisonAbort` cooldown rollback (#3526).
+///
+/// Generic non-account 403 rejections (e.g., request-payload rejections classified as `AuthError`
+/// by HTTP 403 callers) remain eligible for multi-node `PoisonAbort` detection across `>= 2`
+/// independent healthy nodes.
+fn is_account_level_403_auth_error(failure: &FailureReport) -> bool {
+    if failure.wording_only_ban
+        || failure
+            .upstream_reason
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || failure
+            .action_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+
+    let sig = failure
+        .error_signature
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let msg = failure
+        .error_message
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if sig.is_empty() && msg.is_empty() {
+        return true;
+    }
+
+    let sig_lower = sig.to_ascii_lowercase();
+    if matches!(
+        sig_lower.as_str(),
+        "upstream_403"
+            | "upstream_403_empty"
+            | "permission_denied"
+            | "permission_error"
+            | "auth_error"
+            | "authentication_error"
+            | "unauthorized"
+            | "unauthenticated"
+    ) {
+        return true;
+    }
+
+    let hay = format!("{sig_lower} {}", msg.to_ascii_lowercase());
+    const ACCOUNT_AUTH_TOKENS: &[&str] = &[
+        "auth_error",
+        "authentication",
+        "unauthorized",
+        "unauthenticated",
+        "not authorized",
+        "invalid_api_key",
+        "invalid api key",
+        "oauth",
+        "token_revoked",
+        "token_invalidated",
+        "invalid_grant",
+        "refresh_failed",
+        "credential",
+        "reauth",
+        "account",
+        "organization",
+        "workspace",
+        "verification_required",
+        "validation_required",
+        "verify your account",
+        "location_unsupported",
+        "unsupported_region",
+        "terms of service",
+        "tos_violation",
+        "suspended",
+        "banned",
+        "ban_suspected",
+        "permanent_ban",
+        "ineligible",
+        "billing",
+        "subscription",
+        "principal_identity_drift",
+        "service has been disabled",
+    ];
+    ACCOUNT_AUTH_TOKENS.iter().any(|tok| hay.contains(tok))
 }
 
 /// Apply upstream quota response headers to a node's runtime state.
@@ -395,6 +486,7 @@ pub fn apply_failure(
                 prev_consecutive_failures: st.consecutive_failures,
                 prev_sink_seq: st.sink_seq,
                 prev_sink_is_rate_limit: st.sink_is_rate_limit,
+                prev_sink_expires_at_ms: st.sink_expires_at_ms,
                 prev_transient_ban_until_ms: st.transient_ban_until_ms,
                 prev_transient_ban_cause: st.transient_ban_cause,
                 prev_transient_ban_hold: st.transient_ban_hold.clone(),
@@ -447,10 +539,12 @@ pub fn apply_failure(
                 if api_endpoint_timed_cooldown {
                     st.sink_seq = 0;
                     st.sink_is_rate_limit = false;
+                    st.sink_expires_at_ms = 0;
                 } else {
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
                     st.sink_is_rate_limit = true;
+                    st.sink_expires_at_ms = 0;
                     emit_sunk = true;
                 }
 
@@ -984,6 +1078,10 @@ pub fn apply_failure(
                     // instead of staying first-choice in sub-bucket 0.
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
+                    if !st.sink_is_rate_limit {
+                        st.sink_expires_at_ms =
+                            now_ms.saturating_add(TRANSIENT_SINK_RECOVERY_WINDOW_MS);
+                    }
                     emit_sunk = true;
                 }
 
@@ -1064,12 +1162,13 @@ pub fn apply_failure(
     // 4. Poison request multi-node rollback detection (403 or 5xx on >=2 distinct healthy nodes
     //    with the exact same normalized error signature while provider was healthy in last 5 min).
     //    Exclude `Overloaded529` and account-level `AuthError` so multiple broken/banned credentials
-    //    returning identical 403 bodies fail over cleanly instead of aborting and rolling back cooldowns.
+    //    returning identical 403 bodies fail over cleanly instead of aborting and rolling back cooldowns,
+    //    while non-account 403 request rejections (mapped to `AuthError` by HTTP 403 callers) still
+    //    trigger multi-node `PoisonAbort` and rollback.
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
-        && !matches!(
-            effective_class,
-            ErrorClass::Overloaded529 | ErrorClass::AuthError
-        )
+        && effective_class != ErrorClass::Overloaded529
+        && !(effective_class == ErrorClass::AuthError
+            && (failure.http_status != 403 || is_account_level_403_auth_error(failure)))
         && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 
@@ -1123,6 +1222,7 @@ pub fn apply_failure(
                     st.consecutive_failures = h.prev_consecutive_failures;
                     st.sink_seq = h.prev_sink_seq;
                     st.sink_is_rate_limit = h.prev_sink_is_rate_limit;
+                    st.sink_expires_at_ms = h.prev_sink_expires_at_ms;
                     st.transient_ban_until_ms = h.prev_transient_ban_until_ms;
                     st.transient_ban_cause = h.prev_transient_ban_cause;
                     st.transient_ban_hold = h.prev_transient_ban_hold.clone();
@@ -1331,6 +1431,7 @@ pub fn record_healthy_recovery(
         }
         st.sink_seq = 0;
         st.sink_is_rate_limit = false;
+        st.sink_expires_at_ms = 0;
         st.consecutive_failures = 0;
         if !st.schedulable
             && st.unschedulable_reason.as_deref() == Some("no_ready_api_key")
@@ -1442,6 +1543,7 @@ pub fn unrest_node(
             if st.sink_seq > 0 {
                 st.sink_seq = 0;
                 st.sink_is_rate_limit = false;
+                st.sink_expires_at_ms = 0;
                 sink_cleared = true;
             }
             match model_scope

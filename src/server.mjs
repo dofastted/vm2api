@@ -105,6 +105,7 @@ import {
 } from './lib/transport/codex-kernel-supervisor.mjs'
 import { slotExec, stopSlot } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
+import { reconcileRebindEgressStaleHolds } from './lib/vm/proxy-egress-guard.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
 import { createUsageProbeMonitor, normalizeUsageProbeConfig } from './lib/oauth/usage-probe-monitor.mjs'
 import { createWarmupMonitor } from './lib/pool/warmup-monitor.mjs'
@@ -863,7 +864,10 @@ runAtActivation('quota-flusher', () => {
   }
 })
 
-const apiKeyStore = new ApiKeyStore({ dataDir: cfg.paths.data })
+const apiKeyStore = new ApiKeyStore({
+  dataDir: cfg.paths.data,
+  rustOwnsUsageQueue: embeddedControlPlanePolicy.rustOwnsUsageQueue,
+})
 runAtActivation('api-key-usage-flusher', () => {
   apiKeyStore.startUsageFlusher()
 })
@@ -2174,7 +2178,10 @@ const geminiSlotPrefs = createGeminiSlotPrefs({
     set: (key, value) => new SettingsRepo().set(key, value),
   },
 })
+const geminiTurnState = getCacheRuntime().stateClient
+if (!geminiTurnState.redisConfig) console.warn('[gemini] No shared Redis configured; turn isolation is process-local')
 const geminiScheduler = createGeminiScheduler({
+  turnStateClient: geminiTurnState.redisConfig ? geminiTurnState : null,
   callHost: callGeminiHost,
   resolveProxy: (proxyId, envOwnerId) => geminiProxyFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
   resolveProxyEgressOptions: (proxyId, envOwnerId) =>
@@ -2343,6 +2350,7 @@ const integrationTokenStore = new IntegrationTokenStore()
 const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
+  codexRuntimeStore,
   getDb,
   getSchedulerRuntime: () => schedulerRuntime,
   get schedulerRuntime() {
@@ -3440,14 +3448,14 @@ server.listen(cfg.port, cfg.host, () => {
           maintainingGeminiSub = false
         })
       }
-      const geminiSubTimer = setInterval(maintainGeminiSub, 15_000).unref()
+      const geminiSubTimer = setInterval(maintainGeminiSub, 60_000).unref()
       onLeaderStop(() => clearInterval(geminiSubTimer))
       maintainGeminiSub()
       const refresh = () =>
         void cragSubscription.refreshExpiredEntitlement().catch(() => {
           console.warn('[crag-subscription] expired quota refresh deferred')
         })
-      const timer = setInterval(refresh, 15_000).unref()
+      const timer = setInterval(refresh, 60_000).unref()
       onLeaderStop(() => clearInterval(timer))
       refresh()
     }
@@ -3488,6 +3496,27 @@ server.listen(cfg.port, cfg.host, () => {
       const timer = setInterval(warmCatalog, 5 * 60_000).unref()
       onLeaderStop(() => clearInterval(timer))
       warmCatalog()
+    }
+    // A rebind that left a slot's container on its old egress network holds the slot out of the pool
+    // until the container follows the bound proxy again; nothing else re-checks that hold.
+    if (process.env.KIN_CRS_MOCK !== '1') {
+      const reconcileEgressStaleHolds = async () => {
+        try {
+          const lifted = await reconcileRebindEgressStaleHolds(cfg.paths.project, {
+            isActive: () => !leaderJobsStopped,
+          })
+          if (lifted.length) {
+            console.warn(
+              `[egress-guard] ${lifted.join(', ')} back on the bound egress network; stale-egress hold lifted`,
+            )
+          }
+        } catch {
+          console.warn('[egress-guard] stale-egress hold reconcile deferred')
+        }
+      }
+      const timer = setInterval(reconcileEgressStaleHolds, 30_000).unref()
+      onLeaderStop(() => clearInterval(timer))
+      reconcileEgressStaleHolds()
     }
     // Installation intent is durable; reconnecting nodes must not depend on a lost HTTP callback.
     if (process.env.KIN_CRS_MOCK !== '1') {

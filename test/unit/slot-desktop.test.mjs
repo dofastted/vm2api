@@ -19,6 +19,7 @@ import {
   desktopNames,
   desktopUnsupported,
   dropInheritedVolume,
+  removeMigratedDesktopProfile,
   ensureSlotDesktop,
   singleFlight,
   volumeOwnership,
@@ -105,7 +106,12 @@ test('desktop is refused for slots without a docker netns', () => {
   const kvm = { id: 'vm-2', runtime: { type: 'kvm' } }
   assert.equal(isCodexVm(codex), true)
   assert.equal(isKvmRuntime(kvm), true)
-  assert.equal(desktopUnsupported(codex).code, 'no_container')
+  const docker = { ...codex, runtime: { type: 'docker' } }
+  const required = { env: { KIN_CODEX_REQUIRE_VM: '1' } }
+  assert.equal(desktopUnsupported(docker, { env: {} }).code, 'no_container')
+  assert.equal(desktopUnsupported(docker, required), null)
+  assert.equal(desktopUnsupported({ ...codex, runtime: { type: 'host' } }, required).code, 'no_container')
+  assert.equal(desktopUnsupported({ ...codex, runtime: { type: 'kvm' } }, required).code, 'kvm_unsupported')
   assert.equal(desktopUnsupported(kvm).code, 'kvm_unsupported')
   assert.equal(desktopUnsupported(null).code, 'vm_not_found')
   assert.equal(desktopUnsupported({ id: 'vm-3' }), null)
@@ -313,6 +319,49 @@ async function fakeEngine(t, { volumes = {}, containers = {} } = {}) {
   const { localDocker } = await import('../../src/lib/cluster/docker-remote.mjs')
   return { connect: localDocker(socket), volumes, requests }
 }
+
+test('migrated profiles are removed only for the original occupant', async (t) => {
+  const vm = {
+    id: 'vm-20',
+    created_at: '2026-12-03T00:00:00Z',
+    runtime: { type: 'host', migrated_from: 'docker', desktop_profile: { container: 'custom' } },
+  }
+  const name = 'custom-desktop-home'
+  const labels = { 'kin.companion.vm': vm.id, 'kin.companion.vm.created_at': '2026-12-04T00:00:00Z' }
+  const engine = await fakeEngine(t, { volumes: { [name]: { Labels: labels } } })
+  await removeMigratedDesktopProfile(vm, engine)
+  assert.ok(engine.volumes[name])
+  labels['kin.companion.vm.created_at'] = vm.created_at
+  await removeMigratedDesktopProfile(vm, engine)
+  assert.equal(engine.volumes[name], undefined)
+  await removeMigratedDesktopProfile(vm, engine)
+})
+
+// One counter-example per rule in removeMigratedDesktopProfile. Slot ids are
+// reused: the parked container name may already belong to another slot, and
+// the live `desktopNames(vm)` volume of the host-mode slot is never the parked
+// one, so neither may be deleted on this path.
+test('a migrated profile claimed by another slot id or an unlabeled volume is left alone', async (t) => {
+  const vm = {
+    id: 'vm-20',
+    created_at: '2026-12-03T00:00:00Z',
+    runtime: { type: 'host', migrated_from: 'docker', desktop_profile: { container: 'custom' } },
+  }
+  const name = 'custom-desktop-home'
+  // Rule 1: the volume now carries another slot's id (reused container name).
+  const engine = await fakeEngine(t, {
+    volumes: {
+      [name]: { Labels: { 'kin.companion.vm': 'vm-77', 'kin.companion.vm.created_at': vm.created_at } },
+    },
+  })
+  await removeMigratedDesktopProfile(vm, engine)
+  assert.ok(engine.volumes[name], 'another slot id must survive')
+
+  // Rule 2: right id, no created_at label and no CreatedAt -> not provably ours.
+  const unlabeled = await fakeEngine(t, { volumes: { [name]: {} } })
+  await removeMigratedDesktopProfile(vm, unlabeled)
+  assert.ok(unlabeled.volumes[name], 'an unlabeled volume must survive')
+})
 
 test('volumeOwnership classifies by the companion label', () => {
   const vm = { id: 'vm-20', created_at: '2026-12-03T00:00:00Z' }

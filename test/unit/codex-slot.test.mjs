@@ -4,15 +4,22 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
+import {
+  nodeEgressProxyUrl,
+  startNodeEgressSocks,
+  stopNodeEgressSocks,
+} from '../../src/lib/cluster/node-egress-socks.mjs'
+import { stopSharedCodexKernel, writeCodexKernelConfig } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import {
   enrichCodexAccountIdentity,
+  migrateCodexSlotToHost,
   parseCodexCredentialInput,
   readCodexAccounts,
   summarizeCodexSlot,
   upsertCodexAccount,
   writeCodexAccounts,
 } from '../../src/lib/vm/codex-slot.mjs'
+import { destroySlot } from '../../src/lib/vm/slot-runtime.mjs'
 
 test('parseCodexCredentialInput accepts Codex CLI auth.json', () => {
   const parsed = parseCodexCredentialInput({
@@ -499,4 +506,194 @@ test('panel /schedulable (enable) and /recover await schedulerRuntime.unrestNode
   assert.equal(response.status, 200)
   assert.equal(response.body?.data?.ok, true)
   assert.deepEqual(unrestCalls, ['claude_vm:vm-31', 'codex_vm:vm-c1', 'claude_vm:vm-31'])
+})
+
+// --- #4019: per-slot kernel proxy for a node slot on local egress ---------
+// Moved here from the pruned `codex-kernel-client.test.mjs` (#4103).
+
+const CODEX_PROXY_ENV_KEYS = [
+  'HTTPS_PROXY',
+  'https_proxy',
+  'HTTP_PROXY',
+  'http_proxy',
+  'ALL_PROXY',
+  'all_proxy',
+  'NO_PROXY',
+  'no_proxy',
+]
+const LOCAL_CODEX = {
+  id: 'vm-codex',
+  platform: 'openai',
+  proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+}
+
+function setCodexProxyEnv(t, values) {
+  const keys = [...new Set([...CODEX_PROXY_ENV_KEYS, ...Object.keys(values)])]
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+  for (const k of CODEX_PROXY_ENV_KEYS) delete process.env[k]
+  Object.assign(process.env, values)
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  })
+}
+
+test('a node slot on local egress keeps the node forwarder instead of this host proxy', (t) => {
+  setCodexProxyEnv(t, { HTTPS_PROXY: 'http://proxy.test:8443' })
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-node-egress-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const written = writeCodexKernelConfig(
+    root,
+    { ...LOCAL_CODEX, node_id: 'node-a' },
+    { token: 'secret', proxyUrl: 'socks5h://127.0.0.1:19001', proxyRequired: true },
+  )
+  const cfg = JSON.parse(fs.readFileSync(written.configPath, 'utf8'))
+  assert.equal(cfg.proxy_url, 'socks5h://127.0.0.1:19001')
+  assert.equal(cfg.proxy_required, true)
+})
+
+// #4019: the startup reconcile submits whole batches without a per-slot proxy
+// override. Without the node forwarder a node slot on local egress is built as
+// `proxy_required: true, proxy_url: ''` and the kernel rejects the whole batch
+// with `invalid_request: proxy required`, so the host slots in that batch never
+// register either and 404 with `account_unknown` when serving.
+test('a node slot on local egress without an explicit override takes that node forwarder', async (t) => {
+  setCodexProxyEnv(t, { HTTPS_PROXY: 'http://proxy.test:8443' })
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-node-egress-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  await startNodeEgressSocks({
+    clientFor: () => {
+      throw new Error('node link not used in this test')
+    },
+  })
+  t.after(() => stopNodeEgressSocks())
+  const written = writeCodexKernelConfig(root, { ...LOCAL_CODEX, node_id: 'node-a' }, { token: 'secret' })
+  const cfg = JSON.parse(fs.readFileSync(written.configPath, 'utf8'))
+  assert.equal(cfg.proxy_url, nodeEgressProxyUrl('node-a'))
+  assert.match(cfg.proxy_url, /^socks5h:\/\/node-a:/)
+  assert.equal(cfg.proxy_required, true)
+
+  // The host slot in the same batch keeps the deployment proxy, not a forwarder.
+  const hostWritten = writeCodexKernelConfig(root, { ...LOCAL_CODEX, id: 'vm-codex-host' }, { token: 'secret' })
+  const hostCfg = JSON.parse(fs.readFileSync(hostWritten.configPath, 'utf8'))
+  assert.equal(hostCfg.proxy_url, 'http://proxy.test:8443')
+  assert.equal(hostCfg.proxy_required, true)
+})
+
+test('a node slot on local egress fails closed when the node forwarder is not up', (t) => {
+  setCodexProxyEnv(t, { HTTPS_PROXY: 'http://proxy.test:8443' })
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-node-egress-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  // No startNodeEgressSocks(): an unavailable forwarder must raise, never fall
+  // back to this host's own route.
+  assert.throws(() => writeCodexKernelConfig(root, { ...LOCAL_CODEX, node_id: 'node-a' }, { token: 'secret' }), {
+    code: 'node_egress_unavailable',
+  })
+})
+
+// #4052 (@dumplin233): a Docker-backed GPT slot may carry a companion desktop.
+// Migrating it to host runtime must end the companion before the netns goes,
+// keep the browser-profile volume for a rollback, and drop `vm.desktop` so the
+// host-mode slot no longer claims one. The legacy coverage lived in
+// `codex-slot-reload.test.mjs`, pruned by #4103.
+test('migrating a desktop-backed Codex slot to host stops the companion and parks its profile', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-desktop-mig-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const vmId = 'vm-codex-desk'
+  fs.mkdirSync(path.join(root, 'vms', vmId, 'run'), { recursive: true })
+  const vm = {
+    id: vmId,
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    desktop: { enabled: true },
+    runtime: { type: 'docker', container: 'kin-vm-codex-desk', pid: 7 },
+  }
+  fs.writeFileSync(path.join(root, 'vms', `${vmId}.json`), JSON.stringify(vm))
+
+  const calls = []
+  const migrated = await migrateCodexSlotToHost(vm, {
+    projectRoot: root,
+    now: () => '2026-12-13T12:00:00.000Z',
+    stopDesktop: async () => {
+      calls.push('desktop')
+    },
+    stopContainer: async () => {
+      calls.push('stop')
+      return { ok: true, action: 'stopped' }
+    },
+    destroyContainer: async () => {
+      calls.push('destroy')
+      return { ok: true, action: 'removed' }
+    },
+    createIdentity: async () => ({ computerDir: path.join(root, 'data', 'computers', vmId), profile: {} }),
+  })
+
+  assert.equal(migrated.ok, true)
+  // The companion dies before the slot container that owns its netns.
+  assert.deepEqual(calls, ['desktop', 'stop', 'destroy'])
+  assert.equal(migrated.vm.desktop, undefined)
+  assert.deepEqual(migrated.vm.runtime.desktop_profile, { container: 'kin-vm-codex-desk' })
+
+  // Explicit teardown of the migrated slot is what finally drops the profile.
+  const removed = []
+  const gone = await destroySlot(JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8')), {
+    ops: {
+      stopCodexKernel: async () => {},
+      removeMigratedDesktopProfile: async (slot) => removed.push(slot.runtime.desktop_profile.container),
+    },
+  })
+  assert.equal(gone.ok, true)
+  assert.deepEqual(removed, ['kin-vm-codex-desk'])
+})
+
+// Every other desktop cleanup is best effort (`quietDesktop`). An unreachable
+// engine — the socket down, the daemon restarting, a cluster node offline —
+// must not abort a migration half-way nor fail an explicit slot teardown:
+// `removeVolume` throws on anything but 204/404 (a still-mounted profile 409s).
+test('desktop cleanup failures never block Codex host migration or slot teardown', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-desktop-fail-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const vmId = 'vm-codex-desk-fail'
+  fs.mkdirSync(path.join(root, 'vms', vmId, 'run'), { recursive: true })
+  const vm = {
+    id: vmId,
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    desktop: { enabled: true },
+    runtime: { type: 'docker', container: 'kin-vm-codex-desk-fail' },
+  }
+  fs.writeFileSync(path.join(root, 'vms', `${vmId}.json`), JSON.stringify(vm))
+
+  const unreachable = () => {
+    throw Object.assign(new Error('本机 /var/run/docker.sock 不可用'), { code: 'docker_unavailable' })
+  }
+  const migrated = await migrateCodexSlotToHost(vm, {
+    projectRoot: root,
+    now: () => '2026-12-13T12:00:00.000Z',
+    stopDesktop: async () => unreachable(),
+    stopContainer: async () => ({ ok: true, action: 'stopped' }),
+    destroyContainer: async () => ({ ok: true, action: 'removed' }),
+    createIdentity: async () => ({ computerDir: path.join(root, 'data', 'computers', vmId), profile: {} }),
+  })
+  assert.equal(migrated.ok, true)
+  assert.equal(migrated.migrated, true)
+  assert.equal(migrated.container_removed, true)
+  assert.deepEqual(migrated.vm.runtime.desktop_profile, { container: 'kin-vm-codex-desk-fail' })
+
+  const gone = await destroySlot(JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8')), {
+    ops: {
+      stopCodexKernel: async () => {},
+      // The real failure: the engine refuses to remove a volume still in use.
+      removeMigratedDesktopProfile: async () => {
+        throw Object.assign(new Error('volume is in use'), { code: 'docker_volume_remove_failed' })
+      },
+    },
+  })
+  assert.equal(gone.ok, true)
+  assert.equal(gone.teardownConfirmed, true)
+  assert.equal(gone.runtime.removed, true)
 })

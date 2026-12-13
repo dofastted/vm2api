@@ -13,11 +13,35 @@ import {
 import net from 'node:net'
 import { once } from 'node:events'
 import tls from 'node:tls'
+import pg from 'pg'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 
-function tmpDir(prefix = 'kin-panel-') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+function tmpDir(t, prefix = 'kin-panel-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+// Every store opened here, so the last test can prove each one was dropped again.
+const openedStores = []
+
+async function makePool(t, options) {
+  const testDb = await openTestDatabase({ prefix: 'panel_api_proxy' })
+  openedStores.push({ schema: testDb.schema, schemaUrl: testDb.schemaUrl })
+  let pool
+  t.after(async () => {
+    try {
+      pool?.stopScheduler()
+      await pool?.flush()
+    } finally {
+      await testDb.close()
+    }
+  })
+  pool = new ProxyPool({ ...options, db: testDb.db, pgPool: testDb.pgPool })
+  pool.stopScheduler()
+  return pool
 }
 
 function fakeQuota() {
@@ -33,8 +57,8 @@ function writeVm(project, rec) {
   fs.writeFileSync(path.join(dir, `${rec.id}.json`), JSON.stringify(rec, null, 2))
 }
 
-test('admin vm list and detail carry tenant owner and origin', async () => {
-  const project = tmpDir()
+test('admin vm list and detail carry tenant owner and origin', async (t) => {
+  const project = tmpDir(t)
   fs.mkdirSync(path.join(project, 'data'), { recursive: true })
   writeVm(project, { id: 'vm-t1', status: 'stopped', claude: {}, owner_user_id: 'u1', origin: 'user_created' })
   writeVm(project, { id: 'vm-p1', status: 'stopped', claude: {} })
@@ -52,7 +76,7 @@ test('admin vm list and detail carry tenant owner and origin', async () => {
   assert.equal(detail.data.vm.origin, 'user_created')
 })
 
-test('summarizeProxyPool includes disconnect_on_error', () => {
+test('summarizeProxyPool includes disconnect_on_error', async (t) => {
   assert.deepEqual(summarizeProxyPool(null), {
     total: 0,
     free: 0,
@@ -62,19 +86,17 @@ test('summarizeProxyPool includes disconnect_on_error', () => {
     probing: false,
     disconnect_on_error: false,
   })
-  const dir = tmpDir()
-  const pool = new ProxyPool({ dataDir: dir })
+  const pool = await makePool(t, { dataDir: tmpDir(t) })
   pool.importLines('10.0.0.9:1080')
-  pool.updateConfig({ disconnect_on_error: true })
-  pool.stopScheduler()
+  pool.updateConfig({ enabled: false, disconnect_on_error: true })
   const sum = summarizeProxyPool(pool)
   assert.equal(sum.total, 1)
   assert.equal(sum.free, 1)
   assert.equal(sum.disconnect_on_error, true)
 })
 
-test('dashboard and vm detail merge pool health onto bound VM', async () => {
-  const project = tmpDir()
+test('dashboard and vm detail merge pool health onto bound VM', async (t) => {
+  const project = tmpDir(t)
   const dataDir = path.join(project, 'data')
   fs.mkdirSync(dataDir, { recursive: true })
   writeVm(project, {
@@ -86,7 +108,7 @@ test('dashboard and vm detail merge pool health onto bound VM', async () => {
     claude: {},
     policy: { maxConcurrency: 4, weight: 1, priority: 8 },
   })
-  const pool = new ProxyPool({ dataDir })
+  const pool = await makePool(t, { dataDir })
   pool.importLines('10.8.8.8:1080')
   const px = pool.snapshot().proxies[0]
   pool.bind(px.id, 'vm-02')
@@ -102,7 +124,6 @@ test('dashboard and vm detail merge pool health onto bound VM', async () => {
   bound.geo_checked_at = '2026-01-01T00:00:00Z'
   bound.label = '东京-2'
   pool.save()
-  pool.stopScheduler()
 
   const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
   const quota = fakeQuota()
@@ -142,8 +163,8 @@ test('dashboard and vm detail merge pool health onto bound VM', async () => {
   assert.equal(detail.data.proxy_pool.bound, 1)
 })
 
-test('dashboard and vm list report the slot form and fixed machine spec', async () => {
-  const project = tmpDir()
+test('dashboard and vm list report the slot form and fixed machine spec', async (t) => {
+  const project = tmpDir(t)
   fs.mkdirSync(path.join(project, 'data'), { recursive: true })
   const machine = { memory: '2g', vcpus: 4, disk_gb: 40 }
   writeVm(project, { id: 'vm-kvm', status: 'stopped', runtime: { type: 'kvm' }, machine, claude: {} })
@@ -168,8 +189,8 @@ test('dashboard and vm list report the slot form and fixed machine spec', async 
   }
 })
 
-test('dead bound proxy blocks credential import', async () => {
-  const project = tmpDir()
+test('dead bound proxy blocks credential import', async (t) => {
+  const project = tmpDir(t)
   const dataDir = path.join(project, 'data')
   fs.mkdirSync(dataDir, { recursive: true })
   writeVm(project, {
@@ -180,12 +201,11 @@ test('dead bound proxy blocks credential import', async () => {
     claude: {},
     policy: {},
   })
-  const pool = new ProxyPool({ dataDir })
+  const pool = await makePool(t, { dataDir })
   pool.importLines('10.7.7.7:1080')
   const id = pool.snapshot().proxies[0].id
   pool.bind(id, 'vm-03')
   pool.setEnabled(id, false)
-  pool.stopScheduler()
   const cfg = { paths: { project }, rewrite: {}, base_url: '' }
   const detail = await buildVmDetail({ cfg, accountQuota: fakeQuota(), id: 'vm-03', proxyPool: pool })
   assert.equal(detail.data.vm.proxy_configured, true)
@@ -193,8 +213,8 @@ test('dead bound proxy blocks credential import', async () => {
   assert.equal(detail.data.vm.proxy.status, 'dead')
 })
 
-test('vm detail exposes Go credential ownership and Rust kernel health', async () => {
-  const project = tmpDir()
+test('vm detail exposes Go credential ownership and Rust kernel health', async (t) => {
+  const project = tmpDir(t)
   writeVm(project, {
     id: 'vm-rust',
     name: 'Rust slot',
@@ -240,8 +260,8 @@ test('vm detail exposes Go credential ownership and Rust kernel health', async (
   )
 })
 
-test('vm detail rust-only health does not fall back to go', async () => {
-  const project = tmpDir()
+test('vm detail rust-only health does not fall back to go', async (t) => {
+  const project = tmpDir(t)
   writeVm(project, {
     id: 'vm-rust',
     name: 'Rust slot',
@@ -277,8 +297,8 @@ test('vm detail rust-only health does not fall back to go', async () => {
   assert.equal(rustDown.data.kernel.go_health.reachable, true)
 })
 
-test('GPT vm detail exposes codex_health and hides Claude kernel/official_cc', async () => {
-  const project = tmpDir()
+test('GPT vm detail exposes codex_health and hides Claude kernel/official_cc', async (t) => {
+  const project = tmpDir(t)
   writeVm(project, {
     id: 'vm-gpt',
     name: 'GPT slot',
@@ -329,8 +349,7 @@ test('GPT vm detail exposes codex_health and hides Claude kernel/official_cc', a
 
 test('VM list exposes Rust node penalty as Claude circuit and resetVmCircuit unrests the Rust node', async (t) => {
   const { resetVmCircuit } = await import('../../src/lib/admin/panel-api.mjs')
-  const project = tmpDir()
-  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const project = tmpDir(t)
   writeVm(project, { id: 'vm-c1', name: 'c1', claude: { account_uuid: 'acct-circuit' } })
   writeVm(project, { id: 'vm-x1', name: 'x1', platform: 'openai', family: 'codex' })
   const cfg = { paths: { project } }
@@ -365,10 +384,9 @@ test('VM list exposes Rust node penalty as Claude circuit and resetVmCircuit unr
 })
 
 test('local proxy node labels are present for admin and absent for tenant', async (t) => {
-  const project = tmpDir()
+  const project = tmpDir(t)
   const dataDir = path.join(project, 'data')
   fs.mkdirSync(dataDir, { recursive: true })
-  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
 
   writeVm(project, {
     id: 'vm-ctrl',
@@ -400,11 +418,10 @@ test('local proxy node labels are present for admin and absent for tenant', asyn
     { id: 'vm-tokyo', node_id: 'node-a' },
     { id: 'vm-tenant', node_id: 'node-a', owner_user_id: 'user-1' },
   ]
-  const pool = new ProxyPool({
+  const pool = await makePool(t, {
     dataDir,
     vmNodeOf: (vmId) => vms.find((vm) => vm.id === vmId)?.node_id || null,
   })
-  t.after(() => pool.stopScheduler())
   pool.ensureLocal()
   // A generic px-local bind lands each slot on its own VPS's local row.
   assert.equal(pool.bind('px-local', 'vm-ctrl').proxy.id, 'px-local')
@@ -516,8 +533,8 @@ const SNAPSHOT_ACCOUNTS = [
   { account_id: 'uuid-c', vm_id: 'vm-c', email: 'c@slot.test', unified: { '5h': window5h } },
 ]
 
-function snapshotProject() {
-  const project = tmpDir()
+function snapshotProject(t) {
+  const project = tmpDir(t)
   fs.mkdirSync(path.join(project, 'data'), { recursive: true })
   writeVm(project, { id: 'vm-a', status: 'stopped', claude: {}, account_uuid: 'uuid-a' })
   writeVm(project, { id: 'vm-b', status: 'stopped', claude: {} })
@@ -525,8 +542,8 @@ function snapshotProject() {
   return { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
 }
 
-test('a slot list reads one account snapshot and keeps the same match (#1043)', async () => {
-  const cfg = snapshotProject()
+test('a slot list reads one account snapshot and keeps the same match (#1043)', async (t) => {
+  const cfg = snapshotProject(t)
   const { calls, quota } = countingQuota(SNAPSHOT_ACCOUNTS)
   const listed = await buildVmList({ cfg, accountQuota: quota, routingConfig: {} })
   assert.equal(listed.ok, true)
@@ -542,8 +559,8 @@ test('a slot list reads one account snapshot and keeps the same match (#1043)', 
   )
 })
 
-test('a dashboard reads one account snapshot for its slots and its account summary (#1043)', async () => {
-  const cfg = snapshotProject()
+test('a dashboard reads one account snapshot for its slots and its account summary (#1043)', async (t) => {
+  const cfg = snapshotProject(t)
   const { calls, quota } = countingQuota(SNAPSHOT_ACCOUNTS)
   const dash = await buildDashboard({
     cfg,
@@ -565,8 +582,8 @@ test('a dashboard reads one account snapshot for its slots and its account summa
   )
 })
 
-test('a single slot detail reads one account snapshot (#1043)', async () => {
-  const cfg = snapshotProject()
+test('a single slot detail reads one account snapshot (#1043)', async (t) => {
+  const cfg = snapshotProject(t)
   const { calls, quota } = countingQuota(SNAPSHOT_ACCOUNTS)
   const detail = await buildVmDetail({ cfg, accountQuota: quota, id: 'vm-a' })
   assert.equal(detail.ok, true)
@@ -581,16 +598,18 @@ test('a single slot detail reads one account snapshot (#1043)', async () => {
 const FIXTURE_TLS = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'fixtures', 'tls')
 
 async function anthropicRouteSetup(t, { role = 'admin', pool: poolOptions = {} } = {}) {
-  const root = tmpDir('kin-anthropic-route-')
+  const root = tmpDir(t, 'kin-anthropic-route-')
   fs.mkdirSync(path.join(root, 'data'), { recursive: true })
   const cert = fs.readFileSync(path.join(FIXTURE_TLS, 'localhost-cert.pem'))
+  const pool = await makePool(t, {
+    dataDir: path.join(root, 'data'),
+    anthropicProbe: { target: { host: 'localhost', port: 443 }, ca: cert },
+    ...poolOptions,
+  })
   const tlsServer = tls.createServer(
     { key: fs.readFileSync(path.join(FIXTURE_TLS, 'localhost-key.pem')), cert },
     (socket) => socket.end(),
   )
-  tlsServer.listen({ host: '127.0.0.1', port: 0 })
-  await once(tlsServer, 'listening')
-
   const sockets = new Set()
   tlsServer.on('connection', (socket) => {
     sockets.add(socket)
@@ -632,22 +651,15 @@ async function anthropicRouteSetup(t, { role = 'admin', pool: poolOptions = {} }
       }
     })
   })
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy()
+    if (socks.listening) await new Promise((resolve) => socks.close(resolve))
+    if (tlsServer.listening) await new Promise((resolve) => tlsServer.close(resolve))
+  })
+  tlsServer.listen({ host: '127.0.0.1', port: 0 })
+  await once(tlsServer, 'listening')
   socks.listen({ host: '127.0.0.1', port: 0 })
   await once(socks, 'listening')
-
-  const pool = new ProxyPool({
-    dataDir: path.join(root, 'data'),
-    anthropicProbe: { target: { host: 'localhost', port: 443 }, ca: cert },
-    ...poolOptions,
-  })
-  pool.stopScheduler()
-  t.after(async () => {
-    pool.stopScheduler()
-    for (const socket of sockets) socket.destroy()
-    await new Promise((resolve) => socks.close(resolve))
-    await new Promise((resolve) => tlsServer.close(resolve))
-    fs.rmSync(root, { recursive: true, force: true })
-  })
 
   const response = {}
   const handlePanel = createPanelHandler({
@@ -814,4 +826,31 @@ test('anthropic-probe route: a node row whose exit is down is still HTTP 200 wit
     listed.body.data.proxies.find((p) => p.id === 'px-local-node-a').anthropic.code,
     'node_egress_unavailable',
   )
+})
+
+// Runs last: by now every earlier test's `t.after` has closed its store. A pool built
+// without that cleanup leaves its cloned database or schema behind, and a shared host
+// collects one per test per run (#3828).
+test('every test store opened by this file is dropped again (#3828)', async () => {
+  assert.ok(openedStores.length > 0, 'no store was opened; makePool is no longer in use')
+  const baseUrl = getTestPgUrl()
+  const baseDatabase = decodeURIComponent(new URL(baseUrl).pathname.replace(/^\//, ''))
+  const admin = new pg.Client({ connectionString: baseUrl })
+  await admin.connect()
+  const leaked = []
+  try {
+    for (const { schema, schemaUrl } of openedStores) {
+      const database = decodeURIComponent(new URL(schemaUrl).pathname.replace(/^\//, ''))
+      if (database !== baseDatabase) {
+        const { rows } = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [database])
+        if (rows.length) leaked.push(`database ${database}`)
+        continue
+      }
+      const { rows } = await admin.query('SELECT 1 FROM pg_namespace WHERE nspname = $1', [schema])
+      if (rows.length) leaked.push(`schema ${schema}`)
+    }
+  } finally {
+    await admin.end().catch(() => {})
+  }
+  assert.deepEqual(leaked, [], `test stores left behind: ${leaked.join(', ')}`)
 })

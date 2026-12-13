@@ -220,6 +220,8 @@ pub struct DecisionExplain {
     pub order: Vec<OrderEntry>,
     #[serde(default)]
     pub excluded: Vec<ExcludedEntry>,
+    #[serde(skip)]
+    pub concurrency_only_exhausted: bool,
     pub decide_us: u64,
     /// Present only when this decision served a slot-switch ticket (R4/R5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +295,7 @@ impl DecisionExplain {
             prompt_policy: ResolvedPromptPolicy::default(),
             order: Vec::new(),
             excluded: Vec::new(),
+            concurrency_only_exhausted: false,
             decide_us: 0,
             slot_switch: None,
             sticky_escape: None,

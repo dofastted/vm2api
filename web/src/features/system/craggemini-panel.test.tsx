@@ -49,6 +49,21 @@ function elements(
 }
 
 describe('Google system prompt panel', () => {
+  it('omits the Google thoughtSignature toggle after moving it to Settings -> Thinking Signatures', () => {
+    const toggle = elements(
+      CragGeminiPanel({
+        compat: {
+          craggemini_inbound_system_mode: 'strict_pure',
+          craggemini_preserve_thought_signatures: true,
+        },
+        onChange: vi.fn(),
+      })
+    ).find(
+      (element) => element.props.id === 'google-preserve-thought-signatures'
+    )
+    expect(toggle).toBeUndefined()
+  })
+
   it('defaults to official_full, renders clean Google copy with zero CRAG/Antigravity/agy jargon, and hides raw JSON by default', () => {
     expect(cragGeminiPersonaFromCompat(undefined)).toBe('official_full')
     expect(
