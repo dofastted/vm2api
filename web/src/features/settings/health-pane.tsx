@@ -1432,10 +1432,10 @@ function SignatureRepairCard({ failover }: { failover: Obj }) {
         </div>
         <Link
           to='/settings/$tab'
-          params={{ tab: 'pool' }}
+          params={{ tab: 'thinking-signatures' }}
           className='inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline'
         >
-          前往「账号池 → 重试与切号」调整
+          前往「设置 → 思考签名」调整
           <ArrowRight className='size-3' aria-hidden />
         </Link>
       </CardContent>

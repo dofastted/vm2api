@@ -104,9 +104,9 @@ node scripts/bench-20k/verify-closed-loop.mjs \
 
 Exits with code `0` when all assertions pass (`usage_logs` 0 loss, `api_keys` 0 billing drift, `PgLogWriter` 0 drops/errors/overflow/fallbacks, Redis 0 evictions & 0 `vm2api:live:inflight` orphans) and code `2` on any discrepancy.
 
-## Unit Tests (Zero Docker Required)
+## Syntax & Format Check (Zero Docker Required)
 
 ```bash
-node --test test/unit/bench-20k.test.mjs
-npx biome check scripts/bench-20k/*.mjs test/unit/bench-20k.test.mjs
+find scripts/bench-20k -name '*.mjs' -print0 | xargs -0 -n1 node --check
+npx biome check scripts/bench-20k/*.mjs
 ```

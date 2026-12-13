@@ -4,10 +4,6 @@
     "rssMb": 1024
   },
   "files": {
-    "api-key-overlimit-http.test.mjs": {
-      "ms": 180000,
-      "rssMb": 1152
-    },
     "backup-service.test.mjs": {
       "ms": 270000
     },
@@ -22,12 +18,6 @@
     },
     "pg-integration.test.mjs": {
       "ms": 140000
-    },
-    "redaction-runtime.test.mjs": {
-      "rssMb": 2304
-    },
-    "sticky-router.test.mjs": {
-      "ms": 210000
     }
   }
 }

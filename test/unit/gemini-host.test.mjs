@@ -4150,3 +4150,140 @@ test('Gemini-only /responses/compact enforces model gating, round-trips cmp_v1 s
   assert.equal(streamCalls[0].parsedIr.tools.length, 0)
   assert.match(streamCalls[0].parsedIr.messages.at(-1).parts[0].text, /context checkpoint compaction/)
 })
+
+// #4054: a Gemini quota run-out and an upstream content/abuse rejection both come back as
+// `RESOURCE_EXHAUSTED` 429 and both take the same session block, so `usage_logs` must still
+// say which one it was. The ban decision is deliberately untouched by the classification.
+test('a Gemini RESOURCE_EXHAUSTED 429 is logged as quota or content without changing the ban (#4054)', async () => {
+  const { geminiResourceExhausted429Flavour } = await import('../../src/lib/core/refusal-guard.mjs')
+  const { recordGeminiUpstream429Risk } = await import('../../src/lib/protocol/intercept-gate.mjs')
+
+  const inbound = { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }
+  const policy = {
+    session_block_enabled: true,
+    gemini_429_block_enabled: true,
+    risk_audit: { session_block_minutes: 10 },
+  }
+  const blockedReasons = []
+  const devices = {
+    blockSession: (_identity, opts) => {
+      blockedReasons.push(opts.reason)
+      return {
+        id: 'ban-4054',
+        subject_kind: 'session',
+        reason: opts.reason,
+        expires_at: new Date(Date.now() + opts.ttlMs).toISOString(),
+      }
+    },
+  }
+  const upstream429 = (error) => ({
+    ok: false,
+    status: 429,
+    upstreamStatus: 429,
+    upstreamExecutions: 1,
+    body: { error },
+  })
+  const record = (result) => {
+    const logBag = {}
+    const out = recordGeminiUpstream429Risk({
+      inbound,
+      body: inbound,
+      headers: { 'x-session-id': 'sess-4054' },
+      identity: { sessionId: 'sess-4054' },
+      result,
+      logBag,
+      requestId: 'req-4054',
+      policy,
+      devices,
+      model: 'gemini-4-neon',
+      apiKeyId: 'key-4054',
+    })
+    return { out, details: logBag.error_details || {} }
+  }
+
+  // 1. Content rejection: the reporter's minimal sample — same wording, no quota detail at all.
+  const content = record(
+    upstream429({
+      code: 'gemini_quota_exhausted',
+      message: 'Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED',
+    }),
+  )
+  assert.equal(content.details.gemini_429_kind, 'content')
+  assert.equal(
+    content.details.gemini_429_upstream_message,
+    'Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED',
+  )
+  // The ban is unchanged: same reason, same session block as before this change.
+  assert.equal(content.out.reason, 'upstream:gemini_429_refusal')
+  assert.equal(content.out.sessionBlocked, true)
+  assert.equal(content.details.gemini_429_refusal, true)
+
+  // 2. Real quota run-out: Google's QuotaFailure + RetryInfo details.
+  const quota = record(
+    upstream429({
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Resource has been exhausted (e.g. check quota).',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [{ quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests' }],
+        },
+        { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '41s' },
+      ],
+    }),
+  )
+  assert.equal(quota.details.gemini_429_kind, 'quota')
+  assert.equal(quota.details.gemini_429_upstream_status_text, 'RESOURCE_EXHAUSTED')
+  assert.equal(quota.out.reason, 'upstream:gemini_429_refusal')
+  assert.equal(quota.out.sessionBlocked, true)
+
+  // 3. A quota signal without the `@type` Google usually sends still reads as quota.
+  const quotaMetadataOnly = record(
+    upstream429({
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Resource has been exhausted.',
+      details: [{ metadata: { quotaResetDelay: '120s' } }],
+    }),
+  )
+  assert.equal(quotaMetadataOnly.details.gemini_429_kind, 'quota')
+
+  // 4. A detail shape we cannot read is `unknown`, never silently `content`: Google adds
+  //    detail types over time and a new quota shape must not be mislabelled.
+  const unknownDetail = record(
+    upstream429({
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Resource has been exhausted.',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.SomethingNew2027', foo: 1 }],
+    }),
+  )
+  assert.equal(unknownDetail.details.gemini_429_kind, 'unknown')
+
+  // 5. Details that carry no quota signal by design (ErrorInfo / Help) stay `content`.
+  const neutralDetails = record(
+    upstream429({
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Resource has been exhausted.',
+      details: [
+        { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'ABUSE' },
+        { '@type': 'type.googleapis.com/google.rpc.Help' },
+      ],
+    }),
+  )
+  assert.equal(neutralDetails.details.gemini_429_kind, 'content')
+
+  // 6. A 429 that is not RESOURCE_EXHAUSTED is not classified and is not banned at all.
+  const poolOverloaded = record(upstream429({ code: 'gemini_pool_overloaded', message: 'pool is busy' }))
+  assert.equal(poolOverloaded.out, null)
+  assert.equal(poolOverloaded.details.gemini_429_kind, undefined)
+  assert.equal(geminiResourceExhausted429Flavour(upstream429({ code: 'gemini_pool_overloaded' })), '')
+
+  // Every RESOURCE_EXHAUSTED case above took exactly the same ban reason.
+  assert.deepEqual(blockedReasons, Array(5).fill('upstream:gemini_429_refusal'))
+
+  // The upstream message is bounded so a long upstream body cannot bloat usage_logs.
+  const longMessage = record(
+    upstream429({ status: 'RESOURCE_EXHAUSTED', message: `Resource has been exhausted. ${'x'.repeat(2000)}` }),
+  )
+  assert.equal(longMessage.details.gemini_429_upstream_message.length, 300)
+})

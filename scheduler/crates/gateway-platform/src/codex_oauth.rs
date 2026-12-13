@@ -339,10 +339,14 @@ impl PlatformBuilder for CodexOAuthBuilder {
             force_compatible_tools,
         );
         let tool_choice = build_responses_tool_choice(draft, !tools.is_empty());
+        let responses_lite = has_codex_responses_lite_header(
+            &self.envelope_config.inbound_headers,
+            &draft.passthrough().extra_fields,
+        );
         let parallel_tool_calls = draft
             .params()
             .parallel_tool_calls
-            .filter(|_| !tools.is_empty());
+            .filter(|ptc| !tools.is_empty() || (responses_lite && !*ptc));
 
         let reasoning = build_codex_reasoning(
             draft,
@@ -479,6 +483,49 @@ fn sanitize_turn_metadata_on_switch(raw: &str) -> Option<String> {
     serde_json::to_string(&val).ok()
 }
 
+fn lookup_codex_inbound_header(
+    inbound_headers: &HeaderMap,
+    extra_fields: &BTreeMap<String, Value>,
+    name: &str,
+) -> Option<String> {
+    let from_http = inbound_headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if from_http.is_some() {
+        return from_http;
+    }
+    extra_fields
+        .get("inbound_headers")
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.iter().find_map(|(k, v)| {
+                if k.eq_ignore_ascii_case(name) {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        })
+}
+
+fn has_codex_responses_lite_header(
+    inbound_headers: &HeaderMap,
+    extra_fields: &BTreeMap<String, Value>,
+) -> bool {
+    lookup_codex_inbound_header(
+        inbound_headers,
+        extra_fields,
+        "x-openai-internal-codex-responses-lite",
+    )
+    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
 pub fn build_codex_kernel_headers_for_slot(
     inbound_headers: &HeaderMap,
     extra_fields: &BTreeMap<String, Value>,
@@ -486,33 +533,10 @@ pub fn build_codex_kernel_headers_for_slot(
     session: &CodexKernelSession,
     slot_ctx: Option<&SlotContext>,
 ) -> BTreeMap<String, String> {
-    let extra_hdrs = extra_fields
-        .get("inbound_headers")
-        .and_then(Value::as_object);
     let mut out = BTreeMap::new();
 
     for allow_name in CODEX_KERNEL_HEADER_ALLOWLIST {
-        let from_http = inbound_headers
-            .get(allow_name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let val = from_http.or_else(|| {
-            extra_hdrs.and_then(|m| {
-                m.iter().find_map(|(k, v)| {
-                    if k.eq_ignore_ascii_case(allow_name) {
-                        v.as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
-            })
-        });
-        if let Some(v) = val {
+        if let Some(v) = lookup_codex_inbound_header(inbound_headers, extra_fields, allow_name) {
             out.insert(allow_name.to_owned(), v);
         }
     }
@@ -1362,6 +1386,7 @@ struct ToolCallItemState {
 pub struct ResponsesUpstreamEventDecoder {
     origin_account_id: Option<CompactString>,
     message_started: bool,
+    saw_stream_activity: bool,
     terminated: bool,
     emitted_stop: bool,
     saw_tool_call: bool,
@@ -1948,6 +1973,10 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
             .or_else(|| event.filter(|e| !e.is_empty() && *e != "response"))
             .unwrap_or("");
 
+        if !ev_type.is_empty() {
+            self.saw_stream_activity = true;
+        }
+
         if let Some(resp_obj) = val.get("response").and_then(Value::as_object) {
             if let Some(id) = resp_obj
                 .get("id")
@@ -2179,8 +2208,13 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
     }
 
     fn finish(&mut self, _out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
-        // Iron Rule 6: NEVER synthesize a fake Stop event on truncated TCP streams!
-        // `FlatResultCollector` and client SSE encoders detect truncation when `Stop` is absent.
+        if self.saw_stream_activity && !self.terminated {
+            // Iron Rule 6: NEVER synthesize a fake Stop event on truncated streams!
+            // Fail closed at EOF so streaming callers record `incomplete` instead of `verified`.
+            return Err(DecodeError::MalformedFrame(
+                "truncated Responses SSE stream: missing terminal response event".to_owned(),
+            ));
+        }
         Ok(())
     }
 }
@@ -3017,6 +3051,146 @@ mod tests {
         assert_eq!(
             resolve_codex_fast_alias("openai/gpt-模型-FAST"),
             ("openai/gpt-模型".to_owned(), Some("priority".to_owned()))
+        );
+    }
+
+    #[test]
+    fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_tools() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        req.items = vec![FlatItem::user_text(0, "ping")];
+        req.params.parallel_tool_calls = Some(false);
+        req.passthrough.extra_fields.insert(
+            "inbound_headers".to_owned(),
+            json!({"X-OpenAI-Internal-Codex-Responses-Lite": "true"}),
+        );
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-1");
+
+        // Header supplied via `extra_fields["inbound_headers"]` preserves explicit `false`.
+        let builder = CodexOAuthBuilder::new();
+        let out = builder.fill(&draft, &ctx).unwrap();
+        assert_eq!(out.payload.tools.len(), 0);
+        assert_eq!(out.payload.parallel_tool_calls, Some(false));
+        assert_eq!(
+            out.headers
+                .get("x-openai-internal-codex-responses-lite")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // Header supplied via `envelope_config.inbound_headers` also preserves explicit `false`.
+        let mut req_http = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        req_http.items = vec![FlatItem::user_text(0, "ping")];
+        req_http.params.parallel_tool_calls = Some(false);
+        let mut env_cfg = CodexKernelEnvelopeConfig::default();
+        env_cfg.inbound_headers.insert(
+            http::header::HeaderName::from_static("x-openai-internal-codex-responses-lite"),
+            http::header::HeaderValue::from_static("true"),
+        );
+        let out_http = CodexOAuthBuilder::new()
+            .with_envelope_config(env_cfg)
+            .fill(&AttemptDraft::from_shared(Arc::new(req_http)), &ctx)
+            .unwrap();
+        assert_eq!(out_http.payload.parallel_tool_calls, Some(false));
+
+        // Without the lite header (or when `parallel_tool_calls: true`), empty tools still omits it.
+        let mut req_plain = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        req_plain.items = vec![FlatItem::user_text(0, "ping")];
+        req_plain.params.parallel_tool_calls = Some(false);
+        let out_plain = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_plain)), &ctx)
+            .unwrap();
+        assert_eq!(out_plain.payload.parallel_tool_calls, None);
+
+        let mut req_lite_true = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        req_lite_true.items = vec![FlatItem::user_text(0, "ping")];
+        req_lite_true.params.parallel_tool_calls = Some(true);
+        req_lite_true.passthrough.extra_fields.insert(
+            "inbound_headers".to_owned(),
+            json!({"x-openai-internal-codex-responses-lite": "true"}),
+        );
+        let out_lite_true = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_lite_true)), &ctx)
+            .unwrap();
+        assert_eq!(out_lite_true.payload.parallel_tool_calls, None);
+    }
+
+    #[test]
+    fn responses_decoder_finish_fails_closed_on_truncated_stream_without_terminal_event() {
+        // Clean EOF after partial output without `response.completed` / `incomplete` / `failed`
+        // must return `Err(DecodeError::MalformedFrame(_))` without fabricating `Stop`.
+        let mut trunc = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        trunc
+            .decode_chunk(
+                None,
+                &json!({"type": "response.created", "response": {"id": "resp_cut", "model": "gpt-5.4"}})
+                    .to_string(),
+                &mut events,
+            )
+            .unwrap();
+        trunc
+            .decode_chunk(
+                None,
+                &json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1", "delta": "partial"})
+                    .to_string(),
+                &mut events,
+            )
+            .unwrap();
+        let err = trunc.finish(&mut events).unwrap_err();
+        assert!(matches!(err, DecodeError::MalformedFrame(_)));
+        assert!(!trunc.has_emitted_stop());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::Stop { .. }))
+        );
+
+        // Empty stream with no activity returns `Ok(())`.
+        let mut empty = ResponsesUpstreamEventDecoder::new();
+        let mut empty_events = Vec::new();
+        empty.finish(&mut empty_events).unwrap();
+
+        // Stream terminated by `response.failed` returns `Ok(())` (error already emitted).
+        let mut failed = ResponsesUpstreamEventDecoder::new();
+        let mut failed_events = Vec::new();
+        failed
+            .decode_chunk(
+                None,
+                &json!({"type": "response.created", "response": {"id": "resp_err", "model": "gpt-5.4"}})
+                    .to_string(),
+                &mut failed_events,
+            )
+            .unwrap();
+        failed
+            .decode_chunk(
+                None,
+                &json!({"type": "response.failed", "response": {"id": "resp_err", "status": "failed", "error": {"code": "server_error", "message": "upstream drop"}}})
+                    .to_string(),
+                &mut failed_events,
+            )
+            .unwrap();
+        failed.finish(&mut failed_events).unwrap();
+        assert!(
+            failed_events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::Error(_)))
         );
     }
 }

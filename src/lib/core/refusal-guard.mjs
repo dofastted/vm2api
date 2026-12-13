@@ -1365,6 +1365,25 @@ export function isGeminiNonBan429Code(code) {
   return typeof code === 'string' && GEMINI_NON_BAN_429_CODES.has(code.trim().toLowerCase())
 }
 
+// google.rpc detail types that mean "a quota ran out", as opposed to an upstream content /
+// abuse rejection that reuses the same RESOURCE_EXHAUSTED wording (#4054).
+const GEMINI_QUOTA_DETAIL_TYPE_RE = /\b(quotafailure|retryinfo)\b/i
+const GEMINI_QUOTA_DETAIL_KEYS = Object.freeze([
+  'quotaMetric',
+  'quota_metric',
+  'quotaId',
+  'quota_id',
+  'quotaValue',
+  'quota_value',
+  'quotaResetDelay',
+  'quotaResetTimeStamp',
+  'retryDelay',
+  'retry_delay',
+])
+// Details that carry neither a quota signal nor anything else we can read: Google adds types over
+// time, so these must not be read as "no quota detail, therefore content".
+const GEMINI_NEUTRAL_DETAIL_TYPE_RE = /\b(errorinfo|help|localizedmessage|debuginfo|badrequest)\b/i
+
 function unwrapGemini429Object(value) {
   if (!value || typeof value !== 'object') return null
   if (Array.isArray(value)) {
@@ -1389,6 +1408,31 @@ function parseGemini429BodyObject(body) {
     }
   }
   return null
+}
+
+function collectGemini429ErrorDetails(result, bodyObj = parseGemini429BodyObject(result?.body)) {
+  const out = []
+  for (const candidate of [bodyObj?.error?.details, bodyObj?.details, result?.upstreamError?.details]) {
+    if (Array.isArray(candidate)) out.push(...candidate.filter((item) => item && typeof item === 'object'))
+  }
+  return out
+}
+
+/** @returns {'quota'|'neutral'|'unknown'} what one google.rpc detail says about quota (#4054). */
+function gemini429DetailKind(item) {
+  const type = String(item?.['@type'] ?? item?.type ?? '')
+  if (GEMINI_QUOTA_DETAIL_TYPE_RE.test(type)) return 'quota'
+  const metadata = item.metadata && typeof item.metadata === 'object' ? item.metadata : null
+  for (const key of GEMINI_QUOTA_DETAIL_KEYS) {
+    if (item[key] != null || metadata?.[key] != null) return 'quota'
+  }
+  if (Array.isArray(item.violations)) {
+    for (const violation of item.violations) {
+      if (!violation || typeof violation !== 'object') continue
+      if (GEMINI_QUOTA_DETAIL_KEYS.some((key) => violation[key] != null)) return 'quota'
+    }
+  }
+  return type && GEMINI_NEUTRAL_DETAIL_TYPE_RE.test(type) ? 'neutral' : 'unknown'
 }
 
 function collectGemini429ErrorText(result, bodyObj = parseGemini429BodyObject(result?.body)) {
@@ -1490,6 +1534,34 @@ export function isGeminiUpstream429(result) {
 export function isGeminiResourceExhausted429(result) {
   if (!isGeminiUpstream429(result)) return false
   return GEMINI_RESOURCE_EXHAUSTED_429_RE.test(collectGemini429ErrorText(result))
+}
+
+/**
+ * Which flavour of `RESOURCE_EXHAUSTED` a Gemini 429 is, for the log only (#4054).
+ *
+ * Google answers a real quota run-out with a `google.rpc.QuotaFailure` detail (and usually a
+ * `RetryInfo` / `quotaResetDelay`), while an upstream content/abuse rejection carries the same
+ * `Resource has been exhausted` wording with no quota detail at all. The ban decision does not
+ * read this: both still take the same session block, and the classification stays advisory so a
+ * new Google detail shape degrades to `unknown` rather than changing enforcement.
+ *
+ * @returns {'quota'|'content'|'unknown'|''} `''` when the result is not a Gemini 429 refusal.
+ */
+export function geminiResourceExhausted429Flavour(result) {
+  if (!isGeminiResourceExhausted429(result)) return ''
+  const bodyObj = parseGemini429BodyObject(result?.body)
+  const details = collectGemini429ErrorDetails(result, bodyObj)
+  if (!details.length) return 'content'
+  let sawQuotaDetail = false
+  let sawUnknownDetail = false
+  for (const item of details) {
+    const kind = gemini429DetailKind(item)
+    if (kind === 'quota') sawQuotaDetail = true
+    else if (kind === 'unknown') sawUnknownDetail = true
+  }
+  if (sawQuotaDetail) return 'quota'
+  // A detail we do not recognise may well be a new quota shape: say so instead of guessing.
+  return sawUnknownDetail ? 'unknown' : 'content'
 }
 
 export function sessionBlockCopyScenario(reason = '') {
