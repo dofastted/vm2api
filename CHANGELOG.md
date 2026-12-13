@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.193 — 2026-12-13 · Gemini 503 不可用切号与会话锁解耦（#4135）、Gemini 结构化输出透传与思考 Token 计数去重（#4137）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.192` 之后至 `origin/dev`（`24fd341cf`）合入的全部 2 个 Rust 网关 Gemini 修复 PR。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.191`/`v2.0.192` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）、`docker/` 与宿主机脚本；若从 `v2.0.191` 或更早版本直跳本版，请一并按 `v2.0.192` 说明同步更新宿主机 `scripts/gemini-host.py` 与 `scripts/gemini_host_account.py` 并重启 `vm2api-gemini`。
+
+- **Gemini 网关故障切号与锁隔离**：
+  - **激活 503 Gemini turn unavailable 场景下的自动切号并解耦会话锁**（#4135，dofastted）：在 `unified.rs` 将 `GeminiCrag` 的 503 `gemini_operation_busy`/`gemini_turn_state_unavailable` 映射为零健康惩罚的 `KernelBusy`、将 `gemini_submission_uncertain`/`gemini_turn_binding_unavailable`/`gemini_environment_required` 映射为 `Server5xx` 并硬排除故障节点触发切号；在 `gemini_turn.rs` 与 `craggemini_client.rs` 拆分账号资源锁与 `session_key`，切号中止时同步释放 `session_key` 以便同会话立即切往其他健康账号，同时后台向原账号发 `/cancel` 并在未确认取消时维持原账号资源锁 90s 隔离；流式/非流式预提交 `submission_uncertain` 路径同步走切号而不静默返回 503。
+- **Gemini 结构化输出与 `usageMetadata` 精确计量**：
+  - **透传结构化输出至 `craggemini` 并修复 `usageMetadata` 重复计入思考 Token**（#4137，dofastted）：在 `wire/gemini.rs` 新增 `lower_openapi_schema_types` 规范化 `generationConfig`（含 OpenAPI 大写类型降级与 `text/x.enum` 约束），在 `gemini_native.rs` 为 `TargetChannel::GeminiCrag` 输出顶层 `response_format` 并为直连 `ApiDirect(Gemini)` 补齐跨协议映射；新增 `emit_provider_result_usage` 按 `ProviderResultUsage` 语义换算 `kin_provider_result.usage`，修复 `candidatesTokenCount` 含思考 Token 与 `totalTokenCount` 重复叠加思考 Token 的计费误差。
+- **验证与未验证项**：`origin/dev` `24fd341cf` 集成 push CI（run `49121204205`）及 #4135（含 `check-gate`、宿主 Redis 8 真实路径 `#[ignore]` 用例与 4 处手破）、#4137（含 `check-gate` 与双项手破）均已通过验证；`deploy/payload.json` 与 `v2.0.192` 逐字节一致。**未验证**：发版切版提交尚未在生产机 `ph24`/`claudeify` 实槽上回放；ARM64 镜像与全套发布资产由 `release.yml` 流水线构建并烟测。
+
 ## 2.0.192 — 2026-12-13 · Gemini 凭据扩容防超时与实时槽位（#4130）、Gemini WAF 与资格/签名修复（#4125、#4101、#4017、#4117、#4118、#4111）、Codex 音频/出口/流解码修复（#4132、#4131、#4107、#4115、#4104）、设置面板作用域重构与数据面/运维稳定项（#4108、#4119、#4124、#4126、#4123、#4121、#4116、#4112、#4120）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.191` 之后至 `origin/dev`（`25d55acda`）合入的全部 21 个 PR。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.191` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）及 `docker/`；本版更新了宿主机 Gemini 守护脚本 `scripts/gemini-host.py` 与 `scripts/gemini_host_account.py`（#4130、#4101、#4017），启用宿主机 `vm2api-gemini` 服务的实例升级控制面后请同步更新宿主机脚本并重启 `vm2api-gemini`。

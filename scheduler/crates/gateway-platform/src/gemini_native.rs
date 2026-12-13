@@ -117,6 +117,7 @@ const ALLOWED_TOP_KEYS: &[&str] = &[
     "tools",
     "toolConfig",
     "generationConfig",
+    "response_format",
     "safetySettings",
     "cachedContent",
 ];
@@ -154,6 +155,12 @@ pub struct GeminiNativePayload {
     pub tool_config: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_config: Option<Value>,
+    /// Canonical OpenAI-style `response_format` (`json_object` / `json_schema`) emitted ONLY on
+    /// `TargetChannel::GeminiCrag` so `craggemini` compiles structured-output constraints into
+    /// Layer ② `static_system` (`_meta.antigravity.systemPrompt.append`) across all inbound
+    /// protocols (Gemini `generationConfig`, OpenAI Chat, OpenAI Responses, Anthropic).
+    #[serde(rename = "response_format", skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_settings: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -341,8 +348,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 }
             }
         }
-
-        let system_instruction = (!sys_parts.is_empty()).then(|| json!({ "parts": sys_parts }));
 
         // 2. Pre-index `call_id -> wire_tool_name` across all `ToolCall` items for `functionResponse`
         let wire_tool_name_limit = if is_crag {
@@ -684,9 +689,19 @@ impl PlatformBuilder for GeminiNativeBuilder {
             (built_tools, built_tc)
         };
 
-        // 5. GenerationConfig & Model-Generation Thinking Mapping (2.5 vs 3.x/4.x)
-        let generation_config =
-            build_gemini_generation_config(draft, &base_model, implied_effort.as_deref(), is_crag);
+        // 5. GenerationConfig, Structured Output Forwarding & Model-Generation Thinking Mapping
+        let BuiltGeminiGenerationConfig {
+            generation_config,
+            response_format,
+            enum_directive,
+        } = build_gemini_generation_config(draft, &base_model, implied_effort.as_deref(), is_crag)?;
+        if let Some(enum_dir) = enum_directive {
+            sys_parts.push(filter_allowed_keys(
+                json!({ "text": enum_dir }),
+                ALLOWED_PART_KEYS,
+            ));
+        }
+        let system_instruction = (!sys_parts.is_empty()).then(|| json!({ "parts": sys_parts }));
 
         let safety_settings = if is_crag {
             None
@@ -713,6 +728,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
             tools,
             tool_config,
             generation_config,
+            response_format,
             safety_settings,
             cached_content,
         };
@@ -1642,12 +1658,190 @@ fn build_gemini_tool_config(
     }
 }
 
+enum ResolvedGeminiResponseFormat {
+    JsonObject,
+    JsonSchema {
+        name: Option<String>,
+        description: Option<String>,
+        schema: Value,
+    },
+    Enum {
+        values: Vec<String>,
+    },
+}
+
+fn parse_gemini_mime_response_format(
+    mime: &str,
+    raw_json_schema: Option<&Value>,
+    raw_openapi_schema: Option<&Value>,
+) -> Result<Option<ResolvedGeminiResponseFormat>, BuildError> {
+    let mime_lower = mime.trim().to_ascii_lowercase();
+    if mime_lower.starts_with("application/json") {
+        let schema_opt = if let Some(js) = raw_json_schema.filter(|v| !v.is_null()) {
+            if !js.is_object() {
+                return Err(BuildError::InvalidDraft(
+                    "generationConfig.responseJsonSchema must be a JSON object".to_owned(),
+                ));
+            }
+            Some(gateway_proto::wire::gemini::lower_openapi_schema_types(js))
+        } else if let Some(os) = raw_openapi_schema.filter(|v| !v.is_null()) {
+            if !os.is_object() {
+                return Err(BuildError::InvalidDraft(
+                    "generationConfig.responseSchema must be a JSON object".to_owned(),
+                ));
+            }
+            Some(gateway_proto::wire::gemini::lower_openapi_schema_types(os))
+        } else {
+            None
+        };
+        Ok(Some(match schema_opt {
+            Some(schema) => ResolvedGeminiResponseFormat::JsonSchema {
+                name: None,
+                description: None,
+                schema,
+            },
+            None => ResolvedGeminiResponseFormat::JsonObject,
+        }))
+    } else if mime_lower == "text/x.enum" {
+        let schema_obj = raw_json_schema
+            .filter(|v| !v.is_null())
+            .or_else(|| raw_openapi_schema.filter(|v| !v.is_null()))
+            .and_then(Value::as_object);
+        let values: Vec<String> = schema_obj
+            .and_then(|s| s.get("enum"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if values.is_empty() {
+            return Err(BuildError::InvalidDraft(
+                "generationConfig.responseMimeType text/x.enum requires non-empty string enum values in responseSchema".to_owned(),
+            ));
+        }
+        Ok(Some(ResolvedGeminiResponseFormat::Enum { values }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn resolve_gemini_response_format(
+    draft: &AttemptDraft,
+    normalized_gc: &Map<String, Value>,
+) -> Result<Option<ResolvedGeminiResponseFormat>, BuildError> {
+    if let Some(rf) = draft
+        .params()
+        .response_format
+        .as_ref()
+        .and_then(Value::as_object)
+    {
+        if let Some(ty) = rf.get("type").and_then(Value::as_str).map(str::trim) {
+            match ty.to_ascii_lowercase().as_str() {
+                "text" => return Ok(None),
+                "json_object" => return Ok(Some(ResolvedGeminiResponseFormat::JsonObject)),
+                "json_schema" => {
+                    let inner = rf
+                        .get("json_schema")
+                        .and_then(Value::as_object)
+                        .unwrap_or(rf);
+                    let raw_schema =
+                        inner
+                            .get("schema")
+                            .filter(|v| !v.is_null())
+                            .ok_or_else(|| {
+                                BuildError::InvalidDraft(
+                                    "response_format json_schema requires a 'schema' object"
+                                        .to_owned(),
+                                )
+                            })?;
+                    if !raw_schema.is_object() {
+                        return Err(BuildError::InvalidDraft(
+                            "response_format json_schema.schema must be a JSON object".to_owned(),
+                        ));
+                    }
+                    let schema =
+                        gateway_proto::wire::gemini::lower_openapi_schema_types(raw_schema);
+                    let name = inner
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let description = inner
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    return Ok(Some(ResolvedGeminiResponseFormat::JsonSchema {
+                        name,
+                        description,
+                        schema,
+                    }));
+                }
+                "enum" => {
+                    let values: Vec<String> = rf
+                        .get("values")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if values.is_empty() {
+                        return Err(BuildError::InvalidDraft(
+                            "response_format enum requires non-empty string values".to_owned(),
+                        ));
+                    }
+                    return Ok(Some(ResolvedGeminiResponseFormat::Enum { values }));
+                }
+                _ => {}
+            }
+        }
+        // Backwards compatibility if a caller populated legacy `{ mime_type, schema }`.
+        if let Some(mime) = rf
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return parse_gemini_mime_response_format(mime, None, rf.get("schema"));
+        }
+    }
+
+    if let Some(mime) = normalized_gc
+        .get("responseMimeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_gemini_mime_response_format(
+            mime,
+            normalized_gc.get("responseJsonSchema"),
+            normalized_gc.get("responseSchema"),
+        );
+    }
+
+    Ok(None)
+}
+
+struct BuiltGeminiGenerationConfig {
+    generation_config: Option<Value>,
+    response_format: Option<Value>,
+    enum_directive: Option<String>,
+}
+
 fn build_gemini_generation_config(
     draft: &AttemptDraft,
     base_model: &str,
     implied_effort: Option<&str>,
     is_crag: bool,
-) -> Option<Value> {
+) -> Result<BuiltGeminiGenerationConfig, BuildError> {
     let mut cfg = draft
         .passthrough()
         .gemini_generation_config
@@ -1697,6 +1891,75 @@ fn build_gemini_generation_config(
         }
     }
 
+    let resolved_rf = resolve_gemini_response_format(draft, &cfg)?;
+    let mut crag_response_format: Option<Value> = None;
+    let mut crag_enum_directive: Option<String> = None;
+    if let Some(rf) = resolved_rf {
+        if is_crag {
+            match rf {
+                ResolvedGeminiResponseFormat::JsonObject => {
+                    crag_response_format = Some(json!({ "type": "json_object" }));
+                }
+                ResolvedGeminiResponseFormat::JsonSchema {
+                    name,
+                    description,
+                    schema,
+                } => {
+                    let mut inner = Map::new();
+                    if let Some(n) = name {
+                        inner.insert("name".to_owned(), Value::String(n));
+                    }
+                    if let Some(d) = description {
+                        inner.insert("description".to_owned(), Value::String(d));
+                    }
+                    inner.insert("schema".to_owned(), schema);
+                    crag_response_format = Some(json!({
+                        "type": "json_schema",
+                        "json_schema": Value::Object(inner),
+                    }));
+                }
+                ResolvedGeminiResponseFormat::Enum { values } => {
+                    crag_enum_directive = Some(format!(
+                        "Respond with exactly one of the following values, without quotes, Markdown code fences or any other text:\n{}",
+                        values.join("\n")
+                    ));
+                    // Strip enum MIME/schema from `generationConfig` on CRAGGemini so upgraded
+                    // kernels that also parse `generationConfig.responseMimeType == "text/x.enum"`
+                    // do not append a duplicate enum directive into Layer ② `static_system`.
+                    cfg.remove("responseMimeType");
+                    cfg.remove("responseSchema");
+                    cfg.remove("responseJsonSchema");
+                }
+            }
+        } else if !cfg.contains_key("responseMimeType") {
+            match rf {
+                ResolvedGeminiResponseFormat::JsonObject => {
+                    cfg.insert(
+                        "responseMimeType".to_owned(),
+                        Value::String("application/json".to_owned()),
+                    );
+                }
+                ResolvedGeminiResponseFormat::JsonSchema { schema, .. } => {
+                    cfg.insert(
+                        "responseMimeType".to_owned(),
+                        Value::String("application/json".to_owned()),
+                    );
+                    cfg.insert("responseJsonSchema".to_owned(), schema);
+                }
+                ResolvedGeminiResponseFormat::Enum { values } => {
+                    cfg.insert(
+                        "responseMimeType".to_owned(),
+                        Value::String("text/x.enum".to_owned()),
+                    );
+                    cfg.insert(
+                        "responseSchema".to_owned(),
+                        json!({ "type": "STRING", "enum": values }),
+                    );
+                }
+            }
+        }
+    }
+
     if is_crag {
         sanitize_crag_image_generation_fields(&mut cfg);
     }
@@ -1729,7 +1992,11 @@ fn build_gemini_generation_config(
         }
     }
 
-    (!cfg.is_empty()).then_some(Value::Object(cfg))
+    Ok(BuiltGeminiGenerationConfig {
+        generation_config: (!cfg.is_empty()).then_some(Value::Object(cfg)),
+        response_format: crag_response_format,
+        enum_directive: crag_enum_directive,
+    })
 }
 
 fn resolve_thinking_config(
@@ -2256,6 +2523,7 @@ pub struct GeminiUpstreamEventDecoder {
     cum_candidates_tokens: u64,
     cum_thoughts_tokens: u64,
     cum_cached_tokens: u64,
+    cum_cache_creation_tokens: u64,
     cum_total_tokens: u64,
     provider_result_meta: GeminiProviderResultMeta,
     observed_tool_calls: Vec<GeminiObservedToolCall>,
@@ -2532,12 +2800,10 @@ impl GeminiUpstreamEventDecoder {
             if let Some(obj) = chunk.as_object() {
                 self.merge_provider_result_object(obj);
             }
-            if let Some(usage_obj) = chunk
-                .get("usageMetadata")
-                .or_else(|| chunk.get("usage"))
-                .and_then(Value::as_object)
-            {
+            if let Some(usage_obj) = chunk.get("usageMetadata").and_then(Value::as_object) {
                 self.emit_normalized_usage(usage_obj, out);
+            } else if let Some(usage_obj) = chunk.get("usage").and_then(Value::as_object) {
+                self.emit_provider_result_usage(usage_obj, out);
             }
             return Ok(());
         }
@@ -2915,11 +3181,11 @@ impl GeminiUpstreamEventDecoder {
                 .unwrap_or(0)
         };
 
-        let prompt = read_u64(&["promptTokenCount", "input_tokens"]);
-        let candidates = read_u64(&["candidatesTokenCount", "output_tokens"]);
+        let prompt = read_u64(&["promptTokenCount"]);
+        let candidates = read_u64(&["candidatesTokenCount"]);
         let thoughts = read_u64(&["thoughtsTokenCount", "reasoning_tokens", "thinking_tokens"]);
-        let cached = read_u64(&["cachedContentTokenCount", "cache_read_input_tokens"]);
-        let total = read_u64(&["totalTokenCount", "total_tokens"]);
+        let cached = read_u64(&["cachedContentTokenCount"]);
+        let total = read_u64(&["totalTokenCount"]);
 
         if prompt > 0 {
             self.cum_prompt_tokens = self.cum_prompt_tokens.max(prompt);
@@ -2937,6 +3203,65 @@ impl GeminiUpstreamEventDecoder {
             self.cum_total_tokens = self.cum_total_tokens.max(total);
         }
 
+        self.emit_cumulative_usage(out);
+    }
+
+    /// Normalizes CRAGGemini `event: kin_provider_result` `usage` payloads into the decoder's
+    /// cumulative Gemini coordinates without double-counting thinking tokens or double-subtracting
+    /// cached input tokens:
+    /// - `input_tokens` is UNCACHED input (`promptTokenCount - cachedContentTokenCount`)
+    /// - `output_tokens` is TOTAL output INCLUDING thoughts (`candidatesTokenCount + thoughtsTokenCount`)
+    /// - `thinking_tokens` / `reasoning_tokens` is the thinking subset already included in `output_tokens`
+    fn emit_provider_result_usage(
+        &mut self,
+        usage_obj: &Map<String, Value>,
+        out: &mut Vec<FlatStreamEvent>,
+    ) {
+        if usage_obj.contains_key("promptTokenCount")
+            || usage_obj.contains_key("candidatesTokenCount")
+        {
+            self.emit_normalized_usage(usage_obj, out);
+            return;
+        }
+
+        let read_u64 = |keys: &[&str]| -> u64 {
+            keys.iter()
+                .find_map(|k| usage_obj.get(*k).and_then(Value::as_u64))
+                .unwrap_or(0)
+        };
+
+        let input_uncached = read_u64(&["input_tokens"]);
+        let cached = read_u64(&["cache_read_input_tokens", "cachedContentTokenCount"]);
+        let cache_creation = read_u64(&["cache_creation_input_tokens"]);
+        let output_total = read_u64(&["output_tokens"]);
+        let thoughts = read_u64(&["thinking_tokens", "reasoning_tokens", "thoughtsTokenCount"]);
+        let total = read_u64(&["total_tokens", "totalTokenCount"]);
+
+        let prompt_incl_cache = input_uncached.saturating_add(cached);
+        if prompt_incl_cache > 0 {
+            self.cum_prompt_tokens = self.cum_prompt_tokens.max(prompt_incl_cache);
+        }
+        if cached > 0 {
+            self.cum_cached_tokens = self.cum_cached_tokens.max(cached);
+        }
+        if cache_creation > 0 {
+            self.cum_cache_creation_tokens = self.cum_cache_creation_tokens.max(cache_creation);
+        }
+        if thoughts > 0 {
+            self.cum_thoughts_tokens = self.cum_thoughts_tokens.max(thoughts);
+        }
+        let candidates = output_total.saturating_sub(self.cum_thoughts_tokens);
+        if candidates > 0 {
+            self.cum_candidates_tokens = self.cum_candidates_tokens.max(candidates);
+        }
+        if total > 0 {
+            self.cum_total_tokens = self.cum_total_tokens.max(total);
+        }
+
+        self.emit_cumulative_usage(out);
+    }
+
+    fn emit_cumulative_usage(&self, out: &mut Vec<FlatStreamEvent>) {
         let output_tokens = self.cum_candidates_tokens + self.cum_thoughts_tokens;
         let prompt_raw = if self.cum_prompt_tokens > 0 {
             self.cum_prompt_tokens
@@ -2953,7 +3278,8 @@ impl GeminiUpstreamEventDecoder {
             input_tokens: Some(input_tokens),
             output_tokens: Some(output_tokens),
             cache_read_input_tokens: (effective_cached > 0).then_some(effective_cached),
-            cache_creation_input_tokens: None,
+            cache_creation_input_tokens: (self.cum_cache_creation_tokens > 0)
+                .then_some(self.cum_cache_creation_tokens),
             cache_creation_5m_tokens: None,
             cache_creation_1h_tokens: None,
             reasoning_tokens: (self.cum_thoughts_tokens > 0).then_some(self.cum_thoughts_tokens),
@@ -5266,5 +5592,393 @@ mod tests {
                 .is_none(),
             "non-thinking model must omit thinkingConfig"
         );
+    }
+
+    #[test]
+    fn gemini_crag_forwards_structured_outputs_across_all_protocols() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+        use gateway_proto::wire::gemini::GeminiWireParser;
+        use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let headers = HeaderMap::new();
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-crag-schema");
+        let direct_ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Gemini),
+            "slot-direct-schema",
+        );
+
+        // 1. Exact customer Gemini request with `responseMimeType` + OpenAPI uppercase `responseSchema`
+        let gemini_req_bytes = serde_json::to_vec(&json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{ "text": "给出 3 个常见 HTTP 状态码（200、429、503）的简短中文含义和是否应重试。" }]
+                }
+            ],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "items": {
+                            "type": "ARRAY",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "code": { "type": "INTEGER" },
+                                    "meaning": { "type": "STRING" },
+                                    "retryable": { "type": "BOOLEAN" }
+                                },
+                                "required": ["code", "meaning", "retryable"]
+                            }
+                        }
+                    },
+                    "required": ["items"]
+                },
+                "thinkingConfig": {
+                    "includeThoughts": true,
+                    "thinkingLevel": "HIGH"
+                }
+            }
+        }))
+        .unwrap();
+        let mut gem_req = GeminiWireParser::default()
+            .parse_normalized(&gemini_req_bytes, &headers)
+            .unwrap();
+        gem_req.facts.requested_model = "gemini-4-neon".to_owned();
+        gem_req.after_parse();
+        let gem_draft = AttemptDraft::from_shared(Arc::new(gem_req));
+
+        let crag_out = GeminiNativeBuilder::default()
+            .fill(&gem_draft, &crag_ctx)
+            .unwrap();
+        let crag_body = &crag_out.transport_envelope.as_ref().unwrap()["body"];
+        let rf = &crag_body["response_format"];
+        assert_eq!(rf["type"], "json_schema");
+        assert_eq!(rf["json_schema"]["schema"]["type"], "object");
+        assert_eq!(
+            rf["json_schema"]["schema"]["properties"]["items"]["type"],
+            "array"
+        );
+        assert_eq!(
+            rf["json_schema"]["schema"]["properties"]["items"]["items"]["properties"]["code"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            crag_body["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "high", "includeThoughts": true })
+        );
+
+        // Direct Gemini API must NOT emit non-Gemini top-level `response_format`
+        let direct_out = GeminiNativeBuilder::default()
+            .fill(&gem_draft, &direct_ctx)
+            .unwrap();
+        assert!(direct_out.payload.response_format.is_none());
+        assert_eq!(
+            direct_out.payload.generation_config.as_ref().unwrap()["responseMimeType"],
+            "application/json"
+        );
+
+        // 2. OpenAI Chat, OpenAI Responses, and Anthropic structured outputs -> GeminiCrag & GeminiDirect
+        let cross_cases = [
+            (
+                "openai-chat-schema",
+                OpenAiChatWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-neon",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "response_format": {
+                                "type": "json_schema",
+                                "json_schema": {
+                                    "name": "status_list",
+                                    "description": "HTTP codes",
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": { "code": { "type": "integer" } },
+                                        "required": ["code"]
+                                    }
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "openai-responses-schema",
+                OpenAiResponsesWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-neon",
+                            "input": "hi",
+                            "text": {
+                                "format": {
+                                    "type": "json_schema",
+                                    "name": "status_list",
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": { "code": { "type": "integer" } },
+                                        "required": ["code"]
+                                    }
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "anthropic-output-config",
+                AnthropicWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-neon",
+                            "max_tokens": 256,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "output_config": {
+                                "format": {
+                                    "type": "json_schema",
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": { "code": { "type": "integer" } },
+                                        "required": ["code"]
+                                    }
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+        ];
+        for (label, req) in cross_cases {
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let c_out = GeminiNativeBuilder::default()
+                .fill(&draft, &crag_ctx)
+                .unwrap();
+            let c_rf = &c_out.transport_envelope.as_ref().unwrap()["body"]["response_format"];
+            assert_eq!(
+                c_rf["type"], "json_schema",
+                "{label} must emit top-level response_format on GeminiCrag"
+            );
+            assert_eq!(
+                c_rf["json_schema"]["schema"]["properties"]["code"]["type"], "integer",
+                "{label} must preserve schema on GeminiCrag"
+            );
+
+            let d_out = GeminiNativeBuilder::default()
+                .fill(&draft, &direct_ctx)
+                .unwrap();
+            assert!(
+                d_out.payload.response_format.is_none(),
+                "{label} must not emit top-level response_format on GeminiDirect"
+            );
+            let d_gc = d_out.payload.generation_config.as_ref().unwrap();
+            assert_eq!(d_gc["responseMimeType"], "application/json", "{label}");
+            assert_eq!(
+                d_gc["responseJsonSchema"]["properties"]["code"]["type"], "integer",
+                "{label}"
+            );
+        }
+
+        // 3. Gemini `text/x.enum` -> injected into systemInstruction and stripped from generationConfig on CRAG
+        let enum_bytes = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "classify"}]}],
+            "generationConfig": {
+                "responseMimeType": "text/x.enum",
+                "responseSchema": { "type": "STRING", "enum": ["OK", "RETRY", "FAIL"] }
+            }
+        }))
+        .unwrap();
+        let mut enum_req = GeminiWireParser::default()
+            .parse_normalized(&enum_bytes, &headers)
+            .unwrap();
+        enum_req.facts.requested_model = "gemini-4-neon".to_owned();
+        enum_req.after_parse();
+        let enum_out = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(enum_req)), &crag_ctx)
+            .unwrap();
+        let enum_body = &enum_out.transport_envelope.as_ref().unwrap()["body"];
+        assert!(enum_body.get("response_format").is_none());
+        let sys_text = enum_body["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(sys_text.contains("OK\nRETRY\nFAIL"));
+        assert!(
+            enum_body["generationConfig"]
+                .get("responseMimeType")
+                .is_none(),
+            "enum responseMimeType must be stripped on CRAG to avoid duplicate injection"
+        );
+    }
+
+    #[test]
+    fn kin_provider_result_usage_does_not_double_count_thoughts_or_cached_input() {
+        use bytes::BytesMut;
+        use gateway_proto::wire::ClientStreamEncoder;
+        use gateway_proto::wire::gemini::GeminiStreamEncoder;
+
+        // 1. Exact customer Case A: usageMetadata (4646 / 34 / 226) + kin_provider_result
+        //    (input_tokens=4646 uncached, output_tokens=260 total incl. 226 thoughts).
+        let mut dec_a = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut events_a = Vec::new();
+        dec_a
+            .decode_chunk(
+                None,
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking...","thought":true},{"text":"{\"items\":[]}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4646,"cachedContentTokenCount":0,"candidatesTokenCount":34,"thoughtsTokenCount":226,"totalTokenCount":4906}}"#,
+                &mut events_a,
+            )
+            .unwrap();
+        dec_a
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_a1","usage":{"input_tokens":4646,"output_tokens":260,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"thinking_tokens":226}}"#,
+                &mut events_a,
+            )
+            .unwrap();
+        dec_a.finish(&mut events_a).unwrap();
+
+        let last_usage_a = events_a
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .expect("expected Usage event");
+        assert_eq!(last_usage_a.input_tokens, Some(4646));
+        assert_eq!(
+            last_usage_a.output_tokens,
+            Some(260),
+            "output_tokens must remain 260 (34 visible + 226 thoughts), NOT 486"
+        );
+        assert_eq!(last_usage_a.reasoning_tokens, Some(226));
+
+        // Verify downstream Gemini JSON `usageMetadata` matches native Google accounting!
+        let mut enc_a = GeminiStreamEncoder::new(true);
+        let mut sse_a = BytesMut::new();
+        for ev in &events_a {
+            enc_a.encode(ev.clone(), &mut sse_a).unwrap();
+        }
+        enc_a.finish(&mut sse_a).unwrap();
+        let sse_text_a = std::str::from_utf8(&sse_a).unwrap();
+        let last_usage_meta_a: Value = sse_text_a
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter_map(|v| v.get("usageMetadata").cloned())
+            .next_back()
+            .expect("expected encoded Gemini usageMetadata");
+        assert_eq!(last_usage_meta_a["promptTokenCount"], 4646);
+        assert_eq!(
+            last_usage_meta_a["candidatesTokenCount"], 34,
+            "candidatesTokenCount must exclude thoughtsTokenCount (34, NOT 260)"
+        );
+        assert_eq!(last_usage_meta_a["thoughtsTokenCount"], 226);
+        assert_eq!(
+            last_usage_meta_a["totalTokenCount"], 4906,
+            "totalTokenCount must be 4646 + 34 + 226 = 4906, NOT 5132"
+        );
+
+        // 2. Exact customer Case B: 4921 prompt, 30 visible, 92 thoughts -> total 5043 (NOT 5135)
+        let mut dec_b = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut events_b = Vec::new();
+        dec_b
+            .decode_chunk(
+                None,
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"总 QPS：547"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4921,"candidatesTokenCount":30,"thoughtsTokenCount":92,"totalTokenCount":5043}}"#,
+                &mut events_b,
+            )
+            .unwrap();
+        dec_b
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_b1","usage":{"input_tokens":4921,"output_tokens":122,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"thinking_tokens":92}}"#,
+                &mut events_b,
+            )
+            .unwrap();
+        dec_b.finish(&mut events_b).unwrap();
+        let last_usage_b = events_b
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(last_usage_b.input_tokens, Some(4921));
+        assert_eq!(last_usage_b.output_tokens, Some(122));
+        assert_eq!(last_usage_b.reasoning_tokens, Some(92));
+
+        // 3. Standalone `kin_provider_result` with cached input: `input_tokens` is ALREADY uncached,
+        //    so `cache_read_input_tokens` must NOT be subtracted a second time.
+        let mut dec_c = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut events_c = Vec::new();
+        dec_c
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_c1","usage":{"input_tokens":1646,"output_tokens":260,"cache_read_input_tokens":3000,"cache_creation_input_tokens":0,"thinking_tokens":226}}"#,
+                &mut events_c,
+            )
+            .unwrap();
+        let last_usage_c = events_c
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            last_usage_c.input_tokens,
+            Some(1646),
+            "uncached input_tokens must remain 1646, NOT saturate to 0"
+        );
+        assert_eq!(last_usage_c.cache_read_input_tokens, Some(3000));
+        assert_eq!(last_usage_c.output_tokens, Some(260));
+        assert_eq!(last_usage_c.reasoning_tokens, Some(226));
+
+        // 4. Sparse `kin_provider_result` omitting `thinking_tokens` + trailing all-zero `local_tool_drain`
+        let mut dec_d = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut events_d = Vec::new();
+        dec_d
+            .decode_chunk(
+                None,
+                r#"{"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":400,"candidatesTokenCount":34,"thoughtsTokenCount":226,"totalTokenCount":1260}}"#,
+                &mut events_d,
+            )
+            .unwrap();
+        dec_d
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_d1","usage":{"input_tokens":600,"output_tokens":260,"cache_read_input_tokens":400}}"#,
+                &mut events_d,
+            )
+            .unwrap();
+        dec_d
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_d1","local_tool_drain":true,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0}}"#,
+                &mut events_d,
+            )
+            .unwrap();
+        let last_usage_d = events_d
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(last_usage_d.input_tokens, Some(600));
+        assert_eq!(last_usage_d.cache_read_input_tokens, Some(400));
+        assert_eq!(last_usage_d.output_tokens, Some(260));
+        assert_eq!(last_usage_d.reasoning_tokens, Some(226));
     }
 }

@@ -241,10 +241,8 @@ impl CragGeminiClient {
             {
                 return Err(blocked("gemini_turn_binding_unavailable"));
             }
-            if let Some(scope) = session {
-                keys.push(digest(scope));
-            }
-            Some(self.turns.claim(keys).await?)
+            let session_key = session.map(digest);
+            Some(self.turns.claim_scoped(keys, session_key).await?)
         };
         let request_id = format!("gem_{}", uuid::Uuid::new_v4().simple());
         if let Some(envelope) = outbound
@@ -256,7 +254,8 @@ impl CragGeminiClient {
                 "request_id".to_owned(),
                 serde_json::Value::String(request_id.clone()),
             );
-        } else if turn.is_some() {
+        } else if let Some(guard) = turn.take() {
+            guard.complete().await;
             return Err(blocked("gemini_turn_envelope_required"));
         }
         let target = turn
@@ -272,7 +271,12 @@ impl CragGeminiClient {
         let result = match turn.as_mut() {
             Some(guard) => tokio::select! {
                 biased;
-                _ = &mut guard.lost => return Err(blocked("gemini_turn_state_unavailable")),
+                _ = &mut guard.lost => {
+                    if let Some(guard) = turn.take() {
+                        guard.abort_for_failover().await;
+                    }
+                    return Err(blocked("gemini_turn_state_unavailable"));
+                }
                 response = dispatch => response,
             },
             None => dispatch.await,
@@ -283,6 +287,9 @@ impl CragGeminiClient {
                     .as_ref()
                     .is_ok_and(|response| matches!(response.status.as_u16(), 408 | 502 | 504)))
         {
+            if let Some(guard) = turn.take() {
+                guard.abort_for_failover().await;
+            }
             return Err(blocked("gemini_submission_uncertain"));
         }
         if !result

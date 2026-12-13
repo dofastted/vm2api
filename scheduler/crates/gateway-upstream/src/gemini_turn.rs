@@ -61,7 +61,10 @@ impl Lease {
         }
     }
 
-    async fn release(self, keys: &[String], ttl: Duration, confirmed: bool) {
+    async fn release(&self, keys: &[String], ttl: Duration, confirmed: bool) {
+        if keys.is_empty() {
+            return;
+        }
         match self {
             Self::Local(active) => {
                 if !confirmed {
@@ -74,7 +77,7 @@ impl Lease {
             }
             Self::Shared(cache, owner) if confirmed => {
                 if cache
-                    .gemini_turn_lease(TurnLeaseOp::Release, keys, &owner, ttl)
+                    .gemini_turn_lease(TurnLeaseOp::Release, keys, owner, ttl)
                     .await
                     != Some(true)
                 {
@@ -123,6 +126,7 @@ pub(crate) struct TurnGuard {
     pub target: TurnTarget,
     pub lost: oneshot::Receiver<()>,
     finish: oneshot::Sender<()>,
+    session_released: oneshot::Receiver<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -133,18 +137,53 @@ impl TurnGuard {
             tracing::warn!("Gemini turn supervisor exited unexpectedly");
         }
     }
+
+    /// Abort this attempt so a failover hop can claim another account for the same session
+    /// immediately, while the background supervisor cancels and (if unconfirmed) quarantines
+    /// the failing account's resources (`env`, `proxy`, `ip`, `principal`).
+    pub async fn abort_for_failover(self) {
+        drop(self.finish);
+        let _ = self.session_released.await;
+    }
+}
+
+fn dedup_keys(keys: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(keys.len());
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        if seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    out
 }
 
 impl TurnPool {
+    #[cfg(test)]
     pub async fn claim(&self, keys: Vec<String>) -> Result<TurnGuard, GatewayError> {
-        self.claim_with_ttl(keys, TTL).await
+        self.claim_with_ttl(keys, None, TTL).await
+    }
+
+    pub async fn claim_scoped(
+        &self,
+        account_keys: Vec<String>,
+        session_key: Option<String>,
+    ) -> Result<TurnGuard, GatewayError> {
+        self.claim_with_ttl(account_keys, session_key, TTL).await
     }
 
     async fn claim_with_ttl(
         &self,
-        keys: Vec<String>,
+        account_keys: Vec<String>,
+        session_key: Option<String>,
         ttl: Duration,
     ) -> Result<TurnGuard, GatewayError> {
+        let account_keys = dedup_keys(account_keys);
+        let session_key = session_key.filter(|sk| !account_keys.contains(sk));
+        let mut all_keys = account_keys.clone();
+        if let Some(ref sk) = session_key {
+            all_keys.push(sk.clone());
+        }
         let since = Instant::now();
         let lease = if let Some(cache) = self
             .cache
@@ -153,7 +192,7 @@ impl TurnPool {
         {
             let owner = Uuid::new_v4().to_string();
             match cache
-                .gemini_turn_lease(TurnLeaseOp::Claim, &keys, &owner, ttl)
+                .gemini_turn_lease(TurnLeaseOp::Claim, &all_keys, &owner, ttl)
                 .await
             {
                 Some(false) => return Err(blocked("gemini_operation_busy")),
@@ -162,21 +201,22 @@ impl TurnPool {
             }
         } else {
             let mut active = self.local.lock();
-            if keys.iter().any(|key| active.contains(key)) {
+            if all_keys.iter().any(|key| active.contains(key)) {
                 return Err(blocked("gemini_operation_busy"));
             }
-            active.extend(keys.iter().cloned());
+            active.extend(all_keys.iter().cloned());
             Lease::Local(Arc::clone(&self.local))
         };
         let (finish, finished) = oneshot::channel();
         let (notify, lost) = oneshot::channel();
+        let (session_done_tx, session_released) = oneshot::channel();
         let target = TurnTarget::default();
         let submission = target.clone();
         let task = tokio::spawn(async move {
             let complete = tokio::select! {
                 biased;
                 result = finished => result.is_ok(),
-                () = lease.keep_alive(&keys, ttl, since) => {
+                () = lease.keep_alive(&all_keys, ttl, since) => {
                     let _ = notify.send(());
                     false
                 }
@@ -186,21 +226,29 @@ impl TurnPool {
                 state.closed = true;
                 state.cancel.take()
             };
+            if complete {
+                lease.release(&all_keys, ttl, true).await;
+                let _ = session_done_tx.send(());
+                return;
+            }
+            if let Some(ref sk) = session_key {
+                lease.release(std::slice::from_ref(sk), ttl, true).await;
+            }
+            let _ = session_done_tx.send(());
             let confirmed = match cancel {
-                Some(cancel) if !complete => {
-                    matches!(timeout(CANCEL_LIMIT, cancel).await, Ok(true))
-                }
-                _ => true,
+                Some(cancel) => matches!(timeout(CANCEL_LIMIT, cancel).await, Ok(true)),
+                None => true,
             };
             if !confirmed {
                 tracing::warn!("Gemini cancellation unconfirmed; waiting for turn expiry");
             }
-            lease.release(&keys, ttl, confirmed).await;
+            lease.release(&account_keys, ttl, confirmed).await;
         });
         Ok(TurnGuard {
             target,
             lost,
             finish,
+            session_released,
             task,
         })
     }
@@ -256,6 +304,13 @@ impl GeminiBody {
         self.finished = true;
         if let Some(turn) = self.turn.take() {
             turn.complete().await;
+        }
+    }
+
+    pub(crate) async fn abort_for_failover(&mut self) {
+        self.finished = true;
+        if let Some(turn) = self.turn.take() {
+            turn.abort_for_failover().await;
         }
     }
 
@@ -341,7 +396,10 @@ mod tests {
         reply.send(true).unwrap();
         guard.task.await.unwrap();
         let ttl = Duration::from_millis(120);
-        let guard = pool.claim_with_ttl(resources.clone(), ttl).await.unwrap();
+        let guard = pool
+            .claim_with_ttl(resources.clone(), None, ttl)
+            .await
+            .unwrap();
         guard.target.arm(async { false }).unwrap();
         let started = Instant::now();
         drop(guard.finish);
@@ -357,7 +415,10 @@ mod tests {
         let pool = TurnPool::default();
         let resources = keys(&["env:one"]);
         let ttl = Duration::from_millis(100);
-        let guard = pool.claim_with_ttl(resources.clone(), ttl).await.unwrap();
+        let guard = pool
+            .claim_with_ttl(resources.clone(), None, ttl)
+            .await
+            .unwrap();
         guard.target.arm(std::future::pending()).unwrap();
         let started = Instant::now();
         drop(guard.finish);
@@ -403,7 +464,10 @@ mod tests {
         };
         let ttl = Duration::from_millis(900);
         let resources = keys(&["env:test", "cs_example"]);
-        let guard = first.claim_with_ttl(resources.clone(), ttl).await.unwrap();
+        let guard = first
+            .claim_with_ttl(resources.clone(), None, ttl)
+            .await
+            .unwrap();
         tokio::time::sleep(ttl + ttl / 3).await;
         assert!(
             matches!(second.claim(keys(&["env:free", "cs_example"])).await,
@@ -438,5 +502,53 @@ mod tests {
         assert!(first.claim(resources.clone()).await.is_err());
         current.complete().await;
         first.claim(resources).await.unwrap().complete().await;
+    }
+
+    #[tokio::test]
+    async fn abort_for_failover_releases_session_while_quarantining_account_keys() {
+        let pool = TurnPool::default();
+        let account_a = keys(&["env:slot-a", "proxy:p-a"]);
+        let account_b = keys(&["env:slot-b", "proxy:p-b"]);
+        let session = digest("cs_failover_session");
+        let ttl = Duration::from_millis(200);
+
+        let guard_a = pool
+            .claim_with_ttl(account_a.clone(), Some(session.clone()), ttl)
+            .await
+            .unwrap();
+        guard_a.target.arm(async { false }).unwrap();
+
+        // While active on account A, neither account A nor the same session on account B can run.
+        assert!(matches!(
+            pool.claim_scoped(account_b.clone(), Some(session.clone())).await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+
+        // Abort account A for failover: session is released immediately so account B can serve,
+        // while account A stays quarantined until TTL expires because cancellation was unconfirmed.
+        let aborted_at = Instant::now();
+        guard_a.abort_for_failover().await;
+        assert!(matches!(
+            pool.claim_scoped(account_a.clone(), None).await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+        let guard_b = pool
+            .claim_scoped(account_b.clone(), Some(session.clone()))
+            .await
+            .expect("failover to distinct account B must claim the released session immediately");
+        guard_b.complete().await;
+
+        // Account A remains quarantined until TTL elapses, then recovers.
+        assert!(aborted_at.elapsed() < ttl);
+        assert!(matches!(
+            pool.claim_scoped(account_a.clone(), None).await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+        tokio::time::sleep(ttl + Duration::from_millis(40)).await;
+        pool.claim_scoped(account_a, Some(session))
+            .await
+            .unwrap()
+            .complete()
+            .await;
     }
 }
