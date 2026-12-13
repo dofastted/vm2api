@@ -132,6 +132,95 @@ fn has_independent_poison_hits(hits: &[PoisonNodeSnapshot]) -> bool {
     false
 }
 
+/// Returns `true` when an HTTP 403 `ErrorClass::AuthError` carries account/credential-level
+/// evidence (or no specific payload signature at all), so multiple broken/banned/unauthorized
+/// credentials fail over cleanly without triggering `PoisonAbort` cooldown rollback (#3526).
+///
+/// Generic non-account 403 rejections (e.g., request-payload rejections classified as `AuthError`
+/// by HTTP 403 callers) remain eligible for multi-node `PoisonAbort` detection across `>= 2`
+/// independent healthy nodes.
+fn is_account_level_403_auth_error(failure: &FailureReport) -> bool {
+    if failure.wording_only_ban
+        || failure
+            .upstream_reason
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || failure
+            .action_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+
+    let sig = failure
+        .error_signature
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let msg = failure
+        .error_message
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if sig.is_empty() && msg.is_empty() {
+        return true;
+    }
+
+    let sig_lower = sig.to_ascii_lowercase();
+    if matches!(
+        sig_lower.as_str(),
+        "upstream_403"
+            | "upstream_403_empty"
+            | "permission_denied"
+            | "permission_error"
+            | "auth_error"
+            | "authentication_error"
+            | "unauthorized"
+            | "unauthenticated"
+    ) {
+        return true;
+    }
+
+    let hay = format!("{sig_lower} {}", msg.to_ascii_lowercase());
+    const ACCOUNT_AUTH_TOKENS: &[&str] = &[
+        "auth_error",
+        "authentication",
+        "unauthorized",
+        "unauthenticated",
+        "not authorized",
+        "invalid_api_key",
+        "invalid api key",
+        "oauth",
+        "token_revoked",
+        "token_invalidated",
+        "invalid_grant",
+        "refresh_failed",
+        "credential",
+        "reauth",
+        "account",
+        "organization",
+        "workspace",
+        "verification_required",
+        "validation_required",
+        "verify your account",
+        "location_unsupported",
+        "unsupported_region",
+        "terms of service",
+        "tos_violation",
+        "suspended",
+        "banned",
+        "ban_suspected",
+        "permanent_ban",
+        "ineligible",
+        "billing",
+        "subscription",
+        "principal_identity_drift",
+        "service has been disabled",
+    ];
+    ACCOUNT_AUTH_TOKENS.iter().any(|tok| hay.contains(tok))
+}
+
 /// Apply upstream quota response headers to a node's runtime state.
 pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
@@ -1073,12 +1162,13 @@ pub fn apply_failure(
     // 4. Poison request multi-node rollback detection (403 or 5xx on >=2 distinct healthy nodes
     //    with the exact same normalized error signature while provider was healthy in last 5 min).
     //    Exclude `Overloaded529` and account-level `AuthError` so multiple broken/banned credentials
-    //    returning identical 403 bodies fail over cleanly instead of aborting and rolling back cooldowns.
+    //    returning identical 403 bodies fail over cleanly instead of aborting and rolling back cooldowns,
+    //    while non-account 403 request rejections (mapped to `AuthError` by HTTP 403 callers) still
+    //    trigger multi-node `PoisonAbort` and rollback.
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
-        && !matches!(
-            effective_class,
-            ErrorClass::Overloaded529 | ErrorClass::AuthError
-        )
+        && effective_class != ErrorClass::Overloaded529
+        && !(effective_class == ErrorClass::AuthError
+            && (failure.http_status != 403 || is_account_level_403_auth_error(failure)))
         && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 
