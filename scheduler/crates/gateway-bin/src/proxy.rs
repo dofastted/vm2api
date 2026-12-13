@@ -455,8 +455,10 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     }
 
     // 3b. Restore-in-progress 429 guard (`src/server.mjs:2669` `backupService.isRestoring`)
+    let is_agent_sessions = is_agent_sessions_request(&method, req.uri());
     if state.restoring.load(Ordering::Acquire)
-        && (path.starts_with("/v1/")
+        && (is_agent_sessions
+            || path.starts_with("/v1/")
             || path.starts_with("/v1beta/")
             || path == "/messages"
             || path == "/chat/completions"
@@ -605,7 +607,7 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
     //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
     //     Uses WHATWG URL path normalization matching Node so dot-segments cannot bypass Rust.
-    if is_agent_sessions_request(&method, req.uri()) {
+    if is_agent_sessions {
         if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
             return handle_agent_sessions_http(&state, req, inflight).await;
         }
