@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import { isIP } from 'node:net'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { filterModelCatalogForKey, keyModelError } from '../admin/key-models.mjs'
 import { formatHealthSse, isHealthRealBypass, synthesizeProtocolResponse } from '../admin/health-probe.mjs'
@@ -66,6 +67,7 @@ import {
   sessionIdForLog,
 } from '../protocol/log-fields.mjs'
 import { createGeminiTerminalBridge } from './terminal.mjs'
+import { readGeminiNativeHealth } from './native-turn.mjs'
 import { sameOriginPost } from '../admin/crag-shop.mjs'
 import { createGeminiMaintenanceHandler } from './maintenance.mjs'
 import {
@@ -2062,7 +2064,8 @@ const BLOCKING_CHECK_ELIGIBILITIES = new Set(['verification_required', 'ineligib
 // Only a full /refresh can confirm an active tier. The host can retain an old
 // 'ok' snapshot on transient failures (checked_at advances, data_at does not).
 function confirmedGeminiEligibility(env, checkStartedAtMs) {
-  const account = env.account
+  const account = env?.account
+  if (!account || env.auth_state !== 'authorized') return null
   const checkedAt = Date.parse(account.checked_at)
   if (
     !Number.isFinite(checkStartedAtMs) ||
@@ -2090,6 +2093,133 @@ function confirmedGeminiEligibility(env, checkStartedAtMs) {
   }
   // Do not supersede a fault reported while this refresh was in flight.
   return { eligibility: 'eligible', observed_at_ms: Math.min(checkStartedAtMs, checkedAt) }
+}
+
+// A worker may have been retired while the account was quarantined. Only
+// resolve a target for the metadata-only finding returned by the scheduler;
+// ordinary successful refreshes must not start workers or send any prompts.
+const eligibilityChecks = new Set()
+
+function matchesRecoveryTarget(target, health, id, proxyId, proxyDigest) {
+  if (health.status !== 200 || health.ready !== true || health.ok === false || health.needs_recovery) return false
+  if (target.account_id == null) {
+    return (
+      target.kind === 'session' &&
+      target.message_path === '/internal/v1/messages' &&
+      !health.pool?.enabled &&
+      Number.isInteger(health.native_pid) &&
+      health.native_pid > 0
+    )
+  }
+  const pool = health.pool
+  if (
+    target.account_id !== id ||
+    target.message_path !== `/internal/v1/accounts/${id}/messages` ||
+    pool?.ready !== true ||
+    pool.enabled !== true ||
+    !Array.isArray(pool.accounts)
+  )
+    return false
+  const account = pool.accounts.find((a) => a?.account_id === id)
+  return Boolean(
+    account &&
+      (account.env_id == null || account.env_id === id) &&
+      account.enabled === true &&
+      account.ready === true &&
+      (account.proxy_id == null || account.proxy_id === proxyId) &&
+      (account.proxy_sha256 == null || account.proxy_sha256 === proxyDigest) &&
+      !account.cooldowns?.auth_permanent_error &&
+      !account.cooldowns?.validation_required &&
+      !account.cooldowns?.quarantined,
+  )
+}
+
+async function recoverGeminiEligibility(env, check, observation, runtime, slotPrefs) {
+  const { id, proxyId, proxyUrl, egressOptions, callHost, checkStartedAtMs, pool, ownerUserId } = check
+  const proof = confirmedGeminiEligibility(env, checkStartedAtMs)
+  if (!proof || !env.inference_binding || !Array.isArray(env.models)) return false
+  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image'))
+  if (!model) return false
+  const report = await observation
+  const verdict = report?.verdict
+  const fault = verdict?.findings?.find((f) => f.axis === 'credential')
+  const last = fault?.evidence?.at(-1)
+  if (
+    report?.ok !== true ||
+    report.mode !== 'enforce' ||
+    report.breaker_tripped ||
+    !verdict?.quarantined ||
+    verdict.operator_pause ||
+    verdict.credential?.action !== 'check_eligibility' ||
+    fault?.code !== 'account_ineligible' ||
+    !last ||
+    !fault.evidence.every((event) => event.source === 'kernel_health' && event.code === fault.code) ||
+    !(last.observed_at_ms < proof.observed_at_ms) ||
+    eligibilityChecks.has(id)
+  )
+    return false
+
+  const stillBound = (current) => {
+    const pref = slotPrefs?.resolved?.(id)
+    return (
+      current?.id === id &&
+      current.proxy_id === proxyId &&
+      current.inference_binding === env.inference_binding &&
+      current.account?.checked_at === env.account.checked_at &&
+      confirmedGeminiEligibility(current, checkStartedAtMs) &&
+      !current.active_slots &&
+      current.crag_license?.valid !== false &&
+      pref?.schedulable !== false &&
+      !pref?.unschedulable &&
+      proxyFor(pool, proxyId, { ownerUserId }) === proxyUrl
+    )
+  }
+  eligibilityChecks.add(id)
+  try {
+    const signal = AbortSignal.timeout(5000)
+    const proxyDigest = inventoryProxyDigest(proxyUrl)
+    const payload = {
+      id,
+      proxy_id: proxyId,
+      proxy_url: proxyUrl,
+      proxy_sha256: proxyDigest,
+      model,
+      ...(egressOptions ? { egress_options: egressOptions } : {}),
+    }
+    // /infer-target can return warming before publishing the socket. Never
+    // repeatedly start a cold worker: wait for the host to see it first.
+    let current = env
+    for (const wait of [0, 150, 400, 900]) {
+      if (wait) {
+        await delay(wait, undefined, { signal })
+        current = await callHost('get', { id }, { signal })
+      }
+      if (!stillBound(current)) return false
+      if (wait && current.runtime_ready !== true) continue
+      const target = await callHost('infer-target', payload, { signal })
+      if (!target?.direct && target?.reason === 'warming') continue
+      if (target?.direct !== true || (target.account_id != null && target.account_id !== id)) return false
+      const health = await readGeminiNativeHealth({
+        socketPath: target.socket_path,
+        internalToken: target.token,
+        signal,
+      })
+      if (!matchesRecoveryTarget(target, health, id, proxyId, proxyDigest)) return false
+      const latest = await callHost('get', { id }, { signal })
+      if (signal.aborted || latest?.runtime_ready !== true || !stillBound(latest)) return false
+      const result = await runtime.observeCredentialHealth({
+        node_key: formatNodeKey('gemini_env', id),
+        source: 'kernel_health',
+        http_status: 200,
+        ...proof,
+        raw_json: { runtime_ready: true },
+      })
+      return result?.accepted > 0
+    }
+    return false
+  } finally {
+    eligibilityChecks.delete(id)
+  }
 }
 
 function confirmedGeminiCheckBanReason(account) {
@@ -2140,9 +2270,10 @@ export function reconcileGeminiAccountCheck(
     getSchedulerRuntime = null,
     ownerUserId = null,
     manual = false,
-    checkStartedAtMs = null,
+    fullCheck = null,
   } = {},
 ) {
+  let recovery
   const healthRt = (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : schedulerRuntime) || null
   if (!envId || !refreshed || typeof refreshed !== 'object') return { changed: false }
   const account = refreshed.account && typeof refreshed.account === 'object' ? refreshed.account : null
@@ -2464,18 +2595,20 @@ export function reconcileGeminiAccountCheck(
           state: isSched ? 'authorized' : 'disabled',
         })
       } catch {}
-      void healthRt
+      const observation = healthRt
         ?.observeCredentialHealth?.({
           node_key: formatNodeKey('gemini_env', envId),
           source: 'kernel_health',
           http_status: 200,
-          ...(isSched ? confirmedGeminiEligibility(refreshed, checkStartedAtMs) : null),
         })
-        .catch(() => {})
+        .catch(() => null)
+      if (isSched && observation && fullCheck) {
+        recovery = recoverGeminiEligibility(refreshed, fullCheck, observation, healthRt, slotPrefs).catch(() => false)
+      }
     }
   }
   if (changed) geminiScheduler?.invalidateCatalogCache?.()
-  return { changed }
+  return recovery ? { changed, recovery } : { changed }
 }
 
 /**
@@ -2668,8 +2801,17 @@ export async function checkGeminiAccounts({
         ...(egressOptions ? { egress_options: egressOptions } : {}),
       })
       report.checked += 1
-      const { changed } = reconcileGeminiAccountCheck(env.id, refreshed, {
-        checkStartedAtMs,
+      const { changed, recovery } = reconcileGeminiAccountCheck(env.id, refreshed, {
+        fullCheck: {
+          id: env.id,
+          proxyId: env.proxy_id,
+          proxyUrl,
+          egressOptions,
+          callHost,
+          checkStartedAtMs,
+          pool,
+          ownerUserId,
+        },
         slotPrefs,
         geminiScheduler,
         slotRegistry,
@@ -2680,7 +2822,7 @@ export async function checkGeminiAccounts({
         ownerUserId,
         manual: false,
       })
-      if (changed) anyChanged = true
+      if ((await recovery) || changed) anyChanged = true
       const tokenRefreshed = refreshed?.token_refreshed === true
       const tokenRefreshFailed = refreshed?.token_refresh_failed === true
       if (tokenRefreshed || tokenRefreshFailed) {
@@ -6807,8 +6949,19 @@ export function createGeminiPanelHandler({
             refreshed = await callHost('get', { id })
           }
         }
-        reconcileGeminiAccountCheck(id, refreshed, {
-          checkStartedAtMs,
+        const { recovery } = reconcileGeminiAccountCheck(id, refreshed, {
+          fullCheck: hostTokenRefreshFailed
+            ? null
+            : {
+                id,
+                proxyId: environment.proxy_id,
+                proxyUrl,
+                egressOptions,
+                callHost,
+                checkStartedAtMs,
+                pool,
+                ownerUserId,
+              },
           slotPrefs,
           geminiScheduler,
           slotRegistry,
@@ -6819,6 +6972,7 @@ export function createGeminiPanelHandler({
           ownerUserId,
           manual: true,
         })
+        await recovery
         const refreshOk = isGeminiEnvCredentialHealthy(refreshed)
         if (hostTokenRefreshed || hostTokenRefreshFailed) {
           try {

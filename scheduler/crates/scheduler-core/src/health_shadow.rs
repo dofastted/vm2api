@@ -645,6 +645,10 @@ impl CredentialHealthTracker {
                     value != "eligible"
                         || (node_type == NodeType::GeminiEnv
                             && req.observed_at_ms.is_some_and(|at| at <= now_ms)
+                            // Metadata alone is not worker readiness. Older senders
+                            // without an explicit target check must leave the lock intact.
+                            && req.raw_json.as_ref().and_then(|raw| raw.get("runtime_ready"))
+                                .and_then(Value::as_bool) == Some(true)
                             && self.verdict_for(&req.node_key, now_ms).is_some_and(|v| {
                                 v.findings
                                     .iter()
@@ -1724,6 +1728,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gemini_standalone_full_telemetry_cannot_bypass_eligibility_quarantine() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let node = test_node("standalone", NodeType::GeminiEnv, Provider::Google);
+        let engine = setup_engine(
+            clock.clone(),
+            CredentialHealthPolicy::default(),
+            vec![node.clone()],
+        );
+        let telemetry = || {
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::Full,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: node.node_key.clone(),
+                    schedulable: Some(true),
+                    unschedulable_reason: Some(None),
+                    ..Default::default()
+                }],
+            });
+        };
+        let mut probe = HealthObserveRequest {
+            node_key: node.node_key.clone(),
+            source: CompactString::const_new("kernel_health"),
+            http_status: Some(403),
+            error_code: Some(CompactString::const_new("gemini_account_ineligible")),
+            ..Default::default()
+        };
+        assert_eq!(engine.observe_health(probe.clone()).accepted, 1);
+        telemetry();
+        assert!(!engine.live_snapshot().nodes[0].schedulable);
+        clock.advance_ms(1);
+        probe.http_status = Some(200);
+        probe.error_code = None;
+        probe.eligibility = Some(CompactString::const_new("eligible"));
+        probe.observed_at_ms = Some(10_001);
+        probe.raw_json = Some(serde_json::json!({"runtime_ready": true}));
+        assert_eq!(engine.observe_health(probe).accepted, 1);
+        telemetry();
+        assert!(engine.live_snapshot().nodes[0].schedulable);
+    }
+
+    #[tokio::test]
     async fn gemini_metadata_recheck_releases_only_the_matching_lock_after_hydration() {
         let clock = Arc::new(ManualClock::new(10_000));
         let node = test_node("recheck", NodeType::GeminiEnv, Provider::Google);
@@ -1775,12 +1820,21 @@ mod tests {
             telemetry(true);
             assert!(!runtime.live_snapshot().nodes[0].schedulable);
             ok.eligibility = Some(CompactString::const_new("eligible"));
+            ok.raw_json = Some(serde_json::json!({"runtime_ready": true}));
             assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
             ok.observed_at_ms = Some(310_001);
             assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
             ok.observed_at_ms = Some(10_000);
             assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
             ok.observed_at_ms = Some(310_000);
+            // A fresh tier alone must not release a cold node, even across a restart.
+            ok.raw_json = None;
+            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
+            ok.raw_json = Some(serde_json::json!({"runtime_ready": false}));
+            assert_eq!(runtime.observe_health(ok.clone()).accepted, 0);
+            telemetry(true);
+            assert!(!runtime.live_snapshot().nodes[0].schedulable);
+            ok.raw_json = Some(serde_json::json!({"runtime_ready": true}));
             assert_eq!(runtime.observe_health(ok.clone()).accepted, 1);
             assert_eq!(runtime.observe_health(ok).accepted, 0);
             let delta = runtime.drain_persistence(DrainRequest::default()).unwrap();

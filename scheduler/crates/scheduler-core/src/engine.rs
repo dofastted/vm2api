@@ -2163,8 +2163,14 @@ impl SchedulerEngine {
             let health_mode = node_type
                 .map(|nt| snap.raw.credential_health.mode_for_node_type(nt))
                 .unwrap_or(CredentialHealthMode::Off);
+            // The standalone Node client sends unscoped batches (Full). A clean
+            // account snapshot is not proof that a quarantined Gemini worker
+            // is ready. Keep explicit DataPlane updates and other providers as-is.
+            let gemini_full = source == TelemetrySource::Full
+                && node_type == Some(NodeType::GeminiEnv)
+                && health_mode == CredentialHealthMode::Enforce;
             let allow_enable = if health_mode != CredentialHealthMode::Off
-                && source == TelemetrySource::ControlPlane
+                && (source == TelemetrySource::ControlPlane || gemini_full)
                 && upd.schedulable == Some(true)
             {
                 self.health_tracker
