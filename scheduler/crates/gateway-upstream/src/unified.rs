@@ -12134,9 +12134,19 @@ impl FailoverRunner {
                 // under `Zero`/`Custom`), and `serialize_crag_body_once_with_rolling_compat` appends
                 // CRAG `6.0.7` rolling-compat `crag_*` tail fields directly onto the byte buffer so
                 // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`false`).
+                // Only the CRAG print worker reads those tail fields. A `wrap` (cli-node) slot
+                // forwards unknown top-level fields verbatim and Anthropic answers 400
+                // `crag_persona_preset: Extra inputs are not permitted`; it renders its own
+                // system prompt from `kernel.json system_layout`, so the spec rides the UDS
+                // envelope (`prompt_spec`) only. Same split as `gateCragBody()` on the Node hop.
+                let crag_body_spec = if vm.is_crag_dataplane() {
+                    clean_prompt_spec.as_ref()
+                } else {
+                    None
+                };
                 let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
                     &outbound.payload,
-                    clean_prompt_spec.as_ref(),
+                    crag_body_spec,
                 )?;
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::from_slice::<Value>(&body_bytes).ok(),

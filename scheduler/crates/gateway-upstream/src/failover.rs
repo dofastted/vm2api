@@ -2655,9 +2655,21 @@ impl FailoverRunner {
                     now_sec: Some((self.engine.now_ms() / 1000) as i64),
                 };
 
+                // Only the CRAG print worker reads `crag_persona_preset` / `crag_prompt_spec`
+                // / `crag_env` out of the body. A `wrap` (cli-node) slot forwards unknown
+                // top-level fields verbatim and Anthropic rejects the request with
+                // `crag_persona_preset: Extra inputs are not permitted`; it renders its own
+                // system prompt from `kernel.json system_layout`, so the spec rides the
+                // envelope only. Same split as `gateCragBody()` on the Node hop.
+                let attach_crag_prompt_spec = vm.is_crag_dataplane();
                 match self
                     .crag_client
-                    .dispatch_messages_with_prompt_spec(&vm, &crag_req, Some(&prompt_spec), true)
+                    .dispatch_messages_with_prompt_spec(
+                        &vm,
+                        &crag_req,
+                        Some(&prompt_spec),
+                        attach_crag_prompt_spec,
+                    )
                     .await
                 {
                     Ok(mut resp) => {

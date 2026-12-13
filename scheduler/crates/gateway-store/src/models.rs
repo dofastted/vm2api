@@ -837,6 +837,29 @@ impl VmRuntimeRecord {
         };
         sanitize_exit_id(self.proxy_id.as_deref(), url)
     }
+
+    /// True when the slot runs the CRAG print worker, the only dataplane that accepts
+    /// the `crag_persona_preset` / `crag_prompt_spec` / `crag_env` body fields.
+    ///
+    /// `wrap` (= `cli-node` / `native-messages`) renders its own system prompt from
+    /// `kernel.json system_layout`; Anthropic answers
+    /// `crag_persona_preset: Extra inputs are not permitted` when those fields reach it
+    /// through a wrap slot. Mirrors `normalizeKernelDataplane()` in
+    /// `src/lib/vm/slot-engine.mjs`: an empty value inherits the `crag` default.
+    pub fn is_crag_dataplane(&self) -> bool {
+        let plane = self.dataplane.trim().to_ascii_lowercase().replace('_', "-");
+        matches!(
+            plane.as_str(),
+            "" | "inherit"
+                | "global"
+                | "default"
+                | "auto"
+                | "crag"
+                | "official-cli"
+                | "official-cc"
+                | "claude-code"
+        )
+    }
 }
 
 impl ApiEndpointRecord {
@@ -1434,6 +1457,32 @@ mod tests {
                 "API-only key is not authorized for CRAG agent sessions"
             ))
         );
+    }
+
+    #[test]
+    fn is_crag_dataplane_only_accepts_the_crag_print_worker() {
+        let with_plane = |plane: &str| VmRuntimeRecord {
+            dataplane: CompactString::from(plane),
+            ..Default::default()
+        };
+        for plane in ["crag", "CRAG", "official-cli", "official_cc", "claude-code"] {
+            assert!(with_plane(plane).is_crag_dataplane(), "{plane}");
+        }
+        // Empty / inherit keeps the historical `crag` default of `runtime_view`.
+        for plane in ["", "inherit", "global", "default", "auto"] {
+            assert!(with_plane(plane).is_crag_dataplane(), "{plane}");
+        }
+        // wrap (cli-node) renders its own system prompt and rejects crag body fields.
+        for plane in [
+            "wrap",
+            "cli-node",
+            "native-messages",
+            "cc",
+            "http",
+            "http_mock",
+        ] {
+            assert!(!with_plane(plane).is_crag_dataplane(), "{plane}");
+        }
     }
 
     #[test]
