@@ -897,6 +897,45 @@ describe('VM list summary and toggles', () => {
   })
 })
 
+describe('Codex rack concurrency', () => {
+  function rack(size: 's' | 'm' | 'l', fields: Partial<Vm>) {
+    const vm: Vm = {
+      id: 'vm-c1',
+      platform: 'openai',
+      has_token: true,
+      seats_max: null,
+      seats_used: null,
+      session_active: 3,
+      session_max: 8,
+      ...fields,
+    }
+    return renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRack vms={[vm]} filter='all' size={size} />
+      </QueryClientProvider>
+    )
+  }
+
+  it.each(['s', 'm', 'l'] as const)(
+    'shows in-flight requests rather than retained sessions on %s cards',
+    (size) => {
+      const html = rack(size, { inflight: 1, max_concurrency: 4 })
+      expect(html).toContain('在途请求 1/4')
+      expect(html).toContain('>1</b>/4')
+      expect(html).toContain('width:25%')
+    }
+  )
+
+  it('distinguishes idle from missing readings and caps the bar, not the count', () => {
+    expect(rack('s', { inflight: 0, max_concurrency: 1 })).toContain('>0</b>/1')
+    expect(rack('s', { max_concurrency: 4 })).toContain('—/4')
+    expect(rack('s', { inflight: 2 })).not.toContain('在途请求 2/')
+    const busy = rack('s', { inflight: 3, max_concurrency: 2 })
+    expect(busy).toContain('>3</b>/2')
+    expect(busy).not.toContain('width:150%')
+  })
+})
+
 describe('Gemini VM page full UI alignment', () => {
   it('renders Gemini OAuth quota windows, health, seats, cost ledger, pulse, row detail, and sorting', () => {
     const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
