@@ -214,15 +214,75 @@ impl PendingKeyInvalidationSet {
     }
 }
 
+struct BoundedKeyWriteSeq {
+    max_items: usize,
+    next_seq: u64,
+    evicted_watermark: u64,
+    entries: HashMap<String, u64>,
+    order: VecDeque<(String, u64)>,
+}
+
+impl BoundedKeyWriteSeq {
+    fn new(max_items: usize) -> Self {
+        Self {
+            max_items: max_items.max(64),
+            next_seq: 0,
+            evicted_watermark: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn record(&mut self, key: &str) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(key.to_string(), seq);
+        self.order.push_back((key.to_string(), seq));
+        while self.entries.len() > self.max_items {
+            let Some((old_k, old_s)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&old_k).copied() == Some(old_s) {
+                self.entries.remove(&old_k);
+                self.evicted_watermark = self.evicted_watermark.max(old_s);
+            }
+        }
+        if self.order.len() > self.max_items.saturating_mul(2) {
+            let entries = &self.entries;
+            self.order
+                .retain(|(k, s)| entries.get(k).copied() == Some(*s));
+        }
+        seq
+    }
+
+    fn snapshot(&self, key: &str) -> (u64, u64) {
+        (self.next_seq, self.entries.get(key).copied().unwrap_or(0))
+    }
+
+    fn is_unchanged(&self, key: &str, snap_global: u64, snap_key: u64) -> bool {
+        let cur = self.entries.get(key).copied().unwrap_or(0);
+        if snap_key != 0 {
+            cur == snap_key
+        } else {
+            cur == 0 && self.evicted_watermark <= snap_global
+        }
+    }
+}
+
 struct ActiveSetOwnerGuard<'a> {
     owners: &'a DashMap<String, u64>,
+    key_write_seq: &'a Mutex<BoundedKeyWriteSeq>,
     key: String,
     seq: u64,
 }
 
 impl Drop for ActiveSetOwnerGuard<'_> {
     fn drop(&mut self) {
-        self.owners.remove_if(&self.key, |_, v| *v == self.seq);
+        let is_owner = self.owners.get(&self.key).is_some_and(|v| *v == self.seq);
+        if is_owner {
+            self.key_write_seq.lock().record(&self.key);
+            self.owners.remove_if(&self.key, |_, v| *v == self.seq);
+        }
     }
 }
 
@@ -617,6 +677,7 @@ pub struct GatewayCache {
     l1_invalidation_gate: Arc<RwLock<()>>,
     l1_write_seq: AtomicU64,
     active_set_owners: DashMap<String, u64>,
+    l1_key_write_seq: Mutex<BoundedKeyWriteSeq>,
     pending_key_invalidations: Mutex<PendingKeyInvalidationSet>,
     global_bypass_seq: AtomicU64,
     #[cfg(test)]
@@ -675,6 +736,7 @@ impl GatewayCache {
             l1_invalidation_gate: Arc::new(RwLock::new(())),
             l1_write_seq: AtomicU64::new(0),
             active_set_owners: DashMap::new(),
+            l1_key_write_seq: Mutex::new(BoundedKeyWriteSeq::new(config.l1_max_items.max(64))),
             pending_key_invalidations: Mutex::new(PendingKeyInvalidationSet::new(
                 MAX_PENDING_KEY_INVALIDATIONS,
             )),
@@ -1926,6 +1988,11 @@ impl GatewayCache {
         before_lookup: F,
     ) -> Option<Arc<String>> {
         let _g = self.l1_invalidation_gate.read();
+        self.get_l1_raw_locked(key, before_lookup)
+    }
+
+    /// Caller must hold `l1_invalidation_gate` read or write guard.
+    fn get_l1_raw_locked<F: FnOnce()>(&self, key: &str, before_lookup: F) -> Option<Arc<String>> {
         if self.is_key_l2_skipped(key) || self.pending_key_invalidations.lock().contains(key) {
             return None;
         }
@@ -1944,6 +2011,19 @@ impl GatewayCache {
             return Some(Arc::clone(&entry.payload));
         }
         None
+    }
+
+    fn get_l1_or_snapshot_write_seq<T: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<T, (u64, u64)> {
+        let _g = self.l1_invalidation_gate.read();
+        if let Some(raw) = self.get_l1_raw_locked(key, || {}) {
+            if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
+                return Ok(parsed);
+            }
+        }
+        Err(self.l1_key_write_seq.lock().snapshot(key))
     }
 
     pub fn get_l1<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
@@ -1979,6 +2059,7 @@ impl GatewayCache {
         } else {
             self.active_set_owners.remove(&key);
         }
+        self.l1_key_write_seq.lock().record(&key);
         self.l1.insert(
             key,
             L1Entry {
@@ -1994,6 +2075,7 @@ impl GatewayCache {
         self.l1.remove_if(key, |_, cur| cur.write_seq == owner_seq);
         self.active_set_owners
             .remove_if(key, |_, v| *v == owner_seq);
+        self.l1_key_write_seq.lock().record(key);
     }
 
     pub fn set_l1_raw(&self, key: impl Into<String>, payload: String, ttl: Duration) {
@@ -2010,6 +2092,7 @@ impl GatewayCache {
     pub fn delete_l1(&self, key: &str) -> bool {
         let _g = self.l1_invalidation_gate.write();
         self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+        self.l1_key_write_seq.lock().record(key);
         self.l1.remove(key).is_some()
     }
 
@@ -2135,9 +2218,10 @@ impl GatewayCache {
         if self.is_key_l2_skipped(key) {
             return None;
         }
-        if let Some(val) = self.get_l1::<T>(key) {
-            return Some(val);
-        }
+        let write_seq_snap = match self.get_l1_or_snapshot_write_seq::<T>(key) {
+            Ok(val) => return Some(val),
+            Err(snap) => snap,
+        };
         let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         if !self.flush_pending_prefix_bumps(&prefixes).await {
             return None;
@@ -2187,8 +2271,16 @@ impl GatewayCache {
                 {
                     return None;
                 }
-                if let Some(backfill_ttl) = Self::resolve_l1_backfill_ttl(pttl, max_l1_ttl) {
-                    self.set_l1_raw_locked(key.to_string(), raw, backfill_ttl, None);
+                let can_backfill = !self.active_set_owners.contains_key(key)
+                    && self.l1_key_write_seq.lock().is_unchanged(
+                        key,
+                        write_seq_snap.0,
+                        write_seq_snap.1,
+                    );
+                if can_backfill {
+                    if let Some(backfill_ttl) = Self::resolve_l1_backfill_ttl(pttl, max_l1_ttl) {
+                        self.set_l1_raw_locked(key.to_string(), raw, backfill_ttl, None);
+                    }
                 }
                 Some(parsed)
             }
@@ -2318,6 +2410,7 @@ impl GatewayCache {
         let my_seq = self.next_l1_write_seq();
         let _owner_guard = ActiveSetOwnerGuard {
             owners: &self.active_set_owners,
+            key_write_seq: &self.l1_key_write_seq,
             key: key.to_string(),
             seq: my_seq,
         };
@@ -2458,6 +2551,8 @@ impl GatewayCache {
                         .is_some_and(|v| *v == my_seq)
                 {
                     self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
+                } else {
+                    self.l1_key_write_seq.lock().record(key);
                 }
                 true
             }
@@ -3756,6 +3851,34 @@ mod tests {
         );
         assert!(cache.invalidate_key_checked("apikey:auth:h1", &[]).await);
         assert!(cache.get_l1::<String>("apikey:auth:h1").is_none());
+    }
+
+    #[test]
+    fn bounded_key_write_seq_tracks_overflow_and_compacts_hot_keys() {
+        let mut tracker = BoundedKeyWriteSeq::new(64);
+        let snap_absent = tracker.snapshot("dash:absent");
+        assert!(tracker.is_unchanged("dash:absent", snap_absent.0, snap_absent.1));
+
+        // Repeated writes to one hot key must compact tombstones and stay bounded.
+        for _ in 0..500 {
+            tracker.record("dash:hot");
+        }
+        assert!(tracker.entries.len() <= 64);
+        assert!(tracker.order.len() <= 128);
+        assert!(tracker.is_unchanged("dash:absent", snap_absent.0, snap_absent.1));
+
+        // Recording a write to `dash:absent` and overflowing >64 distinct keys updates evicted_watermark.
+        let snap_before = tracker.snapshot("dash:target");
+        tracker.record("dash:target");
+        assert!(!tracker.is_unchanged("dash:target", snap_before.0, snap_before.1));
+        for i in 0..80 {
+            tracker.record(&format!("dash:evict:{i}"));
+        }
+        assert!(tracker.entries.len() <= 64);
+        assert!(
+            !tracker.is_unchanged("dash:target", snap_before.0, snap_before.1),
+            "evicted write must still fail closed via evicted_watermark"
+        );
     }
 
     #[tokio::test]
@@ -5841,5 +5964,219 @@ mod tests {
             GatewayCache::resolve_l1_backfill_ttl(999_999, max_cap),
             Some(max_cap)
         );
+
+        // Case 15 (Round-26): Delayed L2 read must never overwrite a newer L1 write (`set_checked`, `set_l1`, or active inflight set).
+        let r26_cache = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                redis_url: Some(redis_url.clone()),
+                key_prefix: format!("vm2test:r26backfill:{}:", uuid::Uuid::new_v4().simple()),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+
+        // 15a. Delayed L2 read ("old") completes after concurrent `set_checked("new")`.
+        let k_set = "dash:r26_get_vs_set";
+        assert!(
+            r26_cache
+                .set_checked(
+                    k_set,
+                    &"old".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        r26_cache.delete_l1(k_set);
+        let c_set_ref = Arc::clone(&r26_cache);
+        let overlapping = r26_cache
+            .get_with_hooks::<String, _, _, _, _>(
+                k_set,
+                &["dash:"],
+                Duration::from_secs(30),
+                || async {},
+                |_| async move {
+                    assert!(
+                        c_set_ref
+                            .set_checked(
+                                k_set,
+                                &"new".to_string(),
+                                Duration::from_secs(30),
+                                Duration::from_secs(30),
+                                &["dash:"],
+                            )
+                            .await
+                    );
+                },
+            )
+            .await;
+        assert_eq!(overlapping.as_deref(), Some("old"));
+        assert_eq!(
+            r26_cache.get_l1::<String>(k_set).as_deref(),
+            Some("new"),
+            "delayed L2 read must not overwrite newer set_checked L1 value"
+        );
+        assert_eq!(
+            r26_cache
+                .get::<String>(k_set, &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("new")
+        );
+
+        // 15b. Delayed L2 read ("old_l1") completes after concurrent `set_l1("new_l1")`.
+        let k_l1 = "dash:r26_get_vs_setl1";
+        assert!(
+            r26_cache
+                .set_checked(
+                    k_l1,
+                    &"old_l1".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        r26_cache.delete_l1(k_l1);
+        let c_l1_ref = Arc::clone(&r26_cache);
+        let overlapping_l1 = r26_cache
+            .get_with_hooks::<String, _, _, _, _>(
+                k_l1,
+                &["dash:"],
+                Duration::from_secs(30),
+                || async {},
+                |_| async move {
+                    c_l1_ref.set_l1(k_l1, &"new_l1".to_string(), Duration::from_secs(30));
+                },
+            )
+            .await;
+        assert_eq!(overlapping_l1.as_deref(), Some("old_l1"));
+        assert_eq!(
+            r26_cache.get_l1::<String>(k_l1).as_deref(),
+            Some("new_l1"),
+            "delayed L2 read must not overwrite newer set_l1 value"
+        );
+        assert_eq!(
+            r26_cache
+                .get::<String>(k_l1, &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("new_l1")
+        );
+
+        // 15c. Delayed L2 read pauses before backfill while an in-flight `set_checked` holds `active_set_owners`
+        // (even after mid-flight L1 removal); L2 read must skip backfill and leave L1 clean for the newer write.
+        let k_inflight = "dash:r26_get_vs_inflight_set";
+        assert!(
+            r26_cache
+                .set_checked(
+                    k_inflight,
+                    &"old_inflight".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        r26_cache.delete_l1(k_inflight);
+        let l2_read_done = Arc::new(tokio::sync::Notify::new());
+        let set_paused = Arc::new(tokio::sync::Notify::new());
+        let get_done = Arc::new(tokio::sync::Notify::new());
+
+        let get_task = {
+            let cache = Arc::clone(&r26_cache);
+            let l2_read_done = Arc::clone(&l2_read_done);
+            let set_paused = Arc::clone(&set_paused);
+            let get_done = Arc::clone(&get_done);
+            tokio::spawn(async move {
+                let res = cache
+                    .get_with_hooks::<String, _, _, _, _>(
+                        k_inflight,
+                        &["dash:"],
+                        Duration::from_secs(30),
+                        || async {},
+                        |_| {
+                            let l2_read_done = Arc::clone(&l2_read_done);
+                            let set_paused = Arc::clone(&set_paused);
+                            let get_done = Arc::clone(&get_done);
+                            async move {
+                                l2_read_done.notify_one();
+                                set_paused.notified().await;
+                                // Wait slightly after signaling in another closure? Instead, yield after return:
+                                // `set_paused` wakes after active_set_owners is installed & L1 evicted;
+                                // `get_with_hooks` runs backfill synchronously right after this future resolves.
+                                drop(get_done);
+                            }
+                        },
+                    )
+                    .await;
+                res
+            })
+        };
+        let set_task = {
+            let cache = Arc::clone(&r26_cache);
+            let l2_read_done = Arc::clone(&l2_read_done);
+            let set_paused = Arc::clone(&set_paused);
+            tokio::spawn(async move {
+                l2_read_done.notified().await;
+                let inner_cache = Arc::clone(&cache);
+                cache
+                    .set_checked_with_all_hooks(
+                        k_inflight,
+                        &"new_inflight".to_string(),
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                        &["dash:"],
+                        || async {},
+                        || async move {
+                            // Remove L1 mid-flight to test active_set_owners + write_seq fence cleanly.
+                            inner_cache.l1.remove(k_inflight);
+                            set_paused.notify_one();
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        },
+                        || async {},
+                    )
+                    .await
+            })
+        };
+        let (get_res, set_ok) = tokio::join!(get_task, set_task);
+        assert_eq!(get_res.unwrap().as_deref(), Some("old_inflight"));
+        assert!(set_ok.unwrap());
+        assert_ne!(
+            r26_cache.get_l1::<String>(k_inflight).as_deref(),
+            Some("old_inflight"),
+            "delayed L2 read must never backfill stale old_inflight over in-flight set"
+        );
+        assert_eq!(
+            r26_cache
+                .get::<String>(k_inflight, &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("new_inflight")
+        );
+
+        // 15d. Uncontested control: normal L2 get still backfills L1 cleanly.
+        let k_ctrl = "dash:r26_uncontested";
+        assert!(
+            r26_cache
+                .set_checked(
+                    k_ctrl,
+                    &"ctrl".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        r26_cache.delete_l1(k_ctrl);
+        assert_eq!(
+            r26_cache
+                .get::<String>(k_ctrl, &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("ctrl")
+        );
+        assert_eq!(r26_cache.get_l1::<String>(k_ctrl).as_deref(), Some("ctrl"));
     }
 }

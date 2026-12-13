@@ -26,6 +26,7 @@ const DEFAULT_CIRCUIT_COOLDOWNS_MS = [5_000, 10_000, 30_000]
 export const ALL_CACHE_PREFIXES = ['apikey:', 'billing:', 'sched:', 'dash:', 'entity:', 'risk:', 'live:', 'quota:']
 const RECONNECT_INVALIDATE_PREFIXES = ALL_CACHE_PREFIXES
 const MAX_PENDING_KEY_INVALIDATIONS = 256
+const MAX_L1_KEY_WRITE_SEQ_ENTRIES = 8192
 const BARE_KEY_EPOCH_PREFIX = '__bare__'
 const LUA_GUARD_ABORTED = Symbol('lua_guard_aborted')
 
@@ -375,6 +376,10 @@ export class MultiTierCacheClient {
     this._l2SkipAllUntil = 0
     this._l1WriteSeq = 0
     this._activeSetOwners = new Map() // key -> writeSeq of active unguarded set()
+    this._l1KeyWriteSeq = new Map() // key -> seq (LRU order)
+    this._l1KeyWriteSeqNext = 0
+    this._l1KeyWriteSeqEvictedWatermark = 0
+    this._maxL1KeyWriteSeqEntries = Math.max(64, Number(this.cacheConfig.l1MaxItems) || MAX_L1_KEY_WRITE_SEQ_ENTRIES)
     this._pendingKeyInvalidations = new Map() // key -> { seq, extraPrefixes }
     this._pendingKeyInvSeq = 0
     this._globalBypassSeq = 0
@@ -1565,13 +1570,61 @@ export class MultiTierCacheClient {
     return this._isKeyL2Skipped(key) || this._hasPendingInvalidationFor(key, this._effectiveKeyPrefixes(key))
   }
 
+  _recordL1KeyWrite(key) {
+    this._l1KeyWriteSeqNext += 1
+    const seq = this._l1KeyWriteSeqNext
+    if (this._l1KeyWriteSeq.has(key)) {
+      this._l1KeyWriteSeq.delete(key)
+    }
+    this._l1KeyWriteSeq.set(key, seq)
+    while (this._l1KeyWriteSeq.size > this._maxL1KeyWriteSeqEntries) {
+      const oldest = this._l1KeyWriteSeq.entries().next().value
+      if (!oldest) break
+      const [oldKey, oldSeq] = oldest
+      this._l1KeyWriteSeq.delete(oldKey)
+      if (oldSeq > this._l1KeyWriteSeqEvictedWatermark) {
+        this._l1KeyWriteSeqEvictedWatermark = oldSeq
+      }
+    }
+    return seq
+  }
+
+  _snapshotL1KeyWrite(key) {
+    return {
+      globalSeq: this._l1KeyWriteSeqNext,
+      keySeq: this._l1KeyWriteSeq.get(key) || 0,
+    }
+  }
+
+  _isL1KeyWriteUnchanged(key, snap) {
+    if (!snap) return true
+    const cur = this._l1KeyWriteSeq.get(key) || 0
+    if (snap.keySeq !== 0) {
+      return cur === snap.keySeq
+    }
+    return cur === 0 && this._l1KeyWriteSeqEvictedWatermark <= snap.globalSeq
+  }
+
+  _removeOwnedL1(key, ownerSeq) {
+    const removed = this.l1.deleteIfOwned(key, ownerSeq)
+    if (this._activeSetOwners.get(key) === ownerSeq) {
+      this._recordL1KeyWrite(key)
+      this._activeSetOwners.delete(key)
+    } else if (removed) {
+      this._recordL1KeyWrite(key)
+    }
+    return removed
+  }
+
   _setL1Owned(key, value, ttlMs, ownerSeq = null) {
     if (ownerSeq != null) {
       this._activeSetOwners.set(key, ownerSeq)
+      this._recordL1KeyWrite(key)
       this.l1.set(key, value, ttlMs, Date.now(), ownerSeq)
     } else {
       this._activeSetOwners.delete(key)
       this._l1WriteSeq += 1
+      this._recordL1KeyWrite(key)
       this.l1.set(key, value, ttlMs, Date.now(), this._l1WriteSeq)
     }
   }
@@ -1614,6 +1667,7 @@ export class MultiTierCacheClient {
       const l1Res = this.l1.get(key)
       if (l1Res.hit) return { hit: true, value: l1Res.value, tier: 'l1' }
     }
+    const writeSeqSnap = this._snapshotL1KeyWrite(key)
 
     if (useL2 && this.hasRedis) {
       const keyPrefixes = this._effectiveKeyPrefixes(key, prefixes)
@@ -1660,10 +1714,12 @@ export class MultiTierCacheClient {
           }
           this.l2Hits += 1
           const cap = Math.max(500, Number(maxL1TtlMs) || Math.min(this.cacheConfig.defaultTtlMs, 30_000))
-          if (pttl != null && pttl > 0) {
-            this._setL1Owned(key, parsed, Math.min(pttl, cap))
-          } else if (pttl === -1) {
-            this._setL1Owned(key, parsed, cap)
+          if (!this._activeSetOwners.has(key) && this._isL1KeyWriteUnchanged(key, writeSeqSnap)) {
+            if (pttl != null && pttl > 0) {
+              this._setL1Owned(key, parsed, Math.min(pttl, cap))
+            } else if (pttl === -1) {
+              this._setL1Owned(key, parsed, cap)
+            }
           }
           return { hit: true, value: parsed, tier: 'l2', pttlMs: pttl != null && pttl > 0 ? pttl : null }
         }
@@ -1719,7 +1775,7 @@ export class MultiTierCacheClient {
               this._isKeyL2Skipped(key) ||
               this._hasPendingInvalidationFor(key, keyPrefixes)
             ) {
-              this.l1.deleteIfOwned(key, mySeq)
+              this._removeOwnedL1(key, mySeq)
             }
             return false
           }
@@ -1732,11 +1788,11 @@ export class MultiTierCacheClient {
             this._isKeyL2Skipped(key) ||
             this._hasPendingInvalidationFor(key, keyPrefixes)
           ) {
-            this.l1.deleteIfOwned(key, mySeq)
+            this._removeOwnedL1(key, mySeq)
             return false
           }
           if (typeof this.redis.eval !== 'function') {
-            this.l1.deleteIfOwned(key, mySeq)
+            this._removeOwnedL1(key, mySeq)
             return false
           }
           const ver = await this._readKeyVersionRaw(key, prefixes)
@@ -1746,7 +1802,7 @@ export class MultiTierCacheClient {
               this._isKeyL2Skipped(key) ||
               this._hasPendingInvalidationFor(key, keyPrefixes)
             ) {
-              this.l1.deleteIfOwned(key, mySeq)
+              this._removeOwnedL1(key, mySeq)
             }
             return false
           }
@@ -1755,7 +1811,7 @@ export class MultiTierCacheClient {
             this._isKeyL2Skipped(key) ||
             this._hasPendingInvalidationFor(key, keyPrefixes)
           ) {
-            this.l1.deleteIfOwned(key, mySeq)
+            this._removeOwnedL1(key, mySeq)
             return false
           }
           const res = await this.redis.eval(
@@ -1769,7 +1825,7 @@ export class MultiTierCacheClient {
           )
           this._recordRedisSuccess()
           if (Number(res) !== 1) {
-            this.l1.deleteIfOwned(key, mySeq)
+            this._removeOwnedL1(key, mySeq)
             return false
           }
           if (
@@ -1777,11 +1833,13 @@ export class MultiTierCacheClient {
             this._isKeyL2Skipped(key) ||
             this._hasPendingInvalidationFor(key, keyPrefixes)
           ) {
-            this.l1.deleteIfOwned(key, mySeq)
+            this._removeOwnedL1(key, mySeq)
             return false
           }
           if (totalBumps > 0 && this._activeSetOwners.get(key) === mySeq) {
             this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
+          } else {
+            this._recordL1KeyWrite(key)
           }
           return true
         }
@@ -1791,7 +1849,7 @@ export class MultiTierCacheClient {
             this._isKeyL2Skipped(key) ||
             this._hasPendingInvalidationFor(key, keyPrefixes)
           ) {
-            this.l1.deleteIfOwned(key, mySeq)
+            this._removeOwnedL1(key, mySeq)
             return false
           }
         }
@@ -1803,11 +1861,12 @@ export class MultiTierCacheClient {
           this._isKeyL2Skipped(key) ||
           this._hasPendingInvalidationFor(key, keyPrefixes)
         ) {
-          this.l1.deleteIfOwned(key, mySeq)
+          this._removeOwnedL1(key, mySeq)
         }
         return false
       } finally {
         if (this._activeSetOwners.get(key) === mySeq) {
+          this._recordL1KeyWrite(key)
           this._activeSetOwners.delete(key)
         }
       }
@@ -1969,6 +2028,7 @@ export class MultiTierCacheClient {
         if (!validEnvelope) {
           // Corrupted or non-SWR envelope: actively evict and fall through to loader
           this.l1.delete(key)
+          this._recordL1KeyWrite(key)
           if (useL2 && this.hasRedis) {
             this.resolveRedisKey(key, prefixes)
               .then((rKey) => this.redis.del(rKey))
@@ -2732,6 +2792,9 @@ export class MultiTierCacheClient {
     this._l2SkipKeysUntil.clear()
     this._l2SkipAllUntil = 0
     this._activeSetOwners.clear()
+    this._l1KeyWriteSeqNext += 1
+    this._l1KeyWriteSeqEvictedWatermark = this._l1KeyWriteSeqNext
+    this._l1KeyWriteSeq.clear()
     this._pendingKeyInvalidations.clear()
     this._pendingKeyInvSeq = 0
     this._globalBypassSeq = 0

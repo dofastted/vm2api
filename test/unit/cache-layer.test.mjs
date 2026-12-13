@@ -3916,6 +3916,169 @@ return g
           assert.deepEqual(persistHit.value, { v: 'persist_ok' })
           assert.equal(persistHit.pttlMs, null)
           assert.equal(clientC.getL1(persistPttlKey).hit, true, 'explicit PERSIST (pttl === -1) must backfill L1')
+
+          // 15) Round-26: Delayed L2 read must never overwrite a newer L1 write (`set`, `setL1`, or bounded write-seq eviction)
+          const origMulti11iR26 = sharedRedis.multi.bind(sharedRedis)
+          try {
+            // 15a. Delayed L2 `MULTI GET+PTTL` ("old") vs concurrent `set("new")`
+            const r26SetKey = 'dash:r26_delayed_l2_vs_set'
+            await clientA.set(r26SetKey, 'old', { prefixes: ['dash:'], ttlMs: 30_000 })
+            clientC.l1.delete(r26SetKey)
+            let releasePausedGet = null
+            const pausedGetArrived = new Promise((resolve) => {
+              sharedRedis.multi = () => ({
+                get(k) {
+                  this._k = k
+                  return this
+                },
+                pttl() {
+                  return this
+                },
+                async exec() {
+                  const snapshotVal = sharedRedis.store.get(this._k)?.value ?? null
+                  sharedRedis.multi = origMulti11iR26
+                  await new Promise((r) => {
+                    releasePausedGet = r
+                    resolve()
+                  })
+                  return [
+                    [null, snapshotVal],
+                    [null, 30_000],
+                  ]
+                },
+              })
+            })
+            const overlappingGetPromise = clientC.get(r26SetKey, { prefixes: ['dash:'] })
+            await pausedGetArrived
+            await clientC.set(r26SetKey, 'new', { prefixes: ['dash:'], ttlMs: 30_000 })
+            releasePausedGet()
+            const overlappingRes = await overlappingGetPromise
+            assert.equal(overlappingRes.hit, true)
+            assert.equal(overlappingRes.value, 'old')
+            assert.equal(overlappingRes.tier, 'l2')
+            const afterSetRes = await clientC.get(r26SetKey, { prefixes: ['dash:'] })
+            assert.deepEqual(afterSetRes, { hit: true, value: 'new', tier: 'l1' })
+
+            // 15b. Delayed L2 `MULTI GET+PTTL` ("old_l1") vs concurrent `setL1("new_l1")`
+            const r26SetL1Key = 'dash:r26_delayed_l2_vs_setl1'
+            await clientA.set(r26SetL1Key, 'old_l1', { prefixes: ['dash:'], ttlMs: 30_000 })
+            clientC.l1.delete(r26SetL1Key)
+            let releasePausedL1Get = null
+            const pausedL1GetArrived = new Promise((resolve) => {
+              sharedRedis.multi = () => ({
+                get(k) {
+                  this._k = k
+                  return this
+                },
+                pttl() {
+                  return this
+                },
+                async exec() {
+                  const snapshotVal = sharedRedis.store.get(this._k)?.value ?? null
+                  sharedRedis.multi = origMulti11iR26
+                  await new Promise((r) => {
+                    releasePausedL1Get = r
+                    resolve()
+                  })
+                  return [
+                    [null, snapshotVal],
+                    [null, 30_000],
+                  ]
+                },
+              })
+            })
+            const overlappingL1Promise = clientC.get(r26SetL1Key, { prefixes: ['dash:'] })
+            await pausedL1GetArrived
+            clientC.setL1(r26SetL1Key, 'new_l1', 30_000)
+            releasePausedL1Get()
+            const overlappingL1Res = await overlappingL1Promise
+            assert.equal(overlappingL1Res.hit, true)
+            assert.equal(overlappingL1Res.value, 'old_l1')
+            const afterSetL1Res = await clientC.get(r26SetL1Key, { prefixes: ['dash:'] })
+            assert.deepEqual(afterSetL1Res, { hit: true, value: 'new_l1', tier: 'l1' })
+
+            // 15c. Bounded `_l1KeyWriteSeq` eviction watermark still blocks stale L2 backfill + uncontested control
+            const boundedClient = new MultiTierCacheClient({
+              enablePubSub: false,
+              cacheConfig: { ...clientA.cacheConfig, l1MaxItems: 64 },
+            })
+            try {
+              const targetKey = 'dash:r26_bounded_target'
+              let releaseBoundedGet = null
+              const boundedArrived = new Promise((resolve) => {
+                const fullKey = boundedClient._redisKey(targetKey)
+                boundedClient.redisReady = true
+                boundedClient.redis = {
+                  get: async () => JSON.stringify('stale'),
+                  pttl: async () => 30_000,
+                  mget: async (...ks) => ks.map(() => '0'),
+                  multi: () => ({
+                    get() {
+                      return this
+                    },
+                    pttl() {
+                      return this
+                    },
+                    async exec() {
+                      await new Promise((r) => {
+                        releaseBoundedGet = r
+                        resolve()
+                      })
+                      return [
+                        [null, JSON.stringify('stale')],
+                        [null, 30_000],
+                      ]
+                    },
+                  }),
+                  publish: async () => 0,
+                  set: async () => 'OK',
+                  del: async () => 1,
+                }
+                void fullKey
+              })
+              const snapBefore = boundedClient._snapshotL1KeyWrite(targetKey)
+              const boundedGetPromise = boundedClient.get(targetKey, { prefixes: ['dash:'] })
+              await boundedArrived
+              boundedClient.setL1(targetKey, 'newer', 30_000)
+              for (let i = 0; i < 80; i += 1) {
+                boundedClient.setL1(`dash:r26_evict_${i}`, `v${i}`, 30_000)
+              }
+              assert.ok(boundedClient._l1KeyWriteSeq.size <= 64)
+              assert.equal(boundedClient._isL1KeyWriteUnchanged(targetKey, snapBefore), false)
+              releaseBoundedGet()
+              const boundedGetRes = await boundedGetPromise
+              assert.equal(boundedGetRes.hit, true)
+              assert.equal(boundedGetRes.value, 'stale')
+              assert.notEqual(boundedClient.getL1(targetKey).value, 'stale')
+
+              // Uncontested control: normal get backfills L1 when no intervening write occurred
+              boundedClient.redis.multi = () => ({
+                get() {
+                  return this
+                },
+                pttl() {
+                  return this
+                },
+                async exec() {
+                  return [
+                    [null, JSON.stringify('ctrl_fresh')],
+                    [null, 30_000],
+                  ]
+                },
+              })
+              const ctrlKey = 'dash:r26_ctrl_ok'
+              const ctrlRes1 = await boundedClient.get(ctrlKey, { prefixes: ['dash:'] })
+              assert.equal(ctrlRes1.hit, true)
+              assert.equal(ctrlRes1.tier, 'l2')
+              assert.equal(ctrlRes1.value, 'ctrl_fresh')
+              const ctrlRes2 = await boundedClient.get(ctrlKey, { prefixes: ['dash:'] })
+              assert.deepEqual(ctrlRes2, { hit: true, value: 'ctrl_fresh', tier: 'l1' })
+            } finally {
+              await boundedClient.close()
+            }
+          } finally {
+            sharedRedis.multi = origMulti11iR26
+          }
         } finally {
           clientC.redis.publish = origPublish11i
           clientC._readL2WithPttl = origReadL211i
