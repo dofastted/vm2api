@@ -172,4 +172,39 @@ describe('VM today sort wording and query convergence', () => {
       'official-cc',
     ])
   })
+
+  // #4052 (@dumplin233): the desktop tab follows the server's capability, so a
+  // Docker-backed GPT slot can host a companion. A GPT slot on host runtime —
+  // and an older server that sends no `desktop_supported` at all — must keep
+  // the tab hidden rather than offering an entry that 409s `no_container`.
+  it('shows the desktop tab for a GPT slot only when the server reports support', () => {
+    const renderTabs = (detail: Record<string, unknown>) => {
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      client.setQueryData(['panel', 'me'], { role: 'admin' })
+      client.setQueryData(['panel', 'vms'], {
+        items: [{ id: 'vm-01', name: 'slot-01' }],
+      })
+      client.setQueryData(['panel', 'vm', 'vm-01'], detail)
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+        </QueryClientProvider>
+      )
+    }
+    const gpt = { id: 'vm-01', name: 'slot-01', platform: 'openai' }
+
+    // Docker-backed GPT slot, server says supported -> tab is offered.
+    expect(renderTabs({ vm: gpt, desktop_supported: true })).toContain('桌面')
+    // Host-runtime GPT slot, server says unsupported -> no tab.
+    expect(renderTabs({ vm: gpt, desktop_supported: false })).not.toContain(
+      '桌面'
+    )
+    // Older server omits the field -> fall back to the pre-#4052 rule.
+    expect(renderTabs({ vm: gpt })).not.toContain('桌面')
+    expect(
+      renderTabs({ vm: { id: 'vm-01', name: 'slot-01', platform: 'anthropic' } })
+    ).toContain('桌面')
+  })
 })

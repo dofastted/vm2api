@@ -1196,6 +1196,7 @@ export type VmWindowProjection = {
 }
 
 export type VmDetailPayload = {
+  desktop_supported?: boolean
   vm?: Vm
   kernel?: VmKernelSnapshot | null
   proxy?: VmProxySnap | null

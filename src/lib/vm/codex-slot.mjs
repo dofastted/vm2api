@@ -751,9 +751,14 @@ function stripStaleContainerFields(record, { oldType, migratedAt, installationId
     migrated_at: migratedAt,
     stopped: !running,
   }
+  if (oldType === 'docker' && record.desktop) {
+    // Keep the original volume address for explicit reset/delete, never for host startup.
+    next.runtime.desktop_profile = { container: record.runtime?.container || null }
+  }
   delete next.runtime_type
   delete next.container
   delete next.machine
+  delete next.desktop
   if (installationId) {
     next.codex = {
       ...(next.codex && typeof next.codex === 'object' ? next.codex : {}),
@@ -805,6 +810,19 @@ export async function migrateCodexSlotToHost(vm, deps = {}) {
     }
   }
 
+  if (vm.desktop && oldType === 'docker') {
+    // End the companion before dropping its network namespace. Migration is
+    // not deletion: retain the profile volume for a possible rollback.
+    // Best effort, like every other desktop cleanup: an unreachable engine
+    // leaves a stale companion behind (the netns goes with the slot container
+    // anyway), it must not abort the migration half-way.
+    const stopDesktop = deps.stopDesktop || (await import('./slot-desktop.mjs')).stopSlotDesktop
+    try {
+      await stopDesktop(vm)
+    } catch (e) {
+      console.warn('[codex-migrate-host]', vm.id, 'desktop stop failed:', e?.message || e)
+    }
+  }
   let containerRemoved = false
   if (typeof deps.stopCodexKernel === 'function') {
     await deps.stopCodexKernel(vm.id)
