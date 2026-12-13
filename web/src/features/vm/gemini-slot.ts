@@ -242,12 +242,22 @@ export function geminiSlot(
       ? accountError
       : null) ??
     undefined
-  const seatsMax =
+  const configuredMax =
     typeof environment.max_concurrency === 'number' &&
     Number.isFinite(environment.max_concurrency) &&
     environment.max_concurrency > 0
       ? environment.max_concurrency
       : null
+  const seatsMax =
+    typeof environment.effective_max_concurrency === 'number' &&
+    Number.isFinite(environment.effective_max_concurrency) &&
+    environment.effective_max_concurrency > 0
+      ? environment.effective_max_concurrency
+      : configuredMax != null
+        ? environment.auth_method === 'api_key'
+          ? configuredMax
+          : 1
+        : null
   const activeSlots =
     typeof environment.inflight === 'number' &&
     Number.isSafeInteger(environment.inflight) &&

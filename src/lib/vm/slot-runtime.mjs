@@ -41,7 +41,12 @@ import { vmNodeId } from '../cluster/placement.mjs'
 import { hostProxyUrlForVm, slotHost } from './slot-host.mjs'
 import { checkCragLicense } from './crag-license.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
-import { destroySlotDesktop, followSlotDesktop, stopSlotDesktop } from './slot-desktop.mjs'
+import {
+  destroySlotDesktop,
+  followSlotDesktop,
+  removeMigratedDesktopProfile,
+  stopSlotDesktop,
+} from './slot-desktop.mjs'
 
 export { runtimeKind, isHostRuntime, isHostCodexSlot, usesHostCodexRuntime }
 
@@ -123,6 +128,12 @@ export async function destroySlot(vm, opts) {
   if (isCodexVm(vm)) {
     await (opts?.ops?.stopCodexKernel || stopCodexKernel)(vm.id)
     if (isHostRuntime(vm)) {
+      // Same best-effort contract as the docker path below: an unreachable
+      // engine or a still-mounted profile volume must not fail the teardown
+      // (`removeVolume` throws on anything but 204/404).
+      if (vm.runtime?.migrated_from === 'docker' && vm.runtime.desktop_profile) {
+        await quietDesktop(vm, opts?.ops?.removeMigratedDesktopProfile || removeMigratedDesktopProfile)
+      }
       const runtime = {
         ...(vm.runtime || {}),
         type: RUNTIME_HOST,

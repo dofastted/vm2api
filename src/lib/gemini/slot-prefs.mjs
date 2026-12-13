@@ -307,24 +307,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
     return entry
   }
 
-  function get(envId) {
-    if (!envId) {
-      return {
-        schedulable: true,
-        schedule_level: null,
-        weight: null,
-        display_name: null,
-        slot_code: null,
-        slot_seq: null,
-        telemetry_enabled: null,
-        transport_mode: 'inherit',
-        unschedulable: null,
-        auto_stop: null,
-        subscription_expires_at: null,
-        subscription_expires_account: null,
-      }
-    }
-    const raw = pruneExpired(envId)
+  function formatRawEntry(raw) {
     return {
       schedulable: raw.schedulable !== false,
       schedule_level: raw.schedule_level ?? null,
@@ -341,9 +324,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
     }
   }
 
-  function resolved(envId) {
-    const raw = get(envId)
-    const globalConfig = getConfig()
+  function formatResolvedEntry(raw, globalConfig) {
     return {
       schedulable: raw.schedulable,
       schedule_level: raw.schedule_level ?? DEFAULT_GEMINI_SCHEDULE_LEVEL,
@@ -365,6 +346,51 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       unschedulable_appeal_url: raw.unschedulable?.appeal_url ?? null,
       auto_stop: raw.auto_stop ?? null,
       subscription_expires_at: raw.subscription_expires_at,
+    }
+  }
+
+  function get(envId) {
+    if (!envId) {
+      return formatRawEntry({})
+    }
+    const raw = pruneExpired(envId)
+    return formatRawEntry(raw)
+  }
+
+  function resolved(envId) {
+    const raw = get(envId)
+    const globalConfig = getConfig()
+    return formatResolvedEntry(raw, globalConfig)
+  }
+
+  /**
+   * Read the prefs map and global config once for batch inventory projection,
+   * avoiding O(N) `SettingsRepo.get()` / `structuredClone` calls per panel poll.
+   */
+  function snapshot() {
+    const store = readAll()
+    const globalConfig = getConfig()
+    let mutated = false
+    for (const [envId, rawEntry] of Object.entries(store)) {
+      if (rawEntry && typeof rawEntry === 'object' && transientMarkExpired(rawEntry.unschedulable)) {
+        const entry = sanitizeEntry(rawEntry)
+        delete entry.unschedulable
+        if (Object.keys(entry).length > 0) store[envId] = entry
+        else delete store[envId]
+        mutated = true
+      }
+    }
+    if (mutated) writeAll(store)
+    const getFromSnap = (envId) => {
+      if (!envId) return formatRawEntry({})
+      return formatRawEntry(sanitizeEntry(store[envId]))
+    }
+    const resolvedFromSnap = (envId) => formatResolvedEntry(getFromSnap(envId), globalConfig)
+    return {
+      globalConfig,
+      getConfig: () => globalConfig,
+      get: getFromSnap,
+      resolved: resolvedFromSnap,
     }
   }
 
@@ -540,6 +566,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
   return {
     get,
     resolved,
+    snapshot,
     getConfig,
     patchConfig,
     all() {

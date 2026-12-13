@@ -449,7 +449,6 @@ export function PoolPane({
         oauth_401_cooldown_ms: failoverDraft.oauth_401_cooldown_ms,
         same_account_retry_max_hop_ms:
           failoverDraft.same_account_retry_max_hop_ms,
-        signature_repair: failoverDraft.signature_repair,
         delivery_mode: failoverDraft.delivery_mode,
         stream_idle_timeout_ms: failoverDraft.stream_idle_timeout_ms,
         eager_tool_streaming: failoverDraft.eager_tool_streaming !== false,
@@ -1068,24 +1067,6 @@ export function PoolPane({
                     updateDraft('failover', { delivery_mode: value })
                   }
                 />
-                <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
-                  <div>
-                    <Label htmlFor='failover-signature-repair'>
-                      思考签名自动修复
-                    </Label>
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      当历史消息中的 thinking
-                      签名损坏或跨账号不兼容且可修复时，自动清理异常块并重试一次。
-                    </p>
-                  </div>
-                  <Switch
-                    id='failover-signature-repair'
-                    checked={failoverDraft.signature_repair === true}
-                    onCheckedChange={(value) =>
-                      updateDraft('failover', { signature_repair: value })
-                    }
-                  />
-                </div>
               </>
             ) : null}
           </fieldset>

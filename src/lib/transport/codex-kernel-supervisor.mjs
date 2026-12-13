@@ -17,6 +17,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { nodeEgressProxyUrl } from '../cluster/node-egress-socks.mjs'
 import { vmNodeId } from '../cluster/placement.mjs'
 import { maxRequestBytes } from '../core/config.mjs'
 import { deferUntilExclusive, handoverRole, isOverlap } from '../core/handover.mjs'
@@ -331,10 +332,19 @@ function resolveSlotProxy(vm, { proxyUrl, proxyRequired } = {}) {
   assertProxyAllowed(vm?.proxy)
   if (proxyUrl) assertProxyAllowed({ url: proxyUrl })
   const local = isLocalEgressProxy(vm?.proxy)
+  const nodeId = vmNodeId(vm)
   // Only a slot on this host treats local egress as the deployment proxy.
   // A node slot is handed that node's forwarder; replacing it would exit from here.
-  const hostLocal = local && !vmNodeId(vm)
-  const proxy = hostLocal ? localEgressProxyUrl() : String(proxyUrl || boundProxyUrl(vm?.proxy) || '').trim()
+  const hostLocal = local && !nodeId
+  // Local egress on a node is that node's own route, reached through the control-plane
+  // forwarder. `boundProxyUrl` returns '' for local egress, so without this the kernel
+  // gets `proxy_required: true, proxy_url: ''` and rejects the whole batch
+  // (`invalid_request: proxy required`). `nodeEgressProxyUrl` throws when the forwarder
+  // is not up: fail closed instead of letting the slot exit from the control plane.
+  const nodeLocal = local && nodeId && !proxyUrl ? nodeEgressProxyUrl(nodeId) : ''
+  const proxy = hostLocal
+    ? localEgressProxyUrl()
+    : String(proxyUrl || nodeLocal || boundProxyUrl(vm?.proxy) || '').trim()
   // A configured deployment proxy is this slot's exit: fail closed instead of going direct.
   const required = hostLocal ? !!proxy : proxyRequired == null ? !!proxy : !!proxyRequired
   return { proxy, required }

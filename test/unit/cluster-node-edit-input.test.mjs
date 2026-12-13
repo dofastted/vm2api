@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import ssh2 from 'ssh2'
-import { parseNodeInput } from '../../src/lib/cluster/cluster-manager.mjs'
+import { ClusterManager, parseNodeInput } from '../../src/lib/cluster/cluster-manager.mjs'
 import { mergeNodeEdit } from '../../src/lib/cluster/node-edit.mjs'
 
 const encryptedKey = ssh2.utils
@@ -186,4 +186,64 @@ test('endpoint fields are normalized before candidate verification', () => {
   assert.equal(normalized.host, saved.node.host)
   assert.equal(normalized.username, saved.node.username)
   assert.equal(normalized.port, saved.node.port)
+})
+
+// The pre-check cannot stop a concurrent writer, so the endpoint clash surfaces from
+// the database itself. PostgreSQL raises SQLSTATE 23505 on `idx_cluster_nodes_endpoint`;
+// before this was recognized the panel saw a bare 500 instead of 409 node_exists.
+function pgUniqueViolation() {
+  return Object.assign(new Error('duplicate key value violates unique constraint "idx_cluster_nodes_endpoint"'), {
+    code: '23505',
+    constraint: 'idx_cluster_nodes_endpoint',
+  })
+}
+
+function managerWithInsert(insert) {
+  return new ClusterManager({
+    repo: { get: () => null, findByEndpoint: () => null, insert, list: () => [], directLinks: () => new Map() },
+    dataDir: '/tmp',
+  })
+}
+
+const addInput = {
+  host: 'node.example.test',
+  port: 2222,
+  username: 'operator',
+  auth_type: 'password',
+  password: 'pw',
+  host_key_alg: 'ssh-ed25519',
+  host_key_sha256: `SHA256:${'A'.repeat(43)}`,
+}
+
+test('a racing endpoint insert reports 409 node_exists for both PostgreSQL and legacy SQLite', () => {
+  for (const err of [
+    pgUniqueViolation(),
+    new Error('UNIQUE constraint failed: cluster_nodes.host, cluster_nodes.port, cluster_nodes.username'),
+  ]) {
+    const manager = managerWithInsert(() => {
+      throw err
+    })
+    assert.throws(() => manager.add(addInput), { status: 409, code: 'node_exists' })
+  }
+})
+
+test('an insert failure that is not an endpoint clash keeps its own identity', () => {
+  // Only the endpoint index may be translated: a different constraint, or 23505 without
+  // a constraint name, must not be masked as a user-facing 409.
+  for (const err of [
+    Object.assign(new Error('deadlock detected'), { code: '40P01' }),
+    Object.assign(new Error('duplicate key value violates unique constraint "cluster_nodes_pkey"'), {
+      code: '23505',
+      constraint: 'cluster_nodes_pkey',
+    }),
+    Object.assign(new Error('duplicate key value'), { code: '23505' }),
+  ]) {
+    const manager = managerWithInsert(() => {
+      throw err
+    })
+    assert.throws(
+      () => manager.add(addInput),
+      (thrown) => thrown === err,
+    )
+  }
 })
