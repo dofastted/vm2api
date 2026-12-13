@@ -3229,6 +3229,92 @@ pub const DEFAULT_RESPONSES_COMPACT_PROMPT: &str = concat!(
 
 const OPENCODE_COMPACTION_NUDGE: &str = "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.";
 
+// OpenCode v1.2.0 defaultPrompt and v2.2.7 buildPrompt(false)/(true)/(true,true) exact SHA-256 digests.
+const OPENCODE_STOCK_COMPACT_SHA256: [&str; 4] = [
+    "34ea7e10c83556231782fcf33999582681dc397cb9d49e83ba2ac4d52477001d",
+    "9816134b00ca0aea915930daa68289403ab951c8c7334d3ff01fc4818b32135e",
+    "7432c94c498ce37a5a0c049393d04e8fbf9a6ae4e1f321c0d842a217efbe1684",
+    "6c4096c2b2cf8dbce360bf0248054337ef1f1dc21b4633d247c56e1bcaa24e81",
+];
+
+fn compact_sha256_lower_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let rem = (input.len() + 1) % 64;
+    let pad_zeros = if rem <= 56 { 56 - rem } else { 120 - rem };
+    let mut padded = Vec::with_capacity(input.len() + 1 + pad_zeros + 8);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    padded.resize(input.len() + 1 + pad_zeros, 0);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word =
+                u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    hex
+}
+
 pub fn is_compaction_block_type(kind: &str) -> bool {
     matches!(
         kind,
@@ -3358,13 +3444,16 @@ fn is_compact_system_directive_text(raw: &str) -> bool {
         .strip_prefix(IDENTITY)
         .unwrap_or(text.trim())
         .trim();
-    if stripped == SUMMARIZER {
+    if stripped == SUMMARIZER || stripped.contains(SUMMARIZER) {
         return true;
     }
     let lower = stripped.to_ascii_lowercase();
     lower.starts_with("you are performing a context checkpoint compaction")
         || lower.contains("create a handoff summary for another llm that will resume the task")
         || lower.contains("context summarization assistant")
+        || lower.contains("tasked with summarizing conversations")
+        || lower.contains("conversation summarization assistant")
+        || lower.contains("context compaction assistant")
         || (lower.contains("component that summarizes internal chat history")
             && lower.contains("<state_snapshot>"))
 }
@@ -3382,11 +3471,26 @@ fn matches_compact_user_prompt(raw: &str, has_compact_sys: bool) -> bool {
     if normalized == OPENCODE_COMPACTION_NUDGE {
         return true;
     }
+    if normalized.len() <= 8192 {
+        let hash = compact_sha256_lower_hex(normalized.as_bytes());
+        if OPENCODE_STOCK_COMPACT_SHA256.contains(&hash.as_str()) {
+            return true;
+        }
+    }
     let lower = normalized.to_ascii_lowercase();
     if lower.starts_with("you are performing a context checkpoint compaction")
         || lower.starts_with("create a handoff summary for another llm that will resume the task")
         || lower.starts_with("summarize the conversation above to continue in a new context window")
+        || lower.starts_with("provide a detailed but concise summary of our conversation above")
+        || lower.starts_with("provide a detailed prompt for continuing our conversation above")
+        || lower.starts_with("create a continuation summary")
+        || lower.starts_with("generate a continuation summary")
+        || lower.contains("summarize this coding conversation")
         || (lower.contains("context checkpoint compaction") && lower.contains("handoff summary"))
+        || (lower.contains("conversation history will be replaced") && lower.contains("summary"))
+        || ((lower.contains("wrap your summary in <summary>")
+            || lower.contains("summary inside <summary>"))
+            && (lower.contains("conversation") || lower.contains("session")))
     {
         return true;
     }
@@ -3395,9 +3499,9 @@ fn matches_compact_user_prompt(raw: &str, has_compact_sys: bool) -> bool {
         && lower.contains("## next steps")
         && lower.contains("## critical context"))
         || (has_compact_sys
-            && lower.contains("<conversation>")
             && (lower.contains("summarize")
                 || lower.contains("summary")
+                || lower.contains("compact")
                 || lower.contains("checkpoint")))
     {
         return true;
@@ -3417,45 +3521,16 @@ fn matches_compact_user_prompt(raw: &str, has_compact_sys: bool) -> bool {
         .any(|prefix| s.starts_with(prefix))
     };
     if is_cc_summary(&normalized) {
-        return has_compact_sys;
+        return true;
     }
-    let Some(rest) = normalized.strip_prefix(concat!(
-        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
-        "- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n",
-        "- You already have all the context you need in the conversation above.\n",
-        "- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n",
-        "- Your entire response must be plain text: ",
-    )) else {
-        return false;
-    };
-    let Some((format, rest)) = rest.split_once(".\n\n") else {
-        return false;
-    };
-    if !matches!(
-        format,
-        "an <analysis> block followed by a <summary> block" | "a <summary> block"
-    ) {
-        return false;
+    if normalized.starts_with("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.")
+        && (normalized.contains("<summary>")
+            || normalized.contains("Your task is to create a detailed summary of")
+            || lower.contains("reminder: do not call any tools"))
+    {
+        return true;
     }
-    let Some((ask, trailer)) =
-        rest.rsplit_once("\n\nREMINDER: Do NOT call any tools. Respond with plain text only — ")
-    else {
-        return false;
-    };
-    let Some(appendix) = trailer
-        .strip_prefix(format)
-        .and_then(|s| s.strip_prefix(". Tool calls will be rejected and you will fail the task."))
-    else {
-        return false;
-    };
-    (is_cc_summary(ask) || ask.contains("<summary>"))
-        && (appendix.is_empty()
-            || appendix.starts_with(
-                "\n\nSome tool results above were left out whole because they did not fit,",
-            )
-            || appendix.starts_with(
-                "\n\nFor this reply only: write what the instructions above ask for, with the summary inside <summary></summary> tags.",
-            ))
+    false
 }
 
 /// Detects Claude Code, Codex CLI, OMP (`oh-my-pi`), OpenCode nudge, and Gemini CLI `/compress`
@@ -4184,5 +4259,51 @@ mod tests {
         let body2: Value = serde_json::from_slice(&rendered2.body).unwrap();
         assert_eq!(body2["output"][0]["type"], "reasoning");
         assert_eq!(body2["output"][0]["encrypted_content"], text_sig);
+    }
+
+    #[test]
+    fn is_compact_flat_request_matches_widened_prompts_without_normal_chat_false_positives() {
+        let user_item = |text: &str| FlatItem::user_text(0, text.to_owned());
+
+        // Custom /compact appendix & wrapped summarizer system prompt
+        let cc_custom = concat!(
+            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
+            "Your task is to create a detailed summary of the conversation so far, paying close attention to auth.rs.\n\n",
+            "REMINDER: Do NOT call any tools.\n\n",
+            "Additional Instructions: Focus on migrations."
+        );
+        assert!(is_compact_flat_request(&[], &[user_item(cc_custom)]));
+        assert!(is_compact_flat_request(
+            &[],
+            &[user_item(
+                "Your task is to create a detailed summary of the conversation so far, keeping file paths."
+            )]
+        ));
+        assert!(is_compact_flat_request(
+            &[],
+            &[user_item(
+                "Provide a detailed but concise summary of our conversation above."
+            )]
+        ));
+        let wrapped_sys = vec![SystemDirective::custom_leading(
+            "Prefix.\nYou are a helpful AI assistant tasked with summarizing conversations.\nSuffix."
+                .to_owned(),
+        )];
+        assert!(is_compact_flat_request(
+            &wrapped_sys,
+            &[user_item("Please compact this session now.")]
+        ));
+
+        // Negatives: regular chat mentioning compact/summary must stay false
+        for normal in [
+            "How does /compact work in Claude Code?",
+            "Write a short summary of Rust lifetimes.",
+            "Debug why context_length_exceeded happened.",
+        ] {
+            assert!(
+                !is_compact_flat_request(&[], &[user_item(normal)]),
+                "unexpected compact detection for: {normal}"
+            );
+        }
     }
 }

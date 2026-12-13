@@ -420,12 +420,27 @@ pub fn classify_upstream_400_error(
     // Matches `intercept-gate.mjs:746` skipping `context_length_exceeded` so clients can compact.
     if matches!(
         code.as_str(),
-        "context_length_exceeded" | "prompt_too_long" | "request_too_large" | "max_tokens_exceeded"
+        "context_length_exceeded"
+            | "prompt_too_long"
+            | "prompt_part_too_long"
+            | "request_too_large"
+            | "max_tokens_exceeded"
     ) || combined.contains("prompt is too long")
         || combined.contains("input is too long")
         || combined.contains("context_length_exceeded")
+        || combined.contains("prompt_part_too_long")
         || combined.contains("maximum context length")
         || combined.contains("exceeds the context window")
+        || combined.contains("exceeds the maximum number of tokens")
+        || combined.contains("input token count")
+        || combined.contains("token count exceeds")
+        || combined.contains("too many tokens")
+        || combined.contains("maxmessagetokens must be positive")
+        || combined.contains("max_message_tokens must be positive")
+        || combined.contains("acp systemprompt.append length")
+        || combined.contains("compiled acp prompt length")
+        || combined.contains("exceeds acp oom safety limit")
+        || combined.contains("exceeds acp single-part limit")
         || combined.contains("reduce the size of the prompt or conversation history")
     {
         return Some(Upstream400Verdict {
@@ -4934,6 +4949,30 @@ mod tests {
                 assert_ne!(message, "此会话已封禁，请开启新会话。");
             }
             other => panic!("expected Block, got {other:?}"),
+        }
+
+        // 6) ACP prompt_part_too_long / maxMessageTokens / token overflow 400s must NEVER ban session
+        for (err_code, err_msg) in [
+            (
+                Some("prompt_part_too_long"),
+                "ACP systemPrompt.append length (4200000 bytes) exceeds limit (4194304 bytes)",
+            ),
+            (
+                Some("gemini_invalid_request"),
+                "serializing trajectory: maxMessageTokens must be positive, got 0",
+            ),
+            (
+                Some("gemini_invalid_request"),
+                "The input token count (1200000) exceeds the maximum number of tokens allowed",
+            ),
+        ] {
+            let verdict = classify_upstream_400_error(400, err_code, err_msg, None)
+                .expect("expected 400 verdict");
+            assert_eq!(verdict.category, "context_too_long");
+            assert!(
+                !verdict.block_session,
+                "overflow 400 must not ban session (code={err_code:?}, msg={err_msg})"
+            );
         }
     }
 }
