@@ -125,6 +125,27 @@ describe('API key limit payload', () => {
     expect(nonAdmin).not.toHaveProperty('allowed_gemini_envs')
   })
 
+  it('sends device_id_trust (relay key) only for admins', () => {
+    expect(
+      keyLimitsPayload({ ...draft, device_id_trust: 'untrusted' }, 'edit', {
+        isAdmin: true,
+      })
+    ).toMatchObject({ device_id_trust: 'untrusted' })
+    expect(
+      keyLimitsPayload({ ...draft, device_id_trust: 'trusted' }, 'create', {
+        isAdmin: true,
+      })
+    ).toMatchObject({ device_id_trust: 'trusted' })
+    expect(
+      keyLimitsPayload(draft, 'edit', { isAdmin: true })
+    ).not.toHaveProperty('device_id_trust')
+    expect(
+      keyLimitsPayload({ ...draft, device_id_trust: 'untrusted' }, 'edit', {
+        isAdmin: false,
+      })
+    ).not.toHaveProperty('device_id_trust')
+  })
+
   it('omits create-only fields from edits and rejects invalid quotas', () => {
     expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty('name')
     expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty(

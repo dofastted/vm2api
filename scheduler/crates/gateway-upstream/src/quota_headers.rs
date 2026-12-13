@@ -1454,9 +1454,16 @@ fn is_gemini_auth_switch_text(text_lower: &str) -> bool {
         || text_lower.contains("unauthenticated")
 }
 
+fn is_gemini_maintenance_draining_text(text_lower: &str) -> bool {
+    text_lower.contains("gemini_maintenance_draining")
+        || text_lower.contains("acp_worker_draining")
+        || text_lower.contains("kernel_stopping")
+}
+
 fn is_gemini_busy_or_conflict_text(text_lower: &str) -> bool {
     text_lower.contains("gemini_operation_busy")
         || text_lower.contains("gemini_session_conflict")
+        || is_gemini_maintenance_draining_text(text_lower)
         || is_runtime_queue_full_text(text_lower)
 }
 
@@ -1593,6 +1600,19 @@ pub fn classify_gemini_upstream_response(
             auth_dead: false,
             refusal: false,
             reason: CompactString::const_new("gemini_model_unavailable"),
+            retry_after_sec: None,
+            ..Default::default()
+        };
+    }
+
+    if is_gemini_maintenance_draining_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::KernelBusy,
+            retryable: true,
+            retry_same_account: true,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("gemini_maintenance_draining"),
             retry_after_sec: None,
             ..Default::default()
         };
@@ -2410,5 +2430,19 @@ mod tests {
             assert_eq!(cls.reason.as_str(), "context_length_exceeded");
             assert!(!cls.retryable);
         }
+
+        // Host maintenance draining MUST classify as KernelBusy (zero health/circuit/cooldown penalty).
+        let maint = classify_gemini_upstream_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &headers,
+            Some(r#"{"code":"gemini_maintenance_draining","message":"draining"}"#),
+            0,
+        );
+        assert_eq!(maint.error_class, ErrorClass::KernelBusy);
+        assert_eq!(maint.reason.as_str(), "gemini_maintenance_draining");
+        assert!(maint.retryable);
+        assert!(maint.retry_same_account);
+        assert!(!maint.auth_dead);
+        assert!(!maint.refusal);
     }
 }

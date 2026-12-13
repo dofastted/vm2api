@@ -2439,6 +2439,7 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     };
 
     // 87% 7d >= 85% exhaustion_guard_new_session: new sessions blocked, continuing session allowed
@@ -2596,6 +2597,7 @@ async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     };
 
     let bare_claude = mk_req(

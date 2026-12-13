@@ -376,6 +376,10 @@ pub struct AgentSessionNonStreamResponse {
     pub headers: HeaderMap,
     pub body: serde_json::Value,
     pub terminal_usage: Option<AgentSessionTerminalUsage>,
+    /// `true` only when a non-2xx JSON response is an unambiguous pre-execution rejection
+    /// (pure `{ "error": { ... } }` envelope with zero terminal result, events, usage, or
+    /// local `license_*` denial markers).
+    pub pre_execution_rejection: bool,
 }
 
 pub struct AgentSessionStreamResponse {
@@ -397,6 +401,37 @@ pub enum AgentSessionDispatchResult {
 pub struct AgentSessionClient {
     crag_client: Arc<CragUdsClient>,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
+}
+
+/// Error returned by [`AgentSessionClient::dispatch_classified`] and
+/// [`AgentSessionClient::dispatch_with_direct_link_classified`], preserving whether failure
+/// happened strictly before any HTTP request bytes were written to the slot connection.
+#[derive(Debug)]
+pub struct AgentSessionDispatchError {
+    pub error: GatewayError,
+    /// `true` only when failure occurred before sending the request (reading the slot token or
+    /// opening the UDS/gate connection), meaning cross-slot failover cannot duplicate tool
+    /// execution on the first slot. License denials (`verify_license`) and post-send errors set
+    /// this to `false`.
+    pub pre_send_slot_failure: bool,
+}
+
+impl AgentSessionDispatchError {
+    #[inline]
+    fn pre_send(error: GatewayError) -> Self {
+        Self {
+            error,
+            pre_send_slot_failure: true,
+        }
+    }
+
+    #[inline]
+    fn non_retryable(error: GatewayError) -> Self {
+        Self {
+            error,
+            pre_send_slot_failure: false,
+        }
+    }
 }
 
 impl AgentSessionClient {
@@ -425,7 +460,17 @@ impl AgentSessionClient {
         vm: &VmRuntimeRecord,
         req: AgentSessionDispatchRequest,
     ) -> Result<AgentSessionDispatchResult, GatewayError> {
-        self.dispatch_with_direct_link(vm, req, None).await
+        self.dispatch_classified(vm, req).await.map_err(|e| e.error)
+    }
+
+    /// Classified variant of [`Self::dispatch`] indicating whether cross-slot replay is safe.
+    pub async fn dispatch_classified(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: AgentSessionDispatchRequest,
+    ) -> Result<AgentSessionDispatchResult, AgentSessionDispatchError> {
+        self.dispatch_with_direct_link_classified(vm, req, None)
+            .await
     }
 
     /// Dispatch `POST /internal/v1/agent/sessions` with an explicit optional `ClusterDirectLinkConfig`.
@@ -435,14 +480,32 @@ impl AgentSessionClient {
         req: AgentSessionDispatchRequest,
         direct_link: Option<&ClusterDirectLinkConfig>,
     ) -> Result<AgentSessionDispatchResult, GatewayError> {
+        self.dispatch_with_direct_link_classified(vm, req, direct_link)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    /// Classified variant of [`Self::dispatch_with_direct_link`], marking pre-send vs post-send
+    /// dispatch failures so callers never replay an already-submitted Agent Session turn onto a
+    /// different slot.
+    pub async fn dispatch_with_direct_link_classified(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: AgentSessionDispatchRequest,
+        direct_link: Option<&ClusterDirectLinkConfig>,
+    ) -> Result<AgentSessionDispatchResult, AgentSessionDispatchError> {
         // 1. Fail-closed CRAG slot license verification BEFORE reading token or opening any socket.
-        self.crag_client.verify_license(vm, current_unix_sec())?;
+        self.crag_client
+            .verify_license(vm, current_unix_sec())
+            .map_err(AgentSessionDispatchError::non_retryable)?;
 
         // 2. Validate & prepare outbound JSON body (`body` key stripped, `session_id` & `request_id` injected).
-        let caller_obj = req.body.as_object().ok_or_else(|| GatewayError::Blocked {
-            http_status: 400,
-            code: CompactString::const_new("invalid_json"),
-            message: "agent session body must be a JSON object".to_owned(),
+        let caller_obj = req.body.as_object().ok_or_else(|| {
+            AgentSessionDispatchError::non_retryable(GatewayError::Blocked {
+                http_status: 400,
+                code: CompactString::const_new("invalid_json"),
+                message: "agent session body must be a JSON object".to_owned(),
+            })
         })?;
 
         let (public_sid, kernel_sid) = resolve_effective_session_ids(&req, caller_obj);
@@ -486,19 +549,25 @@ impl AgentSessionClient {
         );
 
         let payload_vec = serde_json::to_vec(&Value::Object(outbound_map)).map_err(|e| {
-            GatewayError::Upstream(format!("serialize agent session outbound body: {e}"))
+            AgentSessionDispatchError::non_retryable(GatewayError::Upstream(format!(
+                "serialize agent session outbound body: {e}"
+            )))
         })?;
         if req.max_request_bytes > 0 && payload_vec.len() > req.max_request_bytes {
-            return Err(GatewayError::Blocked {
-                http_status: 413,
-                code: CompactString::const_new("body_too_large"),
-                message: format!("Request body exceeds {} bytes", req.max_request_bytes),
-            });
+            return Err(AgentSessionDispatchError::non_retryable(
+                GatewayError::Blocked {
+                    http_status: 413,
+                    code: CompactString::const_new("body_too_large"),
+                    message: format!("Request body exceeds {} bytes", req.max_request_bytes),
+                },
+            ));
         }
 
         // 3. Read slot internal token (`x-kin-internal-token` & `x-internal-token`).
         let socket_path = self.crag_client.resolve_socket_path(vm);
-        let internal_token = self.read_slot_internal_token(vm, &socket_path)?;
+        let internal_token = self
+            .read_slot_internal_token(vm, &socket_path)
+            .map_err(AgentSessionDispatchError::pre_send)?;
 
         // 4. Build HTTP/1.1 request to `/internal/v1/agent/sessions`.
         let mut builder = Request::builder()
@@ -516,7 +585,9 @@ impl AgentSessionClient {
         }
         if let Some(tok) = internal_token.as_deref() {
             let tok_hv = HeaderValue::from_str(tok).map_err(|e| {
-                GatewayError::Upstream(format!("invalid crag internal token header value: {e}"))
+                AgentSessionDispatchError::non_retryable(GatewayError::Upstream(format!(
+                    "invalid crag internal token header value: {e}"
+                )))
             })?;
             builder = builder
                 .header(
@@ -544,7 +615,11 @@ impl AgentSessionClient {
 
         let http_req = builder
             .body(Full::new(Bytes::from(payload_vec)))
-            .map_err(|e| GatewayError::Upstream(format!("build agent session request: {e}")))?;
+            .map_err(|e| {
+                AgentSessionDispatchError::non_retryable(GatewayError::Upstream(format!(
+                    "build agent session request: {e}"
+                )))
+            })?;
 
         let effective_timeout_ms = if req.timeout_ms > 0 {
             req.timeout_ms
@@ -557,17 +632,22 @@ impl AgentSessionClient {
         // 5. Connect via direct `kin-slot-gate` (if configured & not in backoff) or local UDS.
         let mut sender = self
             .connect_kernel_sender(vm, &socket_path, direct_link, connect_timeout)
-            .await?;
+            .await
+            .map_err(AgentSessionDispatchError::pre_send)?;
 
         // 6. Await response headers bounded by `idle_timeout`; on timeout fire `/internal/v1/cancel`.
+        //    Any failure here happens after handing `http_req` to hyper `sender`, so execution state
+        //    on the slot is unknown and cross-slot replay must NOT occur.
         let resp = match tokio::time::timeout(idle_timeout, sender.send_request(http_req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(err)) => {
-                return Err(UpstreamStreamError::new(
-                    UpstreamTransportKind::StreamReset,
-                    format!("agent session send_request failed: {err}"),
-                )
-                .into());
+                return Err(AgentSessionDispatchError::non_retryable(
+                    UpstreamStreamError::new(
+                        UpstreamTransportKind::StreamReset,
+                        format!("agent session send_request failed: {err}"),
+                    )
+                    .into(),
+                ));
             }
             Err(_) => {
                 drop(sender);
@@ -577,11 +657,13 @@ impl AgentSessionClient {
                     kernel_sid,
                     direct_link.cloned(),
                 );
-                return Err(GatewayError::Blocked {
-                    http_status: 504,
-                    code: CompactString::const_new("worker_timeout"),
-                    message: format!("agent session timeout after {effective_timeout_ms}ms"),
-                });
+                return Err(AgentSessionDispatchError::non_retryable(
+                    GatewayError::Blocked {
+                        http_status: 504,
+                        code: CompactString::const_new("worker_timeout"),
+                        message: format!("agent session timeout after {effective_timeout_ms}ms"),
+                    },
+                ));
             }
         };
 
@@ -617,7 +699,8 @@ impl AgentSessionClient {
                     initial_model.as_deref(),
                     direct_link,
                 )
-                .await;
+                .await
+                .map_err(AgentSessionDispatchError::non_retryable);
         }
 
         // 8. Streaming 2xx (NDJSON or SSE): prepare downstream response headers & spawn framing task.
@@ -1070,38 +1153,374 @@ impl AgentSessionClient {
                     headers,
                     body: body_val,
                     terminal_usage,
+                    pre_execution_rejection: false,
                 },
             ));
         }
 
-        // Upstream non-2xx: preserve parsed JSON error body (e.g. `license_invalid`) or synthesize `invalid_kernel_response`.
-        let error_body = match parsed {
+        // Upstream non-2xx: inspect for any terminal result or execution artifacts so partial or
+        // completed turns are never blindly replayed across slots, and synthesize
+        // `invalid_kernel_response` fail-closed when non-JSON.
+        match parsed {
             Some(mut val) => {
+                let effective_status = if status == 0 { 502 } else { status };
+                let observed_model = extract_observed_model(&val).or(initial_model);
+                let raw_result = find_non_stream_result_event(&val);
+                let terminal_usage = raw_result
+                    .and_then(|r| extract_agent_session_terminal_usage(r, observed_model));
+                let pre_execution_rejection = has_explicit_pre_execution_marker(&headers)
+                    && parse_json_rejecting_duplicate_keys(&buf)
+                        .as_ref()
+                        .is_some_and(|strict_val| {
+                            is_strict_pre_execution_error_envelope(effective_status, strict_val)
+                        });
                 rewrite_public_agent_session_in_place(&mut val, public_sid);
-                val
+                Ok(AgentSessionDispatchResult::Json(
+                    AgentSessionNonStreamResponse {
+                        status: effective_status,
+                        headers,
+                        body: val,
+                        terminal_usage,
+                        pre_execution_rejection,
+                    },
+                ))
             }
             None => {
                 let preview = truncate_chars(&String::from_utf8_lossy(&buf), 300);
-                serde_json::json!({
+                let error_body = serde_json::json!({
                     "type": "error",
                     "error": {
                         "type": "api_error",
                         "code": "invalid_kernel_response",
                         "message": preview,
                     }
-                })
+                });
+                Ok(AgentSessionDispatchResult::Json(
+                    AgentSessionNonStreamResponse {
+                        status: if status == 0 { 502 } else { status },
+                        headers,
+                        body: error_body,
+                        terminal_usage: None,
+                        pre_execution_rejection: false,
+                    },
+                ))
             }
-        };
-
-        Ok(AgentSessionDispatchResult::Json(
-            AgentSessionNonStreamResponse {
-                status: if status == 0 { 502 } else { status },
-                headers,
-                body: error_body,
-                terminal_usage: None,
-            },
-        ))
+        }
     }
+}
+
+pub const HEADER_CRAG_EXECUTION_PHASE: &str = "x-crag-execution-phase";
+
+/// Returns `true` iff the upstream response carries an explicit, unambiguous
+/// `x-crag-execution-phase: pre_execution` header (at least one occurrence, every
+/// occurrence valid UTF-8 trimming case-insensitively to `"pre_execution"`).
+pub fn has_explicit_pre_execution_marker(headers: &HeaderMap) -> bool {
+    let mut seen = false;
+    for val in headers.get_all(HEADER_CRAG_EXECUTION_PHASE) {
+        let Ok(raw) = val.to_str() else {
+            return false;
+        };
+        if !raw.trim().eq_ignore_ascii_case("pre_execution") {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
+fn is_known_crag_license_code(s: &str) -> bool {
+    matches!(
+        s,
+        "license_required"
+            | "license_expired"
+            | "license_not_yet_valid"
+            | "license_invalid"
+            | "license_binding_mismatch"
+            | "license_unconfigured"
+            | "license_crag_host_over_quota"
+            | "license_crag_host_usage_unverified"
+            | "license_crag_kvm_sync_failed"
+            | "license_crag_slot_sync_failed"
+    )
+}
+
+/// Extract CRAG license rejection code across all supported wire formats
+/// (aligned 1:1 with `CRAG_LICENSE_CODE_RE` & `extractCragLicenseCode` in `src/lib/core/errors.mjs`).
+pub fn extract_crag_license_code(body: &Value) -> Option<CompactString> {
+    let candidates = [
+        body.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str),
+        body.get("error")
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str),
+        body.get("code").and_then(Value::as_str),
+    ];
+    for c in candidates.into_iter().flatten() {
+        let trimmed = c.trim();
+        if is_known_crag_license_code(trimmed) {
+            return Some(CompactString::from(trimmed));
+        }
+    }
+    let msg_candidates = [
+        body.get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str),
+        body.get("error").and_then(Value::as_str),
+        body.get("message").and_then(Value::as_str),
+        body.get("raw").and_then(Value::as_str),
+    ];
+    for msg in msg_candidates.into_iter().flatten() {
+        if msg
+            .to_ascii_lowercase()
+            .contains("the license or encrypted package is invalid")
+        {
+            return Some(CompactString::const_new("license_invalid"));
+        }
+    }
+    None
+}
+
+/// Parse raw JSON wire bytes while rejecting duplicate object keys at any nesting depth.
+///
+/// `serde_json::from_slice::<Value>` silently keeps the last value when a JSON object
+/// repeats a key (e.g. `error`, `type`, or `code`). Replay eligibility MUST inspect a tree
+/// verified free of duplicate keys so shadowed execution artifacts or conflicting codes
+/// always fail closed.
+fn parse_json_rejecting_duplicate_keys(bytes: &[u8]) -> Option<Value> {
+    struct StrictJsonValue(Value);
+
+    impl<'de> Deserialize<'de> for StrictJsonValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct StrictVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+                type Value = StrictJsonValue;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Bool(v)))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Number(v.into())))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Number(v.into())))
+                }
+
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| StrictJsonValue(Value::Number(n)))
+                        .ok_or_else(|| E::custom("non-finite JSON float"))
+                }
+
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::String(v.to_owned())))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::String(v)))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Null))
+                }
+
+                fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+                where
+                    D2: serde::Deserializer<'de>,
+                {
+                    StrictJsonValue::deserialize(deserializer)
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Null))
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut arr = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                    while let Some(elem) = seq.next_element::<StrictJsonValue>()? {
+                        arr.push(elem.0);
+                    }
+                    Ok(StrictJsonValue(Value::Array(arr)))
+                }
+
+                fn visit_map<A>(self, mut map_access: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut map = Map::with_capacity(map_access.size_hint().unwrap_or(0));
+                    while let Some((k, v)) = map_access.next_entry::<String, StrictJsonValue>()? {
+                        if map.contains_key(&k) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key: {k}"
+                            )));
+                        }
+                        map.insert(k, v.0);
+                    }
+                    Ok(StrictJsonValue(Value::Object(map)))
+                }
+            }
+
+            deserializer.deserialize_any(StrictVisitor)
+        }
+    }
+
+    serde_json::from_slice::<StrictJsonValue>(bytes)
+        .ok()
+        .map(|v| v.0)
+}
+
+fn is_strict_pre_execution_error_envelope(status: u16, val: &Value) -> bool {
+    if !matches!(status, 401 | 402 | 403 | 429 | 503 | 529) {
+        return false;
+    }
+    if extract_crag_license_code(val).is_some() || find_non_stream_result_event(val).is_some() {
+        return false;
+    }
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if !obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "type" | "error" | "request_id" | "retry_after"))
+    {
+        return false;
+    }
+    if obj.get("type").is_some_and(|v| v.as_str() != Some("error")) {
+        return false;
+    }
+    if obj
+        .get("request_id")
+        .is_some_and(|v| !v.is_string() && !v.is_null())
+    {
+        return false;
+    }
+    if obj
+        .get("retry_after")
+        .is_some_and(|v| !v.is_number() && !v.is_string() && !v.is_null())
+    {
+        return false;
+    }
+    let Some(err_obj) = obj.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    if !err_obj.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "type" | "code" | "message" | "param" | "retry_after"
+        )
+    }) {
+        return false;
+    }
+    for k in ["type", "code", "message", "param"] {
+        if err_obj
+            .get(k)
+            .is_some_and(|v| !v.is_string() && !v.is_null())
+        {
+            return false;
+        }
+    }
+    if err_obj
+        .get("retry_after")
+        .is_some_and(|v| !v.is_number() && !v.is_string() && !v.is_null())
+    {
+        return false;
+    }
+    let code = err_obj
+        .get("code")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let etype = err_obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if code.is_empty() && etype.is_empty() {
+        return false;
+    }
+    let msg_lower = err_obj
+        .get("message")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        code.as_str(),
+        "invalid_kernel_response"
+            | "agent_session_incomplete"
+            | "agent_session_stream_error"
+            | "error_during_execution"
+            | "execution_interrupted"
+    ) || matches!(
+        etype.as_str(),
+        "invalid_kernel_response"
+            | "agent_session_incomplete"
+            | "agent_session_stream_error"
+            | "error_during_execution"
+            | "execution_interrupted"
+    ) || msg_lower.contains("execution interrupted")
+        || msg_lower.contains("error_during_execution")
+    {
+        return false;
+    }
+    let (code_ok, type_ok) = match status {
+        429 => (
+            matches!(
+                code.as_str(),
+                "rate_limited"
+                    | "rate_limit_error"
+                    | "rate_limit_exceeded"
+                    | "too_many_requests"
+                    | "usage_limit_reached"
+                    | "quota_exceeded"
+                    | "runtime_queue_full"
+                    | "slot_busy"
+            ),
+            matches!(etype.as_str(), "rate_limit_error" | "overloaded_error"),
+        ),
+        529 | 503 => (
+            matches!(
+                code.as_str(),
+                "overloaded" | "overloaded_error" | "runtime_queue_full" | "slot_busy"
+            ),
+            etype == "overloaded_error",
+        ),
+        401 | 403 => (
+            matches!(
+                code.as_str(),
+                "authentication_error"
+                    | "unauthorized"
+                    | "invalid_api_key"
+                    | "permission_error"
+                    | "forbidden"
+                    | "account_disabled"
+                    | "account_suspended"
+                    | "token_expired"
+            ),
+            matches!(etype.as_str(), "authentication_error" | "permission_error"),
+        ),
+        402 => (
+            matches!(
+                code.as_str(),
+                "billing_error" | "insufficient_quota" | "quota_exceeded" | "payment_required"
+            ),
+            etype == "billing_error",
+        ),
+        _ => return false,
+    };
+    (code.is_empty() || code_ok) && (etype.is_empty() || type_ok)
 }
 
 fn resolve_effective_session_ids(
@@ -2705,5 +3124,533 @@ mod tests {
                 "expected ks_ session rewrite in {body_out}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_classified_distinguishes_license_denial_missing_uds_and_post_send_reset() {
+        let missing_sock = temp_uds_socket("missing-classified");
+
+        // 1. License denial -> non-retryable (`pre_send_slot_failure == false`)
+        let (denied_client, denied_vm) = make_test_client_and_vm(
+            &missing_sock.0,
+            CragLicenseVerdict::Denied {
+                code: CompactString::const_new("license_expired"),
+                status: 403,
+                message: "expired".to_owned(),
+            },
+        );
+        let lic_err = denied_client
+            .dispatch_classified(
+                &denied_vm,
+                sample_dispatch_req(
+                    "p-lic",
+                    "master",
+                    false,
+                    serde_json::json!({"prompt": "hi"}),
+                ),
+            )
+            .await
+            .err()
+            .expect("license denial must fail");
+        assert!(!lic_err.pre_send_slot_failure);
+        assert_eq!(lic_err.error.http_status(), 403);
+
+        // 2. Missing UDS socket (cannot connect) -> safe to fail over (`pre_send_slot_failure == true`)
+        let (missing_client, missing_vm) =
+            make_test_client_and_vm(&missing_sock.0, CragLicenseVerdict::Allowed);
+        let conn_err = missing_client
+            .dispatch_classified(
+                &missing_vm,
+                sample_dispatch_req(
+                    "p-conn",
+                    "master",
+                    false,
+                    serde_json::json!({"prompt": "hi"}),
+                ),
+            )
+            .await
+            .err()
+            .expect("missing socket must fail");
+        assert!(conn_err.pre_send_slot_failure);
+
+        // 3. Socket accepts, reads request bytes, and drops before sending headers -> NOT safe
+        //    to replay (`pre_send_slot_failure == false`)
+        let reset_sock = temp_uds_socket("post-send-reset");
+        let listener = UnixListener::bind(&reset_sock.0).expect("bind reset sock");
+        let srv = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                drop(stream);
+            }
+        });
+        let (reset_client, reset_vm) =
+            make_test_client_and_vm(&reset_sock.0, CragLicenseVerdict::Allowed);
+        let reset_err = reset_client
+            .dispatch_classified(
+                &reset_vm,
+                sample_dispatch_req(
+                    "p-reset",
+                    "master",
+                    false,
+                    serde_json::json!({"prompt": "hi"}),
+                ),
+            )
+            .await
+            .err()
+            .expect("post-send reset must fail");
+        assert!(!reset_err.pre_send_slot_failure);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn non_stream_non_2xx_classifies_pre_execution_rejections_vs_execution_artifacts() {
+        async fn dispatch_raw_response_with_headers(
+            status_line: &str,
+            content_type: &str,
+            extra_headers: &[(&str, &[u8])],
+            body_bytes: Vec<u8>,
+        ) -> AgentSessionNonStreamResponse {
+            let sock = temp_uds_socket("non2xx-classify");
+            let listener = UnixListener::bind(&sock.0).expect("bind sock");
+            let mut hdr_bytes = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body_bytes.len()
+            )
+            .into_bytes();
+            for (k, v) in extra_headers {
+                hdr_bytes.extend_from_slice(k.as_bytes());
+                hdr_bytes.extend_from_slice(b": ");
+                hdr_bytes.extend_from_slice(v);
+                hdr_bytes.extend_from_slice(b"\r\n");
+            }
+            hdr_bytes.extend_from_slice(b"\r\n");
+            let srv = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream.write_all(&hdr_bytes).await;
+                    let _ = stream.write_all(&body_bytes).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
+            let res = client
+                .dispatch_classified(
+                    &vm,
+                    sample_dispatch_req(
+                        "p-non2xx",
+                        "master",
+                        false,
+                        serde_json::json!({"prompt": "hi", "stream": false}),
+                    ),
+                )
+                .await
+                .expect("non-2xx response should return Json variant");
+            srv.abort();
+            match res {
+                AgentSessionDispatchResult::Json(resp) => resp,
+                AgentSessionDispatchResult::Streaming(_) => panic!("expected Json"),
+            }
+        }
+
+        async fn dispatch_raw_response(
+            status_line: &str,
+            content_type: &str,
+            body_bytes: Vec<u8>,
+        ) -> AgentSessionNonStreamResponse {
+            dispatch_raw_response_with_headers(
+                status_line,
+                content_type,
+                &[(HEADER_CRAG_EXECUTION_PHASE, b"pre_execution")],
+                body_bytes,
+            )
+            .await
+        }
+
+        // 0. `has_explicit_pre_execution_marker` strict header contract.
+        {
+            let empty = HeaderMap::new();
+            assert!(!has_explicit_pre_execution_marker(&empty));
+
+            let mut ok_single = HeaderMap::new();
+            ok_single.insert(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static(" PRE_EXECUTION "),
+            );
+            assert!(has_explicit_pre_execution_marker(&ok_single));
+
+            let mut ok_dup = HeaderMap::new();
+            ok_dup.append(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("pre_execution"),
+            );
+            ok_dup.append(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("Pre_Execution"),
+            );
+            assert!(has_explicit_pre_execution_marker(&ok_dup));
+
+            let mut started = HeaderMap::new();
+            started.insert(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("started"),
+            );
+            assert!(!has_explicit_pre_execution_marker(&started));
+
+            let mut empty_val = HeaderMap::new();
+            empty_val.insert(HEADER_CRAG_EXECUTION_PHASE, HeaderValue::from_static(""));
+            assert!(!has_explicit_pre_execution_marker(&empty_val));
+
+            let mut conflicting = HeaderMap::new();
+            conflicting.append(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("pre_execution"),
+            );
+            conflicting.append(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("started"),
+            );
+            assert!(!has_explicit_pre_execution_marker(&conflicting));
+
+            let mut non_utf8 = HeaderMap::new();
+            non_utf8.insert(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_bytes(b"pre_execution\xff").unwrap(),
+            );
+            assert!(!has_explicit_pre_execution_marker(&non_utf8));
+        }
+
+        // Generic strict-shape 429/503/403 WITHOUT `x-crag-execution-phase: pre_execution`
+        // (and with conflicting duplicate headers) MUST fail closed (`pre_execution_rejection == false`).
+        for (status_line, body) in [
+            (
+                "429 Too Many Requests",
+                serde_json::json!({
+                    "type": "error",
+                    "error": { "type": "rate_limit_error", "code": "rate_limit_error", "message": "busy" }
+                }),
+            ),
+            (
+                "503 Service Unavailable",
+                serde_json::json!({
+                    "type": "error",
+                    "error": { "type": "overloaded_error", "code": "overloaded", "message": "Overloaded" }
+                }),
+            ),
+            (
+                "403 Forbidden",
+                serde_json::json!({
+                    "type": "error",
+                    "error": { "type": "permission_error", "code": "permission_denied", "message": "denied" }
+                }),
+            ),
+        ] {
+            let body_bytes = serde_json::to_vec(&body).unwrap();
+            let missing_hdr = dispatch_raw_response_with_headers(
+                status_line,
+                "application/json",
+                &[],
+                body_bytes.clone(),
+            )
+            .await;
+            assert!(
+                !missing_hdr.pre_execution_rejection,
+                "{status_line} without x-crag-execution-phase must fail closed"
+            );
+
+            let conflicting_hdr = dispatch_raw_response_with_headers(
+                status_line,
+                "application/json",
+                &[
+                    (HEADER_CRAG_EXECUTION_PHASE, b"pre_execution"),
+                    (HEADER_CRAG_EXECUTION_PHASE, b"started"),
+                ],
+                body_bytes,
+            )
+            .await;
+            assert!(
+                !conflicting_hdr.pre_execution_rejection,
+                "{status_line} with conflicting x-crag-execution-phase must fail closed"
+            );
+        }
+
+        // 1. 503 with terminal `result` + `usage`: NOT pre_execution_rejection, extracts usage.
+        let r_result = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "result": "tool ran then failed",
+                "model": "claude-sonnet-4-6",
+                "usage": { "input_tokens": 11, "output_tokens": 7 }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_result.pre_execution_rejection);
+        let usage = r_result
+            .terminal_usage
+            .expect("terminal usage extracted on 503 result");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
+
+        // 2. 503 with non-empty `events`: NOT pre_execution_rejection.
+        let r_events = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "error": { "type": "api_error", "code": "overloaded", "message": "partial" },
+                "events": [{ "type": "assistant", "message": { "content": [] } }]
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_events.pre_execution_rejection);
+
+        // 3. 429 pure error envelope: pre_execution_rejection == true, terminal_usage == None.
+        let r_pure_429 = dispatch_raw_response(
+            "429 Too Many Requests",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "rate_limit_error", "code": "rate_limited", "message": "busy" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(r_pure_429.pre_execution_rejection);
+        assert!(r_pure_429.terminal_usage.is_none());
+
+        // 4. 403 `license_invalid` error envelope: NOT pre_execution_rejection.
+        let r_license = dispatch_raw_response(
+            "403 Forbidden",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "authentication_error", "code": "license_invalid", "message": "bad license" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_license.pre_execution_rejection);
+
+        // 5. 503 non-JSON body: NOT pre_execution_rejection (fail-closed).
+        let r_non_json = dispatch_raw_response(
+            "503 Service Unavailable",
+            "text/plain",
+            b"upstream reset mid-body".to_vec(),
+        )
+        .await;
+        assert!(!r_non_json.pre_execution_rejection);
+
+        // 6. 403 CRAG license wire variants: all recognized by `extract_crag_license_code` and
+        //    strictly excluded from `pre_execution_rejection`.
+        let r_lic_type = dispatch_raw_response(
+            "403 Forbidden",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "license_invalid", "message": "License check failed" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_lic_type.pre_execution_rejection);
+        assert_eq!(
+            extract_crag_license_code(&r_lic_type.body).as_deref(),
+            Some("license_invalid")
+        );
+
+        let r_lic_top = dispatch_raw_response(
+            "403 Forbidden",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "code": "license_expired",
+                "message": "expired"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_lic_top.pre_execution_rejection);
+        assert_eq!(
+            extract_crag_license_code(&r_lic_top.body).as_deref(),
+            Some("license_expired")
+        );
+
+        let msg_pkg_err = serde_json::json!({
+            "error": { "message": "The license or encrypted package is invalid on host" }
+        });
+        assert_eq!(
+            extract_crag_license_code(&msg_pkg_err).as_deref(),
+            Some("license_invalid")
+        );
+
+        // 7. 503 carrying `modelUsage` + `total_cost_usd` or generic `upstream_error` or unknown extra field:
+        //    strictly fail-closed (`pre_execution_rejection == false`).
+        let r_model_usage = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "overloaded", "message": "execution interrupted" },
+                "modelUsage": {
+                    "claude-sonnet-4-6": { "inputTokens": 120, "outputTokens": 45 }
+                },
+                "total_cost_usd": 0.012
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_model_usage.pre_execution_rejection);
+
+        let r_generic_503 = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "upstream_error", "message": "execution interrupted" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_generic_503.pre_execution_rejection);
+
+        let r_unknown_extra = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "overloaded", "message": "busy" },
+                "extra_exec_field": true
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_unknown_extra.pre_execution_rejection);
+
+        // 8. Explicit pre-execution 503 `overloaded`: allowed (`pre_execution_rejection == true`).
+        let r_explicit_503 = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "code": "overloaded", "message": "Overloaded" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(r_explicit_503.pre_execution_rejection);
+
+        // 9. Round-3 tightenings: `error.details`, conflicting `type`+`code`, standalone `modelUsage`
+        //    (without cost or execution_interrupted message), generic `service_unavailable`, and
+        //    non-allowlisted `license_custom_unknown` must all fail closed.
+        let r_details = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "overloaded_error",
+                    "code": "overloaded",
+                    "message": "busy",
+                    "details": { "modelUsage": { "claude-sonnet-4-6": { "inputTokens": 5 } } }
+                }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_details.pre_execution_rejection);
+
+        let r_conflict = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "code": "upstream_error", "message": "failed" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_conflict.pre_execution_rejection);
+
+        let r_model_usage_only = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "code": "overloaded", "message": "busy" },
+                "modelUsage": { "claude-sonnet-4-6": { "inputTokens": 120, "outputTokens": 45 } }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_model_usage_only.pre_execution_rejection);
+
+        let r_service_unavail = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "service_unavailable", "message": "unavailable" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_service_unavail.pre_execution_rejection);
+
+        assert_eq!(
+            extract_crag_license_code(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "license_custom_unknown", "message": "nope" }
+            })),
+            None
+        );
+
+        // 10. Round-5 tightening: duplicate JSON keys in raw wire bytes (top-level `error`,
+        //     top-level `type`, nested `code`, and unicode-escaped duplicate keys) MUST fail
+        //     closed even if the final overwritten object would otherwise match the whitelist.
+        for (label, raw) in [
+            (
+                "dup_top_error",
+                br#"{"type":"error","error":{"code":"error_during_execution","message":"partial","total_cost_usd":0.02},"error":{"type":"overloaded_error","code":"overloaded","message":"busy"}}"#.as_slice(),
+            ),
+            (
+                "dup_nested_code",
+                br#"{"type":"error","error":{"type":"overloaded_error","code":"upstream_error","code":"overloaded","message":"busy"}}"#.as_slice(),
+            ),
+            (
+                "dup_unicode_escaped_key",
+                br#"{"type":"error","error":{"type":"overloaded_error","code":"upstream_error","cod\u0065":"overloaded","message":"busy"}}"#.as_slice(),
+            ),
+            (
+                "dup_top_type",
+                br#"{"type":"result","type":"error","error":{"type":"overloaded_error","code":"overloaded","message":"busy"}}"#.as_slice(),
+            ),
+        ] {
+            assert!(
+                parse_json_rejecting_duplicate_keys(raw).is_none(),
+                "{label} must reject duplicate JSON key"
+            );
+            let r_dup = dispatch_raw_response(
+                "503 Service Unavailable",
+                "application/json",
+                raw.to_vec(),
+            )
+            .await;
+            assert!(
+                !r_dup.pre_execution_rejection,
+                "{label} must fail closed on pre_execution_rejection"
+            );
+        }
+        assert!(
+            parse_json_rejecting_duplicate_keys(
+                br#"{"type":"error","error":{"type":"overloaded_error","code":"overloaded","message":"busy"}}"#
+            )
+            .is_some()
+        );
     }
 }

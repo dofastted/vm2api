@@ -1258,6 +1258,7 @@ fn build_risk_principal(input: &PreDispatchInput<'_>) -> RiskPrincipal {
         .find_map(|name| header_ci(&input.headers, name))
         .map(CompactString::new)
     });
+    // Relay keys (`device_id_trust = 'untrusted'`) drop this in `RiskPrincipal::for_api_key`.
     let device_id = input.device_id.clone().or_else(|| {
         ["x-kin-device-id", "x-kin-machine-id", "x-machine-id"]
             .iter()
@@ -1278,13 +1279,12 @@ fn build_risk_principal(input: &PreDispatchInput<'_>) -> RiskPrincipal {
         session_id =
             derive_gemini_fingerprint_session_id(scope, &input.model, seed).map(CompactString::new);
     }
-    RiskPrincipal {
-        api_key_id,
-        owner_id: input.api_key.owner_id.clone(),
+    RiskPrincipal::for_api_key(
+        input.api_key,
         session_id,
         device_id,
-        client_ip: input.client_ip.clone(),
-    }
+        input.client_ip.clone(),
+    )
 }
 
 pub const GEMINI_429_REFUSAL_REASON: &str = "upstream:gemini_429_refusal";
@@ -3064,6 +3064,83 @@ mod tests {
             messages_tail_text: text.to_owned(),
             is_auto_mode_classifier: false,
         }
+    }
+
+    /// Relay keys (`device_id_trust = 'untrusted'`) must not use the inbound device id as
+    /// risk identity: neither the body/metadata device id nor the machine-id header
+    /// fallback reaches the device-ban lookup, while the session id still does.
+    #[tokio::test]
+    async fn relay_key_drops_inbound_device_from_risk_principal() {
+        struct CapturingStore {
+            snapshot: Arc<RefusalPolicySnapshot>,
+            seen: std::sync::Mutex<Vec<RiskPrincipal>>,
+        }
+        #[async_trait]
+        impl RiskDataStore for CapturingStore {
+            fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
+                Arc::clone(&self.snapshot)
+            }
+            async fn find_device_or_session_ban(
+                &self,
+                principal: &RiskPrincipal,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                self.seen.lock().unwrap().push(principal.clone());
+                Ok(None)
+            }
+            async fn record_violation(
+                &self,
+                event: ViolationEvent,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                self.seen.lock().unwrap().push(event.principal);
+                Ok(None)
+            }
+        }
+
+        let store = Arc::new(CapturingStore {
+            snapshot: Arc::new(RefusalPolicySnapshot::default()),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let gate = UnifiedPreDispatchGate::new(Arc::clone(&store) as Arc<dyn RiskDataStore>);
+
+        let trusted = base_api_key();
+        let mut relay = base_api_key();
+        relay.id = CompactString::const_new("ak-relay");
+        relay.tier_policy = Some(serde_json::json!({ "device_id_trust": "untrusted" }));
+
+        // Trusted (default) key: body device id is the risk device, as before.
+        let input = base_input(&trusted, "hello world");
+        assert_eq!(
+            gate.evaluate(&input).await.unwrap(),
+            PreDispatchDecision::Allow
+        );
+        // Relay key: same request, device dropped, session kept.
+        let input = base_input(&relay, "hello world");
+        assert_eq!(
+            gate.evaluate(&input).await.unwrap(),
+            PreDispatchDecision::Allow
+        );
+        // Relay key with the device only in the machine-id header fallback.
+        let mut input = base_input(&relay, "hello again");
+        input.device_id = None;
+        // Distinct session so the ban lookup is not served from the per-principal cache.
+        input.session_id = Some(CompactString::const_new("sess-87654321"));
+        input.headers.insert(
+            "x-kin-machine-id".to_owned(),
+            "shared-relay-machine".to_owned(),
+        );
+        assert_eq!(
+            gate.evaluate(&input).await.unwrap(),
+            PreDispatchDecision::Allow
+        );
+
+        let seen = store.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "each request checks bans once");
+        assert_eq!(seen[0].device_id.as_deref(), Some("dev-12345678"));
+        assert_eq!(seen[1].device_id, None);
+        assert_eq!(seen[1].session_id.as_deref(), Some("sess-12345678"));
+        assert_eq!(seen[1].api_key_id.as_deref(), Some("ak-relay"));
+        assert_eq!(seen[2].device_id, None);
+        assert_eq!(seen[2].session_id.as_deref(), Some("sess-87654321"));
     }
 
     #[test]

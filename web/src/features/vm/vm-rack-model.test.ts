@@ -133,7 +133,7 @@ describe('buildRacks', () => {
 })
 
 describe('rackTotals', () => {
-  it('sums only the slots it is given and skips seatless (GPT) slots', () => {
+  it('combines execution seats with GPT concurrency, not retained sessions', () => {
     const t = rackTotals([
       vm({
         id: 'a',
@@ -150,12 +150,16 @@ describe('rackTotals', () => {
         id: 'b',
         platform: 'openai',
         seats_max: null,
-        seats_used: 5,
+        seats_used: null,
+        session_active: 5,
+        session_max: 9,
+        inflight: 1,
+        max_concurrency: 2,
         window_7d_cost: 2,
         total_cost: 3,
       }),
     ])
-    expect(t).toMatchObject({ seatsUsed: 2, seatsMax: 4 })
+    expect(t).toMatchObject({ seatsUsed: 3, seatsMax: 6, seatsUnknown: 0 })
     expect(t.ledger.map((r) => [r.key, r.cost, r.tokens])).toEqual([
       ['5h', 1.5, 100],
       ['7d', 12, 900],
@@ -163,6 +167,14 @@ describe('rackTotals', () => {
     ])
     expect(t.groups.available).toBe(2)
     expect(t.groups.unavailable).toBe(0)
+  })
+
+  it('counts missing GPT readings as unknown and skips slots without a cap', () => {
+    const t = rackTotals([
+      vm({ id: 'a', platform: 'openai', max_concurrency: 4 }),
+      vm({ id: 'b', platform: 'openai', inflight: 2 }),
+    ])
+    expect(t).toMatchObject({ seatsUsed: 0, seatsMax: 4, seatsUnknown: 1 })
   })
 
   it('prefers the usage account row over the slot snapshot', () => {

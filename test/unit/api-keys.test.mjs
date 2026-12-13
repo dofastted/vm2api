@@ -57,6 +57,30 @@ test('create + authenticate + list mask', async (t) => {
   assert.notEqual(listed[0].key, rec.key)
 })
 
+test('device_id_trust: defaults to trusted, round-trips untrusted, rejects unknown values', async (t) => {
+  const store = await tmpStore(t)
+  const plain = store.create({ name: 'direct' })
+  assert.equal(store.getById(plain.id).device_id_trust, 'trusted')
+  assert.equal(store.list().find((k) => k.id === plain.id).device_id_trust, 'trusted')
+
+  const relay = store.create({ name: 'relay', device_id_trust: 'untrusted' })
+  assert.equal(store.getById(relay.id).device_id_trust, 'untrusted')
+  assert.equal(store.authenticate(relay.key).record.device_id_trust, 'untrusted')
+  assert.equal(store.list().find((k) => k.id === relay.id).device_id_trust, 'untrusted')
+
+  // An unrelated patch keeps the setting; an explicit patch flips it; null resets to the default.
+  store.update(relay.id, { name: 'relay-renamed' })
+  assert.equal(store.getById(relay.id).device_id_trust, 'untrusted')
+  store.update(plain.id, { device_id_trust: 'UNTRUSTED' })
+  assert.equal(store.getById(plain.id).device_id_trust, 'untrusted')
+  store.update(plain.id, { device_id_trust: null })
+  assert.equal(store.getById(plain.id).device_id_trust, 'trusted')
+
+  assert.throws(() => store.update(relay.id, { device_id_trust: 'relay' }), { code: 'invalid_device_id_trust' })
+  assert.throws(() => store.create({ name: 'bad', device_id_trust: 'maybe' }), { code: 'invalid_device_id_trust' })
+  assert.equal(store.getById(relay.id).device_id_trust, 'untrusted')
+})
+
 test('reveal returns the plaintext for copy; rotate swaps it in place', async (t) => {
   const store = await tmpStore(t)
   const rec = store.create({ name: 'copyable', max_concurrency: 4 })
@@ -508,6 +532,7 @@ test('ApiKeysRepo.recordUsage and recordUsageAsync use single-statement atomic C
       owner_id TEXT,
       allowed_endpoints TEXT NOT NULL DEFAULT '[]',
       allowed_gemini_envs TEXT NOT NULL DEFAULT '[]',
+      device_id_trust TEXT NOT NULL DEFAULT 'trusted',
       user_id TEXT,
       group_id INTEGER,
       quota REAL NOT NULL DEFAULT 0,

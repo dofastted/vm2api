@@ -33,10 +33,16 @@ export function normalizeGeminiPoolStrategy(raw, fallback = 'balanced') {
   return fallback
 }
 
+export const DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST = Object.freeze(['/v1internal:writeTrajectoryAcls'])
+export const MAX_GEMINI_SIDE_REQUEST_BLOCK_LIST = 64
+export const MAX_GEMINI_SIDE_REQUEST_PATH_LEN = 256
+
 export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   enabled: true,
   official_passthrough: true,
   default_google_search: true,
+  intercept_side_requests: true,
+  side_request_block_list: DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
   protocols: Object.freeze({
     'google.gemini': Object.freeze({ mode: 'native', enabled: true }),
     'anthropic.messages': Object.freeze({ mode: 'convert', enabled: true }),
@@ -132,6 +138,30 @@ function normalizeUsageProbeAccountIds(raw) {
   return out
 }
 
+function isValidSideRequestPath(value) {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.length > MAX_GEMINI_SIDE_REQUEST_PATH_LEN) return false
+  if (/[\s\p{Cc}]/u.test(trimmed)) return false
+  if (trimmed === '/internal' || trimmed.startsWith('/internal/')) return false
+  return true
+}
+
+export function normalizeGeminiSideRequestBlockList(raw, fallback = DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST) {
+  if (!Array.isArray(raw)) return [...fallback]
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    if (!isValidSideRequestPath(item)) continue
+    const trimmed = item.trim()
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+    if (out.length >= MAX_GEMINI_SIDE_REQUEST_BLOCK_LIST) break
+  }
+  return out
+}
+
 function validateIntRange(obj, key, min, max, path, code) {
   if (!Object.hasOwn(obj, key) || obj[key] === undefined) return
   const val = obj[key]
@@ -155,6 +185,26 @@ export function validateGeminiRoutingPatch(body = {}) {
   validateBoolean(gem, 'enabled', 'gemini', 'invalid_gemini_routing')
   validateBoolean(gem, 'official_passthrough', 'gemini', 'invalid_gemini_routing')
   validateBoolean(gem, 'default_google_search', 'gemini', 'invalid_gemini_routing')
+  validateBoolean(gem, 'intercept_side_requests', 'gemini', 'invalid_gemini_routing')
+  if (Object.hasOwn(gem, 'side_request_block_list') && gem.side_request_block_list !== undefined) {
+    if (
+      !Array.isArray(gem.side_request_block_list) ||
+      gem.side_request_block_list.length > MAX_GEMINI_SIDE_REQUEST_BLOCK_LIST
+    ) {
+      throw typedError(
+        `gemini.side_request_block_list 必须是长度不超过 ${MAX_GEMINI_SIDE_REQUEST_BLOCK_LIST} 的路径数组`,
+        'invalid_gemini_routing',
+      )
+    }
+    for (const item of gem.side_request_block_list) {
+      if (!isValidSideRequestPath(item)) {
+        throw typedError(
+          'gemini.side_request_block_list 仅允许以 / 开头、无空白字符且非 /internal/* 的路径',
+          'invalid_gemini_routing',
+        )
+      }
+    }
+  }
 
   if (Object.hasOwn(gem, 'protocols') && gem.protocols !== undefined) {
     const protocols = asObject(gem.protocols)
@@ -445,6 +495,10 @@ export function normalizeGeminiRouting(raw = {}) {
     enabled: src.enabled !== false,
     official_passthrough: src.official_passthrough !== false,
     default_google_search: src.default_google_search !== false,
+    intercept_side_requests: src.intercept_side_requests !== false,
+    side_request_block_list: Object.hasOwn(src, 'side_request_block_list')
+      ? normalizeGeminiSideRequestBlockList(src.side_request_block_list)
+      : [...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST],
     ...(src.gate_derived_sessions === true ? { gate_derived_sessions: true } : {}),
     protocols,
     pool,

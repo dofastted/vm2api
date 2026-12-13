@@ -85,6 +85,35 @@ impl SessionGateTable {
         self.gates.len()
     }
 
+    /// Record a rejected gate wait due to zero remaining caller budget.
+    pub fn record_timeout(&self) {
+        self.metrics.reject_timeout.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Non-blocking single-session gate probe under the shard lock (never queues a waiter).
+    pub fn try_acquire(self: &Arc<Self>, key: &ScopedSessionKey) -> Option<GateHoldGuard> {
+        match self.gates.entry(key.clone()) {
+            Entry::Vacant(vacant) => {
+                let tok = self.alloc_token();
+                vacant.insert(SessionGateState {
+                    holder: Some(tok),
+                    waiters: VecDeque::new(),
+                });
+                Some(GateHoldGuard::new(Arc::clone(self), key.clone(), tok))
+            }
+            Entry::Occupied(mut occ) => {
+                let state = occ.get_mut();
+                if state.holder.is_none() {
+                    let tok = self.alloc_token();
+                    state.holder = Some(tok);
+                    Some(GateHoldGuard::new(Arc::clone(self), key.clone(), tok))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Acquire exclusive single-session gate in strict FIFO order.
     pub async fn acquire(
         self: &Arc<Self>,

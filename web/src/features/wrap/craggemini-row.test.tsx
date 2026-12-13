@@ -41,6 +41,11 @@ const state = vi.hoisted(() => ({
   values: [] as unknown[],
   cursor: 0,
   buttons: [] as ButtonProps[],
+  switches: [] as Array<{
+    id?: string
+    checked?: boolean
+    onCheckedChange?: (checked: boolean) => void
+  }>,
   confirm: undefined as ConfirmProps | undefined,
   mutateCalls: [] as MaintenanceRequest[],
   invalidateQueries: vi.fn(),
@@ -156,6 +161,26 @@ vi.mock('@/components/ui/button', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/ui/switch', () => ({
+  Switch: (props: {
+    id?: string
+    checked?: boolean
+    onCheckedChange?: (checked: boolean) => void
+    'aria-label'?: string
+  }) => {
+    state.switches.push(props)
+    return (
+      <input
+        type='checkbox'
+        id={props.id}
+        aria-label={props['aria-label']}
+        checked={Boolean(props.checked)}
+        readOnly
+      />
+    )
+  },
+}))
+
 vi.mock('@/features/settings/gemini-maintenance', async (importOriginal) => ({
   ...(await importOriginal<
     typeof import('@/features/settings/gemini-maintenance')
@@ -201,6 +226,7 @@ function baseSnapshot(
 function renderRow(overrides: Partial<CragGeminiKernelRowProps> = {}) {
   state.cursor = 0
   state.buttons.length = 0
+  state.switches.length = 0
   state.confirm = undefined
   const props: CragGeminiKernelRowProps = {
     canEdit: true,
@@ -632,5 +658,69 @@ describe('CragGeminiKernelRow', () => {
     expect(toast.success).toHaveBeenCalledWith(
       'CRAGGemini 已是最新版本 0.6.14，无需更新'
     )
+  })
+
+  it('defaults force switch off, sends force:true when enabled on update/rollback, and guides on busy error', () => {
+    state.maintenance = baseSnapshot({
+      rollback: { available: true, version: '0.4.3' },
+      job: {
+        id: 'job-busy',
+        action: 'update_native',
+        status: 'failed',
+        phase: 'failed',
+        error_code: 'gemini_maintenance_busy',
+        started_at: '2026-12-14T00:00:00Z',
+        finished_at: '2026-12-14T00:00:01Z',
+      },
+    })
+    const busyHtml = renderRow()
+    expect(busyHtml).toContain('强制更新（5–10s 排空后中断在途请求并无损恢复）')
+
+    // Open update confirmation: force switch defaults to off.
+    const latestButton = state.buttons.find(
+      (btn) => btn['aria-label'] === '一键将 CRAGGemini 更新到最新版本 0.4.6'
+    )
+    latestButton?.onClick?.({} as never)
+    const confirmHtml = renderRow()
+    expect(confirmHtml).toContain(
+      '强制更新（5–10s 排空后中断在途请求并无损恢复）'
+    )
+    const forceSwitch = state.switches.find(
+      (sw) => sw.id === 'craggemini-force-update'
+    )
+    expect(forceSwitch?.checked).toBe(false)
+
+    // Enable force switch and confirm -> submits force: true.
+    forceSwitch?.onCheckedChange?.(true)
+    renderRow()
+    expect(
+      state.switches.find((sw) => sw.id === 'craggemini-force-update')?.checked
+    ).toBe(true)
+    state.confirm?.handleConfirm?.()
+    expect(startMaintenance).toHaveBeenCalledExactlyOnceWith({
+      action: 'update_native',
+      release_id: 'payload-2026.11.24-gemini-0.4.6',
+      force: true,
+    })
+
+    // Open rollback confirmation: force switch resets to off, then toggle on -> sends { action: 'rollback', force: true }.
+    vi.mocked(startMaintenance).mockClear()
+    renderRow()
+    const rollbackBtn = state.buttons.find(
+      (btn) => btn['aria-label'] === '回滚 CRAGGemini 到上一版 0.4.3'
+    )
+    rollbackBtn?.onClick?.({} as never)
+    renderRow()
+    const rbSwitch = state.switches.find(
+      (sw) => sw.id === 'craggemini-force-update'
+    )
+    expect(rbSwitch?.checked).toBe(false)
+    rbSwitch?.onCheckedChange?.(true)
+    renderRow()
+    state.confirm?.handleConfirm?.()
+    expect(startMaintenance).toHaveBeenCalledExactlyOnceWith({
+      action: 'rollback',
+      force: true,
+    })
   })
 })

@@ -32,6 +32,7 @@ import {
   buildGeminiRequest,
   buildThinkingConfig,
   createGeminiProtocolStreamEncoder,
+  detectGeminiInboundBodyProtocol,
   formatGeminiProtocolError,
   formatGeminiProtocolStreamError,
   hasCompactHeader,
@@ -156,6 +157,7 @@ import {
   isGeminiNonBan429Code,
   refusalPreview,
   refusalSessionId,
+  requestTrustsInboundDevice,
   resolveAuditSessionIdentity,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
@@ -287,6 +289,7 @@ const RUN_ERRORS = {
     503,
     'CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 → Gemini 维护」检查载荷与宿主服务',
   ],
+  gemini_maintenance_draining: [503, 'Gemini 宿主服务正在维护重启，请稍后重试'],
   gemini_native_config_invalid: [
     503,
     'CRAGGemini 拒绝了当前运行配置（版本或字段不兼容），请前往「设置 → Gemini 维护」对齐宿主脚本与签名载荷版本后重试',
@@ -8770,7 +8773,7 @@ export function createGeminiPublicHandler({
         return respondJson(status, protocolErrorBody(protocol, status, code, msg, error?.details))
       }
     } else {
-      requested = geminiTurnFromBody(body, protocol, modelFromPath)
+      requested = geminiTurnFromBody(body, detectGeminiInboundBodyProtocol(protocol, body), modelFromPath)
       if (!requested) {
         const status = 400
         logBag.error_code = 'gemini_unsupported_turn'
@@ -8959,6 +8962,7 @@ export function createGeminiPublicHandler({
       body,
       headers: req.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     })
     const explicitGeminiIdentity =
       !baseGeminiIdentity.sessionId && stickyHeader
@@ -9785,12 +9789,25 @@ export function createGeminiPublicHandler({
       )
       const builtTargetBodies = new Map()
       let lastIrPrefixCommit = null
+      const schedulerInboundProtocol = detectGeminiInboundBodyProtocol(protocol, effectiveRawBody)
+      const schedulerRawBody =
+        schedulerInboundProtocol !== protocol &&
+        effectiveRawBody &&
+        typeof effectiveRawBody === 'object' &&
+        !Array.isArray(effectiveRawBody)
+          ? (() => {
+              const cloned = { ...effectiveRawBody }
+              delete cloned.contents
+              if (!cloned.model && parsed?.model) cloned.model = parsed.model
+              return cloned
+            })()
+          : effectiveRawBody
       const turn = await scheduler.stream({
         model: parsed.model,
         requestedEffort,
         thinkingDisabled,
-        inboundProtocol: protocol,
-        rawInboundBody: effectiveRawBody,
+        inboundProtocol: schedulerInboundProtocol,
+        rawInboundBody: schedulerRawBody,
         parsedIr: parsed,
         inboundHeaders: req.headers,
         sessionEphemeral,
