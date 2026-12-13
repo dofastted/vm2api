@@ -339,10 +339,14 @@ impl PlatformBuilder for CodexOAuthBuilder {
             force_compatible_tools,
         );
         let tool_choice = build_responses_tool_choice(draft, !tools.is_empty());
+        let responses_lite = has_codex_responses_lite_header(
+            &self.envelope_config.inbound_headers,
+            &draft.passthrough().extra_fields,
+        );
         let parallel_tool_calls = draft
             .params()
             .parallel_tool_calls
-            .filter(|_| !tools.is_empty());
+            .filter(|ptc| !tools.is_empty() || (responses_lite && !*ptc));
 
         let reasoning = build_codex_reasoning(
             draft,
@@ -479,6 +483,49 @@ fn sanitize_turn_metadata_on_switch(raw: &str) -> Option<String> {
     serde_json::to_string(&val).ok()
 }
 
+fn lookup_codex_inbound_header(
+    inbound_headers: &HeaderMap,
+    extra_fields: &BTreeMap<String, Value>,
+    name: &str,
+) -> Option<String> {
+    let from_http = inbound_headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if from_http.is_some() {
+        return from_http;
+    }
+    extra_fields
+        .get("inbound_headers")
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.iter().find_map(|(k, v)| {
+                if k.eq_ignore_ascii_case(name) {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        })
+}
+
+fn has_codex_responses_lite_header(
+    inbound_headers: &HeaderMap,
+    extra_fields: &BTreeMap<String, Value>,
+) -> bool {
+    lookup_codex_inbound_header(
+        inbound_headers,
+        extra_fields,
+        "x-openai-internal-codex-responses-lite",
+    )
+    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
 pub fn build_codex_kernel_headers_for_slot(
     inbound_headers: &HeaderMap,
     extra_fields: &BTreeMap<String, Value>,
@@ -486,33 +533,10 @@ pub fn build_codex_kernel_headers_for_slot(
     session: &CodexKernelSession,
     slot_ctx: Option<&SlotContext>,
 ) -> BTreeMap<String, String> {
-    let extra_hdrs = extra_fields
-        .get("inbound_headers")
-        .and_then(Value::as_object);
     let mut out = BTreeMap::new();
 
     for allow_name in CODEX_KERNEL_HEADER_ALLOWLIST {
-        let from_http = inbound_headers
-            .get(allow_name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let val = from_http.or_else(|| {
-            extra_hdrs.and_then(|m| {
-                m.iter().find_map(|(k, v)| {
-                    if k.eq_ignore_ascii_case(allow_name) {
-                        v.as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
-            })
-        });
-        if let Some(v) = val {
+        if let Some(v) = lookup_codex_inbound_header(inbound_headers, extra_fields, allow_name) {
             out.insert(allow_name.to_owned(), v);
         }
     }
@@ -3018,5 +3042,82 @@ mod tests {
             resolve_codex_fast_alias("openai/gpt-模型-FAST"),
             ("openai/gpt-模型".to_owned(), Some("priority".to_owned()))
         );
+    }
+
+    #[test]
+    fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_tools() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        req.items = vec![FlatItem::user_text(0, "ping")];
+        req.params.parallel_tool_calls = Some(false);
+        req.passthrough.extra_fields.insert(
+            "inbound_headers".to_owned(),
+            json!({"X-OpenAI-Internal-Codex-Responses-Lite": "true"}),
+        );
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-1");
+
+        // Header supplied via `extra_fields["inbound_headers"]` preserves explicit `false`.
+        let builder = CodexOAuthBuilder::new();
+        let out = builder.fill(&draft, &ctx).unwrap();
+        assert_eq!(out.payload.tools.len(), 0);
+        assert_eq!(out.payload.parallel_tool_calls, Some(false));
+        assert_eq!(
+            out.headers
+                .get("x-openai-internal-codex-responses-lite")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // Header supplied via `envelope_config.inbound_headers` also preserves explicit `false`.
+        let mut req_http = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        req_http.items = vec![FlatItem::user_text(0, "ping")];
+        req_http.params.parallel_tool_calls = Some(false);
+        let mut env_cfg = CodexKernelEnvelopeConfig::default();
+        env_cfg.inbound_headers.insert(
+            http::header::HeaderName::from_static("x-openai-internal-codex-responses-lite"),
+            http::header::HeaderValue::from_static("true"),
+        );
+        let out_http = CodexOAuthBuilder::new()
+            .with_envelope_config(env_cfg)
+            .fill(&AttemptDraft::from_shared(Arc::new(req_http)), &ctx)
+            .unwrap();
+        assert_eq!(out_http.payload.parallel_tool_calls, Some(false));
+
+        // Without the lite header (or when `parallel_tool_calls: true`), empty tools still omits it.
+        let mut req_plain = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        req_plain.items = vec![FlatItem::user_text(0, "ping")];
+        req_plain.params.parallel_tool_calls = Some(false);
+        let out_plain = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_plain)), &ctx)
+            .unwrap();
+        assert_eq!(out_plain.payload.parallel_tool_calls, None);
+
+        let mut req_lite_true = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        req_lite_true.items = vec![FlatItem::user_text(0, "ping")];
+        req_lite_true.params.parallel_tool_calls = Some(true);
+        req_lite_true.passthrough.extra_fields.insert(
+            "inbound_headers".to_owned(),
+            json!({"x-openai-internal-codex-responses-lite": "true"}),
+        );
+        let out_lite_true = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_lite_true)), &ctx)
+            .unwrap();
+        assert_eq!(out_lite_true.payload.parallel_tool_calls, None);
     }
 }
