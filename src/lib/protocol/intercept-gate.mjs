@@ -3,7 +3,13 @@ import { DB_INSTANCE_ID, getDb, isDbOpen } from '../db/database.mjs'
 import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { redactSecrets } from '../core/security.mjs'
-import { ErrorType, isThirdPartyClientMessage, makePolicyBlockError, makeRefusalGuardError } from '../core/errors.mjs'
+import {
+  ErrorType,
+  isThirdPartyClientMessage,
+  makeError,
+  makePolicyBlockError,
+  makeRefusalGuardError,
+} from '../core/errors.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import {
   blockedRiskTool,
@@ -928,6 +934,18 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
         console.warn('[risk-audit] failed to persist gemini upstream unsupported session block')
       }
     }
+  }
+  const upstreamStatus = Number(result.providerResult?.http_status ?? result.upstreamStatus ?? result.status)
+  if (!ban && upstreamStatus === 400 && verdict.category !== 'policy_refusal') {
+    const clientError = makeError({
+      status: 400,
+      type: ErrorType.INVALID_REQUEST,
+      code: 'gemini_invalid_request',
+      message: '上游不支持当前请求，请调整请求内容后重试。',
+      request_id: requestId,
+      details: { gemini_upstream_unsupported_category: verdict.category },
+    })
+    return { verdict, ban, blocked: true, clientError }
   }
   const clientError = makeGeminiUpstreamUnsupportedClientError({
     requestId,
