@@ -236,6 +236,19 @@ test('Gemini recovery ignores normal refreshes, stronger refusals and manual pau
   assert.equal(calls.includes('infer-target'), false)
 })
 
+test('Gemini recovery considers only evidence since the last credential clearance', async (t) => {
+  const { report, evidence, calls, check } = await recoveryFixture(t)
+  const history = report.verdict.findings[0].evidence
+  history.unshift({ ...evidence, source: 'inference', observed_at_ms: evidence.observed_at_ms - 2000 })
+  assert.notEqual((await check())?.eligibility, 'eligible')
+  assert.equal(calls.includes('infer-target'), false)
+  for (const code of ['inference_succeeded', 'credential_validated', 'credential_replaced']) {
+    history.splice(1, 0, { code, source: 'inference', observed_at_ms: evidence.observed_at_ms - 1000 })
+    assert.equal((await check())?.eligibility, 'eligible', code)
+    history.splice(1, 1)
+  }
+})
+
 test('Gemini recovery does not launch duplicate workers or grant eligibility after warmup failure', async (t) => {
   const { env, host, calls, check, target, reads } = await recoveryFixture(t)
   env.runtime_ready = false
@@ -361,6 +374,8 @@ test('real scheduler excludes a cold account after telemetry until authenticated
   }
   try {
     await client.start({ waitMs: 5000 })
+    // An earlier successful turn must not prevent a later metadata-only recovery.
+    await client.observeHealth({ node_key: key, source: 'inference', http_status: 200, observed_at_ms: now - 20000 })
     const held = await client.observeHealth({
       node_key: key,
       source: 'kernel_health',

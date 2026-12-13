@@ -2134,6 +2134,20 @@ function matchesRecoveryTarget(target, health, id, proxyId, proxyDigest) {
   )
 }
 
+// A successful turn/validation closes the previous incident. Match the Rust
+// reducer: mixed evidence in the *current* incident must not trigger a warmup.
+function metadataIneligibilitySinceClear(evidence) {
+  if (!Array.isArray(evidence)) return null
+  const last = evidence.at(-1)
+  if (last?.code !== 'account_ineligible' || !Number.isSafeInteger(last.observed_at_ms)) return null
+  for (let i = evidence.length - 1; i >= 0; i--) {
+    const event = evidence[i]
+    if (['inference_succeeded', 'credential_validated', 'credential_replaced'].includes(event?.code)) break
+    if (event?.source !== 'kernel_health' || event.code !== last.code) return null
+  }
+  return last
+}
+
 async function recoverGeminiEligibility(env, check, observation, runtime, slotPrefs) {
   const { id, proxyId, proxyUrl, egressOptions, callHost, checkStartedAtMs, pool, ownerUserId } = check
   const proof = confirmedGeminiEligibility(env, checkStartedAtMs)
@@ -2143,7 +2157,7 @@ async function recoverGeminiEligibility(env, check, observation, runtime, slotPr
   const report = await observation
   const verdict = report?.verdict
   const fault = verdict?.findings?.find((f) => f.axis === 'credential')
-  const last = fault?.evidence?.at(-1)
+  const last = metadataIneligibilitySinceClear(fault?.evidence)
   if (
     report?.ok !== true ||
     report.mode !== 'enforce' ||
@@ -2153,8 +2167,7 @@ async function recoverGeminiEligibility(env, check, observation, runtime, slotPr
     verdict.credential?.action !== 'check_eligibility' ||
     fault?.code !== 'account_ineligible' ||
     !last ||
-    !fault.evidence.every((event) => event.source === 'kernel_health' && event.code === fault.code) ||
-    !(last.observed_at_ms < proof.observed_at_ms) ||
+    last.observed_at_ms >= proof.observed_at_ms ||
     eligibilityChecks.has(id)
   )
     return false
