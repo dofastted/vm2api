@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.189 — 2026-12-13 · 保留上游 Gemini/CRAGGemini 响应思考签名（#4095）、钉选 CRAG 6.0.23（#4089）、并发满时 count_tokens 本地估算回退（#4085）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.188` 之后至 `origin/dev`（`57bbcfc6f`）合入的 3 个修复 PR（#4085、#4089、#4095）。**升级后需要做的事**：无新增 PostgreSQL 迁移；`deploy/payload.json` 将 `crag_release` 升级为 `payload-2026.12.13-crag-6.0.23`（同步修复 `count_tokens` 的 `tool-provenance` 400），升级控制面后按需热更新 CRAG 槽位内核；如使用 CRAGGemini，配套升级至 CF R2 签名包 `payload-2026.12.13-gemini-0.6.29` 以完整恢复 ACP 响应方向的 `thoughtSignature`。
+
+- **保留上游 Gemini / CRAGGemini 响应方向的 `thoughtSignature`**（#4095，dofastted）：
+  - 改前：上游返回 `thoughtSignature` 后，Rust 网关仅在原生 Gemini 协议出站时保留；OpenAI Chat 出站（流式/非流式）与入站解析均丢失 `extra_content.google.thought_signature`，OpenAI Responses 出站忽略 `ThinkingSignature`/`TextSignature` 不写入 `reasoning.encrypted_content`，Anthropic 协议未将工具调用附带的 Gemini 签名补发到未关闭的 `thinking` 块，`gemini_native.rs` 也未兜底读取 `functionCall.thoughtSignature`。
+  - 改后：补齐 OpenAI Chat（`extra_content.google.thought_signature` 流式/非流式及入站回环）、OpenAI Responses（`reasoning.encrypted_content` 流式/非流式）、Anthropic（向未关闭 `thinking` 块补发 `signature_delta` 及非流式对齐）与 `gemini_native.rs` 兜底解码，请求回路原样透传上游签名；入站/切槽开关（#4060）逻辑保持不变。
+- **钉选 CRAG 6.0.23，修复 `count_tokens` 的 `tool-provenance` 400**（#4089，dofastted，Refs #4056）：
+  - 改前：CRAG 6.0.22 在 `count_tokens` 中可能重新加入上游不支持的 `tool-provenance` beta。
+  - 改后：同步 `deploy/payload.json`、推荐目录与协议基线至 `payload-2026.12.13-crag-6.0.23`（内核 `dofastted/crag#98`），保留 6.0.22 可选回滚，授权公钥与 Claude 2.1.337 基线不变。
+- **仅在原池并发满时为 `calibrated` `count_tokens` 回退本地估算**（#4085，holeenlu / dofastted，修 #4074）：
+  - 改前：Anthropic `count_tokens` 不排队，Claude VM 并发满时 `calibrated` 请求直接返回 `503 pool_exhausted` 并引发并行重试。
+  - 改后：仅原池首次 acquire、候选非空、无排除且仅 `SeatsFull` 的 `calibrated` 计数复用本地估算返回 200；`passthrough` 与诊断钉选保留原有错误语义，不改 IPC 契约。
+- **验证与未验证项**：#4085、#4089、#4095 均已通过各自目标 Rust/Node 回归、手破反例及 GitHub CI 门禁（#4095 CI run `49078232421` `rust`/`ci` 全绿）。**未验证**：本次发版尚未部署生产机 `ph24`/`claudeify`，ARM64 镜像与 32 项发布资产由 `release.yml` 流水线构建并核对。
+
 ## 2.0.188 — 2026-12-13 · 身份识别边界对齐：中转 Claude Code 允许缺省 cch（#4084）、识别 Claude CLI 2.1.346 零工具会话命名（#4086）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.187` 之后至 `origin/dev`（`6dd4ffd10`）合入的身份识别功能域 2 个 PR（#4084、#4086）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json` 与配置项，按常规流程升级即可。
