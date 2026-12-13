@@ -824,13 +824,15 @@ test('V7: claude_code_only on /v1/messages/count_tokens rejects bare UA spoof an
   const sessionId = '11111111-1111-4111-8111-111111111111'
   const capOfficial = jsonCapture()
   let seenOfficial = null
+  const sentBetas = []
+  const originalBetas = 'claude-code-20250219,tool-provenance-2026-10-26'
   await handleUserCountTokens(
     {
       headers: {
         'user-agent': 'claude-cli/2.1.321 (external, cli)',
         'anthropic-version': '2023-06-01',
         'anthropic-dangerous-direct-browser-access': 'true',
-        'anthropic-beta': 'claude-code-20250219',
+        'anthropic-beta': originalBetas,
         'x-app': 'cli',
         'x-stainless-lang': 'js',
         'x-stainless-os': 'Linux',
@@ -868,11 +870,16 @@ test('V7: claude_code_only on /v1/messages/count_tokens rejects bare UA spoof an
       }),
       countTokensViaKernel: async (_exec, args) => {
         seenOfficial = args
+        sentBetas.push(args.headers['anthropic-beta'])
+        if (sentBetas.length === 1) {
+          return countTokens400("Unexpected value(s) 'tool-provenance-2026-10-26' for the 'anthropic-beta' header")
+        }
         return { ok: true, status: 200, body: { input_tokens: 7 } }
       },
     },
   )
   assert.equal(capOfficial.calls[0].status, 200)
+  assert.deepEqual(sentBetas, [originalBetas, 'claude-code-20250219'])
   assert.deepEqual(
     seenOfficial.body.tools.map((t) => t.name),
     ['Bash'],
@@ -904,6 +911,68 @@ test('V7: claude_code_only on /v1/messages/count_tokens rejects bare UA spoof an
   assert.equal(inlineSanitized.messages[0].content[0].type, 'tool_addition')
   assert.equal(inlineSanitized.messages[0].content[0].tool.definition.name, 'mcp__inline_fn')
   assert.ok(JSON.stringify(inlineSanitized.messages[1]).includes('Hidden prompt'))
+})
+
+function countTokens400(message) {
+  return { ok: false, status: 400, body: { type: 'error', error: { type: 'invalid_request_error', message } } }
+}
+
+test('count_tokens isolates named beta retries, header failures and non-beta session blocks', async () => {
+  const inbound = { model: 'claude-opus-4-6', messages: [{ role: 'user', content: 'hello' }] }
+  const named =
+    'Unexpected value(s) `tool-provenance-2026-10-26` for the `anthropic-beta` header. Please consult our documentation at platform.claude.com/docs or try again without the header.'
+  const schema = "Invalid tools.0.input_schema; requires anthropic-beta 'tool-provenance-2026-10-26'"
+  const sessionId = '11111111-1111-4111-8111-111111111111'
+  for (const [mode, errors, status, blocks, kernel] of [
+    ['calibrated', [named, named], 200, 0, true],
+    ['passthrough', [named, named], 400, 0, true],
+    ['calibrated', ['Invalid anthropic-beta header'], 400, 0, true],
+    ['calibrated', [named, schema], 400, 1, true],
+    ['calibrated', [schema], 400, 1, false],
+    ['calibrated', ['Unsupported beta: interleaved-thinking-2025-05-14', named], 200, 0, false],
+  ]) {
+    const cap = jsonCapture()
+    const bans = []
+    const sent = []
+    const hop = async (_exec, { headers }) => {
+      sent.push(headers)
+      return countTokens400(errors[sent.length - 1])
+    }
+    await handleUserCountTokens(
+      { headers: { 'x-claude-code-session-id': sessionId } },
+      {},
+      {
+        json: cap.json,
+        requireAuth: () => true,
+        readBody: async () => inbound,
+        cfg: { limits: { max_body_bytes: 1024 * 1024 } },
+        getRoutingConfig: () => ({ compatibility: { count_tokens_mode: mode } }),
+        refusalDevices: { blockSession: (identity) => bans.push(identity.sessionId) },
+        getPoolScheduler: () => ({
+          peekAccount: async () => ({
+            ok: true,
+            vmId: 'vm-ct',
+            accountId: 'acct-ct',
+            vm: { credential_mode: kernel ? 'oauth' : 'setup-token' },
+            workerStatus: { capabilities: kernel ? ['count_tokens_v1'] : [] },
+            exec: { vmId: 'vm-ct' },
+          }),
+        }),
+        countTokensViaKernel: hop,
+        countTokensViaWorker: hop,
+      },
+    )
+    assert.equal(sent.length, errors.length, errors.join('; '))
+    assert.equal(cap.calls[0].status, status)
+    assert.deepEqual(bans, blocks ? [sessionId] : [])
+    if (status === 200) assert.equal(cap.calls[0].body.input_tokens, estimateCountTokensLocally(inbound))
+    if (mode === 'passthrough') assert.equal(cap.calls[0].body.error.message, named)
+    if (!kernel && sent.length === 2) {
+      assert.match(sent[0]['anthropic-beta'], /interleaved-thinking/)
+      assert.doesNotMatch(sent[1]['anthropic-beta'], /interleaved-thinking/)
+      assert.match(sent[1]['anthropic-beta'], /oauth-2025-04-20/)
+    }
+  }
 })
 
 test('count_tokens resyncs and retries once on CRAG license_invalid, and masks persistent license_invalid for end users', async (t) => {

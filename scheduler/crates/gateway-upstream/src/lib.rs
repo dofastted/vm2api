@@ -4948,6 +4948,8 @@ mod tests {
         // 2nd+ requests assert `cache-diagnosis-2026-04-07` and body `diagnostics` were stripped and return 200 OK!
         let call_no = Arc::new(AtomicUsize::new(0));
         let call_no_srv = Arc::clone(&call_no);
+        let count_headers = Arc::new(Mutex::new(Vec::new()));
+        let count_headers_srv = Arc::clone(&count_headers);
         let captured_betas: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_betas_srv = Arc::clone(&captured_betas);
         let captured_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -4958,6 +4960,7 @@ mod tests {
         let srv = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let cn = Arc::clone(&call_no_srv);
+                let counts = Arc::clone(&count_headers_srv);
                 let betas = Arc::clone(&captured_betas_srv);
                 let bodies = Arc::clone(&captured_bodies_srv);
                 tokio::spawn(async move {
@@ -4966,6 +4969,7 @@ mod tests {
                             TokioIo::new(stream),
                             service_fn(move |req: Request<Incoming>| {
                                 let cn = Arc::clone(&cn);
+                                let counts = Arc::clone(&counts);
                                 let betas = Arc::clone(&betas);
                                 let bodies = Arc::clone(&bodies);
                                 async move {
@@ -4982,10 +4986,13 @@ mod tests {
 
                                     let (status, resp_bytes) = if req_path.contains("count_tokens")
                                     {
-                                        (
-                                            StatusCode::OK,
-                                            Bytes::from_static(br#"{"input_tokens":777}"#),
-                                        )
+                                        let mut counts = counts.lock().unwrap();
+                                        counts.push(beta_hdr);
+                                        match counts.len() {
+                                            1 => (StatusCode::BAD_REQUEST, Bytes::from_static(br#"{"error":{"message":"Unexpected value(s) 'cache-diagnosis-2026-04-07' for the 'anthropic-beta' header"}}"#)),
+                                            2 => (StatusCode::OK, Bytes::from_static(br#"{"input_tokens":777}"#)),
+                                            _ => (StatusCode::BAD_REQUEST, Bytes::from_static(br#"{"error":{"message":"Unexpected value(s) 'tool-provenance-2026-10-26' for the 'anthropic-beta' header"}}"#)),
+                                        }
                                     } else {
                                         let idx = cn.fetch_add(1, Ordering::SeqCst);
                                         betas.lock().unwrap().push(beta_hdr);
@@ -5114,21 +5121,22 @@ mod tests {
         pin_hdrs.insert("x-kin-pin-vm", HeaderValue::from_static("vm1"));
         pin_hdrs.insert("x-session-id", HeaderValue::from_static("sess_prefix_w3"));
 
+        let count_request = |id: &'static str| UnifiedRequestContext {
+            request_id: CompactString::const_new(id),
+            endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+            method: "POST".to_owned(),
+            path: "/v1/messages/count_tokens".to_owned(),
+            headers: pin_hdrs.clone(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#,
+            ),
+            api_key: master_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
         let ct_master = runner
-            .execute_unified(UnifiedRequestContext {
-                request_id: CompactString::const_new("req_ct_master"),
-                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
-                method: "POST".to_owned(),
-                path: "/v1/messages/count_tokens".to_owned(),
-                headers: pin_hdrs.clone(),
-                raw_body: Bytes::from_static(
-                    br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#,
-                ),
-                api_key: master_key.clone(),
-                client_ip: None,
-                device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
-            })
+            .execute_unified(count_request("req_ct_master"))
             .await
             .unwrap();
         let UnifiedExecutionOutcome::Immediate(ct_master_resp) = ct_master else {
@@ -5140,6 +5148,28 @@ mod tests {
             ct_json["input_tokens"], 777,
             "count_tokens must forward to upstream instead of local chars/4 estimate"
         );
+        let result = runner
+            .execute_unified(count_request("req_ct_passthrough"))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(rejected) = result else {
+            panic!("expected beta 400")
+        };
+        assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+        assert!(!String::from_utf8_lossy(&rejected.body).contains("refusal_guard"));
+        assert!(runner.sticky_rejected_betas_for("acct-vm1").is_empty());
+        {
+            let counts = count_headers.lock().unwrap();
+            assert_eq!(counts.len(), 4);
+            assert!(counts[0].contains("cache-diagnosis-2026-04-07"));
+            assert!(!counts[1].contains("cache-diagnosis-2026-04-07"));
+            assert!(counts[2].contains("cache-diagnosis-2026-04-07"));
+            assert!(
+                counts
+                    .iter()
+                    .all(|header| !header.contains("tool-provenance"))
+            );
+        }
 
         // C) Turn 1 triggers Sticky Beta 400 -> auto-strips `cache-diagnosis-2026-04-07` & `diagnostics`
         //    on same-slot retry, applies `ACME_SECRET -> CLEAN_CORP` + `virtual_cwd`, and confirms `#3106` prefix cache!
@@ -5167,6 +5197,7 @@ mod tests {
         assert_eq!(call_no.load(Ordering::SeqCst), 2);
         {
             let betas = captured_betas.lock().unwrap();
+            assert!(betas[0].contains("tool-provenance-2026-10-26"));
             assert!(betas[0].contains("cache-diagnosis-2026-04-07"));
             assert!(!betas[1].contains("cache-diagnosis-2026-04-07"));
             let bodies = captured_bodies.lock().unwrap();
@@ -5213,6 +5244,17 @@ mod tests {
         ct_hits_srv: Arc<AtomicUsize>,
         responses: Arc<tokio::sync::Semaphore>,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        count_tokens_upstream_with(ct_hits_srv, responses, |_| {
+            (StatusCode::OK, br#"{"input_tokens":4500}"#)
+        })
+        .await
+    }
+
+    async fn count_tokens_upstream_with(
+        ct_hits_srv: Arc<AtomicUsize>,
+        responses: Arc<tokio::sync::Semaphore>,
+        responder: fn(usize) -> (StatusCode, &'static [u8]),
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -5227,18 +5269,17 @@ mod tests {
                                 let hits = Arc::clone(&hits);
                                 let responses = Arc::clone(&responses);
                                 async move {
-                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    let hit = hits.fetch_add(1, Ordering::SeqCst);
                                     let _permit = responses.acquire().await.unwrap();
+                                    let (status, body) = responder(hit);
                                     Ok::<_, Infallible>(
                                         Response::builder()
-                                            .status(StatusCode::OK)
+                                            .status(status)
                                             .header("content-type", "application/json")
                                             .body(StreamBody::new(futures_util::stream::once(
-                                                async {
+                                                async move {
                                                     Ok::<_, Infallible>(Frame::data(
-                                                        Bytes::from_static(
-                                                            br#"{"input_tokens":4500}"#,
-                                                        ),
+                                                        Bytes::from_static(body),
                                                     ))
                                                 },
                                             )))
@@ -5260,6 +5301,16 @@ mod tests {
         addr: std::net::SocketAddr,
         mode: Option<&str>,
         logs: Arc<MockLogSink>,
+    ) -> FailoverRunner {
+        count_tokens_runner_with_gate(engine, addr, mode, logs, Arc::new(NoopPreDispatchGate))
+    }
+
+    fn count_tokens_runner_with_gate(
+        engine: &Arc<SchedulerEngine>,
+        addr: std::net::SocketAddr,
+        mode: Option<&str>,
+        logs: Arc<MockLogSink>,
+        gate: Arc<dyn PreDispatchGate>,
     ) -> FailoverRunner {
         let mut fleet = MockFleetStore {
             routing_raw: serde_json::json!({
@@ -5291,7 +5342,7 @@ mod tests {
             Arc::new(MockAuthStore::default()),
             Arc::clone(&fleet_arc),
             logs,
-            Arc::new(NoopPreDispatchGate),
+            gate,
             Arc::new(CragUdsClient::new(
                 PathBuf::from("/virtual"),
                 Arc::clone(&fleet_arc),
@@ -5327,14 +5378,65 @@ mod tests {
 
     #[tokio::test]
     async fn count_tokens_modes_calibrated_local_and_passthrough() {
+        #[derive(Default)]
+        struct BanRecorder(Mutex<Vec<String>>);
+        #[async_trait]
+        impl PreDispatchGate for BanRecorder {
+            async fn evaluate(
+                &self,
+                _: &PreDispatchInput<'_>,
+            ) -> Result<PreDispatchDecision, RiskError> {
+                Ok(PreDispatchDecision::Allow)
+            }
+
+            async fn record_upstream_400_refusal_or_session_ban(
+                &self,
+                _: &gateway_store::RiskPrincipal,
+                request_id: &str,
+                _: u16,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<gateway_store::BanRecord>, RiskError> {
+                self.0.lock().unwrap().push(request_id.to_owned());
+                Ok(None)
+            }
+        }
+
         let ct_hits = Arc::new(AtomicUsize::new(0));
-        let (addr, srv) = count_tokens_upstream(
+        let (addr, srv) = count_tokens_upstream_with(
             Arc::clone(&ct_hits),
             Arc::new(tokio::sync::Semaphore::new(1)),
+            |hit| match hit {
+                0 => (StatusCode::OK, br#"{"input_tokens":4500}"#),
+                1 | 2 => (
+                    StatusCode::BAD_REQUEST,
+                    br#"{"error":{"type":"invalid_request_error","message":"Unexpected value(s) `tool-provenance-2026-10-26` for the `anthropic-beta` header. Please consult our documentation at platform.claude.com/docs or try again without the header."}}"#,
+                ),
+                3 => (
+                    StatusCode::BAD_REQUEST,
+                    br#"{"error":{"message":"Invalid anthropic-beta header"}}"#,
+                ),
+                4 => (
+                    StatusCode::BAD_REQUEST,
+                    br#"{"error":{"message":"Invalid tool schema; requires anthropic-beta 'tool-provenance-2026-10-26'"}}"#,
+                ),
+                _ => (
+                    StatusCode::BAD_REQUEST,
+                    br#"{"error":{"message":"Invalid anthropic-beta header"}}"#,
+                ),
+            },
         )
         .await;
         let engine = sample_engine_with_claude_vm();
-        let runner = count_tokens_runner(&engine, addr, None, Arc::default());
+        let bans = Arc::new(BanRecorder::default());
+        let runner = count_tokens_runner_with_gate(
+            &engine,
+            addr,
+            None,
+            Arc::default(),
+            Arc::clone(&bans) as Arc<dyn PreDispatchGate>,
+        );
 
         // 1) Default open + calibrated mode: hits upstream (4500), deducts injected 4-block overhead -> << 4500
         let res_cal = runner
@@ -5370,6 +5472,37 @@ mod tests {
             1,
             "local mode must not dial upstream"
         );
+
+        for (id, expected, hits) in [
+            ("named", 200, 3),
+            ("header", 400, 4),
+            ("schema", 400, 5),
+            ("messages", 400, 6),
+        ] {
+            let mut request = count_tokens_request(id);
+            request
+                .headers
+                .insert("x-session-id", HeaderValue::from_static("same-session"));
+            if id == "messages" {
+                request.endpoint_kind = InboundEndpointKind::AnthropicMessages;
+                request.path = "/v1/messages".to_owned();
+            }
+            let UnifiedExecutionOutcome::Immediate(response) =
+                runner.execute_unified(request).await.unwrap()
+            else {
+                panic!("expected immediate response for {id}")
+            };
+            assert_eq!(response.status.as_u16(), expected, "{id}");
+            assert_eq!(ct_hits.load(Ordering::SeqCst), hits, "{id}");
+            if id == "named" {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+                    local_json
+                );
+            }
+        }
+        assert_eq!(*bans.0.lock().unwrap(), ["schema", "messages"]);
+        assert!(runner.sticky_rejected_betas_for("acct-vm1").is_empty());
 
         srv.abort();
     }
