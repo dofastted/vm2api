@@ -1,0 +1,296 @@
+{
+ "schema": 1,
+ "doc": "The internal HTTP API between the Node control plane and the Rust scheduler / gateway. served_on: scheduler_uds = the Unix socket of kin-scheduler (and of the scheduler embedded in kin-gateway), scheduler_uds_embedded = additionally mounted on that socket only when it is embedded in kin-gateway, gateway_http = the gateway's TCP port. Every request carries x-kin-internal-token. `request`/`response` name the Rust types in scheduler-proto (scheduler_uds endpoints) or describe the body. node_client says whether the Node tree calls it (scheduler-client.mjs, cache/index.mjs). Both sides assert this table: the daemon probes its real router, the gateway scans its route literals, the Node test scans its client.",
+ "endpoints": [
+  {
+   "name": "health",
+   "method": "GET",
+   "path": "/internal/v1/health",
+   "request": null,
+   "response": "HealthResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "live",
+   "method": "GET",
+   "path": "/internal/v1/live",
+   "request": null,
+   "response": "LiveSnapshotResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "bootstrap",
+   "method": "POST",
+   "path": "/internal/v1/bootstrap",
+   "request": "BootstrapRequest",
+   "response": "BootstrapResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "config_sync",
+   "method": "POST",
+   "path": "/internal/v1/config/sync",
+   "request": "ConfigSyncRequest",
+   "response": "ConfigSyncResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "nodes_telemetry",
+   "method": "POST",
+   "path": "/internal/v1/nodes/telemetry",
+   "request": "TelemetryBatchRequest",
+   "response": "TelemetryBatchResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "schedule_acquire",
+   "method": "POST",
+   "path": "/internal/v1/schedule/acquire",
+   "request": "AcquireRequest",
+   "response": "AcquireResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "schedule_switch",
+   "method": "POST",
+   "path": "/internal/v1/schedule/switch",
+   "request": "SwitchRequest",
+   "response": "AcquireResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ],
+   "note": "the response is the next attempt's acquire response"
+  },
+  {
+   "name": "schedule_heartbeat",
+   "method": "POST",
+   "path": "/internal/v1/schedule/heartbeat",
+   "request": "HeartbeatRequest",
+   "response": "HeartbeatResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "schedule_commit",
+   "method": "POST",
+   "path": "/internal/v1/schedule/commit",
+   "request": "CommitRequest",
+   "response": "CommitResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "schedule_release",
+   "method": "POST",
+   "path": "/internal/v1/schedule/release",
+   "request": "ReleaseRequest",
+   "response": "ReleaseResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "schedule_explain",
+   "method": "POST",
+   "path": "/internal/v1/schedule/explain",
+   "request": "AcquireRequest",
+   "response": "ExplainResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "persistence_drain",
+   "method": "POST",
+   "path": "/internal/v1/persistence/drain",
+   "request": "DrainRequest",
+   "response": "DrainResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "sticky_list",
+   "method": "GET",
+   "path": "/internal/v1/sticky",
+   "request": "StickyQuery (query string)",
+   "response": "StickyListResponse",
+   "node_client": false,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "sticky_delete",
+   "method": "DELETE",
+   "path": "/internal/v1/sticky",
+   "request": "StickyQuery (query string) / body",
+   "response": "StickyDeleteResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "daily_session_continuing",
+   "method": "GET",
+   "path": "/internal/v1/daily-session/continuing",
+   "request": "ContinuingNodesQuery (query string)",
+   "response": "ContinuingNodesResponse",
+   "node_client": false,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "admin_unrest",
+   "method": "POST",
+   "path": "/internal/v1/admin/unrest",
+   "request": "UnrestRequest",
+   "response": "UnrestResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "health_observe",
+   "method": "POST",
+   "path": "/internal/v1/health/observe",
+   "request": "HealthObserveRequest",
+   "response": "HealthObserveResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "health_credential_replaced",
+   "method": "POST",
+   "path": "/internal/v1/health/credential-replaced",
+   "request": "HealthCredentialReplacedRequest",
+   "response": "HealthCredentialReplacedResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "health_shadow_report",
+   "method": "GET",
+   "path": "/internal/v1/health/shadow-report",
+   "request": null,
+   "response": "HealthShadowReportResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "health_breaker_reset",
+   "method": "POST",
+   "path": "/internal/v1/health/breaker/reset",
+   "request": "HealthBreakerResetRequest",
+   "response": "HealthBreakerResetResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "cache_invalidate",
+   "method": "POST",
+   "path": "/internal/v1/cache/invalidate",
+   "request": "CacheInvalidateRequest",
+   "response": "CacheInvalidateResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "events",
+   "method": "GET",
+   "path": "/internal/v1/events",
+   "request": "after=<cursor> (query string)",
+   "response": "SchedulerEvent (text/event-stream)",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "gateway_stats",
+   "method": "GET",
+   "path": "/internal/v1/gateway/stats",
+   "request": null,
+   "response": "GatewayStatsResponse",
+   "node_client": false,
+   "served_on": [
+    "scheduler_uds_embedded",
+    "gateway_http"
+   ]
+  },
+  {
+   "name": "spec_reload",
+   "method": "POST",
+   "path": "/internal/v1/spec/reload",
+   "request": "spec reload body",
+   "response": "spec reload result",
+   "node_client": false,
+   "served_on": [
+    "scheduler_uds_embedded",
+    "gateway_http"
+   ]
+  },
+  {
+   "name": "gateway_restoring",
+   "method": "POST",
+   "path": "/internal/v1/gateway/restoring",
+   "request": "{restoring: bool}",
+   "response": "{ok: bool}",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds_embedded",
+    "gateway_http"
+   ]
+  },
+  {
+   "name": "gateway_routes",
+   "method": "GET",
+   "path": "/internal/v1/gateway/routes",
+   "request": null,
+   "response": "route ownership counters",
+   "node_client": false,
+   "served_on": [
+    "gateway_http"
+   ]
+  }
+ ]
+}

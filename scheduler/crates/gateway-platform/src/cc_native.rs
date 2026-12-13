@@ -910,8 +910,32 @@ impl CcNativeBuilder {
 
         let diagnostics_val = if is_count_tokens || !allow_diagnostics {
             None
-        } else if ctx.slot_switched {
-            Some(json!({ "previous_message_id": Value::Null }))
+        } else if ctx.slot_switched || ctx.session_purified {
+            // #3755: a switched / purified session must never forward the caller's
+            // `previous_message_id` (it may point at the old slot); other diagnostics keys
+            // survive. Gateway-tracked ids are keyed by (session, account, node), so once the
+            // switch turn itself is over they are safe to chain on the new slot.
+            let mut reset = draft
+                .passthrough()
+                .anthropic_diagnostics
+                .clone()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            let chained = if ctx.slot_switched {
+                None
+            } else {
+                ctx.previous_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            if let Some(obj) = reset.as_object_mut() {
+                obj.insert(
+                    "previous_message_id".to_owned(),
+                    chained.map_or(Value::Null, |s| Value::String(s.to_owned())),
+                );
+            }
+            Some(reset)
         } else if let Some(existing) = draft
             .passthrough()
             .anthropic_diagnostics
@@ -4138,7 +4162,14 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
             }
         }
     }
-    let seed_part = if !ctx.account_id.is_empty() {
+    let seed_part = if (ctx.slot_switched || ctx.session_purified || ctx.slot_rewrite_required)
+        && ctx
+            .tool_id_seed
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        ctx.tool_id_seed.as_deref().unwrap().trim()
+    } else if !ctx.account_id.is_empty() {
         ctx.account_id.as_str()
     } else if !ctx.slot_id.is_empty() {
         ctx.slot_id.as_str()
@@ -4968,6 +4999,7 @@ pub struct ClaudeUpstreamEventDecoder {
     last_service_tier: Option<CompactString>,
     last_usage_iterations: Option<Vec<Value>>,
     last_message_id: Option<String>,
+    last_stop_details_category: Option<CompactString>,
     active_blocks: BTreeMap<u32, ActiveAnthropicBlock>,
     pending_stop: Option<(FlatStopReason, Option<String>)>,
     saw_stream_activity: bool,
@@ -5001,6 +5033,10 @@ impl ClaudeUpstreamEventDecoder {
 
     pub fn last_message_id(&self) -> Option<&str> {
         self.last_message_id.as_deref()
+    }
+
+    pub fn stop_details_category(&self) -> Option<&str> {
+        self.last_stop_details_category.as_deref()
     }
 
     fn capture_usage_service_tier(&mut self, usage_obj: &Map<String, Value>) {
@@ -5274,6 +5310,15 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             "message_delta" => {
                 self.saw_stream_activity = true;
                 if let Some(delta_obj) = obj.get("delta").and_then(Value::as_object) {
+                    if let Some(cat) = delta_obj
+                        .get("stop_details")
+                        .and_then(|sd| sd.get("category"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.last_stop_details_category = Some(CompactString::from(cat));
+                    }
                     let stop_sequence = delta_obj
                         .get("stop_sequence")
                         .and_then(Value::as_str)

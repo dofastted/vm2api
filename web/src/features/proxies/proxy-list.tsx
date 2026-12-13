@@ -44,6 +44,7 @@ const SORT_LABEL: Record<ProxySortKey, string> = {
   seats: '已绑数',
   geo: '出口地区',
   host: '地址',
+  label: '名称',
 }
 
 const SEAT_FILTERS: { key: ProxyFilter; label: string }[] = [
@@ -233,8 +234,8 @@ export function ProxyList({
 
         {toolbarAction}
 
-        {/* 宽屏用表头排序；表头隐藏时才需要这组下拉。 */}
-        <div className='ms-auto flex items-center gap-1 @3xl/plist:hidden'>
+        {/* 名称和地址共用节点列，宽屏也需要完整的排序菜单。 */}
+        <div className='ms-auto flex items-center gap-1'>
           <Select
             value={sortKey}
             onValueChange={(v) => onSortKey(v as ProxySortKey)}

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import { MAX_ACCOUNTS_PER_REQUEST, maxAccountsPerRequest } from '../core/config.mjs'
+import { maxAccountsPerRequest } from '../core/config.mjs'
 import { isLocalCragEmptyReplaceUnsupportedError } from '../protocol/crag-print-prompt.mjs'
 import {
   classifyUpstreamResult,
@@ -163,7 +163,6 @@ function isKernelCapabilityRejection(result) {
 const DEFAULTS = {
   max_account_switches: 3,
   max_total_attempts: 12,
-  max_accounts_per_request: MAX_ACCOUNTS_PER_REQUEST,
   total_retry_deadline_ms: 120000,
   poison_request_threshold: 2,
   poison_request_window_ms: 30 * 60_000,

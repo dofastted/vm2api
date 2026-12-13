@@ -3907,3 +3907,171 @@ test('runtime admission logs and returns the real cause behind a usage-unverifie
   assert.deepEqual(denied.cause, { code: 'inventory_unreachable', message: 'docker socket unreachable' })
   assert.ok(warnings.some((line) => line.includes('vm-77') && line.includes('inventory_unreachable')))
 })
+
+test('expired host probe backs off exponentially with single-failure grace retry and resets on renewal', async (t) => {
+  let statusCalls = 0
+  let mode = 'fail'
+  let rights
+  const { root, publicDir, connect } = standaloneHost(t, async (url, { body }) => {
+    const req = JSON.parse(body)
+    if (url.endsWith('/redeem')) {
+      rights = issueHostEntitlement(root, req.host_id, {
+        slot_limit: 4,
+        revision: 1,
+        issued_at: Math.floor(Date.now() / 1000) - 3600,
+        expires_at: Math.floor(Date.now() / 1000) - 60,
+      })
+      return Response.json({ ok: true, data: { entitlement: rights.code, ...rights.claims, used_slots: 0 } })
+    }
+    if (url.endsWith('/status')) {
+      statusCalls += 1
+      if (mode === 'fail') return new Response(null, { status: 503 })
+      if (mode === 'unchanged') {
+        return Response.json({
+          ok: true,
+          data: {
+            unchanged: true,
+            revision: rights.claims.revision,
+            expires_at: rights.claims.expires_at,
+            slot_limit: rights.claims.slot_limit,
+          },
+        })
+      }
+      rights = issueHostEntitlement(root, req.host_id, { slot_limit: 4, revision: 2 })
+      return Response.json({ ok: true, data: { entitlement: rights.code, ...rights.claims, used_slots: 0 } })
+    }
+    return new Response(null, { status: 404 })
+  })
+  seedEncryptedPackage(root)
+  const service = connect({
+    expiryBackoffMs: [35, 110, 220],
+    expiryJitterRatio: 0,
+    transientRetryDelayMs: 5,
+  })
+  await service.redeem(voucher())
+
+  // 1st failure: grace retry keeps step 0 (35ms) instead of escalating to 110ms.
+  await assert.rejects(() => service.refreshExpiredEntitlement(), { code: 'crag_subscription_authority_unavailable' })
+  assert.equal(statusCalls, 1)
+
+  // Within 35ms backoff window -> suppressed locally.
+  await service.refreshExpiredEntitlement()
+  assert.equal(statusCalls, 1)
+
+  // After 45ms (> 35ms grace step, < 110ms step 1) -> 2nd failure escalates to step 1 (110ms).
+  await new Promise((r) => setTimeout(r, 45))
+  await assert.rejects(() => service.refreshExpiredEntitlement(), { code: 'crag_subscription_authority_unavailable' })
+  assert.equal(statusCalls, 2)
+
+  // After 45ms (< 110ms step 1) -> still suppressed!
+  await new Promise((r) => setTimeout(r, 45))
+  await service.refreshExpiredEntitlement()
+  assert.equal(statusCalls, 2)
+
+  // After another 80ms (> 110ms step 1) -> renewed entitlement succeeds and resets backoff.
+  mode = 'renew'
+  await new Promise((r) => setTimeout(r, 80))
+  const refreshed = await service.refreshExpiredEntitlement()
+  assert.equal(statusCalls, 3)
+  assert.equal(refreshed.claims.revision, 2)
+  assert.equal(fs.readFileSync(path.join(publicDir, 'entitlement.code'), 'utf8'), rights.code)
+})
+
+test('status() retries once on transient 503, coalesces concurrent probes, and negotiates known_revision with legacy fallback', async (t) => {
+  const statusBodies = []
+  let failNextStatus = false
+  let rejectKnownRevision = false
+  let statusDelayMs = 0
+  let hostId
+  let h2Entitlement
+  let h2Claims
+  const { root, connect } = standaloneHost(t, async (url, { body }) => {
+    const req = JSON.parse(body)
+    if (url.endsWith('/redeem')) {
+      hostId = req.host_id
+      const base = issueHostEntitlement(root, hostId, { slot_limit: 5, revision: 1 })
+      h2Claims = { ...base.claims, version: 2, roster: [] }
+      h2Entitlement = signSubscriptionBytes(root, 'CRAGH2', JSON.stringify(h2Claims))
+      return Response.json({
+        ok: true,
+        data: {
+          entitlement: h2Entitlement,
+          revision: 1,
+          expires_at: h2Claims.expires_at,
+          slot_limit: 5,
+          used_slots: 0,
+          available_slots: 5,
+          reclaim_supported: true,
+        },
+      })
+    }
+    if (url.endsWith('/status')) {
+      statusBodies.push(req)
+      if (statusDelayMs > 0) await new Promise((r) => setTimeout(r, statusDelayMs))
+      if (failNextStatus) {
+        failNextStatus = false
+        return new Response(null, { status: 503, headers: { 'retry-after': '0' } })
+      }
+      if (req.known_revision !== undefined) {
+        if (rejectKnownRevision) {
+          return Response.json({ ok: false, error: { code: 'invalid_request' } }, { status: 400 })
+        }
+        if (req.known_revision === 1) {
+          return Response.json({
+            ok: true,
+            data: { unchanged: true, revision: 1, expires_at: h2Claims.expires_at, slot_limit: 5 },
+          })
+        }
+      }
+      return Response.json({
+        ok: true,
+        data: {
+          entitlement: h2Entitlement,
+          revision: 1,
+          expires_at: h2Claims.expires_at,
+          slot_limit: 5,
+          used_slots: 0,
+          available_slots: 5,
+          reclaim_supported: true,
+        },
+      })
+    }
+    return new Response(null, { status: 404 })
+  })
+  seedEncryptedPackage(root)
+  const service = connect({ transientRetryDelayMs: 5 })
+  await service.redeem(voucher())
+
+  // 1. Single transient 503 on status() automatically retries once and succeeds via known_revision unchanged.
+  failNextStatus = true
+  const s1 = await service.status()
+  assert.equal(s1.state, 'active')
+  assert.equal(s1.available_slots, 5)
+  assert.equal(statusBodies.length, 2)
+  assert.equal(statusBodies[0].known_revision, 1)
+  assert.equal(statusBodies[1].known_revision, 1)
+
+  // 2. Concurrent status() calls coalesce into a single Authority round-trip.
+  statusBodies.length = 0
+  statusDelayMs = 30
+  const [c1, c2] = await Promise.all([service.status(), service.status()])
+  statusDelayMs = 0
+  assert.equal(c1.available_slots, 5)
+  assert.equal(c2.available_slots, 5)
+  assert.equal(statusBodies.length, 1)
+
+  // 3. Older Authority returning 400 invalid_request on known_revision degrades cleanly and stops sending it.
+  statusBodies.length = 0
+  rejectKnownRevision = true
+  const s2 = await service.status()
+  assert.equal(s2.state, 'active')
+  assert.equal(s2.available_slots, 5)
+  assert.equal(statusBodies.length, 2)
+  assert.equal(statusBodies[0].known_revision, 1)
+  assert.equal(statusBodies[1].known_revision, undefined)
+
+  statusBodies.length = 0
+  await service.status()
+  assert.equal(statusBodies.length, 1)
+  assert.equal(statusBodies[0].known_revision, undefined)
+})

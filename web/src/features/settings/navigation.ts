@@ -14,6 +14,7 @@ import {
   RadioTower,
   ScrollText,
   ShieldCheck,
+  Signature,
   Wrench,
   type LucideIcon,
 } from 'lucide-react'
@@ -26,6 +27,7 @@ export const SETTINGS_TABS = [
   ['gemini-config', 'Gemini'],
   ['logs', '日志保留'],
   ['protocol', '协议'],
+  ['thinking-signatures', '思考签名'],
   ['redaction', '脱敏'],
   ['init', '初装'],
   ['health', '探测'],
@@ -61,6 +63,7 @@ export const SETTINGS_NAV_GROUPS: {
     label: '协议',
     items: [
       { id: 'protocol', icon: Fingerprint },
+      { id: 'thinking-signatures', icon: Signature },
       { id: 'redaction', icon: ShieldCheck },
     ],
   },

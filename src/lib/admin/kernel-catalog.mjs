@@ -549,16 +549,16 @@ export const CRAG_PINNED_RELEASES = [
 ]
 
 /**
- * One installer per kernel cache. The release only clears its own reservation, so a
- * forced cancel can free the cache early without a late `finally` freeing the next one.
+ * Multiple installers may share a cache; publication waits until all reservations are released.
  */
 export function reserveKernelInstallCache(projectRoot, kernel) {
   const key = path.resolve(baseFor(projectRoot, kernel))
-  if (installingCaches.has(key)) return null
+  const holders = installingCaches.get(key) || new Set()
   const token = Symbol(key)
-  installingCaches.set(key, token)
+  holders.add(token)
+  installingCaches.set(key, holders)
   return () => {
-    if (installingCaches.get(key) === token) installingCaches.delete(key)
+    if (holders.delete(token) && holders.size === 0) installingCaches.delete(key)
   }
 }
 

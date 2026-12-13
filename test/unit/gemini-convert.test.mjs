@@ -4108,6 +4108,80 @@ test('K2 & P1 tool call ID pairing: id-less/mismatched FIFO binding, legacy func
   )
 })
 
+test('Antigravity rejects partial, duplicate, or unknown results for an explicit tool batch', () => {
+  const makeBody = (results) => ({
+    model: 'gemini-3-pro',
+    messages: [
+      { role: 'user', content: 'read three files' },
+      {
+        role: 'assistant',
+        content: ['a', 'b', 'c'].map((id) => ({
+          type: 'tool_use',
+          id: `toolu_${id}`,
+          name: 'read_probe',
+          input: { path: `${id}.txt` },
+        })),
+      },
+      {
+        role: 'user',
+        content: results.map(([id, content]) => ({
+          type: 'tool_result',
+          tool_use_id: id,
+          content,
+        })),
+      },
+    ],
+  })
+  const complete = makeBody([
+    ['toolu_c', 'result-c'],
+    ['toolu_a', 'result-a'],
+    ['toolu_b', 'result-b'],
+  ])
+  const completeIr = parseInboundToGemini('anthropic', complete)
+  const duplicateCalls = makeBody([
+    ['toolu_a', 'result-a'],
+    ['toolu_b', 'result-b'],
+  ])
+  duplicateCalls.messages[1].content[2].id = 'toolu_b'
+  assert.throws(
+    () => validateAntigravityTargetAdmission('anthropic', duplicateCalls),
+    (error) => error?.status === 400 && error?.details?.reason === 'unmatched_tool_result',
+  )
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('anthropic', complete, { ir: completeIr }))
+  const wire = buildGeminiRequest(completeIr, { target: 'antigravity' })
+  assert.deepEqual(
+    wire.contents.at(-1).parts.map(({ functionResponse }) => [functionResponse.id, functionResponse.response.result]),
+    [
+      ['toolu_c', 'result-c'],
+      ['toolu_a', 'result-a'],
+      ['toolu_b', 'result-b'],
+    ],
+  )
+  for (const results of [
+    [
+      ['toolu_a', 'result-a'],
+      ['toolu_c', 'result-c'],
+    ],
+    [
+      ['toolu_a', 'result-a'],
+      ['toolu_a', 'duplicate'],
+      ['toolu_b', 'result-b'],
+    ],
+    [
+      ['toolu_a', 'result-a'],
+      ['toolu_b', 'result-b'],
+      ['unknown', 'wrong'],
+    ],
+  ]) {
+    const body = makeBody(results)
+    const ir = parseInboundToGemini('anthropic', body)
+    assert.throws(
+      () => validateAntigravityTargetAdmission('anthropic', body, { ir }),
+      (error) => error?.status === 400 && error?.details?.reason === 'unmatched_tool_result',
+    )
+  }
+})
+
 test('K1 & K3 control-char stripping, surgical CLI slash escaping, media-only fallback, and strict multi-turn prefix byte stability', () => {
   // 1. Control chars: C0, DEL, Unicode C1, and ANSI OSC/CSI/DCS stripped cleanly
   const noisy = 'A\x00\x07\x08\x0b\x0c\x1f\x7f\u0085\u009b31m\x1b]0;title\x07\x1bP1$r\x1b\\B\n\tC'

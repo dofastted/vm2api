@@ -29,7 +29,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { EmptyNotice, Group, ToggleItem, ToggleList } from './blocks'
 import { refusalGuardsQueryOptions } from './queries'
 import { RiskPolicyForm } from './risk-policy-form'
-import { formatBanReasonLabel } from './upstream-400'
+import { formatBanReasonLabel, formatDurationMinutes } from './upstream-400'
 
 function CopyIdButton({ value, label }: { value: string; label: string }) {
   const [copied, setCopied] = useState(false)
@@ -98,6 +98,9 @@ export function RefusalSettings({
   if (!q.data) return <SettingsLoading />
   const data = q.data
   const similarity = data.similarity ?? 90
+  const sessionBlockLabel = formatDurationMinutes(
+    data.risk_audit?.session_block_minutes
+  )
 
   return (
     <div className='space-y-8 p-4'>
@@ -109,7 +112,7 @@ export function RefusalSettings({
           <ToggleList>
             <ToggleItem
               label='封锁拒答会话'
-              desc='同时控制上游拒答永久封锁、上游 400 10 分钟封锁与 JEV 会话封锁；关闭后不再拦截已封锁会话，不受下面拒答缓存总开关影响。'
+              desc={`同时控制上游拒答永久封锁、上游 400 ${sessionBlockLabel}封锁与 JEV 会话封锁；关闭后不再拦截已封锁会话，不受下面拒答缓存总开关影响。`}
             >
               <Switch
                 checked={data.session_block_enabled !== false}
@@ -121,7 +124,7 @@ export function RefusalSettings({
             </ToggleItem>
             <ToggleItem
               label='Google 429 会话封禁'
-              desc='默认关闭（不拦截 Google 请求）。开启后 Google/Gemini 上游 429 触发止损并封锁该会话 10 分钟。'
+              desc={`默认关闭（不拦截 Google 请求）。开启后 Google/Gemini 上游 429 触发止损并封锁该会话 ${sessionBlockLabel}。`}
             >
               <Switch
                 checked={data.gemini_429_block_enabled === true}

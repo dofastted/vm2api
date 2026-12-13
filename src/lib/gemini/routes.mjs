@@ -8847,10 +8847,6 @@ export function createGeminiPublicHandler({
             ? 'refusal_session'
             : 'refusal_guard'
       } else {
-        // No session ban was written (no session id, or session blocking is off): the request
-        // reached upstream and failed there. Log the real upstream error so the request log does
-        // not show it as a session/refusal interception; the client still gets the 上游不支持 copy,
-        // so keep the fields describing that response but none that claim a block.
         logBag.error_code = typeof error?.code === 'string' && error.code ? error.code : 'gemini_upstream_error'
         const {
           blocked_by: _blockedBy,
@@ -8870,7 +8866,7 @@ export function createGeminiPublicHandler({
         if (ownLogCtx && !hasFinishHook) finishOwnLog(200)
         return { handled: true }
       }
-      res.setHeader?.('x-should-retry', 'false')
+      if (errDetails?.retryable === false) res.setHeader?.('x-should-retry', 'false')
       const response = respondJson(
         errStatus,
         protocolErrorBody(protocol, errStatus, errCode, errMessage, errDetails, errType),

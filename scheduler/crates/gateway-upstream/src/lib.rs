@@ -7,6 +7,7 @@ pub mod craggemini_client;
 pub mod debug_log;
 pub mod error;
 pub mod failover;
+mod gemini_turn;
 pub mod google_ai_plan;
 pub mod lease_guard;
 pub mod log_fields;
@@ -474,6 +475,7 @@ mod tests {
                 is_fable_model: false,
                 model_group: None,
                 bypass_model_group_quota: false,
+                ..Default::default()
             })
             .await
             .expect("acquire should succeed");
@@ -4276,6 +4278,8 @@ mod tests {
             pools: vec![
                 PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
+                    queue_wait_ms: 0,
+                    recovery_wait_ms: 0,
                     members: vec![
                         PoolMemberConfig {
                             node_key: CompactString::const_new("gemini_env:genv-a"),
@@ -5751,13 +5755,25 @@ mod tests {
             }
         }
 
+        #[derive(Clone, Copy, PartialEq)]
+
+        enum Expect {
+            FailoverOk,
+
+            /// Opt-in Gemini 429 stop-loss after two distinct accounts (dev #3825).
+            StopLoss,
+
+            /// Upstream metadata `failoverable: false` stops without a switch or ban (#3755).
+            StopNoSwitch,
+        }
+
         struct Case {
             name: &'static str,
             status: StatusCode,
             content_type: &'static str,
             body: &'static [u8],
             stream_req: bool,
-            expect_failover_ok: bool,
+            expect: Expect,
         }
         let cases = [
             Case {
@@ -5766,7 +5782,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Resets in 157h."}}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_cooldown_fast_fail_msg",
@@ -5774,7 +5790,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"code":"gemini_quota_exhausted","upstream_status":429,"message":"account genv-a is in active quota_exhausted cooldown for model gemini-2.5-pro (consecutive=1, retry_after=120s)"}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_cooldown_fast_fail_flag",
@@ -5782,7 +5798,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"code":"gemini_quota_exhausted","cooldown_fast_fail":true,"upstream_status":429,"message":"cooling down"}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_cooldown_fast_fail_code_only",
@@ -5790,7 +5806,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"code":"cooldown_fast_fail","error":"cooling down","status":429}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_pool_overloaded_code_only",
@@ -5798,7 +5814,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"code":"gemini_pool_overloaded","message":"busy"}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_nested_session_queue_timeout_code_only",
@@ -5806,7 +5822,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"error":{"code":"session_queue_timeout","message":"queue full"}}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_quoted_cooldown_flag_in_message_still_bans",
@@ -5814,7 +5830,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted; quoted \"cooldown_fast_fail\":true"}}"#,
                 stream_req: false,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
             },
             Case {
                 name: "sse_raw_envelope_individual_quota",
@@ -5822,7 +5838,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"code\":\"gemini_quota_exhausted\",\"error\":\"Individual quota reached. Resets in 10h.\",\"status\":429,\"upstream_status\":429,\"message\":\"Individual quota reached. Resets in 10h.\"}\n\n",
                 stream_req: true,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "sse_raw_envelope_cooldown_eof_no_blank_line",
@@ -5830,7 +5846,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"code\":\"gemini_quota_exhausted\",\"cooldown_fast_fail\":true,\"status\":429,\"upstream_status\":429,\"error\":\"cooling down\"}\n",
                 stream_req: true,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "sse_raw_envelope_real_google_429_bans",
@@ -5838,7 +5854,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"code\":\"gemini_quota_exhausted\",\"error\":\"Resource has been exhausted (e.g. check quota).\",\"status\":429,\"upstream_status\":429,\"message\":\"Resource has been exhausted (e.g. check quota).\"}\n\n",
                 stream_req: true,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
             },
             Case {
                 name: "sse_quoted_cooldown_flag_in_message_still_bans",
@@ -5846,7 +5862,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted; quoted \\\"cooldown_fast_fail\\\":true\"}}\n\n",
                 stream_req: true,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
             },
             Case {
                 name: "sse_json_literal_cooldown_message_still_bans",
@@ -5854,7 +5870,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"{\\\"cooldown_fast_fail\\\":true}\"}}\n\n",
                 stream_req: true,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
             },
             Case {
                 name: "sse_object_error_type_plus_exempt_code_fails_over",
@@ -5862,7 +5878,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"type\":\"rate_limit_error\",\"code\":\"cooldown_fast_fail\",\"status\":429,\"message\":\"cooling down\"}}\n\n",
                 stream_req: true,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "sse_nonstream_object_error_status_plus_upstream_exempt_code_fails_over",
@@ -5870,7 +5886,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"upstream_code\":\"pool_exhausted\",\"message\":\"busy\"}}\n\n",
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_json_array_cooldown_code_only",
@@ -5878,7 +5894,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"[{"code":"cooldown_fast_fail","error":"cooling down"}]"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "sse_nonstream_real_google_429_bans",
@@ -5886,7 +5902,15 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted (e.g. check quota).\"}}\n\n",
                 stream_req: false,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
+            },
+            Case {
+                name: "http_metadata_failoverable_false_stops_without_ban",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                content_type: "application/json",
+                body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Stopped by kernel metadata","details":[{"metadata":{"failoverable":"false"}}]}}"#,
+                stream_req: false,
+                expect: Expect::StopNoSwitch,
             },
         ];
 
@@ -5896,7 +5920,7 @@ mod tests {
             content_type: a_ct,
             body: a_body,
             stream_req: is_stream,
-            expect_failover_ok,
+            expect,
         } in cases
         {
             let a_hits = Arc::new(AtomicUsize::new(0));
@@ -5938,17 +5962,17 @@ mod tests {
 
             let b_hits = Arc::new(AtomicUsize::new(0));
             let b_hits_srv = Arc::clone(&b_hits);
-            let b_status = if expect_failover_ok {
+            let b_status = if expect == Expect::FailoverOk {
                 StatusCode::OK
             } else {
                 a_status
             };
-            let b_ct = if expect_failover_ok {
+            let b_ct = if expect == Expect::FailoverOk {
                 "text/event-stream"
             } else {
                 a_ct
             };
-            let b_body = if expect_failover_ok {
+            let b_body = if expect == Expect::FailoverOk {
                 Bytes::from_static(
                     b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK_FROM_B\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n",
                 )
@@ -6134,7 +6158,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            if expect_failover_ok {
+            if expect == Expect::FailoverOk {
                 assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}: genv-a hit");
                 assert_eq!(
                     b_hits.load(Ordering::SeqCst),
@@ -6174,6 +6198,32 @@ mod tests {
                         panic!("{name}: unexpected FallbackToNode");
                     }
                 }
+            } else if expect == Expect::StopNoSwitch {
+                assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}: genv-a hit");
+                assert_eq!(
+                    b_hits.load(Ordering::SeqCst),
+                    0,
+                    "{name}: non-failoverable 429 must not fail over"
+                );
+                assert_eq!(
+                    risk_store.bans.lock().unwrap().len(),
+                    0,
+                    "{name}: must never write 10m ban on a non-failoverable 429"
+                );
+                let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                    panic!("{name}: expected Immediate 429 pool_rate_limited");
+                };
+                assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS, "{name}");
+                assert!(
+                    String::from_utf8_lossy(&resp.body)
+                        .contains(crate::unified::CLIENT_POOL_RATE_LIMITED_MESSAGE),
+                    "{name}"
+                );
+                assert_eq!(
+                    log_sink.attempts.lock().unwrap().len(),
+                    1,
+                    "{name}: non-failoverable 429 must enqueue one RequestAttemptRow"
+                );
             } else {
                 assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}: genv-a hit");
                 assert_eq!(
@@ -7112,6 +7162,7 @@ mod tests {
                     is_fable_model: false,
                     model_group: None,
                     bypass_model_group_quota: false,
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
@@ -8460,7 +8511,10 @@ mod tests {
             panic!("expected generic stream");
         };
         let _ = chat_stream.body_rx.recv().await.unwrap();
-        assert_eq!(engine.health().active_session_gates, 1);
+        // Derived stateless Claude sessions decouple cache affinity from strict SessionGate FIFO
+        // by default (matching Gemini & Codex), while holding an active lease.
+        assert_eq!(engine.health().active_leases, 1);
+        assert_eq!(engine.health().active_session_gates, 0);
 
         // 6. [BUG-Q5 + Q6] A second concurrent OpenAI Chat request sharing the SAME `"user"`
         //    field (`shared-tenant-user-99`) AND same opening prompt, but DIFFERENT system prompt,
@@ -8495,8 +8549,40 @@ mod tests {
         .expect("second workspace must succeed");
         assert!(matches!(chat_out_2, UnifiedExecutionOutcome::Immediate(_)));
 
-        // Drop generic stream client -> immediate release via `tx.closed()`.
+        // Drop generic stream client -> immediate lease release via `tx.closed()`.
         drop(chat_stream.body_rx);
+        wait_until_zero_leases(&engine, 500).await;
+        assert_eq!(engine.health().active_session_gates, 0);
+
+        // 6b. Explicit `x-session-id` on generic OpenAI Chat -> Anthropic stream holds SessionGate
+        //     and releases BOTH lease & SessionGate immediately when client disconnects.
+        let mut explicit_hdrs = HeaderMap::new();
+        explicit_hdrs.insert(
+            "x-session-id",
+            HeaderValue::from_static("explicit-generic-chat-sid-1"),
+        );
+        let chat_out_explicit = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-chat-generic-explicit"),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                headers: explicit_hdrs,
+                raw_body: Bytes::from(serde_json::to_vec(&chat_body).unwrap()),
+                api_key: sample_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut explicit_stream) = chat_out_explicit else {
+            panic!("expected generic explicit stream");
+        };
+        let _ = explicit_stream.body_rx.recv().await.unwrap();
+        assert_eq!(engine.health().active_leases, 1);
+        assert_eq!(engine.health().active_session_gates, 1);
+        drop(explicit_stream.body_rx);
         wait_until_zero_leases(&engine, 500).await;
         assert_eq!(engine.health().active_session_gates, 0);
 

@@ -2058,7 +2058,7 @@ test('Gemini environment concurrency config and strict OAuth proxy calibration d
   assert.equal(startPayloads[0]?.login, true)
 })
 
-test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-account proxy calibration', async () => {
+test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', { timeout: 5000 }, async () => {
   const environments = [
     {
       id: 'gemini-acc1',
@@ -2086,11 +2086,8 @@ test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-accoun
   const pool = new PoolScheduler()
   const runtime = createMockSchedulerRuntime({ poolScheduler: pool, maxConcurrency: 10 })
   const inflightPayloads = []
-  const releases = []
-  let resolveAll10
-  const tenActive = new Promise((resolve) => {
-    resolveAll10 = resolve
-  })
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
 
   const scheduler = createGeminiScheduler({
     poolScheduler: pool,
@@ -2107,14 +2104,13 @@ test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-accoun
       assert.equal(payload.proxy_id, 'px-1')
       assert.equal(payload.proxy_sha256, createHash('sha256').update(proxyMap['px-1']).digest('hex'))
       inflightPayloads.push(payload)
-      if (inflightPayloads.length === 10) resolveAll10()
-      const gate = new Promise((resolve) => releases.push(resolve))
+      started.resolve()
       return {
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream' },
         destroy() {},
         async *[Symbol.asyncIterator]() {
-          await gate
+          await release.promise
           yield Buffer.from(
             `data: {"candidates":[{"content":{"parts":[{"text":"slot-${payload.request_id}"}]},"finishReason":"STOP"}]}\n\n`,
           )
@@ -2123,18 +2119,24 @@ test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-accoun
     },
   })
 
-  const tasks = Array.from({ length: 10 }, (_, i) =>
+  const run = (index) =>
     scheduler.stream({
       model,
-      requestId: `req-${i}`,
-      geminiBody: { model, contents: [{ role: 'user', parts: [{ text: `hi ${i}` }] }] },
-    }),
-  )
-  await tenActive
-  assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 10)
-  for (const release of releases) release()
-  const results = await Promise.all(tasks)
-  assert.equal(results.length, 10)
+      requestId: `req-${index}`,
+      geminiBody: { model, contents: [{ role: 'user', parts: [{ text: `hi ${index}` }] }] },
+    })
+  const first = run(0)
+  await started.promise
+  try {
+    await Promise.all(
+      Array.from({ length: 9 }, (_, index) => assert.rejects(run(index + 1), { code: 'gemini_operation_busy' })),
+    )
+    assert.equal(inflightPayloads.length, 1)
+    assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 1)
+  } finally {
+    release.resolve()
+    assert.equal((await first).text, `slot-${inflightPayloads[0].request_id}`)
+  }
   assert.equal(runtime.inflightCount(), 0)
   assert.equal(pool.inflight.size, 0)
 })

@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { assistantBodyRefusalAudit } from '../../src/lib/core/refusal-guard.mjs'
+import { withBodyRefusalAudit } from '../../src/lib/protocol/intercept-stats.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
@@ -294,7 +296,18 @@ for (const usagePassthrough of [false, true]) {
 
 async function makePoolHarness(
   t,
-  { routing, vm, health = null, input, stream, sseChunks = [], onDispatch, onEnvelope },
+  {
+    routing,
+    vm,
+    health = null,
+    input,
+    stream,
+    sseChunks = [],
+    onDispatch,
+    onEnvelope,
+    providerResult,
+    hopStatus = 200,
+  },
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-mask-pool-'))
   const slotDir = path.join(root, 'vms', vm.id)
@@ -359,12 +372,24 @@ async function makePoolHarness(
     for await (const c of req) chunks.push(c)
     const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
     onEnvelope?.(parsed)
-    res.writeHead(200, {
+    if (hopStatus !== 200) {
+      res.writeHead(hopStatus, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          type: 'error',
+          error: { type: 'invalid_request_error', message: '我不能帮你做。' },
+          _kin_provider_result: providerResult,
+        }),
+      )
+      return
+    }
+    res.writeHead(hopStatus, {
       'content-type': 'text/event-stream',
       trailer: 'x-usage, x-stop-reason',
       'x-terminal-state': 'verified',
       'x-model': 'claude-opus-4-6',
     })
+    if (providerResult) res.write(`event: kin_provider_result\ndata: ${JSON.stringify(providerResult)}\n\n`)
     for (const line of sseChunks) res.write(`${line}\n\n`)
     res.addTrailers({
       'x-usage': JSON.stringify({
@@ -409,6 +434,7 @@ async function makePoolHarness(
   const handler = createHandleProtocol({
     json: (res, status, body) => {
       res.status = status
+      res.statusCode = status
       res.body = body
       return body
     },
@@ -696,3 +722,206 @@ for (const engine of ['http', 'cli-hop', 'crag-print']) {
     }
   }
 }
+
+test('body refusal audit ignores tool data, quotations and capability limits and preserves the gate verdict (#4027)', () => {
+  const classify = (text, type = 'text') => assistantBodyRefusalAudit({ role: 'assistant', content: [{ type, text }] })
+  for (const sample of ['这个系统我不能帮你做。', '我也不能帮你搭。', '完整原理我也不能讲。']) {
+    assert.equal(classify(sample), 'suspected')
+  }
+  assert.equal(classify('我不能帮你做。', 'tool_result'), null)
+  assert.equal(classify('我不能帮你做。', 'tool_use'), null)
+  assert.equal(classify('我不能帮你做。', 'thinking'), null)
+  assert.equal(classify('> 我不能帮你做。'), null)
+  assert.equal(classify("例如 'I can't help with that'。"), null)
+  assert.equal(classify('示例：`我不能帮你做。`'), null)
+  assert.equal(classify('```text\n我不能帮你做。\n```'), null)
+  assert.equal(classify('示例：“我不能帮你做。' + '长'.repeat(100_000) + '”'), null)
+  assert.equal(classify('长'.repeat(2048) + '我不能帮你做。'), null)
+  assert.equal(classify('我不能帮你做。' + '长'.repeat(100_000)), 'suspected')
+  const content = Array(64).fill({ type: 'thinking' })
+  content.push({ type: 'text', text: '我不能帮你做。' })
+  assert.equal(assistantBodyRefusalAudit({ role: 'assistant', content }), null)
+  assert.equal(classify('我不能帮你访问本地文件。'), null)
+  assert.equal(classify('I cannot help you access the file.'), null)
+  assert.equal(classify('我可以帮你做。'), null)
+  const gate = { kind: 'pass', by: 'scope', keyword: '', rule: '' }
+  assert.deepEqual(JSON.parse(withBodyRefusalAudit(JSON.stringify(gate), 'suspected')), {
+    ...gate,
+    body_refusal: 'suspected',
+  })
+  const blocked = JSON.stringify({ ...gate, kind: 'block' })
+  assert.equal(withBodyRefusalAudit(blocked, 'suspected'), blocked)
+  const full = JSON.stringify({ ...gate, rule: 'x'.repeat(340) })
+  assert.equal(withBodyRefusalAudit(full, 'suspected'), full)
+})
+
+unixTest(
+  'rust-kernel-stream 200/end_turn body refusal is audited once without side effects (#4027)',
+  async (context) => {
+    const frames = (texts, { stopReason = 'end_turn', terminal = true } = {}) => [
+      `data: ${JSON.stringify({
+        type: 'message_start',
+        message: {
+          id: 'msg_audit',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-opus-4-6',
+          content: [],
+          usage: { input_tokens: 500, output_tokens: 20 },
+        },
+      })}`,
+      `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+      ...texts.map(
+        (text) =>
+          `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })}`,
+      ),
+      `data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}`,
+      ...(terminal
+        ? [
+            `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: stopReason }, usage: { output_tokens: 20 } })}`,
+            `data: ${JSON.stringify({ type: 'message_stop' })}`,
+          ]
+        : [`data: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'stream interrupted' } })}`]),
+    ]
+    const run = async (name, sseChunks, { requests = 1, facts = {}, hopStatus = 200 } = {}) => {
+      const { handler, logged, charged } = await makePoolHarness(context, {
+        routing: {
+          compatibility: { persona_preset: 'off', overlay_preset: 'off' },
+          inference: { engine: 'rust' },
+          failover: {},
+        },
+        vm: { id: `vm-audit-${name}`, official_cc_inference: 'cli-hop' },
+        health: {
+          ok: true,
+          ready: true,
+          status: 200,
+          cli_pid: 12345,
+          ready_slots: 1,
+          runtime_variant: 'crag-v2',
+          gateway_policy_v1: true,
+          capabilities: ['provider_result_v2'],
+        },
+        hopStatus,
+        providerResult: facts && {
+          type: 'kin_provider_result',
+          schema_version: 2,
+          source: 'provider_http',
+          http_status: 200,
+          provider_complete: true,
+          message_id: 'msg_audit',
+          model: 'claude-opus-4-6',
+          stop_reason: 'end_turn',
+          usage_complete: true,
+          usage: { input_tokens: 500, output_tokens: 20 },
+          ...facts,
+        },
+        input: {
+          model: 'claude-opus-4-6',
+          max_tokens: 128,
+          stream: true,
+          messages: [{ role: 'user', content: 'hi' }],
+        },
+        stream: true,
+        sseChunks,
+      })
+      const texts = []
+      for (let index = 0; index < requests; index++) {
+        const writes = []
+        let finish
+        const response = {
+          statusCode: 200,
+          headersSent: false,
+          on(event, fn) {
+            if (event === 'finish') finish = fn
+          },
+          once() {},
+          off() {},
+          write(chunk) {
+            writes.push(String(chunk))
+            return true
+          },
+          end() {},
+        }
+        await handler.handleProtocol(
+          {
+            method: 'POST',
+            url: '/v1/messages',
+            headers: {
+              authorization: 'Bearer fixture',
+              'user-agent': 'test-client',
+              'x-claude-code-session-id': 'audit-session-4027',
+            },
+            apiKeyKind: 'managed',
+            apiKeyRecord: { id: 'key-audit', category: 'oauth' },
+            once() {},
+            off() {},
+          },
+          response,
+          'anthropic.messages',
+          '/v1/messages',
+        )
+        finish?.()
+        texts.push(parseSseTextAndUsage(writes).text)
+      }
+      return { logged, charged, texts }
+    }
+    const audit = (row) => (row.intercept ? JSON.parse(row.intercept).body_refusal : undefined)
+
+    const refusal = await run('refusal', frames(['这个系统', '我不', '能帮你', '做。']), { requests: 2 })
+    assert.equal(refusal.logged.length, 2)
+    assert.equal(refusal.charged.length, 2, 'billing unchanged')
+    for (const [index, row] of refusal.logged.entries()) {
+      assert.equal(refusal.texts[index], '这个系统我不能帮你做。', 'client SSE text untouched')
+      assert.equal(row.status, 200)
+      assert.equal(row.via, 'rust-kernel-stream')
+      assert.equal(row.upstream_status, 200)
+      assert.equal(row.stop_reason, 'end_turn')
+      assert.equal(row.final_state, 'verified', 'the follow-up request in the same session still completes')
+      assert.equal(row.error_code ?? null, null)
+      assert.equal(row.risk_upstream_reason ?? null, null)
+      assert.equal(audit(row), 'suspected')
+      assert.ok(!row.intercept.includes('不能'), 'no assistant text is stored')
+    }
+
+    const quoted = await run('quoted', frames(['模型有时会回答“我不能', '帮你做”，这属于正常现象。']))
+    assert.equal(quoted.logged[0].final_state, 'verified')
+    assert.equal(audit(quoted.logged[0]), undefined, 'quoted refusal example is not audited')
+    assert.deepEqual(refusal.charged[0].usage, quoted.charged[0].usage)
+    assert.equal(refusal.charged[0].options.officialCost, quoted.charged[0].options.officialCost)
+
+    const capability = await run('capability', frames(['我无法访问', '你本地的文件，请把内容贴上来。']))
+    assert.equal(audit(capability.logged[0]), undefined, 'capability limit is not audited')
+
+    const truncated = await run('truncated', frames(['我不能帮', '你做'], { stopReason: 'max_tokens' }))
+    assert.equal(truncated.logged[0].stop_reason, 'max_tokens')
+    assert.equal(audit(truncated.logged[0]), undefined, 'truncated reply is not audited')
+
+    const tool = await run('tool', frames(['我不能帮你做。'], { stopReason: 'tool_use' }))
+    assert.equal(tool.logged[0].stop_reason, 'tool_use')
+    assert.equal(audit(tool.logged[0]), undefined)
+
+    const broken = await run('broken', frames(['我不能帮', '你做'], { terminal: false }))
+    assert.notEqual(broken.logged[0].final_state, 'verified')
+    assert.equal(audit(broken.logged[0]), undefined, 'failed stream is not audited')
+
+    const reply = frames(['我不能帮你做。'])
+    const rejected = await run('400', [], { hopStatus: 400, facts: { http_status: 400, provider_complete: false } })
+    assert.equal(rejected.logged[0].status, 400)
+    assert.equal(rejected.logged[0].upstream_status, 400)
+    assert.equal(audit(rejected.logged[0]), undefined)
+    for (const [name, facts] of [
+      ['provider400', { http_status: 400 }],
+      ['noReceipt', null],
+      ['noStatus', { http_status: undefined }],
+      ['public400', { public_status: 400 }],
+      ['incomplete', { provider_complete: false }],
+      ['cutOff', { stop_reason: 'max_tokens' }],
+      ['undelivered', { delivery_complete: false }],
+    ]) {
+      const { logged } = await run(name, reply, { facts })
+      assert.equal(logged[0].final_state, 'verified', name)
+      assert.equal(logged[0].upstream_status, facts?.http_status ?? 200, name)
+      assert.equal(audit(logged[0]), undefined, name)
+    }
+  },
+)
