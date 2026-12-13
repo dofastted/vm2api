@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.12-codex-kernel-0.5.9",
-  "crag_release": "payload-2026.12.12-crag-6.0.22",
+  "crag_release": "payload-2026.12.13-crag-6.0.23",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.22-crag-v2",
-      "size": 824512,
-      "sha256": "7f0313abb35d62408dd0b1b8e46684bcb41014cd5d01dfc05c9168d840960063"
+      "asset": "crag-v2-amd64-v6.0.23-crag-v2",
+      "size": 824496,
+      "sha256": "dc6bf43c62fb01e32769e44f03225617e2fee53ecf0986433b22d53a1f2d9d2e"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.22-crag-v2.payload.enc",
-      "size": 9632844,
-      "sha256": "6997cebcdda9ee9a327de8aad7ac54e839ecba0fa5e93e73713667d9be0a2967"
+      "asset": "crag-v2-amd64-v6.0.23-crag-v2.payload.enc",
+      "size": 9633468,
+      "sha256": "5f1aaa22fa123a3015a44d7f5e4826272224bece0e3f0a227197eb5922c66dfc"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.22-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.23-manifest.json",
       "size": 3311,
-      "sha256": "c36bab592975768b1d74073753ac6235fba2ac443f245d085e3971dd6fa908c2"
+      "sha256": "b91e4ace59b1e77f08d724157ef99a9f1bb67bfabb864689e95b79c06d9a325b"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204047372,
-      "sha256": "a5f2b01226f987e5d956253ce1bcb277c6f14b21c967919efe1f35f14038ac51"
+      "size": 204047981,
+      "sha256": "9b9f001bf1b559867c45021156b4b16dbe06fe468e57af7203d375134c193386"
     }
   ]
 }

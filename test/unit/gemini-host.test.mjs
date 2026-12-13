@@ -1271,6 +1271,166 @@ test('agy CLI terminal OAuth flow validates links, backfills code over WS, commi
   )
 })
 
+test('terminal login still runs onLoginComplete if WS disconnects or backpressures during final terminal-io', async (t) => {
+  const pool = {
+    snapshot: () => ({ proxies: [bound] }),
+    getProxyByIdWithAuth: (id) => (id === bound.id ? { url: proxyUrl } : null),
+  }
+
+  // Case 1: Client WS closes while the final `terminal-io` poll returning `login_complete: true` is in flight.
+  {
+    const committedEnv = { ...record, auth_state: 'authorized', auth_method: 'oauth' }
+    const loginCalls = []
+    let releaseFinalIo
+    let stopCalls = 0
+    const ioInFlight = new Promise((resolve) => {
+      releaseFinalIo = () =>
+        resolve({
+          data: '',
+          closed: true,
+          login_complete: true,
+          environment: committedEnv,
+        })
+    })
+    let ioStarted
+    const ioStartedPromise = new Promise((resolve) => {
+      ioStarted = resolve
+    })
+    let stopResolve
+    const stopped = new Promise((resolve) => {
+      stopResolve = resolve
+    })
+
+    const term = createGeminiTerminal({
+      proxyPool: () => pool,
+      onLoginComplete: async (id, env) => {
+        loginCalls.push([id, env])
+        return env
+      },
+      callHost: async (op) => {
+        if (op === 'get') return record
+        if (op === 'terminal-start') return { ok: true }
+        if (op === 'terminal-io') {
+          ioStarted()
+          return ioInFlight
+        }
+        if (op === 'terminal-stop') {
+          stopCalls += 1
+          stopResolve()
+          return {}
+        }
+        return {}
+      },
+    })
+
+    const server = http.createServer()
+    server.on('upgrade', (req, socket, head) => {
+      if (!term.handleUpgrade(req, socket, head)) socket.destroy()
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(async () => {
+      await term.close()
+      await new Promise((resolve) => server.close(resolve))
+    })
+
+    const ticket = await term.issueTicket(record.id, { login: true })
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${server.address().port}${environmentPath}/terminal/ws?ticket=${ticket.ticket}&cols=80&rows=24`,
+    )
+    const wsOpened = new Promise((resolve, reject) => {
+      ws.once('open', resolve)
+      ws.once('error', reject)
+    })
+    const wsClosed = new Promise((resolve) => ws.once('close', resolve))
+    await Promise.all([wsOpened, ioStartedPromise])
+    ws.close()
+    await wsClosed
+    // Wait briefly so the server-side `disconnect` signal is definitely aborted before `terminal-io` settles.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    releaseFinalIo()
+    await stopped
+    await term.close()
+
+    assert.equal(loginCalls.length, 1)
+    assert.equal(loginCalls[0][0], record.id)
+    assert.equal(loginCalls[0][1]?.auth_state, 'authorized')
+    assert.equal(stopCalls, 1)
+  }
+
+  // Case 2: `ws.bufferedAmount` exceeds `MAX_BUFFERED_OUTPUT` when final `terminal-io` commits login.
+  {
+    const committedEnv = { ...record, auth_state: 'authorized', auth_method: 'oauth' }
+    const loginCalls = []
+    let simulateBackpressure = false
+    const term = createGeminiTerminal({
+      proxyPool: () => pool,
+      onLoginComplete: async (id, env) => {
+        simulateBackpressure = false
+        loginCalls.push([id, env])
+        return env
+      },
+      callHost: async (op) => {
+        if (op === 'get') return record
+        if (op === 'terminal-start') return { ok: true }
+        if (op === 'terminal-io') {
+          simulateBackpressure = true
+          return {
+            data: Buffer.from('Authenticated\r\n', 'utf8').toString('base64'),
+            closed: true,
+            login_complete: true,
+            environment: committedEnv,
+          }
+        }
+        return {}
+      },
+    })
+
+    const server = http.createServer()
+    server.on('upgrade', (req, socket, head) => {
+      // Simulate saturated WS outbound buffer (> MAX_BUFFERED_OUTPUT = 256 KiB).
+      const wsState = socket._writableState
+      let realLen = wsState.length
+      Object.defineProperty(wsState, 'length', {
+        configurable: true,
+        get: () => (simulateBackpressure ? 512 * 1024 : realLen),
+        set: (v) => {
+          realLen = v
+        },
+      })
+      if (!term.handleUpgrade(req, socket, head)) socket.destroy()
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(async () => {
+      await term.close()
+      await new Promise((resolve) => server.close(resolve))
+    })
+
+    const ticket = await term.issueTicket(record.id, { login: true })
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${server.address().port}${environmentPath}/terminal/ws?ticket=${ticket.ticket}&cols=80&rows=24`,
+    )
+    const binaryChunks = []
+    const frames = []
+    await new Promise((resolve, reject) => {
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) binaryChunks.push(Buffer.from(data))
+        else frames.push(JSON.parse(data.toString('utf8')))
+      })
+      ws.once('close', resolve)
+      ws.once('error', reject)
+    })
+
+    assert.equal(binaryChunks.length, 0)
+    assert.equal(loginCalls.length, 1)
+    assert.equal(loginCalls[0][0], record.id)
+    assert.equal(frames.find((f) => f.t === 'login')?.ok, true)
+    assert.equal(
+      frames.some((f) => f.t === 'error'),
+      false,
+    )
+  }
+})
+
 test('Gemini public routes schedule one plain-text turn and reject other keys', async () => {
   const respond = (_res, status, body) => ({ status, body })
   const calls = []
@@ -2058,7 +2218,7 @@ test('Gemini environment concurrency config and strict OAuth proxy calibration d
   assert.equal(startPayloads[0]?.login, true)
 })
 
-test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-account proxy calibration', async () => {
+test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', { timeout: 5000 }, async () => {
   const environments = [
     {
       id: 'gemini-acc1',
@@ -2086,11 +2246,8 @@ test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-accoun
   const pool = new PoolScheduler()
   const runtime = createMockSchedulerRuntime({ poolScheduler: pool, maxConcurrency: 10 })
   const inflightPayloads = []
-  const releases = []
-  let resolveAll10
-  const tenActive = new Promise((resolve) => {
-    resolveAll10 = resolve
-  })
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
 
   const scheduler = createGeminiScheduler({
     poolScheduler: pool,
@@ -2107,14 +2264,13 @@ test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-accoun
       assert.equal(payload.proxy_id, 'px-1')
       assert.equal(payload.proxy_sha256, createHash('sha256').update(proxyMap['px-1']).digest('hex'))
       inflightPayloads.push(payload)
-      if (inflightPayloads.length === 10) resolveAll10()
-      const gate = new Promise((resolve) => releases.push(resolve))
+      started.resolve()
       return {
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream' },
         destroy() {},
         async *[Symbol.asyncIterator]() {
-          await gate
+          await release.promise
           yield Buffer.from(
             `data: {"candidates":[{"content":{"parts":[{"text":"slot-${payload.request_id}"}]},"finishReason":"STOP"}]}\n\n`,
           )
@@ -2123,18 +2279,24 @@ test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-accoun
     },
   })
 
-  const tasks = Array.from({ length: 10 }, (_, i) =>
+  const run = (index) =>
     scheduler.stream({
       model,
-      requestId: `req-${i}`,
-      geminiBody: { model, contents: [{ role: 'user', parts: [{ text: `hi ${i}` }] }] },
-    }),
-  )
-  await tenActive
-  assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 10)
-  for (const release of releases) release()
-  const results = await Promise.all(tasks)
-  assert.equal(results.length, 10)
+      requestId: `req-${index}`,
+      geminiBody: { model, contents: [{ role: 'user', parts: [{ text: `hi ${index}` }] }] },
+    })
+  const first = run(0)
+  await started.promise
+  try {
+    await Promise.all(
+      Array.from({ length: 9 }, (_, index) => assert.rejects(run(index + 1), { code: 'gemini_operation_busy' })),
+    )
+    assert.equal(inflightPayloads.length, 1)
+    assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 1)
+  } finally {
+    release.resolve()
+    assert.equal((await first).text, `slot-${inflightPayloads[0].request_id}`)
+  }
   assert.equal(runtime.inflightCount(), 0)
   assert.equal(pool.inflight.size, 0)
 })
@@ -3987,4 +4149,141 @@ test('Gemini-only /responses/compact enforces model gating, round-trips cmp_v1 s
   assert.equal(streamCalls[0].rawInboundBody.tools, undefined)
   assert.equal(streamCalls[0].parsedIr.tools.length, 0)
   assert.match(streamCalls[0].parsedIr.messages.at(-1).parts[0].text, /context checkpoint compaction/)
+})
+
+// #4054: a Gemini quota run-out and an upstream content/abuse rejection both come back as
+// `RESOURCE_EXHAUSTED` 429 and both take the same session block, so `usage_logs` must still
+// say which one it was. The ban decision is deliberately untouched by the classification.
+test('a Gemini RESOURCE_EXHAUSTED 429 is logged as quota or content without changing the ban (#4054)', async () => {
+  const { geminiResourceExhausted429Flavour } = await import('../../src/lib/core/refusal-guard.mjs')
+  const { recordGeminiUpstream429Risk } = await import('../../src/lib/protocol/intercept-gate.mjs')
+
+  const inbound = { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }
+  const policy = {
+    session_block_enabled: true,
+    gemini_429_block_enabled: true,
+    risk_audit: { session_block_minutes: 10 },
+  }
+  const blockedReasons = []
+  const devices = {
+    blockSession: (_identity, opts) => {
+      blockedReasons.push(opts.reason)
+      return {
+        id: 'ban-4054',
+        subject_kind: 'session',
+        reason: opts.reason,
+        expires_at: new Date(Date.now() + opts.ttlMs).toISOString(),
+      }
+    },
+  }
+  const upstream429 = (error) => ({
+    ok: false,
+    status: 429,
+    upstreamStatus: 429,
+    upstreamExecutions: 1,
+    body: { error },
+  })
+  const record = (result) => {
+    const logBag = {}
+    const out = recordGeminiUpstream429Risk({
+      inbound,
+      body: inbound,
+      headers: { 'x-session-id': 'sess-4054' },
+      identity: { sessionId: 'sess-4054' },
+      result,
+      logBag,
+      requestId: 'req-4054',
+      policy,
+      devices,
+      model: 'gemini-4-neon',
+      apiKeyId: 'key-4054',
+    })
+    return { out, details: logBag.error_details || {} }
+  }
+
+  // 1. Content rejection: the reporter's minimal sample — same wording, no quota detail at all.
+  const content = record(
+    upstream429({
+      code: 'gemini_quota_exhausted',
+      message: 'Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED',
+    }),
+  )
+  assert.equal(content.details.gemini_429_kind, 'content')
+  assert.equal(
+    content.details.gemini_429_upstream_message,
+    'Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED',
+  )
+  // The ban is unchanged: same reason, same session block as before this change.
+  assert.equal(content.out.reason, 'upstream:gemini_429_refusal')
+  assert.equal(content.out.sessionBlocked, true)
+  assert.equal(content.details.gemini_429_refusal, true)
+
+  // 2. Real quota run-out: Google's QuotaFailure + RetryInfo details.
+  const quota = record(
+    upstream429({
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Resource has been exhausted (e.g. check quota).',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [{ quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests' }],
+        },
+        { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '41s' },
+      ],
+    }),
+  )
+  assert.equal(quota.details.gemini_429_kind, 'quota')
+  assert.equal(quota.details.gemini_429_upstream_status_text, 'RESOURCE_EXHAUSTED')
+  assert.equal(quota.out.reason, 'upstream:gemini_429_refusal')
+  assert.equal(quota.out.sessionBlocked, true)
+
+  // 3. A quota signal without the `@type` Google usually sends still reads as quota.
+  const quotaMetadataOnly = record(
+    upstream429({
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Resource has been exhausted.',
+      details: [{ metadata: { quotaResetDelay: '120s' } }],
+    }),
+  )
+  assert.equal(quotaMetadataOnly.details.gemini_429_kind, 'quota')
+
+  // 4. A detail shape we cannot read is `unknown`, never silently `content`: Google adds
+  //    detail types over time and a new quota shape must not be mislabelled.
+  const unknownDetail = record(
+    upstream429({
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Resource has been exhausted.',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.SomethingNew2027', foo: 1 }],
+    }),
+  )
+  assert.equal(unknownDetail.details.gemini_429_kind, 'unknown')
+
+  // 5. Details that carry no quota signal by design (ErrorInfo / Help) stay `content`.
+  const neutralDetails = record(
+    upstream429({
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Resource has been exhausted.',
+      details: [
+        { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'ABUSE' },
+        { '@type': 'type.googleapis.com/google.rpc.Help' },
+      ],
+    }),
+  )
+  assert.equal(neutralDetails.details.gemini_429_kind, 'content')
+
+  // 6. A 429 that is not RESOURCE_EXHAUSTED is not classified and is not banned at all.
+  const poolOverloaded = record(upstream429({ code: 'gemini_pool_overloaded', message: 'pool is busy' }))
+  assert.equal(poolOverloaded.out, null)
+  assert.equal(poolOverloaded.details.gemini_429_kind, undefined)
+  assert.equal(geminiResourceExhausted429Flavour(upstream429({ code: 'gemini_pool_overloaded' })), '')
+
+  // Every RESOURCE_EXHAUSTED case above took exactly the same ban reason.
+  assert.deepEqual(blockedReasons, Array(5).fill('upstream:gemini_429_refusal'))
+
+  // The upstream message is bounded so a long upstream body cannot bloat usage_logs.
+  const longMessage = record(
+    upstream429({ status: 'RESOURCE_EXHAUSTED', message: `Resource has been exhausted. ${'x'.repeat(2000)}` }),
+  )
+  assert.equal(longMessage.details.gemini_429_upstream_message.length, 300)
 })

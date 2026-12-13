@@ -75,6 +75,9 @@ const ALLOWED_PROXIED_ENTRYPOINTS: &[&str] = &[
     "cowork",
     "desktop",
     "local-agent",
+    "orca",
+    "t3-code",
+    "lobehub",
 ];
 
 const OPTIONAL_USER_ID_PROXIED_ENTRYPOINTS: &[&str] = &["claude-desktop-3p", "sdk-ts"];
@@ -129,6 +132,10 @@ const VALID_STAINLESS_RUNTIME: &[&str] = &["node", "bun", "deno"];
 
 static STRICT_CLAUDE_CLI_UA_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^claude-cli/(\d+\.\d+\.\d+) \(external, ([a-z0-9_-]+)(?:,\s*(?:agent-sdk|client-app|workload)/[^\s,)]+)*\)$").unwrap()
+});
+static AGENT_SDK_CLI_UA_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^claude-cli/[0-9]+\.[0-9]+\.[0-9]+ \(external, [a-z0-9_-]+, agent-sdk/[0-9]+\.[0-9]+\.[0-9]+\)$")
+        .unwrap()
 });
 static DESKTOP_AGENT_SDK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[ (,])agent-sdk/\d+\.\d+\.\d+[,)]").unwrap());
@@ -499,19 +506,6 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
         return None;
     }
     (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
-}
-
-fn semver_at_least(ver: &str, min_major: u32, min_minor: u32, min_patch: u32) -> bool {
-    let mut parts = ver.split('.');
-    let (Some(maj), Some(min), Some(pat), None) = (
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next(),
-    ) else {
-        return false;
-    };
-    (maj, min, pat) >= (min_major, min_minor, min_patch)
 }
 
 /// Anchored official Claude Code `# Environment` block detector.
@@ -2141,6 +2135,14 @@ fn is_official_agent_prompt_text(text: &str) -> bool {
     t.contains("Help the user complete the current request")
 }
 
+fn is_cli_naming_block(text: &str) -> bool {
+    let prompt = text.trim();
+    prompt.starts_with("Generate a short kebab-case name (2-4 words) ")
+        && prompt.ends_with("Return JSON with a \"name\" field.")
+        && !prompt.contains('\0')
+        && prompt.len() <= 512
+}
+
 fn is_official_title_block(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t.contains('\0') {
@@ -2238,6 +2240,9 @@ pub fn is_foreign_official_system_block(
         return false;
     }
     if is_official_environment_block(text) {
+        return false;
+    }
+    if allow_title && is_cli_naming_block(text) {
         return false;
     }
     if is_anchored_official_prefix(text, true, allow_title) {
@@ -2553,6 +2558,12 @@ pub fn verify_official_claude_code_detailed(
         return make_result(tier, &[], &fail_reasons, &clone_id, &user_id, &billing);
     }
 
+    let is_cli_naming = zero_tools
+        && billing.present
+        && blocks.len() == 3
+        && is_anchored_official_prefix(&blocks[1], false, false)
+        && is_cli_naming_block(&blocks[2]);
+
     // --- Direct CC Path ---
     if ua_starts_with_claude_cli {
         let header_check = verify_direct_claude_code_headers_map(&h, false);
@@ -2634,8 +2645,9 @@ pub fn verify_official_claude_code_detailed(
         let is_explicit_aux_class = AUXILIARY_REQUEST_CLASSES.contains(&request_class.as_str())
             && is_anchored_official_prefix(anchor_block, true, zero_tools);
 
-        if !header_check.has_code_beta
-            && (is_explicit_aux_class || (zero_tools && is_child_or_title_only))
+        if is_cli_naming
+            || (!header_check.has_code_beta
+                && (is_explicit_aux_class || (zero_tools && is_child_or_title_only)))
         {
             return make_result(
                 OfficialCcTier::OfficialAuxiliary,
@@ -2673,10 +2685,17 @@ pub fn verify_official_claude_code_detailed(
             && has_official_only_tool_set(tools);
         let is_verified_subagent = !has_core_tools
             && is_verified_subagent_request(&h, &billing, anchor_block, tools, zero_tools);
+        let has_agent_sdk_main_cli_tools = !has_core_tools
+            && AGENT_SDK_CLI_UA_RE.is_match(ua)
+            && billing.fp3_verified
+            && anchor_trimmed
+                .starts_with("You are Claude Code, Anthropic's official CLI for Claude.")
+            && has_official_subagent_shell_read_tools(tools);
         if !(is_explicit_aux_class
             || has_core_tools
             || has_desktop_local_agent_tools
             || is_verified_subagent
+            || has_agent_sdk_main_cli_tools
             || (zero_tools && is_child_or_title_only))
         {
             return make_result(
@@ -2741,7 +2760,8 @@ pub fn verify_official_claude_code_detailed(
     let is_proxied_explicit_aux = AUXILIARY_REQUEST_CLASSES
         .contains(&proxied_request_class.as_str())
         && is_anchored_official_prefix(proxied_anchor_block, true, zero_tools);
-    let is_proxied_aux = is_security_monitor
+    let is_proxied_aux = is_cli_naming
+        || is_security_monitor
         || is_side_query_body(body, &billing, &blocks)
         || is_proxied_explicit_aux
         || is_verified_subagent_request(&h, &billing, proxied_anchor_block, tools, zero_tools)
@@ -2762,18 +2782,6 @@ pub fn verify_official_claude_code_detailed(
             return make_result(
                 OfficialCcTier::ThirdParty,
                 &[CompactString::const_new("proxied_entrypoint_not_allowed")],
-                &fail_reasons,
-                &clone_id,
-                &user_id,
-                &billing,
-            );
-        }
-        if semver_at_least(&billing.version, 2, 1, 296)
-            && (billing.cch.is_empty() || (opts.raw_body_bytes.is_some() && !billing.cch_verified))
-        {
-            return make_result(
-                OfficialCcTier::ThirdParty,
-                &[CompactString::const_new("proxied_cch_required")],
                 &fail_reasons,
                 &clone_id,
                 &user_id,
@@ -3580,6 +3588,138 @@ mod inbound_waf_parity_tests {
             HeaderValue::from_static("f725396f-23d9-4f5a-ab10-7b8cc43df19c"),
         );
         h
+    }
+
+    #[test]
+    fn agent_sdk_main_cli_accepts_official_shell_and_read_without_edit() {
+        let version = "2.1.340";
+        let prompt = "Inspect the repository without changing any files.";
+        let session_id = "11111111-2222-4333-8444-555555555555";
+        let mut headers = official_2_1_337_sdk_cli_headers(session_id);
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.340 (external, sdk-cli, agent-sdk/0.3.330)"),
+        );
+        let fp3 = compute_fingerprint_from_text_utf16(prompt, version);
+        let billing = format!(
+            "x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint=sdk-cli; cch=00000;"
+        );
+        let tools = ["Bash", "Read", "Glob", "Grep"]
+            .map(|name| json!({"name": name, "input_schema": {"type": "object"}}));
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 4096,
+            "system": [
+                {"type": "text", "text": billing},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "tools": tools,
+            "metadata": {"user_id": json!({
+                "device_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                "account_uuid": "",
+                "session_id": session_id
+            }).to_string()},
+            "messages": [{"role": "user", "content": prompt}]
+        });
+        let routing = json!({"compatibility": {"claude_code_only": true, "detect_proxied_official_cc": true}});
+        let verify = |headers: &HeaderMap, body: &Value| {
+            let raw = seal_cch_raw(&body.to_string());
+            verify_official_claude_code_detailed(
+                headers,
+                &serde_json::from_slice(&raw).unwrap(),
+                OfficialCcVerifyOptions {
+                    raw_body_bytes: Some(&raw),
+                    routing: Some(&routing),
+                    ..Default::default()
+                },
+            )
+        };
+
+        for shell in ["Bash", "PowerShell"] {
+            let mut candidate = body.clone();
+            candidate["tools"][0]["name"] = json!(shell);
+            let result = verify(&headers, &candidate);
+            assert_eq!(
+                result.tier,
+                OfficialCcTier::OfficialDirect,
+                "{shell}: {:?}",
+                result.fail_reasons
+            );
+            assert!(result.allow_passthrough, "{shell}");
+            let raw = seal_cch_raw(&candidate.to_string());
+            assert!(
+                verify_official_claude_code(&headers, &raw, &routing).verified,
+                "{shell}"
+            );
+        }
+
+        let missing_tools = "missing_standard_tools";
+        for (label, reason) in [
+            ("no Agent SDK", missing_tools),
+            ("no Read", missing_tools),
+            ("no shell", missing_tools),
+            ("non-official tool", missing_tools),
+            ("no fp3", missing_tools),
+            ("no billing", missing_tools),
+            ("fp3 mismatch", "fp3_mismatch"),
+            ("entrypoint mismatch", "billing_entrypoint_mismatch"),
+            ("different official prefix", missing_tools),
+            ("proxied", missing_tools),
+        ] {
+            let mut candidate = body.clone();
+            let mut candidate_headers = headers.clone();
+            match label {
+                "no Agent SDK" => {
+                    candidate_headers.insert(
+                        "user-agent",
+                        HeaderValue::from_static("claude-cli/2.1.340 (external, sdk-cli)"),
+                    );
+                }
+                "no Read" => {
+                    candidate["tools"].as_array_mut().unwrap().remove(1);
+                }
+                "no shell" => {
+                    candidate["tools"].as_array_mut().unwrap().remove(0);
+                }
+                "non-official tool" => candidate["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "read_file"})),
+                "no billing" => {
+                    candidate["system"].as_array_mut().unwrap().remove(0);
+                }
+                "no fp3" => {
+                    candidate["system"][0]["text"] = json!(billing.replace(&format!(".{fp3}"), ""))
+                }
+                "fp3 mismatch" => {
+                    candidate["messages"][0]["content"] = json!("A different first user message.")
+                }
+                "entrypoint mismatch" => {
+                    candidate["system"][0]["text"] = json!(billing.replace("sdk-cli", "cli"))
+                }
+                "different official prefix" => {
+                    candidate["system"][1]["text"] =
+                        json!("You are Claude Code, built on Anthropic's Claude Agent SDK.")
+                }
+                "proxied" => {
+                    candidate_headers
+                        .insert("user-agent", HeaderValue::from_static("Go-http-client/2.0"));
+                }
+                _ => unreachable!(),
+            }
+            let result = verify(&candidate_headers, &candidate);
+            let tier = if label == "proxied" {
+                OfficialCcTier::ThirdParty
+            } else {
+                OfficialCcTier::SpoofedCc
+            };
+            assert_eq!(result.tier, tier, "{label}: {:?}", result.fail_reasons);
+            assert!(
+                result.fail_reasons.iter().any(|item| item == reason),
+                "{label}: {:?}",
+                result.fail_reasons
+            );
+        }
     }
 
     #[test]

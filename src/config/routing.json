@@ -80,7 +80,8 @@
     "total_retry_deadline_ms": 120000,
     "stream_idle_timeout_ms": 180000,
     "queue_keepalive_delay_ms": 60000,
-    "eager_tool_streaming": true
+    "eager_tool_streaming": true,
+    "signature_repair": false
   },
   "websocket": {
     "enabled": true
@@ -202,6 +203,7 @@
     "persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
     "craggemini_inbound_system_mode": "default",
+    "craggemini_preserve_thought_signatures": false,
     "craggemini_system_placement": "contents",
     "craggemini_system_prompt_rules": [],
     "overlay_preset": "off",
@@ -209,6 +211,7 @@
     "cache_ttl": "1h",
     "crag_strict_passthrough": false,
     "preserve_pruned_tool_results": false,
+    "preserve_thinking_signatures": false,
     "tool_result_prune_cache_mib": 32,
     "materialize_remote_images": true,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }

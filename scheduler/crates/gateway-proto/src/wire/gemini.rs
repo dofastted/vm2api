@@ -213,6 +213,79 @@ pub fn normalize_gemini_generation_config_map(raw: &Map<String, Value>) -> Map<S
     out
 }
 
+/// Recursively lowers Gemini OpenAPI 3.0 uppercase schema `"type"` values (e.g. `"OBJECT"`,
+/// `"ARRAY"`, `"STRING"`, `"INTEGER"`, `"NUMBER"`, `"BOOLEAN"`) into standard lowercase JSON
+/// Schema types without touching user property names inside `"properties"` / `"$defs"` /
+/// `"definitions"`, and removes Gemini-only `"propertyOrdering"` / `"TYPE_UNSPECIFIED"`.
+pub fn lower_openapi_schema_types(node: &Value) -> Value {
+    lower_openapi_schema_types_inner(node, 0)
+}
+
+fn lower_openapi_schema_types_inner(node: &Value, depth: usize) -> Value {
+    if depth >= 64 {
+        return node.clone();
+    }
+    match node {
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| lower_openapi_schema_types_inner(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                match k.as_str() {
+                    "propertyOrdering" => {}
+                    "type" => {
+                        if let Some(s) = v.as_str() {
+                            if !s.eq_ignore_ascii_case("TYPE_UNSPECIFIED") {
+                                out.insert(
+                                    "type".to_owned(),
+                                    Value::String(s.trim().to_ascii_lowercase()),
+                                );
+                            }
+                        } else if let Some(arr) = v.as_array() {
+                            let lowered: Vec<Value> = arr
+                                .iter()
+                                .filter_map(|item| match item.as_str() {
+                                    Some(s) if s.eq_ignore_ascii_case("TYPE_UNSPECIFIED") => None,
+                                    Some(s) => Some(Value::String(s.trim().to_ascii_lowercase())),
+                                    None => Some(item.clone()),
+                                })
+                                .collect();
+                            if !lowered.is_empty() {
+                                out.insert("type".to_owned(), Value::Array(lowered));
+                            }
+                        } else {
+                            out.insert("type".to_owned(), v.clone());
+                        }
+                    }
+                    "properties" | "$defs" | "definitions" | "patternProperties"
+                    | "dependentSchemas" => {
+                        if let Some(sub) = v.as_object() {
+                            let mut sub_out = Map::with_capacity(sub.len());
+                            for (prop_name, prop_schema) in sub {
+                                sub_out.insert(
+                                    prop_name.clone(),
+                                    lower_openapi_schema_types_inner(prop_schema, depth + 1),
+                                );
+                            }
+                            out.insert(k.clone(), Value::Object(sub_out));
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    _ => {
+                        out.insert(k.clone(), lower_openapi_schema_types_inner(v, depth + 1));
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        _ => node.clone(),
+    }
+}
+
 /// Prefix prepended when a Gemini wire tool name starts with a non-letter/underscore character
 /// (matching Node `src/lib/protocol/gemini-convert.mjs::NAME_LEAD`).
 pub const GEMINI_WIRE_TOOL_NAME_LEAD: &str = "_x_";
@@ -1232,7 +1305,7 @@ fn parse_gemini_full(
         .filter(|v| !v.is_null())
     {
         req.passthrough.gemini_generation_config = Some(gc_val.clone());
-        apply_gemini_generation_config(gc_val, &mut req);
+        apply_gemini_generation_config(gc_val, &mut req)?;
     }
     if let Some(ic_val) = obj
         .get("imageConfig")
@@ -1944,9 +2017,12 @@ fn parse_gemini_tool_config(tc_val: &Value) -> Option<ToolChoice> {
     }
 }
 
-fn apply_gemini_generation_config(gc_val: &Value, req: &mut NormalizedFlatRequest) {
+fn apply_gemini_generation_config(
+    gc_val: &Value,
+    req: &mut NormalizedFlatRequest,
+) -> Result<(), WireError> {
     let Some(gc) = gc_val.as_object() else {
-        return;
+        return Ok(());
     };
     if let Some(mot) = gc
         .get("maxOutputTokens")
@@ -1998,20 +2074,71 @@ fn apply_gemini_generation_config(gc_val: &Value, req: &mut NormalizedFlatReques
         .get("responseMimeType")
         .or_else(|| gc.get("response_mime_type"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let mut fmt_obj = Map::new();
-        fmt_obj.insert("mime_type".to_owned(), Value::String(mime.to_owned()));
-        if let Some(schema) = gc
+        let mime_lower = mime.to_ascii_lowercase();
+        let raw_json_schema = gc
             .get("responseJsonSchema")
             .or_else(|| gc.get("response_json_schema"))
-            .or_else(|| gc.get("responseSchema"))
+            .filter(|v| !v.is_null());
+        let raw_openapi_schema = gc
+            .get("responseSchema")
             .or_else(|| gc.get("response_schema"))
-            .filter(|v| !v.is_null())
-        {
-            fmt_obj.insert("schema".to_owned(), schema.clone());
+            .filter(|v| !v.is_null());
+
+        if mime_lower.starts_with("application/json") {
+            let lowered_schema = if let Some(js) = raw_json_schema {
+                if !js.is_object() {
+                    return Err(WireError::InvalidRequest(
+                        "generationConfig.responseJsonSchema must be a JSON object".into(),
+                    ));
+                }
+                Some(lower_openapi_schema_types(js))
+            } else if let Some(os) = raw_openapi_schema {
+                if !os.is_object() {
+                    return Err(WireError::InvalidRequest(
+                        "generationConfig.responseSchema must be a JSON object".into(),
+                    ));
+                }
+                Some(lower_openapi_schema_types(os))
+            } else {
+                None
+            };
+            req.params.response_format = Some(match lowered_schema {
+                Some(schema) => json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "response",
+                        "schema": schema,
+                    }
+                }),
+                None => json!({ "type": "json_object" }),
+            });
+        } else if mime_lower == "text/x.enum" {
+            let schema_obj = raw_json_schema
+                .or(raw_openapi_schema)
+                .and_then(Value::as_object);
+            let values: Vec<Value> = schema_obj
+                .and_then(|s| s.get("enum"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| Value::String(s.to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if values.is_empty() {
+                return Err(WireError::InvalidRequest(
+                    "generationConfig.responseMimeType text/x.enum requires non-empty string enum values in responseSchema".into(),
+                ));
+            }
+            req.params.response_format = Some(json!({
+                "type": "enum",
+                "values": values,
+            }));
         }
-        req.params.response_format = Some(Value::Object(fmt_obj));
     }
 
     if let Some(raw_tc) = gc
@@ -2022,7 +2149,7 @@ fn apply_gemini_generation_config(gc_val: &Value, req: &mut NormalizedFlatReques
             // Non-object `thinkingConfig` is malformed; fall back to semantic `auto`.
             req.params.effort = Some(CompactString::const_new("auto"));
             req.params.thinking = ThinkingMode::Adaptive { display: None };
-            return;
+            return Ok(());
         };
         let include_thoughts = tc
             .get("includeThoughts")
@@ -2144,6 +2271,7 @@ fn apply_gemini_generation_config(gc_val: &Value, req: &mut NormalizedFlatReques
             req.params.thinking = ThinkingMode::Adaptive { display: None };
         }
     }
+    Ok(())
 }
 
 // ============================================================================
@@ -3564,5 +3692,132 @@ mod tests {
                 "{label} must remain ThinkingMode::Disabled"
             );
         }
+    }
+
+    #[test]
+    fn gemini_response_schema_lowering_and_enum_validation() {
+        let parser = GeminiWireParser::default();
+        let headers = HeaderMap::new();
+
+        // 1. OpenAPI uppercase types in `responseSchema` lowered cleanly without corrupting
+        //    user properties literally named `"type"`.
+        let raw_openapi = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "HTTP status codes"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "OBJECT",
+                    "propertyOrdering": ["items"],
+                    "properties": {
+                        "items": {
+                            "type": "ARRAY",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "code": { "type": "INTEGER" },
+                                    "meaning": { "type": "STRING" },
+                                    "retryable": { "type": "BOOLEAN" },
+                                    "type": { "type": "STRING" }
+                                },
+                                "required": ["code", "meaning", "retryable"]
+                            }
+                        }
+                    },
+                    "required": ["items"]
+                }
+            }
+        }))
+        .unwrap();
+        let norm = parser.parse_normalized(&raw_openapi, &headers).unwrap();
+        let rf = norm
+            .params
+            .response_format
+            .expect("expected canonical response_format");
+        assert_eq!(rf["type"], "json_schema");
+        let schema = &rf["json_schema"]["schema"];
+        assert_eq!(schema["type"], "object");
+        assert!(schema.get("propertyOrdering").is_none());
+        assert_eq!(schema["properties"]["items"]["type"], "array");
+        let item_props = &schema["properties"]["items"]["items"]["properties"];
+        assert_eq!(item_props["code"]["type"], "integer");
+        assert_eq!(item_props["meaning"]["type"], "string");
+        assert_eq!(item_props["retryable"]["type"], "boolean");
+        assert_eq!(
+            item_props["type"],
+            json!({ "type": "string" }),
+            "property literally named `type` must remain intact"
+        );
+
+        // 2. `application/json` without schema -> `json_object`; `responseJsonSchema` takes precedence.
+        let raw_json_obj = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": { "responseMimeType": "application/json; charset=utf-8" }
+        }))
+        .unwrap();
+        let norm_obj = parser.parse_normalized(&raw_json_obj, &headers).unwrap();
+        assert_eq!(
+            norm_obj.params.response_format,
+            Some(json!({ "type": "json_object" }))
+        );
+
+        let raw_json_schema = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } } },
+                "responseSchema": { "type": "STRING" }
+            }
+        }))
+        .unwrap();
+        let norm_js = parser.parse_normalized(&raw_json_schema, &headers).unwrap();
+        assert_eq!(
+            norm_js.params.response_format.as_ref().unwrap()["json_schema"]["schema"]["type"],
+            "object"
+        );
+
+        // 3. `text/x.enum` valid vs invalid (GEM-FMT-02)
+        let raw_enum_ok = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "classify"}]}],
+            "generationConfig": {
+                "responseMimeType": "text/x.enum",
+                "responseSchema": { "type": "STRING", "enum": ["OK", "RETRY"] }
+            }
+        }))
+        .unwrap();
+        let norm_enum = parser.parse_normalized(&raw_enum_ok, &headers).unwrap();
+        assert_eq!(
+            norm_enum.params.response_format,
+            Some(json!({ "type": "enum", "values": ["OK", "RETRY"] }))
+        );
+
+        let raw_enum_bad = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "classify"}]}],
+            "generationConfig": {
+                "responseMimeType": "text/x.enum",
+                "responseSchema": { "type": "STRING" }
+            }
+        }))
+        .unwrap();
+        assert!(
+            matches!(
+                parser.parse_normalized(&raw_enum_bad, &headers),
+                Err(WireError::InvalidRequest(ref m)) if m.contains("text/x.enum")
+            ),
+            "text/x.enum without enum values must return 400 InvalidRequest"
+        );
+
+        // 4. Non-object `responseSchema` rejected cleanly
+        let raw_bad_schema = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": "not-an-object"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            parser.parse_normalized(&raw_bad_schema, &headers),
+            Err(WireError::InvalidRequest(_))
+        ));
     }
 }

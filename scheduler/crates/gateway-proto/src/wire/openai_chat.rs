@@ -23,6 +23,7 @@ use crate::wire::anthropic::{
     synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
+use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
 };
@@ -32,7 +33,7 @@ use gateway_ir::{
     CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectivePos, DirectiveRole,
     FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef,
     FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, RoutingFacts, ToolChoice,
-    WireProtocol,
+    VendorProto, VendorSignature, WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -40,6 +41,33 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn extract_google_thought_signature(obj: &Map<String, Value>) -> Option<VendorSignature> {
+    let raw = obj
+        .get("extra_content")
+        .and_then(Value::as_object)
+        .and_then(|ec| ec.get("google"))
+        .and_then(Value::as_object)
+        .and_then(|g| {
+            g.get("thought_signature")
+                .or_else(|| g.get("thoughtSignature"))
+        })
+        .or_else(|| obj.get("thought_signature"))
+        .or_else(|| obj.get("thoughtSignature"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_mock_thought_signature(s))?;
+    Some(VendorSignature::new(VendorProto::Gemini, None, raw))
+}
+
+fn gemini_passthrough_sig(sig: Option<&VendorSignature>) -> Option<String> {
+    sig.filter(|s| {
+        s.proto == VendorProto::Gemini
+            && !s.raw_signature.is_empty()
+            && !is_mock_thought_signature(&s.raw_signature)
+    })
+    .map(|s| s.raw_signature.clone())
+}
 
 fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
@@ -880,8 +908,25 @@ fn parse_chat_messages(
                         }
                     }
                     preview.push_assistant_tail_text(&text_part, is_trailing_msg);
-                    if !text_part.is_empty() {
-                        req.items.push(FlatItem::assistant_text(0, text_part));
+                    let msg_sig = if mobj.get("tool_calls").and_then(Value::as_array).is_none() {
+                        extract_google_thought_signature(mobj)
+                    } else {
+                        None
+                    };
+                    if !text_part.is_empty() || msg_sig.is_some() {
+                        req.items.push(FlatItem {
+                            turn_index: 0,
+                            role: FlatRole::Assistant,
+                            block: FlatBlock::Text {
+                                text: text_part,
+                                signature: msg_sig,
+                            },
+                            block_boundary: true,
+                            cache_ttl: None,
+                            cache_scope: None,
+                            is_system_context: false,
+                            readonly_protected: false,
+                        });
                     }
                 }
 
@@ -951,6 +996,7 @@ fn parse_chat_messages(
                                 .push_back(call_id.clone());
                         }
                         pending_unmatched_call_ids.push_back(call_id.clone());
+                        let tc_sig = extract_google_thought_signature(tc_obj);
                         req.items.push(FlatItem {
                             turn_index: 0,
                             role: FlatRole::Assistant,
@@ -958,7 +1004,7 @@ fn parse_chat_messages(
                                 call_id,
                                 name,
                                 args_json,
-                                signature: None,
+                                signature: tc_sig,
                             },
                             block_boundary: true,
                             cache_ttl: None,
@@ -1706,6 +1752,7 @@ pub struct OpenAiChatStreamEncoder {
     done_emitted: bool,
     has_tool_call: bool,
     next_tool_call_index: u32,
+    pending_gemini_thought_signature: Option<String>,
     tool_calls: HashMap<u32, OpenChatToolCall>,
     ignored_indices: HashSet<u32>,
     usage: FlatUsage,
@@ -1796,12 +1843,30 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                 }
             }
             FlatStreamEvent::ThinkingStart { .. }
-            | FlatStreamEvent::ThinkingSignature { .. }
             | FlatStreamEvent::SealedThinking { .. }
-            | FlatStreamEvent::TextSignature { .. }
             | FlatStreamEvent::TextCitation { .. }
             | FlatStreamEvent::SearchResult { .. }
             | FlatStreamEvent::MediaOutput { .. } => {}
+            FlatStreamEvent::ThinkingSignature { signature, .. } => {
+                if let Some(sig) = gemini_passthrough_sig(Some(&signature)) {
+                    self.pending_gemini_thought_signature = Some(sig);
+                }
+            }
+            FlatStreamEvent::TextSignature { signature, .. } => {
+                if let Some(sig) = gemini_passthrough_sig(Some(&signature)) {
+                    self.emit_delta_chunk(
+                        out,
+                        json!({
+                            "extra_content": {
+                                "google": {
+                                    "thought_signature": sig,
+                                }
+                            }
+                        }),
+                        None,
+                    );
+                }
+            }
             FlatStreamEvent::ThinkingDelta { text, .. } => {
                 if !text.is_empty() {
                     self.emit_delta_chunk(out, json!({ "reasoning_content": text }), None);
@@ -1816,7 +1881,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                 index,
                 call_id,
                 name,
-                ..
+                signature,
             } => {
                 if name.trim().is_empty() {
                     self.ignored_indices.insert(index);
@@ -1829,6 +1894,8 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                 } else {
                     call_id
                 };
+                let thought_sig = gemini_passthrough_sig(signature.as_ref())
+                    .or_else(|| self.pending_gemini_thought_signature.take());
                 self.has_tool_call = true;
                 self.tool_calls.insert(
                     index,
@@ -1838,20 +1905,22 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                         closed: false,
                     },
                 );
-                self.emit_delta_chunk(
-                    out,
-                    json!({
-                        "tool_calls": [{
-                            "index": chat_idx,
-                            "id": id,
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                            }
-                        }]
-                    }),
-                    None,
-                );
+                let mut tc_delta = json!({
+                    "index": chat_idx,
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                    }
+                });
+                if let Some(sig) = thought_sig {
+                    tc_delta["extra_content"] = json!({
+                        "google": {
+                            "thought_signature": sig,
+                        }
+                    });
+                }
+                self.emit_delta_chunk(out, json!({ "tool_calls": [tc_delta] }), None);
             }
             FlatStreamEvent::ToolCallArgsDelta {
                 index,
@@ -2109,25 +2178,35 @@ impl ClientResponseRenderer for OpenAiChatResponseRenderer {
         let mut text_buf = String::new();
         let mut reasoning_buf = String::new();
         let mut tool_calls: Vec<Value> = Vec::new();
+        let mut pending_gemini_sig: Option<String> = None;
+        let mut text_gemini_sig: Option<String> = None;
 
         for (idx, blk) in response.blocks.iter().enumerate() {
             match blk {
-                FlatBlock::Thinking { text: Some(t), .. } => {
-                    if !t.is_empty() {
+                FlatBlock::Thinking {
+                    text, signature, ..
+                } => {
+                    if let Some(t) = text.as_deref().filter(|t| !t.is_empty()) {
                         if !reasoning_buf.is_empty() {
                             reasoning_buf.push('\n');
                         }
                         reasoning_buf.push_str(t);
                     }
+                    if let Some(sig) = gemini_passthrough_sig(signature.as_ref()) {
+                        pending_gemini_sig = Some(sig);
+                    }
                 }
-                FlatBlock::Text { text, .. } => {
+                FlatBlock::Text { text, signature } => {
                     text_buf.push_str(text);
+                    if let Some(sig) = gemini_passthrough_sig(signature.as_ref()) {
+                        text_gemini_sig = Some(sig);
+                    }
                 }
                 FlatBlock::ToolCall {
                     call_id,
                     name,
                     args_json,
-                    ..
+                    signature,
                 } => {
                     if name.trim().is_empty() {
                         continue;
@@ -2142,19 +2221,27 @@ impl ClientResponseRenderer for OpenAiChatResponseRenderer {
                     } else {
                         args_json.as_str()
                     };
-                    tool_calls.push(json!({
+                    let thought_sig = gemini_passthrough_sig(signature.as_ref())
+                        .or_else(|| pending_gemini_sig.take());
+                    let mut tc_obj = json!({
                         "id": cid,
                         "type": "function",
                         "function": {
                             "name": name,
                             "arguments": args,
                         }
-                    }));
+                    });
+                    if let Some(sig) = thought_sig {
+                        tc_obj["extra_content"] = json!({
+                            "google": {
+                                "thought_signature": sig,
+                            }
+                        });
+                    }
+                    tool_calls.push(tc_obj);
                 }
-                FlatBlock::Thinking { text: None, .. }
-                | FlatBlock::Media(_)
-                | FlatBlock::ToolResult { .. }
-                | FlatBlock::InlineToolOp(_) => {}
+                FlatBlock::Media(_) | FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {
+                }
             }
         }
 
@@ -2173,6 +2260,15 @@ impl ClientResponseRenderer for OpenAiChatResponseRenderer {
         let has_tools = !tool_calls.is_empty();
         if has_tools {
             msg_obj.insert("tool_calls".to_owned(), Value::Array(tool_calls));
+        } else if let Some(sig) = text_gemini_sig.or(pending_gemini_sig) {
+            msg_obj.insert(
+                "extra_content".to_owned(),
+                json!({
+                    "google": {
+                        "thought_signature": sig,
+                    }
+                }),
+            );
         }
 
         let effective_stop = if has_tools && response.stop_reason == FlatStopReason::EndTurn {
@@ -2716,5 +2812,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gemini_thought_signatures_preserved_in_chat_stream_render_and_inbound_parse() {
+        use gateway_ir::FlatResultCollector;
+
+        let tool_sig = "CiQBIx_gemini_chat_tool_sig_v1";
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "chatcmpl_gem_sig".to_owned(),
+                model: "gemini-2.5-pro".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "checking".to_owned(),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "call_read_1".to_owned(),
+                name: "read_file".to_owned(),
+                signature: Some(VendorSignature::new(VendorProto::Gemini, None, tool_sig)),
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: Some("call_read_1".to_owned()),
+                partial_json: "{\"path\":\"a.rs\"}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: Some("call_read_1".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc = OpenAiChatStreamEncoder::new();
+        let mut sse_buf = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+        let sse = std::str::from_utf8(&sse_buf).unwrap();
+        assert!(
+            sse.contains(&format!("\"thought_signature\":\"{tool_sig}\"")),
+            "Chat SSE must emit extra_content.google.thought_signature, got: {sse}"
+        );
+
+        let rendered = OpenAiChatResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            tool_sig
+        );
+
+        // Round-trip inbound parse preserves extra_content.google.thought_signature on tool_calls.
+        let inbound_raw = serde_json::to_vec(&json!({
+            "model": "gemini-2.5-pro",
+            "messages": [
+                { "role": "user", "content": "read a.rs" },
+                body["choices"][0]["message"],
+                { "role": "tool", "tool_call_id": "call_read_1", "content": "ok" }
+            ]
+        }))
+        .unwrap();
+        let parsed = OpenAiChatWireParser
+            .parse_normalized(&inbound_raw, &HeaderMap::new())
+            .unwrap();
+        let found_sig = parsed.items.iter().find_map(|item| match &item.block {
+            FlatBlock::ToolCall { signature, .. } => {
+                signature.as_ref().map(|s| s.raw_signature.as_str())
+            }
+            _ => None,
+        });
+        assert_eq!(found_sig, Some(tool_sig));
     }
 }

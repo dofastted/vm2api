@@ -156,6 +156,7 @@ import { codexUserAgentOverride, normalizeCodexRouting, normalizeInferenceWebsoc
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
+import { desktopUnsupported } from '../vm/slot-desktop.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
 import { readComputerProfile, sanitizeComputerProfileForApi } from '../identity/unified-identity.mjs'
 import {
@@ -737,6 +738,12 @@ export function validatePersonaRoutingPatch(body = {}) {
   }
   if (compat.preserve_pruned_tool_results != null && typeof compat.preserve_pruned_tool_results !== 'boolean') {
     problems.push('preserve_pruned_tool_results 必须是布尔')
+  }
+  if (
+    Object.hasOwn(compat, 'preserve_thinking_signatures') &&
+    typeof compat.preserve_thinking_signatures !== 'boolean'
+  ) {
+    problems.push('preserve_thinking_signatures 必须是布尔值')
   }
   if (
     Object.prototype.hasOwnProperty.call(compat, 'tool_result_prune_cache_mib') &&
@@ -1409,6 +1416,7 @@ export async function buildVmDetail({
   const activeEngine = gpt ? null : rustHealth?.reachable ? 'rust' : null
   return ok({
     vm: summary,
+    desktop_supported: role === 'admin' && !desktopUnsupported(vm),
     ...(lcDetail
       ? {
           credential_lifecycle: summary.credential_lifecycle ?? lcDetail.credential_lifecycle,
@@ -2291,8 +2299,10 @@ function presentCompatibility(compat) {
   out.auto_compact_window =
     Number.isInteger(windowTokens) && windowTokens >= 100_000 && windowTokens <= 1_000_000 ? windowTokens : null
   out.preserve_pruned_tool_results = out.preserve_pruned_tool_results === true
+  out.preserve_thinking_signatures = out.preserve_thinking_signatures === true
   out.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(out.tool_result_prune_cache_mib)
   out.craggemini_system_placement = normalizeCragGeminiSystemPlacement(out.craggemini_system_placement)
+  out.craggemini_preserve_thought_signatures = out.craggemini_preserve_thought_signatures === true
   return out
 }
 
@@ -2323,7 +2333,10 @@ export async function buildRouting({ routingConfig, schedulerRuntime = null, poo
     logging: routingConfig?.logging || {},
     pool: normalizePoolRouting(routingConfig?.pool),
     batch_group: mergeBatchGroupConfig(routingConfig?.batch_group),
-    failover: routingConfig?.failover || {},
+    failover: {
+      ...(routingConfig?.failover || {}),
+      signature_repair: routingConfig?.failover?.signature_repair === true,
+    },
     compatibility: presentCompatibility(routingConfig?.compatibility),
     inference: presentInference(routingConfig?.inference),
     websocket: normalizeInferenceWebsocket(routingConfig?.websocket),

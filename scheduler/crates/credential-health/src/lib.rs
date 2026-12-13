@@ -93,6 +93,19 @@ struct Entry {
     strike_window_ms: u64,
 }
 
+impl Entry {
+    fn metadata_ineligible_only(&self) -> bool {
+        self.current.code == AccountIneligible
+            && self.current.source == Source::KernelHealth
+            && self
+                .history
+                .iter()
+                .rev()
+                .take_while(|ev| !matches!(effect(ev.code), Some(Effect::Clear(_))))
+                .all(|ev| ev.source == Source::KernelHealth && ev.code == AccountIneligible)
+    }
+}
+
 fn sanitize_message(raw: Option<String>) -> Option<String> {
     let raw = raw?;
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -458,6 +471,32 @@ fn accept(
         code: signal.code,
         observed_at_ms,
     };
+    if state.channel == Channel::GeminiHost && source == Source::KernelHealth {
+        let held = state.entries.get(&key);
+        // A tier recheck can only retract an older metadata-only finding. Check
+        // history too: older releases could replace an inference fault with a
+        // later, weaker metadata observation before persisting the slot.
+        if signal.code == CredentialValidated
+            && held.is_some_and(|entry| {
+                entry.current.observed_at_ms >= observed_at_ms || !entry.metadata_ineligible_only()
+            })
+        {
+            return;
+        }
+        // Don't downgrade stronger evidence or evict it from the bounded history
+        // with repeated probes. Other metadata diagnoses can still change.
+        if signal.code == AccountIneligible
+            && held.is_some_and(|entry| {
+                let prev = entry.current;
+                !matches!(self::effect(prev.code), Some(Effect::Clear(_)))
+                    && (prev.source != Source::KernelHealth
+                        || matches!(prev.code, Reauth | VerifyAccount | BanSuspected)
+                        || (prev.code == AccountIneligible && !entry.metadata_ineligible_only()))
+            })
+        {
+            return;
+        }
+    }
     if state
         .entries
         .get(&key)
