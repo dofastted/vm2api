@@ -307,7 +307,20 @@ export function normalizeCodexReasoningEffort(raw) {
   return DEFAULT_CODEX_REASONING_EFFORT
 }
 
-function stripUnsupportedCodexFields(body = {}) {
+/**
+ * Official Codex sends the persistent tier as `reasoning.effort: "disabled"`.
+ * It is a wire level, not an omission: unlike `none` / `off` the field stays on
+ * the request, so native Responses must pass it through instead of clamping it
+ * to the default. Only the native dialect qualifies; converted dialects have no
+ * persistent tier to preserve.
+ */
+export const CODEX_PERSISTENT_REASONING_EFFORT = 'disabled'
+
+export function isCodexPersistentEffort(raw) {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === CODEX_PERSISTENT_REASONING_EFFORT
+}
+
+function stripUnsupportedCodexFields(body = {}, nativeResponses = false) {
   const next = { ...body }
   // Official Codex wire uses `priority`. Public API alias `fast` is rejected upstream.
   if (typeof next.service_tier === 'string' && next.service_tier.trim().toLowerCase() === 'fast') {
@@ -318,7 +331,11 @@ function stripUnsupportedCodexFields(body = {}) {
   delete next.max_tokens
   delete next.temperature
   delete next.prompt_cache_retention
-  const effort = normalizeCodexReasoningEffort(firstNonEmptyEffort(next.reasoning?.effort, next.reasoning_effort))
+  // Only `reasoning.effort` carries the persistent tier, matching the Rust Responses parser.
+  const effort =
+    nativeResponses && isCodexPersistentEffort(next.reasoning?.effort)
+      ? CODEX_PERSISTENT_REASONING_EFFORT
+      : normalizeCodexReasoningEffort(firstNonEmptyEffort(next.reasoning?.effort, next.reasoning_effort))
   delete next.reasoning_effort
   if (effort) {
     next.reasoning = {
@@ -350,7 +367,7 @@ export function normalizeCodexResponsesInput(body = {}) {
   else if (!Array.isArray(next.input) && Array.isArray(next.messages)) {
     return stripUnsupportedCodexFields(chatToCodexResponses(next))
   }
-  return stripUnsupportedCodexFields(next)
+  return stripUnsupportedCodexFields(next, true)
 }
 
 function anthropicMessageToChat(message) {

@@ -250,6 +250,8 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 
 `codex.analytics.enabled` 仍默认关闭。启用后的 `codex_thread_initialized` 使用当前槽内采集的系统、系统版本和架构，不读取内核所在控制面宿主。先执行槽位 `collect-identity`；数据不完整时不发送，不伪造环境或 CLI 工具事件。字段、队列和隐私边界见 [面板 API · OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
 
+原生 Codex Responses 的持续模式使用 `reasoning.effort: "disabled"`。网关保留该线值和同级 `reasoning` 参数，不将它转为 `medium`，也不等同于省略 `reasoning` 的 `none` / `off`。`persistent` 是客户端选项名，不是请求档位；实际能力由模型和上游决定。
+
 ## 健康探测缓存
 
 `routing.health_probe`（Node 网关与 Rust `kin-gateway` 共用契约，`test/fixtures/health-probe-contract.json`）：

@@ -418,25 +418,27 @@ VM 页「总计」按当前账号累计本平台已记录的官方价费用和 t
 
 **提 PR 前先确认目标分支（base）是 `dev`。** 功能与修复 PR 一律指向 `dev`，分支从 `origin/dev` 切出；`main` 只接受 `dev → main` 的发版 PR 或 `hotfix/<slug>`，tag 只打在 `main` 上。base 选错不用重开 PR，在 PR 页面标题下方的 base 下拉框改成 `dev` 即可。分支、工作树与发版流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
-CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准，使用 Node.js 22、pnpm 10、Go 1.25 和 Rust 1.86.0。日常验证优先运行本次改动涉及的核心测试或指定测试文件，完整回归按需运行。
+CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准，使用 Node.js 24、pnpm 10、Go 1.26 和 Rust 1.86.0。主线推理与调度已切换至 Rust（`scheduler/`），日常验证以 Rust 门禁 + 精简控制面核心集为主，按模块局部运行，完整回归按需触发。
 
 先按需安装依赖：后端 `npm ci`，前端 `pnpm -C web install --frozen-lockfile`。以下命令均在仓库根目录执行：
 
-| 目的                        | 命令                                                          |
-| --------------------------- | ------------------------------------------------------------- |
-| 后端核心集（13 个测试文件） | `npm run test:ci`                                             |
-| 前端核心集（9 个测试文件）  | `pnpm -C web test:ci`                                         |
-| 指定后端测试文件            | `npm run test:unit -- api-keys`（也接受 `api-keys.test.mjs`） |
-| 指定前端测试文件            | `pnpm -C web exec vitest run src/lib/session.test.ts`         |
-| 后端全量单测                | `npm run test:unit`                                           |
-| Rust 调度器 / 网关单测      | `npm run test:rust`（推荐 `mise` + `mr-boxington` 共享缓存，见 [docs/BUILD.md](docs/BUILD.md#本机构建)） |
-| 前端全量单测                | `pnpm -C web test`                                            |
-| 前端类型检查与生产构建      | `pnpm -C web build`                                           |
+| 目的                       | 命令                                                          |
+| -------------------------- | ------------------------------------------------------------- |
+| Rust 调度器 / 网关单测     | `npm run test:rust`（主线优先；推荐 `mise` + `mr-boxington` 共享缓存，见 [docs/BUILD.md](docs/BUILD.md#本机构建)） |
+| 后端核心集（6 个测试文件） | `npm run test:ci`                                             |
+| 契约与归属门禁             | `npm run test:contracts`                                      |
+| PG18 + Redis 数据层测试    | `npm run test:db`                                             |
+| 前端核心集（5 个测试文件） | `pnpm -C web test:ci`                                         |
+| 指定后端测试文件           | `npm run test:unit -- security`（也接受 `security.test.mjs`） |
+| 指定前端测试文件           | `pnpm -C web exec vitest run src/lib/api.test.ts`             |
+| 后端全量单测               | `npm run test:unit`                                           |
+| 前端全量单测               | `pnpm -C web test`                                            |
+| 前端类型检查与生产构建     | `pnpm -C web build`                                           |
 
 日常 CI 的业务结果统一为 `ci`，`changes` 负责识别改动目录：
 
-- 后端改动运行语法检查和核心集，追加本次新增或修改的后端单测文件；前端改动运行核心集、追加新增或修改的前端测试文件，并执行类型检查与生产构建。本地 `test:ci` 命令只运行固定核心集。
-- `worker/`（保留基建）、`api-kernel/` 或 `redact/`（过渡辅助）改动会运行这三个 Go 模块的 `go test ./...`；`scheduler/` 或后端改动会检查 Rust `kin-scheduler`（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
+- 后端改动运行并行语法检查、契约门禁和精简核心集（6 文件），追加本次新增或修改的后端单测文件，不再无条件编 Rust 二进制；前端改动运行核心集（5 文件）、追加新增或修改及同名关联的前端测试文件，并执行类型检查与生产构建。本地 `test:ci` 命令只运行固定核心集。
+- `scheduler/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；`worker/`（保留基建）、`api-kernel/` 或 `redact/`（过渡辅助）改动运行对应 Go 测试；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
 - 纯文档或 `VERSION` 改动只做目录识别与状态收尾，不安装依赖、不运行业务测试。
 - 全仓格式检查与 ARM 镜像构建不作为日常 CI 的必过条件。格式工具和仅处理改动文件的方法见 [docs/FORMAT.md](docs/FORMAT.md)。
 
@@ -456,7 +458,7 @@ docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/s
 
 `test:unit`、`test:ci` 本地默认并行（`test:e2e` 仍默认串行：每个文件都要冷启动整套 gateway，几十个同时起会超过测试等就绪的 8 秒）：并发数取 `min(CPU 数的一半, 当前可用内存的一半 / 512 MB)`（CPU 数取 `os.availableParallelism()`，已按 cgroup 配额如 `docker --cpus` 折算），可用内存低于 `min(4 GB, 内存总量的 10%)` 时暂停启动新文件；每个文件结束打印墙钟、CPU 时间（user+sys，含它等待过的子进程）、进程组峰值常驻内存和退出码，这些数字记到 `node_modules/.cache/vm2api/test-timings.json`，下次并行时最慢的文件先跑。设了 `CI` 环境变量时仍逐个串行（CI 全量显式用 4 个）。`VM2API_TEST_CONCURRENCY` 指定并发数（`1` 为串行，`auto` 为上面的默认），`VM2API_TEST_FILE_RSS_BUDGET_MB`、`VM2API_TEST_MEM_RESERVE_MB` 调整每个并发的内存预算和保留量，`VM2API_TEST_TIMINGS_FILE` 换耗时记录位置（`0` 不读写）。
 
-原有 `npm test` / `npm run test:all` 仍执行后端全量单测和 `npm run test:go`（当前覆盖 `worker`），不包含前端、`api-kernel`、`redact`、Rust `scheduler` 或 E2E。CI 绿灯只表示该次实际执行的检查通过；日常 CI 不代表全量、ARM 或生产验证已经完成。
+`npm test` 执行 Rust 主线测试（`npm run test:rust`）与精简后端核心集（`npm run test:ci`）；`npm run test:all` 保留为后端单测和 `npm run test:go`（`worker`）。CI 绿灯只表示该次实际执行的检查通过；日常 CI 不代表全量、ARM 或生产验证已经完成。
 
 Open pull requests against `dev`, branched from `origin/dev`; `main` only takes release PRs from `dev` or `hotfix/<slug>`. If you opened one against `main`, switch the base with the dropdown — no need to reopen. Daily CI runs core tests plus added or modified test files for affected components. Full regression and formatting checks are available with `full=true`; native ARM packaging is enabled separately with `arm64=true`.
 
