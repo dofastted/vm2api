@@ -19,6 +19,7 @@ import { DEFAULT_AGENT_STANDING } from '../../src/lib/identity/persona-template.
 import { resolveSystemPromptSpec } from '../../src/lib/identity/system-prompt-spec.mjs'
 import { dedupAndRelocateSystemForFixedOfficial } from '../../src/lib/protocol/third-party-system.mjs'
 import {
+  CALLER_REQUEST_FRAMING_TOKENS,
   callerUsageBaseline,
   createPersonaResponseSseMasker,
   estimateClaudeInputTokens,
@@ -922,4 +923,67 @@ test('hidePersonaUsage never overflows cacheHide overshoot into input_tokens and
     cachedHit.input_tokens > 0,
     `expected positive caller input_tokens on cache hit, got ${cachedHit.input_tokens}`,
   )
+})
+
+test('usage_passthrough_presets: tiny cached request keeps caller input_tokens and never drops below the caller floor', () => {
+  // Live vm2api v2.0.183 + official_full, bare `ping`, 2026-12-12. Upstream (switch off):
+  //   claude-opus-5-5   input 4, cache_creation 757, cache_read 645  (Anthropic bills a bare ping at 10)
+  //   claude-sonnet-4-6 input 988, no cache                          (Anthropic bills a bare ping at 8)
+  // With the switch on, the old code reported 1 / 0 / 0 for both: the uncached-marked
+  // persona estimate was taken out of `input_tokens` (only the 4-token caller tail) and
+  // the floor was chars/5 = 1.
+  const routing = {
+    compatibility: {
+      persona_preset: 'official_full',
+      overlay_preset: 'off',
+      usage_passthrough_presets: { official_full: true },
+    },
+  }
+  const promptSpec = resolveSystemPromptSpec({ routing, slot: { persona_preset: 'official_full' } })
+  for (const model of ['claude-opus-5-5', 'claude-sonnet-4-6']) {
+    const inbound = { model, max_tokens: 64, messages: [{ role: 'user', content: 'ping' }] }
+    const resolved = resolvePersonaHideAndMask({
+      enabled: true,
+      inbound,
+      outbound: { model, messages: inbound.messages },
+      promptSpec,
+      routing,
+      mode: 'official_full',
+      sessionId: `sess-ping-${model}`,
+      model,
+    })
+    assert.ok(resolved.hideTokens > 0, `${model}: persona must be hidden`)
+    assert.equal(resolved.hideTokens.minInputTokens, CALLER_REQUEST_FRAMING_TOKENS + 1)
+
+    const cached = hidePersonaUsage(
+      { input_tokens: 4, cache_creation_input_tokens: 757, cache_read_input_tokens: 645, output_tokens: 22 },
+      resolved.hideTokens,
+    )
+    assert.equal(cached.input_tokens, 4, `${model}: caller uncached tail must not be eaten`)
+    const cachedTotal = cached.input_tokens + cached.cache_creation_input_tokens + cached.cache_read_input_tokens
+    assert.ok(cachedTotal >= 8 && cachedTotal < 100, `${model}: cached ping total ${cachedTotal}`)
+
+    const uncached = hidePersonaUsage({ input_tokens: 988, output_tokens: 5 }, resolved.hideTokens)
+    assert.ok(
+      uncached.input_tokens >= 8 && uncached.input_tokens < 100,
+      `${model}: uncached ping ${uncached.input_tokens}`,
+    )
+
+    // claude-fable-5-2 live ping: input 4, cache_creation 2115, cache_read 645. The cache
+    // estimate leaves budget over, which must not be spent on the caller's 4-token tail.
+    const bigPrefix = hidePersonaUsage(
+      { input_tokens: 4, cache_creation_input_tokens: 2115, cache_read_input_tokens: 645, output_tokens: 4 },
+      resolved.hideTokens,
+    )
+    assert.equal(bigPrefix.input_tokens, 4, `${model}: caller tail kept when the cached prefix is larger`)
+    assert.equal(bigPrefix.cache_read_input_tokens, 0)
+  }
+
+  // Floor is on the whole visible prompt, so a cache-heavy request is never reduced below it either.
+  const floored = hidePersonaUsage(
+    { input_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 30, output_tokens: 3 },
+    { uncached: 500, cacheHide: 500, minInputTokens: 20 },
+  )
+  assert.equal(floored.input_tokens, 2)
+  assert.equal(floored.cache_read_input_tokens, 18)
 })
