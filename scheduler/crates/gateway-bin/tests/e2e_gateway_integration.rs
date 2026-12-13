@@ -2880,6 +2880,21 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
         );
     }
 
+    // A client-initiated Close after a complete response must receive an unmasked
+    // Close reply, not just transport EOF. Payload: 1000 (normal) and "ok".
+    let mask = [0x37, 0xfa, 0x21, 0x3d];
+    let payload = [0x03, 0xe8, b'o', b'k'];
+    let mut close = vec![0x88, 0x84];
+    close.extend_from_slice(&mask);
+    close.extend(payload.iter().zip(mask).map(|(byte, key)| byte ^ key));
+    tcp.write_all(&close).await.unwrap();
+    let mut reply = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(3), tcp.read_exact(&mut reply))
+        .await
+        .expect("timed out waiting for close reply")
+        .expect("transport ended before close reply");
+    assert_eq!(reply, [0x88, 0x04, 0x03, 0xe8, b'o', b'k']);
+
     // B) Live `RemoteHttpJevClassifier` over `ReqwestJevTransport` blocks unsafe prompt before slot acquire!
     let all_app = build_gateway_router(ws_state);
     let jev_blocked = all_app

@@ -212,6 +212,7 @@ export class ApiKeyStore {
     db,
     hashSecret,
     writeBehindUsage,
+    rustOwnsUsageQueue = false,
     usageFlushIntervalMs = DEFAULT_USAGE_FLUSH_INTERVAL_MS,
     pgPool = null,
     maxKeySnapshots = DEFAULT_MAX_KEY_SNAPSHOTS,
@@ -237,6 +238,9 @@ export class ApiKeyStore {
     this._redisSlots = new Map() // keyId → Array<{ reqToken, userId, hasKeySlot, hasUserSlot }>
     this.rpmBuckets = new Map() // id → number[] timestamps ms
     this.users = new UsersRepo(this.db, repoOpts)
+    // A sibling Rust writer tracks unacknowledged deltas in its own process. Claiming
+    // those from Node persists the usage but leaves that writer's overlay outstanding.
+    this._rustOwnsUsageQueue = rustOwnsUsageQueue === true
     this._explicitWriteBehind = typeof writeBehindUsage === 'boolean' ? writeBehindUsage : null
     this._usageFlushIntervalMs = Math.max(50, Number(usageFlushIntervalMs) || DEFAULT_USAGE_FLUSH_INTERVAL_MS)
     this._usageTimer = null
@@ -327,6 +331,7 @@ export class ApiKeyStore {
   }
 
   _isWriteBehindUsageEnabled() {
+    if (this._rustOwnsUsageQueue) return false
     if (this._explicitWriteBehind !== null) return this._explicitWriteBehind
     return this._usageFlusherActive || this.db?.engine === 'postgres' || getCacheRuntime().client.hasRedis
   }
@@ -338,6 +343,7 @@ export class ApiKeyStore {
   }
 
   startUsageFlusher(intervalMs = this._usageFlushIntervalMs) {
+    if (this._rustOwnsUsageQueue) return
     const ms = Math.max(50, Number(intervalMs) || DEFAULT_USAGE_FLUSH_INTERVAL_MS)
     this._usageFlushIntervalMs = ms
     this._usageFlusherActive = true
@@ -1639,7 +1645,7 @@ export class ApiKeyStore {
     const nowMs = Date.now()
     const now = new Date(nowMs).toISOString()
 
-    // Direct write-through mode (standalone SQLite without flusher/Redis)
+    // Direct write-through, including the occasional control-plane usage record when Rust owns the queue.
     if (!this._isWriteBehindUsageEnabled()) {
       if (!this.repo.getById(id)) return null
       const finalRec = this._applyDeltaSyncImmediate(
@@ -1937,6 +1943,8 @@ export class ApiKeyStore {
    * DB write -> `ackDirtyKeyUsage`), and reclaims/re-adds on failure so zero usage is lost.
    */
   flushPendingUsage(batchSize = DEFAULT_USAGE_FLUSH_BATCH_SIZE) {
+    // Manual drains and close() must observe the same ownership as the timer.
+    if (this._rustOwnsUsageQueue) return Promise.resolve({ flushed: 0, failed: 0 })
     const run = async () => {
       const cache = getCacheRuntime()
       const useTwoPhase = typeof cache.billing.claimDirtyKeyUsage === 'function'

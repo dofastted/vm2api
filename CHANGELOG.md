@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.0.191 — 2026-12-13 · Codex 原生 Responses 保留持久思考档位（#4102）、清理旧 Node 测试并精简 Rust 优先 CI（#4103）与 9 项社区/数据面稳定性修复（#3462、#4042、#4050、#4068、#4069、#4070、#4071、#4079、#4080）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.190` 之后至 `origin/dev`（`5c259b95c`）合入的全部 11 个 PR（2 条本人项 + 9 条社区修复）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.190` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）及 `docker/`，按常规流程升级即可。
+
+- **协议、网关与计费修复**：
+  - **Codex 原生 Responses 保留持久思考档位**（#4102，dofastted，修 #4055）：在原生 Responses 路径上保持持久化的 reasoning 档位，避免切槽或续接时丢失配置档位。
+  - **对齐 native handoff 的 `compaction` 结束原因**（#4070，tianbocheng）：避免原生交接流在 compaction 结束时映射失配。
+  - **补齐 Gemini Anthropic 流式响应的思考 Token 明细**（#4042，FaneLAU）。
+  - **隐藏缓存 persona 前缀时保留调用方 token 计数**（#4050，akihitohyh）。
+  - **全平台接管时避免 Node 重复领取 Rust 的待写回用量**（#4068，tianbocheng）。
+  - **Responses WebSocket 写完关闭回复再退出会话**（#4069，tianbocheng）。
+- **风控、终端、运维与 CI 工程瘦身**：
+  - **修正中文保密指令误拦与预筛蒸馏分类不一致**（#4071，xidongyuandong）。
+  - **Gemini 终端登录在 WebSocket 存活/背压检查前触发回调**（#4079，DNAlec）：避免连接断开瞬间丢失登录完成回执。
+  - **Windows Docker Desktop 新建 Claude 槽位改用已挂载的 Linux 运行时卷**（#3462，dumplin233）。
+  - **工作树回收脚本改为可恢复隔离锁定并加固远端删除 fail-closed**（#4080，DNAlec）。
+  - **清理过时 Node 单测/E2E 并精简 Rust 优先 CI 流水线**（#4103，dofastted）：移除 334 个已由 Rust 接管或过时的旧 Node 单测与 21 个 Node 推理面 E2E，收口 `test:ci` 核心集并新增 `test:contracts` / `test:db` 分域入口，日常 PR 改用按需 debug 构建（全量 release 保留于 `full=true` 与 `release.yml`），不改业务运行时源码。
+- **验证与未验证项**：`origin/dev` `5c259b95c` 集成 push CI（run `49089394350`）及上述 11 个 PR 均已通过各自验收与门禁；`deploy/payload.json` 与 `v2.0.190` 逐字节一致。**未验证**：未在生产机 `ph24`/`claudeify` 实槽或真实上游流量上做线上部署回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
+
+## 2.0.190 — 2026-12-13 · 隔离 count_tokens beta 拒收，避免误封消息会话与污染账号（#4087）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.189` 之后至 `origin/dev`（`8f9ada0b9`）合入的 `count_tokens` 隔离修复 PR（#4087），与 `v2.0.189` 已发布的 #4085（原池并发满本地估算回退）和 #4089（CRAG 6.0.23 钉选）配套完成 #4056 闭环。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json` 与配置项，按常规流程升级即可。
+
+- **隔离 `count_tokens` 的 beta 拒收，避免误封消息会话与污染账号**（#4087，kamionichan / holeenlu / dofastted，修 #4056）：
+  - 改前：`/v1/messages/count_tokens` 遭遇上游 beta 400 会触发同会话封禁（影响正常 `/v1/messages` 请求）；Rust `cc_native` 计数出站默认注入 `tool-provenance-2026-10-26`，且将拒收写回账号 `sticky_rejected_betas`。
+  - 改后：Node kernel/worker 与 Rust 计数请求均跳过 `beta_or_header_invalid` / 明确点名 beta 400 的会话封禁；仅对错误体明确点名（含反引号及文档尾句格式）的 beta 做请求内一次性剥离并重试；重试后仍被明确拒收时，`calibrated` 模式回退本地估算返回 200，`passthrough` 仍返回 400。Rust `cc_native` 计数默认不发送 `tool-provenance`，也不再写入账号级 `sticky_rejected_betas`。正常 `/v1/messages` 的封禁与 beta 学习、以及计数非 beta 400 错误处理保持不变。
+- **验证与未验证项**：PR #4087（合并 `origin/dev` 解决 `gateway-upstream/src/lib.rs` 测试 helper 冲突后提交 `949d554a7`，合并至 `dev` 提交 `8f9ada0b9`）已通过 GitHub CI run `49078527166`（`backend` / `rust` / `ci` 全绿）及本地 WSL `cargo +1.86.0 fmt --check`、`clippy -p gateway-upstream --tests -- -D warnings`、`test -p gateway-upstream --locked count_tokens`（6/6 通过，完整保留 #4085 与 #4087 全部用例）。**未验证**：未在生产机 `ph24`/`claudeify` 实槽或真实上游流量上做线上部署回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
+
 ## 2.0.189 — 2026-12-13 · 保留上游 Gemini/CRAGGemini 响应思考签名（#4095）、钉选 CRAG 6.0.23（#4089）、并发满时 count_tokens 本地估算回退（#4085）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.188` 之后至 `origin/dev`（`57bbcfc6f`）合入的 3 个修复 PR（#4085、#4089、#4095）。**升级后需要做的事**：无新增 PostgreSQL 迁移；`deploy/payload.json` 将 `crag_release` 升级为 `payload-2026.12.13-crag-6.0.23`（同步修复 `count_tokens` 的 `tool-provenance` 400），升级控制面后按需热更新 CRAG 槽位内核；如使用 CRAGGemini，配套升级至 CF R2 签名包 `payload-2026.12.13-gemini-0.6.29` 以完整恢复 ACP 响应方向的 `thoughtSignature`。

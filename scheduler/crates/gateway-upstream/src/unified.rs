@@ -6507,6 +6507,7 @@ impl FailoverRunner {
         let mut allow_queue = true;
         let mut home_same_account_retries: usize = 0;
         let mut total_hops: usize = 0;
+        let mut count_tokens_rejected_betas: Vec<String> = Vec::new();
         let mut pinned_anthropic_cache_ttl: Option<ProtoCacheTtl> = None;
 
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
@@ -7193,6 +7194,9 @@ impl FailoverRunner {
                 };
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
+                slot_ctx
+                    .sticky_rejected_betas
+                    .extend_from_slice(&count_tokens_rejected_betas);
                 slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
                 anthropic_sanitizer_cfg.preserve_thinking_signatures =
                     preserve_thinking_signatures && !thinking_sig_retried;
@@ -7955,8 +7959,23 @@ impl FailoverRunner {
                         Some(&err_text),
                     );
 
-                    // Graceful fallback when an upstream endpoint does not expose `/v1/messages/count_tokens`.
-                    if is_anthropic_count_tokens && matches!(up_status.as_u16(), 404 | 405 | 501) {
+                    let count_tokens_400 =
+                        is_anthropic_count_tokens && up_status == StatusCode::BAD_REQUEST;
+                    let mut named_beta_rejection = false;
+                    if count_tokens_400 {
+                        let message = extract_readable_upstream_error(&err_text, up_status);
+                        let rejected =
+                            rejected_count_tokens_betas(&message, &self.spec_registry().spec());
+                        named_beta_rejection = !rejected.is_empty();
+                        if named_beta_rejection && count_tokens_rejected_betas.is_empty() {
+                            count_tokens_rejected_betas = rejected;
+                            continue;
+                        }
+                    }
+                    if is_anthropic_count_tokens
+                        && (matches!(up_status.as_u16(), 404 | 405 | 501)
+                            || (named_beta_rejection && ct_mode == CountTokensMode::Calibrated))
+                    {
                         if let Some((guard, _)) = active_lease.take() {
                             let _ = guard.release_ok(
                                 None,
@@ -7974,10 +7993,12 @@ impl FailoverRunner {
                     }
 
                     // Anthropic Sticky Rejected Betas 400 learning + bounded same-slot retry!
-                    if matches!(
-                        target_channel,
-                        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
-                    ) && up_status == StatusCode::BAD_REQUEST
+                    if !is_anthropic_count_tokens
+                        && matches!(
+                            target_channel,
+                            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                        )
+                        && up_status == StatusCode::BAD_REQUEST
                     {
                         let active_spec = self.spec_registry().spec();
                         let newly_rejected =
@@ -8359,10 +8380,20 @@ impl FailoverRunner {
                             "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
                         );
                     let mut replaced_with_400_copy = false;
+                    let skip_count_tokens_ban = count_tokens_400
+                        && (named_beta_rejection
+                            || classify_upstream_400_error(
+                                up_status.as_u16(),
+                                Some(canonical.code.as_str()),
+                                &err_text,
+                                None,
+                            )
+                            .is_some_and(|verdict| verdict.category == "beta_or_header_invalid"));
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
                         && !is_ctx_overflow
                         && !canonical.retryable
                         && !skip_gap_refusal
+                        && !skip_count_tokens_ban
                     {
                         let risk_principal = RiskPrincipal {
                             api_key_id: Some(ctx.api_key.id.clone()),
@@ -13312,6 +13343,49 @@ fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
         Ok(_) => buf.len(),
         Err(e) => e.valid_up_to(),
     }
+}
+
+fn rejected_count_tokens_betas(message: &str, spec: &gateway_proto::ClaudeCodeSpec) -> Vec<String> {
+    let lower = message.trim().trim_end_matches('.').to_ascii_lowercase();
+    let rejection = lower
+        .strip_suffix(" or try again without the header")
+        .and_then(|text| text.split_once(". please consult our documentation at "))
+        .filter(|(_, url)| !url.contains(char::is_whitespace))
+        .map_or(lower.as_str(), |(error, _)| error);
+    let values = rejection
+        .strip_prefix("unexpected value(s) ")
+        .and_then(|rest| {
+            let (values, header) = rest.split_once(" for the ")?;
+            (header
+                .strip_suffix(" header")?
+                .trim_matches(['\'', '"', '`'])
+                == "anthropic-beta")
+                .then_some(values)
+        })
+        .or_else(|| {
+            let (reason, rest) = rejection.split_once(' ')?;
+            if !matches!(reason, "invalid" | "unknown" | "unsupported") {
+                return None;
+            }
+            let rest = rest
+                .strip_prefix("anthropic-")
+                .unwrap_or(rest)
+                .strip_prefix("beta")?;
+            let rest = rest.strip_prefix(" header").unwrap_or(rest);
+            rest.strip_prefix(": ").or_else(|| rest.strip_prefix(' '))
+        });
+    let Some(values) = values else {
+        return Vec::new();
+    };
+    let rejected = extract_rejected_betas_from_error_body(rejection, spec);
+    values
+        .split(',')
+        .map(|value| {
+            let token = value.trim().trim_matches(['\'', '"', '`']);
+            rejected.iter().find(|beta| *beta == token).cloned()
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
