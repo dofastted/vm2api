@@ -248,6 +248,24 @@ export function buildRacks(vms: Vm[], filter: VmZoneFilter = 'all'): Rack[] {
   )
 }
 
+/** GPT 的会话窗口会在请求结束后保留，不能用 session_active 代替在途请求。 */
+export function rackCapacity(vm: Vm) {
+  if (!vm.gemini && isCodexVm(vm)) {
+    const max = vm.max_concurrency
+    if (max == null || !Number.isSafeInteger(max) || max <= 0) return null
+    const n = vm.inflight
+    const used = n != null && Number.isSafeInteger(n) && n >= 0 ? n : null
+    return { kind: 'codex' as const, used, max }
+  }
+  if (vm.seats_max == null) return null
+  return {
+    kind: vm.gemini ? ('gemini' as const) : ('claude' as const),
+    used:
+      vm.gemini && vm.seats_used == null ? null : Number(vm.seats_used) || 0,
+    max: vm.seats_max,
+  }
+}
+
 type RackTotals = {
   groups: Record<FleetGroup, number>
   seatsUsed: number
@@ -274,10 +292,11 @@ export function rackTotals(
   const seenAccounts = new Set<string>()
   for (const vm of vms) {
     t.groups[fleetGroup(vm)] += 1
-    if (vm.seats_max != null) {
-      if (vm.gemini && vm.seats_used == null) t.seatsUnknown++
-      t.seatsUsed += Number(vm.seats_used) || 0
-      t.seatsMax += Number(vm.seats_max) || 0
+    const capacity = rackCapacity(vm)
+    if (capacity) {
+      if (capacity.used == null) t.seatsUnknown++
+      t.seatsUsed += capacity.used ?? 0
+      t.seatsMax += capacity.max
     }
     const rows = vmCostLedger(vm, accounts)
     const accountKey = isCodexVm(vm)
