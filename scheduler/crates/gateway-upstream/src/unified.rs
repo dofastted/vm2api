@@ -6261,7 +6261,7 @@ impl FailoverRunner {
                 || ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
                 || model_family == ModelFamily::Gemini
                 || gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly));
-        if local_count_tokens {
+        let render_local_count = || {
             let mut parsed = match parse_normalized_for_endpoint(
                 &ctx.endpoint_kind,
                 &ctx.raw_body,
@@ -6286,7 +6286,10 @@ impl FailoverRunner {
                 InboundEndpointKind::Gemini { .. } => render_gemini_count_tokens(tokens),
                 _ => render_openai_chat_count_tokens(tokens),
             };
-            return Ok(UnifiedExecutionOutcome::Immediate(rendered));
+            Ok(UnifiedExecutionOutcome::Immediate(rendered))
+        };
+        if local_count_tokens {
+            return render_local_count();
         }
 
         // Prepare shared lazy `Arc<NormalizedFlatRequest>` holder (parsed at most ONCE across all attempts).
@@ -6735,6 +6738,14 @@ impl FailoverRunner {
                     && acq_req.parent_session_id.is_none()
                     && !codex_skip_session_gate;
                 allow_queue = !acq_req.no_queue;
+                let allow_local_count = is_anthropic_count_tokens
+                    && ct_mode == CountTokensMode::Calibrated
+                    && !panel_diagnostics
+                    && pinned_node_key.is_none()
+                    && attempt_idx == 1
+                    && hard_exclude_nodes.is_empty()
+                    && transient_tried_nodes.is_empty()
+                    && jev_downgrade_pool_id.is_none();
                 match self.engine().acquire(acq_req).await {
                     Ok(acq) => {
                         if keep_home_eligible && acquired_with_session_pin(&acq) {
@@ -6749,6 +6760,19 @@ impl FailoverRunner {
                         acq
                     }
                     Err(sched_err) => {
+                        if allow_local_count
+                            && matches!(
+                                &sched_err,
+                                scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
+                                    if explain.concurrency_only_exhausted
+                                        && explain.origin_pool_id == origin_pool_id
+                                        && explain.resolved_pool_id == origin_pool_id
+                                        && explain.fallback_chain.is_empty()
+                                        && !explain.is_downgraded
+                            )
+                        {
+                            return render_local_count();
+                        }
                         self.record_schedule_rejection(
                             &ctx,
                             &facts,
