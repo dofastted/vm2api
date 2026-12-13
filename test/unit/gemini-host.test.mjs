@@ -4453,4 +4453,30 @@ test('Gemini native endpoint adapts Anthropic/OpenAI messages payloads when cont
       ),
     (err) => err.status === 400 && err.code === 'gemini_invalid_model',
   )
+
+  // 5. A wrapped `{ "request": { ... } }` envelope is NOT unwrapped on this Node path (it never was,
+  // not even for native `contents`), so a `messages` payload inside it stays fail-closed 400 and
+  // never reaches the scheduler. Keep it that way: unwrapping here without also feeding the
+  // unwrapped body to risk/JEV would open an "upstream sees it, risk does not" window — exactly the
+  // Rust Step 1 / Step 2 mismatch this test file's Rust counterpart now guards against.
+  for (const envelopeBody of [
+    { model: 'gemini-4-neon', request: { contents: [], messages: [{ role: 'user', content: 'PROBE-A-TEXT' }] } },
+    {
+      model: 'gemini-4-neon',
+      request: {
+        systemInstruction: { parts: [{ text: 'SYS-B' }] },
+        messages: [{ role: 'user', content: 'PROBE-B-TEXT' }],
+      },
+    },
+    { model: 'gemini-4-neon', request: { messages: [{ role: 'user', content: 'PROBE-C-TEXT' }] } },
+  ]) {
+    assert.equal(detectGeminiInboundBodyProtocol('gemini', envelopeBody), 'gemini')
+    assert.throws(
+      () => parseInboundToGemini('gemini', envelopeBody, { routeModel: 'gemini-4-neon', routeStream: false }),
+      (err) =>
+        err.status === 400 &&
+        err.code === 'gemini_invalid_request' &&
+        /contents must be a non-empty array/.test(err.message),
+    )
+  }
 })

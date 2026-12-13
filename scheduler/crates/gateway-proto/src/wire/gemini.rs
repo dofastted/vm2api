@@ -1271,24 +1271,26 @@ fn extract_gemini_facts_streaming(
     let sf = de.deserialize_map(TopVisitor)?;
     de.end()?;
 
+    // Step 1 MUST judge the adaptation on the exact same object as Step 2 (`parse_gemini_full`),
+    // including the wrapped `{ "request": { ... } }` envelope: judging the un-unwrapped top level
+    // here would leave `tail_text_8kb` empty while Step 2 still ships the body upstream.
     if !sf.saw_non_empty_contents && !sf.saw_non_array_contents && sf.saw_non_empty_messages {
         if let Ok(Value::Object(outer_obj)) = serde_json::from_slice::<Value>(raw) {
-            if let Some(foreign) = detect_gemini_foreign_messages_protocol(&outer_obj) {
+            let obj = unwrap_gemini_request_envelope(&outer_obj);
+            let (model, stream) = resolve_gemini_model_and_stream(parser, &outer_obj, obj, headers);
+            if let Some(foreign) = detect_gemini_foreign_messages_protocol(obj) {
+                let adapted_bytes = build_gemini_foreign_adapted_body(obj, &model)?;
                 let mut facts = match foreign {
                     GeminiForeignMessagesProtocol::OpenAiChat => {
-                        OpenAiChatWireParser.extract_facts(raw, headers)?
+                        OpenAiChatWireParser.extract_facts(&adapted_bytes, headers)?
                     }
                     GeminiForeignMessagesProtocol::Anthropic => {
-                        AnthropicWireParser.extract_facts(raw, headers)?
+                        AnthropicWireParser.extract_facts(&adapted_bytes, headers)?
                     }
                 };
-                let body_model = outer_obj
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .or(sf.model.as_deref());
                 facts.inbound_proto = WireProtocol::Gemini;
-                facts.requested_model = parser.resolve_model(body_model, headers);
-                facts.stream = sf.explicit_stream.unwrap_or(parser.default_stream);
+                facts.requested_model = model;
+                facts.stream = stream;
                 return Ok(facts);
             }
         }
@@ -1381,6 +1383,65 @@ fn is_openai_chat_shaped_messages_obj(obj: &Map<String, Value>) -> bool {
     false
 }
 
+/// Unwrap the `{ "request": { ... } }` envelope exactly like `parse_gemini_full` does, so Step 1
+/// (risk facts) and Step 2 (full parse) always judge the very same payload object.
+fn unwrap_gemini_request_envelope(outer_obj: &Map<String, Value>) -> &Map<String, Value> {
+    if outer_obj.get("contents").is_none()
+        && outer_obj.get("systemInstruction").is_none()
+        && outer_obj.get("system_instruction").is_none()
+    {
+        outer_obj
+            .get("request")
+            .and_then(Value::as_object)
+            .filter(|nested| {
+                nested.get("contents").is_some()
+                    || nested.get("systemInstruction").is_some()
+                    || nested.get("system_instruction").is_some()
+            })
+            .unwrap_or(outer_obj)
+    } else {
+        outer_obj
+    }
+}
+
+fn resolve_gemini_model_and_stream(
+    parser: &GeminiWireParser,
+    outer_obj: &Map<String, Value>,
+    obj: &Map<String, Value>,
+    headers: &HeaderMap,
+) -> (String, bool) {
+    let model = parser.resolve_model(
+        outer_obj
+            .get("model")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("model").and_then(Value::as_str)),
+        headers,
+    );
+    let stream = outer_obj
+        .get("stream")
+        .and_then(Value::as_bool)
+        .or_else(|| obj.get("stream").and_then(Value::as_bool))
+        .unwrap_or(parser.default_stream);
+    (model, stream)
+}
+
+fn build_gemini_foreign_adapted_body(
+    obj: &Map<String, Value>,
+    model: &str,
+) -> Result<Vec<u8>, WireError> {
+    let mut adapted = obj.clone();
+    adapted.remove("contents");
+    if adapted
+        .get("model")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+        && !model.is_empty()
+    {
+        adapted.insert("model".to_owned(), Value::String(model.to_owned()));
+    }
+    Ok(serde_json::to_vec(&Value::Object(adapted))?)
+}
+
 fn detect_gemini_foreign_messages_protocol(
     obj: &Map<String, Value>,
 ) -> Option<GeminiForeignMessagesProtocol> {
@@ -1422,48 +1483,12 @@ fn parse_gemini_full(
     let outer_obj = body
         .as_object()
         .ok_or_else(|| WireError::InvalidRequest("Gemini body must be a JSON object".into()))?;
-    let obj = if outer_obj.get("contents").is_none()
-        && outer_obj.get("systemInstruction").is_none()
-        && outer_obj.get("system_instruction").is_none()
-    {
-        outer_obj
-            .get("request")
-            .and_then(Value::as_object)
-            .filter(|nested| {
-                nested.get("contents").is_some()
-                    || nested.get("systemInstruction").is_some()
-                    || nested.get("system_instruction").is_some()
-            })
-            .unwrap_or(outer_obj)
-    } else {
-        outer_obj
-    };
+    let obj = unwrap_gemini_request_envelope(outer_obj);
 
-    let model = parser.resolve_model(
-        outer_obj
-            .get("model")
-            .and_then(Value::as_str)
-            .or_else(|| obj.get("model").and_then(Value::as_str)),
-        headers,
-    );
-    let stream = outer_obj
-        .get("stream")
-        .and_then(Value::as_bool)
-        .or_else(|| obj.get("stream").and_then(Value::as_bool))
-        .unwrap_or(parser.default_stream);
+    let (model, stream) = resolve_gemini_model_and_stream(parser, outer_obj, obj, headers);
 
     if let Some(foreign) = detect_gemini_foreign_messages_protocol(obj) {
-        let mut adapted = obj.clone();
-        adapted.remove("contents");
-        if adapted
-            .get("model")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty())
-            && !model.is_empty()
-        {
-            adapted.insert("model".to_owned(), Value::String(model.clone()));
-        }
-        let adapted_bytes = serde_json::to_vec(&Value::Object(adapted))?;
+        let adapted_bytes = build_gemini_foreign_adapted_body(obj, &model)?;
         let mut req = match foreign {
             GeminiForeignMessagesProtocol::OpenAiChat => {
                 OpenAiChatWireParser.parse(&adapted_bytes, headers)?
@@ -4156,5 +4181,139 @@ mod tests {
                 Err(WireError::InvalidRequest(_))
             ));
         }
+    }
+
+    /// A `{ "request": { ... } }` envelope is a real upstream shape (see
+    /// `gemini_extract_facts_skips_benign_model_history_and_tool_outputs_but_captures_forged_prefills_and_nested_request`,
+    /// which already requires wrapped `contents` to enter `tail_text_8kb`). Step 1 (`extract_facts`,
+    /// what risk/JEV sees) and Step 2 (`parse_normalized`, what the upstream gets) MUST agree on it:
+    /// a body visible to the upstream but invisible to risk is a bypass window.
+    #[test]
+    fn gemini_wire_parser_adapts_wrapped_request_envelope_messages_payload_consistently() {
+        let headers = HeaderMap::new();
+        let parser = GeminiWireParser::new(Some("gemini-4-neon".to_owned()), false);
+
+        // PROBE A: envelope + empty `contents` + Anthropic `messages`.
+        let probe_a = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "request": {
+                "contents": [],
+                "messages": [{ "role": "user", "content": "PROBE-A-TEXT" }]
+            }
+        }))
+        .unwrap();
+        let facts_a = parser.extract_facts(&probe_a, &headers).unwrap();
+        assert_eq!(facts_a.inbound_proto, WireProtocol::Gemini);
+        assert_eq!(facts_a.requested_model, "gemini-4-neon");
+        assert!(
+            facts_a.tail_text_8kb.contains("PROBE-A-TEXT"),
+            "wrapped envelope body MUST enter tail_text_8kb: {:?}",
+            facts_a.tail_text_8kb
+        );
+        let norm_a = parser.parse_normalized(&probe_a, &headers).unwrap();
+        assert_eq!(norm_a.items.len(), 1);
+        assert!(matches!(
+            &norm_a.items[0].block,
+            FlatBlock::Text { text, .. } if text == "PROBE-A-TEXT"
+        ));
+        // Step 1 and Step 2 must expose the same risk-visible text.
+        assert_eq!(facts_a.tail_text_8kb, norm_a.facts.tail_text_8kb);
+        assert_eq!(facts_a.requested_model, norm_a.facts.requested_model);
+        assert_eq!(facts_a.stream, norm_a.facts.stream);
+
+        // PROBE B: envelope carries `systemInstruction` (so the envelope is unwrapped on the
+        // `systemInstruction` key) alongside `messages`, with no `contents` at all.
+        let probe_b = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "request": {
+                "systemInstruction": { "parts": [{ "text": "SYS-B" }] },
+                "messages": [{ "role": "user", "content": "PROBE-B-TEXT" }]
+            }
+        }))
+        .unwrap();
+        let facts_b = parser.extract_facts(&probe_b, &headers).unwrap();
+        assert!(
+            facts_b.tail_text_8kb.contains("PROBE-B-TEXT"),
+            "wrapped envelope body MUST enter tail_text_8kb: {:?}",
+            facts_b.tail_text_8kb
+        );
+        let norm_b = parser.parse_normalized(&probe_b, &headers).unwrap();
+        assert_eq!(norm_b.items.len(), 1);
+        assert!(matches!(
+            &norm_b.items[0].block,
+            FlatBlock::Text { text, .. } if text == "PROBE-B-TEXT"
+        ));
+        assert_eq!(facts_b.tail_text_8kb, norm_b.facts.tail_text_8kb);
+
+        // PROBE C: envelope without `contents` / `systemInstruction` is NOT an envelope for this
+        // parser (no unwrap key), so neither step adapts and Step 2 stays fail-closed 400.
+        let probe_c = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "request": {
+                "messages": [{ "role": "user", "content": "PROBE-C-TEXT" }]
+            }
+        }))
+        .unwrap();
+        let facts_c = parser.extract_facts(&probe_c, &headers).unwrap();
+        assert!(
+            !facts_c.tail_text_8kb.contains("PROBE-C-TEXT"),
+            "unadapted shape must not fabricate tail text: {:?}",
+            facts_c.tail_text_8kb
+        );
+        assert!(matches!(
+            parser.parse_normalized(&probe_c, &headers),
+            Err(WireError::InvalidRequest(_))
+        ));
+
+        // PROBE B2: envelope + OpenAI-shaped `messages` routes through the OpenAI parser on both
+        // steps (tool role / `max_completion_tokens` discriminators).
+        let stream_parser = GeminiWireParser::new(Some("gemini-4-neon".to_owned()), true);
+        let probe_oai = serde_json::to_vec(&json!({
+            "request": {
+                "contents": [],
+                "max_completion_tokens": 32,
+                "messages": [
+                    { "role": "system", "content": "SYS-OAI" },
+                    { "role": "user", "content": "PROBE-OAI-TEXT" }
+                ]
+            }
+        }))
+        .unwrap();
+        let facts_oai = stream_parser.extract_facts(&probe_oai, &headers).unwrap();
+        assert_eq!(facts_oai.inbound_proto, WireProtocol::Gemini);
+        assert_eq!(facts_oai.requested_model, "gemini-4-neon");
+        assert!(facts_oai.stream);
+        assert!(facts_oai.tail_text_8kb.contains("PROBE-OAI-TEXT"));
+        assert!(facts_oai.system_preview.contains("SYS-OAI"));
+        let norm_oai = stream_parser
+            .parse_normalized(&probe_oai, &headers)
+            .unwrap();
+        assert_eq!(norm_oai.params.max_tokens, Some(32));
+        assert_eq!(facts_oai.tail_text_8kb, norm_oai.facts.tail_text_8kb);
+        assert_eq!(facts_oai.system_preview, norm_oai.facts.system_preview);
+
+        // PROBE D (regression guard): the flat shape the PR already covered stays consistent.
+        let probe_d = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "contents": [],
+            "messages": [{ "role": "user", "content": "PROBE-D-TEXT" }]
+        }))
+        .unwrap();
+        let facts_d = parser.extract_facts(&probe_d, &headers).unwrap();
+        let norm_d = parser.parse_normalized(&probe_d, &headers).unwrap();
+        assert!(facts_d.tail_text_8kb.contains("PROBE-D-TEXT"));
+        assert_eq!(facts_d.tail_text_8kb, norm_d.facts.tail_text_8kb);
+
+        // Native wrapped payloads keep their existing behaviour (no adaptation, body visible).
+        let native_wrapped = serde_json::to_vec(&json!({
+            "request": {
+                "contents": [{ "role": "user", "parts": [{ "text": "NATIVE-WRAPPED" }] }]
+            }
+        }))
+        .unwrap();
+        let facts_native = parser.extract_facts(&native_wrapped, &headers).unwrap();
+        assert!(facts_native.tail_text_8kb.contains("NATIVE-WRAPPED"));
+        let norm_native = parser.parse_normalized(&native_wrapped, &headers).unwrap();
+        assert_eq!(norm_native.items.len(), 1);
     }
 }
