@@ -8314,3 +8314,133 @@ async fn sticky_escape_reserves_probe_budget_slot_for_home_fallback() {
     assert_eq!(l1.bindings[0].node_key, "claude_vm:vm_home");
     release_ok(&eng, &resp.lease_id);
 }
+
+#[tokio::test]
+async fn sticky_escape_respects_deadline_short_buffer_and_zero_budget() {
+    let mut pool = escape_pool(
+        "p_esc_dl",
+        &[
+            ("claude_vm:vm_home", "vm_home"),
+            ("claude_vm:vm_peer", "vm_peer"),
+        ],
+    );
+    pool.slot_switch_enqueue_buffer_ms = 250;
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![
+            escape_node("claude_vm:vm_home", "vm_home", 10),
+            node_cfg(
+                "claude_vm:vm_peer",
+                NodeType::ClaudeVm,
+                "vm_peer",
+                Provider::Anthropic,
+                10,
+                1,
+                1,
+            ),
+        ],
+    );
+
+    // Pin session to `vm_home` with slow TTFT EWMA so StickyEscape triggers when peers are healthy.
+    pin_session_with_ttft(
+        &eng,
+        "p_esc_dl",
+        "claude_vm:vm_home",
+        "s_short_esc",
+        None,
+        Some(40_000),
+    )
+    .await;
+
+    // Subcase A1: remaining deadline (30ms) < slot_switch_enqueue_buffer_ms (250ms), peer available ->
+    // skips 250ms switch buffer immediately (~0ms) and reserves home slot cleanly within deadline.
+    let short_req_a = base_req(
+        "esc-short-a",
+        "p_esc_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_short_esc",
+        None,
+    );
+    let t_a1 = std::time::Instant::now();
+    let resp_a1 = eng
+        .acquire_with_deadline(
+            short_req_a,
+            Some(tokio::time::Instant::now() + Duration::from_millis(30)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a1.selected_node.node_key, "claude_vm:vm_home");
+    assert!(resp_a1.explain.sticky_escape.is_none());
+    assert!(
+        t_a1.elapsed() < Duration::from_millis(120),
+        "short-budget StickyEscape slept through enqueue buffer: {:?}",
+        t_a1.elapsed()
+    );
+    release_ok(&eng, &resp_a1.lease_id);
+
+    // Subcase A2: fill `vm_peer` (concurrency=1) so peer is full, then repeat with 30ms remaining ->
+    // still returns `vm_home` without sleeping through the 250ms switch buffer.
+    let mut peer_hold_req = base_req(
+        "esc-peer-hold",
+        "p_esc_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_other_peer",
+        None,
+    );
+    peer_hold_req.exclude_nodes = vec![CompactString::const_new("claude_vm:vm_home")];
+    let peer_hold = eng.acquire(peer_hold_req).await.unwrap();
+    assert_eq!(peer_hold.selected_node.node_key, "claude_vm:vm_peer");
+
+    let short_req_b = base_req(
+        "esc-short-b",
+        "p_esc_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_short_esc",
+        None,
+    );
+    let t_a2 = std::time::Instant::now();
+    let resp_a2 = eng
+        .acquire_with_deadline(
+            short_req_b,
+            Some(tokio::time::Instant::now() + Duration::from_millis(30)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a2.selected_node.node_key, "claude_vm:vm_home");
+    assert!(resp_a2.explain.sticky_escape.is_none());
+    assert!(
+        t_a2.elapsed() < Duration::from_millis(120),
+        "short-budget StickyEscape with busy peer exceeded deadline: {:?}",
+        t_a2.elapsed()
+    );
+    release_ok(&eng, &resp_a2.lease_id);
+    release_ok(&eng, &peer_hold.lease_id);
+
+    // Subcase B: zero remaining budget (`deadline = now`) never reserves either peer or home slot.
+    let zero_req = base_req(
+        "esc-zero",
+        "p_esc_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_short_esc",
+        None,
+    );
+    let t_b = std::time::Instant::now();
+    let err_b = eng
+        .acquire_with_deadline(zero_req, Some(tokio::time::Instant::now()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_b, ScheduleError::PoolExhausted { .. }),
+        "expected PoolExhausted for 0ms remaining budget, got {err_b:?}"
+    );
+    assert!(
+        t_b.elapsed() < Duration::from_millis(80),
+        "zero-budget StickyEscape stalled: {:?}",
+        t_b.elapsed()
+    );
+    assert_eq!(eng.health().active_leases, 0);
+}
