@@ -368,6 +368,26 @@ impl PlatformBuilder for GeminiNativeBuilder {
             }
         }
 
+        let is_responses_compact_route = draft
+            .passthrough()
+            .extra_fields
+            .get("is_responses_compact_route")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let body_is_compact = draft
+            .passthrough()
+            .extra_fields
+            .get("body_is_compact")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_compact = is_responses_compact_route
+            || draft
+                .passthrough()
+                .extra_fields
+                .get("is_compact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
         // 3. Convert `items[]` into strictly alternating `"user"` / `"model"` `contents[]`
         let mut raw_turns: Vec<(String, Vec<Value>)> = Vec::new();
         let push_part = |turns: &mut Vec<(String, Vec<Value>)>, role: &str, part: Value| {
@@ -395,8 +415,11 @@ impl PlatformBuilder for GeminiNativeBuilder {
 
             match &item.block {
                 FlatBlock::Text { text, signature } => {
-                    let valid_sig =
-                        valid_gemini_signature_str(signature.as_ref(), ctx, preserve_signatures);
+                    let valid_sig = if is_compact {
+                        None
+                    } else {
+                        valid_gemini_signature_str(signature.as_ref(), ctx, preserve_signatures)
+                    };
                     if !text.is_empty() || valid_sig.is_some() {
                         let mut part = Map::new();
                         part.insert("text".to_owned(), Value::String(text.clone()));
@@ -456,6 +479,16 @@ impl PlatformBuilder for GeminiNativeBuilder {
                             continue;
                         }
                     }
+                    if is_compact {
+                        // Drop historical thinking blocks during compaction to save context tokens
+                        // and avoid thought-signature / thinking-order validation errors.
+                        if let Some(reminders) = mid_turn_reminders.remove(&idx) {
+                            for rem in reminders {
+                                push_part(&mut raw_turns, "user", json!({ "text": rem }));
+                            }
+                        }
+                        continue;
+                    }
                     let valid_sig =
                         valid_gemini_signature_str(signature.as_ref(), ctx, preserve_signatures);
                     let drop_unverified_thought =
@@ -505,10 +538,14 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                         let mut part = Map::new();
                         part.insert("functionCall".to_owned(), Value::Object(fc));
-                        if let Some(sig) =
-                            valid_gemini_signature_str(signature.as_ref(), ctx, preserve_signatures)
-                        {
-                            part.insert("thoughtSignature".to_owned(), Value::String(sig));
+                        if !is_compact {
+                            if let Some(sig) = valid_gemini_signature_str(
+                                signature.as_ref(),
+                                ctx,
+                                preserve_signatures,
+                            ) {
+                                part.insert("thoughtSignature".to_owned(), Value::String(sig));
+                            }
                         }
                         push_part(&mut raw_turns, "model", Value::Object(part));
                     }
@@ -543,7 +580,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     let response_obj = build_function_response_object(
                         output_text,
                         *is_error,
-                        !attachments.is_empty(),
+                        !is_compact && !attachments.is_empty(),
                     );
                     let mut fr = Map::new();
                     fr.insert("name".to_owned(), Value::String(resolved_name));
@@ -565,15 +602,31 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }),
                     );
 
-                    // Sibling media parts in the same `user` turn
-                    for media in attachments {
-                        if let Some(mpart) = media_to_gemini_part(media, is_crag) {
-                            push_part(&mut raw_turns, "user", mpart);
+                    // Sibling media parts in the same `user` turn (downgraded on compact)
+                    if is_compact {
+                        if !attachments.is_empty() {
+                            push_part(
+                                &mut raw_turns,
+                                "user",
+                                json!({ "text": "[omitted inline media during context compaction]" }),
+                            );
+                        }
+                    } else {
+                        for media in attachments {
+                            if let Some(mpart) = media_to_gemini_part(media, is_crag) {
+                                push_part(&mut raw_turns, "user", mpart);
+                            }
                         }
                     }
                 }
                 FlatBlock::Media(media) => {
-                    if let Some(mpart) = media_to_gemini_part(media, is_crag) {
+                    if is_compact {
+                        push_part(
+                            &mut raw_turns,
+                            wire_role,
+                            json!({ "text": "[omitted inline media during context compaction]" }),
+                        );
+                    } else if let Some(mpart) = media_to_gemini_part(media, is_crag) {
                         push_part(&mut raw_turns, wire_role, mpart);
                     }
                 }
@@ -617,26 +670,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 ),
             );
         }
-
-        let is_responses_compact_route = draft
-            .passthrough()
-            .extra_fields
-            .get("is_responses_compact_route")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let body_is_compact = draft
-            .passthrough()
-            .extra_fields
-            .get("body_is_compact")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let is_compact = is_responses_compact_route
-            || draft
-                .passthrough()
-                .extra_fields
-                .get("is_compact")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
 
         if is_responses_compact_route && !body_is_compact {
             push_part(
@@ -694,7 +727,13 @@ impl PlatformBuilder for GeminiNativeBuilder {
             generation_config,
             response_format,
             enum_directive,
-        } = build_gemini_generation_config(draft, &base_model, implied_effort.as_deref(), is_crag)?;
+        } = build_gemini_generation_config(
+            draft,
+            &base_model,
+            implied_effort.as_deref(),
+            is_crag,
+            is_compact,
+        )?;
         if let Some(enum_dir) = enum_directive {
             sys_parts.push(filter_allowed_keys(
                 json!({ "text": enum_dir }),
@@ -721,7 +760,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 .map(ToOwned::to_owned)
         };
 
-        let payload = GeminiNativePayload {
+        let mut payload = GeminiNativePayload {
             model: Some(base_model.clone()),
             system_instruction,
             contents,
@@ -747,9 +786,17 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 AcpPromptOverflowPolicy::Truncate => max_turn_bytes,
             };
             if checked_bytes > effective_limit {
-                return Err(BuildError::InvalidDraft(format!(
-                    "Gemini ACP prompt text bytes ({checked_bytes}) exceed limit ({effective_limit}, policy={overflow_policy:?})"
-                )));
+                if is_compact {
+                    trim_compact_gemini_payload_to_fit(
+                        &mut payload,
+                        effective_limit,
+                        overflow_policy,
+                    );
+                } else {
+                    return Err(BuildError::InvalidDraft(format!(
+                        "Gemini ACP prompt text bytes ({checked_bytes}) exceed limit ({effective_limit}, policy={overflow_policy:?})"
+                    )));
+                }
             }
         }
 
@@ -1841,6 +1888,7 @@ fn build_gemini_generation_config(
     base_model: &str,
     implied_effort: Option<&str>,
     is_crag: bool,
+    is_compact: bool,
 ) -> Result<BuiltGeminiGenerationConfig, BuildError> {
     let mut cfg = draft
         .passthrough()
@@ -1891,7 +1939,14 @@ fn build_gemini_generation_config(
         }
     }
 
-    let resolved_rf = resolve_gemini_response_format(draft, &cfg)?;
+    let resolved_rf = if is_crag && is_compact {
+        cfg.remove("responseMimeType");
+        cfg.remove("responseSchema");
+        cfg.remove("responseJsonSchema");
+        None
+    } else {
+        resolve_gemini_response_format(draft, &cfg)?
+    };
     let mut crag_response_format: Option<Value> = None;
     let mut crag_enum_directive: Option<String> = None;
     if let Some(rf) = resolved_rf {
@@ -1970,7 +2025,7 @@ fn build_gemini_generation_config(
     let lower_model = base_model.to_ascii_lowercase();
     let is_non_thinking_model = is_non_thinking_gemini_model(&lower_model);
 
-    if !is_non_thinking_model {
+    if !(is_non_thinking_model || (is_crag && is_compact)) {
         let is_google_gemini = lower_model.starts_with("gemini-");
         let is_gen3_or_newer =
             lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4");
@@ -2475,6 +2530,189 @@ fn measure_acp_prompt_text_bytes(payload: &GeminiNativePayload) -> usize {
         }
     }
     total
+}
+
+fn floor_char_boundary_utf8(s: &str, idx: usize) -> usize {
+    let mut end = idx.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn ceil_char_boundary_utf8(s: &str, idx: usize) -> usize {
+    let mut start = idx.min(s.len());
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+fn truncate_utf8_keep_head_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let worst_marker = format!(
+        "\n[... omitted {} bytes during compaction ...]\n",
+        text.len()
+    );
+    if max_bytes <= worst_marker.len() {
+        return text[..floor_char_boundary_utf8(text, max_bytes)].to_owned();
+    }
+    let budget = max_bytes - worst_marker.len();
+    let head_budget = (budget * 2) / 5;
+    let tail_budget = budget - head_budget;
+    let head_end = floor_char_boundary_utf8(text, head_budget);
+    let tail_start =
+        ceil_char_boundary_utf8(text, text.len().saturating_sub(tail_budget)).max(head_end);
+    let omitted = tail_start.saturating_sub(head_end);
+    let marker = format!("\n[... omitted {omitted} bytes during compaction ...]\n");
+    let mut out = String::with_capacity(head_end + marker.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&text[tail_start..]);
+    debug_assert!(out.len() <= max_bytes);
+    out
+}
+
+fn trim_compact_gemini_payload_to_fit(
+    payload: &mut GeminiNativePayload,
+    effective_limit: usize,
+    overflow_policy: AcpPromptOverflowPolicy,
+) {
+    let exceeds = |p: &GeminiNativePayload| -> bool {
+        let max_turn = measure_max_user_turn_text_bytes(p);
+        let total = measure_acp_prompt_text_bytes(p);
+        match overflow_policy {
+            AcpPromptOverflowPolicy::Reject => total.max(max_turn) > effective_limit,
+            AcpPromptOverflowPolicy::Truncate => max_turn > effective_limit,
+        }
+    };
+
+    // 1. Shed oversized system instruction text parts first (> 8 KiB)
+    if exceeds(payload) {
+        if let Some(sys) = payload.system_instruction.as_mut() {
+            if let Some(parts) = sys.get_mut("parts").and_then(Value::as_array_mut) {
+                for p in parts.iter_mut() {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        if t.len() > 8_192 {
+                            p["text"] = Value::String(truncate_utf8_keep_head_tail(t, 8_192));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Drop older middle turns while keeping opening turn (index 0) and trailing compact turn(s)
+    if exceeds(payload) && payload.contents.len() > 2 {
+        let mut dropped_any = false;
+        while exceeds(payload) && payload.contents.len() > 2 {
+            payload.contents.remove(1);
+            dropped_any = true;
+        }
+        if dropped_any {
+            if let Some(first_parts) = payload
+                .contents
+                .first_mut()
+                .and_then(|c| c.get_mut("parts"))
+                .and_then(Value::as_array_mut)
+            {
+                first_parts.push(json!({
+                    "text": "[... older middle conversation turns omitted during compaction ...]"
+                }));
+            }
+        }
+    }
+
+    // 3. Ensure every individual user turn fits `effective_limit` via UTF-8 head+tail trimming
+    for turn in &mut payload.contents {
+        let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let text_indices: Vec<usize> = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                (p.get("thought").and_then(Value::as_bool) != Some(true)
+                    && p.get("text").and_then(Value::as_str).is_some())
+                .then_some(i)
+            })
+            .collect();
+        if text_indices.is_empty() {
+            continue;
+        }
+        let sep_bytes = text_indices.len().saturating_sub(1);
+        let turn_text_bytes: usize = text_indices
+            .iter()
+            .map(|&i| parts[i]["text"].as_str().map_or(0, str::len))
+            .sum::<usize>()
+            + sep_bytes;
+        if turn_text_bytes > effective_limit {
+            let per_part_cap = effective_limit
+                .saturating_sub(sep_bytes)
+                .checked_div(text_indices.len())
+                .unwrap_or(0);
+            for &i in &text_indices {
+                if let Some(t) = parts[i].get("text").and_then(Value::as_str) {
+                    if t.len() > per_part_cap {
+                        parts[i]["text"] =
+                            Value::String(truncate_utf8_keep_head_tail(t, per_part_cap));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Final total-bytes guard for `Reject` policy (including system_instruction + functionResponse)
+    for _ in 0..3 {
+        if !exceeds(payload) {
+            break;
+        }
+        let total = measure_acp_prompt_text_bytes(payload);
+        if total <= effective_limit {
+            break;
+        }
+        let ratio = ((effective_limit as f64 / total as f64) * 0.80).clamp(0.10, 0.85);
+        if let Some(sys) = payload.system_instruction.as_mut() {
+            if let Some(parts) = sys.get_mut("parts").and_then(Value::as_array_mut) {
+                for p in parts.iter_mut() {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        let cap = ((t.len() as f64 * ratio) as usize).max(128).min(t.len());
+                        if t.len() > cap {
+                            p["text"] = Value::String(truncate_utf8_keep_head_tail(t, cap));
+                        }
+                    }
+                }
+            }
+        }
+        for turn in &mut payload.contents {
+            let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for p in parts.iter_mut() {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    let cap = ((t.len() as f64 * ratio) as usize).max(128).min(t.len());
+                    if t.len() > cap {
+                        p["text"] = Value::String(truncate_utf8_keep_head_tail(t, cap));
+                    }
+                } else if let Some(fr) = p.get("functionResponse") {
+                    let serialized = fr.to_string();
+                    let cap = ((serialized.len() as f64 * ratio) as usize)
+                        .max(128)
+                        .min(serialized.len());
+                    if serialized.len() > cap {
+                        *p = json!({
+                            "text": truncate_utf8_keep_head_tail(&serialized, cap)
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -5980,5 +6218,112 @@ mod tests {
         assert_eq!(last_usage_d.cache_read_input_tokens, Some(400));
         assert_eq!(last_usage_d.output_tokens, Some(260));
         assert_eq!(last_usage_d.reasoning_tokens, Some(226));
+    }
+
+    #[test]
+    fn compact_builder_strips_thinking_media_and_thinking_config_and_trims_oversized_acp_payload_utf8()
+     {
+        let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-3.1-pro",
+            true,
+        ));
+        flat.directives.push(SystemDirective::custom_leading(
+            "You are a helpful AI assistant tasked with summarizing conversations.".to_owned(),
+        ));
+        flat.items.push(FlatItem::user_text(
+            0,
+            "目标：修复认证与重试模块 🚀".to_owned(),
+        ));
+        flat.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("long internal thought that should be stripped".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    None,
+                    "sig_should_strip",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        flat.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Image,
+                media_type: CompactString::const_new("image/png"),
+                source: MediaSource::Base64 {
+                    data: "iVBORw0KGgoAAAANSUhEUg==".to_owned(),
+                },
+                detail: None,
+                filename: None,
+                context: None,
+                citations: None,
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        flat.items.push(FlatItem::user_text(
+            3,
+            format!(
+                "中段超长历史：{}\nProvide a detailed but concise summary of our conversation above.",
+                "中文日志🔥".repeat(18_000)
+            ),
+        ));
+        flat.passthrough
+            .extra_fields
+            .insert("is_compact".to_owned(), json!(true));
+        flat.passthrough
+            .extra_fields
+            .insert("prompt_overflow_policy".to_owned(), json!("reject"));
+        flat.passthrough
+            .extra_fields
+            .insert("max_acp_prompt_text_bytes".to_owned(), json!(16_000));
+        flat.after_parse();
+
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-compact");
+        let out = GeminiNativeBuilder::with_max_acp_prompt_text_bytes(16_000)
+            .fill(&AttemptDraft::from_shared(Arc::new(flat)), &crag_ctx)
+            .expect(
+                "compact builder must trim oversized payload instead of returning InvalidDraft",
+            );
+
+        let body_json = serde_json::to_value(&out.payload).unwrap();
+        let body_str = body_json.to_string();
+        assert!(
+            !body_str.contains("long internal thought"),
+            "historical thinking must be stripped on compact"
+        );
+        assert!(
+            !body_str.contains("sig_should_strip"),
+            "thoughtSignature must be stripped on compact"
+        );
+        assert!(
+            !body_str.contains("inlineData"),
+            "historical media must be downgraded to placeholder text on compact"
+        );
+        assert!(
+            body_json["generationConfig"]
+                .get("thinkingConfig")
+                .is_none(),
+            "compact must not inject default thinkingConfig: {:?}",
+            body_json["generationConfig"]
+        );
+        assert!(
+            measure_acp_prompt_text_bytes(&out.payload) <= 16_000,
+            "trimmed compact payload must stay within effective ACP limit"
+        );
+        assert!(body_str.contains("目标：修复认证与重试模块"));
+        assert!(body_str.contains("Provide a detailed but concise summary"));
     }
 }
