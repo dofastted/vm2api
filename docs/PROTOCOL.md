@@ -57,6 +57,8 @@
 
 四闸不全 → 非官方，走人设。虚拟机测试入站会先铺 4 块官方 system + 官方 UA，因此分类为 `claude_code_official`。
 
+在 `claude_code_only` 下，直连的 Agent SDK 主 CLI 会话即使未声明 `Edit`，也可判为 `official_direct`：必须通过常规直连校验，UA 为 `claude-cli/<ver> (external, <entrypoint>, agent-sdk/<ver>)`，计费头入口与 UA 一致且 `fp3` 验证通过，使用官方主 CLI 系统提示前缀，且工具全部为官方名称并包含 `Bash`（或 `PowerShell`）和 `Read`；中转判定不变。
+
 ## 非官方人设
 
 每次请求热读 `routing.compatibility`（改盘无需重启 Node）。仓库配置为：
