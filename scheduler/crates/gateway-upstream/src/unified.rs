@@ -1683,6 +1683,33 @@ fn decode_nonstreaming_upstream_json(
                                 index: next_idx,
                                 text: content.to_owned(),
                             });
+                            if let Some(sig) = msg
+                                .get("extra_content")
+                                .and_then(Value::as_object)
+                                .and_then(|ec| ec.get("google"))
+                                .and_then(Value::as_object)
+                                .and_then(|g| {
+                                    g.get("thought_signature")
+                                        .or_else(|| g.get("thoughtSignature"))
+                                })
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && !gateway_proto::wire::gemini::is_mock_thought_signature(
+                                            s,
+                                        )
+                                })
+                            {
+                                out.push(FlatStreamEvent::TextSignature {
+                                    index: next_idx,
+                                    signature: gateway_ir::VendorSignature::new(
+                                        gateway_ir::VendorProto::Gemini,
+                                        None,
+                                        sig,
+                                    ),
+                                });
+                            }
                             next_idx += 1;
                         }
                     }
@@ -1704,11 +1731,35 @@ fn decode_nonstreaming_upstream_json(
                                 .and_then(Value::as_str)
                                 .unwrap_or("{}")
                                 .to_owned();
+                            let tc_sig = tc
+                                .get("extra_content")
+                                .and_then(Value::as_object)
+                                .and_then(|ec| ec.get("google"))
+                                .and_then(Value::as_object)
+                                .and_then(|g| {
+                                    g.get("thought_signature")
+                                        .or_else(|| g.get("thoughtSignature"))
+                                })
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && !gateway_proto::wire::gemini::is_mock_thought_signature(
+                                            s,
+                                        )
+                                })
+                                .map(|s| {
+                                    gateway_ir::VendorSignature::new(
+                                        gateway_ir::VendorProto::Gemini,
+                                        None,
+                                        s,
+                                    )
+                                });
                             out.push(FlatStreamEvent::ToolCallStart {
                                 index: next_idx,
                                 call_id: cid.clone(),
                                 name,
-                                signature: None,
+                                signature: tc_sig,
                             });
                             out.push(FlatStreamEvent::ToolCallArgsDelta {
                                 index: next_idx,

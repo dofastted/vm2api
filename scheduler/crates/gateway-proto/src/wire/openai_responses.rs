@@ -27,6 +27,7 @@ use crate::wire::anthropic::{
     synth_prefixed_id,
 };
 use crate::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
+use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
 };
@@ -2383,11 +2384,106 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 }
             }
             FlatStreamEvent::ThinkingStart { .. }
-            | FlatStreamEvent::ThinkingSignature { .. }
-            | FlatStreamEvent::TextSignature { .. }
             | FlatStreamEvent::TextCitation { .. }
             | FlatStreamEvent::SearchResult { .. }
             | FlatStreamEvent::MediaOutput { .. } => {}
+            FlatStreamEvent::ThinkingSignature { index, signature } => {
+                if signature.proto != VendorProto::Gemini
+                    || signature.raw_signature.is_empty()
+                    || is_mock_thought_signature(&signature.raw_signature)
+                {
+                    return Ok(());
+                }
+                self.ensure_preamble(out);
+                if let Some(ActiveResponsesItem::Reasoning {
+                    upstream_index,
+                    encrypted_content: ref mut enc_slot,
+                    ..
+                }) = self.active_item
+                {
+                    if upstream_index == index {
+                        *enc_slot = Some(signature.raw_signature);
+                        return Ok(());
+                    }
+                }
+                self.close_active_item(out);
+                let output_index = self.next_output_index;
+                self.next_output_index += 1;
+                let resolved_id = synth_prefixed_id("rs_", &self.model, output_index as u64);
+                let mut added = Map::new();
+                added.insert(
+                    "output_index".to_owned(),
+                    Value::Number(output_index.into()),
+                );
+                added.insert(
+                    "item".to_owned(),
+                    json!({
+                        "type": "reasoning",
+                        "id": resolved_id,
+                        "summary": [],
+                        "encrypted_content": signature.raw_signature,
+                    }),
+                );
+                self.emit_event(out, "response.output_item.added", added);
+                self.active_item = Some(ActiveResponsesItem::Reasoning {
+                    upstream_index: index,
+                    output_index,
+                    item_id: resolved_id,
+                    summary_opened: false,
+                    text_buf: String::new(),
+                    encrypted_content: Some(signature.raw_signature),
+                    preset_summary: Vec::new(),
+                });
+                self.close_active_item(out);
+            }
+            FlatStreamEvent::TextSignature { index, signature } => {
+                if signature.proto != VendorProto::Gemini
+                    || signature.raw_signature.is_empty()
+                    || is_mock_thought_signature(&signature.raw_signature)
+                {
+                    return Ok(());
+                }
+                let already_has_enc = self.completed_output.iter().any(|(_, item)| {
+                    item.get("type").and_then(Value::as_str) == Some("reasoning")
+                        && item
+                            .get("encrypted_content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                });
+                if already_has_enc {
+                    return Ok(());
+                }
+                self.ensure_preamble(out);
+                self.close_active_item(out);
+                let output_index = self.next_output_index;
+                self.next_output_index += 1;
+                let resolved_id = synth_prefixed_id("rs_", &self.model, output_index as u64);
+                let mut added = Map::new();
+                added.insert(
+                    "output_index".to_owned(),
+                    Value::Number(output_index.into()),
+                );
+                added.insert(
+                    "item".to_owned(),
+                    json!({
+                        "type": "reasoning",
+                        "id": resolved_id,
+                        "summary": [],
+                        "encrypted_content": signature.raw_signature,
+                    }),
+                );
+                self.emit_event(out, "response.output_item.added", added);
+                self.active_item = Some(ActiveResponsesItem::Reasoning {
+                    upstream_index: index,
+                    output_index,
+                    item_id: resolved_id,
+                    summary_opened: false,
+                    text_buf: String::new(),
+                    encrypted_content: Some(signature.raw_signature),
+                    preset_summary: Vec::new(),
+                });
+                self.close_active_item(out);
+            }
             FlatStreamEvent::ThinkingDelta { index, text } => {
                 if text.is_empty() {
                     return Ok(());
@@ -2918,9 +3014,15 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
             }));
         };
 
+        let mut fallback_gemini_sig: Option<String> = None;
+
         for (idx, blk) in response.blocks.iter().enumerate() {
             match blk {
-                FlatBlock::Thinking { text, sealed, .. } => {
+                FlatBlock::Thinking {
+                    text,
+                    signature,
+                    sealed,
+                } => {
                     if let Some(SealedBlob::Opaque {
                         proto: VendorProto::OpenAiResponses,
                         payload,
@@ -2935,7 +3037,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                         output_items.push(payload.clone());
                         continue;
                     }
-                    let (item_id, enc_opt, preset_sum) = match sealed {
+                    let (item_id, mut enc_opt, preset_sum) = match sealed {
                         Some(SealedBlob::ResponsesEncryptedContent {
                             item_id,
                             encrypted_content,
@@ -2948,6 +3050,15 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                         Some(_) => continue, // Foreign vendor sealed blob
                         None => (None, None, Vec::new()),
                     };
+                    if enc_opt.is_none() {
+                        if let Some(sig) = signature.as_ref().filter(|s| {
+                            s.proto == VendorProto::Gemini
+                                && !s.raw_signature.is_empty()
+                                && !is_mock_thought_signature(&s.raw_signature)
+                        }) {
+                            enc_opt = Some(sig.raw_signature.clone());
+                        }
+                    }
                     let thought_txt = text.as_deref().unwrap_or("");
                     if thought_txt.is_empty() && enc_opt.is_none() && preset_sum.is_empty() {
                         continue;
@@ -2978,7 +3089,14 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                     }
                     output_items.push(Value::Object(r_obj));
                 }
-                FlatBlock::Text { text, .. } => {
+                FlatBlock::Text { text, signature } => {
+                    if let Some(sig) = signature.as_ref().filter(|s| {
+                        s.proto == VendorProto::Gemini
+                            && !s.raw_signature.is_empty()
+                            && !is_mock_thought_signature(&s.raw_signature)
+                    }) {
+                        fallback_gemini_sig = Some(sig.raw_signature.clone());
+                    }
                     if !text.is_empty() {
                         pending_text.push_str(text);
                         text_open = true;
@@ -2988,8 +3106,15 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                     call_id,
                     name,
                     args_json,
-                    ..
+                    signature,
                 } => {
+                    if let Some(sig) = signature.as_ref().filter(|s| {
+                        s.proto == VendorProto::Gemini
+                            && !s.raw_signature.is_empty()
+                            && !is_mock_thought_signature(&s.raw_signature)
+                    }) {
+                        fallback_gemini_sig = Some(sig.raw_signature.clone());
+                    }
                     if name.trim().is_empty() {
                         continue;
                     }
@@ -3029,6 +3154,38 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
             &mut output_items,
             &response.model,
         );
+        if let Some(fallback_sig) = fallback_gemini_sig {
+            let has_enc = output_items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("reasoning")
+                    && item
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+            });
+            if !has_enc {
+                if let Some(last_reasoning) = output_items
+                    .iter_mut()
+                    .rev()
+                    .find(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+                {
+                    if let Some(obj) = last_reasoning.as_object_mut() {
+                        obj.insert("encrypted_content".to_owned(), Value::String(fallback_sig));
+                    }
+                } else {
+                    let rs_id =
+                        synth_prefixed_id("rs_", &response.model, output_items.len() as u64);
+                    output_items.insert(
+                        0,
+                        json!({
+                            "type": "reasoning",
+                            "id": rs_id,
+                            "summary": [],
+                            "encrypted_content": fallback_sig,
+                        }),
+                    );
+                }
+            }
+        }
 
         let (status, incomplete_reason) = responses_terminal_status(&response.stop_reason);
         let mut body_map = Map::new();
@@ -3931,5 +4088,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gemini_thought_signatures_preserved_in_responses_stream_and_render() {
+        use gateway_ir::{FlatResultCollector, VendorSignature};
+
+        let real_sig = "CiQBIx_gemini_responses_sig_v1";
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_gem_sig".to_owned(),
+                model: "gemini-2.5-pro".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "planning".to_owned(),
+            },
+            FlatStreamEvent::ThinkingSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "done".to_owned(),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc = OpenAiResponsesStreamEncoder::new_sse();
+        let mut sse_buf = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+        let sse = std::str::from_utf8(&sse_buf).unwrap();
+        assert!(
+            sse.contains(&format!("\"encrypted_content\":\"{real_sig}\"")),
+            "SSE must preserve Gemini ThinkingSignature as encrypted_content, got: {sse}"
+        );
+
+        let rendered = OpenAiResponsesResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["output"][0]["type"], "reasoning");
+        assert_eq!(body["output"][0]["encrypted_content"], real_sig);
+
+        // Trailing TextSignature (from real Gemini / CRAGGemini text turn) must also be preserved.
+        let text_sig = "CiQBIx_gemini_trailing_text_sig_v2";
+        let trailing_events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_gem_text_sig".to_owned(),
+                model: "gemini-2.5-pro".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "analyzing".to_owned(),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "answer".to_owned(),
+            },
+            FlatStreamEvent::TextSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, text_sig),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+        let mut enc2 = OpenAiResponsesStreamEncoder::new_sse();
+        let mut sse2 = BytesMut::new();
+        let mut col2 = FlatResultCollector::new();
+        for ev in trailing_events {
+            col2.push(ev.clone());
+            enc2.encode(ev, &mut sse2).unwrap();
+        }
+        enc2.finish(&mut sse2).unwrap();
+        assert!(
+            std::str::from_utf8(&sse2)
+                .unwrap()
+                .contains(&format!("\"encrypted_content\":\"{text_sig}\""))
+        );
+        let rendered2 = OpenAiResponsesResponseRenderer
+            .render(&col2.finish().unwrap())
+            .unwrap();
+        let body2: Value = serde_json::from_slice(&rendered2.body).unwrap();
+        assert_eq!(body2["output"][0]["type"], "reasoning");
+        assert_eq!(body2["output"][0]["encrypted_content"], text_sig);
     }
 }

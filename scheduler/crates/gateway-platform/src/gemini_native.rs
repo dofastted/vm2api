@@ -2700,6 +2700,27 @@ impl GeminiUpstreamEventDecoder {
             self.active_thinking_idx = None;
             self.active_text_idx = None;
 
+            let sig = sig.or_else(|| {
+                fc.get("thoughtSignature")
+                    .or_else(|| fc.get("thought_signature"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE)
+                            && !gateway_proto::wire::gemini::is_mock_thought_signature(s)
+                    })
+                    .map(|s| {
+                        if let Some(ref acct) = self.origin_account_id {
+                            gateway_proto::wire::gemini::record_gemini_signature_owner(
+                                s,
+                                acct.as_str(),
+                            );
+                        }
+                        VendorSignature::new(VendorProto::Gemini, self.origin_account_id.clone(), s)
+                    })
+            });
+
             let raw_name = fc
                 .get("name")
                 .and_then(Value::as_str)
