@@ -1168,11 +1168,12 @@ impl AgentSessionClient {
                 let raw_result = find_non_stream_result_event(&val);
                 let terminal_usage = raw_result
                     .and_then(|r| extract_agent_session_terminal_usage(r, observed_model));
-                let pre_execution_rejection = parse_json_rejecting_duplicate_keys(&buf)
-                    .as_ref()
-                    .is_some_and(|strict_val| {
-                        is_strict_pre_execution_error_envelope(effective_status, strict_val)
-                    });
+                let pre_execution_rejection = has_explicit_pre_execution_marker(&headers)
+                    && parse_json_rejecting_duplicate_keys(&buf)
+                        .as_ref()
+                        .is_some_and(|strict_val| {
+                            is_strict_pre_execution_error_envelope(effective_status, strict_val)
+                        });
                 rewrite_public_agent_session_in_place(&mut val, public_sid);
                 Ok(AgentSessionDispatchResult::Json(
                     AgentSessionNonStreamResponse {
@@ -1206,6 +1207,25 @@ impl AgentSessionClient {
             }
         }
     }
+}
+
+pub const HEADER_CRAG_EXECUTION_PHASE: &str = "x-crag-execution-phase";
+
+/// Returns `true` iff the upstream response carries an explicit, unambiguous
+/// `x-crag-execution-phase: pre_execution` header (at least one occurrence, every
+/// occurrence valid UTF-8 trimming case-insensitively to `"pre_execution"`).
+pub fn has_explicit_pre_execution_marker(headers: &HeaderMap) -> bool {
+    let mut seen = false;
+    for val in headers.get_all(HEADER_CRAG_EXECUTION_PHASE) {
+        let Ok(raw) = val.to_str() else {
+            return false;
+        };
+        if !raw.trim().eq_ignore_ascii_case("pre_execution") {
+            return false;
+        }
+        seen = true;
+    }
+    seen
 }
 
 fn is_known_crag_license_code(s: &str) -> bool {
@@ -3186,23 +3206,32 @@ mod tests {
 
     #[tokio::test]
     async fn non_stream_non_2xx_classifies_pre_execution_rejections_vs_execution_artifacts() {
-        async fn dispatch_raw_response(
+        async fn dispatch_raw_response_with_headers(
             status_line: &str,
             content_type: &str,
+            extra_headers: &[(&str, &[u8])],
             body_bytes: Vec<u8>,
         ) -> AgentSessionNonStreamResponse {
             let sock = temp_uds_socket("non2xx-classify");
             let listener = UnixListener::bind(&sock.0).expect("bind sock");
-            let hdr = format!(
-                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            let mut hdr_bytes = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
                 body_bytes.len()
-            );
+            )
+            .into_bytes();
+            for (k, v) in extra_headers {
+                hdr_bytes.extend_from_slice(k.as_bytes());
+                hdr_bytes.extend_from_slice(b": ");
+                hdr_bytes.extend_from_slice(v);
+                hdr_bytes.extend_from_slice(b"\r\n");
+            }
+            hdr_bytes.extend_from_slice(b"\r\n");
             let srv = tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 if let Ok((mut stream, _)) = listener.accept().await {
                     let mut req_buf = [0u8; 4096];
                     let _ = stream.read(&mut req_buf).await;
-                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&hdr_bytes).await;
                     let _ = stream.write_all(&body_bytes).await;
                     let _ = stream.shutdown().await;
                 }
@@ -3225,6 +3254,127 @@ mod tests {
                 AgentSessionDispatchResult::Json(resp) => resp,
                 AgentSessionDispatchResult::Streaming(_) => panic!("expected Json"),
             }
+        }
+
+        async fn dispatch_raw_response(
+            status_line: &str,
+            content_type: &str,
+            body_bytes: Vec<u8>,
+        ) -> AgentSessionNonStreamResponse {
+            dispatch_raw_response_with_headers(
+                status_line,
+                content_type,
+                &[(HEADER_CRAG_EXECUTION_PHASE, b"pre_execution")],
+                body_bytes,
+            )
+            .await
+        }
+
+        // 0. `has_explicit_pre_execution_marker` strict header contract.
+        {
+            let empty = HeaderMap::new();
+            assert!(!has_explicit_pre_execution_marker(&empty));
+
+            let mut ok_single = HeaderMap::new();
+            ok_single.insert(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static(" PRE_EXECUTION "),
+            );
+            assert!(has_explicit_pre_execution_marker(&ok_single));
+
+            let mut ok_dup = HeaderMap::new();
+            ok_dup.append(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("pre_execution"),
+            );
+            ok_dup.append(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("Pre_Execution"),
+            );
+            assert!(has_explicit_pre_execution_marker(&ok_dup));
+
+            let mut started = HeaderMap::new();
+            started.insert(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("started"),
+            );
+            assert!(!has_explicit_pre_execution_marker(&started));
+
+            let mut empty_val = HeaderMap::new();
+            empty_val.insert(HEADER_CRAG_EXECUTION_PHASE, HeaderValue::from_static(""));
+            assert!(!has_explicit_pre_execution_marker(&empty_val));
+
+            let mut conflicting = HeaderMap::new();
+            conflicting.append(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("pre_execution"),
+            );
+            conflicting.append(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_static("started"),
+            );
+            assert!(!has_explicit_pre_execution_marker(&conflicting));
+
+            let mut non_utf8 = HeaderMap::new();
+            non_utf8.insert(
+                HEADER_CRAG_EXECUTION_PHASE,
+                HeaderValue::from_bytes(b"pre_execution\xff").unwrap(),
+            );
+            assert!(!has_explicit_pre_execution_marker(&non_utf8));
+        }
+
+        // Generic strict-shape 429/503/403 WITHOUT `x-crag-execution-phase: pre_execution`
+        // (and with conflicting duplicate headers) MUST fail closed (`pre_execution_rejection == false`).
+        for (status_line, body) in [
+            (
+                "429 Too Many Requests",
+                serde_json::json!({
+                    "type": "error",
+                    "error": { "type": "rate_limit_error", "code": "rate_limit_error", "message": "busy" }
+                }),
+            ),
+            (
+                "503 Service Unavailable",
+                serde_json::json!({
+                    "type": "error",
+                    "error": { "type": "overloaded_error", "code": "overloaded", "message": "Overloaded" }
+                }),
+            ),
+            (
+                "403 Forbidden",
+                serde_json::json!({
+                    "type": "error",
+                    "error": { "type": "permission_error", "code": "permission_denied", "message": "denied" }
+                }),
+            ),
+        ] {
+            let body_bytes = serde_json::to_vec(&body).unwrap();
+            let missing_hdr = dispatch_raw_response_with_headers(
+                status_line,
+                "application/json",
+                &[],
+                body_bytes.clone(),
+            )
+            .await;
+            assert!(
+                !missing_hdr.pre_execution_rejection,
+                "{status_line} without x-crag-execution-phase must fail closed"
+            );
+
+            let conflicting_hdr = dispatch_raw_response_with_headers(
+                status_line,
+                "application/json",
+                &[
+                    (HEADER_CRAG_EXECUTION_PHASE, b"pre_execution"),
+                    (HEADER_CRAG_EXECUTION_PHASE, b"started"),
+                ],
+                body_bytes,
+            )
+            .await;
+            assert!(
+                !conflicting_hdr.pre_execution_rejection,
+                "{status_line} with conflicting x-crag-execution-phase must fail closed"
+            );
         }
 
         // 1. 503 with terminal `result` + `usage`: NOT pre_execution_rejection, extracts usage.

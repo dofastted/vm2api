@@ -3417,9 +3417,12 @@ async fn handle_agent_sessions_http_inner(
                     .and_then(|e| e.get("code"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned);
-                // Only unambiguous pre-execution error envelopes on retryable statuses may fail over
-                // across slots; responses carrying terminal usage, execution artifacts, non-JSON
-                // bodies, `license_*` denials, or 500/502/504 must never be replayed.
+                // Only responses carrying an explicit `x-crag-execution-phase: pre_execution`
+                // kernel header AND a strict pre-execution error envelope on retryable statuses may
+                // fail over across slots (or map 429/529 to 503 `pool_capacity_exhausted`);
+                // generic non-2xx errors without that marker, responses carrying terminal usage,
+                // execution artifacts, non-JSON bodies, `license_*` denials, or 500/502/504 must
+                // never be replayed.
                 let retryable_err = non_stream.pre_execution_rejection
                     && non_stream.terminal_usage.is_none()
                     && matches!(fail_status, 401 | 402 | 403 | 429 | 503 | 529);
