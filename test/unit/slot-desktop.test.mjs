@@ -337,6 +337,32 @@ test('migrated profiles are removed only for the original occupant', async (t) =
   await removeMigratedDesktopProfile(vm, engine)
 })
 
+// One counter-example per rule in removeMigratedDesktopProfile. Slot ids are
+// reused: the parked container name may already belong to another slot, and
+// the live `desktopNames(vm)` volume of the host-mode slot is never the parked
+// one, so neither may be deleted on this path.
+test('a migrated profile claimed by another slot id or an unlabeled volume is left alone', async (t) => {
+  const vm = {
+    id: 'vm-20',
+    created_at: '2026-12-03T00:00:00Z',
+    runtime: { type: 'host', migrated_from: 'docker', desktop_profile: { container: 'custom' } },
+  }
+  const name = 'custom-desktop-home'
+  // Rule 1: the volume now carries another slot's id (reused container name).
+  const engine = await fakeEngine(t, {
+    volumes: {
+      [name]: { Labels: { 'kin.companion.vm': 'vm-77', 'kin.companion.vm.created_at': vm.created_at } },
+    },
+  })
+  await removeMigratedDesktopProfile(vm, engine)
+  assert.ok(engine.volumes[name], 'another slot id must survive')
+
+  // Rule 2: right id, no created_at label and no CreatedAt -> not provably ours.
+  const unlabeled = await fakeEngine(t, { volumes: { [name]: {} } })
+  await removeMigratedDesktopProfile(vm, unlabeled)
+  assert.ok(unlabeled.volumes[name], 'an unlabeled volume must survive')
+})
+
 test('volumeOwnership classifies by the companion label', () => {
   const vm = { id: 'vm-20', created_at: '2026-12-03T00:00:00Z' }
   assert.equal(volumeOwnership(vm, null), 'fresh')

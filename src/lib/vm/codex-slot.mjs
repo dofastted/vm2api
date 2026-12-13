@@ -813,8 +813,15 @@ export async function migrateCodexSlotToHost(vm, deps = {}) {
   if (vm.desktop && oldType === 'docker') {
     // End the companion before dropping its network namespace. Migration is
     // not deletion: retain the profile volume for a possible rollback.
+    // Best effort, like every other desktop cleanup: an unreachable engine
+    // leaves a stale companion behind (the netns goes with the slot container
+    // anyway), it must not abort the migration half-way.
     const stopDesktop = deps.stopDesktop || (await import('./slot-desktop.mjs')).stopSlotDesktop
-    await stopDesktop(vm)
+    try {
+      await stopDesktop(vm)
+    } catch (e) {
+      console.warn('[codex-migrate-host]', vm.id, 'desktop stop failed:', e?.message || e)
+    }
   }
   let containerRemoved = false
   if (typeof deps.stopCodexKernel === 'function') {
