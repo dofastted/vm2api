@@ -13105,12 +13105,13 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
         })
     }
 
-    async fn build_agent_app_with_restoring(
+    async fn build_agent_app_with_opts(
         tmp_path: PathBuf,
         sock1: PathBuf,
         sock2: PathBuf,
         routing_raw: Value,
         restoring: Arc<std::sync::atomic::AtomicBool>,
+        max_body_bytes: Option<usize>,
     ) -> (Router, Arc<SchedulerEngine>) {
         let tok1 = tmp_path.join("tok-1");
         let tok2 = tmp_path.join("tok-2");
@@ -13189,17 +13190,29 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all())
-            .with_restoring(restoring),
-        );
+        let mut http_state = GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            DataplaneMode::Anthropic,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all())
+        .with_restoring(restoring);
+        if let Some(limit) = max_body_bytes {
+            http_state = http_state.with_max_body_bytes(limit);
+        }
+        let app = build_gateway_router(http_state);
         (app, engine)
+    }
+
+    async fn build_agent_app_with_restoring(
+        tmp_path: PathBuf,
+        sock1: PathBuf,
+        sock2: PathBuf,
+        routing_raw: Value,
+        restoring: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (Router, Arc<SchedulerEngine>) {
+        build_agent_app_with_opts(tmp_path, sock1, sock2, routing_raw, restoring, None).await
     }
 
     async fn build_agent_app(
@@ -13777,6 +13790,77 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(s1.load(Ordering::SeqCst), 1);
+        assert_eq!(s2.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.health().active_leases, 0);
+
+        srv1.abort();
+        srv2.abort();
+    }
+
+    // --- Case 14: Boundary-size 413 `body_too_large` after injecting `session_id`/`request_id`
+    //     never touches upstream slots and never penalizes/cools down healthy slot 1 ---
+    {
+        let tmp = TempDir::new("agent-boundary-413");
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let s1 = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::new(AtomicUsize::new(0));
+        let srv1 = spawn_ok_slot(sock1.clone(), Arc::clone(&s1)).await;
+        let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&s2)).await;
+        let (app, engine) = build_agent_app_with_opts(
+            tmp.path.clone(),
+            sock1,
+            sock2,
+            json!({ "failover": { "max_account_switches": 0 } }),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Some(200),
+        )
+        .await;
+
+        let boundary_body = json!({
+            "prompt": "a".repeat(151),
+            "stream": false
+        })
+        .to_string();
+        assert!(boundary_body.len() <= 200);
+
+        for attempt in 0..5 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/agent/sessions")
+                        .header("x-api-key", "sk-agent-r3-test")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(boundary_body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "attempt={attempt}"
+            );
+            let raw = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(val["error"]["code"], "body_too_large", "attempt={attempt}");
+            assert_eq!(s1.load(Ordering::SeqCst), 0, "attempt={attempt}");
+            assert_eq!(s2.load(Ordering::SeqCst), 0, "attempt={attempt}");
+            assert_eq!(engine.health().active_leases, 0, "attempt={attempt}");
+        }
+
+        let valid_resp = app
+            .oneshot(
+                Request::post("/v1/agent/sessions")
+                    .header("x-api-key", "sk-agent-r3-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"ok","stream":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(valid_resp.status(), StatusCode::OK);
         assert_eq!(s1.load(Ordering::SeqCst), 1);
         assert_eq!(s2.load(Ordering::SeqCst), 0);
         assert_eq!(engine.health().active_leases, 0);
