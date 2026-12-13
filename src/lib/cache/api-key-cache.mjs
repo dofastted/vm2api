@@ -81,21 +81,40 @@ export class ApiKeyCache {
     this.enableOutbox = resolveOutboxEnabled(enableOutbox)
     this.negCache = new BoundedLruCache(limits.negMaxItems)
     this._inflight = new Map() // keyHash -> { promise, invalidated }
+    this._l2StaleUntil = new Map() // keyHash -> expiresAtMs
+    this._l2AllStaleUntil = 0
 
     if (this.cache?.onInvalidate) {
       this._unsubscribe = this.cache.onInvalidate((payload) => {
         if (!payload) return
+        if (payload.bypass_all_l2 === true) {
+          this.markAllL2Stale()
+          this.negCache.clear()
+          for (const inf of this._inflight.values()) inf.invalidated = true
+          this._inflight.clear()
+        }
+        const markHash = (k) => {
+          if (typeof k === 'string' && k.startsWith(PREFIX)) {
+            const hash = k.slice(PREFIX.length)
+            this.negCache.delete(hash)
+            const inf = this._inflight.get(hash)
+            if (inf) {
+              inf.invalidated = true
+              this._inflight.delete(hash)
+            }
+            return hash
+          }
+          return null
+        }
         if (Array.isArray(payload.keys)) {
           for (const k of payload.keys) {
-            if (typeof k === 'string' && k.startsWith(PREFIX)) {
-              const hash = k.slice(PREFIX.length)
-              this.negCache.delete(hash)
-              const inf = this._inflight.get(hash)
-              if (inf) {
-                inf.invalidated = true
-                this._inflight.delete(hash)
-              }
-            }
+            markHash(k)
+          }
+        }
+        if (Array.isArray(payload.bypass_l2_keys)) {
+          for (const k of payload.bypass_l2_keys) {
+            const hash = markHash(k)
+            if (hash) this.markL2Stale(hash)
           }
         }
         if (Array.isArray(payload.prefixes)) {
@@ -107,6 +126,36 @@ export class ApiKeyCache {
         }
       })
     }
+  }
+
+  _l2BypassTtlMs() {
+    return Math.max(this.l2TtlMs + 5_000, 65_000)
+  }
+
+  markL2Stale(keyHash) {
+    if (!keyHash) return
+    const hash = String(keyHash)
+    this._l2StaleUntil.set(hash, Date.now() + this._l2BypassTtlMs())
+    this.cache?.l1?.delete(`${PREFIX}${hash}`)
+    this.negCache.delete(hash)
+  }
+
+  markAllL2Stale() {
+    this._l2AllStaleUntil = Date.now() + this._l2BypassTtlMs()
+    this.cache?.l1?.deleteByPrefix(DOMAIN_PREFIX)
+    this.negCache.clear()
+  }
+
+  isL2Bypassed(keyHash) {
+    const now = Date.now()
+    if (this._l2AllStaleUntil > now) return true
+    if (!keyHash) return false
+    const hash = String(keyHash)
+    const exp = this._l2StaleUntil.get(hash)
+    if (!exp) return false
+    if (exp > now) return true
+    this._l2StaleUntil.delete(hash)
+    return false
   }
 
   setPgPool(pgPool) {
@@ -136,7 +185,9 @@ export class ApiKeyCache {
   /** Fast synchronous L1 lookup for hot-path auth middleware. */
   getSync(keyHash) {
     if (!keyHash || !this.cache?.enabled) return { hit: false, value: null }
-    const key = `${PREFIX}${keyHash}`
+    const hash = String(keyHash)
+    if (this.isL2Bypassed(hash)) return { hit: false, value: null }
+    const key = `${PREFIX}${hash}`
     const res = this.cache.getL1(key)
     if (res.hit) {
       const unpacked = this._unwrap(res.value)
@@ -144,15 +195,16 @@ export class ApiKeyCache {
       this.cache.l1?.delete(key)
       return { hit: false, value: null }
     }
-    const neg = this.negCache.get(String(keyHash))
+    const neg = this.negCache.get(hash)
     if (neg.hit) return { hit: true, value: null }
     return { hit: false, value: null }
   }
 
-  /** Populate L1 (+ async L2 fire-and-forget for positive entries only; negative stays L1-only). */
+  /** Populate L1 only (guarded L2 writes go through get()). */
   putSync(keyHash, record) {
     if (!keyHash || !this.cache?.enabled) return
     const hash = String(keyHash)
+    if (this.isL2Bypassed(hash)) return
     const key = `${PREFIX}${hash}`
     if (!record) {
       this.cache.l1?.delete(key)
@@ -162,14 +214,6 @@ export class ApiKeyCache {
     this.negCache.delete(hash)
     const wrapped = this._wrap(record)
     this.cache.setL1(key, wrapped, this.l1TtlMs, 0, true)
-    this.cache
-      .set(key, wrapped, {
-        ttlMs: this.l2TtlMs,
-        l1TtlMs: this.l1TtlMs,
-        jitter: true,
-        prefixes: [DOMAIN_PREFIX, PREFIX],
-      })
-      .catch(() => {})
   }
 
   /**
@@ -183,30 +227,37 @@ export class ApiKeyCache {
       return typeof loader === 'function' ? loader() : null
     }
 
-    // 1. Positive L1
     const key = `${PREFIX}${hash}`
-    const l1Res = this.cache.getL1(key)
-    if (l1Res.hit) {
-      const unpacked = this._unwrap(l1Res.value)
-      if (unpacked.valid) return unpacked.value
-      this.cache.l1?.delete(key)
+    const bypassL2 = this.isL2Bypassed(hash)
+
+    // 1 & 2. Positive and negative L1 (skipped while L2 bypass / fail-closed window is active)
+    if (!bypassL2) {
+      const l1Res = this.cache.getL1(key)
+      if (l1Res.hit) {
+        const unpacked = this._unwrap(l1Res.value)
+        if (unpacked.valid) return unpacked.value
+        this.cache.l1?.delete(key)
+      }
+
+      if (this.negCache.get(hash).hit) return null
     }
 
-    // 2. Negative L1 (bounded, never hits Redis)
-    if (this.negCache.get(hash).hit) return null
-
-    // 3. Redis L2 (when available)
-    if (this.cache.hasRedis) {
+    // 3. Redis L2 (skipped while L2 bypass marker is active after a failed DEL)
+    if (this.cache.hasRedis && !bypassL2) {
       const l2Res = await this.cache.get(key, {
         useL2: true,
         prefixes: [DOMAIN_PREFIX, PREFIX],
         maxL1TtlMs: this.l1TtlMs,
       })
       if (l2Res.hit) {
-        const unpacked = this._unwrap(l2Res.value)
-        if (unpacked.valid) return unpacked.value
-        // Version mismatch: evict stale entry and reload
-        await this.cache.invalidate({ keys: [key], broadcast: false })
+        if (this.isL2Bypassed(hash)) {
+          this.cache.l1?.delete(key)
+        } else {
+          const unpacked = this._unwrap(l2Res.value)
+          if (unpacked.valid) return unpacked.value
+          // Version mismatch: evict stale entry and reload
+          await this.cache.invalidate({ keys: [key], extraPrefixes: [DOMAIN_PREFIX, PREFIX], broadcast: false })
+        }
       }
     }
 
@@ -220,28 +271,61 @@ export class ApiKeyCache {
     }
 
     const token = { invalidated: false, promise: null }
-    const promise = Promise.resolve()
-      .then(() => loader())
-      .then(async (rec) => {
-        if (!token.invalidated) {
-          if (!rec) {
-            this.cache.l1?.delete(key)
-            this.negCache.set(hash, true, this._jitteredNegTtl())
-            return null
+    const promise = (async () => {
+      const invEpBefore = typeof this.cache._invalidationEpoch === 'number' ? this.cache._invalidationEpoch : null
+      const verBefore =
+        this.cache.hasRedis && typeof this.cache.readKeyVersion === 'function'
+          ? await this.cache.readKeyVersion(key, [DOMAIN_PREFIX, PREFIX])
+          : null
+      const rec = await loader()
+      if (!token.invalidated) {
+        if (!rec) {
+          this.cache.l1?.delete(key)
+          this.negCache.set(hash, true, this._jitteredNegTtl())
+          return null
+        }
+        this.negCache.delete(hash)
+        if (this.cache.hasRedis) {
+          const hasValidVersion =
+            verBefore != null &&
+            Array.isArray(verBefore.versionKeys) &&
+            verBefore.versionKeys.length > 0 &&
+            Array.isArray(verBefore.expectedVersions) &&
+            verBefore.expectedVersions.length === verBefore.versionKeys.length
+          const wrote = hasValidVersion
+            ? await this.cache.set(key, this._wrap(rec), {
+                ttlMs: this.l2TtlMs,
+                l1TtlMs: this.l1TtlMs,
+                jitter: true,
+                useL2: true,
+                prefixes: [DOMAIN_PREFIX, PREFIX],
+                expectedVersion: verBefore,
+                expectedInvalidationEpoch: invEpBefore,
+              })
+            : false
+          if (wrote !== false && !token.invalidated) {
+            this._l2StaleUntil.delete(hash)
+          } else {
+            this.markL2Stale(hash)
           }
-          this.negCache.delete(hash)
-          await this.cache.set(key, this._wrap(rec), {
+        } else {
+          const wrote = await this.cache.set(key, this._wrap(rec), {
             ttlMs: this.l2TtlMs,
             l1TtlMs: this.l1TtlMs,
             jitter: true,
+            useL2: false,
             prefixes: [DOMAIN_PREFIX, PREFIX],
+            expectedInvalidationEpoch: invEpBefore,
           })
+          if (wrote !== false && !token.invalidated && !this.cache.redis && !this.cache.redisConfig?.enabled) {
+            this._l2StaleUntil.delete(hash)
+          }
         }
-        return rec || null
-      })
-      .finally(() => {
-        if (this._inflight.get(hash) === token) this._inflight.delete(hash)
-      })
+      }
+      return rec || null
+    })().finally(() => {
+      if (this._inflight.get(hash) === token) this._inflight.delete(hash)
+    })
 
     token.promise = promise
     this._inflight.set(hash, token)
@@ -254,7 +338,7 @@ export class ApiKeyCache {
   }
 
   /** Precisely evict one key hash from L1 + L2 and broadcast cross-instance invalidation. */
-  async invalidateHash(keyHash, reason = 'updated') {
+  async invalidateHash(keyHash, reason = 'updated', { committedBillingOps = [] } = {}) {
     if (!keyHash || !this.cache) return
     const hash = String(keyHash)
     this.negCache.delete(hash)
@@ -263,7 +347,14 @@ export class ApiKeyCache {
       inf.invalidated = true
       this._inflight.delete(hash)
     }
-    await this.cache.invalidate({ keys: [`${PREFIX}${hash}`] })
+    const res = await this.cache.invalidate({
+      keys: [`${PREFIX}${hash}`],
+      extraPrefixes: [DOMAIN_PREFIX, PREFIX],
+      committedBillingOps,
+    })
+    if (res && res.l2Ok === false) {
+      this.markL2Stale(hash)
+    }
     if (this.enableOutbox && this.pgPool) {
       this.pgPool
         .query('INSERT INTO auth_cache_invalidation_outbox (key_hash, reason) VALUES ($1, $2)', [hash, String(reason)])

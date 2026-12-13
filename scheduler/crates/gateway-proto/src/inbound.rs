@@ -950,6 +950,7 @@ struct DirectHeaderCheck {
 fn verify_direct_claude_code_headers_map(
     h: &BTreeMap<String, String>,
     require_code_beta: bool,
+    allow_verified_cowork_local_agent: bool,
 ) -> DirectHeaderCheck {
     let mut fail_reasons: Vec<CompactString> = Vec::new();
     let ua = header_str(h, "user-agent");
@@ -962,7 +963,10 @@ fn verify_direct_claude_code_headers_map(
 
     if ua_caps.is_none() {
         fail_reasons.push(CompactString::const_new("ua_syntax"));
-    } else if ua_entrypoint == "local-agent" && !has_verified_desktop_headers_map(h) {
+    } else if ua_entrypoint == "local-agent"
+        && !has_verified_desktop_headers_map(h)
+        && !allow_verified_cowork_local_agent
+    {
         fail_reasons.push(CompactString::const_new("desktop_headers_missing"));
     }
 
@@ -1025,7 +1029,7 @@ fn verify_direct_claude_code_headers_map(
 
 /// Public direct official Claude Code header check (`verifyDirectClaudeCodeHeaders` parity).
 pub fn verify_direct_claude_code_headers(headers: &HeaderMap, require_code_beta: bool) -> bool {
-    verify_direct_claude_code_headers_map(&normalize_headers(headers), require_code_beta).ok
+    verify_direct_claude_code_headers_map(&normalize_headers(headers), require_code_beta, false).ok
 }
 
 pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
@@ -1087,9 +1091,16 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     None
 }
 
-fn is_cowork_application_details_block(text: &str) -> bool {
+fn is_desktop_agent_application_details_block(text: &str) -> bool {
     let t = text.trim_start();
-    t.starts_with("<application_details>") && t.contains("Claude is powering Cowork mode")
+    t.starts_with("<application_details>")
+        && t.contains("Claude is operating as an agent inside the Claude desktop app")
+}
+
+pub(crate) fn is_cowork_application_details_block(text: &str) -> bool {
+    let t = text.trim_start();
+    (t.starts_with("<application_details>") && t.contains("Claude is powering Cowork mode"))
+        || is_desktop_agent_application_details_block(t)
 }
 
 fn starts_with_billing_header(text: &str) -> bool {
@@ -1097,15 +1108,7 @@ fn starts_with_billing_header(text: &str) -> bool {
     lower.starts_with("x-anthropic-billing-header:")
 }
 
-fn is_verified_proxied_cowork_local_agent(
-    h: &BTreeMap<String, String>,
-    body: &Value,
-    blocks: &[String],
-) -> bool {
-    let ua = header_str(h, "user-agent");
-    if ua.is_empty() || ua.to_ascii_lowercase().starts_with("claude-cli/") {
-        return false;
-    }
+fn has_verified_cowork_local_agent_envelope(body: &Value, blocks: &[String]) -> bool {
     if blocks.is_empty() || !starts_with_billing_header(&blocks[0]) {
         return false;
     }
@@ -1142,6 +1145,46 @@ fn is_verified_proxied_cowork_local_agent(
     blocks
         .iter()
         .any(|b| is_cowork_application_details_block(b))
+}
+
+fn is_verified_direct_cowork_local_agent(
+    h: &BTreeMap<String, String>,
+    body: &Value,
+    blocks: &[String],
+) -> bool {
+    // Only applies when both desktop platform/version headers are absent (as in Claude Desktop
+    // 2.1.345+ agent-sdk local-agent); half-present desktop headers still fail closed.
+    if !header_str(h, "anthropic-client-platform").is_empty()
+        || !header_str(h, "anthropic-client-version").is_empty()
+    {
+        return false;
+    }
+    let ua = header_str(h, "user-agent");
+    let Some(caps) = STRICT_CLAUDE_CLI_UA_RE.captures(ua) else {
+        return false;
+    };
+    if caps.get(2).map(|m| m.as_str()) != Some("local-agent") {
+        return false;
+    }
+    if !DESKTOP_AGENT_SDK_RE.is_match(ua) {
+        return false;
+    }
+    has_verified_cowork_local_agent_envelope(body, blocks)
+        && blocks
+            .iter()
+            .any(|b| is_desktop_agent_application_details_block(b))
+}
+
+fn is_verified_proxied_cowork_local_agent(
+    h: &BTreeMap<String, String>,
+    body: &Value,
+    blocks: &[String],
+) -> bool {
+    let ua = header_str(h, "user-agent");
+    if ua.is_empty() || ua.to_ascii_lowercase().starts_with("claude-cli/") {
+        return false;
+    }
+    has_verified_cowork_local_agent_envelope(body, blocks)
 }
 
 fn detect_clone_harness_map(h: &BTreeMap<String, String>, body: &Value) -> Option<&'static str> {
@@ -1207,6 +1250,9 @@ fn detect_clone_harness_map(h: &BTreeMap<String, String>, body: &Value) -> Optio
     }
     if LOCAL_AGENT_EP_RE.is_match(&combined) {
         if has_verified_desktop_headers_map(h) {
+            return None;
+        }
+        if is_verified_direct_cowork_local_agent(h, body, &cleaned) {
             return None;
         }
         if is_verified_proxied_cowork_local_agent(h, body, &cleaned) {
@@ -2566,7 +2612,9 @@ pub fn verify_official_claude_code_detailed(
 
     // --- Direct CC Path ---
     if ua_starts_with_claude_cli {
-        let header_check = verify_direct_claude_code_headers_map(&h, false);
+        let direct_cowork_local_agent = is_verified_direct_cowork_local_agent(&h, body, &blocks);
+        let header_check =
+            verify_direct_claude_code_headers_map(&h, false, direct_cowork_local_agent);
         if !header_check.ok {
             return make_result(
                 OfficialCcTier::SpoofedCc,
@@ -2680,7 +2728,7 @@ pub fn verify_official_claude_code_detailed(
             );
         }
         let has_desktop_local_agent_tools = !has_core_tools
-            && has_verified_desktop_headers_map(&h)
+            && (has_verified_desktop_headers_map(&h) || direct_cowork_local_agent)
             && (!billing.present || billing.entrypoint == "local-agent")
             && has_official_only_tool_set(tools);
         let is_verified_subagent = !has_core_tools
@@ -4538,6 +4586,136 @@ mod inbound_waf_parity_tests {
                 .fail_reasons
                 .iter()
                 .any(|r| r == "missing_standard_tools")
+        );
+    }
+
+    #[test]
+    fn claude_desktop_2_1_345_direct_local_agent_without_desktop_headers_passes_when_cowork_envelope_verified()
+     {
+        let session_id = "4b15791f-0ce3-4dd8-a856-33c395d0fa10";
+        let device_id = "a6861d9133d3eeba52cc75a838d0897dbb11f4636ab58f4e24954c0c85794738";
+        let user_id = json!({
+            "device_id": device_id,
+            "account_uuid": "",
+            "session_id": session_id,
+        })
+        .to_string();
+        let prompt = "我现在连接的url是哪个？";
+        let fp3 = "2b3";
+        let tools = json!([
+            { "name": "Agent", "input_schema": { "type": "object" } },
+            { "name": "Edit", "input_schema": { "type": "object" } },
+            { "name": "Read", "input_schema": { "type": "object" } },
+            { "name": "Write", "input_schema": { "type": "object" } },
+            { "name": "mcp__cowork__present_files", "input_schema": { "type": "object" } },
+            { "name": "mcp__workspace__bash", "input_schema": { "type": "object" } },
+            { "name": "DeferredToolPlaceholder", "input_schema": { "type": "object" } }
+        ]);
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "system": [
+                {
+                    "type": "text",
+                    "text": format!(
+                        "x-anthropic-billing-header: cc_version=2.1.345.{fp3}; cc_entrypoint=local-agent;"
+                    )
+                },
+                {
+                    "type": "text",
+                    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                },
+                {
+                    "type": "text",
+                    "text": "<application_details>\nClaude is operating as an agent inside the Claude desktop app. This agent capability is currently a research preview.\n</application_details>"
+                }
+            ],
+            "tools": tools,
+            "metadata": { "user_id": user_id },
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": prompt }] }
+            ]
+        });
+
+        // macOS Claude Desktop 2.1.345 omits anthropic-client-platform / anthropic-client-version
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static(
+                "claude-cli/2.1.345 (external, local-agent, agent-sdk/0.3.345)",
+            ),
+        );
+        headers.insert("x-app", HeaderValue::from_static("cli"));
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        headers.insert(
+            "anthropic-dangerous-direct-browser-access",
+            HeaderValue::from_static("true"),
+        );
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219,interleaved-thinking-2025-05-14"),
+        );
+        headers.insert("x-stainless-lang", HeaderValue::from_static("js"));
+        headers.insert("x-stainless-os", HeaderValue::from_static("MacOS"));
+        headers.insert("x-stainless-arch", HeaderValue::from_static("arm64"));
+        headers.insert("x-stainless-runtime", HeaderValue::from_static("node"));
+        headers.insert(
+            "x-stainless-runtime-version",
+            HeaderValue::from_static("v26.12.1"),
+        );
+        headers.insert(
+            "x-stainless-package-version",
+            HeaderValue::from_static("0.128.0"),
+        );
+        headers.insert("x-stainless-retry-count", HeaderValue::from_static("0"));
+        headers.insert("x-stainless-timeout", HeaderValue::from_static("900"));
+        headers.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_static(session_id),
+        );
+
+        let direct = verify_official_claude_code_detailed(
+            &headers,
+            &body,
+            OfficialCcVerifyOptions::default(),
+        );
+        assert_eq!(direct.tier, OfficialCcTier::OfficialDirect);
+        assert!(direct.official);
+        assert!(!direct.has_foreign_system);
+
+        // Negative 1: missing agent-sdk/ in UA still fails closed as omp_local_agent
+        let mut bad_ua_headers = headers.clone();
+        bad_ua_headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.345 (external, local-agent)"),
+        );
+        let bad_ua = verify_official_claude_code_detailed(
+            &bad_ua_headers,
+            &body,
+            OfficialCcVerifyOptions::default(),
+        );
+        assert_eq!(bad_ua.tier, OfficialCcTier::SpoofedCc);
+        assert!(
+            bad_ua
+                .fail_reasons
+                .iter()
+                .any(|r| r == "clone:omp_local_agent")
+        );
+
+        // Negative 2: missing <application_details> desktop marker still fails closed
+        let mut no_details = body.clone();
+        no_details["system"] = json!([body["system"][0].clone(), body["system"][1].clone()]);
+        let bad_details = verify_official_claude_code_detailed(
+            &headers,
+            &no_details,
+            OfficialCcVerifyOptions::default(),
+        );
+        assert_eq!(bad_details.tier, OfficialCcTier::SpoofedCc);
+        assert!(
+            bad_details
+                .fail_reasons
+                .iter()
+                .any(|r| r == "clone:omp_local_agent")
         );
     }
 }

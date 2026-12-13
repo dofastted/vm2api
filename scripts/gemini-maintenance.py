@@ -62,6 +62,12 @@ ACTIONS = {
     "rollback",
 }
 RELEASE_ACTIONS = {"install", "repair", "update_cli", "update_native"}
+FORCE_ACTIONS = ACTIONS - {"diagnose"}
+FORCE_DRAIN_GRACE_SECONDS = 8.0
+FORCE_DRAIN_POLL_SECONDS = 0.2
+FORCE_INTERRUPT_SETTLE_SECONDS = 3.0
+SERVICE_HEALTH_PROBE_TIMEOUT_SECONDS = 15.0
+SERVICE_HEALTH_PROBE_POLL_SECONDS = 0.25
 HEADER_LIMIT = 8192
 BODY_LIMIT = 2048
 SNAPSHOT_LIMIT = 256 * 1024
@@ -493,49 +499,48 @@ class SystemService:
         )
         return info.get("LoadState", "").strip()
 
-    def ensure_idle(self, info):
-        state = info.get("ActiveState")
-        if state not in {"active", "inactive", "failed"}:
-            raise fail("busy", 409)
-        active = state == "active"
-        if active:
-            try:
-                # The socket may be group-writeable but its parent must not be.
-                require_root(self.runtime_socket.parent, stat.S_ISDIR)
-                info_socket = self.runtime_socket.lstat()
-                if (
-                    not stat.S_ISSOCK(info_socket.st_mode)
-                    or info_socket.st_uid != 0
-                    or stat.S_IMODE(info_socket.st_mode) != 0o660
-                ):
-                    raise fail("runtime_unreachable")
-            except (OSError, ValueError):
-                raise fail("runtime_unreachable") from None
-            client = UnixHTTP(self.runtime_socket)
-            try:
-                client.request(
-                    "POST",
-                    "/maintenance-status",
-                    b"{}",
-                    {"Content-Type": "application/json"},
-                )
-                response = client.getresponse()
-                result = parse_json(response.read(65))
-                if (
-                    response.status != 200
-                    or not isinstance(result, dict)
-                    or set(result) != {"busy"}
-                    or type(result["busy"]) is not bool
-                ):
-                    raise fail("runtime_unreachable")
-                if result["busy"]:
-                    raise fail("busy", 409)
-            except (OSError, http.client.HTTPException, ValueError, RecursionError):
-                raise fail("runtime_unreachable") from None
-            finally:
-                client.close()
-        # A child orphaned within the unit must not be killed by a restart. The
-        # runtime admission lock prevents new children while we inspect the cgroup.
+    def _require_runtime_socket(self):
+        try:
+            # The socket may be group-writeable but its parent must not be.
+            require_root(self.runtime_socket.parent, stat.S_ISDIR)
+            info_socket = self.runtime_socket.lstat()
+            if (
+                not stat.S_ISSOCK(info_socket.st_mode)
+                or info_socket.st_uid != 0
+                or stat.S_IMODE(info_socket.st_mode) != 0o660
+            ):
+                raise fail("runtime_unreachable")
+        except (OSError, ValueError):
+            raise fail("runtime_unreachable") from None
+
+    def _probe_runtime_busy(self):
+        self._require_runtime_socket()
+        client = UnixHTTP(self.runtime_socket)
+        try:
+            client.request(
+                "POST",
+                "/maintenance-status",
+                b"{}",
+                {"Content-Type": "application/json"},
+            )
+            response = client.getresponse()
+            result = parse_json(response.read(65))
+            if (
+                response.status != 200
+                or not isinstance(result, dict)
+                or set(result) != {"busy"}
+                or type(result["busy"]) is not bool
+            ):
+                raise fail("runtime_unreachable")
+            return result["busy"]
+        except Failure:
+            raise
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            raise fail("runtime_unreachable") from None
+        finally:
+            client.close()
+
+    def _cgroup_extra_pids(self, info, *, active):
         group = info.get("ControlGroup") or "/system.slice/" + SYSTEMD_UNIT
         try:
             canonical(group)
@@ -543,30 +548,48 @@ class SystemService:
             main = int(info.get("MainPID", "0")) if active else 0
             if not Path("/sys/fs/cgroup/cgroup.controllers").exists() and active:
                 raise fail("runtime_unreachable")
-
-            def has_extra_procs():
-                if not group_path.exists():
-                    return False
-                for parent, _, _ in os.walk(
-                    group_path, onerror=lambda error: (_ for _ in ()).throw(error)
-                ):
-                    with (Path(parent) / "cgroup.procs").open() as processes:
-                        if any(int(pid) != main for pid in processes if pid.strip()):
-                            return True
-                return False
-
-            if group_path.exists():
-                if has_extra_procs():
-                    if active and self._quiesce_idle_pools():
-                        deadline = time.monotonic() + 5.0
-                        while has_extra_procs() and time.monotonic() < deadline:
-                            time.sleep(0.1)
-                    if has_extra_procs():
-                        raise fail("busy", 409)
-            elif active:
-                raise fail("runtime_unreachable")
+            if not group_path.exists():
+                if active:
+                    raise fail("runtime_unreachable")
+                return []
+            extra = []
+            for parent, _, _ in os.walk(
+                group_path, onerror=lambda error: (_ for _ in ()).throw(error)
+            ):
+                with (Path(parent) / "cgroup.procs").open() as processes:
+                    for raw_pid in processes:
+                        text_pid = raw_pid.strip()
+                        if not text_pid:
+                            continue
+                        pid = int(text_pid)
+                        if pid > 0 and pid != main:
+                            extra.append(pid)
+            return extra
+        except Failure:
+            raise
         except (OSError, ValueError):
             raise fail("runtime_unreachable") from None
+
+    def ensure_idle(self, info):
+        state = info.get("ActiveState")
+        if state not in {"active", "inactive", "failed"}:
+            raise fail("busy", 409)
+        active = state == "active"
+        if active and self._probe_runtime_busy():
+            raise fail("busy", 409)
+        # A child orphaned within the unit must not be killed by a restart. The
+        # runtime admission lock prevents new children while we inspect the cgroup.
+        extra = self._cgroup_extra_pids(info, active=active)
+        if extra:
+            if active and self._quiesce_idle_pools():
+                deadline = time.monotonic() + 5.0
+                while (
+                    self._cgroup_extra_pids(info, active=active)
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.1)
+            if self._cgroup_extra_pids(info, active=active):
+                raise fail("busy", 409)
 
     def _quiesce_idle_pools(self):
         """Ask an idle gemini-host to stop warm resident pools (never active requests)."""
@@ -599,6 +622,189 @@ class SystemService:
             raise fail("runtime_unreachable") from None
         finally:
             client.close()
+
+    def set_maintenance_drain(self, active=True):
+        """Toggle maintenance draining mode on gemini-host; returns None if legacy host lacks endpoint."""
+        self._require_runtime_socket()
+        client = UnixHTTP(self.runtime_socket, timeout=30)
+        try:
+            payload = b'{"active":true}' if active else b'{"active":false}'
+            client.request(
+                "POST",
+                "/maintenance-drain",
+                payload,
+                {"Content-Type": "application/json"},
+            )
+            response = client.getresponse()
+            if response.status == 404:
+                return None
+            result = parse_json(response.read(1024))
+            if (
+                response.status != 200
+                or not isinstance(result, dict)
+                or type(result.get("busy")) is not bool
+            ):
+                raise fail("runtime_unreachable")
+            return result
+        except Failure:
+            raise
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            raise fail("runtime_unreachable") from None
+        finally:
+            client.close()
+
+    def interrupt_active_work(self):
+        """Force-interrupt all in-flight tasks and resident pools on gemini-host."""
+        self._require_runtime_socket()
+        client = UnixHTTP(self.runtime_socket, timeout=30)
+        try:
+            client.request(
+                "POST",
+                "/maintenance-interrupt",
+                b"{}",
+                {"Content-Type": "application/json"},
+            )
+            response = client.getresponse()
+            if response.status == 404:
+                return None
+            result = parse_json(response.read(1024))
+            if (
+                response.status != 200
+                or not isinstance(result, dict)
+                or type(result.get("busy")) is not bool
+            ):
+                raise fail("runtime_unreachable")
+            return result
+        except Failure:
+            raise
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            raise fail("runtime_unreachable") from None
+        finally:
+            client.close()
+
+    def _kill_cgroup_extra_procs(self, info, *, active):
+        extra = self._cgroup_extra_pids(info, active=active)
+        if not extra:
+            return []
+        for sig, wait_seconds in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 1.5)):
+            for pid in extra:
+                try:
+                    os.kill(pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline:
+                extra = self._cgroup_extra_pids(info, active=active)
+                if not extra:
+                    return []
+                time.sleep(0.1)
+        return self._cgroup_extra_pids(info, active=active)
+
+    def drain_and_interrupt(
+        self,
+        info,
+        *,
+        phase_cb=None,
+        grace_seconds=None,
+        poll_seconds=None,
+    ):
+        """Gracefully drain in-flight work for 5-10s, then force-interrupt stragglers and clean cgroup."""
+        state = info.get("ActiveState")
+        if state not in {"active", "inactive", "failed"}:
+            if callable(phase_cb):
+                phase_cb("interrupting")
+            self.stop()
+            return {"draining": False, "interrupted": True}
+        active = state == "active"
+        if not active:
+            if self._cgroup_extra_pids(info, active=False):
+                if callable(phase_cb):
+                    phase_cb("interrupting")
+                self._kill_cgroup_extra_procs(info, active=False)
+            return {"draining": False, "interrupted": False}
+        if callable(phase_cb):
+            phase_cb("draining")
+        drain_result = self.set_maintenance_drain(True)
+        drain_supported = drain_result is not None
+        if not drain_supported:
+            try:
+                self._quiesce_idle_pools()
+            except Failure as error:
+                if error.code != "gemini_maintenance_busy":
+                    raise
+        grace = (
+            FORCE_DRAIN_GRACE_SECONDS
+            if grace_seconds is None
+            else max(0.0, float(grace_seconds))
+        )
+        poll = (
+            FORCE_DRAIN_POLL_SECONDS
+            if poll_seconds is None
+            else max(0.02, float(poll_seconds))
+        )
+        deadline = time.monotonic() + grace
+        while True:
+            busy = self._probe_runtime_busy()
+            extra = self._cgroup_extra_pids(info, active=True)
+            if not busy and extra:
+                if drain_supported:
+                    self.set_maintenance_drain(True)
+                else:
+                    try:
+                        self._quiesce_idle_pools()
+                    except Failure as error:
+                        if error.code != "gemini_maintenance_busy":
+                            raise
+                extra = self._cgroup_extra_pids(info, active=True)
+            if not busy and not extra:
+                return {"draining": drain_supported, "interrupted": False}
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(poll, max(0.01, deadline - time.monotonic())))
+        if callable(phase_cb):
+            phase_cb("interrupting")
+        if drain_supported:
+            interrupted = self.interrupt_active_work()
+        else:
+            interrupted = None
+        if interrupted is None:
+            self.stop()
+            self._kill_cgroup_extra_procs(info, active=False)
+            return {"draining": False, "interrupted": True}
+        settle_deadline = time.monotonic() + FORCE_INTERRUPT_SETTLE_SECONDS
+        while time.monotonic() < settle_deadline:
+            if not self._probe_runtime_busy() and not self._cgroup_extra_pids(
+                info, active=True
+            ):
+                return {"draining": True, "interrupted": True}
+            time.sleep(min(poll, 0.1))
+        self._kill_cgroup_extra_procs(info, active=True)
+        return {"draining": True, "interrupted": True}
+
+    def verify_started(self, *, timeout_seconds=None, poll_seconds=None):
+        """Confirm vm2api-gemini.service is active and serving /maintenance-status."""
+        timeout = (
+            SERVICE_HEALTH_PROBE_TIMEOUT_SECONDS
+            if timeout_seconds is None
+            else max(0.1, float(timeout_seconds))
+        )
+        poll = (
+            SERVICE_HEALTH_PROBE_POLL_SECONDS
+            if poll_seconds is None
+            else max(0.02, float(poll_seconds))
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                live = self.info()
+                if live.get("ActiveState") == "active":
+                    self._probe_runtime_busy()
+                    return True
+            except (Failure, OSError, ValueError):
+                pass
+            if time.monotonic() >= deadline:
+                raise fail("service_health_failed")
+            time.sleep(min(poll, max(0.01, deadline - time.monotonic())))
 
     def reload(self):
         command(["/usr/bin/systemctl", "daemon-reload"], 15, "systemd_reload_failed")
@@ -697,6 +903,7 @@ class Maintenance:
                 raise ValueError("bundle overlaps mutable targets")
         root_dir(self.state, 0o711)
         self.lockfile = self.state / "maintenance.lock"
+        self.stage_lockfile = self.state / "maintenance-stage.lock"
         self.pending = self.state / "maintenance.pending"
         self.activation = self.state / "release-activation.json"
         self.public_key = self.trust / "gemini-ed25519.pub"
@@ -844,11 +1051,42 @@ class Maintenance:
             raise fail("local_payload_source_required", 409)
         raise fail("unknown_release", 400)
 
-    def start_job(self, action, release_id):
+    @contextmanager
+    def stage_lock(self):
+        state_dir = getattr(self, "state", None)
+        lock_path = getattr(self, "stage_lockfile", None) or (
+            state_dir / "maintenance-stage.lock" if state_dir is not None else None
+        )
+        if lock_path is None:
+            yield
+            return
+        fd = os.open(
+            lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
+        )
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+            ):
+                raise fail("lock_invalid")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise fail("busy", 409) from None
+            yield
+        finally:
+            os.close(fd)
+
+    def start_job(self, action, release_id, force=False):
         if action not in ACTIONS or (
             release_id is not None and action not in RELEASE_ACTIONS
         ):
             raise fail("invalid_action", 400)
+        if type(force) is not bool or (force and action not in FORCE_ACTIONS):
+            raise fail("invalid_request", 400)
         if release_id is not None:
             self.resolve_release(release_id)
         with self.guard:
@@ -865,7 +1103,9 @@ class Maintenance:
             }
             admitted = self.job.copy()
             worker = threading.Thread(
-                target=self.run_job, args=(action, release_id), daemon=True
+                target=self.run_job,
+                args=(action, release_id, force) if force else (action, release_id),
+                daemon=True,
             )
             worker.start()
         snapshot = self.snapshot()
@@ -877,22 +1117,60 @@ class Maintenance:
         with self.guard:
             self.job["phase"] = phase
 
-    def run_job(self, action, release_id):
+    def _verify_service_healthy(self, *, rollback=False):
+        verify_fn = getattr(self.service, "verify_started", None)
+        if not callable(verify_fn):
+            return
+        try:
+            verify_fn()
+        except Failure:
+            if rollback:
+                raise fail("rollback_failed") from None
+            raise
+        except Exception:
+            raise fail("rollback_failed" if rollback else "service_health_failed") from None
+
+    def _drain_for_force(self, info):
+        drain_fn = getattr(self.service, "drain_and_interrupt", None)
+        if callable(drain_fn):
+            return drain_fn(info, phase_cb=self.phase)
+        self.phase("draining")
+        try:
+            self.service.ensure_idle(info)
+            return {"draining": False, "interrupted": False}
+        except Failure as error:
+            if error.code != "gemini_maintenance_busy":
+                raise
+            self.phase("interrupting")
+            self.service.stop()
+            return {"draining": False, "interrupted": True}
+
+    def run_job(self, action, release_id, force=False):
         code = None
         try:
-            with self.maintenance_lock(exclusive=action != "diagnose"):
-                if action == "diagnose":
-                    self.phase("diagnosing")
-                    self.inspect(force_sandbox=True)
-                else:
-                    info = self.service.info()
-                    self.service.ensure_idle(info)
+            if force and action != "diagnose":
+                with self.stage_lock():
                     if exists(self.pending):
-                        self.phase("restoring")
-                        self.finish_transaction()
+                        with self.maintenance_lock(exclusive=True):
+                            info = self.service.info()
+                            self._drain_for_force(info)
+                            self.phase("restoring")
+                            self.finish_transaction()
+                    self.operate_force(action, release_id)
+            else:
+                with self.maintenance_lock(exclusive=action != "diagnose"):
+                    if action == "diagnose":
+                        self.phase("diagnosing")
+                        self.inspect(force_sandbox=True)
+                    else:
                         info = self.service.info()
                         self.service.ensure_idle(info)
-                    self.operate(action, release_id, info)
+                        if exists(self.pending):
+                            self.phase("restoring")
+                            self.finish_transaction()
+                            info = self.service.info()
+                            self.service.ensure_idle(info)
+                        self.operate(action, release_id, info)
         except Failure as error:
             code = error.code
         except Exception:
@@ -2463,7 +2741,8 @@ class Maintenance:
                 ):
                     raise fail("unsupported_service_config")
 
-    def operate(self, action, release_id, service_info):
+    def _stage_operation(self, action, release_id, service_info):
+        """Download, verify, patch, and stage all transaction artifacts without touching live state."""
         if (service_info.get("FragmentPath") or str(self.unit)) != str(self.unit):
             # Do not restart or reinterpret a unit loaded from another path.
             raise fail("unsupported_service_config")
@@ -2481,253 +2760,291 @@ class Maintenance:
             require_root(self.transaction, stat.S_ISDIR)
             shutil.rmtree(self.transaction)
         root_dir(self.transaction, 0o700)
-        try:
-            self.phase("verifying")
-            activated = read_optional(self.activation, 1024)
-            current_id = identity(self.current, stat.S_ISDIR)
-            current = None
-            digest = None
-            if current_id is not None:
-                try:
-                    digest = hashlib.sha256(
-                        read_root(self.current / "manifest.json", 65536)
-                    ).hexdigest()
-                    current = self.verify_existing(self.current, before)
-                except (Failure, OSError, ValueError, RecursionError):
-                    pass
-            target_unit = before
-            new_activation = activated
-            preserve_runtime = (
-                current is not None
-                and (
-                    self.release is None
-                    or current["digest"] != self.pins["manifest.json"]["sha256"]
-                )
+        self.phase("verifying")
+        activated = read_optional(self.activation, 1024)
+        current_id = identity(self.current, stat.S_ISDIR)
+        current = None
+        digest = None
+        if current_id is not None:
+            try:
+                digest = hashlib.sha256(
+                    read_root(self.current / "manifest.json", 65536)
+                ).hexdigest()
+                current = self.verify_existing(self.current, before)
+            except (Failure, OSError, ValueError, RecursionError):
+                pass
+        target_unit = before
+        new_activation = activated
+        preserve_runtime = current is not None and (
+            self.release is None
+            or current["digest"] != self.pins["manifest.json"]["sha256"]
+        )
+        verifier_root = current["verifier_root"] if current is not None else None
+        agy_needs_patch = current is not None and self.assess_agy_patch() == (
+            "fail",
+            "gemini_maintenance_agy_patch_missing",
+        )
+        rollback = action == "rollback"
+        if rollback:
+            record = self.backup_record()
+            previous_unit = read_optional(self.backup / "before/unit", 65536)
+            previous_runtime = self.backup / "before/runtime"
+            previous_payload = self.backup / "payload"
+            previous = self.verify_existing(
+                previous_payload, previous_unit, previous_runtime
             )
-            verifier_root = current["verifier_root"] if current is not None else None
-            agy_needs_patch = (
-                current is not None
-                and self.assess_agy_patch()
-                == ("fail", "gemini_maintenance_agy_patch_missing")
+            if previous["digest"] != record["digest"]:
+                raise fail("rollback_invalid")
+            self.verify(
+                previous_payload,
+                previous["key"],
+                previous["verifier_root"],
+                dest=self.transaction / "payload",
             )
-            rollback = action == "rollback"
-            if rollback:
-                record = self.backup_record()
-                previous_unit = read_optional(self.backup / "before/unit", 65536)
-                previous_runtime = self.backup / "before/runtime"
-                previous_payload = self.backup / "payload"
-                previous = self.verify_existing(
-                    previous_payload, previous_unit, previous_runtime
+            if APPARMOR_PROFILE_NAME in self.unit_apparmor_profiles(previous_unit):
+                self.prepare_apparmor(service_info, previous_unit)
+            target_unit = previous_unit
+            new_activation = read_optional(self.backup / "before/activation", 1024)
+        elif action in {"update_cli", "update_native"}:
+            if current is None:
+                raise fail("update_requires_valid_payload", 409)
+            target = self.resolve_release(release_id)
+            if not self.can_update(
+                current["version"],
+                current["cli_version"],
+                target["version"],
+                target["cli_version"],
+            ):
+                raise fail("downgrade_blocked", 409)
+            if (
+                target["pinned"]
+                and current["digest"] == self.pins["manifest.json"]["sha256"]
+                and not agy_needs_patch
+            ):
+                return None
+            use_apparmor = self.prepare_apparmor(service_info, before)
+            default, staged_digest, members = self.stage_release(target["id"])
+            if current["digest"] == staged_digest and not agy_needs_patch:
+                return None
+            if action == "update_cli" and any(
+                members[m] != current["members"][m]
+                for m in ("craggemini", "libagy_bridge.so")
+            ):
+                raise fail("cli_incompatible", 409)
+            if self.ensure_staged_agy_patched(self.transaction / "payload"):
+                staged_key = (
+                    default / "crag-license-public.pem"
+                    if self.crag_bundle
+                    else default / "gemini-ed25519.pub"
                 )
-                if previous["digest"] != record["digest"]:
-                    raise fail("rollback_invalid")
+                self.verify(self.transaction / "payload", staged_key, self.bundle)
+            target_unit = self.write_unit(before, default, apparmor=use_apparmor)
+            new_activation = None
+            preserve_runtime = False
+            verifier_root = self.bundle
+        elif current is None:
+            source = options.get("--payload-source")
+            materialized = False
+            if source and (self.runtime / "defaults") not in Path(source).parents:
+                if release_id is not None:
+                    raise fail("manual_source_configured", 409)
+                source = Path(source)
+                candidate = self.verify_existing(source, before)
+                if current_id is not None and candidate["digest"] != digest:
+                    raise fail("repair_release_unknown", 409)
                 self.verify(
-                    previous_payload,
-                    previous["key"],
-                    previous["verifier_root"],
+                    source,
+                    candidate["key"],
+                    candidate["verifier_root"],
                     dest=self.transaction / "payload",
                 )
-                if APPARMOR_PROFILE_NAME in self.unit_apparmor_profiles(previous_unit):
-                    self.prepare_apparmor(service_info, previous_unit)
-                target_unit = previous_unit
-                new_activation = read_optional(self.backup / "before/activation", 1024)
-            elif action in {"update_cli", "update_native"}:
-                if current is None:
-                    raise fail("update_requires_valid_payload", 409)
+                if self.ensure_staged_agy_patched(self.transaction / "payload"):
+                    self.verify(
+                        self.transaction / "payload",
+                        candidate["key"],
+                        self.bundle,
+                    )
+                    preserve_runtime = False
+                    verifier_root = self.bundle
+                else:
+                    preserve_runtime = True
+                    verifier_root = candidate["verifier_root"]
+                materialized = True
+            if not materialized:
                 target = self.resolve_release(release_id)
-                if not self.can_update(
-                    current["version"],
-                    current["cli_version"],
-                    target["version"],
-                    target["cli_version"],
+                pinned_digest = self.pins["manifest.json"]["sha256"]
+                configured_key = (
+                    Path(options["--public-key"]) if before is not None else None
+                )
+                manual_trust_configured = (
+                    "--release-verifier" in options
+                    or exists(self.manual_release)
+                    or (
+                        configured_key is not None
+                        and configured_key != self.public_key
+                        and not self.is_default_crag_public_key(configured_key)
+                    )
+                    or (
+                        not self.crag_bundle
+                        and "--default-release-verifier" not in options
+                        and exists(self.public_key)
+                    )
+                )
+                if current_id is not None and (
+                    not target["pinned"] or digest != pinned_digest
                 ):
-                    raise fail("downgrade_blocked", 409)
-                if (
-                    target["pinned"]
-                    and current["digest"] == self.pins["manifest.json"]["sha256"]
-                    and not agy_needs_patch
-                ):
-                    return
-                use_apparmor = self.prepare_apparmor(service_info, before)
-                default, staged_digest, members = self.stage_release(target["id"])
-                if current["digest"] == staged_digest and not agy_needs_patch:
-                    return
-                if action == "update_cli" and any(
-                    members[m] != current["members"][m]
-                    for m in ("craggemini", "libagy_bridge.so")
-                ):
-                    raise fail("cli_incompatible", 409)
+                    can_reinstall_broken = (
+                        action in {"install", "repair", "recover"}
+                        and not manual_trust_configured
+                        and (self.crag_bundle or target["pinned"])
+                    )
+                    if not can_reinstall_broken:
+                        raise fail("repair_release_unknown", 409)
+                if current_id is None:
+                    if manual_trust_configured:
+                        raise fail("manual_source_required", 409)
+                    if "--default-release-verifier" in options:
+                        configured = read_verifier(
+                            Path(options["--default-release-verifier"])
+                        )
+                        if configured["manifest_sha256"] != pinned_digest:
+                            raise fail("repair_release_unknown", 409)
+                default, staged_digest, _ = self.stage_release(target["id"])
                 if self.ensure_staged_agy_patched(self.transaction / "payload"):
                     staged_key = (
                         default / "crag-license-public.pem"
                         if self.crag_bundle
                         else default / "gemini-ed25519.pub"
                     )
-                    self.verify(
-                        self.transaction / "payload", staged_key, self.bundle
-                    )
+                    self.verify(self.transaction / "payload", staged_key, self.bundle)
                 target_unit = self.write_unit(before, default, apparmor=use_apparmor)
-                new_activation = None
-                preserve_runtime = False
+                if current_id is None or digest != staged_digest:
+                    new_activation = None
                 verifier_root = self.bundle
-            elif current is None:
-                source = options.get("--payload-source")
-                materialized = False
-                if source and (self.runtime / "defaults") not in Path(source).parents:
-                    if release_id is not None:
-                        raise fail("manual_source_configured", 409)
-                    source = Path(source)
-                    candidate = self.verify_existing(source, before)
-                    if current_id is not None and candidate["digest"] != digest:
-                        raise fail("repair_release_unknown", 409)
-                    self.verify(
-                        source,
-                        candidate["key"],
-                        candidate["verifier_root"],
-                        dest=self.transaction / "payload",
-                    )
-                    if self.ensure_staged_agy_patched(self.transaction / "payload"):
-                        self.verify(
-                            self.transaction / "payload",
-                            candidate["key"],
-                            self.bundle,
-                        )
-                        preserve_runtime = False
-                        verifier_root = self.bundle
-                    else:
-                        preserve_runtime = True
-                        verifier_root = candidate["verifier_root"]
-                    materialized = True
-                if not materialized:
-                    target = self.resolve_release(release_id)
-                    pinned_digest = self.pins["manifest.json"]["sha256"]
-                    configured_key = (
-                        Path(options["--public-key"]) if before is not None else None
-                    )
-                    manual_trust_configured = (
-                        "--release-verifier" in options
-                        or exists(self.manual_release)
-                        or (
-                            configured_key is not None
-                            and configured_key != self.public_key
-                            and not self.is_default_crag_public_key(configured_key)
-                        )
-                        or (
-                            not self.crag_bundle
-                            and "--default-release-verifier" not in options
-                            and exists(self.public_key)
-                        )
-                    )
-                    if current_id is not None and (
-                        not target["pinned"] or digest != pinned_digest
-                    ):
-                        # When current payload failed verification under standard default trust
-                        # (e.g. corrupted manifest.json or mismatched old release digest), allow
-                        # install/repair/recover to replace it with a freshly verified signed release
-                        # instead of deadlocking between update_requires_valid_payload and
-                        # repair_release_unknown. Manual trust configurations still fail closed.
-                        can_reinstall_broken = (
-                            action in {"install", "repair", "recover"}
-                            and not manual_trust_configured
-                            and (self.crag_bundle or target["pinned"])
-                        )
-                        if not can_reinstall_broken:
-                            raise fail("repair_release_unknown", 409)
-                    if current_id is None:
-                        # A missing custom payload may not be silently replaced by a
-                        # default just because the installer has a pinned catalog.
-                        if manual_trust_configured:
-                            raise fail("manual_source_required", 409)
-                        if "--default-release-verifier" in options:
-                            configured = read_verifier(
-                                Path(options["--default-release-verifier"])
-                            )
-                            if configured["manifest_sha256"] != pinned_digest:
-                                raise fail("repair_release_unknown", 409)
-                    default, staged_digest, _ = self.stage_release(target["id"])
-                    if self.ensure_staged_agy_patched(self.transaction / "payload"):
-                        staged_key = (
-                            default / "crag-license-public.pem"
-                            if self.crag_bundle
-                            else default / "gemini-ed25519.pub"
-                        )
-                        self.verify(
-                            self.transaction / "payload", staged_key, self.bundle
-                        )
-                    target_unit = self.write_unit(before, default, apparmor=use_apparmor)
-                    if current_id is None or digest != staged_digest:
-                        new_activation = None
-                    verifier_root = self.bundle
-            elif agy_needs_patch and action in {"install", "repair", "recover"}:
-                self.verify(
-                    self.current,
-                    current["key"],
-                    current["verifier_root"],
-                    dest=self.transaction / "payload",
-                )
-                self.ensure_staged_agy_patched(self.transaction / "payload")
-                self.verify(
-                    self.transaction / "payload",
-                    current["key"],
-                    self.bundle,
-                )
-                preserve_runtime = False
-                verifier_root = self.bundle
-            target_unit = self.write_unit(
-                target_unit, apparmor=False if rollback else use_apparmor
+        elif agy_needs_patch and action in {"install", "repair", "recover"}:
+            self.verify(
+                self.current,
+                current["key"],
+                current["verifier_root"],
+                dest=self.transaction / "payload",
             )
-            self.prepare_runtime(
-                keep_existing=preserve_runtime,
-                verifier_root=verifier_root,
-                rollback=rollback,
+            self.ensure_staged_agy_patched(self.transaction / "payload")
+            self.verify(
+                self.transaction / "payload",
+                current["key"],
+                self.bundle,
             )
-            root_dir(self.transaction / "before", 0o700)
-            root_dir(self.transaction / "after", 0o700)
-            atomic_file(self.transaction / "before/unit", before)
-            atomic_file(self.transaction / "before/activation", activated)
-            atomic_file(self.transaction / "after/unit", target_unit)
-            atomic_file(self.transaction / "after/activation", new_activation)
-            candidate_id = identity(self.transaction / "payload", stat.S_ISDIR)
-            good = current is not None and candidate_id is not None
-            if good:
-                atomic_file(
-                    self.transaction / "good.json",
-                    json.dumps({"digest": current["digest"]}).encode(),
-                )
-            sync_tree(self.transaction)
-            fsync_dir(self.transaction.parent)
-            journal = {
-                "directory": identity(self.transaction, stat.S_ISDIR),
-                "previous": current_id,
-                "candidate": candidate_id,
-                "active": service_info.get("ActiveState") == "active",
-                "new_unit": before is None,
-                "known_good": good,
-                "committed": False,
-            }
+            preserve_runtime = False
+            verifier_root = self.bundle
+        target_unit = self.write_unit(
+            target_unit, apparmor=False if rollback else use_apparmor
+        )
+        self.prepare_runtime(
+            keep_existing=preserve_runtime,
+            verifier_root=verifier_root,
+            rollback=rollback,
+        )
+        root_dir(self.transaction / "before", 0o700)
+        root_dir(self.transaction / "after", 0o700)
+        atomic_file(self.transaction / "before/unit", before)
+        atomic_file(self.transaction / "before/activation", activated)
+        atomic_file(self.transaction / "after/unit", target_unit)
+        atomic_file(self.transaction / "after/activation", new_activation)
+        candidate_id = identity(self.transaction / "payload", stat.S_ISDIR)
+        good = current is not None and candidate_id is not None
+        if good:
+            atomic_file(
+                self.transaction / "good.json",
+                json.dumps({"digest": current["digest"]}).encode(),
+            )
+        sync_tree(self.transaction)
+        fsync_dir(self.transaction.parent)
+        return {
+            "before": before,
+            "current_id": current_id,
+            "candidate_id": candidate_id,
+            "good": good,
+        }
+
+    def _commit_staged_transaction(self, staged, service_info):
+        current_id = staged["current_id"]
+        candidate_id = staged["candidate_id"]
+        journal = {
+            "directory": identity(self.transaction, stat.S_ISDIR),
+            "previous": current_id,
+            "candidate": candidate_id,
+            "active": service_info.get("ActiveState") == "active",
+            "new_unit": staged["before"] is None,
+            "known_good": staged["good"],
+            "committed": False,
+        }
+        self.journal(journal)
+        try:
+            self.phase("applying")
+            if candidate_id is not None:
+                if current_id is not None:
+                    exchange(self.transaction / "payload", self.current)
+                else:
+                    durable_rename(self.transaction / "payload", self.current)
+            self.apply_inputs(self.transaction / "after")
+            self.phase("starting")
+            self.service.reload()
+            self.service.start()
+            self.phase("verifying_health")
+            self._verify_service_healthy(rollback=False)
+            self.verify_existing(self.current, self.unit_bytes())
+            self.assess_agy_patch()
+            if journal["new_unit"]:
+                self.service.set_enabled(True)
+            journal["committed"] = True
             self.journal(journal)
-            try:
-                self.phase("applying")
-                if candidate_id is not None:
-                    if current_id is not None:
-                        exchange(self.transaction / "payload", self.current)
-                    else:
-                        durable_rename(self.transaction / "payload", self.current)
-                self.apply_inputs(self.transaction / "after")
-                self.phase("starting")
-                self.service.reload()
-                self.service.start()
-                self.verify_existing(self.current, self.unit_bytes())
-                self.assess_agy_patch()
-                if journal["new_unit"]:
-                    self.service.set_enabled(True)
-                journal["committed"] = True
-                self.journal(journal)
-            except (Failure, OSError, ValueError, RecursionError):
-                self.phase("restoring")
-                self.finish_transaction()
-                raise
+        except (Failure, OSError, ValueError, RecursionError):
+            self.phase("restoring")
             self.finish_transaction()
+            raise
+        self.finish_transaction()
+
+    def operate(self, action, release_id, service_info):
+        try:
+            staged = self._stage_operation(action, release_id, service_info)
+            if staged is None:
+                return
+            self._commit_staged_transaction(staged, service_info)
+        finally:
+            if not exists(self.pending) and exists(self.transaction):
+                shutil.rmtree(self.transaction)
+
+    def operate_force(self, action, release_id):
+        """Zero-interruption staging followed by critical-section drain, interrupt, swap, and health verification."""
+        try:
+            initial_info = self.service.info()
+            staged = self._stage_operation(action, release_id, initial_info)
+            if staged is None:
+                return
+            with self.maintenance_lock(exclusive=True):
+                live_info = self.service.info()
+                drain_entered = False
+                try:
+                    drain_state = self._drain_for_force(live_info)
+                    drain_entered = bool(
+                        isinstance(drain_state, dict) and drain_state.get("draining")
+                    )
+                    if (
+                        identity(self.current, stat.S_ISDIR) != staged["current_id"]
+                        or self.unit_bytes() != staged["before"]
+                    ):
+                        raise fail("payload_changed", 409)
+                    drain_entered = False
+                    self._commit_staged_transaction(staged, live_info)
+                except BaseException:
+                    if drain_entered:
+                        reset_drain = getattr(self.service, "set_maintenance_drain", None)
+                        if callable(reset_drain):
+                            try:
+                                reset_drain(False)
+                            except (Failure, OSError, ValueError):
+                                pass
+                    raise
         finally:
             if not exists(self.pending) and exists(self.transaction):
                 shutil.rmtree(self.transaction)
@@ -2824,6 +3141,7 @@ class Maintenance:
             self.service.reload()
             if value["active"]:
                 self.service.start()
+                self._verify_service_healthy(rollback=True)
         atomic_file(self.pending, None)
         if exists(self.transaction):
             shutil.rmtree(self.transaction)
@@ -2947,7 +3265,7 @@ class ControlHandler(socketserver.BaseRequestHandler):
             if data:
                 raise fail("invalid_request", 400)
             return 200, self.server.maintenance.snapshot()
-        if set(data) not in ({"action"}, {"action", "release_id"}):
+        if "action" not in data or not set(data) <= {"action", "release_id", "force"}:
             raise fail("invalid_request", 400)
         action = data["action"]
         if not isinstance(action, str) or action not in ACTIONS:
@@ -2959,7 +3277,12 @@ class ControlHandler(socketserver.BaseRequestHandler):
             or not IDENTIFIER.fullmatch(release)
         ):
             raise fail("invalid_release", 400)
-        return 202, self.server.maintenance.start_job(action, release)
+        force = data.get("force", False)
+        if "force" in data and (
+            type(force) is not bool or (force and action not in FORCE_ACTIONS)
+        ):
+            raise fail("invalid_request", 400)
+        return 202, self.server.maintenance.start_job(action, release, force=force)
 
     def handle(self):
         try:

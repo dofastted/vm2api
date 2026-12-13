@@ -73,12 +73,51 @@ test('maintenance paths stay admin-only and browser input cannot become a host c
     { action: 'install', url: 'https://untrusted.invalid' },
     { action: 'repair', install_dir: '/tmp/other' },
     { action: 'update_native', release_id: '../other' },
+    { action: 'update_native', release_id: base.releases[0].id, force: 'yes' },
+    { action: 'rollback', force: 1 },
+    { action: 'diagnose', force: true },
   ]) {
     const result = await handler({ method: 'POST', body }, response, root + '/jobs')
     assert.equal(result.status, 400)
     assert.equal(result.body.error.code, 'gemini_maintenance_invalid_request')
   }
   assert.equal(called, 0)
+})
+
+test('force flag is validated and forwarded only when explicitly true for non-diagnose actions', async () => {
+  const seen = []
+  const handler = createGeminiMaintenanceHandler({
+    json,
+    readBody: async (req) => req.body,
+    getDownloadBroker: async () => ({ brokerUrl: 'https://dl.vm2api.org', token: 'CRAGD1.test.sig' }),
+    callMaintenance: async (op, body) => {
+      seen.push([op, body])
+      return base
+    },
+  })
+  const normal = await handler(
+    { method: 'POST', body: { action: 'update_native', release_id: base.releases[0].id, force: false } },
+    response,
+    root + '/jobs',
+  )
+  assert.equal(normal.status, 200)
+  const forcedUpdate = await handler(
+    { method: 'POST', body: { action: 'update_native', release_id: base.releases[0].id, force: true } },
+    response,
+    root + '/jobs',
+  )
+  assert.equal(forcedUpdate.status, 200)
+  const forcedRollback = await handler(
+    { method: 'POST', body: { action: 'rollback', force: true } },
+    response,
+    root + '/jobs',
+  )
+  assert.equal(forcedRollback.status, 200)
+  assert.deepEqual(seen, [
+    ['jobs', { action: 'update_native', release_id: base.releases[0].id }],
+    ['jobs', { action: 'update_native', release_id: base.releases[0].id, force: true }],
+    ['jobs', { action: 'rollback', force: true }],
+  ])
 })
 
 test('a real maintenance socket receives only the fixed operation and returns safe job state', async () => {

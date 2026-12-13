@@ -294,6 +294,47 @@ test('tenant key PATCH drops user_id and group_id', async (t) => {
   assert.equal(store.getById(key.id).user_id, 'u-1')
 })
 
+test('only admins set device_id_trust (relay key), on PATCH and create', async (t) => {
+  const { root, store, key } = await keyFixture(t)
+  const tenantPatch = await makeHandler(root, TENANT, { device_id_trust: 'untrusted' }, { apiKeyStore: store }).call(
+    'PATCH',
+    `/api/panel/api-keys/${key.id}`,
+  )
+  assert.equal(tenantPatch.status, 200, JSON.stringify(tenantPatch.body))
+  assert.equal(store.getById(key.id).device_id_trust, 'trusted')
+  assert.equal(tenantPatch.body.item.device_id_trust, 'trusted')
+  const tenantCreate = await makeHandler(
+    root,
+    TENANT,
+    { name: 'tenant-relay', device_id_trust: 'untrusted' },
+    { apiKeyStore: store },
+  ).call('POST', '/api/panel/api-keys')
+  assert.equal(tenantCreate.status, 201, JSON.stringify(tenantCreate.body))
+  assert.equal(store.getById(tenantCreate.body.item.id).device_id_trust, 'trusted')
+
+  const adminPatch = await makeHandler(root, ADMIN, { device_id_trust: 'untrusted' }, { apiKeyStore: store }).call(
+    'PATCH',
+    `/api/panel/api-keys/${key.id}`,
+  )
+  assert.equal(adminPatch.status, 200, JSON.stringify(adminPatch.body))
+  assert.equal(adminPatch.body.item.device_id_trust, 'untrusted')
+  assert.equal(store.getById(key.id).device_id_trust, 'untrusted')
+  const adminBad = await makeHandler(root, ADMIN, { device_id_trust: 'relay' }, { apiKeyStore: store }).call(
+    'PATCH',
+    `/api/panel/api-keys/${key.id}`,
+  )
+  assert.equal(adminBad.status, 400)
+  assert.equal(adminBad.body.error.code, 'invalid_device_id_trust')
+  const adminCreate = await makeHandler(
+    root,
+    ADMIN,
+    { name: 'admin-relay', device_id_trust: 'untrusted' },
+    { apiKeyStore: store },
+  ).call('POST', '/api/panel/api-keys')
+  assert.equal(adminCreate.status, 201, JSON.stringify(adminCreate.body))
+  assert.equal(adminCreate.body.item.device_id_trust, 'untrusted')
+})
+
 test('tenant key scope only accepts its own slots, on PATCH and create', async (t) => {
   const { root, store, key } = await keyFixture(t)
   const foreign = { group_type: 'anthropic', allowed_vms: ['vm-other'] }

@@ -26,8 +26,8 @@ use gateway_proto::{
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
     ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, FleetSnapshotStore, LogSink,
-    MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, SidebandObservabilitySink,
-    StoreError, UsageLogRow, check_api_key_quota,
+    MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, RpmCheckResult, RpmReservation,
+    SidebandObservabilitySink, StoreError, UsageLogRow, check_api_key_quota,
 };
 use gateway_upstream::{
     AGENT_SESSION_DEFAULT_TIMEOUT_MS, AgentSessionClient, AgentSessionDispatchRequest,
@@ -470,8 +470,10 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     }
 
     // 3b. Restore-in-progress 429 guard (`src/server.mjs:2669` `backupService.isRestoring`)
+    let is_agent_sessions = is_agent_sessions_request(&method, req.uri());
     if state.restoring.load(Ordering::Acquire)
-        && (path.starts_with("/v1/")
+        && (is_agent_sessions
+            || path.starts_with("/v1/")
             || path.starts_with("/v1beta/")
             || path == "/messages"
             || path == "/chat/completions"
@@ -619,7 +621,8 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
 
     // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
     //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
-    if method == Method::POST && (path == "/v1/agent/sessions" || path == "/agent/sessions") {
+    //     Uses WHATWG URL path normalization matching Node so dot-segments cannot bypass Rust.
+    if is_agent_sessions {
         if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
             return handle_agent_sessions_http(&state, req, inflight).await;
         }
@@ -1610,6 +1613,69 @@ pub(crate) async fn authenticate_and_peek_quota(
         .map(|(rec, _)| rec)
 }
 
+pub(crate) async fn rollback_rpm_bounded(
+    dp: &GatewayDataPlane,
+    handover: &Arc<HandoverCoordinator>,
+    key_id: &str,
+    reservation: RpmReservation,
+    deadline: tokio::time::Instant,
+) {
+    let auth_store = Arc::clone(&dp.auth_store);
+    let key_id = key_id.to_owned();
+    let inflight_rb = handover.track_request();
+    let mut rb_task = tokio::spawn(async move {
+        let _inflight = inflight_rb;
+        auth_store
+            .rollback_rpm_reservation(key_id.as_str(), reservation)
+            .await;
+    });
+    let wait_until = std::cmp::min(
+        deadline,
+        tokio::time::Instant::now() + std::time::Duration::from_millis(500),
+    );
+    if tokio::time::Instant::now() < wait_until {
+        let _ = tokio::time::timeout_at(wait_until, &mut rb_task).await;
+    }
+}
+
+struct PendingRpmChargeGuard {
+    handover: Arc<HandoverCoordinator>,
+    auth_store: Arc<dyn AuthStore>,
+    key_id: CompactString,
+    task: Option<tokio::task::JoinHandle<Result<RpmCheckResult, StoreError>>>,
+}
+
+impl PendingRpmChargeGuard {
+    fn disarm(&mut self) {
+        self.task = None;
+    }
+}
+
+impl Drop for PendingRpmChargeGuard {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let inflight = self.handover.track_request();
+        let auth_store = Arc::clone(&self.auth_store);
+        let key_id = self.key_id.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _inflight = inflight;
+                if let Ok(Ok(res)) = task.await {
+                    if let Some(reservation) = res.reservation_for_rollback() {
+                        auth_store
+                            .rollback_rpm_reservation(key_id.as_str(), reservation)
+                            .await;
+                    }
+                }
+            });
+        } else {
+            drop(task);
+        }
+    }
+}
+
 pub(crate) async fn authenticate_and_gate_quota(
     dp: &GatewayDataPlane,
     rate_limiter: Option<&GatewayRateLimiter>,
@@ -1617,34 +1683,127 @@ pub(crate) async fn authenticate_and_gate_quota(
     uri: &Uri,
     proto: WireProtocol,
     consume_rpm: bool,
-) -> Result<(ApiKeyAuthRecord, Option<u64>), Response> {
-    let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
-        return Err(localized_error_response(
-            proto,
-            401,
-            "authentication_error",
-            "Missing API key",
-        ));
-    };
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        consume_rpm,
+        None,
+        None,
+    )
+    .await
+}
 
-    let api_key = match dp.auth_store.authenticate_api_key(&raw_key).await {
-        Ok(Some(rec)) => rec,
-        Ok(None) => {
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authenticate_and_gate_quota_bounded(
+    dp: &GatewayDataPlane,
+    handover: &Arc<HandoverCoordinator>,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+    deadline: tokio::time::Instant,
+    timeout_msg: String,
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        consume_rpm,
+        Some((handover, deadline, timeout_msg)),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authenticate_and_gate_quota_inner(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+    bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
+    pre_verified_api_key: Option<ApiKeyAuthRecord>,
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    if let Some((_, deadline, timeout_msg)) = &bound {
+        if tokio::time::Instant::now() >= *deadline {
+            return Err(localized_error_response(
+                proto,
+                504,
+                "gateway_timeout",
+                timeout_msg.clone(),
+            ));
+        }
+    }
+    let api_key = if let Some(rec) = pre_verified_api_key {
+        rec
+    } else {
+        let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
             return Err(localized_error_response(
                 proto,
                 401,
                 "authentication_error",
-                "Invalid API key",
+                "Missing API key",
             ));
-        }
-        Err(e) => {
-            warn!(error = %e, "AuthStore error on unified dataplane");
-            return Err(localized_error_response(
-                proto,
-                503,
-                "auth_store_unavailable",
-                "Auth store unavailable",
-            ));
+        };
+
+        let auth_res = match &bound {
+            Some((_, deadline, timeout_msg)) => {
+                if tokio::time::Instant::now() >= *deadline {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg.clone(),
+                    ));
+                }
+                match tokio::time::timeout_at(
+                    *deadline,
+                    dp.auth_store.authenticate_api_key(&raw_key),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return Err(localized_error_response(
+                            proto,
+                            504,
+                            "gateway_timeout",
+                            timeout_msg.clone(),
+                        ));
+                    }
+                }
+            }
+            None => dp.auth_store.authenticate_api_key(&raw_key).await,
+        };
+
+        match auth_res {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                return Err(localized_error_response(
+                    proto,
+                    401,
+                    "authentication_error",
+                    "Invalid API key",
+                ));
+            }
+            Err(e) => {
+                warn!(error = %e, "AuthStore error on unified dataplane");
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "auth_store_unavailable",
+                    "Auth store unavailable",
+                ));
+            }
         }
     };
 
@@ -1718,12 +1877,92 @@ pub(crate) async fn authenticate_and_gate_quota(
     }
 
     let rpm_limit = api_key.effective_rpm();
-    let mut rpm_reset_at_ms = None;
+    let mut rpm_reservation = None;
     if rpm_limit > 0 {
         let rpm_check = if consume_rpm {
-            dp.auth_store
-                .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+            if let Some((handover, deadline, timeout_msg)) = bound {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg,
+                    ));
+                }
+                let auth_store = Arc::clone(&dp.auth_store);
+                let key_id = api_key.id.clone();
+                let rpm_task = tokio::spawn(async move {
+                    auth_store
+                        .check_and_incr_rpm(key_id.as_str(), rpm_limit, now_ms)
+                        .await
+                });
+                let mut rpm_guard = PendingRpmChargeGuard {
+                    handover: Arc::clone(handover),
+                    auth_store: Arc::clone(&dp.auth_store),
+                    key_id: api_key.id.clone(),
+                    task: Some(rpm_task),
+                };
+                match tokio::time::timeout_at(
+                    deadline,
+                    rpm_guard.task.as_mut().expect("rpm_task set"),
+                )
                 .await
+                {
+                    Ok(Ok(res)) => {
+                        rpm_guard.disarm();
+                        res
+                    }
+                    Ok(Err(join_err)) => {
+                        rpm_guard.disarm();
+                        warn!(error = %join_err, "AuthStore RPM check task failed");
+                        return Err(localized_error_response(
+                            proto,
+                            503,
+                            "rate_limiter_unavailable",
+                            "Rate limiter unavailable",
+                        ));
+                    }
+                    Err(_) => {
+                        drop(rpm_guard);
+                        return Err(localized_error_response(
+                            proto,
+                            504,
+                            "gateway_timeout",
+                            timeout_msg,
+                        ));
+                    }
+                }
+            } else {
+                dp.auth_store
+                    .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+                    .await
+            }
+        } else if let Some((_, deadline, timeout_msg)) = bound {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(localized_error_response(
+                    proto,
+                    504,
+                    "gateway_timeout",
+                    timeout_msg,
+                ));
+            }
+            match tokio::time::timeout_at(
+                deadline,
+                dp.auth_store
+                    .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg,
+                    ));
+                }
+            }
         } else {
             dp.auth_store
                 .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms)
@@ -1732,7 +1971,7 @@ pub(crate) async fn authenticate_and_gate_quota(
         match rpm_check {
             Ok(res) if res.allowed => {
                 if consume_rpm {
-                    rpm_reset_at_ms = Some(res.reset_at_ms);
+                    rpm_reservation = res.reservation_for_rollback();
                 }
             }
             Ok(res) => {
@@ -1760,7 +1999,7 @@ pub(crate) async fn authenticate_and_gate_quota(
         }
     }
 
-    Ok((api_key, rpm_reset_at_ms))
+    Ok((api_key, rpm_reservation))
 }
 
 pub(crate) async fn acquire_key_and_user_conc_or_429(
@@ -1882,6 +2121,17 @@ async fn handle_unified_http_inner(
         );
     };
 
+    let routing_snap = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
+    let ordinary_deadline_ms =
+        gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false);
+    let diag_deadline_ms =
+        gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, true);
+    let ingress_started_at = std::time::Instant::now();
+    let ingress_started_tokio = tokio::time::Instant::now();
+    let ordinary_deadline =
+        ingress_started_tokio + std::time::Duration::from_millis(ordinary_deadline_ms);
+
     let body_ceiling = if is_explicit_gap {
         state.max_body_bytes.max(100 * 1024 * 1024)
     } else {
@@ -1890,17 +2140,72 @@ async fn handle_unified_http_inner(
     let body_limit = if is_explicit_gap {
         body_ceiling
     } else {
-        crate::config::resolve_inbound_body_limit_bytes(&dp.fleet_store.routing().raw, body_ceiling)
+        crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, body_ceiling)
     };
     let (mut parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
-        Ok(b) => b,
-        Err(e) => {
+
+    // Authenticate pin-header requests before body read so verified master diagnostics requests
+    // preserve the configured diagnostics budget (>55s) across body read and quota/conc gates,
+    // while unauthenticated or non-master pin requests remain strictly capped at 55s.
+    let mut pre_auth_deadline_ms = ordinary_deadline_ms;
+    let mut pre_auth_deadline = ordinary_deadline;
+    let mut pre_verified_api_key: Option<ApiKeyAuthRecord> = None;
+    if diag_deadline_ms > ordinary_deadline_ms
+        && gateway_upstream::extract_pinned_vm_id(&parts.headers).is_some()
+    {
+        if let Some(raw_key) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri)) {
+            match tokio::time::timeout_at(
+                ordinary_deadline,
+                dp.auth_store.authenticate_api_key(&raw_key),
+            )
+            .await
+            {
+                Ok(Ok(Some(rec))) => {
+                    if gateway_upstream::is_panel_diagnostics_request(&rec, &parts.headers) {
+                        pre_auth_deadline_ms = diag_deadline_ms;
+                        pre_auth_deadline = ingress_started_tokio
+                            + std::time::Duration::from_millis(diag_deadline_ms);
+                    }
+                    pre_verified_api_key = Some(rec);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        format!(
+                            "pre-commit deadline ({ordinary_deadline_ms}ms) exceeded during authentication"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let raw_bytes = match tokio::time::timeout_at(
+        pre_auth_deadline,
+        axum::body::to_bytes(body, body_limit),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
             return localized_error_response(
                 proto,
                 413,
                 "payload_too_large",
                 format!("request body error: {e}"),
+            );
+        }
+        Err(_) => {
+            return localized_error_response(
+                proto,
+                504,
+                "gateway_timeout",
+                format!(
+                    "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded while reading request body"
+                ),
             );
         }
     };
@@ -1955,24 +2260,52 @@ async fn handle_unified_http_inner(
             if !enabled.allows_family_or_api(fam, enabled.api) {
                 let mut gemini_key_override = false;
                 if enabled.gemini {
-                    if let Some(raw_tok) =
+                    if let Some(ref rec) = pre_verified_api_key {
+                        gemini_key_override = gateway_upstream::classify_model_family_for_request(
+                            &endpoint_kind,
+                            &model_probe,
+                            rec,
+                            None,
+                            &routing_snap.raw,
+                        )
+                        .is_some_and(|(resolved_fam, _)| {
+                            enabled.allows_family_or_api(resolved_fam, enabled.api)
+                        });
+                    } else if let Some(raw_tok) =
                         extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
                     {
-                        if let Ok(Some(rec)) = dp.auth_store.authenticate_api_key(&raw_tok).await {
-                            let routing_snap = dp.fleet_store.routing();
-                            gemini_key_override =
-                                gateway_upstream::classify_model_family_for_request(
-                                    &endpoint_kind,
-                                    &model_probe,
-                                    &rec,
-                                    None,
-                                    &routing_snap.raw,
-                                )
-                                .is_some_and(
-                                    |(resolved_fam, _)| {
-                                        enabled.allows_family_or_api(resolved_fam, enabled.api)
-                                    },
+                        match tokio::time::timeout_at(
+                            pre_auth_deadline,
+                            dp.auth_store.authenticate_api_key(&raw_tok),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(rec))) => {
+                                gemini_key_override =
+                                    gateway_upstream::classify_model_family_for_request(
+                                        &endpoint_kind,
+                                        &model_probe,
+                                        &rec,
+                                        None,
+                                        &routing_snap.raw,
+                                    )
+                                    .is_some_and(
+                                        |(resolved_fam, _)| {
+                                            enabled.allows_family_or_api(resolved_fam, enabled.api)
+                                        },
+                                    );
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                return localized_error_response(
+                                    proto,
+                                    504,
+                                    "gateway_timeout",
+                                    format!(
+                                        "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded during pre-auth platform check"
+                                    ),
                                 );
+                            }
                         }
                     }
                 }
@@ -1985,19 +2318,38 @@ async fn handle_unified_http_inner(
     }
 
     let consume_rpm = !endpoint_kind.is_count_tokens();
-    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota(
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_inner(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         proto,
         consume_rpm,
+        Some((
+            &state.handover,
+            pre_auth_deadline,
+            format!(
+                "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded during authentication"
+            ),
+        )),
+        pre_verified_api_key,
     )
     .await
     {
-        Ok(res) => res,
+        Ok(v) => v,
         Err(resp) => return resp,
     };
+
+    let panel_diagnostics =
+        gateway_upstream::is_panel_diagnostics_request(&api_key, &parts.headers);
+    let ingress_deadline_ms = gateway_upstream::effective_pre_commit_deadline_ms(
+        eff_cfg.total_retry_deadline_ms,
+        panel_diagnostics,
+    );
+    let req_deadline =
+        ingress_started_tokio + std::time::Duration::from_millis(ingress_deadline_ms);
+    let req_deadline_std =
+        ingress_started_at + std::time::Duration::from_millis(ingress_deadline_ms);
 
     // `req_id` is resolved once at `handle_unified_http` entry (RFC 4122 UUID v4 fallback).
 
@@ -2007,15 +2359,67 @@ async fn handle_unified_http_inner(
     let resolved_device_id = extract_device_id(&parts.headers, None);
 
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
-    let conc_permit = match acquire_key_and_user_conc_or_429(dp, &api_key, proto).await {
-        Ok(permit) => permit,
-        Err(resp) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
-                dp.auth_store
-                    .rollback_rpm(api_key.id.as_str(), reset_ms)
+    let inflight = Arc::new(inflight);
+    let conc_permit = if tokio::time::Instant::now() >= req_deadline {
+        if let Some(reservation) = rpm_reservation {
+            rollback_rpm_bounded(
+                dp,
+                &state.handover,
+                api_key.id.as_str(),
+                reservation,
+                req_deadline,
+            )
+            .await;
+        }
+        return localized_error_response(
+            proto,
+            504,
+            "gateway_timeout",
+            format!(
+                "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
+            ),
+        );
+    } else {
+        match tokio::time::timeout_at(
+            req_deadline,
+            acquire_key_and_user_conc_or_429(dp, &api_key, proto),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(resp)) => {
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reservation,
+                        req_deadline,
+                    )
                     .await;
+                }
+                return resp;
             }
-            return resp;
+            Err(_) => {
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reservation,
+                        req_deadline,
+                    )
+                    .await;
+                }
+                return localized_error_response(
+                    proto,
+                    504,
+                    "gateway_timeout",
+                    format!(
+                        "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
+                    ),
+                );
+            }
         }
     };
 
@@ -2034,16 +2438,34 @@ async fn handle_unified_http_inner(
         enabled_platforms: to_enabled_target_platforms(state.dataplane_platforms),
     };
 
-    match dp.failover.execute_unified(u_ctx).await {
+    let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
+        Arc::clone(&inflight) as Arc<dyn std::any::Any + Send + Sync>;
+    match dp
+        .failover
+        .execute_unified_with_deadline(
+            u_ctx,
+            Some(ingress_started_at),
+            Some(req_deadline_std),
+            Some(inflight_token),
+        )
+        .await
+    {
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
-            if let Some(reset_ms) = rpm_reset_at_ms {
-                dp.auth_store
-                    .rollback_rpm(api_key_id.as_str(), reset_ms)
-                    .await;
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key_id.as_str(),
+                    reservation,
+                    req_deadline,
+                )
+                .await;
             }
+            let inflight_owned =
+                Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await)
+            mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight_owned).await)
         }
         Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
         Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {
@@ -2624,11 +3046,12 @@ async fn handle_agent_sessions_http_inner(
                 parent_pub,
             ))
         });
-    let max_attempts = dp
-        .failover
-        .config()
+    let eff_failover_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let max_attempts = eff_failover_cfg
         .max_account_switches
         .saturating_add(1)
+        .min(eff_failover_cfg.max_total_attempts.max(1))
+        .min(eff_failover_cfg.effective_account_cap())
         .clamp(1, 16);
     let client_ip = extract_client_ip(&parts.headers).map(|s| s.to_string());
     let user_agent = parts
@@ -3012,10 +3435,28 @@ async fn handle_agent_sessions_http_inner(
             max_request_bytes: body_limit,
         };
 
-        match dp.agent_sessions.dispatch(&vm, dispatch_req).await {
+        match dp
+            .agent_sessions
+            .dispatch_classified(&vm, dispatch_req)
+            .await
+        {
             Ok(AgentSessionDispatchResult::Json(non_stream)) => {
                 let fail_status = non_stream.status;
-                let retryable_err = matches!(fail_status, 401 | 402 | 403 | 429 | 500..=599);
+                let err_code_opt = non_stream
+                    .body
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                // Only responses carrying an explicit `x-crag-execution-phase: pre_execution`
+                // kernel header AND a strict pre-execution error envelope on retryable statuses may
+                // fail over across slots (or map 429/529 to 503 `pool_capacity_exhausted`);
+                // generic non-2xx errors without that marker, responses carrying terminal usage,
+                // execution artifacts, non-JSON bodies, `license_*` denials, or 500/502/504 must
+                // never be replayed.
+                let retryable_err = non_stream.pre_execution_rejection
+                    && non_stream.terminal_usage.is_none()
+                    && matches!(fail_status, 401 | 402 | 403 | 429 | 503 | 529);
                 if retryable_err && attempt_idx < max_attempts {
                     let retry_after = non_stream
                         .headers
@@ -3030,13 +3471,7 @@ async fn handle_agent_sessions_http_inner(
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("Agent session upstream error")
                         .to_owned();
-                    let err_code = non_stream
-                        .body
-                        .get("error")
-                        .and_then(|e| e.get("code"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("agent_session_error")
-                        .to_owned();
+                    let err_code = err_code_opt.unwrap_or_else(|| "agent_session_error".to_owned());
                     pending_switch_fail = Some((
                         FailureReport {
                             http_status: fail_status,
@@ -3081,22 +3516,35 @@ async fn handle_agent_sessions_http_inner(
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<u64>().ok())
                         .filter(|&n| n > 0);
-                    let _ = guard.release_failure(
-                        ReleaseOutcome::Error,
-                        FailureReport {
-                            http_status: non_stream.status,
-                            error_class: agent_error_class_for_status(non_stream.status),
-                            error_signature: Some("agent_session_error".to_owned()),
-                            error_message: None,
-                            retry_after_sec: retry_after,
-                            quota_headers: None,
-                            cooldown_scope: None,
-                            exit_id: vm_exit_id.clone(),
-                            ..Default::default()
-                        },
-                        Some(ttft_ms),
-                    );
-                    if matches!(non_stream.status, 429 | 529) {
+                    if let Some(lic_code) =
+                        gateway_upstream::extract_crag_license_code(&non_stream.body)
+                    {
+                        let _ = guard.release_aborted(Some(lic_code.to_string()));
+                    } else {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: non_stream.status,
+                                error_class: agent_error_class_for_status(non_stream.status),
+                                error_signature: Some(
+                                    err_code_opt
+                                        .clone()
+                                        .unwrap_or_else(|| "agent_session_error".to_owned()),
+                                ),
+                                error_message: None,
+                                retry_after_sec: retry_after,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                exit_id: vm_exit_id.clone(),
+                                ..Default::default()
+                            },
+                            Some(ttft_ms),
+                        );
+                    }
+                    if non_stream.pre_execution_rejection
+                        && non_stream.terminal_usage.is_none()
+                        && matches!(non_stream.status, 429 | 529)
+                    {
                         billing_ctx
                             .record_outcome(
                                 503,
@@ -3203,10 +3651,9 @@ async fn handle_agent_sessions_http_inner(
                     message,
                 }) = &first_event
                 {
-                    if matches!(*err_status, 401 | 402 | 403 | 429 | 500..=599)
-                        && attempt_idx < max_attempts
-                    {
-                        pending_switch_fail = Some((
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
                             FailureReport {
                                 http_status: *err_status,
                                 error_class: agent_error_class_for_status(*err_status),
@@ -3219,37 +3666,9 @@ async fn handle_agent_sessions_http_inner(
                                 ..Default::default()
                             },
                             None,
-                            code.clone(),
-                            message.clone(),
-                        ));
-                        record_failed_agent_node(
-                            &sel_node_key,
-                            *err_status,
-                            queue_recovered,
-                            &node_attempt_counts,
-                            &mut hard_exclude_nodes,
-                            &mut transient_tried_nodes,
                         );
-                        continue;
                     }
                     if matches!(*err_status, 429 | 529) {
-                        if let Some(guard) = active_lease.take() {
-                            let _ = guard.release_failure(
-                                ReleaseOutcome::Error,
-                                FailureReport {
-                                    http_status: *err_status,
-                                    error_class: agent_error_class_for_status(*err_status),
-                                    error_signature: Some(code.to_string()),
-                                    error_message: Some(message.clone()),
-                                    retry_after_sec: None,
-                                    quota_headers: None,
-                                    cooldown_scope: None,
-                                    exit_id: vm_exit_id.clone(),
-                                    ..Default::default()
-                                },
-                                None,
-                            );
-                        }
                         billing_ctx
                             .record_outcome(
                                 503,
@@ -3261,6 +3680,32 @@ async fn handle_agent_sessions_http_inner(
                             .await;
                         return agent_capacity_503(None);
                     }
+                    let canonical = CanonicalStreamError {
+                        code: code.clone(),
+                        message: message.clone(),
+                        status: *err_status,
+                        retryable: matches!(*err_status, 408 | 429 | 500..=599),
+                        is_context_length_exceeded: false,
+                    };
+                    let rendered = write_error_as(proto, &canonical);
+                    let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                        DebugResponseCapture::from_bytes(
+                            rendered.status.as_u16(),
+                            &rendered.headers,
+                            &rendered.body,
+                            billing_ctx.log_cfg.max_debug_body_chars,
+                        )
+                    });
+                    billing_ctx
+                        .record_outcome(
+                            *err_status,
+                            None,
+                            Some(code.as_str()),
+                            Some(message.as_str()),
+                            resp_cap,
+                        )
+                        .await;
+                    return rendered_to_axum_response(rendered);
                 }
                 if matches!(status, 429 | 529) {
                     let retry_after = stream_resp
@@ -3500,58 +3945,9 @@ async fn handle_agent_sessions_http_inner(
                     .body(Body::from_stream(body_stream))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
-            Err(GatewayError::Blocked {
-                http_status,
-                code,
-                message,
-            }) => {
-                if let Some(guard) = active_lease.take() {
-                    let _ = guard.release_failure(
-                        ReleaseOutcome::Error,
-                        FailureReport {
-                            http_status,
-                            error_class: ErrorClass::Client4xx,
-                            error_signature: Some(code.to_string()),
-                            error_message: Some(message.clone()),
-                            retry_after_sec: None,
-                            quota_headers: None,
-                            cooldown_scope: None,
-                            exit_id: vm_exit_id.clone(),
-                            ..Default::default()
-                        },
-                        None,
-                    );
-                }
-                let canonical = CanonicalStreamError {
-                    code: code.clone(),
-                    message: message.clone(),
-                    status: http_status,
-                    retryable: false,
-                    is_context_length_exceeded: false,
-                };
-                let rendered = write_error_as(proto, &canonical);
-                let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
-                    DebugResponseCapture::from_bytes(
-                        rendered.status.as_u16(),
-                        &rendered.headers,
-                        &rendered.body,
-                        billing_ctx.log_cfg.max_debug_body_chars,
-                    )
-                });
-                billing_ctx
-                    .record_outcome(
-                        http_status,
-                        None,
-                        Some(code.as_str()),
-                        Some(message.as_str()),
-                        resp_cap,
-                    )
-                    .await;
-                return rendered_to_axum_response(rendered);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if attempt_idx < max_attempts {
+            Err(dispatch_err) => {
+                if dispatch_err.pre_send_slot_failure && attempt_idx < max_attempts {
+                    let msg = dispatch_err.error.to_string();
                     pending_switch_fail = Some((
                         FailureReport {
                             http_status: 502,
@@ -3578,50 +3974,120 @@ async fn handle_agent_sessions_http_inner(
                     );
                     continue;
                 }
-                if let Some(guard) = active_lease.take() {
-                    let _ = guard.release_failure(
-                        ReleaseOutcome::Error,
-                        FailureReport {
-                            http_status: 502,
-                            error_class: ErrorClass::Transport,
-                            error_signature: Some("agent_session_dispatch_failed".to_owned()),
-                            error_message: Some(msg.clone()),
-                            retry_after_sec: None,
-                            quota_headers: None,
-                            cooldown_scope: None,
-                            exit_id: vm_exit_id,
-                            ..Default::default()
-                        },
-                        None,
-                    );
+                match dispatch_err.error {
+                    GatewayError::Blocked {
+                        http_status,
+                        code,
+                        message,
+                    } => {
+                        let is_non_slot_blocked = code.starts_with("license_")
+                            || code == "body_too_large"
+                            || http_status < 500;
+                        if let Some(guard) = active_lease.take() {
+                            if is_non_slot_blocked {
+                                // Local validation (e.g. 413 body_too_large) and license/client 4xx
+                                // must never penalize or cool down slot health.
+                                let _ = guard.release_aborted(Some(code.to_string()));
+                            } else {
+                                let blocked_error_class = if http_status == 504 {
+                                    ErrorClass::Timeout
+                                } else {
+                                    ErrorClass::Server5xx
+                                };
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status,
+                                        error_class: blocked_error_class,
+                                        error_signature: Some(code.to_string()),
+                                        error_message: Some(message.clone()),
+                                        retry_after_sec: None,
+                                        quota_headers: None,
+                                        cooldown_scope: None,
+                                        exit_id: vm_exit_id.clone(),
+                                        ..Default::default()
+                                    },
+                                    None,
+                                );
+                            }
+                        }
+                        let canonical = CanonicalStreamError {
+                            code: code.clone(),
+                            message: message.clone(),
+                            status: http_status,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        let rendered = write_error_as(proto, &canonical);
+                        let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                            DebugResponseCapture::from_bytes(
+                                rendered.status.as_u16(),
+                                &rendered.headers,
+                                &rendered.body,
+                                billing_ctx.log_cfg.max_debug_body_chars,
+                            )
+                        });
+                        billing_ctx
+                            .record_outcome(
+                                http_status,
+                                None,
+                                Some(code.as_str()),
+                                Some(message.as_str()),
+                                resp_cap,
+                            )
+                            .await;
+                        return rendered_to_axum_response(rendered);
+                    }
+                    e => {
+                        let msg = e.to_string();
+                        if let Some(guard) = active_lease.take() {
+                            let _ = guard.release_failure(
+                                ReleaseOutcome::Error,
+                                FailureReport {
+                                    http_status: 502,
+                                    error_class: ErrorClass::Transport,
+                                    error_signature: Some(
+                                        "agent_session_dispatch_failed".to_owned(),
+                                    ),
+                                    error_message: Some(msg.clone()),
+                                    retry_after_sec: None,
+                                    quota_headers: None,
+                                    cooldown_scope: None,
+                                    exit_id: vm_exit_id,
+                                    ..Default::default()
+                                },
+                                None,
+                            );
+                        }
+                        let canonical = CanonicalStreamError {
+                            code: CompactString::const_new("upstream_error"),
+                            message: msg.clone(),
+                            status: 502,
+                            retryable: true,
+                            is_context_length_exceeded: false,
+                        };
+                        let rendered = write_error_as(proto, &canonical);
+                        let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                            DebugResponseCapture::from_bytes(
+                                rendered.status.as_u16(),
+                                &rendered.headers,
+                                &rendered.body,
+                                billing_ctx.log_cfg.max_debug_body_chars,
+                            )
+                        });
+                        billing_ctx
+                            .record_outcome(
+                                502,
+                                None,
+                                Some("upstream_error"),
+                                Some(msg.as_str()),
+                                resp_cap,
+                            )
+                            .await;
+                        warn!(error = %msg, "agent session dispatch error");
+                        return rendered_to_axum_response(rendered);
+                    }
                 }
-                let canonical = CanonicalStreamError {
-                    code: CompactString::const_new("upstream_error"),
-                    message: msg.clone(),
-                    status: 502,
-                    retryable: true,
-                    is_context_length_exceeded: false,
-                };
-                let rendered = write_error_as(proto, &canonical);
-                let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
-                    DebugResponseCapture::from_bytes(
-                        rendered.status.as_u16(),
-                        &rendered.headers,
-                        &rendered.body,
-                        billing_ctx.log_cfg.max_debug_body_chars,
-                    )
-                });
-                billing_ctx
-                    .record_outcome(
-                        502,
-                        None,
-                        Some("upstream_error"),
-                        Some(msg.as_str()),
-                        resp_cap,
-                    )
-                    .await;
-                warn!(error = %msg, "agent session dispatch error");
-                return rendered_to_axum_response(rendered);
             }
         }
     }
@@ -4404,5 +4870,65 @@ fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: boo
     }
     if !preserve_upgrade {
         headers.remove(header::UPGRADE);
+    }
+}
+
+pub(crate) fn is_agent_sessions_request(method: &Method, uri: &http::Uri) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let raw_target = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    let normalized_path = reqwest::Url::parse("http://127.0.0.1")
+        .ok()
+        .and_then(|base| base.join(raw_target).ok())
+        .map(|u| u.path().to_owned());
+    matches!(
+        normalized_path.as_deref().unwrap_or_else(|| uri.path()),
+        "/v1/agent/sessions" | "/agent/sessions"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_agent_sessions_request_normalizes_dot_segments_and_rejects_non_canonical_shapes() {
+        for raw in [
+            "/v1/agent/sessions",
+            "/agent/sessions",
+            "/v1/agent/sessions?foo=bar",
+            "/v1/./agent/sessions",
+            "/v1/foo/../agent/sessions",
+            "/%2e/agent/sessions",
+            "/a/%2e%2e/agent/sessions",
+            "/%2e/v1/./foo/../agent/sessions?x=1",
+        ] {
+            let uri: http::Uri = raw.parse().unwrap();
+            assert!(
+                is_agent_sessions_request(&Method::POST, &uri),
+                "expected {raw} to match Agent Sessions"
+            );
+            assert!(
+                !is_agent_sessions_request(&Method::GET, &uri),
+                "expected GET {raw} not to match"
+            );
+        }
+        for raw in [
+            "/v1/agent/sessions/",
+            "/agent/sessions/",
+            "/v1/Agent/Sessions",
+            "/v1/agent/sessions/extra",
+            "/v1/messages",
+        ] {
+            let uri: http::Uri = raw.parse().unwrap();
+            assert!(
+                !is_agent_sessions_request(&Method::POST, &uri),
+                "expected {raw} NOT to match Agent Sessions"
+            );
+        }
     }
 }

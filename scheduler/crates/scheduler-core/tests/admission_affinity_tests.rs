@@ -7944,3 +7944,802 @@ async fn quality_ewma_is_leader_only_memory_and_resets_on_role_change() {
     assert_eq!(eng.set_role(Role::Leader), Role::Leader);
     assert_eq!(eng.node_quality("claude_vm:r1").unwrap().samples, 1);
 }
+
+#[tokio::test]
+async fn joint_pool_queue_delivers_fallback_slot_when_origin_ticket_closes() {
+    let mut origin = escape_pool("p_origin", &[("claude_vm:n1", "n1")]);
+    origin.queue_max = 4;
+    origin.queue_wait_ms = 2_000;
+    origin.fallback_pool_id = Some(CompactString::const_new("p_fb"));
+
+    let mut fb = escape_pool("p_fb", &[("claude_vm:n2", "n2")]);
+    fb.queue_max = 4;
+    fb.queue_wait_ms = 2_000;
+
+    let eng = Arc::new(boot_escape_engine(
+        vec![origin, fb],
+        vec![
+            node_cfg(
+                "claude_vm:n1",
+                NodeType::ClaudeVm,
+                "n1",
+                Provider::Anthropic,
+                8,
+                1,
+                1,
+            ),
+            node_cfg(
+                "claude_vm:n2",
+                NodeType::ClaudeVm,
+                "n2",
+                Provider::Anthropic,
+                8,
+                1,
+                1,
+            ),
+        ],
+    ));
+
+    // Saturate both origin and fallback single-slot nodes.
+    let h1 = eng
+        .acquire(base_req(
+            "hold-origin",
+            "p_origin",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-hold-1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(h1.selected_node.node_key, "claude_vm:n1");
+
+    let h2 = eng
+        .acquire(base_req(
+            "hold-fb",
+            "p_fb",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-hold-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(h2.selected_node.node_key, "claude_vm:n2");
+
+    // Joint wait enters both `p_origin` (idx 0) and `p_fb` (idx 1).
+    let mut wait_req = base_req(
+        "joint-waiter",
+        "p_origin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-wait",
+        None,
+    );
+    wait_req
+        .api_key_scope
+        .allowed_pool_ids
+        .push(CompactString::const_new("p_fb"));
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move { eng.acquire(wait_req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!waiter.is_finished());
+
+    // On current_thread runtime, releasing fallback sends a slot on branch 1 and sets
+    // `claimed = true`; immediately releasing origin causes `pop_next_matching` to prune
+    // the claimed ticket and close branch 0 BEFORE the waiter task polls `select!`.
+    release_ok(&eng, &h2.lease_id);
+    release_ok(&eng, &h1.lease_id);
+
+    let acq = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("joint waiter must not stall")
+        .unwrap()
+        .expect("branch 0 closing must not drop branch 1's delivered slot");
+    assert_eq!(acq.selected_node.node_key, "claude_vm:n2");
+    release_ok(&eng, &acq.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_escape_keeps_l1_without_downgrade_when_peer_races_full() {
+    let mut pool = escape_pool(
+        "p_escape_race",
+        &[
+            ("claude_vm:vm1", "vm1"),
+            ("claude_vm:vm2", "vm2"),
+            ("claude_vm:vm_low", "vm_low"),
+        ],
+    );
+    pool.slot_switch_enqueue_buffer_ms = 80;
+    let eng = Arc::new(boot_escape_engine(
+        vec![pool],
+        vec![
+            escape_node("claude_vm:vm1", "vm1", 8),
+            node_cfg(
+                "claude_vm:vm2",
+                NodeType::ClaudeVm,
+                "vm2",
+                Provider::Anthropic,
+                8,
+                1,
+                1,
+            ),
+            escape_node("claude_vm:vm_low", "vm_low", 4),
+        ],
+    ));
+
+    pin_session_with_ttft(
+        &eng,
+        "p_escape_race",
+        "claude_vm:vm1",
+        "s1",
+        Some("m1"),
+        Some(40_000),
+    )
+    .await;
+
+    // Next turn sees vm1 TTFT EWMA > 15s and enters the 80ms escape buffer.
+    let escaping = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move {
+            eng.acquire(base_req(
+                "s1-race",
+                "p_escape_race",
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                "s1",
+                Some("m1"),
+            ))
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // While `escaping` is in the buffer, another session claims vm2's only slot.
+    let mut hog_req = base_req(
+        "hog-vm2",
+        "p_escape_race",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-hog",
+        None,
+    );
+    hog_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    let hog = eng.acquire(hog_req).await.unwrap();
+    assert_eq!(hog.selected_node.node_key, "claude_vm:vm2");
+
+    // Now no same/higher-tier peer is free: must NOT unbind L1 or downgrade to vm_low;
+    // must keep L1 on vm1.
+    let kept = tokio::time::timeout(Duration::from_secs(2), escaping)
+        .await
+        .expect("escaping turn finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(kept.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(kept.explain.sticky_escape.is_none());
+    assert!(kept.explain.slot_switch.is_none());
+
+    let l1 = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        ..Default::default()
+    });
+    assert_eq!(l1.bindings.len(), 1);
+    assert_eq!(l1.bindings[0].node_key, "claude_vm:vm1");
+
+    release_ok(&eng, &kept.lease_id);
+    release_ok(&eng, &hog.lease_id);
+
+    // Once vm2 is free again, the next turn cleanly escapes to vm2 and drops L1 before commit.
+    let switched = eng
+        .acquire(base_req(
+            "s1-escape-ok",
+            "p_escape_race",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(switched.selected_node.node_key, "claude_vm:vm2");
+    assert!(switched.explain.sticky_escape.is_some());
+    assert_eq!(
+        switched.explain.slot_switch.as_ref().map(|s| s.cause),
+        Some(SlotSwitchCause::StickyEscape)
+    );
+    release_ok(&eng, &switched.lease_id);
+}
+
+#[tokio::test]
+async fn jev_downgrade_ewma_escape_preserves_machine_home_and_never_pollutes_l2() {
+    let mut origin_pool = escape_pool("p_origin", &[("claude_vm:vm_main", "vm_main")]);
+    origin_pool.machine_sticky_enabled = true;
+    let mut down_pool = escape_pool(
+        "p_jev_down",
+        &[("claude_vm:dn1", "dn1"), ("claude_vm:dn2", "dn2")],
+    );
+    down_pool.pool_role = PoolRole::Downgrade;
+    down_pool.machine_sticky_enabled = true;
+    down_pool.session_sticky_enabled = true;
+
+    let eng = boot_escape_engine(
+        vec![origin_pool, down_pool],
+        vec![
+            escape_node("claude_vm:vm_main", "vm_main", 10),
+            escape_node("claude_vm:dn1", "dn1", 10),
+            escape_node("claude_vm:dn2", "dn2", 10),
+        ],
+    );
+
+    // Turn 1: JEV downgrade pins L1 in `p_jev_down` to `dn1`, degrades `dn1` EWMA TTFT > 15s,
+    // and must NOT write an L2 machine_stick.
+    let mut t1_req = base_req(
+        "jev-esc-t1",
+        "p_origin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-jev-esc",
+        Some("m-jev"),
+    );
+    t1_req.jev_downgrade_pool_id = Some(CompactString::const_new("p_jev_down"));
+    t1_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:dn1")];
+    let t1 = eng.acquire(t1_req).await.unwrap();
+    assert_eq!(t1.resolved_pool_id, "p_jev_down");
+    assert_eq!(t1.selected_node.node_key, "claude_vm:dn1");
+    assert!(t1.preserve_machine_home);
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    release_ok_with_ttft(&eng, &t1.lease_id, 40_000);
+
+    let m_before = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m-jev")),
+        ..Default::default()
+    });
+    assert_eq!(m_before.total, 0);
+
+    // Turn 2: Same downgraded session escapes from `dn1` to peer `dn2`.
+    // Must preserve `preserve_machine_home` & `stood_in` and still NEVER pollute `machine_sticks`.
+    let mut t2_req = base_req(
+        "jev-esc-t2",
+        "p_origin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-jev-esc",
+        Some("m-jev"),
+    );
+    t2_req.jev_downgrade_pool_id = Some(CompactString::const_new("p_jev_down"));
+    let t2 = eng.acquire(t2_req).await.unwrap();
+    assert_eq!(t2.resolved_pool_id, "p_jev_down");
+    assert_eq!(t2.selected_node.node_key, "claude_vm:dn2");
+    assert!(t2.explain.sticky_escape.is_some());
+    assert!(
+        t2.preserve_machine_home,
+        "JEV downgrade EWMA escape must keep preserve_machine_home=true"
+    );
+    assert!(
+        t2.stood_in,
+        "JEV downgrade EWMA escape must keep stood_in=true"
+    );
+
+    eng.commit(CommitRequest {
+        lease_id: t2.lease_id.clone(),
+    });
+    release_ok(&eng, &t2.lease_id);
+
+    let l1_after = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        pool_id: Some(CompactString::const_new("p_jev_down")),
+        session_id: Some(CompactString::const_new("s-jev-esc")),
+        ..Default::default()
+    });
+    assert_eq!(l1_after.bindings.len(), 1);
+    assert_eq!(l1_after.bindings[0].node_key, "claude_vm:dn2");
+
+    let m_after = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m-jev")),
+        ..Default::default()
+    });
+    assert_eq!(
+        m_after.total, 0,
+        "JEV downgrade EWMA escape + commit must NEVER pollute L2 machine_sticks"
+    );
+}
+
+#[tokio::test]
+async fn sticky_escape_reserves_probe_budget_slot_for_home_fallback() {
+    let mut member_specs: Vec<(String, String)> =
+        vec![("claude_vm:vm_home".to_owned(), "vm_home".to_owned())];
+    let mut nodes = vec![escape_node("claude_vm:vm_home", "vm_home", 8)];
+    for i in 0..64 {
+        let key = format!("claude_vm:vm_p{i:02}");
+        let id = format!("vm_p{i:02}");
+        let mut peer = escape_node(&key, &id, 8);
+        peer.capacity.max_subagents_per_session = Some(0);
+        nodes.push(peer);
+        member_specs.push((key, id));
+    }
+    let refs: Vec<(&str, &str)> = member_specs
+        .iter()
+        .map(|(k, id)| (k.as_str(), id.as_str()))
+        .collect();
+    let mut pool = escape_pool("p_r7_r8", &refs);
+    pool.slot_switch_enqueue_buffer_ms = 1;
+    let eng = boot_escape_engine(vec![pool], nodes);
+
+    pin_session_with_ttft(
+        &eng,
+        "p_r7_r8",
+        "claude_vm:vm_home",
+        "s-r7-r8",
+        None,
+        Some(40_000),
+    )
+    .await;
+
+    let mut turn2 = base_req(
+        "s-r7-r8-t2",
+        "p_r7_r8",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-r7-r8",
+        None,
+    );
+    turn2.parent_session_id = Some(CompactString::const_new("parent-r7-r8"));
+    turn2.no_queue = true;
+
+    let resp = eng
+        .acquire(turn2)
+        .await
+        .expect("healthy L1 home must still have 1 reserved probe slot for fallback");
+    assert_eq!(resp.selected_node.node_key, "claude_vm:vm_home");
+    assert_eq!(resp.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(resp.explain.sticky_escape.is_none());
+    assert!(resp.explain.probe_budget_used <= 64);
+    assert_eq!(resp.explain.probe_budget_used, 64);
+
+    let l1 = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        pool_id: Some(CompactString::const_new("p_r7_r8")),
+        session_id: Some(CompactString::const_new("s-r7-r8")),
+        ..Default::default()
+    });
+    assert_eq!(l1.bindings.len(), 1);
+    assert_eq!(l1.bindings[0].node_key, "claude_vm:vm_home");
+    release_ok(&eng, &resp.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_escape_respects_deadline_short_buffer_and_zero_budget() {
+    let mut pool = escape_pool(
+        "p_esc_dl",
+        &[
+            ("claude_vm:vm_home", "vm_home"),
+            ("claude_vm:vm_peer", "vm_peer"),
+        ],
+    );
+    pool.slot_switch_enqueue_buffer_ms = 250;
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![
+            escape_node("claude_vm:vm_home", "vm_home", 10),
+            node_cfg(
+                "claude_vm:vm_peer",
+                NodeType::ClaudeVm,
+                "vm_peer",
+                Provider::Anthropic,
+                10,
+                1,
+                1,
+            ),
+        ],
+    );
+
+    // Pin session to `vm_home` with slow TTFT EWMA so StickyEscape triggers when peers are healthy.
+    pin_session_with_ttft(
+        &eng,
+        "p_esc_dl",
+        "claude_vm:vm_home",
+        "s_short_esc",
+        None,
+        Some(40_000),
+    )
+    .await;
+
+    // Subcase A1: remaining deadline (30ms) < slot_switch_enqueue_buffer_ms (250ms), peer available ->
+    // skips 250ms switch buffer immediately (~0ms) and reserves home slot cleanly within deadline.
+    let short_req_a = base_req(
+        "esc-short-a",
+        "p_esc_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_short_esc",
+        None,
+    );
+    let t_a1 = std::time::Instant::now();
+    let resp_a1 = eng
+        .acquire_with_deadline(
+            short_req_a,
+            Some(tokio::time::Instant::now() + Duration::from_millis(30)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a1.selected_node.node_key, "claude_vm:vm_home");
+    assert!(resp_a1.explain.sticky_escape.is_none());
+    assert!(
+        t_a1.elapsed() < Duration::from_millis(120),
+        "short-budget StickyEscape slept through enqueue buffer: {:?}",
+        t_a1.elapsed()
+    );
+    release_ok(&eng, &resp_a1.lease_id);
+
+    // Subcase A2: fill `vm_peer` (concurrency=1) so peer is full, then repeat with 30ms remaining ->
+    // still returns `vm_home` without sleeping through the 250ms switch buffer.
+    let mut peer_hold_req = base_req(
+        "esc-peer-hold",
+        "p_esc_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_other_peer",
+        None,
+    );
+    peer_hold_req.exclude_nodes = vec![CompactString::const_new("claude_vm:vm_home")];
+    let peer_hold = eng.acquire(peer_hold_req).await.unwrap();
+    assert_eq!(peer_hold.selected_node.node_key, "claude_vm:vm_peer");
+
+    let short_req_b = base_req(
+        "esc-short-b",
+        "p_esc_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_short_esc",
+        None,
+    );
+    let t_a2 = std::time::Instant::now();
+    let resp_a2 = eng
+        .acquire_with_deadline(
+            short_req_b,
+            Some(tokio::time::Instant::now() + Duration::from_millis(30)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a2.selected_node.node_key, "claude_vm:vm_home");
+    assert!(resp_a2.explain.sticky_escape.is_none());
+    assert!(
+        t_a2.elapsed() < Duration::from_millis(120),
+        "short-budget StickyEscape with busy peer exceeded deadline: {:?}",
+        t_a2.elapsed()
+    );
+    release_ok(&eng, &resp_a2.lease_id);
+    release_ok(&eng, &peer_hold.lease_id);
+
+    // Subcase B: zero remaining budget (`deadline = now`) never reserves either peer or home slot.
+    let zero_req = base_req(
+        "esc-zero",
+        "p_esc_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_short_esc",
+        None,
+    );
+    let t_b = std::time::Instant::now();
+    let err_b = eng
+        .acquire_with_deadline(zero_req, Some(tokio::time::Instant::now()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_b, ScheduleError::PoolExhausted { .. }),
+        "expected PoolExhausted for 0ms remaining budget, got {err_b:?}"
+    );
+    assert!(
+        t_b.elapsed() < Duration::from_millis(80),
+        "zero-budget StickyEscape stalled: {:?}",
+        t_b.elapsed()
+    );
+    assert_eq!(eng.health().active_leases, 0);
+}
+
+#[tokio::test]
+async fn joint_queue_expired_explicit_deadline_rejects_cooldown_wakeup_handoff_and_releases_reservation()
+ {
+    let clock = Arc::new(scheduler_core::ManualClock::new(100_000));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_q_exp_dl"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_q_exp_dl"),
+                queue_max: 8,
+                queue_wait_ms: 5_000,
+                recovery_wait_ms: 5_000,
+                members: vec![member_cfg(
+                    "api_endpoint:ep1",
+                    NodeType::ApiEndpoint,
+                    "ep1",
+                    1,
+                )],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg(
+                "api_endpoint:ep1",
+                NodeType::ApiEndpoint,
+                "ep1",
+                Provider::Anthropic,
+                10,
+                2,
+                4,
+            )],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let seed = eng
+        .acquire(base_req(
+            "seed",
+            "pool_q_exp_dl",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-seed",
+            None,
+        ))
+        .await
+        .unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: seed.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: Some("rate_limit_error".to_owned()),
+        retry_after_sec: Some(1),
+        ..Default::default()
+    });
+
+    let clock_adv = Arc::clone(&clock);
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move {
+            eng.acquire_with_deadline(
+                base_req(
+                    "req_expired_dl",
+                    "pool_q_exp_dl",
+                    "claude-sonnet-4",
+                    ModelFamily::Claude,
+                    "s-wait",
+                    None,
+                ),
+                Some(tokio::time::Instant::now() + Duration::from_millis(60)),
+            )
+            .await
+        }
+    });
+
+    // Wait until the waiter is queued, then advance ManualClock past the 1s cooldown
+    // WITHOUT triggering cooldown_wakeups.notify. When the explicit 60ms deadline expires,
+    // wait_joint_pool_queues must reject any wakeup handoff and leave zero active leases.
+    for _ in 0..40 {
+        if eng.pool_queue_depth("pool_q_exp_dl") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(eng.pool_queue_depth("pool_q_exp_dl"), 1);
+    clock_adv.advance_ms(2_000);
+
+    let err = waiter.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, ScheduleError::PoolExhausted { .. }),
+        "expired explicit deadline must reject cooldown wakeup handoff, got {err:?}"
+    );
+    assert_eq!(eng.pool_queue_depth("pool_q_exp_dl"), 0);
+    assert_eq!(eng.health().active_leases, 0);
+
+    let follow = eng
+        .acquire(base_req(
+            "req_after_expired_dl",
+            "pool_q_exp_dl",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-after",
+            None,
+        ))
+        .await
+        .expect("no slot leak after expired deadline rejection");
+    release_ok(&eng, &follow.lease_id);
+}
+
+#[tokio::test]
+async fn acquire_and_switch_respect_caller_max_wait_ms() {
+    let mut pool = escape_pool("p_dl", &[("claude_vm:n1", "n1")]);
+    pool.queue_max = 4;
+    pool.queue_wait_ms = 5_000;
+    pool.slot_switch_enqueue_buffer_ms = 200;
+
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![node_cfg(
+            "claude_vm:n1",
+            NodeType::ClaudeVm,
+            "n1",
+            Provider::Anthropic,
+            8,
+            1,
+            1,
+        )],
+    );
+
+    // Hold the single slot so a queued acquire would wait 5s without `max_wait_ms`.
+    let hold = eng
+        .acquire(base_req(
+            "hold-dl",
+            "p_dl",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-hold",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let mut bounded = base_req(
+        "bounded-acq",
+        "p_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-wait",
+        None,
+    );
+    bounded.max_wait_ms = Some(35);
+    let t0 = std::time::Instant::now();
+    let err = eng.acquire(bounded).await.unwrap_err();
+    assert!(matches!(err, ScheduleError::PoolExhausted { .. }));
+    assert!(
+        t0.elapsed() < Duration::from_millis(300),
+        "queue wait exceeded caller max_wait_ms: {:?}",
+        t0.elapsed()
+    );
+
+    // A switch whose remaining caller budget is below the 200ms enqueue buffer fails
+    // immediately instead of sleeping past the caller deadline.
+    let mut next = base_req(
+        "bounded-sw",
+        "p_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-hold",
+        None,
+    );
+    next.attempt_no = 2;
+    next.max_wait_ms = Some(20);
+    let t1 = std::time::Instant::now();
+    let sw_err = eng
+        .switch(SwitchRequest {
+            release_lease_id: hold.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 502,
+                error_class: ErrorClass::Server5xx,
+                ..Default::default()
+            },
+            next_attempt: next,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(sw_err, ScheduleError::PoolExhausted { .. }));
+    assert!(
+        t1.elapsed() < Duration::from_millis(120),
+        "switch enqueue buffer slept past caller max_wait_ms: {:?}",
+        t1.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn session_gate_zero_max_wait_fails_fast_without_default_60s_fallback() {
+    let mut pool = escape_pool("p_gate_zero", &[("claude_vm:n1", "n1")]);
+    pool.session_queue_timeout_ms = 5_000;
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![node_cfg(
+            "claude_vm:n1",
+            NodeType::ClaudeVm,
+            "n1",
+            Provider::Anthropic,
+            8,
+            4,
+            4,
+        )],
+    );
+
+    // Hold SessionGate for session `s_zero`.
+    let hold = eng
+        .acquire(base_req(
+            "hold-gate-zero",
+            "p_gate_zero",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_zero",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // Same-session request with `max_wait_ms: Some(0)` MUST fail fast rather than treating `0` as 60s.
+    let mut zero_req = base_req(
+        "zero-gate-req",
+        "p_gate_zero",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_zero",
+        None,
+    );
+    zero_req.max_wait_ms = Some(0);
+    let t0 = std::time::Instant::now();
+    let err = eng.acquire(zero_req).await.unwrap_err();
+    assert!(
+        matches!(err, ScheduleError::SessionQueueTimeout),
+        "expected SessionQueueTimeout, got {err:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "SessionGate with 0ms max_wait fell back to long wait: {:?}",
+        t0.elapsed()
+    );
+
+    release_ok(&eng, &hold.lease_id);
+}
+
+#[tokio::test]
+async fn ensure_fresh_snapshot_respects_request_max_wait_ms() {
+    let pool = escape_pool("p_cfg_dl", &[("claude_vm:n1", "n1")]);
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![node_cfg(
+            "claude_vm:n1",
+            NodeType::ClaudeVm,
+            "n1",
+            Provider::Anthropic,
+            8,
+            4,
+            4,
+        )],
+    );
+
+    let mut req = base_req(
+        "cfg-barrier-dl",
+        "p_cfg_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-cfg-dl",
+        None,
+    );
+    req.min_config_version = 99;
+    req.max_wait_ms = Some(30);
+    let t0 = std::time::Instant::now();
+    let err = eng.acquire(req).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScheduleError::ConfigVersionTimeout {
+                requested: 99,
+                current: 1
+            }
+        ),
+        "expected ConfigVersionTimeout, got {err:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "config barrier slept past caller max_wait_ms: {:?}",
+        t0.elapsed()
+    );
+}

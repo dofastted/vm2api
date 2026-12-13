@@ -112,6 +112,16 @@ impl SelectionProbeBudget {
         true
     }
 
+    /// `true` when `node_key` may be probed while still keeping at least one slot
+    /// in the R8 budget reserved for `fallback` if `fallback` has not yet been probed.
+    fn can_probe_preserving_fallback(&self, node_key: &NodeKey, fallback: &NodeKey) -> bool {
+        if self.probed.contains(node_key) {
+            return true;
+        }
+        let reserve = usize::from(!self.probed.contains(fallback));
+        self.probed.len().saturating_add(reserve) < SELECTION_PROBE_LIMIT
+    }
+
     fn used(&self) -> usize {
         self.probed.len()
     }
@@ -2253,6 +2263,7 @@ impl SchedulerEngine {
     async fn ensure_fresh_snapshot(
         &self,
         min_config_version: u64,
+        req_deadline: Option<tokio::time::Instant>,
     ) -> Result<Arc<IndexedSnapshot>, ScheduleError> {
         if !self.bootstrapped.load(Ordering::Acquire) {
             return Err(ScheduleError::NotBootstrapped);
@@ -2262,8 +2273,12 @@ impl SchedulerEngine {
             return Ok(snap);
         }
 
-        let deadline = tokio::time::Instant::now()
+        let barrier_deadline = tokio::time::Instant::now()
             + Duration::from_millis(self.opts.config_barrier_timeout_ms);
+        let deadline = match req_deadline {
+            Some(rd) => barrier_deadline.min(rd),
+            None => barrier_deadline,
+        };
         loop {
             let notified = self.config_notify.notified();
             tokio::pin!(notified);
@@ -2289,12 +2304,21 @@ impl SchedulerEngine {
 
     /// `/internal/v1/schedule/acquire`
     pub async fn acquire(&self, req: AcquireRequest) -> Result<AcquireResponse, ScheduleError> {
-        self.acquire_inner(req, false).await
+        self.acquire_with_deadline(req, None).await
+    }
+
+    /// `/internal/v1/schedule/acquire` bounded by an explicit caller deadline.
+    pub async fn acquire_with_deadline(
+        &self,
+        req: AcquireRequest,
+        explicit_deadline: Option<tokio::time::Instant>,
+    ) -> Result<AcquireResponse, ScheduleError> {
+        self.acquire_inner(req, false, explicit_deadline).await
     }
 
     /// `/internal/v1/schedule/explain` (strictly read-only dry-run; never blocks SessionGate).
     pub async fn explain(&self, req: AcquireRequest) -> Result<ExplainResponse, ScheduleError> {
-        match self.acquire_inner(req, true).await {
+        match self.acquire_inner(req, true, None).await {
             Ok(resp) => Ok(ExplainResponse {
                 ok: true,
                 selected_node: Some(resp.selected_node),
@@ -2355,8 +2379,10 @@ impl SchedulerEngine {
         &self,
         mut req: AcquireRequest,
         dry_run: bool,
+        explicit_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
         let t_total = Instant::now();
+        let req_deadline = combine_req_deadline(explicit_deadline, req.max_wait_ms);
 
         if !dry_run {
             if let Some(reply) = self.cached_acquire_reply(&req.request_id, req.attempt_no)? {
@@ -2364,7 +2390,9 @@ impl SchedulerEngine {
             }
         }
 
-        let snap = self.ensure_fresh_snapshot(req.min_config_version).await?;
+        let snap = self
+            .ensure_fresh_snapshot(req.min_config_version, req_deadline)
+            .await?;
 
         // 1. Fail-Closed authorization on origin_pool_id + trusted JEV downgrade pool check.
         let origin_pool = snap.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
@@ -2405,101 +2433,130 @@ impl SchedulerEngine {
             } else {
                 start_pool.session_queue_timeout_ms
             };
-            let allow_gate_overflow =
-                start_pool.session_overflow_policy != SessionOverflowPolicy::Strict;
-            let first_wait_ms = if allow_gate_overflow {
-                timeout_ms.min(SESSION_GATE_OVERFLOW_WAIT_CAP_MS)
-            } else {
-                timeout_ms
-            };
-            let g = match self
-                .session_gates
-                .acquire(
-                    &gate_key,
-                    false,
-                    start_pool.session_queue_max,
-                    first_wait_ms,
-                )
-                .await
-            {
-                Ok(g) => Some(g),
-                Err(ScheduleError::SessionQueueTimeout) => {
-                    let remaining_ms = timeout_ms.saturating_sub(first_wait_ms);
-                    let overflow_holder = if allow_gate_overflow {
-                        self.find_committed_session_gate_overflow_holder(
-                            &snap, start_pool, &gate_key, &req,
-                        )
-                    } else {
-                        None
-                    };
-                    if let Some(holder_nk) = overflow_holder {
-                        let wait_ms = t_gate.elapsed().as_millis() as u64;
-                        tracing::warn!(
-                            request_id = %req.request_id,
-                            gate_key = %gate_key,
-                            holder_node_key = %holder_nk,
-                            timeout_ms,
-                            wait_ms,
-                            "session FIFO queue waited on committed long turn; overflowing to stand-in slot"
-                        );
-                        if !req.exclude_nodes.contains(&holder_nk) {
-                            req.exclude_nodes.push(holder_nk.clone());
-                        }
-                        session_gate_overflow_node = Some(holder_nk);
-                        None
-                    } else if remaining_ms > 0 {
-                        match self
-                            .session_gates
-                            .acquire(&gate_key, false, start_pool.session_queue_max, remaining_ms)
-                            .await
-                        {
-                            Ok(g) => Some(g),
-                            Err(ScheduleError::SessionQueueTimeout) => {
-                                let late_overflow_holder = if allow_gate_overflow {
-                                    self.find_committed_session_gate_overflow_holder(
-                                        &snap, start_pool, &gate_key, &req,
-                                    )
-                                } else {
-                                    None
-                                };
-                                if let Some(holder_nk) = late_overflow_holder {
-                                    let wait_ms = t_gate.elapsed().as_millis() as u64;
-                                    tracing::warn!(
-                                        request_id = %req.request_id,
-                                        gate_key = %gate_key,
-                                        holder_node_key = %holder_nk,
-                                        timeout_ms,
-                                        wait_ms,
-                                        "session FIFO queue timed out on committed holder; overflowing to stand-in slot"
-                                    );
-                                    if !req.exclude_nodes.contains(&holder_nk) {
-                                        req.exclude_nodes.push(holder_nk.clone());
-                                    }
-                                    session_gate_overflow_node = Some(holder_nk);
-                                    None
-                                } else {
-                                    self.log_session_queue_timeout(
-                                        &req,
-                                        &gate_key,
-                                        timeout_ms,
-                                        t_gate.elapsed().as_millis() as u64,
-                                    );
-                                    return Err(ScheduleError::SessionQueueTimeout);
-                                }
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    } else {
+            let gate_rem = remaining_deadline_ms(req_deadline);
+            let g = if gate_rem == Some(0) {
+                match self.session_gates.try_acquire(&gate_key) {
+                    Some(g) => Some(g),
+                    None => {
+                        self.session_gates.record_timeout();
                         self.log_session_queue_timeout(
                             &req,
                             &gate_key,
-                            timeout_ms,
+                            0,
                             t_gate.elapsed().as_millis() as u64,
                         );
                         return Err(ScheduleError::SessionQueueTimeout);
                     }
                 }
-                Err(err) => return Err(err),
+            } else {
+                let timeout_ms = match gate_rem {
+                    Some(rem) => timeout_ms.min(rem),
+                    None => timeout_ms,
+                };
+                let allow_gate_overflow =
+                    start_pool.session_overflow_policy != SessionOverflowPolicy::Strict;
+                let first_wait_ms = if allow_gate_overflow {
+                    timeout_ms.min(SESSION_GATE_OVERFLOW_WAIT_CAP_MS)
+                } else {
+                    timeout_ms
+                };
+                match self
+                    .session_gates
+                    .acquire(
+                        &gate_key,
+                        false,
+                        start_pool.session_queue_max,
+                        first_wait_ms,
+                    )
+                    .await
+                {
+                    Ok(g) => Some(g),
+                    Err(ScheduleError::SessionQueueTimeout) => {
+                        let remaining_ms = match remaining_deadline_ms(req_deadline) {
+                            Some(rem) => timeout_ms.saturating_sub(first_wait_ms).min(rem),
+                            None => timeout_ms.saturating_sub(first_wait_ms),
+                        };
+                        let overflow_holder = if allow_gate_overflow {
+                            self.find_committed_session_gate_overflow_holder(
+                                &snap, start_pool, &gate_key, &req,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(holder_nk) = overflow_holder {
+                            let wait_ms = t_gate.elapsed().as_millis() as u64;
+                            tracing::warn!(
+                                request_id = %req.request_id,
+                                gate_key = %gate_key,
+                                holder_node_key = %holder_nk,
+                                timeout_ms,
+                                wait_ms,
+                                "session FIFO queue waited on committed long turn; overflowing to stand-in slot"
+                            );
+                            if !req.exclude_nodes.contains(&holder_nk) {
+                                req.exclude_nodes.push(holder_nk.clone());
+                            }
+                            session_gate_overflow_node = Some(holder_nk);
+                            None
+                        } else if remaining_ms > 0 {
+                            match self
+                                .session_gates
+                                .acquire(
+                                    &gate_key,
+                                    false,
+                                    start_pool.session_queue_max,
+                                    remaining_ms,
+                                )
+                                .await
+                            {
+                                Ok(g) => Some(g),
+                                Err(ScheduleError::SessionQueueTimeout) => {
+                                    let late_overflow_holder = if allow_gate_overflow {
+                                        self.find_committed_session_gate_overflow_holder(
+                                            &snap, start_pool, &gate_key, &req,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(holder_nk) = late_overflow_holder {
+                                        let wait_ms = t_gate.elapsed().as_millis() as u64;
+                                        tracing::warn!(
+                                            request_id = %req.request_id,
+                                            gate_key = %gate_key,
+                                            holder_node_key = %holder_nk,
+                                            timeout_ms,
+                                            wait_ms,
+                                            "session FIFO queue timed out on committed holder; overflowing to stand-in slot"
+                                        );
+                                        if !req.exclude_nodes.contains(&holder_nk) {
+                                            req.exclude_nodes.push(holder_nk.clone());
+                                        }
+                                        session_gate_overflow_node = Some(holder_nk);
+                                        None
+                                    } else {
+                                        self.log_session_queue_timeout(
+                                            &req,
+                                            &gate_key,
+                                            timeout_ms,
+                                            t_gate.elapsed().as_millis() as u64,
+                                        );
+                                        return Err(ScheduleError::SessionQueueTimeout);
+                                    }
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        } else {
+                            self.log_session_queue_timeout(
+                                &req,
+                                &gate_key,
+                                timeout_ms,
+                                t_gate.elapsed().as_millis() as u64,
+                            );
+                            return Err(ScheduleError::SessionQueueTimeout);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             gate_wait_ms = t_gate.elapsed().as_millis() as u64;
             g
@@ -2511,10 +2568,17 @@ impl SchedulerEngine {
         // R5: a SessionGate overflow moves the turn onto a stand-in slot, so it is a slot switch
         // and waits out the enqueue buffer before it may be dispatched.
         let slot_switch = if is_gate_overflow {
-            Some(
-                self.enter_slot_switch(start_pool, SlotSwitchCause::SessionGateOverflow)
-                    .await,
-            )
+            let Some(sw) = self
+                .enter_slot_switch(
+                    start_pool,
+                    SlotSwitchCause::SessionGateOverflow,
+                    req_deadline,
+                )
+                .await
+            else {
+                return Err(ScheduleError::SessionQueueTimeout);
+            };
+            Some(sw)
         } else {
             None
         };
@@ -2531,6 +2595,7 @@ impl SchedulerEngine {
                 t_total,
                 SchedulerEventKind::LeaseAcquired,
                 slot_switch,
+                req_deadline,
             )
             .await
         {
@@ -2545,9 +2610,19 @@ impl SchedulerEngine {
     /// `/internal/v1/schedule/switch`: Single-RTT atomic slot switch during Try Loop.
     /// Releases ONLY the old VM slot, records error / runs poison detection, triggers O(1) handoff,
     /// and inherits the exact immutable `(gate_key, gate_token)` WITHOUT releasing SessionGate!
-    pub async fn switch(&self, mut req: SwitchRequest) -> Result<AcquireResponse, ScheduleError> {
+    pub async fn switch(&self, req: SwitchRequest) -> Result<AcquireResponse, ScheduleError> {
+        self.switch_with_deadline(req, None).await
+    }
+
+    /// `/internal/v1/schedule/switch` bounded by an explicit caller deadline.
+    pub async fn switch_with_deadline(
+        &self,
+        mut req: SwitchRequest,
+        explicit_deadline: Option<tokio::time::Instant>,
+    ) -> Result<AcquireResponse, ScheduleError> {
         let t_total = Instant::now();
         let now = self.now_ms();
+        let req_deadline = combine_req_deadline(explicit_deadline, req.next_attempt.max_wait_ms);
         if let Some(reply) =
             self.cached_acquire_reply(&req.next_attempt.request_id, req.next_attempt.attempt_no)?
         {
@@ -2600,10 +2675,16 @@ impl SchedulerEngine {
         // Exclude the failed node on the next attempt:
         // - Hard faults (`PermanentBan`, `AuthError`, hard-unschedulable, or request/model mismatch)
         //   go into permanent `exclude_nodes`.
-        // - Transient faults (429/529/503/timeout/quota) go into `transient_tried_nodes` so Pass 1
-        //   skips them across all pools, while Pass 2 (`PoolAdmissionQueue` wait) clears
-        //   `transient_tried_nodes` to allow cooled accounts to wake and serve the request!
-        let hard_exclude = hard_unavail
+        // - Transient faults (429/529/503/timeout/quota, including R1 30s transient bans) go into
+        //   `transient_tried_nodes` so Pass 1 skips them across all pools, while Pass 2
+        //   (`PoolAdmissionQueue` wait) clears `transient_tried_nodes` to allow cooled/unbanned
+        //   accounts to wake and serve the request!
+        let hard_exclude_unavail = self.is_node_hard_exclude_unavailable(
+            &old_lease.node_key,
+            Some(failure_snap.as_ref()),
+            now,
+        );
+        let hard_exclude = hard_exclude_unavail
             || matches!(
                 eff_class,
                 scheduler_proto::ErrorClass::PermanentBan | scheduler_proto::ErrorClass::AuthError
@@ -2628,7 +2709,7 @@ impl SchedulerEngine {
 
         // 3. Plan & reserve holding the EXACT same SessionGate!
         let snap = self
-            .ensure_fresh_snapshot(req.next_attempt.min_config_version)
+            .ensure_fresh_snapshot(req.next_attempt.min_config_version, req_deadline)
             .await?;
         let origin_pool = snap.resolve_authorized_pool(
             &req.next_attempt.origin_pool_id,
@@ -2704,7 +2785,26 @@ impl SchedulerEngine {
         } else {
             SlotSwitchCause::Failover
         };
-        let slot_switch = self.enter_slot_switch(start_pool, cause).await;
+        let Some(slot_switch) = self
+            .enter_slot_switch(start_pool, cause, req_deadline)
+            .await
+        else {
+            let mut explain = DecisionExplain::new(
+                &req.next_attempt.request_id,
+                snap.config_version(),
+                &req.next_attempt.origin_pool_id,
+                &start_pool.id,
+                &req.next_attempt.model,
+                is_downgraded,
+                req.next_attempt.machine_id.is_some(),
+                req.next_attempt.session_id_source.clone(),
+            );
+            explain.decide_us = t_total.elapsed().as_micros() as u64;
+            return Err(ScheduleError::PoolExhausted {
+                retry_after_sec: None,
+                explain: Box::new(explain),
+            });
+        };
 
         self.plan_and_reserve_holding_gate(
             &snap,
@@ -2718,6 +2818,7 @@ impl SchedulerEngine {
             t_total,
             SchedulerEventKind::LeaseSwitched,
             Some(slot_switch),
+            req_deadline,
         )
         .await
     }
@@ -2729,48 +2830,31 @@ impl SchedulerEngine {
         &self,
         pool: &PoolConfig,
         cause: SlotSwitchCause,
-    ) -> SlotSwitchExplain {
+        req_deadline: Option<tokio::time::Instant>,
+    ) -> Option<SlotSwitchExplain> {
         let entered_at_ms = self.now_ms();
         let buffer_ms = pool.slot_switch_enqueue_buffer_ms.max(1);
-        tokio::time::sleep(Duration::from_millis(buffer_ms)).await;
-        SlotSwitchExplain {
+        let buffer = Duration::from_millis(buffer_ms);
+        if let Some(deadline) = req_deadline {
+            let now = tokio::time::Instant::now();
+            if deadline.saturating_duration_since(now) < buffer {
+                return None;
+            }
+            if tokio::time::timeout_at(deadline, tokio::time::sleep(buffer))
+                .await
+                .is_err()
+            {
+                return None;
+            }
+        } else {
+            tokio::time::sleep(buffer).await;
+        }
+        Some(SlotSwitchExplain {
             cause,
             buffer_ms,
             entered_at_ms,
             dispatchable_at_ms: entered_at_ms.saturating_add(buffer_ms),
-        }
-    }
-
-    /// R7: record a sticky escape and, unless this ticket is already a slot switch, send it
-    /// through the R5 enqueue buffer as `SlotSwitchCause::StickyEscape`. The L1 stick has
-    /// already been released (`release_l1_for_switch`) before the buffer starts.
-    async fn note_sticky_escape(
-        &self,
-        pool: &PoolConfig,
-        req: &AcquireRequest,
-        esc: StickyEscapeExplain,
-        dry_run: bool,
-        is_slot_switch: &mut bool,
-        explain: &mut DecisionExplain,
-    ) {
-        if !dry_run {
-            tracing::info!(
-                request_id = %req.request_id,
-                node_key = %esc.node,
-                reason = esc.reason.as_str(),
-                error_rate = esc.error_rate,
-                ttft_ms = ?esc.ttft_ms,
-                "sticky escape: released L1 session stick, switching slot"
-            );
-            if !*is_slot_switch {
-                explain.slot_switch = Some(
-                    self.enter_slot_switch(pool, SlotSwitchCause::StickyEscape)
-                        .await,
-                );
-                *is_slot_switch = true;
-            }
-        }
-        explain.sticky_escape = Some(esc);
+        })
     }
 
     /// Slot-switch tickets currently waiting in `pool_id`'s switch lane (R5).
@@ -2795,6 +2879,20 @@ impl SchedulerEngine {
         let node_cfg = snap.and_then(|s| s.get_node(node_key));
         let st = rt.inner.lock();
         admission::is_node_state_hard_unavailable(&st, node_cfg, now_ms)
+    }
+
+    fn is_node_hard_exclude_unavailable(
+        &self,
+        node_key: &NodeKey,
+        snap: Option<&IndexedSnapshot>,
+        now_ms: u64,
+    ) -> bool {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return false;
+        };
+        let node_cfg = snap.and_then(|s| s.get_node(node_key));
+        let st = rt.inner.lock();
+        admission::is_node_state_permanently_or_auth_unavailable(&st, node_cfg, now_ms)
     }
 
     /// Whether the account behind `node_key` is invalid (deleted is handled by config eviction),
@@ -3248,8 +3346,9 @@ impl SchedulerEngine {
         t_total: Instant,
         event_kind: SchedulerEventKind,
         slot_switch: Option<SlotSwitchExplain>,
+        req_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
-        let mut is_slot_switch = slot_switch.is_some();
+        let is_slot_switch = slot_switch.is_some();
         let mut probe_budget = SelectionProbeBudget::default();
         let mut explain = DecisionExplain::new(
             &req.request_id,
@@ -3530,8 +3629,17 @@ impl SchedulerEngine {
                                         && p.metrics.has_free_slot()
                                 });
                             // R7: quality escape (voluntary, checked before trying the L1 node,
-                            // like sub2api) unless an existing migration already leaves it.
-                            let quality_escape = if migrate_off_429_sink || migrate_off_standby {
+                            // like sub2api) unless an existing migration or session-gate overflow
+                            // already leaves/borrows it, or the caller's remaining deadline
+                            // cannot cover the switch enqueue buffer.
+                            let quality_escape = if migrate_off_429_sink
+                                || migrate_off_standby
+                                || borrow_session_pin
+                                || (!dry_run
+                                    && !is_slot_switch
+                                    && remaining_deadline_ms(req_deadline).is_some_and(|rem| {
+                                        rem < cur_pool.slot_switch_enqueue_buffer_ms.max(1)
+                                    })) {
                                 None
                             } else {
                                 quality_sticky_escape(
@@ -3543,10 +3651,7 @@ impl SchedulerEngine {
                                     self.quality.snapshot(&cand.node_key),
                                 )
                             };
-                            if migrate_off_429_sink
-                                || migrate_off_standby
-                                || quality_escape.is_some()
-                            {
+                            if migrate_off_429_sink || migrate_off_standby {
                                 if !dry_run {
                                     self.release_l1_for_switch(
                                         &s_key,
@@ -3558,18 +3663,157 @@ impl SchedulerEngine {
                                 skip_machine_stage = true;
                                 spill_exclude.push(cand.node_key.clone());
                                 explain.note(AffinityWhy::SessionNodeUnavailable, &cand.node_key);
-                                if let Some(esc) = quality_escape {
-                                    self.note_sticky_escape(
-                                        cur_pool,
-                                        req,
-                                        esc,
-                                        dry_run,
-                                        &mut is_slot_switch,
-                                        &mut explain,
-                                    )
-                                    .await;
-                                }
                             } else {
+                                let mut stage1_now = now;
+                                if let Some(esc) = quality_escape {
+                                    let home_group = priority_group_key(cand);
+                                    let home_node_key = cand.node_key.clone();
+                                    let (proceed_escape, pending_switch) =
+                                        if !dry_run && !is_slot_switch {
+                                            match self
+                                                .enter_slot_switch(
+                                                    cur_pool,
+                                                    SlotSwitchCause::StickyEscape,
+                                                    req_deadline,
+                                                )
+                                                .await
+                                            {
+                                                Some(sw) => (true, Some(sw)),
+                                                None => (false, None),
+                                            }
+                                        } else {
+                                            (true, None)
+                                        };
+                                    let escape_now = self.now_ms();
+                                    stage1_now = escape_now;
+                                    let live_admitted = if proceed_escape {
+                                        admission::filter_members_detailed_with_recovery_window(
+                                            snap,
+                                            cur_pool,
+                                            req,
+                                            &self.nodes,
+                                            Some(&self.daily_ledger),
+                                            escape_now,
+                                            continuing_node.as_ref(),
+                                            own_continuing_node.as_ref(),
+                                            self.pool_last_probe_ts(&cur_pool.id),
+                                            eff_recovery_wait_ms,
+                                            false,
+                                        )
+                                        .0
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let escape_peers: Vec<&AdmittedCandidate<'_>> = live_admitted
+                                        .iter()
+                                        .filter(|p| {
+                                            p.node_key != home_node_key
+                                                && !spill_exclude.contains(&p.node_key)
+                                                && !p.is_probe_one
+                                                && !p.is_ban_probe
+                                                && priority_group_key(p) <= home_group
+                                        })
+                                        .collect();
+                                    if !escape_peers.is_empty() {
+                                        let mut peer_explain = explain.clone();
+                                        peer_explain.note(
+                                            AffinityWhy::SessionNodeUnavailable,
+                                            &home_node_key,
+                                        );
+                                        let ranked_peers = tier_rank::rank_candidates_with_context(
+                                            cur_pool,
+                                            &escape_peers,
+                                            &self.swrr_states,
+                                            machine_home_node_key.as_ref(),
+                                            &occupancy,
+                                            false,
+                                            Some(&mut peer_explain),
+                                        );
+                                        for peer in ranked_peers {
+                                            if !dry_run
+                                                && remaining_deadline_ms(req_deadline) == Some(0)
+                                            {
+                                                return Err(ScheduleError::PoolExhausted {
+                                                    retry_after_sec: None,
+                                                    explain: Box::new(peer_explain),
+                                                });
+                                            }
+                                            if !probe_budget.can_probe_preserving_fallback(
+                                                &peer.node_key,
+                                                &home_node_key,
+                                            ) {
+                                                break;
+                                            }
+                                            if let Some(slot) = self.try_reserve_candidate(
+                                                &mut probe_budget,
+                                                &mut peer_explain,
+                                                snap,
+                                                cur_pool,
+                                                peer,
+                                                req,
+                                                &s_key,
+                                                preserve_machine_home,
+                                                preserve_machine_home,
+                                                false,
+                                                dry_run,
+                                                escape_now,
+                                            ) {
+                                                if !dry_run {
+                                                    self.release_l1_for_switch(
+                                                        &s_key,
+                                                        &home_node_key,
+                                                        stick.generation,
+                                                        escape_now,
+                                                    );
+                                                    tracing::info!(
+                                                        request_id = %req.request_id,
+                                                        node_key = %esc.node,
+                                                        reason = esc.reason.as_str(),
+                                                        error_rate = esc.error_rate,
+                                                        ttft_ms = ?esc.ttft_ms,
+                                                        "sticky escape: released L1 session stick, switching slot"
+                                                    );
+                                                    tier_rank::commit_swrr_pick(
+                                                        cur_pool,
+                                                        peer,
+                                                        &live_admitted,
+                                                        &self.swrr_states,
+                                                    );
+                                                }
+                                                if let Some(sw) = pending_switch {
+                                                    peer_explain.slot_switch = Some(sw);
+                                                }
+                                                peer_explain.sticky_escape = Some(esc);
+                                                peer_explain.set_affinity(
+                                                    AffinityWhy::SessionSpillBusy,
+                                                    &peer.node_key,
+                                                );
+                                                return Ok(self.finalize_reserved_slot(
+                                                    slot,
+                                                    peer.node_cfg,
+                                                    snap,
+                                                    cur_pool,
+                                                    req,
+                                                    borrow_session_pin,
+                                                    &mut gate_guard,
+                                                    gate_wait_ms,
+                                                    peer_explain,
+                                                    dry_run,
+                                                    t_total,
+                                                    event_kind,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    // Escape peers raced full or unavailable during buffer wait:
+                                    // keep L1 stick intact and fall through to normal sticky path.
+                                }
+                                if !dry_run && remaining_deadline_ms(req_deadline) == Some(0) {
+                                    return Err(ScheduleError::PoolExhausted {
+                                        retry_after_sec: None,
+                                        explain: Box::new(explain),
+                                    });
+                                }
                                 if let Some(slot) = self.try_reserve_candidate(
                                     &mut probe_budget,
                                     &mut explain,
@@ -3582,7 +3826,7 @@ impl SchedulerEngine {
                                     true,
                                     true,
                                     dry_run,
-                                    now,
+                                    stage1_now,
                                 ) {
                                     explain.set_affinity(AffinityWhy::SessionHit, &cand.node_key);
                                     if !dry_run {
@@ -3635,6 +3879,7 @@ impl SchedulerEngine {
                                                     own_continuing_node.clone(),
                                                     true,
                                                     wait_ms,
+                                                    req_deadline,
                                                 )
                                                 .await
                                             {
@@ -3682,6 +3927,7 @@ impl SchedulerEngine {
                                                     own_continuing_node.clone(),
                                                     true,
                                                     wait_ms,
+                                                    req_deadline,
                                                 )
                                                 .await
                                             {
@@ -4261,37 +4507,47 @@ impl SchedulerEngine {
             // enter joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait!
             if !waitable_pools.is_empty() {
                 let (queue_kind, won) = self
-                    .wait_joint_pool_queues(&waitable_pools, req, &explain, is_slot_switch)
+                    .wait_joint_pool_queues(
+                        &waitable_pools,
+                        req,
+                        &explain,
+                        is_slot_switch,
+                        req_deadline,
+                    )
                     .await?;
                 explain.queue_kind = Some(queue_kind);
                 if let Some((won_idx, slot)) = won {
-                    let won = &waitable_pools[won_idx];
-                    let keep_pin =
-                        won.borrow_session_pin || (slot.stood_in && !req.session_affinity_first);
-                    explain.resolved_pool_id = won.pool.id.clone();
-                    explain.set_affinity(AffinityWhy::PoolFullQueueWake, &slot.node_key);
-                    let latest_snap = self.config.load();
-                    let target_pool = latest_snap.get_pool(&won.pool.id).unwrap_or(&won.pool);
-                    let node_cfg = latest_snap
-                        .get_node(&slot.node_key)
-                        .or_else(|| snap.get_node(&slot.node_key));
-                    if let Some(ncfg) = node_cfg {
-                        return Ok(self.finalize_reserved_slot(
-                            slot,
-                            ncfg,
-                            &latest_snap,
-                            target_pool,
-                            req,
-                            keep_pin,
-                            &mut gate_guard,
-                            gate_wait_ms,
-                            explain,
-                            false,
-                            t_total,
-                            event_kind,
-                        ));
-                    } else {
+                    if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         self.rollback_reserved_slot(&slot);
+                    } else {
+                        let won = &waitable_pools[won_idx];
+                        let keep_pin = won.borrow_session_pin
+                            || (slot.stood_in && !req.session_affinity_first);
+                        explain.resolved_pool_id = won.pool.id.clone();
+                        explain.set_affinity(AffinityWhy::PoolFullQueueWake, &slot.node_key);
+                        let latest_snap = self.config.load();
+                        let target_pool = latest_snap.get_pool(&won.pool.id).unwrap_or(&won.pool);
+                        let node_cfg = latest_snap
+                            .get_node(&slot.node_key)
+                            .or_else(|| snap.get_node(&slot.node_key));
+                        if let Some(ncfg) = node_cfg {
+                            return Ok(self.finalize_reserved_slot(
+                                slot,
+                                ncfg,
+                                &latest_snap,
+                                target_pool,
+                                req,
+                                keep_pin,
+                                &mut gate_guard,
+                                gate_wait_ms,
+                                explain,
+                                false,
+                                t_total,
+                                event_kind,
+                            ));
+                        } else {
+                            self.rollback_reserved_slot(&slot);
+                        }
                     }
                 }
             }
@@ -4830,7 +5086,13 @@ impl SchedulerEngine {
         own_continuing_node: Option<NodeKey>,
         preserve_machine_home: bool,
         wait_ms: u64,
+        req_deadline: Option<tokio::time::Instant>,
     ) -> Option<ReservedSlot> {
+        let bounded_wait_ms = match remaining_deadline_ms(req_deadline) {
+            Some(0) => return None,
+            Some(rem) => wait_ms.min(rem),
+            None => wait_ms,
+        };
         let queue = self.pool_queues.get_or_create(&pool.id);
         let ticket_id = self.pool_queues.alloc_ticket_id();
         let (tx, rx) = oneshot::channel();
@@ -4861,7 +5123,7 @@ impl SchedulerEngine {
         // Close enqueue race: try handoff right after publishing ticket.
         self.try_handoff_for_node(node_key);
 
-        match tokio::time::timeout(Duration::from_millis(wait_ms), &mut guard.rx).await {
+        match tokio::time::timeout(Duration::from_millis(bounded_wait_ms), &mut guard.rx).await {
             Ok(Ok(slot)) => {
                 guard.mark_completed();
                 Some(slot)
@@ -4888,7 +5150,11 @@ impl SchedulerEngine {
         req: &AcquireRequest,
         explain: &DecisionExplain,
         is_slot_switch: bool,
+        req_deadline: Option<tokio::time::Instant>,
     ) -> Result<(QueueKind, Option<(usize, ReservedSlot)>), ScheduleError> {
+        if remaining_deadline_ms(req_deadline) == Some(0) {
+            return Ok((plans[0].queue_kind, None));
+        }
         let mut queued_req = req.clone();
         queued_req.transient_tried_nodes.clear();
         let queued_req = Arc::new(queued_req);
@@ -4962,22 +5228,58 @@ impl SchedulerEngine {
         }
 
         let started = tokio::time::Instant::now();
-        let overall_deadline = started + Duration::from_millis(max_wait_ms);
+        let pool_deadline = started + Duration::from_millis(max_wait_ms);
+        let overall_deadline = req_deadline.map_or(pool_deadline, |d| pool_deadline.min(d));
+        let mut closed = vec![false; guards.len()];
 
         loop {
+            if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Ok((first_kind, None));
+            }
             for (i, (_, _, g)) in guards.iter_mut().enumerate() {
-                if let Ok(slot) = g.rx.try_recv() {
-                    let (plan_idx, kind) = (guards[i].0, guards[i].1);
-                    guards[i].2.mark_completed();
-                    return Ok((kind, Some((plan_idx, slot))));
+                if closed[i] {
+                    continue;
                 }
+                match g.rx.try_recv() {
+                    Ok(slot) => {
+                        if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                            self.rollback_reserved_slot(&slot);
+                            guards[i].2.mark_completed();
+                            return Ok((first_kind, None));
+                        }
+                        let (plan_idx, kind) = (guards[i].0, guards[i].1);
+                        guards[i].2.mark_completed();
+                        return Ok((kind, Some((plan_idx, slot))));
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        closed[i] = true;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                }
+            }
+            if closed.iter().all(|&c| c) {
+                return Ok((first_kind, None));
             }
 
             let now_tokio = tokio::time::Instant::now();
-            if now_tokio >= overall_deadline {
+            if req_deadline.is_some_and(|d| now_tokio >= d) {
+                return Ok((first_kind, None));
+            }
+            if now_tokio >= pool_deadline && now_tokio >= overall_deadline {
                 self.process_due_cooldown_wakeups();
+                if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    return Ok((first_kind, None));
+                }
                 for (i, (_, _, g)) in guards.iter_mut().enumerate() {
+                    if closed[i] {
+                        continue;
+                    }
                     if let Ok(slot) = g.rx.try_recv() {
+                        if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                            self.rollback_reserved_slot(&slot);
+                            guards[i].2.mark_completed();
+                            return Ok((first_kind, None));
+                        }
                         let (plan_idx, kind) = (guards[i].0, guards[i].1);
                         guards[i].2.mark_completed();
                         return Ok((kind, Some((plan_idx, slot))));
@@ -5001,6 +5303,9 @@ impl SchedulerEngine {
 
             let recv_fut = std::future::poll_fn(|cx| {
                 for (i, (_, _, g)) in guards.iter_mut().enumerate() {
+                    if closed[i] {
+                        continue;
+                    }
                     if let std::task::Poll::Ready(res) = std::pin::Pin::new(&mut g.rx).poll(cx) {
                         return std::task::Poll::Ready((i, res));
                     }
@@ -5011,12 +5316,21 @@ impl SchedulerEngine {
             tokio::select! {
                 biased;
                 (won_i, res) = recv_fut => {
-                    if let Ok(slot) = res {
-                        let (plan_idx, kind) = (guards[won_i].0, guards[won_i].1);
-                        guards[won_i].2.mark_completed();
-                        return Ok((kind, Some((plan_idx, slot))));
+                    match res {
+                        Ok(slot) => {
+                            if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                                self.rollback_reserved_slot(&slot);
+                                guards[won_i].2.mark_completed();
+                                return Ok((first_kind, None));
+                            }
+                            let (plan_idx, kind) = (guards[won_i].0, guards[won_i].1);
+                            guards[won_i].2.mark_completed();
+                            return Ok((kind, Some((plan_idx, slot))));
+                        }
+                        Err(_) => {
+                            closed[won_i] = true;
+                        }
                     }
-                    return Ok((first_kind, None));
                 }
                 _ = self.cooldown_wakeups.notify.notified() => {
                     self.process_due_cooldown_wakeups();
@@ -7002,6 +7316,27 @@ impl SchedulerEngine {
     pub fn poison_tracker_len(&self) -> usize {
         self.poison_tracker.len()
     }
+}
+
+fn combine_req_deadline(
+    explicit_deadline: Option<tokio::time::Instant>,
+    max_wait_ms: Option<u64>,
+) -> Option<tokio::time::Instant> {
+    let from_wait = max_wait_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+    match (explicit_deadline, from_wait) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn remaining_deadline_ms(deadline: Option<tokio::time::Instant>) -> Option<u64> {
+    deadline.map(|d| {
+        d.saturating_duration_since(tokio::time::Instant::now())
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    })
 }
 
 fn compute_dynamic_retry_after(earliest_until_ms: Option<u64>, now_ms: u64) -> Option<u64> {

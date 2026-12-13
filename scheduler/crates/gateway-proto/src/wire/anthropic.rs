@@ -1873,8 +1873,7 @@ pub fn is_top_system_boilerplate_text(text: &str, _verified_official: bool) -> b
     if crate::body_prep::is_official_cc_boilerplate_system_block(core) {
         return true;
     }
-    if core.starts_with("<application_details>") && core.contains("Claude is powering Cowork mode")
-    {
+    if crate::inbound::is_cowork_application_details_block(core) {
         return true;
     }
     if core.chars().count() >= CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN
