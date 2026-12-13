@@ -3946,8 +3946,13 @@ async fn handle_agent_sessions_http_inner(
                         code,
                         message,
                     } => {
+                        let is_non_slot_blocked = code.starts_with("license_")
+                            || code == "body_too_large"
+                            || http_status < 500;
                         if let Some(guard) = active_lease.take() {
-                            if code.starts_with("license_") || http_status < 500 {
+                            if is_non_slot_blocked {
+                                // Local validation (e.g. 413 body_too_large) and license/client 4xx
+                                // must never penalize or cool down slot health.
                                 let _ = guard.release_aborted(Some(code.to_string()));
                             } else {
                                 let blocked_error_class = if http_status == 504 {
