@@ -99,20 +99,24 @@ function compatibilityBody(client, messages, fingerprintText, extraTools = []) {
   }
 }
 
-for (const { entrypoint, badFp3, omitUserId, failure } of compatibilityCases.proxiedEntrypoints) {
-  test(`proxied entrypoint ${entrypoint}: ${failure || 'official_proxied'}`, () => {
-    const version = '2.1.332'
+for (const scenario of compatibilityCases.proxiedEntrypoints) {
+  const { entrypoint, version = '2.1.332', cch = 'sealed', badFp3, omitUserId, failure } = scenario
+  test(`proxied entrypoint ${entrypoint} ${version} cch=${cch}: ${failure || 'official_proxied'}`, () => {
     const text = 'Please explain the synthetic relay regression.'
     const body = compatibilityBody({ version, entrypoint }, [{ role: 'user', content: text }], text)
     const fp3 = badFp3 ? '000' : computeFingerprintFromTextUtf16(text, version)
-    body.system[0].text = `x-anthropic-billing-header: cc_version=${version}.${fp3}; cc_entrypoint=${entrypoint}; cch=00000;`
+    body.system[0].text = `x-anthropic-billing-header: cc_version=${version}.${fp3}; cc_entrypoint=${entrypoint};`
+    if (cch !== 'omitted') body.system[0].text += ` cch=${cch === 'sealed' ? '00000' : cch};`
     if (omitUserId) delete body.metadata.user_id
-    const rawBodyBytes = Buffer.from(sealClaudeCodeCch(JSON.stringify(body)))
-    const verdict = verifyOfficialClaudeCode({ 'user-agent': 'synthetic-relay/1.0' }, JSON.parse(rawBodyBytes), {
-      detectProxiedOfficialCc: true,
-      rawBodyBytes,
-    })
+    const raw = JSON.stringify(body)
+    const rawBodyBytes = Buffer.from(cch === 'sealed' ? sealClaudeCodeCch(raw) : raw)
+    const headers = { 'user-agent': 'litellm/1.100.5' }
+    const routing = { compatibility: { claude_code_only: true, detect_proxied_official_cc: true } }
+    const parsed = JSON.parse(rawBodyBytes)
+    const verdict = verifyOfficialClaudeCode(headers, parsed, { detectProxiedOfficialCc: true, rawBodyBytes })
+    assert.equal(isClaudeCodeFamilyRequest(headers, parsed, { routing, rawBodyBytes }), !failure)
     assert.equal(verdict.billing.fp3Verified, !badFp3)
+    assert.equal(verdict.billing.cchVerified, cch === 'sealed')
     assert.deepEqual(verdict.failReasons, failure ? [failure] : [])
     assert.equal(verdict.tier, failure ? 'third_party' : 'official_proxied')
     assert.equal(verdict.allowPassthrough, !failure)
