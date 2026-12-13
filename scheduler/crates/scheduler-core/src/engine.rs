@@ -4272,6 +4272,20 @@ impl SchedulerEngine {
                 }
             }
 
+            explain.concurrency_only_exhausted = req.no_queue
+                && !probe_budget.exhausted
+                && explain.excluded.is_empty()
+                && !admitted.is_empty()
+                && admitted.iter().all(|candidate| {
+                    let mut without_in_flight = candidate.metrics;
+                    without_in_flight.in_flight = 0;
+                    !candidate.is_probe_one
+                        && !candidate.is_ban_probe
+                        && candidate.restrict_reasons.as_slice()
+                            == [scheduler_proto::RestrictReason::SeatsFull]
+                        && candidate.metrics.in_flight >= candidate.metrics.max_concurrency
+                        && without_in_flight.has_free_slot()
+                });
             explain.decide_us = t_total.elapsed().as_micros() as u64;
             let retry_after_sec =
                 compute_dynamic_retry_after(earliest_restricted_until_ms, self.now_ms());
