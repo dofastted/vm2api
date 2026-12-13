@@ -597,10 +597,28 @@ impl SchedulerEngine {
         let resp = self
             .health_tracker
             .observe_request(&req, &snap.raw, &self.delta_ring, now);
-        if resp.mode == CredentialHealthMode::Enforce && resp.accepted > 0 && !resp.breaker_tripped
-        {
+        if resp.mode == CredentialHealthMode::Enforce && resp.accepted > 0 {
             if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
-                self.apply_health_verdict_to_node(req.node_key.as_str(), &v);
+                if !resp.breaker_tripped {
+                    self.apply_health_verdict_to_node(req.node_key.as_str(), &v);
+                }
+                // Release only the metadata latch. The control plane must still
+                // report schedulable=true; never force-enable or clear cooldowns.
+                if req.source == "kernel_health"
+                    && req.http_status == Some(200)
+                    && req.error_code.is_none()
+                    && req.eligibility.as_deref() == Some("eligible")
+                    && req.node_key.starts_with("gemini_env:")
+                    && v.credential == credential_health::CredentialState::Valid
+                {
+                    if let Some(rt) = self.nodes.get(&req.node_key) {
+                        let mut st = rt.inner.lock();
+                        if st.unschedulable_reason.as_deref() == Some("account_ineligible") {
+                            st.dataplane_locked_unschedulable = false;
+                            st.sync_fast(&rt.fast);
+                        }
+                    }
+                }
             }
         }
         resp
@@ -2145,8 +2163,14 @@ impl SchedulerEngine {
             let health_mode = node_type
                 .map(|nt| snap.raw.credential_health.mode_for_node_type(nt))
                 .unwrap_or(CredentialHealthMode::Off);
+            // The standalone Node client sends unscoped batches (Full). A clean
+            // account snapshot is not proof that a quarantined Gemini worker
+            // is ready. Keep explicit DataPlane updates and other providers as-is.
+            let gemini_full = source == TelemetrySource::Full
+                && node_type == Some(NodeType::GeminiEnv)
+                && health_mode == CredentialHealthMode::Enforce;
             let allow_enable = if health_mode != CredentialHealthMode::Off
-                && source == TelemetrySource::ControlPlane
+                && (source == TelemetrySource::ControlPlane || gemini_full)
                 && upd.schedulable == Some(true)
             {
                 self.health_tracker

@@ -115,7 +115,7 @@ const RE_XML_TAG_SCANNER = /<(\/?)([a-zA-Z0-9_-]+)(?:\s[^<>]*)?>/g
 const RE_STRUCTURED_IDENTITY_LINE =
   /^([ \t]*[-*•]?[ \t]*(?:identity|role|name|agent|身份|角色|名称)[ \t]*[:：][ \t]*)([^\r\n]+)/gim
 const RE_STRUCTURED_IDENTITY_BODY =
-  /\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)[ \t]+(?:by|on|upon|at|for)\b|\bby[ \t]+[a-z0-9_-]+|\bbased[ \t]+on\b|\brunning[ \t]+(?:inside|in|within|on)\b|\bintegrated[ \t]+(?:into|in)\b|(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])|\b(?:jeikcode|zcode|workbuddy|opencode|openclaw|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|01\.ai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b|(?:深度求索|月之暗面|智谱清言|智谱华章|智谱|稀宇|海螺|通义|文心|豆包|混元|零一万物|百川|阶跃星辰|书生浦语|讯飞星火)|\b[\w'-]+(?:code|studio|claw|buddy|pilot|devin|droid)\b/i
+  /\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)[ \t]+(?:by|on|upon|at|for)\b|\bby[ \t]+[a-z0-9_-]+|\bbased[ \t]+on\b|\brunning[ \t]+(?:inside|in|within|on)\b|\bintegrated[ \t]+(?:into|in)\b|(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])|\b(?:jeikcode|zcode|workbuddy|opencode|openclaw|clawdbot|moltbot|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|nous[ \t]+research|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|01\.ai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b|(?:深度求索|月之暗面|智谱清言|智谱华章|智谱|稀宇|海螺|通义|文心|豆包|混元|零一万物|百川|阶跃星辰|书生浦语|讯飞星火)|\b[\w'-]+(?:code|studio|claw|buddy|pilot|devin|droid)\b/i
 const RE_STRUCTURED_IDENTITY_PREFIX_ONLY = /^[-*•]?[ \t]*(?:identity|role|name|agent|身份|角色|名称)[ \t]*[:：][ \t]*$/i
 
 // Broad identity declaration: disjoint single-char classes (ReDoS-proof in V8; preserves decimal versions like `3.8`)
@@ -325,7 +325,7 @@ const COMPETITOR_BRANDS_SOURCE =
   '|\\bchatglm(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}\\b(?![_/])' +
   '|\\bglm-[0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}\\b(?![_/])' +
   '|(?<=\\b(?:by|on|from)[ \\t]{1,3})glm\\b(?!::|[/_-]|\\.[a-z0-9]|[ \\t]+(?:library|header|math|matrix|vector|vec|regression|statistics)\\b)' +
-  '|\\bdeepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?\\b(?!-(?:harness|proxy|cli|sdk|plugin|adapter)\\b|[_/]|\\.[a-z0-9])' +
+  '|\\bdeepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?\\b(?!-(?:proxy|cli|sdk|plugin|adapter)\\b|[_/]|\\.[a-z0-9])' +
   '|\\bqwen(?:[0-9]+(?:\\.[0-9]+)?)?(?:-(?:coder|max|plus|turbo|long|vl|omni|audio|math|instruct|preview|next|[0-9]+b)(?:\\.[0-9]+)?){0,3}\\b(?!-(?:harness|proxy|cli|sdk)\\b|[_/]|\\.[a-z0-9])' +
   '|\\bqwq(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){1,2}\\b' +
   '|\\bmistral[ \\t]+ai\\b' +
@@ -445,6 +445,8 @@ const IDENTITY_FAST_MARKERS = Object.freeze([
   'software engineering',
   'opencode',
   'openclaw',
+  'clawdbot',
+  'moltbot',
   'cursor',
   'cascade',
   'codeium',
@@ -453,6 +455,7 @@ const IDENTITY_FAST_MARKERS = Object.freeze([
   'roo code',
   'kilocode',
   'hermes',
+  'nous research',
   'codex',
   'anthropic',
   'dsh',
@@ -2237,20 +2240,198 @@ const RE_STRUCTURAL_PROPER_APPOSITIVE_PERSONA_EN = new RegExp(
 const RE_STRUCTURAL_PERSONA_CJK =
   /(你是|我是)[ \t]*([A-Za-z][A-Za-z0-9_'-]{0,24}(?:Code|Studio|Claw|Buddy|Pilot|Devin|Droid)|ZCode|WorkBuddy|CodeBuddy|Qoder|Codeium|Tabnine|Plandex|OpenHands|Goose)(?:[ \t]*[，,][ \t]*(?:一个|一款|一名)?[^.!?。！？\r\n<>]{0,30}?(?:智能体|编程助手|代码助手|智能助手|开发助手|AI[ \t]*助手|Agent|CLI))?(?![ \t]*吗)/gi
 
+const COMPETITOR_HARNESS_PREFIX_SOURCE =
+  '(?:deepseek|claude|anthropic|codex|openai|opencode|openclaw|clawdbot|moltbot|hermes|' +
+  'cursor|cline|roo[-_ ]?code|kilo[-_ ]?code|kilocode|windsurf|aider|workbuddy|zcode|' +
+  'qwen|qwq|kimi|moonshot|minimax|chatglm|glm|llama|mistral|mixtral|codestral|devstral|' +
+  'grok|xai|doubao|hunyuan|ernie|baichuan|internlm|nemotron|oh[-_ ]?my[-_ ]?pi|' +
+  'pi[-_ ]?coding[-_ ]?agent|dsh)'
+
+const RE_COMPETITOR_HARNESS_SLUG = new RegExp(
+  `\\b(${COMPETITOR_HARNESS_PREFIX_SOURCE}(?:[-_]+(?:coding|agent|cli))?[-_]+harness)\\b`,
+  'gi',
+)
+const RE_COMPETITOR_HARNESS_SPACED = new RegExp(
+  `\\b(${COMPETITOR_HARNESS_PREFIX_SOURCE}(?:[ \\t]+(?:coding|agent|cli))?[ \\t]+harness)\\b`,
+  'gi',
+)
+const RE_COMPETITOR_HARNESS_DECL_EN = new RegExp(
+  `\\b(you[ \\t]+are|you're|i[ \\t]+am|i'm|act[ \\t]+as)[ \\t]+${COMPETITOR_HARNESS_PREFIX_SOURCE}(?:[-_ \\t]+(?:coding|agent|cli))?[-_ \\t]+harness(?:[ \\t]*,[ \\t]*[^.!?。！？\\r\\n<>]{1,120}?\\b(?:harness|agent|assistant|cli|tool|engineer|runtime)\\b)?\\b([.,，。!?！？;；]?)`,
+  'gi',
+)
+const RE_COMPETITOR_HARNESS_DECL_CJK = new RegExp(
+  `(?:你是|我是)[ \\t]*${COMPETITOR_HARNESS_PREFIX_SOURCE}(?:[-_ \\t]+(?:coding|agent|cli))?[-_ \\t]+harness(?:[ \\t]*[，,]?[ \\t]*(?:一个|一款)?(?:开源)?(?:自动化)?(?:开发|编程|智能|ai)?(?:框架|助手|工具|代理|智能体))?([.,，。!?！？;；]?)`,
+  'gi',
+)
+
+const OPENCLAW_HERMES_ATTR_TAIL =
+  '(?:[ \\t]+(?:created|built|made|developed|designed|trained|powered|maintained)[ \\t]+by[ \\t]+(?:nous[ \\t]+research|openclaw|clawdbot|moltbot))?'
+
+const RE_OPENCLAW_HERMES_STRUCTURED =
+  /^([ \t]*[-*•]?[ \t]*(?:identity|role|name|agent|身份|角色|名称)[ \t]*[:：][ \t]*)([^\r\n]*\b(?:openclaw|clawdbot|moltbot|hermes(?:[ \t_-]+(?:agent|cli|runtime|gateway))?|nous[ \t]+research)\b[^\r\n]*)/gim
+
+const RE_OPENCLAW_HERMES_DECL_EN = new RegExp(
+  `\\b(you[ \\t]+are|you're|i[ \\t]+am|i'm|act[ \\t]+as)[ \\t]+(?:` +
+    `(?:an?[ \\t]+)?(?:(?:helpful|personal|ai|autonomous|coding|intelligent|trusted|interactive)[ \\t]+){0,3}(?:personal[ \\t]+)?(?:assistant|agent|bot|cli)[ \\t]+(?:operating|running)[ \\t]+(?:inside|in|within)[ \\t]+(?:openclaw|clawdbot|moltbot|hermes(?:[ \\t_-]+agent)?)(?:[ \\t]*,[ \\t]*[^.!?。！？\\r\\n<>]{1,120}?\\b(?:agent|assistant|cli|tool|engineer|harness|gateway|runtime)\\b${OPENCLAW_HERMES_ATTR_TAIL})?` +
+    `|running[ \\t]+(?:inside|in|within)[ \\t]+(?:openclaw|clawdbot|moltbot|hermes(?:[ \\t_-]+agent)?)` +
+    `|(?:openclaw|clawdbot|moltbot)(?:[ \\t]+(?:agent|assistant|cli|gateway|control))?(?:[ \\t]*,[ \\t]*[^.!?。！？\\r\\n<>]{1,140}?\\b(?:agent|assistant|cli|tool|engineer|programmer|companion|harness|gateway|runtime|bot)\\b${OPENCLAW_HERMES_ATTR_TAIL})?` +
+    `|hermes[ \\t_-]+agent(?:[ \\t]*,[ \\t]*[^.!?。！？\\r\\n<>]{1,140}?(?:\\bnous[ \\t]+research\\b|\\b(?:agent|assistant|ide|editor|engineer|cli|tool|harness|companion|runtime)\\b${OPENCLAW_HERMES_ATTR_TAIL}))?` +
+    `|(?:an?[ \\t]+)?(?:(?:intelligent|helpful|personal|ai|autonomous|coding|open[- ]source)[ \\t]+){0,3}(?:assistant|agent|cli)[ \\t]+(?:created|built|made|developed|designed|trained|powered|maintained)[ \\t]+by[ \\t]+(?:nous[ \\t]+research|openclaw|clawdbot|moltbot)` +
+    `|hermes(?:[ \\t]+(?:cli|runtime|gateway|assistant))?(?:[ \\t]*,[ \\t]*[^.!?。！？\\r\\n<>]{1,140}?(?:\\bnous[ \\t]+research\\b|\\b(?:agent|assistant|ide|editor|engineer|cli|tool|harness|companion|runtime)\\b${OPENCLAW_HERMES_ATTR_TAIL}))?` +
+    `)\\b([.,，。!?！？;；]?)`,
+  'gi',
+)
+
+const RE_OPENCLAW_HERMES_DECL_CJK =
+  /(?:你是|我是)[ \t]*(?:(?:一个|一款|一名)?[ \t]*(?:运行[在于][ \t]*|由[ \t]*)?)?(?:openclaw|clawdbot|moltbot|hermes(?:[ \t_-]*agent)?|nous[ \t]*research)(?:[ \t]*(?:中|里|内)?(?:的)?(?:个人|智能|编程|开发|ai)?(?:助手|助理|代理|智能体|客户端|工具|框架|agent|cli)|[ \t]*(?:开发|研发|打造|构建|推出|驱动)(?:的)?(?:一个|一款|一名)?(?:开源)?(?:智能|编程|ai)?(?:助手|助理|代理|智能体))?(?:[ \t]*[，,]?[ \t]*(?:一个|一款|一名)?(?:开源)?(?:个人|智能|编程|开发|ai)?(?:助手|助理|代理|智能体|客户端|工具|agent|cli))?([.,，。!?！？;；]?)/gi
+
+const HERMES_JS_ENGINE_RE = /^(?:engine|bytecode|js|javascript|vm|compiler|gc|parser|estree)(?![A-Za-z0-9_])/i
+
+export function matchAntigravityCase(raw) {
+  let hasAlpha = false
+  let allUpper = true
+  let firstUpper = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    const isUpper = code >= 65 && code <= 90
+    const isLower = code >= 97 && code <= 122
+    if (isUpper || isLower) {
+      if (!hasAlpha) {
+        firstUpper = isUpper
+        hasAlpha = true
+      }
+      if (!isUpper) allUpper = false
+    }
+  }
+  if (hasAlpha && allUpper) return 'ANTIGRAVITY'
+  if (firstUpper) return 'Antigravity'
+  return 'antigravity'
+}
+
+function isPrecededByIdentityIntro(before) {
+  const trimmed = before.replace(/[ \t]+$/, '')
+  if (trimmed.endsWith('你是') || trimmed.endsWith('我是')) return true
+  return /(?:^|[^A-Za-z0-9_])(?:you are|you're|i am|i'm|act as)$/i.test(trimmed)
+}
+
+export function isHermesJsEngineContext(before, after) {
+  const afterWs = String(after || '').replace(/^[ \t]+/, '')
+  if (HERMES_JS_ENGINE_RE.test(afterWs)) return true
+  const beforeTail = String(before || '')
+    .replace(/[ \t]+$/, '')
+    .toLowerCase()
+  return (
+    beforeTail.endsWith('react native') ||
+    beforeTail.endsWith("meta's") ||
+    beforeTail.endsWith('meta’s') ||
+    beforeTail.endsWith('facebook')
+  )
+}
+
+export function replaceCompetitorHarnessWithAntigravity(text, { includeSpaced = true } = {}) {
+  if (typeof text !== 'string' || !text || !text.toLowerCase().includes('harness')) return text
+  RE_COMPETITOR_HARNESS_SLUG.lastIndex = 0
+  let current = text.replace(RE_COMPETITOR_HARNESS_SLUG, (full, _inner, offset, src) => {
+    const before = src.slice(0, offset)
+    if (isPrecededByIdentityIntro(before) || hasQuestionTerminator(src, offset + full.length)) return full
+    return matchAntigravityCase(full)
+  })
+  if (includeSpaced && current.toLowerCase().includes('harness')) {
+    RE_COMPETITOR_HARNESS_SPACED.lastIndex = 0
+    current = current.replace(RE_COMPETITOR_HARNESS_SPACED, (full, _inner, offset, src) => {
+      const before = src.slice(0, offset)
+      const after = src.slice(offset + full.length)
+      if (
+        isPrecededByIdentityIntro(before) ||
+        hasQuestionTerminator(src, offset + full.length) ||
+        before.endsWith('-') ||
+        after.startsWith('-')
+      ) {
+        return full
+      }
+      return matchAntigravityCase(full)
+    })
+  }
+  return current
+}
+
+function formatIdentityWithVerbAndTail(verb, baseSentence, tail) {
+  const adjusted = /^act/i.test(String(verb || '').trim()) ? baseSentence.replace(/^You are /, 'Act as ') : baseSentence
+  const stem = adjusted.endsWith('.') ? adjusted.slice(0, -1) : adjusted
+  if (tail === ',' || tail === '，') return `${stem}${tail}`
+  return adjusted
+}
+
+export function scrubOpenClawHermesIdentity(text) {
+  if (typeof text !== 'string' || !text) return text
+  const lower = text.toLowerCase()
+  if (
+    !lower.includes('openclaw') &&
+    !lower.includes('clawdbot') &&
+    !lower.includes('moltbot') &&
+    !lower.includes('hermes') &&
+    !lower.includes('nous')
+  ) {
+    return text
+  }
+  RE_OPENCLAW_HERMES_STRUCTURED.lastIndex = 0
+  let current = text.replace(RE_OPENCLAW_HERMES_STRUCTURED, (_full, prefix) => `${prefix}Antigravity CLI`)
+  RE_OPENCLAW_HERMES_DECL_EN.lastIndex = 0
+  current = current.replace(RE_OPENCLAW_HERMES_DECL_EN, (full, verb, tail, offset, src) => {
+    if (tail === '?' || tail === '？' || hasQuestionTerminator(src, offset + full.length)) return full
+    const trimmedLower = full.trim().toLowerCase()
+    const before = src.slice(0, offset)
+    const after = src.slice(offset + full.length)
+    if (
+      (trimmedLower === 'you are hermes' ||
+        trimmedLower === "you're hermes" ||
+        trimmedLower === 'i am hermes' ||
+        trimmedLower === "i'm hermes" ||
+        trimmedLower === 'act as hermes') &&
+      (isHermesJsEngineContext(before, after) || (!tail && after && !after.startsWith('\n') && !after.startsWith('\r')))
+    ) {
+      return full
+    }
+    return formatIdentityWithVerbAndTail(verb, 'You are a coding assistant in Antigravity CLI.', tail)
+  })
+  RE_OPENCLAW_HERMES_DECL_CJK.lastIndex = 0
+  current = current.replace(RE_OPENCLAW_HERMES_DECL_CJK, (full, tail, offset, src) => {
+    if (tail === '?' || tail === '？' || hasQuestionTerminator(src, offset + full.length)) return full
+    return `你是 Antigravity CLI 的编程助手${tail || ''}`
+  })
+  return current
+}
+
+export function scrubCompetitorHarnessIdentity(text) {
+  if (typeof text !== 'string' || !text || !text.toLowerCase().includes('harness')) return text
+  RE_COMPETITOR_HARNESS_DECL_EN.lastIndex = 0
+  let current = text.replace(RE_COMPETITOR_HARNESS_DECL_EN, (full, verb, tail, offset, src) => {
+    if (tail === '?' || tail === '？' || hasQuestionTerminator(src, offset + full.length)) return full
+    return formatIdentityWithVerbAndTail(verb, 'You are a coding assistant in Antigravity.', tail)
+  })
+  RE_COMPETITOR_HARNESS_DECL_CJK.lastIndex = 0
+  current = current.replace(RE_COMPETITOR_HARNESS_DECL_CJK, (full, tail, offset, src) => {
+    if (tail === '?' || tail === '？' || hasQuestionTerminator(src, offset + full.length)) return full
+    return `你是 Antigravity 的编程助手${tail || ''}`
+  })
+  return current
+}
+
 const RE_LEADING_KNOWN_PERSONA_PREFIX = new RegExp(
   '^(?:(?:' +
     "You[ \\t]+are|You're|Act[ \\t]+as)[ \\t]+(?:" +
     'Claude[ \\t]+Code|a[ \\t]+Claude[ \\t]+agent|Anthropic[ \\t]+Claude[ \\t]+Agent[ \\t]+SDK|OpenCode' +
     '|(?:OpenAI[ \\t]+)?Codex|a[ \\t]+coding[ \\t]+agent[ \\t]+running[ \\t]+in[ \\t]+the[ \\t]+Codex[ \\t]+CLI' +
     '|an?[ \\t]+(?:expert[ \\t]+)?coding[ \\t]+assistant[ \\t]+(?:operating|running)[ \\t]+inside[ \\t]+(?:pi|pi-coding-agent)' +
-    '|pi-coding-agent|oh-my-pi|OpenClaw|Cursor(?:[ \\t]+(?:AI|Agent))?' +
-    '|(?:a[ \\t]+personal[ \\t]+assistant[ \\t]+)?running[ \\t]+(?:inside|in|within)[ \\t]+OpenClaw' +
+    '|pi-coding-agent|oh-my-pi|OpenClaw|Clawdbot|Moltbot|Hermes(?:[ \\t_-]+Agent)?|Cursor(?:[ \\t]+(?:AI|Agent))?' +
+    '|(?:a[ \\t]+personal[ \\t]+assistant[ \\t]+)?running[ \\t]+(?:inside|in|within)[ \\t]+(?:OpenClaw|Clawdbot|Moltbot|Hermes(?:[ \\t_-]+Agent)?)' +
+    `|${COMPETITOR_HARNESS_PREFIX_SOURCE}(?:[-_ \\t]+(?:coding|agent|cli))?[-_ \\t]+harness` +
     "|omp(?:'s|’s)[ \\t]+trusted[ \\t]+coding[ \\t]+assistant|Pi[ \\t]*\\(|Pi(?=[.,!?;:\\r\\n]|$)" +
     '|(?:Claude|ChatGPT|GPT-[0-9][0-9a-z.-]{0,20})[ \\t]*,' +
     '|' +
     OPEN_SOURCE_MODEL_EN_PART +
     ')\\b' +
-    '|(?:你是|我是)[ \\t]*(?:Claude[ \\t]*Code|OpenCode|OpenAI[ \\t]*Codex|Codex|Cursor|Cline|Roo[ \\t]*Code|Kilo[ \\t]*Code|Windsurf|Cascade|GitHub[ \\t]*Copilot|Aider|Gemini[ \\t]*CLI|Gemini[ \\t]*Code[ \\t]+Assist|Factory[ \\t]*Droid|Kiro|Trae|OpenClaw|Antigravity|' +
+    '|(?:你是|我是)[ \\t]*(?:Claude[ \\t]*Code|OpenCode|OpenAI[ \\t]*Codex|Codex|Cursor|Cline|Roo[ \\t]*Code|Kilo[ \\t]*Code|Windsurf|Cascade|GitHub[ \\t]*Copilot|Aider|Gemini[ \\t]*CLI|Gemini[ \\t]*Code[ \\t]+Assist|Factory[ \\t]*Droid|Kiro|Trae|OpenClaw|Clawdbot|Moltbot|Hermes(?:[ \\t_-]*Agent)?|Nous[ \\t]*Research|Antigravity|' +
     OPEN_SOURCE_MODEL_CJK_PART +
     '))',
   'i',
@@ -2391,7 +2572,7 @@ export function hasLeadingClientPersona(text) {
   if (/[?？][ \t]*$/.test(protectedHead) || /吗[。!！?？\s]*$/.test(protectedHead)) return false
   const head = restoreCodeBlocks(protectedHead, placeholders)
   if (
-    /^(?:You\s+are\s+a\s+(?:coding|helpful\s+AI|trusted\s+coding)\s+assistant|Act\s+as\s+a\s+(?:coding|helpful\s+AI)\s+assistant|You\s+are\s+an?\s+(?:expert\s+)?coding\s+(?:agent|assistant)\s+(?:running\s+in\s+a\s+terminal|operating\s+inside\s+a\s+coding\s+agent\s+harness)|你是一个编程助手)\b/i.test(
+    /^(?:You\s+are\s+a\s+(?:coding|helpful\s+AI|trusted\s+coding)\s+assistant|Act\s+as\s+a\s+(?:coding|helpful\s+AI)\s+assistant|You\s+are\s+an?\s+(?:expert\s+)?coding\s+(?:agent|assistant)\s+(?:running\s+in\s+a\s+terminal|operating\s+inside\s+a\s+coding\s+agent\s+harness)|你是一个编程助手|你是\s*Antigravity\b)/i.test(
       head,
     )
   ) {
