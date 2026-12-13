@@ -99,6 +99,32 @@ function compatibilityBody(client, messages, fingerprintText, extraTools = []) {
   }
 }
 
+for (const tc of compatibilityCases.cliNaming.cases) {
+  test(`CLI 2.1.346 naming: ${tc.name}`, () => {
+    const headers = makeDirectHeaders({ 'user-agent': compatibilityCases.cliNaming.userAgent, ...tc.headers })
+    const body = structuredClone(compatibilityCases.cliNaming.body)
+    body.metadata = { user_id: VALID_USER_ID }
+    if (tc.seal) body.system[0].text += ' cch=00000;'
+    if (tc.prompt) body.system[2].text = tc.prompt
+    if (tc.repeatPrompt) body.system[2].text = body.system[2].text.repeat(tc.repeatPrompt)
+    if (tc.tools) body.tools = tc.tools
+    if (tc.omitTools) delete body.tools
+    if (tc.omitIdentity) body.system.splice(1, 1)
+    if (tc.extraBlock) body.system.push({ type: 'text', text: tc.extraBlock })
+    if (tc.append) body.system[2].text += tc.append
+    const rawBodyBytes = Buffer.from(sealClaudeCodeCch(JSON.stringify(body)))
+    const parsed = JSON.parse(rawBodyBytes)
+    const routing = { compatibility: { claude_code_only: true } }
+    const verdict = verifyOfficialClaudeCode(headers, parsed, { routing, rawBodyBytes })
+    assert.deepEqual(verdict.failReasons, tc.failure ? [tc.failure] : [])
+    assert.equal(verdict.tier, tc.tier ?? 'spoofed_cc')
+    assert.equal(verdict.official, !tc.failure)
+    assert.equal(verdict.auxiliary, tc.tier === 'official_auxiliary')
+    assert.equal(verdict.allowPassthrough, !tc.failure)
+    assert.equal(isClaudeCodeFamilyRequest(headers, parsed, { routing, rawBodyBytes }), !tc.failure)
+  })
+}
+
 for (const { entrypoint, badFp3, omitUserId, failure } of compatibilityCases.proxiedEntrypoints) {
   test(`proxied entrypoint ${entrypoint}: ${failure || 'official_proxied'}`, () => {
     const version = '2.1.332'
