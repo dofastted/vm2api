@@ -989,13 +989,13 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
 }
 
 #[tokio::test]
-#[ignore = "backend CI provides Node, PostgreSQL and Redis"]
+#[ignore = "requires Node with project dependencies, PostgreSQL and Redis"]
 async fn embedded_usage_shared_redis() {
     check_embedded_usage(None).await;
 }
 
 #[tokio::test]
-#[ignore = "backend CI provides Node, PostgreSQL and a separate Redis state DB"]
+#[ignore = "requires Node with project dependencies, PostgreSQL and separate Redis cache and state DBs"]
 async fn embedded_usage_split_redis() {
     let state_url = test_redis_state_url().expect("test state Redis required");
     check_embedded_usage(Some(&state_url)).await;
