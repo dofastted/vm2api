@@ -99,6 +99,44 @@ function compatibilityBody(client, messages, fingerprintText, extraTools = []) {
   }
 }
 
+for (const { entrypoint, badFp3, omitUserId, failure } of compatibilityCases.proxiedEntrypoints) {
+  test(`proxied entrypoint ${entrypoint}: ${failure || 'official_proxied'}`, () => {
+    const version = '2.1.332'
+    const text = 'Please explain the synthetic relay regression.'
+    const body = compatibilityBody({ version, entrypoint }, [{ role: 'user', content: text }], text)
+    const fp3 = badFp3 ? '000' : computeFingerprintFromTextUtf16(text, version)
+    body.system[0].text = `x-anthropic-billing-header: cc_version=${version}.${fp3}; cc_entrypoint=${entrypoint}; cch=00000;`
+    if (omitUserId) delete body.metadata.user_id
+    const rawBodyBytes = Buffer.from(sealClaudeCodeCch(JSON.stringify(body)))
+    const verdict = verifyOfficialClaudeCode({ 'user-agent': 'synthetic-relay/1.0' }, JSON.parse(rawBodyBytes), {
+      detectProxiedOfficialCc: true,
+      rawBodyBytes,
+    })
+    assert.equal(verdict.billing.fp3Verified, !badFp3)
+    assert.deepEqual(verdict.failReasons, failure ? [failure] : [])
+    assert.equal(verdict.tier, failure ? 'third_party' : 'official_proxied')
+    assert.equal(verdict.allowPassthrough, !failure)
+  })
+}
+
+test('proxied t3-code entrypoint passes the verifier and is still identified by the T3 Code client block', async () => {
+  const { detectBlockableClient } = await import('../../src/lib/identity/blocked-clients.mjs')
+  const version = '2.1.332'
+  const text = 'Please explain the synthetic relay regression.'
+  const t3Tool = { name: 'mcp__t3-code__send_to_user', input_schema: { type: 'object' } }
+  const body = compatibilityBody({ version, entrypoint: 't3-code' }, [{ role: 'user', content: text }], text, [t3Tool])
+  body.system[0].text = `${body.system[0].text} cch=00000;`
+  const rawBodyBytes = Buffer.from(sealClaudeCodeCch(JSON.stringify(body)))
+  const parsed = JSON.parse(rawBodyBytes)
+  const verdict = verifyOfficialClaudeCode({ 'user-agent': 'synthetic-relay/1.0' }, parsed, {
+    detectProxiedOfficialCc: true,
+    rawBodyBytes,
+  })
+  assert.deepEqual(verdict.failReasons, [])
+  assert.equal(verdict.tier, 'official_proxied')
+  assert.equal(detectBlockableClient(parsed)?.id, 't3_code')
+})
+
 for (const client of compatibilityCases.clients) {
   for (const tc of compatibilityCases.localCommands) {
     test(`local command fp3 compatibility: ${client.userAgent} / ${tc.name}`, () => {

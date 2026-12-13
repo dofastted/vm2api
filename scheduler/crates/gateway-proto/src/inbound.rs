@@ -75,6 +75,9 @@ const ALLOWED_PROXIED_ENTRYPOINTS: &[&str] = &[
     "cowork",
     "desktop",
     "local-agent",
+    "orca",
+    "t3-code",
+    "lobehub",
 ];
 
 const OPTIONAL_USER_ID_PROXIED_ENTRYPOINTS: &[&str] = &["claude-desktop-3p", "sdk-ts"];
