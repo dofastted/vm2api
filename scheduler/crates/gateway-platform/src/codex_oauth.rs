@@ -1386,6 +1386,7 @@ struct ToolCallItemState {
 pub struct ResponsesUpstreamEventDecoder {
     origin_account_id: Option<CompactString>,
     message_started: bool,
+    saw_stream_activity: bool,
     terminated: bool,
     emitted_stop: bool,
     saw_tool_call: bool,
@@ -1972,6 +1973,10 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
             .or_else(|| event.filter(|e| !e.is_empty() && *e != "response"))
             .unwrap_or("");
 
+        if !ev_type.is_empty() {
+            self.saw_stream_activity = true;
+        }
+
         if let Some(resp_obj) = val.get("response").and_then(Value::as_object) {
             if let Some(id) = resp_obj
                 .get("id")
@@ -2203,8 +2208,13 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
     }
 
     fn finish(&mut self, _out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
-        // Iron Rule 6: NEVER synthesize a fake Stop event on truncated TCP streams!
-        // `FlatResultCollector` and client SSE encoders detect truncation when `Stop` is absent.
+        if self.saw_stream_activity && !self.terminated {
+            // Iron Rule 6: NEVER synthesize a fake Stop event on truncated streams!
+            // Fail closed at EOF so streaming callers record `incomplete` instead of `verified`.
+            return Err(DecodeError::MalformedFrame(
+                "truncated Responses SSE stream: missing terminal response event".to_owned(),
+            ));
+        }
         Ok(())
     }
 }
@@ -3119,5 +3129,68 @@ mod tests {
             .fill(&AttemptDraft::from_shared(Arc::new(req_lite_true)), &ctx)
             .unwrap();
         assert_eq!(out_lite_true.payload.parallel_tool_calls, None);
+    }
+
+    #[test]
+    fn responses_decoder_finish_fails_closed_on_truncated_stream_without_terminal_event() {
+        // Clean EOF after partial output without `response.completed` / `incomplete` / `failed`
+        // must return `Err(DecodeError::MalformedFrame(_))` without fabricating `Stop`.
+        let mut trunc = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        trunc
+            .decode_chunk(
+                None,
+                &json!({"type": "response.created", "response": {"id": "resp_cut", "model": "gpt-5.4"}})
+                    .to_string(),
+                &mut events,
+            )
+            .unwrap();
+        trunc
+            .decode_chunk(
+                None,
+                &json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1", "delta": "partial"})
+                    .to_string(),
+                &mut events,
+            )
+            .unwrap();
+        let err = trunc.finish(&mut events).unwrap_err();
+        assert!(matches!(err, DecodeError::MalformedFrame(_)));
+        assert!(!trunc.has_emitted_stop());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::Stop { .. }))
+        );
+
+        // Empty stream with no activity returns `Ok(())`.
+        let mut empty = ResponsesUpstreamEventDecoder::new();
+        let mut empty_events = Vec::new();
+        empty.finish(&mut empty_events).unwrap();
+
+        // Stream terminated by `response.failed` returns `Ok(())` (error already emitted).
+        let mut failed = ResponsesUpstreamEventDecoder::new();
+        let mut failed_events = Vec::new();
+        failed
+            .decode_chunk(
+                None,
+                &json!({"type": "response.created", "response": {"id": "resp_err", "model": "gpt-5.4"}})
+                    .to_string(),
+                &mut failed_events,
+            )
+            .unwrap();
+        failed
+            .decode_chunk(
+                None,
+                &json!({"type": "response.failed", "response": {"id": "resp_err", "status": "failed", "error": {"code": "server_error", "message": "upstream drop"}}})
+                    .to_string(),
+                &mut failed_events,
+            )
+            .unwrap();
+        failed.finish(&mut failed_events).unwrap();
+        assert!(
+            failed_events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::Error(_)))
+        );
     }
 }
