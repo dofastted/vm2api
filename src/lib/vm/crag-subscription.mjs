@@ -32,6 +32,39 @@ const MAX_DEFERRED_RELEASES = 10000
 const MAX_DEFERRED_RELEASE_BYTES = 4 * 1024 * 1024
 const MAX_REDEEM_INTENT_BYTES = 1024
 const ENABLED_PROBE_CONCURRENCY = 8
+// Expired-host background probe backoff ladder: 1m -> 5m -> 15m -> 30m -> 60m cap.
+const EXPIRY_PROBE_BACKOFF_MS = [60_000, 300_000, 900_000, 1_800_000, 3_600_000]
+const FORCE_STATUS_PROBE_MIN_INTERVAL_MS = 60_000
+const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 1_000
+const MAX_TRANSIENT_RETRY_DELAY_MS = 5_000
+const RETRYABLE_READ_ACTIONS = new Set(['status', 'orders'])
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504])
+
+function parseRetryAfterSec(headerValue) {
+  if (!headerValue) return 0
+  const seconds = Number(String(headerValue).trim())
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(3600, Math.ceil(seconds))
+  const dateMs = Date.parse(headerValue)
+  if (Number.isFinite(dateMs)) {
+    const delta = Math.ceil((dateMs - Date.now()) / 1000)
+    return delta > 0 ? Math.min(3600, delta) : 0
+  }
+  return 0
+}
+
+function applyJitter(ms, jitterRatio = 0.15) {
+  if (!(ms > 0) || !(jitterRatio > 0)) return ms
+  const factor = 1 + (Math.random() * 2 - 1) * jitterRatio
+  return Math.max(1, Math.round(ms * factor))
+}
+
+function sleepMs(ms) {
+  if (!(ms > 0)) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
 const terminalRedeem = new Map([
   ['redeem_unavailable', 404],
   ['host_redeem_conflict', 409],
@@ -602,6 +635,10 @@ export function createCragSubscription({
   netDirectory = NET_DIRECTORY,
   dmiUuidFile = DMI_UUID_FILE,
   cpuInfoFile = CPU_INFO_FILE,
+  transientRetryDelayMs = DEFAULT_TRANSIENT_RETRY_DELAY_MS,
+  expiryBackoffMs = EXPIRY_PROBE_BACKOFF_MS,
+  expiryJitterRatio = 0.15,
+  forceStatusProbeIntervalMs = FORCE_STATUS_PROBE_MIN_INTERVAL_MS,
 } = {}) {
   if (origin !== AUTHORITY && !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(origin)) throw fail()
   const publicDir = cragSubscriptionPublicDirectory(projectRoot)
@@ -642,6 +679,22 @@ export function createCragSubscription({
   let lastExpiryProbe
   let lastForceStatusProbe = 0
   let localRightsCache = null
+  let lastRemoteProjection = null
+  let inFlightStatus = null
+  let supportsKnownRevision = true
+  let consecutiveProbeFailures = 0
+
+  function resetExpiryProbeBackoff() {
+    lastExpiryProbe = undefined
+    consecutiveProbeFailures = 0
+  }
+
+  function nextExpiryBackoffMs(attempt, retryAfterSec = 0) {
+    const ladder = Array.isArray(expiryBackoffMs) && expiryBackoffMs.length ? expiryBackoffMs : EXPIRY_PROBE_BACKOFF_MS
+    const idx = Math.min(Math.max(0, attempt), ladder.length - 1)
+    const base = applyJitter(ladder[idx], expiryJitterRatio)
+    return retryAfterSec > 0 ? Math.max(base, retryAfterSec * 1000) : base
+  }
 
   function fileStatSig(file) {
     try {
@@ -886,6 +939,9 @@ export function createCragSubscription({
     publish(hostFile, hostId, 0o644)
     publish(uuidFile, uuid, 0o644)
     publish(keyFile, randomBytes(32).toString('base64url'), 0o600)
+    resetExpiryProbeBackoff()
+    lastRemoteProjection = null
+    localRightsCache = null
     return { hostId, uuid, source }
   }
 
@@ -1072,16 +1128,54 @@ export function createCragSubscription({
     )
   }
 
+  async function fetchHostStatus(
+    hostId,
+    key,
+    previous,
+    { allowKnownRevision = false, allowRecovery = true, retryTransient = true } = {},
+  ) {
+    const knownRevision =
+      allowKnownRevision && supportsKnownRevision && previous?.claims && safeTime(previous.claims.revision)
+        ? previous.claims.revision
+        : undefined
+    if (knownRevision !== undefined) {
+      try {
+        const remote = await authority('status', hostId, key, { known_revision: knownRevision }, allowRecovery, {
+          retryTransient,
+        })
+        if (remote?.unchanged === true && remote.revision === knownRevision && safeTime(remote.expires_at)) {
+          return remote
+        }
+        return remote
+      } catch (error) {
+        if (error?.code !== 'invalid_request') throw error
+        // Older Authority rejects unknown fields with 400 invalid_request; fall back cleanly.
+        supportsKnownRevision = false
+      }
+    }
+    return authority('status', hostId, key, undefined, allowRecovery, { retryTransient })
+  }
+
   async function refreshExpired(hostId, previous, background = false, { forceStatusCheck = false } = {}) {
     if (!previous || (!forceStatusCheck && previous.claims.expires_at * 1000 > Date.now())) return previous
-    const remote = await authority('status', hostId, credential(hostId))
+    const remote = await fetchHostStatus(hostId, credential(hostId), previous, {
+      allowKnownRevision: true,
+      retryTransient: !background,
+    })
+    if (remote?.unchanged === true) {
+      if (background && (exclusiveState || !unchangedRights({ hostId, pending: false, previous }, readLocalRights())))
+        return
+      return previous
+    }
     const confirmed = verifyRights(hostId, remote, previous)
     if (background && (exclusiveState || !unchangedRights({ hostId, pending: false, previous }, readLocalRights())))
       return
+    lastRemoteProjection = { code: confirmed.code, rights: confirmed.rights }
     if (confirmed.code === previous.code) return confirmed
     if (current(hostId)?.code !== previous.code) throw invalidRights()
     checkNoIntent()
     publish(entitlementFile, confirmed.code, 0o644)
+    resetExpiryProbeBackoff()
     if (!exclusiveScope.getStore()) {
       await syncOnlineBindings({ throwOnLocalFailure: false })
     }
@@ -1094,19 +1188,50 @@ export function createCragSubscription({
     const { hostId, claims, pending, previous } = readLocalRights()
     const now = Date.now()
     if (pending || !claims) return
+    let attempt = 0
     if (forceStatusCheck) {
       if (now < lastForceStatusProbe) return
-      lastForceStatusProbe = now + 10_000
+      lastForceStatusProbe = now + forceStatusProbeIntervalMs
     } else {
-      if (claims.expires_at * 1000 > now) return
-      if (lastExpiryProbe?.code === previous.code && now < lastExpiryProbe.retryAfter) return
-      lastExpiryProbe = { code: previous.code, retryAfter: now + 30_000 }
+      if (claims.expires_at * 1000 > now) {
+        if (lastExpiryProbe || consecutiveProbeFailures) resetExpiryProbeBackoff()
+        return
+      }
+      if (lastExpiryProbe?.code === previous.code) {
+        if (now < lastExpiryProbe.retryAfter) return
+        attempt = lastExpiryProbe.attempt
+      }
+      lastExpiryProbe = {
+        code: previous.code,
+        attempt: attempt + 1,
+        retryAfter: now + nextExpiryBackoffMs(attempt),
+      }
     }
     expiryProbe = refreshExpired(hostId, previous, true, { forceStatusCheck })
     try {
       const confirmed = await expiryProbe
-      if (!confirmed && !forceStatusCheck) lastExpiryProbe = undefined
+      if (!forceStatusCheck) {
+        if (!confirmed) {
+          lastExpiryProbe = undefined
+        } else if (confirmed.code !== previous.code) {
+          resetExpiryProbeBackoff()
+        } else {
+          consecutiveProbeFailures = 0
+        }
+      }
       return confirmed
+    } catch (error) {
+      if (!forceStatusCheck) {
+        consecutiveProbeFailures += 1
+        // Allow one transient failure with a grace retry at the first step before escalating backoff.
+        const backoffStep = consecutiveProbeFailures === 1 ? 0 : attempt
+        lastExpiryProbe = {
+          code: previous.code,
+          attempt: backoffStep + 1,
+          retryAfter: Date.now() + nextExpiryBackoffMs(backoffStep, error?.retryAfterSec || 0),
+        }
+      }
+      throw error
     } finally {
       expiryProbe = undefined
     }
@@ -1376,9 +1501,29 @@ export function createCragSubscription({
           rights = confirmed.rights
         } else if (claims) {
           try {
-            const remote = await authority('status', hostId, credential(hostId))
-            if (remote.entitlement === previous.code) {
+            const key = credential(hostId)
+            const hasCachedProjection = lastRemoteProjection?.code === previous.code && previous.claims.version === 2
+            const flightKey = `${hostId}:${previous.code}:${hasCachedProjection ? 'kr' : 'full'}`
+            let remote
+            if (inFlightStatus?.key === flightKey) {
+              remote = await inFlightStatus.promise
+            } else {
+              const promise = fetchHostStatus(hostId, key, previous, {
+                allowKnownRevision: hasCachedProjection,
+                retryTransient: true,
+              })
+              inFlightStatus = { key: flightKey, promise }
+              try {
+                remote = await promise
+              } finally {
+                if (inFlightStatus?.promise === promise) inFlightStatus = null
+              }
+            }
+            if (remote?.unchanged === true && lastRemoteProjection?.code === previous.code) {
+              rights = lastRemoteProjection.rights
+            } else if (remote.entitlement === previous.code) {
               rights = projection(remote, claims)
+              lastRemoteProjection = { code: previous.code, rights }
             } else if (remote.entitlement && !exclusiveState) {
               const next = verifyRights(hostId, remote, previous)
               if (
@@ -1388,6 +1533,8 @@ export function createCragSubscription({
                 !load(intentFile, 0o600, MAX_REDEEM_INTENT_BYTES)
               ) {
                 publish(entitlementFile, next.code, 0o644)
+                resetExpiryProbeBackoff()
+                lastRemoteProjection = { code: next.code, rights: next.rights }
                 await syncOnlineBindings({ throwOnLocalFailure: false })
                 if (mayRetry) return status(next, false)
               }
@@ -1418,6 +1565,8 @@ export function createCragSubscription({
                   publish(hostFile, hostId, 0o644, true)
                 }
                 publish(entitlementFile, next.code, 0o644)
+                resetExpiryProbeBackoff()
+                lastRemoteProjection = { code: next.code, rights: next.rights }
                 await syncOnlineBindings({ throwOnLocalFailure: false })
                 // Immediately bind our random local credential on the Authority to replace the
                 // temporary direct-credit placeholder so sensitive routes stay authenticated.
@@ -1545,35 +1694,66 @@ export function createCragSubscription({
     await recoverCredential(hostId)
   }
 
-  async function authority(action, hostId, key, extra, allowRecovery = true) {
+  async function authority(
+    action,
+    hostId,
+    key,
+    extra,
+    allowRecovery = true,
+    { retryTransient = RETRYABLE_READ_ACTIONS.has(action) } = {},
+  ) {
+    const maxAttempts = retryTransient ? 2 : 1
     let requestId
     let status
     let code
-    try {
-      const headers = { 'content-type': 'application/json', accept: 'application/json' }
-      if (key) headers.authorization = `Bearer ${key}`
-      const response = await fetchImpl(`${origin}/v1/host-subscriptions/${action}`, {
-        method: 'POST',
-        redirect: 'error',
-        cache: 'no-store',
-        signal: AbortSignal.timeout(8000),
-        headers,
-        body: JSON.stringify(action === 'migrate' ? extra : { host_id: hostId, ...extra }),
-      })
-      const id = response.headers.get('x-request-id')
-      if (authorityRequestId.test(id ?? '')) requestId = id
-      status = response.status
-      const envelope = await responseJson(response)
-      if (response.ok && envelope?.ok === true && envelope.data && typeof envelope.data === 'object')
-        return envelope.data
-      if (envelope?.ok === false && authorityErrors.get(envelope.error?.code) === status) {
-        code = envelope.error.code
+    let retryAfterSec = 0
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      requestId = undefined
+      status = undefined
+      code = undefined
+      retryAfterSec = 0
+      let transientFailure = false
+      try {
+        const headers = { 'content-type': 'application/json', accept: 'application/json' }
+        if (key) headers.authorization = `Bearer ${key}`
+        const response = await fetchImpl(`${origin}/v1/host-subscriptions/${action}`, {
+          method: 'POST',
+          redirect: 'error',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(8000),
+          headers,
+          body: JSON.stringify(action === 'migrate' ? extra : { host_id: hostId, ...extra }),
+        })
+        const id = response.headers.get('x-request-id')
+        if (authorityRequestId.test(id ?? '')) requestId = id
+        status = response.status
+        retryAfterSec = parseRetryAfterSec(response.headers.get('retry-after'))
+        if (RETRYABLE_HTTP_STATUSES.has(status)) {
+          transientFailure = true
+        }
+        const envelope = await responseJson(response)
+        if (response.ok && envelope?.ok === true && envelope.data && typeof envelope.data === 'object')
+          return envelope.data
+        if (envelope?.ok === false && authorityErrors.get(envelope.error?.code) === status) {
+          code = envelope.error.code
+        }
+      } catch {
+        // A transport or decoding failure does not prove the Authority rejected the operation.
+        transientFailure = !code
       }
-    } catch {
-      // A transport or decoding failure does not prove the Authority rejected the operation.
+      if (attempt < maxAttempts && transientFailure && !code) {
+        const delayMs =
+          retryAfterSec > 0
+            ? Math.min(MAX_TRANSIENT_RETRY_DELAY_MS, retryAfterSec * 1000)
+            : applyJitter(transientRetryDelayMs, 0.2)
+        await sleepMs(delayMs)
+        continue
+      }
+      break
     }
     const error = code ? fail(code, status) : fail('crag_subscription_authority_unavailable', 502)
     if (requestId) error.authorityRequestId = requestId
+    if (retryAfterSec > 0) error.retryAfterSec = retryAfterSec
     if (code === 'auth_forbidden' && allowRecovery && key) {
       let replacement
       try {
@@ -1594,7 +1774,7 @@ export function createCragSubscription({
       }
       // Retry once, never in a loop: a replacement the Authority just accepted
       // that is rejected again is a real failure, not something to grind on.
-      if (replacement) return await authority(action, hostId, replacement, extra, false)
+      if (replacement) return await authority(action, hostId, replacement, extra, false, { retryTransient })
       error.recovery = 'not_activated'
     }
     throw error
@@ -1744,6 +1924,8 @@ export function createCragSubscription({
     if (Object.hasOwn(intent, 'host_package_sha256')) assertHostPackage(projectRoot, intent.host_package_sha256)
     const confirmed = verifyRights(hostId, data, previous)
     publish(entitlementFile, confirmed.code, 0o644)
+    resetExpiryProbeBackoff()
+    lastRemoteProjection = { code: confirmed.code, rights: confirmed.rights }
     // This private receipt links a successful same-voucher redeem response to
     // signed rights. A generic host status response must never create it.
     publish(
@@ -2030,6 +2212,8 @@ export function createCragSubscription({
     const options = { seat, verifiedRights: claims, preferInstalled: false }
     activateCragSubscriptionBinding(projectRoot, vm, slotPermit, { ...options, candidateEntitlement: code })
     publish(entitlementFile, code, 0o644)
+    resetExpiryProbeBackoff()
+    lastRemoteProjection = null
     return activateCragSubscriptionBinding(projectRoot, vm, slotPermit, options)
   }
 
@@ -2083,6 +2267,8 @@ export function createCragSubscription({
       }
     }
     publish(entitlementFile, confirmed.code, 0o644)
+    resetExpiryProbeBackoff()
+    lastRemoteProjection = { code: confirmed.code, rights: confirmed.rights }
     if (intent.action === 'release' && intent.reclaim === true) {
       const target = getTarget
         ? await getTarget(intent.vm_id)
@@ -2402,6 +2588,8 @@ export function createCragSubscription({
           candidateEntitlement: confirmed.code,
         })
         publish(entitlementFile, confirmed.code, 0o644)
+        resetExpiryProbeBackoff()
+        lastRemoteProjection = { code: confirmed.code, rights: confirmed.rights }
         committedEntitlement = true
       } else if (data.entitlement !== previous.code) {
         throw invalidRights()
@@ -2419,7 +2607,11 @@ export function createCragSubscription({
     try {
       const remote = await authority('status', hostId, credential(hostId))
       const confirmed = verifyRights(hostId, remote, previous)
-      if (!previous || confirmed.code !== previous.code) publish(entitlementFile, confirmed.code, 0o644)
+      if (!previous || confirmed.code !== previous.code) {
+        publish(entitlementFile, confirmed.code, 0o644)
+        resetExpiryProbeBackoff()
+        lastRemoteProjection = { code: confirmed.code, rights: confirmed.rights }
+      }
     } catch {
       // Clear the stale order intent anyway; unconfirmed orders can retry via shop polling.
     }
@@ -2665,6 +2857,8 @@ export function createCragSubscription({
         }
         const confirmed = verifyRights(hostId, data, previous)
         publish(entitlementFile, confirmed.code, 0o644)
+        resetExpiryProbeBackoff()
+        lastRemoteProjection = { code: confirmed.code, rights: confirmed.rights }
         return status(confirmed)
       })
     },
@@ -2688,6 +2882,8 @@ export function createCragSubscription({
         // machine whose request never landed: rights gone locally, still held
         // remotely, and no way to prove either.
         for (const file of [entitlementFile, marker, deferredReleaseFile]) remove(file)
+        resetExpiryProbeBackoff()
+        lastRemoteProjection = null
         return { ...(await status()), released }
       })
     },
@@ -2782,6 +2978,8 @@ export function createCragSubscription({
               publish(hostFile, hostId, 0o644, true)
             }
             publish(entitlementFile, confirmed.code, 0o644)
+            resetExpiryProbeBackoff()
+            lastRemoteProjection = { code: confirmed.code, rights: confirmed.rights }
           }
           return {
             from_host_id: typeof data.from_host_id === 'string' ? data.from_host_id : fromHostId,
@@ -3063,6 +3261,8 @@ export function createCragSubscription({
             const trimmed = remote.entitlement.trim()
             verifyCragHostEntitlement(projectRoot, trimmed, hostId, { allowExpired: true })
             publish(entitlementFile, trimmed, 0o644)
+            resetExpiryProbeBackoff()
+            lastRemoteProjection = null
             if (!load(hostFile, 0o644, 64)) publish(hostFile, hostId, 0o644, true)
             const replacement = optionalCredential(hostId) || randomBytes(32).toString('base64url')
             await authority('recover', hostId, replacement, { entitlement: trimmed }, false)

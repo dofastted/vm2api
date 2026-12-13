@@ -3443,14 +3443,14 @@ server.listen(cfg.port, cfg.host, () => {
           maintainingGeminiSub = false
         })
       }
-      const geminiSubTimer = setInterval(maintainGeminiSub, 15_000).unref()
+      const geminiSubTimer = setInterval(maintainGeminiSub, 60_000).unref()
       onLeaderStop(() => clearInterval(geminiSubTimer))
       maintainGeminiSub()
       const refresh = () =>
         void cragSubscription.refreshExpiredEntitlement().catch(() => {
           console.warn('[crag-subscription] expired quota refresh deferred')
         })
-      const timer = setInterval(refresh, 15_000).unref()
+      const timer = setInterval(refresh, 60_000).unref()
       onLeaderStop(() => clearInterval(timer))
       refresh()
     }
