@@ -269,6 +269,7 @@
     "src/lib/admin/evidence-store.mjs",
     "src/lib/admin/request-log.mjs",
     "src/lib/admin/window-estimate.mjs",
+    "src/lib/core/device-id-trust.mjs",
     "src/lib/core/refusal-guard.mjs",
     "src/lib/core/refusal-similarity.mjs",
     "src/lib/cache/dashboard-cache.mjs",

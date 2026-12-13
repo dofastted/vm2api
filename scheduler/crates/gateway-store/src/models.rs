@@ -290,6 +290,20 @@ impl ApiKeyAuthRecord {
             .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
     }
 
+    /// Whether the inbound client device id (body/metadata `device_id`, `x-kin-device-id`,
+    /// machine-id headers) of requests on this key identifies the caller's own device.
+    ///
+    /// `api_keys.device_id_trust = 'untrusted'` marks a relay key: many end users are
+    /// forwarded through it and share the relay's device id, so risk identity must not
+    /// use it (no device-ban writes, no device-ban matches). Any other value, including a
+    /// missing column/record, is trusted, which keeps the pre-existing behavior.
+    /// Mirrors Node `src/lib/core/device-id-trust.mjs`.
+    pub fn trusts_inbound_device_id(&self) -> bool {
+        !self
+            .policy_str("device_id_trust")
+            .is_some_and(|v| v.eq_ignore_ascii_case("untrusted"))
+    }
+
     pub fn effective_expires_at(&self) -> Option<&str> {
         self.expires_at
             .as_deref()
@@ -1045,6 +1059,27 @@ pub struct RiskPrincipal {
     pub client_ip: Option<CompactString>,
 }
 
+impl RiskPrincipal {
+    /// Risk principal of a request authenticated by `api_key`. This is the single place
+    /// that applies the key's inbound device-id trust boundary: for a relay key
+    /// (`device_id_trust = 'untrusted'`) the inbound device id is dropped, so device bans
+    /// are neither written nor matched; the session id is kept.
+    pub fn for_api_key(
+        api_key: &ApiKeyAuthRecord,
+        session_id: Option<CompactString>,
+        device_id: Option<CompactString>,
+        client_ip: Option<CompactString>,
+    ) -> Self {
+        Self {
+            api_key_id: (!api_key.id.is_empty()).then(|| api_key.id.clone()),
+            owner_id: api_key.owner_id.clone(),
+            session_id,
+            device_id: device_id.filter(|_| api_key.trusts_inbound_device_id()),
+            client_ip,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BanRecord {
     pub scope: CompactString,
@@ -1128,6 +1163,38 @@ pub struct KeyRecentRequestsPage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn device_id_trust_defaults_to_trusted_and_relay_key_drops_device() {
+        let legacy = ApiKeyAuthRecord {
+            id: CompactString::const_new("k-legacy"),
+            ..ApiKeyAuthRecord::default()
+        };
+        assert!(legacy.trusts_inbound_device_id());
+        let trusted = ApiKeyAuthRecord {
+            id: CompactString::const_new("k-trusted"),
+            tier_policy: Some(json!({ "device_id_trust": "trusted" })),
+            ..ApiKeyAuthRecord::default()
+        };
+        assert!(trusted.trusts_inbound_device_id());
+        let relay = ApiKeyAuthRecord {
+            id: CompactString::const_new("k-relay"),
+            owner_id: Some(CompactString::const_new("usr_relay")),
+            tier_policy: Some(json!({ "device_id_trust": "untrusted" })),
+            ..ApiKeyAuthRecord::default()
+        };
+        assert!(!relay.trusts_inbound_device_id());
+
+        let dev = Some(CompactString::const_new("shared-relay-device"));
+        let sid = Some(CompactString::const_new("sess-12345678"));
+        let p = RiskPrincipal::for_api_key(&trusted, sid.clone(), dev.clone(), None);
+        assert_eq!(p.device_id, dev);
+        assert_eq!(p.api_key_id.as_deref(), Some("k-trusted"));
+        let p = RiskPrincipal::for_api_key(&relay, sid.clone(), dev, None);
+        assert_eq!(p.device_id, None);
+        assert_eq!(p.session_id, sid);
+        assert_eq!(p.owner_id.as_deref(), Some("usr_relay"));
+    }
 
     #[test]
     fn scheduler_owner_scope_matches_node_resource_owner_ssot() {

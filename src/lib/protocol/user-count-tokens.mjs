@@ -21,7 +21,12 @@ import {
   formatNodeKey,
   formatSchedulerError,
 } from '../scheduler/scheduler-runtime.mjs'
-import { classifyUpstream400, refusalAuditIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
+import {
+  classifyUpstream400,
+  refusalAuditIdentity,
+  requestTrustsInboundDevice,
+  riskPrincipal,
+} from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
 import { findAccount } from '../admin/panel-api.mjs'
 import { scopeAccountFromVm } from './jev-intercept.mjs'
@@ -342,6 +347,7 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
       body: inbound,
       headers: req?.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     }),
     channel: countTokensChannel,
     ...distillContext(req, inbound, {
@@ -889,6 +895,7 @@ export async function handleUserCountTokens(req, res, deps) {
         body: parsed.body,
         headers: req?.headers,
         principal: riskPrincipal(req),
+        trustDevice: requestTrustsInboundDevice(req),
       }),
       result: hop,
       policy,

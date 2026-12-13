@@ -1690,6 +1690,8 @@ export function createPanelHandler(ctx) {
       delete normalized.owner_id
       delete normalized.allowed_endpoints
       delete normalized.allowed_gemini_envs
+      // Risk trust boundary: only admins may stop a key's inbound device id from feeding device bans.
+      delete normalized.device_id_trust
     }
     const hasRequestQuota = Object.prototype.hasOwnProperty.call(body, 'quota_requests')
     const hasLegacyQuota = Object.prototype.hasOwnProperty.call(body, 'quota')
@@ -3844,6 +3846,7 @@ export function createPanelHandler(ctx) {
             api_endpoint_id: validEndpointId,
             allowed_endpoints: tierCfg.allowed_endpoints,
             allowed_gemini_envs: tierCfg.allowed_gemini_envs,
+            device_id_trust: input.device_id_trust,
             user_id: input.user_id,
             group_id: input.group_id,
             group_type: scope.group_type,
