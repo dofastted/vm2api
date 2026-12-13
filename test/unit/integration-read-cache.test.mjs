@@ -24,7 +24,7 @@ function setup({ freshMs = 10_000, staleMs = 120_000 } = {}) {
   const { token: other } = store.createToken({ name: 'afo-2', scopes: ['vms:read'] })
   const { token: noRead } = store.createToken({ name: 'no-read', scopes: ['overview:read'] })
   const clock = { t: 1_000_000 }
-  const panel = { builds: 0, fail: 0, version: 1, gate: null }
+  const panel = { builds: 0, fail: 0, version: 1, gate: null, writeGate: null }
   const handlePanel = async (req, res, url) => {
     assert.equal(req[INTEGRATION_DELEGATED], true)
     if (req.method === 'GET' && url.pathname === '/api/panel/vms') {
@@ -40,6 +40,9 @@ function setup({ freshMs = 10_000, staleMs = 120_000 } = {}) {
       return true
     }
     if (req.method === 'DELETE' && url.pathname === '/api/panel/vms/vm-1') {
+      // A real write takes a while and only changes the state when it lands, not when it is received.
+      if (panel.writeGate) await panel.writeGate
+      panel.version += 1
       res._integrationJson(res, 200, { ok: true, deleted: 'vm-1' })
       return true
     }
@@ -159,6 +162,47 @@ test('integration list cache: refresh=1 rebuilds, queries are separate, writes c
   await Promise.all([p1, p2])
   assert.equal(panel.builds, before + 1)
   assert.ok(builds > 0)
+})
+
+test('a read that lands while a write is in flight does not re-cache the pre-write list', async () => {
+  const { call, panel } = setup()
+  await call('/api/integration/v1/vms') // prime with v1
+  let land
+  panel.writeGate = new Promise((r) => {
+    land = r
+  })
+  const del = call('/api/integration/v1/vms/vm-1', undefined, 'DELETE')
+  await flush()
+  // The poller reads while the delete is still running: it may serve the pre-write list...
+  const during = await call('/api/integration/v1/vms')
+  assert.equal(during.body.data.items[0].v, 1)
+  land()
+  panel.writeGate = null
+  await del
+  // ... but once the write has landed, the next read must not be answered from that copy.
+  const after = await call('/api/integration/v1/vms')
+  assert.equal(after.body.data.items[0].v, 2, 'read after the write must not serve the pre-write copy')
+  assert.notEqual(after.cache, 'hit')
+})
+
+test('a rebuild started before a write does not land its pre-write result after the cache was cleared', async () => {
+  const { call, clock, panel } = setup()
+  await call('/api/integration/v1/vms') // prime with v1
+  clock.t += 11_000 // stale: the next read answers at once and starts a background rebuild
+  let open
+  panel.gate = new Promise((r) => {
+    open = r
+  })
+  const stale = await call('/api/integration/v1/vms')
+  assert.equal(stale.cache, 'stale')
+  panel.gate = null // the rebuild already in flight stays blocked; nothing after it is
+  await call('/api/integration/v1/vms/vm-1', undefined, 'DELETE') // version -> 2, cache cleared
+  open() // the pre-write rebuild now finishes, carrying v1
+  await flush()
+  await flush()
+  const after = await call('/api/integration/v1/vms')
+  assert.equal(after.body.data.items[0].v, 2, 'a rebuild from before the clear must not be stored')
+  assert.notEqual(after.cache, 'hit')
 })
 
 test('integration list cache can be switched off', async () => {

@@ -1038,6 +1038,9 @@ export function createIntegrationHandler({
       }
       return true
     } finally {
+      // Clear again once the write has run: the pre-write clear alone leaves a window in which a read
+      // landing while the write is still in flight re-caches the pre-write list for a full freshMs.
+      if (req.method !== 'GET') lists.clear()
       if (prevDelegated === undefined) delete req[INTEGRATION_DELEGATED]
       else req[INTEGRATION_DELEGATED] = prevDelegated
       if (prevTokenId === undefined) delete req[INTEGRATION_TOKEN_ID]
