@@ -286,9 +286,11 @@ impl BoundedKeyWriteSeq {
 
 struct ActiveSetOwnerGuard<'a> {
     owners: &'a DashMap<String, u64>,
+    counts: &'a DashMap<String, usize>,
     key_write_seq: &'a Mutex<BoundedKeyWriteSeq>,
     key: String,
     seq: u64,
+    counted: bool,
 }
 
 impl Drop for ActiveSetOwnerGuard<'_> {
@@ -297,6 +299,17 @@ impl Drop for ActiveSetOwnerGuard<'_> {
         if is_owner {
             self.key_write_seq.lock().record(&self.key);
             self.owners.remove_if(&self.key, |_, v| *v == self.seq);
+        }
+        if self.counted {
+            if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
+                self.counts.entry(self.key.clone())
+            {
+                if *occ.get() <= 1 {
+                    occ.remove();
+                } else {
+                    *occ.get_mut() -= 1;
+                }
+            }
         }
     }
 }
@@ -692,6 +705,7 @@ pub struct GatewayCache {
     l1_invalidation_gate: Arc<RwLock<()>>,
     l1_write_seq: AtomicU64,
     active_set_owners: DashMap<String, u64>,
+    active_set_counts: DashMap<String, usize>,
     l1_key_write_seq: Mutex<BoundedKeyWriteSeq>,
     pending_key_invalidations: Mutex<PendingKeyInvalidationSet>,
     global_bypass_seq: AtomicU64,
@@ -751,6 +765,7 @@ impl GatewayCache {
             l1_invalidation_gate: Arc::new(RwLock::new(())),
             l1_write_seq: AtomicU64::new(0),
             active_set_owners: DashMap::new(),
+            active_set_counts: DashMap::new(),
             l1_key_write_seq: Mutex::new(BoundedKeyWriteSeq::new(config.l1_max_items.max(64))),
             pending_key_invalidations: Mutex::new(PendingKeyInvalidationSet::new(
                 MAX_PENDING_KEY_INVALIDATIONS,
@@ -2098,6 +2113,18 @@ impl GatewayCache {
         self.l1_key_write_seq.lock().record(key);
     }
 
+    /// Caller must hold `l1_invalidation_gate` write guard.
+    fn remove_l1_older_than_locked(&self, key: &str, max_write_seq: u64) {
+        self.l1
+            .remove_if(key, |_, cur| cur.write_seq < max_write_seq);
+        self.l1_key_write_seq.lock().record(key);
+    }
+
+    fn has_active_set(&self, key: &str) -> bool {
+        self.active_set_owners.contains_key(key)
+            || self.active_set_counts.get(key).is_some_and(|c| *c > 0)
+    }
+
     pub fn set_l1_raw(&self, key: impl Into<String>, payload: String, ttl: Duration) {
         let _g = self.l1_invalidation_gate.write();
         self.set_l1_raw_locked(key.into(), payload, ttl, None);
@@ -2291,7 +2318,7 @@ impl GatewayCache {
                 {
                     return None;
                 }
-                let can_backfill = !self.active_set_owners.contains_key(key)
+                let can_backfill = !self.has_active_set(key)
                     && self.l1_key_write_seq.lock().is_unchanged(
                         key,
                         write_seq_snap.0,
@@ -2306,7 +2333,7 @@ impl GatewayCache {
             }
             Err(_) => {
                 self.record_l2_error();
-                let can_heal = !self.active_set_owners.contains_key(key)
+                let can_heal = !self.has_active_set(key)
                     && self.l1_key_write_seq.lock().is_unchanged(
                         key,
                         write_seq_snap.0,
@@ -2443,11 +2470,13 @@ impl GatewayCache {
         };
         let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         let my_seq = self.next_l1_write_seq();
-        let _owner_guard = ActiveSetOwnerGuard {
+        let mut _owner_guard = ActiveSetOwnerGuard {
             owners: &self.active_set_owners,
+            counts: &self.active_set_counts,
             key_write_seq: &self.l1_key_write_seq,
             key: key.to_string(),
             seq: my_seq,
+            counted: false,
         };
         let is_redis_backed = !l2_ttl.is_zero() && self.has_redis();
         let ep_start = {
@@ -2455,6 +2484,8 @@ impl GatewayCache {
             if self.is_key_l2_skipped(key) {
                 return false;
             }
+            *self.active_set_counts.entry(key.to_string()).or_insert(0) += 1;
+            _owner_guard.counted = true;
             let ep = self.invalidate_epoch.load(Ordering::Acquire);
             if is_redis_backed {
                 // Defer L1 publish until Redis CAS succeeds so losing replicas never expose uncommitted values.
@@ -2601,12 +2632,13 @@ impl GatewayCache {
                     || self.has_pending_invalidation_for(key, &prefixes)
                 {
                     self.remove_owned_l1_locked(key, my_seq);
+                    self.remove_l1_older_than_locked(key, my_seq);
                     return false;
                 }
                 if is_still_owner() {
                     self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
                 } else {
-                    self.l1_key_write_seq.lock().record(key);
+                    self.remove_l1_older_than_locked(key, my_seq);
                 }
                 true
             }
@@ -3985,20 +4017,25 @@ mod tests {
     #[test]
     fn active_set_owner_guard_drop_records_write_seq_and_clears_owner() {
         let owners = DashMap::new();
+        let counts = DashMap::new();
         let key_write_seq = Mutex::new(BoundedKeyWriteSeq::new(64));
         owners.insert("dash:guard_key".to_string(), 42);
+        counts.insert("dash:guard_key".to_string(), 1);
         let snap = key_write_seq.lock().snapshot("dash:guard_key");
 
         {
             let _guard = ActiveSetOwnerGuard {
                 owners: &owners,
+                counts: &counts,
                 key_write_seq: &key_write_seq,
                 key: "dash:guard_key".to_string(),
                 seq: 42,
+                counted: true,
             };
         }
 
         assert!(owners.is_empty());
+        assert!(counts.is_empty());
         assert!(
             !key_write_seq
                 .lock()
@@ -6549,5 +6586,235 @@ mod tests {
                 .as_deref(),
             Some("xrep-winner-B")
         );
+
+        // 15g (Round-32): Warm-L1 superseded CAS success evicts stale pre-write L1 without touching newer publications.
+        // Subcase 1: A wins Redis and pauses after_redis_set -> B fails CAS first -> A exits and evicts "old_v0".
+        {
+            let k_warm1 = "dash:r32_warm_l1_b_fail_then_a";
+            assert!(
+                r26_cache
+                    .set_checked(
+                        k_warm1,
+                        &"old_v0".to_string(),
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                        &["dash:"],
+                    )
+                    .await
+            );
+            assert_eq!(
+                r26_cache.get_l1::<String>(k_warm1).as_deref(),
+                Some("old_v0")
+            );
+            let a_paused = Arc::new(tokio::sync::Notify::new());
+            let a_release = Arc::new(tokio::sync::Notify::new());
+            let a_paused_sig = Arc::clone(&a_paused);
+            let a_release_sig = Arc::clone(&a_release);
+            let c_a = Arc::clone(&r26_cache);
+            let t_a = tokio::spawn(async move {
+                c_a.set_checked_with_all_hooks(
+                    k_warm1,
+                    &"new_vA".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    || async {},
+                    || async {},
+                    || async move {
+                        a_paused_sig.notify_one();
+                        a_release_sig.notified().await;
+                    },
+                )
+                .await
+            });
+            a_paused.notified().await;
+
+            let mut bump_conn = r26_cache.redis_connection().unwrap();
+            let gen_key = format!("{}gen:{}", r26_cache.key_prefix, k_warm1);
+            let b_ok = r26_cache
+                .set_checked_with_all_hooks(
+                    k_warm1,
+                    &"failed_vB".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    || async {},
+                    || async move {
+                        let _: i64 = redis::cmd("INCR")
+                            .arg(&gen_key)
+                            .query_async(&mut bump_conn)
+                            .await
+                            .unwrap();
+                    },
+                    || async {},
+                )
+                .await;
+            assert!(!b_ok, "writer B CAS must fail after gen bump");
+            a_release.notify_one();
+            assert!(t_a.await.unwrap(), "writer A succeeded in Redis");
+            assert!(
+                r26_cache.get_l1::<String>(k_warm1).is_none(),
+                "superseded writer A must evict stale warm L1 entry old_v0"
+            );
+            assert!(r26_cache.active_set_owners.is_empty());
+            assert!(r26_cache.active_set_counts.is_empty());
+            assert_eq!(
+                r26_cache
+                    .get::<String>(k_warm1, &["dash:"], Duration::from_secs(30))
+                    .await
+                    .as_deref(),
+                Some("new_vA")
+            );
+        }
+
+        // Subcase 2: A wins Redis and pauses after_redis_set -> B claims ownership and pauses before_eval
+        // -> A finishes first -> B fails CAS.
+        {
+            let k_warm2 = "dash:r32_warm_l1_a_then_b_fail";
+            assert!(
+                r26_cache
+                    .set_checked(
+                        k_warm2,
+                        &"old_v0".to_string(),
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                        &["dash:"],
+                    )
+                    .await
+            );
+            let a_paused = Arc::new(tokio::sync::Notify::new());
+            let a_release = Arc::new(tokio::sync::Notify::new());
+            let a_paused_sig = Arc::clone(&a_paused);
+            let a_release_sig = Arc::clone(&a_release);
+            let c_a = Arc::clone(&r26_cache);
+            let t_a = tokio::spawn(async move {
+                c_a.set_checked_with_all_hooks(
+                    k_warm2,
+                    &"new_vA".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    || async {},
+                    || async {},
+                    || async move {
+                        a_paused_sig.notify_one();
+                        a_release_sig.notified().await;
+                    },
+                )
+                .await
+            });
+            a_paused.notified().await;
+
+            let b_paused = Arc::new(tokio::sync::Notify::new());
+            let b_release = Arc::new(tokio::sync::Notify::new());
+            let b_paused_sig = Arc::clone(&b_paused);
+            let b_release_sig = Arc::clone(&b_release);
+            let c_b = Arc::clone(&r26_cache);
+            let gen_key = format!("{}gen:{}", r26_cache.key_prefix, k_warm2);
+            let mut bump_conn = r26_cache.redis_connection().unwrap();
+            let t_b = tokio::spawn(async move {
+                c_b.set_checked_with_all_hooks(
+                    k_warm2,
+                    &"failed_vB".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    || async {},
+                    || async move {
+                        let _: i64 = redis::cmd("INCR")
+                            .arg(&gen_key)
+                            .query_async(&mut bump_conn)
+                            .await
+                            .unwrap();
+                        b_paused_sig.notify_one();
+                        b_release_sig.notified().await;
+                    },
+                    || async {},
+                )
+                .await
+            });
+            b_paused.notified().await;
+
+            a_release.notify_one();
+            assert!(t_a.await.unwrap());
+            assert!(
+                r26_cache.get_l1::<String>(k_warm2).is_none(),
+                "stale warm L1 old_v0 must be evicted when A finishes while B is in flight"
+            );
+            b_release.notify_one();
+            assert!(!t_b.await.unwrap());
+            assert!(r26_cache.get_l1::<String>(k_warm2).is_none());
+            assert!(r26_cache.active_set_owners.is_empty());
+            assert!(r26_cache.active_set_counts.is_empty());
+            assert_eq!(
+                r26_cache
+                    .get::<String>(k_warm2, &["dash:"], Duration::from_secs(30))
+                    .await
+                    .as_deref(),
+                Some("new_vA")
+            );
+        }
+
+        // Subcase 3: Newer publication preservation: A finishes superseded after B already published "newer_vB" to L1.
+        {
+            let k_pres = "dash:r32_warm_l1_preserve_newer";
+            assert!(
+                r26_cache
+                    .set_checked(
+                        k_pres,
+                        &"old_v0".to_string(),
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                        &["dash:"],
+                    )
+                    .await
+            );
+            let a_paused = Arc::new(tokio::sync::Notify::new());
+            let a_release = Arc::new(tokio::sync::Notify::new());
+            let a_paused_sig = Arc::clone(&a_paused);
+            let a_release_sig = Arc::clone(&a_release);
+            let c_a = Arc::clone(&r26_cache);
+            let t_a = tokio::spawn(async move {
+                c_a.set_checked_with_all_hooks(
+                    k_pres,
+                    &"new_vA".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    || async {},
+                    || async {},
+                    || async move {
+                        a_paused_sig.notify_one();
+                        a_release_sig.notified().await;
+                    },
+                )
+                .await
+            });
+            a_paused.notified().await;
+            assert!(
+                r26_cache
+                    .set_checked(
+                        k_pres,
+                        &"newer_vB".to_string(),
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                        &["dash:"],
+                    )
+                    .await
+            );
+            assert_eq!(
+                r26_cache.get_l1::<String>(k_pres).as_deref(),
+                Some("newer_vB")
+            );
+            a_release.notify_one();
+            assert!(t_a.await.unwrap());
+            assert_eq!(
+                r26_cache.get_l1::<String>(k_pres).as_deref(),
+                Some("newer_vB"),
+                "superseded writer A must not evict newer writer B's L1 entry"
+            );
+            assert!(r26_cache.active_set_owners.is_empty());
+            assert!(r26_cache.active_set_counts.is_empty());
+        }
     }
 }

@@ -4858,6 +4858,124 @@ return g
             assert.equal(await losingSetP, false, 'losing replica C CAS must fail gen check')
             assert.deepEqual(JSON.parse(await sharedRedis.get(r31PendRKey)), { v: 'winner-A' })
             assert.deepEqual((await clientC.get(r31PendKey, { prefixes: ['dash:'] })).value, { v: 'winner-A' })
+
+            // 19e. Warm-L1 superseded CAS success evicts stale pre-write L1 entry when newer owner B fails (both completion orders)
+            for (const finishAFirst of [false, true]) {
+              const warmKey = `dash:r32_warm_l1_race_${finishAFirst ? 'a_first' : 'b_first'}`
+              const warmRKey = await clientA.resolveRedisKey(warmKey, ['dash:'])
+              assert.equal(await clientC.set(warmKey, { v: 'v0' }, { prefixes: ['dash:'], ttlMs: 30_000 }), true)
+              assert.deepEqual(clientC.getL1(warmKey).value, { v: 'v0' })
+
+              let evalCallCount = 0
+              let releasePreEvalA = null
+              let releasePostEvalA = null
+              let releasePreEvalB = null
+              const arrivedPreEvalA = new Promise((r) => {
+                releasePreEvalA = { waitResolve: r }
+              })
+              const arrivedPostEvalA = new Promise((r) => {
+                releasePostEvalA = { waitResolve: r }
+              })
+              const arrivedPreEvalB = new Promise((r) => {
+                releasePreEvalB = { waitResolve: r }
+              })
+              let resumePreEvalA
+              let resumePostEvalA
+              let resumePreEvalB
+              const origEval19e = clientC.redis.eval.bind(clientC.redis)
+              clientC.redis.eval = async (script, numKeys, ...rest) => {
+                if (script.includes("redis.call('SET', KEYS[1]") && String(rest[0] || '') === warmRKey) {
+                  evalCallCount += 1
+                  if (evalCallCount === 1) {
+                    await new Promise((r) => {
+                      resumePreEvalA = r
+                      releasePreEvalA.waitResolve()
+                    })
+                    const out = await origEval19e(script, numKeys, ...rest)
+                    await new Promise((r) => {
+                      resumePostEvalA = r
+                      releasePostEvalA.waitResolve()
+                    })
+                    return out
+                  }
+                  if (evalCallCount === 2) {
+                    clientC.redis.eval = origEval19e
+                    await new Promise((r) => {
+                      resumePreEvalB = r
+                      releasePreEvalB.waitResolve()
+                    })
+                    return origEval19e(script, numKeys, ...rest)
+                  }
+                }
+                return origEval19e(script, numKeys, ...rest)
+              }
+
+              const pWarmA = clientC.set(warmKey, { v: 'vA' }, { prefixes: ['dash:'], ttlMs: 30_000 })
+              await arrivedPreEvalA
+              const pWarmB = clientC.set(warmKey, { v: 'vB_fail' }, { prefixes: ['dash:'], ttlMs: 30_000 })
+              await arrivedPreEvalB
+              resumePreEvalA()
+              await arrivedPostEvalA
+
+              if (finishAFirst) {
+                resumePostEvalA()
+                assert.equal(await pWarmA, true, 'writer A succeeded in Redis even after losing ownership')
+                assert.equal(
+                  clientC.getL1(warmKey).hit,
+                  false,
+                  'stale v0 L1 must be evicted when superseded A finishes first',
+                )
+                resumePreEvalB()
+                assert.equal(await pWarmB, false, 'writer B CAS must fail gen check')
+              } else {
+                resumePreEvalB()
+                assert.equal(await pWarmB, false, 'writer B CAS must fail gen check')
+                resumePostEvalA()
+                assert.equal(await pWarmA, true, 'writer A succeeded in Redis even after losing ownership')
+              }
+              clientC.redis.eval = origEval19e
+              assert.equal(clientC.getL1(warmKey).hit, false, 'stale warm L1 entry v0 must be evicted')
+              assert.equal(clientC._activeSetOwners.size, 0)
+              assert.equal(clientC._activeSetCounts.size, 0)
+              assert.deepEqual(JSON.parse(await sharedRedis.get(warmRKey)), { v: 'vA' })
+              assert.deepEqual((await clientC.get(warmKey, { prefixes: ['dash:'] })).value, { v: 'vA' })
+            }
+
+            // 19f. Warm-L1 superseded CAS success does NOT evict a newer B publication already written to L1
+            {
+              const presKey = 'dash:r32_warm_l1_preserve_newer'
+              const presRKey = await clientA.resolveRedisKey(presKey, ['dash:'])
+              assert.equal(await clientC.set(presKey, { v: 'v0' }, { prefixes: ['dash:'], ttlMs: 30_000 }), true)
+              let releasePostEvalA = null
+              const origEval19f = clientC.redis.eval.bind(clientC.redis)
+              const arrivedPostEvalA = new Promise((resolve) => {
+                clientC.redis.eval = async (script, numKeys, ...rest) => {
+                  if (script.includes("redis.call('SET', KEYS[1]") && String(rest[0] || '') === presRKey) {
+                    clientC.redis.eval = origEval19f
+                    const out = await origEval19f(script, numKeys, ...rest)
+                    await new Promise((r) => {
+                      releasePostEvalA = r
+                      resolve()
+                    })
+                    return out
+                  }
+                  return origEval19f(script, numKeys, ...rest)
+                }
+              })
+              const pPresA = clientC.set(presKey, { v: 'vA' }, { prefixes: ['dash:'], ttlMs: 30_000 })
+              await arrivedPostEvalA
+              assert.equal(await clientC.set(presKey, { v: 'vB' }, { prefixes: ['dash:'], ttlMs: 30_000 }), true)
+              assert.deepEqual(clientC.getL1(presKey).value, { v: 'vB' })
+              releasePostEvalA()
+              assert.equal(await pPresA, true)
+              assert.deepEqual(
+                clientC.getL1(presKey).value,
+                { v: 'vB' },
+                'older A must not evict newer B L1 publication',
+              )
+              assert.equal(clientC._activeSetOwners.size, 0)
+              assert.equal(clientC._activeSetCounts.size, 0)
+            }
           } finally {
             sharedRedis.multi = origMulti11iR26
           }

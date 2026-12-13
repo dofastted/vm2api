@@ -207,6 +207,13 @@ export class BoundedLruCache {
     return this.deleteIfOwned(key, writeSeq)
   }
 
+  deleteIfOlderThan(key, maxWriteSeq) {
+    const entry = this.map.get(key)
+    if (!entry) return false
+    if (entry.writeSeq >= maxWriteSeq) return false
+    return this.map.delete(key)
+  }
+
   deleteByPrefix(prefix) {
     let removed = 0
     if (prefix === BARE_KEY_EPOCH_PREFIX) {
@@ -417,6 +424,7 @@ export class MultiTierCacheClient {
     this._l2SkipAllUntil = 0
     this._l1WriteSeq = 0
     this._activeSetOwners = new Map() // key -> writeSeq of active unguarded set()
+    this._activeSetCounts = new Map() // key -> count of in-flight unguarded set() calls
     this._l1KeyWriteSeq = new Map() // key -> seq (LRU order)
     this._l1KeyWriteSeqNext = 0
     this._l1KeyWriteSeqEvictedWatermark = 0
@@ -1646,8 +1654,25 @@ export class MultiTierCacheClient {
     return cur === 0 && this._l1KeyWriteSeqEvictedWatermark <= snap.globalSeq
   }
 
+  _hasActiveSet(key) {
+    return this._activeSetOwners.has(key) || (this._activeSetCounts.get(key) || 0) > 0
+  }
+
+  _incActiveSetCount(key) {
+    this._activeSetCounts.set(key, (this._activeSetCounts.get(key) || 0) + 1)
+  }
+
+  _decActiveSetCount(key) {
+    const cur = this._activeSetCounts.get(key) || 0
+    if (cur <= 1) {
+      this._activeSetCounts.delete(key)
+    } else {
+      this._activeSetCounts.set(key, cur - 1)
+    }
+  }
+
   _isWriteSuperseded(key, writeSeqSnap) {
-    return this._activeSetOwners.has(key) || !this._isL1KeyWriteUnchanged(key, writeSeqSnap)
+    return this._hasActiveSet(key) || !this._isL1KeyWriteUnchanged(key, writeSeqSnap)
   }
 
   _removeOwnedL1(key, ownerSeq) {
@@ -1747,7 +1772,7 @@ export class MultiTierCacheClient {
           l1WriteSeq: l1Res.writeSeq,
           writeSeq: writeSeqSnap,
           invEpoch: epSnap,
-          superseded: this._activeSetOwners.has(key),
+          superseded: this._hasActiveSet(key),
         }
       }
     }
@@ -1896,8 +1921,7 @@ export class MultiTierCacheClient {
     const keyPrefixes = this._effectiveKeyPrefixes(key, prefixes)
     const absentBlocked = () => onlyIfAbsent && this.l1.hasLive(key)
     const writeSeqBlocked = () =>
-      expectedWriteSeq != null &&
-      (this._activeSetOwners.has(key) || !this._isL1KeyWriteUnchanged(key, expectedWriteSeq))
+      expectedWriteSeq != null && (this._hasActiveSet(key) || !this._isL1KeyWriteUnchanged(key, expectedWriteSeq))
 
     if (!isGuarded) {
       const epStart = this._invalidationEpoch
@@ -1914,6 +1938,7 @@ export class MultiTierCacheClient {
       }
       const isStillOwner = () => this._activeSetOwners.get(key) === mySeq
       let expectedEp = epStart
+      this._incActiveSetCount(key)
       try {
         if (isRedisBacked) {
           const encoded = JSON.stringify(value)
@@ -1992,11 +2017,14 @@ export class MultiTierCacheClient {
             this._hasPendingInvalidationFor(key, keyPrefixes)
           ) {
             this._removeOwnedL1(key, mySeq)
+            this.l1.deleteIfOlderThan(key, mySeq)
+            this._recordL1KeyWrite(key)
             return false
           }
           if (isStillOwner()) {
             this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
           } else {
+            this.l1.deleteIfOlderThan(key, mySeq)
             this._recordL1KeyWrite(key)
           }
           return true
@@ -2024,6 +2052,7 @@ export class MultiTierCacheClient {
         }
         return false
       } finally {
+        this._decActiveSetCount(key)
         if (this._activeSetOwners.get(key) === mySeq) {
           this._recordL1KeyWrite(key)
           this._activeSetOwners.delete(key)
@@ -3077,6 +3106,7 @@ export class MultiTierCacheClient {
     this._l2SkipKeysUntil.clear()
     this._l2SkipAllUntil = 0
     this._activeSetOwners.clear()
+    this._activeSetCounts.clear()
     this._l1KeyWriteSeqNext += 1
     this._l1KeyWriteSeqEvictedWatermark = this._l1KeyWriteSeqNext
     this._l1KeyWriteSeq.clear()
