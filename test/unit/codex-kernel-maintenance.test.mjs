@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
+import { once } from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createCodexKernelMaintenance, eligibleCodexReleases } from '../../src/lib/admin/codex-kernel-maintenance.mjs'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import { setOverlap, setHandoverRole } from '../../src/lib/core/handover.mjs'
-import { codexKernelBinPath } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
+import { bundledCodexKernelPath, codexKernelBinPath } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
+import { callCodexAccountOp, getTotalCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const item = {
@@ -128,4 +131,46 @@ test('custom executables and per-slot deployments are left alone', linux, async 
   process.env.KIN_CODEX_KERNEL_BIN = process.execPath
   assert.equal(codexKernelBinPath(), process.execPath)
   await assert.rejects(service.select(root, action), { code: 'codex_kernel_unsupported' })
+})
+
+test('shared account operations block recycling until completion or cancellation', linux, async (t) => {
+  const { root } = fixture(t)
+  const target = { mode: 'shared', socketPath: path.join(root, 'test.sock'), token: 'fixture' }
+  const server = http.createServer()
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  server.listen(target.socketPath)
+  await once(server, 'listening')
+  for (const op of ['images_generate', 'images_edit', 'search']) {
+    const controller = new AbortController()
+    const received = once(server, 'request')
+    const pending = callCodexAccountOp(target, 'slot', op, {}, {
+      env_generation: 1,
+      signal: controller.signal,
+      timeoutMs: 2000,
+    })
+    const [, response] = await received
+    assert.equal(getTotalCodexKernelInFlight(), 1)
+    if (op === 'images_edit') controller.abort()
+    else response.end('{}')
+    assert.equal((await pending).ok, op !== 'images_edit')
+    assert.equal(getTotalCodexKernelInFlight(), 0)
+  }
+})
+
+test('a launcher working directory cannot replace the project bundle', linux, (t) => {
+  const { root, bin } = fixture(t)
+  const cwd = process.cwd()
+  try {
+    process.chdir(root)
+    delete process.env.KIN_PROJECT_ROOT
+    delete process.env.KIN_CODEX_KERNEL_BIN
+    delete process.env.KIN_KERNEL_BIN
+    delete process.env.KIN_API_KERNEL_BIN
+    assert.notEqual(bundledCodexKernelPath(), bin)
+  } finally {
+    process.chdir(cwd)
+  }
 })

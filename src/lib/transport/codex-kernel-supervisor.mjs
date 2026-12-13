@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { selectedCodexKernel } from './codex-kernel-selection.mjs'
 import { vmNodeId } from '../cluster/placement.mjs'
-import { maxRequestBytes } from '../core/config.mjs'
+import { maxRequestBytes, resolveProjectRoot } from '../core/config.mjs'
 import { deferUntilExclusive, handoverRole, isOverlap } from '../core/handover.mjs'
 import * as unifiedIdentity from '../identity/unified-identity.mjs'
 import { computedUpstreamTransport, normalizeCodexRouting } from '../protocol/codex-route.mjs'
@@ -135,13 +135,13 @@ export function bundledCodexKernelPath() {
     const sibling = existingBin(path.join(path.dirname(kernel), 'kin-codex-kernel'))
     if (sibling) return sibling
   }
-  return existingBin(path.resolve('bin/kin-codex-kernel'))
+  return existingBin(path.join(resolveProjectRoot(), 'bin', 'kin-codex-kernel'))
 }
 
 export function codexKernelBinPath() {
   const bin = bundledCodexKernelPath()
   if (getCodexKernelMode() !== 'shared') return bin
-  const root = path.resolve(process.env.KIN_PROJECT_ROOT || '.')
+  const root = resolveProjectRoot()
   if (!bin || path.resolve(bin) !== path.join(root, 'bin', 'kin-codex-kernel')) return bin
   return selectedCodexKernel(bin, codexKernelBinDigest).bin
 }
