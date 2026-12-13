@@ -584,12 +584,15 @@ impl CcNativeBuilder {
                 == Some(true);
 
         // 3. Collect sticky-rejected betas (case-insensitive) for atomic header+field pairing.
-        let rejected_betas: HashSet<String> = ctx
+        let mut rejected_betas: HashSet<String> = ctx
             .sticky_rejected_betas
             .iter()
             .map(|b| b.trim().to_ascii_lowercase())
             .filter(|b| !b.is_empty())
             .collect();
+        if is_count_tokens {
+            rejected_betas.insert(BETA_TOOL_PROVENANCE.to_owned());
+        }
 
         // 4. Determine thinking config & conditional feature betas.
         let max_tokens = resolve_cc_max_tokens(
@@ -5795,6 +5798,31 @@ mod tests {
         TurnControls, WireProtocol,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn count_tokens_excludes_tool_provenance_without_changing_messages() {
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+            for count_tokens in [true, false] {
+                let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                    WireProtocol::Anthropic,
+                    model,
+                    false,
+                ));
+                req.items.push(FlatItem::user_text(0, "hello"));
+                req.semantics.is_count_tokens = count_tokens;
+                req.after_parse();
+                let draft = AttemptDraft::from_shared(Arc::new(req));
+                let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+                let betas = out.headers["anthropic-beta"].to_str().unwrap();
+                assert_eq!(
+                    betas.contains(BETA_TOOL_PROVENANCE),
+                    !count_tokens,
+                    "{model}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn third_party_fill_enforces_system_4_blocks_c3_fp3_bare_reminder_and_turn1_env() {

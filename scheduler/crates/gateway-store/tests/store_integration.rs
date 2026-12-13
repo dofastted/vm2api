@@ -989,6 +989,128 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
 }
 
 #[tokio::test]
+#[ignore = "requires Node with project dependencies, PostgreSQL and Redis"]
+async fn embedded_usage_shared_redis() {
+    check_embedded_usage(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Node with project dependencies, PostgreSQL and separate Redis cache and state DBs"]
+async fn embedded_usage_split_redis() {
+    let state_url = test_redis_state_url().expect("test state Redis required");
+    check_embedded_usage(Some(&state_url)).await;
+}
+
+async fn check_embedded_usage(state: Option<&str>) {
+    let cache_url = test_redis_url().expect("test Redis required");
+    let pg = TestPg::open("usageowner").await.expect("test PG required");
+    let prefix = format!("{}:", pg.schema);
+    let cache = Arc::new(
+        GatewayCache::connect(GatewayCacheConfig {
+            key_prefix: prefix.clone(),
+            redis_url: Some(cache_url.clone()),
+            redis_state_url: state.map(str::to_owned),
+            ..Default::default()
+        })
+        .await,
+    );
+    assert!(cache.has_redis() && cache.has_state_redis());
+    assert_eq!(cache.has_separate_state_redis(), state.is_some());
+    let auth = GatewayAuthStore::new(
+        pg.db(),
+        cache,
+        AuthStoreConfig {
+            hash_secret: Some(pg.schema.clone()),
+            master_api_key: Some(String::new()),
+            ..Default::default()
+        },
+    );
+    let raw = format!("sk-vm-{}", pg.schema);
+    let client = pg.pool.get().await.unwrap();
+    client
+        .execute(
+            "INSERT INTO api_keys (id, name, key, key_hash, status, quota)
+             VALUES ('usage-owner', 'test', 'hmac:' || $1, $1, 'active', 3.0)",
+            &[&auth.hash_api_key(&raw)],
+        )
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let delta = |cost_usd| BillingDelta {
+        api_key_id: CompactString::const_new("usage-owner"),
+        requests: 1,
+        cost_usd,
+        now_ms: now,
+        ..Default::default()
+    };
+    let initial = auth.authenticate_api_key(&raw).await.unwrap().unwrap();
+    assert_eq!(initial.quota_used, 0.0);
+    auth.record_billing_delta(delta(1.25)).await.unwrap();
+
+    // Give Node the first chance to drain the real queue, including shutdown.
+    // If it ACKs this delta, Rust cannot retire the corresponding local overlay.
+    let status = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new("node")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../test/fixtures/embedded-usage-writer.mjs"
+            ))
+            .env("TEST_PG_URL", &pg.url)
+            .env("TEST_REDIS_URL", &cache_url)
+            .env("TEST_REDIS_STATE_URL", state.unwrap_or_default())
+            .env("TEST_KEY_PREFIX", prefix)
+            .env("KIN_GATEWAY_EMBEDDED", "1")
+            .env("KIN_RUST_DATAPLANE_MODE", "all")
+            .env("KIN_RUST_DATAPLANE_PLATFORMS", "all")
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .expect("Node usage drain timed out")
+    .unwrap();
+    assert!(status.success(), "Node usage drain failed: {status}");
+    let first = auth.flush_pending_billing(10).await.unwrap();
+    auth.record_billing_delta(delta(1.25)).await.unwrap();
+    let second = auth.flush_pending_billing(10).await.unwrap();
+
+    // Verify the persisted total separately: an orphaned overlay makes 2.50 look like 3.75.
+    let totals = "SELECT requests, quota_used, status FROM api_keys WHERE id = 'usage-owner'";
+    let row = client.query_one(totals, &[]).await.unwrap();
+    let view = auth.authenticate_api_key(&raw).await.unwrap().unwrap();
+    let pending = auth.pending_billing_count();
+
+    // Spending the last 0.50 must still trigger the real limit.
+    auth.record_billing_delta(delta(0.5)).await.unwrap();
+    let final_row = client.query_one(totals, &[]).await.unwrap();
+    let at_limit = auth.authenticate_api_key(&raw).await.unwrap().unwrap();
+    let final_pending = auth.pending_billing_count();
+    drop(client);
+    drop(auth);
+    pg.cleanup().await;
+
+    assert_eq!(row.get::<_, i64>(0), 2);
+    assert_eq!(row.get::<_, f64>(1), 2.5);
+    assert_eq!(row.get::<_, &str>(2), "active");
+    assert_eq!(view.quota_used, 2.5);
+    assert_eq!(check_api_key_quota(&view, now), QuotaCheckVerdict::Allowed);
+    assert_eq!(pending, 0);
+    assert_eq!((first.flushed, second.flushed), (1, 1));
+
+    assert_eq!(final_row.get::<_, i64>(0), 3);
+    assert_eq!(final_row.get::<_, f64>(1), 3.0);
+    assert_eq!(final_row.get::<_, &str>(2), "quota_exhausted");
+    assert_eq!(final_pending, 0);
+    assert_eq!(
+        check_api_key_quota(&at_limit, now),
+        QuotaCheckVerdict::UsdQuotaExhausted {
+            limit: 3.0,
+            used: 3.0
+        }
+    );
+}
+
+#[tokio::test]
 async fn billing_delta_sort_by_key_id_and_batch_flush_reclaim_semantics() {
     // 1. Verify deterministic ascending key_id ordering (prevents PG 40P01 deadlocks).
     let mut entries = vec![
