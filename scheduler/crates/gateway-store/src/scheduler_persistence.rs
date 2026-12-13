@@ -1735,6 +1735,7 @@ impl SchedulerPersistenceStore {
             trusted_downgrade_pool_ids,
             pools,
             nodes,
+            gemini_turn_bindings: Default::default(),
             codex_quota: Default::default(),
             anthropic_quota: None,
             credential_health,

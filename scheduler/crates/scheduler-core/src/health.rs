@@ -27,6 +27,7 @@ pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
 pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
+pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
@@ -88,6 +89,7 @@ pub struct PoisonNodeSnapshot {
     pub prev_consecutive_failures: u32,
     pub prev_sink_seq: u64,
     pub prev_sink_is_rate_limit: bool,
+    pub prev_sink_expires_at_ms: u64,
     pub prev_transient_ban_until_ms: u64,
     pub prev_transient_ban_cause: Option<TransientBanCause>,
     pub prev_transient_ban_hold: Option<TransientBanHold>,
@@ -395,6 +397,7 @@ pub fn apply_failure(
                 prev_consecutive_failures: st.consecutive_failures,
                 prev_sink_seq: st.sink_seq,
                 prev_sink_is_rate_limit: st.sink_is_rate_limit,
+                prev_sink_expires_at_ms: st.sink_expires_at_ms,
                 prev_transient_ban_until_ms: st.transient_ban_until_ms,
                 prev_transient_ban_cause: st.transient_ban_cause,
                 prev_transient_ban_hold: st.transient_ban_hold.clone(),
@@ -447,10 +450,12 @@ pub fn apply_failure(
                 if api_endpoint_timed_cooldown {
                     st.sink_seq = 0;
                     st.sink_is_rate_limit = false;
+                    st.sink_expires_at_ms = 0;
                 } else {
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
                     st.sink_is_rate_limit = true;
+                    st.sink_expires_at_ms = 0;
                     emit_sunk = true;
                 }
 
@@ -984,6 +989,10 @@ pub fn apply_failure(
                     // instead of staying first-choice in sub-bucket 0.
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
+                    if !st.sink_is_rate_limit {
+                        st.sink_expires_at_ms =
+                            now_ms.saturating_add(TRANSIENT_SINK_RECOVERY_WINDOW_MS);
+                    }
                     emit_sunk = true;
                 }
 
@@ -1123,6 +1132,7 @@ pub fn apply_failure(
                     st.consecutive_failures = h.prev_consecutive_failures;
                     st.sink_seq = h.prev_sink_seq;
                     st.sink_is_rate_limit = h.prev_sink_is_rate_limit;
+                    st.sink_expires_at_ms = h.prev_sink_expires_at_ms;
                     st.transient_ban_until_ms = h.prev_transient_ban_until_ms;
                     st.transient_ban_cause = h.prev_transient_ban_cause;
                     st.transient_ban_hold = h.prev_transient_ban_hold.clone();
@@ -1331,6 +1341,7 @@ pub fn record_healthy_recovery(
         }
         st.sink_seq = 0;
         st.sink_is_rate_limit = false;
+        st.sink_expires_at_ms = 0;
         st.consecutive_failures = 0;
         if !st.schedulable
             && st.unschedulable_reason.as_deref() == Some("no_ready_api_key")
@@ -1442,6 +1453,7 @@ pub fn unrest_node(
             if st.sink_seq > 0 {
                 st.sink_seq = 0;
                 st.sink_is_rate_limit = false;
+                st.sink_expires_at_ms = 0;
                 sink_cleared = true;
             }
             match model_scope

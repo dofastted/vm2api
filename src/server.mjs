@@ -2174,7 +2174,10 @@ const geminiSlotPrefs = createGeminiSlotPrefs({
     set: (key, value) => new SettingsRepo().set(key, value),
   },
 })
+const geminiTurnState = getCacheRuntime().stateClient
+if (!geminiTurnState.redisConfig) console.warn('[gemini] No shared Redis configured; turn isolation is process-local')
 const geminiScheduler = createGeminiScheduler({
+  turnStateClient: geminiTurnState.redisConfig ? geminiTurnState : null,
   callHost: callGeminiHost,
   resolveProxy: (proxyId, envOwnerId) => geminiProxyFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
   resolveProxyEgressOptions: (proxyId, envOwnerId) =>

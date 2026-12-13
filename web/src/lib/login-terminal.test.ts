@@ -280,6 +280,17 @@ describe('login terminal shortcuts', () => {
   it('extracts Google OAuth URLs and normalizes callback/code backfill for Gemini agy CLI', () => {
     const gUrl =
       'https://accounts.google.com/o/oauth2/auth?client_id=test-client&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&code_challenge_method=S256&code_challenge=c1&state=s1'
+    const split = gUrl.indexOf('&response_type=')
+    const first = captureLoginAuthUrl('', gUrl.slice(0, split), 'gemini')
+    expect(first.url).toBe('')
+    const second = captureLoginAuthUrl(
+      first.pending,
+      gUrl.slice(split),
+      'gemini'
+    )
+    expect(second.url).toBe('')
+    expect(captureLoginAuthUrl(second.pending, '\r\n', 'gemini').url).toBe(gUrl)
+    expect(captureLoginAuthUrl(second.pending, '\r\n', 'claude').url).toBe('')
     expect(
       loginAuthUrl(`\x1b]8;;${gUrl}\x07Sign in\x1b]8;;\x07`, true, 'gemini')
     ).toBe(gUrl)
@@ -329,6 +340,15 @@ describe('login terminal shortcuts', () => {
     // Accidentally pasting the Google authorize URL instead of the callback URL must be rejected.
     expect(loginAuthCode(gUrl, 'gemini')).toBe('')
     expect(loginAuthCode('bad code with spaces', 'gemini')).toBe('')
+    expect(
+      parseTerminalFrame(
+        JSON.stringify({
+          t: 'login',
+          ok: false,
+          environment: { id: 'gemini-1' },
+        })
+      )
+    ).toBeNull()
     expect(
       parseTerminalFrame(
         JSON.stringify({

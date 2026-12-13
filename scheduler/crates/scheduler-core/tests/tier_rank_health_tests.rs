@@ -388,6 +388,158 @@ async fn health_sub_buckets_order_healthy_before_soft_quota_before_sunk() {
     }
 }
 
+/// #3686: a transport sink is intra-tier and not a 429. It used to stay in
+/// `sub_bucket = 2` until a success or an operator `unrest`, so with one healthy peer that always
+/// had room, the sunk accounts never saw another request. It now lapses after
+/// `TRANSIENT_SINK_RECOVERY_WINDOW_MS`; a 429 sink keeps its existing "until success" semantics.
+#[tokio::test]
+async fn non_429_sink_lapses_after_recovery_window_while_429_sink_stays() {
+    use scheduler_core::ManualClock;
+    use scheduler_core::health::TRANSIENT_SINK_RECOVERY_WINDOW_MS as WINDOW_MS;
+
+    let t0: u64 = 1_790_000_000_000;
+    let clock = Arc::new(ManualClock::new(t0));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let keys = ["a", "transport", "r429"];
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        members: keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                member(
+                    &format!("claude_vm:{k}"),
+                    k,
+                    MemberRole::Active,
+                    i as i32 + 1,
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: keys
+                .iter()
+                .map(|k| node_cfg(&format!("claude_vm:{k}"), k, 8, 100, 4, 4))
+                .collect(),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    fail_pinned(&eng, "transport", 502, ErrorClass::Transport, Some(0)).await;
+    fail_pinned(&eng, "r429", 429, ErrorClass::RateLimit429, Some(1)).await;
+
+    // The status output reports the sink the ranking actually applies.
+    let live_sink = |node: &str| -> u64 {
+        eng.live_snapshot()
+            .nodes
+            .iter()
+            .find(|n| n.node_key == format!("claude_vm:{node}"))
+            .unwrap_or_else(|| panic!("{node} missing from live_snapshot"))
+            .sink_seq
+    };
+    assert!(live_sink("transport") > 0 && live_sink("r429") > 0);
+
+    // Inside the window every failure is still demoted (unchanged behaviour).
+    clock.advance_ms(60_000);
+    assert_eq!(
+        rank_of(&eng, "w1", "transport").await,
+        (2, true),
+        "transport sink holds in window"
+    );
+    assert_eq!(
+        rank_of(&eng, "w3", "r429").await,
+        (2, true),
+        "429 sink holds in window"
+    );
+
+    // One millisecond before the window closes: still sunk.
+    clock.advance_ms(WINDOW_MS - 60_000 - 1);
+    assert_eq!(rank_of(&eng, "e1", "transport").await, (2, true));
+
+    // The window closes: the non-429 sinks lapse, the 429 sink does not.
+    clock.advance_ms(1);
+    // Checked before any new request, so a success cannot be what cleared the raw sink.
+    assert_eq!(
+        live_sink("transport"),
+        0,
+        "status output follows the lapsed sink"
+    );
+    assert!(live_sink("r429") > 0);
+    assert_eq!(
+        rank_of(&eng, "x1", "transport").await,
+        (0, false),
+        "transport sink lapsed"
+    );
+    assert_eq!(rank_of(&eng, "x3", "a").await, (0, false));
+    assert_eq!(
+        rank_of(&eng, "x4", "r429").await,
+        (2, true),
+        "429 sink must not lapse by time"
+    );
+
+    // Far past the window the 429 sink still waits for a success (existing semantics).
+    clock.advance_ms(3_600_000);
+    assert_eq!(rank_of(&eng, "z1", "r429").await, (2, true));
+}
+
+/// Pins a diagnostic request to `claude_vm:<node>` and fails it with the given outcome.
+async fn fail_pinned(
+    eng: &SchedulerEngine,
+    node: &str,
+    status: u16,
+    class: ErrorClass,
+    retry_after: Option<u64>,
+) {
+    let mut r = req(&format!("pin_{node}"), "p1", "m", &format!("s_pin_{node}"));
+    r.is_admin_diagnostic = true;
+    r.pin_node_key = Some(CompactString::from(format!("claude_vm:{node}")));
+    let lease = eng.acquire(r).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(status),
+        error_class: Some(class),
+        error_signature: None,
+        error_message: Some("injected".to_owned()),
+        retry_after_sec: retry_after,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+        ..Default::default()
+    });
+}
+
+/// `(sub_bucket, sunk)` of `claude_vm:<node>` in the ranking of one fresh request.
+async fn rank_of(eng: &SchedulerEngine, tag: &str, node: &str) -> (u8, bool) {
+    let r = eng.acquire(req(tag, "p1", "m", tag)).await.unwrap();
+    let key = format!("claude_vm:{node}");
+    let o = r
+        .explain
+        .order
+        .iter()
+        .find(|o| o.node == key)
+        .unwrap_or_else(|| panic!("{node} missing from explain.order"));
+    let out = (o.sub_bucket, o.sunk);
+    release_ok(eng, &r.lease_id);
+    out
+}
+
 #[tokio::test]
 async fn swrr_distributes_proportionally_by_sub_weight() {
     let pool = PoolConfig {

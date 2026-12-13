@@ -79,8 +79,9 @@ use gateway_platform::codex_oauth::{
 };
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
-    GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id_with_reset,
-    is_valid_gemini_conversation_id, resolve_gemini_default_google_search,
+    GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id,
+    derive_scoped_gemini_conversation_id_with_reset, is_valid_gemini_conversation_id,
+    resolve_gemini_default_google_search,
 };
 use gateway_platform::google_interactions::{
     GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode,
@@ -131,11 +132,11 @@ use gateway_proto::{
     resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
-    GEMINI_429_BLOCK_MESSAGE, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
-    PreDispatchDecision, PreDispatchInput, derive_gemini_prefix_seed_from_json,
+    GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON, PreDispatchDecision, PreDispatchInput,
+    classify_upstream_400_error, derive_gemini_prefix_seed_from_json,
     derive_gemini_stateless_session_id, is_gemini_ban_eligible_429,
     is_gemini_ban_eligible_429_message, is_gemini_individual_quota_text,
-    is_gemini_resource_exhausted_429, is_gemini_scope_model,
+    is_gemini_resource_exhausted_429, is_gemini_scope_model, is_session_block_refusal_message,
 };
 use gateway_sanitize::PlatformPreSanitizer;
 use gateway_sanitize::anthropic::{AnthropicSanitizerConfig, ConfiguredAnthropicPreSanitizer};
@@ -1329,6 +1330,7 @@ impl SseEventFramer {
 enum UnifiedRawStream {
     Crag(crate::crag_uds::CragBodyStream),
     CodexOrGemini(CodexBodyStream),
+    Gemini(crate::gemini_turn::GeminiBody),
     ApiDirect(crate::api_direct::ApiDirectBodyStream),
 }
 
@@ -1337,6 +1339,7 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.next_chunk().await,
             Self::CodexOrGemini(s) => s.next_chunk().await,
+            Self::Gemini(body) => body.next_chunk().await,
             Self::ApiDirect(s) => s.next_chunk().await,
         }
     }
@@ -1345,8 +1348,17 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.collect_bounded(max_bytes).await,
             Self::CodexOrGemini(s) => s.collect_bounded(max_bytes).await,
+            Self::Gemini(body) => body.collect_bounded(max_bytes).await,
             Self::ApiDirect(s) => s.collect_bounded(max_bytes).await,
         }
+    }
+
+    fn submission_uncertain(&self, error: &CanonicalStreamError) -> bool {
+        matches!(self, Self::Gemini(body) if body.turn.is_some() || matches!(
+            error.code.as_str(),
+            "upstream_empty_stream" | "upstream_truncated_empty" | "truncated_response"
+                | "upstream_truncated" | "upstream_decode_error"
+        ))
     }
 }
 
@@ -1414,6 +1426,13 @@ impl AnyUpstreamDecoder {
     fn last_message_id(&self) -> Option<&str> {
         match self {
             Self::Anthropic(d) => d.last_message_id(),
+            _ => None,
+        }
+    }
+
+    fn stop_details_category(&self) -> Option<CompactString> {
+        match self {
+            Self::Anthropic(d) => d.stop_details_category().map(CompactString::from),
             _ => None,
         }
     }
@@ -3029,6 +3048,7 @@ fn render_pending_terminal_response(
 
 #[derive(Clone, Debug)]
 struct LastAttemptLogSnapshot {
+    upstream_error_message: Option<String>,
     upstream_model: String,
     attempt_has_tools: bool,
     logged_vm_id: String,
@@ -4550,8 +4570,13 @@ fn run_sanitizer_with_prefix_cache(
                     } else {
                         String::new()
                     };
+                    let signature_tag = if anthropic_cfg.preserve_thinking_signatures {
+                        ":keep-sig"
+                    } else {
+                        ":strip-sig"
+                    };
                     format!(
-                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}",
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
                         slot_ctx.slot_id, slot_ctx.account_id
                     )
                 })
@@ -4569,6 +4594,13 @@ fn run_sanitizer_with_prefix_cache(
             let is_official_agy =
                 draft.facts().client_origin.is_agy_cli() && slot_ctx.official_passthrough;
             let ch = SanitizerChannel::from_gemini_ingress(is_direct, is_official_agy);
+            let signature_tag = if is_direct {
+                ""
+            } else if gemini_cfg.preserve_thought_signatures {
+                ":keep-sig"
+            } else {
+                ":strip-sig"
+            };
             let scoped_key = session_seed
                 .filter(|s| !s.is_empty() && !slot_ctx.slot_switched)
                 .map(|seed| {
@@ -4584,7 +4616,7 @@ fn run_sanitizer_with_prefix_cache(
                         String::new()
                     };
                     format!(
-                        "{key_scope}:{}:{seed}{pur_tag}{rg_tag}",
+                        "{key_scope}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
                         slot_ctx.account_id
                     )
                 })
@@ -5244,7 +5276,14 @@ impl FailoverRunner {
             final_state: Some(if snap.refusal { "refusal" } else { "rejected" }.to_owned()),
             stop_reason: snap.refusal.then(|| "refusal".to_owned()),
             error_code: Some(pending.canonical.code.to_string()),
-            error_message: Some(pending.canonical.message.clone()),
+            upstream_400_message: snap
+                .upstream_error_message
+                .clone()
+                .filter(|_| upstream_status == Some(400)),
+            error_message: Some(
+                snap.upstream_error_message
+                    .unwrap_or_else(|| pending.canonical.message.clone()),
+            ),
             session_id: session_id_for_log(facts.session_key.as_deref()),
             outbound_session_id: snap.outbound_session_id,
             scheduler_session_id: snap.scheduler_session_id,
@@ -6252,8 +6291,9 @@ impl FailoverRunner {
 
         // Prepare shared lazy `Arc<NormalizedFlatRequest>` holder (parsed at most ONCE across all attempts).
         let (redaction_enabled, native_redactor) = build_redactor_from_routing(&routing_snap.raw);
-        let anthropic_sanitizer_cfg =
+        let mut anthropic_sanitizer_cfg =
             AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
+        let preserve_thinking_signatures = anthropic_sanitizer_cfg.preserve_thinking_signatures;
         let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
         let official_cc_passthrough_enabled = routing_snap
             .raw
@@ -6416,6 +6456,34 @@ impl FailoverRunner {
                 facts.requested_model.as_str()
             };
 
+        let scheduler_request_id = if model_family == ModelFamily::Gemini {
+            CompactString::new(uuid::Uuid::new_v4().to_string())
+        } else {
+            ctx.request_id.clone()
+        };
+        let turn_session = (model_family == ModelFamily::Gemini
+            && has_stable_scheduler_session
+            && !is_ephemeral_probe
+            && (!derived_skip_session_gate || direct_continuation_binding.is_some()))
+        .then(|| {
+            let owner = ctx
+                .api_key
+                .owner_id
+                .as_deref()
+                .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
+                .map(|id| format!("user:{id}"));
+            derive_scoped_gemini_conversation_id(
+                owner.as_deref(),
+                Some(origin_pool_id.as_str()),
+                Some(if ctx.api_key.id.is_empty() {
+                    "anon"
+                } else {
+                    ctx.api_key.id.as_str()
+                }),
+                "",
+                session_id.as_str(),
+            )
+        });
         let build_acq_req = |attempt_no: u32,
                              mut excluded: Vec<NodeKey>,
                              transient_tried: Vec<NodeKey>,
@@ -6546,7 +6614,7 @@ impl FailoverRunner {
                 Vec::new()
             };
             AcquireRequest {
-                request_id: ctx.request_id.clone(),
+                request_id: scheduler_request_id.clone(),
                 attempt_no,
                 controller_epoch: self.config().controller_epoch.clone(),
                 min_config_version: self.config().min_config_version,
@@ -6696,6 +6764,11 @@ impl FailoverRunner {
             };
 
             let node = &acquired.selected_node;
+            let turn_snapshot =
+                (node.node_type == NodeType::GeminiEnv).then(|| self.engine().config_snapshot());
+            let turn_binding = turn_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.raw.gemini_turn_bindings.get(&node.node_key));
             // Build `TargetChannel` and `SlotContext` for this attempt before cutover check so
             // `ApiDirect` channels inherit their paired platform switch (`anthropic` / `codex` / `gemini`).
             let vm_rec = self.fleet_store().get_vm(node.node_id.as_str());
@@ -7002,8 +7075,11 @@ impl FailoverRunner {
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
                 slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
+                anthropic_sanitizer_cfg.preserve_thinking_signatures =
+                    preserve_thinking_signatures && !thinking_sig_retried;
                 let make_pre_dispatch_log_snap =
                     |upstream_status: Option<i32>| LastAttemptLogSnapshot {
+                        upstream_error_message: None,
                         upstream_model: slot_ctx
                             .model_override
                             .clone()
@@ -7267,6 +7343,24 @@ impl FailoverRunner {
                         .filter(|s| !s.is_empty())
                         .or(effective_pre_session_id.as_deref())
                 };
+                if target_channel == TargetChannel::GeminiCrag
+                    && !turn_binding.is_some_and(|entry| entry.api_key)
+                    && !gemini_waf_cfg.waf_enabled
+                {
+                    if let Some((guard, _)) = active_lease.take() {
+                        let _ = guard.release_aborted(Some("gemini_waf_required".into()));
+                    }
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &CanonicalStreamError {
+                            code: "gemini_waf_required".into(),
+                            message: "Gemini WAF is required".to_owned(),
+                            status: 503,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        },
+                    )));
+                }
                 let mut pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
                     self.sanitizer_prefix_cache(),
                     target_channel,
@@ -7363,6 +7457,8 @@ impl FailoverRunner {
                         log_cfg.capture_outbound,
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
+                        turn_binding,
+                        turn_session.as_deref(),
                     )
                     .await;
 
@@ -7695,6 +7791,7 @@ impl FailoverRunner {
                 let make_post_dispatch_log_snap =
                     |upstream_status: Option<i32>, upstream_type: Option<String>, refusal: bool| {
                         LastAttemptLogSnapshot {
+                            upstream_error_message: None,
                             upstream_model: upstream_model.clone(),
                             attempt_has_tools,
                             logged_vm_id: logged_vm_id.clone(),
@@ -7783,16 +7880,13 @@ impl FailoverRunner {
                         }
                     }
 
-                    // Anthropic `400 Invalid signature in thinking block` -> strip unrecorded
-                    // thinking signatures and retry once on the same slot!
-                    if matches!(
+                    if should_repair_thinking_signature(
+                        eff_cfg.signature_repair,
+                        draft.preserve_thinking_signatures,
                         target_channel,
-                        TargetChannel::CcNativeCrag
-                            | TargetChannel::CcNativeShm
-                            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
-                    ) && !thinking_sig_retried
-                        && is_invalid_thinking_signature_400(up_status, &err_text)
-                    {
+                        up_status,
+                        &err_text,
+                    ) {
                         thinking_sig_retried = true;
                         continue;
                     }
@@ -8049,7 +8143,9 @@ impl FailoverRunner {
                                         http_status: up_status.as_u16(),
                                         error_class: ErrorClass::RateLimit429,
                                         error_signature: Some("gemini_429_stop_loss".to_owned()),
-                                        error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
+                                        error_message: Some(
+                                            self.pre_dispatch().gemini_429_client_message(),
+                                        ),
                                         retry_after_sec: class.retry_after_sec,
                                         quota_headers: to_scheduler_quota_headers(&up_headers),
                                         cooldown_scope: None,
@@ -8116,7 +8212,7 @@ impl FailoverRunner {
                             }
                         }
                     }
-                    let canonical = CanonicalStreamError {
+                    let mut canonical = CanonicalStreamError {
                         code: class.reason.clone(),
                         message: gap_classified_message.unwrap_or_else(|| {
                             extract_readable_upstream_error(&err_text, up_status)
@@ -8125,14 +8221,25 @@ impl FailoverRunner {
                         retryable: class.retryable && !is_ctx_overflow,
                         is_context_length_exceeded: is_ctx_overflow,
                     };
+                    let raw_upstream_error_message = canonical.message.clone();
+                    let failure_snapshot = || LastAttemptLogSnapshot {
+                        upstream_error_message: Some(raw_upstream_error_message),
+                        ..make_post_dispatch_log_snap(
+                            Some(up_status.as_u16() as i32),
+                            extract_upstream_error_type(&err_text),
+                            class.refusal,
+                        )
+                    };
 
                     // Persist upstream 400/403/422 policy refusals & blockable 400 session cooldowns
-                    // back into the Risk DB (`refusal_device_blocks` / `refusal_session_blocks`).
+                    // back into the Risk DB (`refusal_device_blocks` / `refusal_session_blocks`),
+                    // and replace client-facing copy with the localized 400/refusal explanation.
                     let skip_gap_refusal = target_channel == TargetChannel::GoogleAiPlan
                         && matches!(
                             canonical.code.as_str(),
                             "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
                         );
+                    let mut replaced_with_400_copy = false;
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
                         && !is_ctx_overflow
                         && !canonical.retryable
@@ -8149,7 +8256,7 @@ impl FailoverRunner {
                             device_id: effective_device_id.clone(),
                             client_ip: ctx.client_ip.clone(),
                         };
-                        let _ = self
+                        let recorded_ban = self
                             .pre_dispatch()
                             .record_upstream_400_refusal_or_session_ban(
                                 &risk_principal,
@@ -8159,7 +8266,29 @@ impl FailoverRunner {
                                 &err_text,
                                 None,
                             )
-                            .await;
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some(verdict) = classify_upstream_400_error(
+                            up_status.as_u16(),
+                            Some(canonical.code.as_str()),
+                            &err_text,
+                            None,
+                        ) {
+                            if verdict.block_session {
+                                let client_msg =
+                                    self.pre_dispatch().resolve_upstream_400_client_message(
+                                        &verdict.reason,
+                                        recorded_ban.as_ref().and_then(|b| b.expires_at_ms),
+                                        recorded_ban.as_ref().is_some_and(|b| b.scope == "session"),
+                                        recorded_ban.as_ref().is_some_and(|b| b.scope == "device"),
+                                    );
+                                canonical.code = CompactString::const_new("refusal_guard");
+                                canonical.message = client_msg;
+                                canonical.status = 400;
+                                replaced_with_400_copy = true;
+                            }
+                        }
                     }
 
                     let non_2xx_quota_headers = to_scheduler_quota_headers_with_context(
@@ -8238,15 +8367,17 @@ impl FailoverRunner {
                             {
                                 attempt_model_gated_nodes.push(node.node_key.clone());
                             }
-                            last_attempt_log_snap = Some(make_post_dispatch_log_snap(
-                                Some(up_status.as_u16() as i32),
-                                extract_upstream_error_type(&err_text),
-                                class.refusal,
-                            ));
+                            last_attempt_log_snap = Some(failure_snapshot());
                             last_attempt_failure = Some(pending);
                             break;
                         }
-                        UnifiedAttemptFailureAction::ReturnImmediate(resp) => resp,
+                        UnifiedAttemptFailureAction::ReturnImmediate(r) => {
+                            if replaced_with_400_copy {
+                                with_no_retry_header(r)
+                            } else {
+                                r
+                            }
+                        }
                     };
                     self.record_terminal_attempt_failure(
                         &ctx,
@@ -8255,11 +8386,7 @@ impl FailoverRunner {
                         started_at,
                         &pending,
                         &resp,
-                        make_post_dispatch_log_snap(
-                            Some(up_status.as_u16() as i32),
-                            extract_upstream_error_type(&err_text),
-                            class.refusal,
-                        ),
+                        failure_snapshot(),
                     );
                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                 }
@@ -8517,6 +8644,14 @@ impl FailoverRunner {
                                         device_id: effective_device_id.clone(),
                                         client_ip: ctx.client_ip.clone(),
                                     };
+                                    let refusal_marker =
+                                        if native.stop_details_category.as_deref().is_some_and(
+                                            |c| c.eq_ignore_ascii_case("reasoning_extraction"),
+                                        ) {
+                                            "refusal:reasoning_extraction"
+                                        } else {
+                                            "refusal"
+                                        };
                                     let _ = self
                                         .pre_dispatch()
                                         .record_upstream_400_refusal_or_session_ban(
@@ -8525,7 +8660,7 @@ impl FailoverRunner {
                                             200,
                                             None,
                                             "",
-                                            Some("refusal"),
+                                            Some(refusal_marker),
                                         )
                                         .await;
                                 }
@@ -8731,6 +8866,13 @@ impl FailoverRunner {
                     .await;
 
                     match collected_res {
+                        Err(mut error) if up_stream.submission_uncertain(&error) => {
+                            error.retryable = false;
+                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &error,
+                            )));
+                        }
                         Ok((mut collected, up_service_tier, extra_billing)) => {
                             if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
                                 self.sanitizer_prefix_cache()
@@ -8792,6 +8934,16 @@ impl FailoverRunner {
                                     device_id: effective_device_id.clone(),
                                     client_ip: ctx.client_ip.clone(),
                                 };
+                                let refusal_marker =
+                                    if extra_billing.stop_details_category.as_deref().is_some_and(
+                                        |c| c.eq_ignore_ascii_case("reasoning_extraction"),
+                                    ) || decoder.stop_details_category().as_deref().is_some_and(
+                                        |c| c.eq_ignore_ascii_case("reasoning_extraction"),
+                                    ) {
+                                        "refusal:reasoning_extraction"
+                                    } else {
+                                        "refusal"
+                                    };
                                 let _ = self
                                     .pre_dispatch()
                                     .record_upstream_400_refusal_or_session_ban(
@@ -8800,7 +8952,7 @@ impl FailoverRunner {
                                         200,
                                         None,
                                         "",
-                                        Some("refusal"),
+                                        Some(refusal_marker),
                                     )
                                     .await;
                             }
@@ -9004,7 +9156,7 @@ impl FailoverRunner {
                                                     "gemini_429_stop_loss".to_owned(),
                                                 ),
                                                 error_message: Some(
-                                                    GEMINI_429_BLOCK_MESSAGE.to_owned(),
+                                                    self.pre_dispatch().gemini_429_client_message(),
                                                 ),
                                                 quota_headers: quota_hdrs,
                                                 exit_id: attempt_exit_id.clone(),
@@ -9779,6 +9931,7 @@ impl FailoverRunner {
 
                             let mut usage = FlatUsage::default();
                             let mut saw_refusal = false;
+                            let mut raw_stop_details_category: Option<CompactString> = None;
                             let mut stream_err_class = None;
                             let mut observed_service_tier: Option<String> = None;
                             if let Some(ref out) = outcome {
@@ -9796,6 +9949,7 @@ impl FailoverRunner {
                                     .stop_reason
                                     .as_deref()
                                     .is_some_and(|s| s.eq_ignore_ascii_case("refusal"));
+                                raw_stop_details_category = out.stop_details_category.clone();
                                 stream_err_class = out.error_class;
                             }
                             if let Some(ref hide_cfg) = raw_persona_hide {
@@ -9803,6 +9957,14 @@ impl FailoverRunner {
                             }
 
                             if saw_refusal {
+                                let refusal_marker = if raw_stop_details_category
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+                                {
+                                    "refusal:reasoning_extraction"
+                                } else {
+                                    "refusal"
+                                };
                                 let _ = pre_dispatch
                                     .record_upstream_400_refusal_or_session_ban(
                                         &risk_principal,
@@ -9810,7 +9972,7 @@ impl FailoverRunner {
                                         200,
                                         None,
                                         "",
-                                        Some("refusal"),
+                                        Some(refusal_marker),
                                     )
                                     .await;
                             }
@@ -9962,6 +10124,13 @@ impl FailoverRunner {
                     let (initial_events, stream_already_eof, mut framer, mut utf8_rem) =
                         match hold_res {
                             Ok(v) => v,
+                            Err(mut error) if up_stream.submission_uncertain(&error) => {
+                                error.retryable = false;
+                                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                    inbound_proto,
+                                    &error,
+                                )));
+                            }
                             Err(err) => {
                                 if target_channel == TargetChannel::GoogleAiPlan
                                     && allow_fallback_to_crag
@@ -10001,7 +10170,8 @@ impl FailoverRunner {
                                                         "gemini_429_stop_loss".to_owned(),
                                                     ),
                                                     error_message: Some(
-                                                        GEMINI_429_BLOCK_MESSAGE.to_owned(),
+                                                        self.pre_dispatch()
+                                                            .gemini_429_client_message(),
                                                     ),
                                                     quota_headers: quota_hdrs,
                                                     exit_id: attempt_exit_id.clone(),
@@ -10588,6 +10758,19 @@ impl FailoverRunner {
                         }
 
                         if saw_refusal {
+                            let refusal_marker = if decoder
+                                .stop_details_category()
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+                                || extra_billing
+                                    .stop_details_category
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+                            {
+                                "refusal:reasoning_extraction"
+                            } else {
+                                "refusal"
+                            };
                             let _ = pre_dispatch
                                 .record_upstream_400_refusal_or_session_ban(
                                     &risk_principal,
@@ -10595,7 +10778,7 @@ impl FailoverRunner {
                                     200,
                                     None,
                                     "",
-                                    Some("refusal"),
+                                    Some(refusal_marker),
                                 )
                                 .await;
                         }
@@ -10859,6 +11042,8 @@ impl FailoverRunner {
             false,
             None,
             &ResolvedPromptPolicy::default(),
+            None,
+            None,
         )
         .await
     }
@@ -10969,6 +11154,8 @@ impl FailoverRunner {
         capture_outbound: bool,
         resolved_cache_ttl: Option<ProtoCacheTtl>,
         prompt_policy: &ResolvedPromptPolicy,
+        turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
+        turn_session: Option<&str>,
     ) -> Result<
         (
             StatusCode,
@@ -10979,7 +11166,11 @@ impl FailoverRunner {
         ),
         GatewayError,
     > {
-        let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+        let inbound_val = if slot_ctx.channel == TargetChannel::GeminiCrag {
+            None
+        } else {
+            serde_json::from_slice::<Value>(&ctx.raw_body).ok()
+        };
         let (fb_timeout_ms, idle_timeout_ms) = if slot_ctx.channel == TargetChannel::GeminiCrag {
             eff_cfg.resolve_gemini_timeouts_ms(routing_raw)
         } else {
@@ -11513,7 +11704,7 @@ impl FailoverRunner {
             }
             TargetChannel::GeminiCrag => {
                 let default_google_search = resolve_gemini_default_google_search(routing_raw);
-                let outbound = GeminiNativeBuilder::default()
+                let mut outbound = GeminiNativeBuilder::default()
                     .with_default_google_search(default_google_search)
                     .fill(draft, slot_ctx)
                     .map_err(|e| {
@@ -11553,7 +11744,14 @@ impl FailoverRunner {
                 });
                 let mut resp = self
                     .gemini_client()
-                    .dispatch_gemini(vm_rec, &outbound, fb_timeout, idle_timeout)
+                    .dispatch_turn(
+                        vm_rec,
+                        &mut outbound,
+                        fb_timeout,
+                        idle_timeout,
+                        turn_binding,
+                        turn_session,
+                    )
                     .await?;
                 if resp.status == StatusCode::NOT_FOUND
                     && outbound.endpoint_path.ends_with("/responses/compact")
@@ -11568,7 +11766,14 @@ impl FailoverRunner {
                     fallback.endpoint_path = CompactString::new(format!("{prefix}/messages"));
                     resp = self
                         .gemini_client()
-                        .dispatch_gemini(vm_rec, &fallback, fb_timeout, idle_timeout)
+                        .dispatch_turn(
+                            vm_rec,
+                            &mut fallback,
+                            fb_timeout,
+                            idle_timeout,
+                            turn_binding,
+                            turn_session,
+                        )
                         .await?;
                 }
                 let mut dec = GeminiUpstreamEventDecoder::new(
@@ -11604,7 +11809,7 @@ impl FailoverRunner {
                 Ok((
                     resp.status,
                     resp.headers,
-                    UnifiedRawStream::CodexOrGemini(resp.body),
+                    UnifiedRawStream::Gemini(resp.body),
                     AnyUpstreamDecoder::Gemini(Box::new(dec)),
                     attempt_meta,
                 ))
@@ -12154,9 +12359,7 @@ impl FailoverRunner {
         }
         let (via, final_state, stop_reason) = match err_code {
             "refusal_guard" => {
-                let state = if err_message == GEMINI_429_BLOCK_MESSAGE
-                    || err_message.contains("此会话已封禁")
-                {
+                let state = if is_session_block_refusal_message(err_message) {
                     "refusal_session"
                 } else if err_message.contains("该设备此前已被封禁") {
                     "refusal_device"
@@ -12280,9 +12483,10 @@ impl FailoverRunner {
             Ok(Some(_))
         );
 
+        let gemini_block_msg = self.pre_dispatch().gemini_429_client_message();
         let err = CanonicalStreamError {
             code: CompactString::const_new("refusal_guard"),
-            message: GEMINI_429_BLOCK_MESSAGE.to_owned(),
+            message: gemini_block_msg.clone(),
             status: 400,
             retryable: false,
             is_context_length_exceeded: false,
@@ -12362,7 +12566,7 @@ impl FailoverRunner {
                 final_state: Some(final_state.to_owned()),
                 stop_reason: Some("refusal".to_owned()),
                 error_code: Some("refusal_guard".to_owned()),
-                error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
+                error_message: Some(gemini_block_msg),
                 error_details: details_json.clone(),
                 session_id: session_id_for_log(log_ctx.facts.session_key.as_deref()),
                 outbound_session_id: session_id_for_log(log_ctx.outbound_session_id),
@@ -12581,6 +12785,9 @@ async fn hold_until_first_stream_commit(
                                 | FlatStreamEvent::Error(_)
                         )
                     }) {
+                        if let UnifiedRawStream::Gemini(body) = up_stream {
+                            body.complete().await;
+                        }
                         return Err(err.clone());
                     }
                 }
@@ -12661,6 +12868,7 @@ struct ExtraBillingUsage {
     advisor_usage_json: Option<String>,
     image: Option<ImageUsageInput>,
     image_usage_json: Option<String>,
+    stop_details_category: Option<String>,
 }
 
 impl ExtraBillingUsage {
@@ -12668,6 +12876,7 @@ impl ExtraBillingUsage {
         if !data.contains("web_search_requests")
             && !data.contains("iterations")
             && !data.contains("image_gen")
+            && !data.contains("stop_details")
         {
             return;
         }
@@ -12677,6 +12886,25 @@ impl ExtraBillingUsage {
     }
 
     fn merge_from_json(&mut self, val: &Value) {
+        let stop_cat = val
+            .get("delta")
+            .and_then(|d| d.get("stop_details"))
+            .and_then(|s| s.get("category"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                val.get("stop_details")
+                    .and_then(|s| s.get("category"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                val.get("message")
+                    .and_then(|m| m.get("stop_details"))
+                    .and_then(|s| s.get("category"))
+                    .and_then(Value::as_str)
+            });
+        if let Some(cat) = stop_cat.map(str::trim).filter(|s| !s.is_empty()) {
+            self.stop_details_category = Some(cat.to_owned());
+        }
         let usage_obj = val
             .get("usage")
             .or_else(|| val.get("message").and_then(|m| m.get("usage")))
@@ -13471,6 +13699,24 @@ fn lookup_session_last_message_id(
             .get(&(sk.to_owned(), account_id.to_owned(), slot_id.to_owned()))
             .cloned()
     })
+}
+
+fn should_repair_thinking_signature(
+    repair_enabled: bool,
+    preserved: bool,
+    channel: TargetChannel,
+    status: StatusCode,
+    body_text: &str,
+) -> bool {
+    repair_enabled
+        && preserved
+        && matches!(
+            channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        )
+        && is_invalid_thinking_signature_400(status, body_text)
 }
 
 fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
@@ -15018,6 +15264,195 @@ mod tests {
         );
         assert_eq!(extract_upstream_error_type("crag-uds"), None);
         assert_eq!(extract_upstream_error_type(""), None);
+    }
+
+    #[test]
+    fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_switched_turns() {
+        let owned = "sig_ant_policy_owner_a_111122223333";
+        record_anthropic_signature_owner(owned, "policy-a");
+        let body = json!({
+            "model":"claude-sonnet-4-6", "max_tokens":2048,
+            "thinking":{"type":"enabled","budget_tokens":1024},
+            "messages":[
+                {"role":"user","content":"hello"},
+                {"role":"assistant","content":[
+                    {"type":"thinking","thinking":"plan","signature":owned},
+                    {"type":"redacted_thinking","data":"sealed_policy_data"},
+                    {"type":"text","text":"answer"}
+                ]},
+                {"role":"user","content":"continue"}
+            ]
+        });
+        let parsed = Arc::new(
+            parse_normalized_for_endpoint(
+                &InboundEndpointKind::AnthropicMessages,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap(),
+        );
+        for channel in [
+            TargetChannel::CcNativeCrag,
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        ] {
+            let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+            for (account, switched, purified) in [
+                ("policy-a", false, false),
+                ("policy-b", true, true),
+                ("policy-b", false, true),
+            ] {
+                let mut ctx = SlotContext::new(channel, "slot");
+                ctx.account_id = account.into();
+                ctx.slot_switched = switched;
+                ctx.session_purified = purified;
+                ctx.needs_signature_strip = purified;
+                for setting in [None, Some(true), Some(false)] {
+                    let mut routing = json!({"compatibility":{"craggemini_preserve_thought_signatures":setting != Some(true)}});
+                    if let Some(enabled) = setting {
+                        routing["compatibility"]["preserve_thinking_signatures"] = json!(enabled);
+                    }
+                    let mut draft = AttemptDraft::from_shared(parsed.clone());
+                    let pending = run_sanitizer_with_prefix_cache(
+                        &cache,
+                        channel,
+                        &mut draft,
+                        &ctx,
+                        &AnthropicSanitizerConfig::from_routing_json(&routing),
+                        &GeminiWafConfig::from_routing_json(&routing),
+                        "key",
+                        Some("ant-policy"),
+                        1,
+                    )
+                    .unwrap();
+                    if let Some((kind, mut commit)) = pending {
+                        assert!(cache.lock().unwrap().confirm_for_channel(
+                            kind,
+                            &mut commit,
+                            1,
+                            None
+                        ));
+                    }
+                    let wire = if channel.is_api_direct() {
+                        serde_json::to_string(
+                            &AnthropicApiDirectBuilder::default()
+                                .fill(&draft, &ctx)
+                                .unwrap()
+                                .payload,
+                        )
+                        .unwrap()
+                    } else {
+                        serde_json::to_string(
+                            &CcNativeBuilder::new().fill(&draft, &ctx).unwrap().payload,
+                        )
+                        .unwrap()
+                    };
+                    assert!(wire.contains("answer"));
+                    for value in [owned, "sealed_policy_data"] {
+                        assert_eq!(
+                            wire.contains(value),
+                            setting == Some(true),
+                            "{channel:?} {account} {setting:?} {value}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_thought_signature_policy_applies_on_ingress_switch_and_followup() {
+        let endpoint = InboundEndpointKind::Gemini {
+            path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+        };
+        let owned = "sig_gem_policy_owner_a_111122223333";
+        gateway_proto::wire::gemini::record_gemini_signature_owner(owned, "policy-a");
+        let body = json!({"contents":[
+            {"role":"user","parts":[{"text":"read file"}]},
+            {"role":"model","parts":[
+                {"text":"plan","thought":true,"thoughtSignature":owned},
+                {"text":"reading","thought_signature":"sig_policy_text"},
+                {"thoughtSignature":"sig_policy_bare"},
+                {"text":"pending","thoughtSignature":"skip_thought_signature_validator"},
+                {"functionCall":{"name":"read_file","id":"call_1","args":{"thoughtSignature":"user data"}},"thoughtSignature":"sig_policy_call"}
+            ]},
+            {"role":"user","parts":[{"functionResponse":{"name":"read_file","id":"call_1","response":{"result":"done"}}}]}
+        ]});
+        let parsed = Arc::new(
+            parse_normalized_for_endpoint(
+                &endpoint,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap(),
+        );
+        let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+        for (account, switched, purified) in [
+            ("policy-a", false, false),
+            ("policy-b", true, true),
+            ("policy-b", false, true),
+        ] {
+            let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot");
+            ctx.account_id = account.into();
+            ctx.slot_switched = switched;
+            ctx.session_purified = purified;
+            ctx.needs_signature_strip = purified;
+            for setting in [None, Some(true), Some(false)] {
+                let mut routing = json!({"gemini":{"waf_sanitizer":{"enabled":false}}});
+                if let Some(enabled) = setting {
+                    routing["compatibility"] =
+                        json!({"craggemini_preserve_thought_signatures":enabled});
+                }
+                let mut draft = AttemptDraft::from_shared(parsed.clone());
+                let pending = run_sanitizer_with_prefix_cache(
+                    &cache,
+                    ctx.channel,
+                    &mut draft,
+                    &ctx,
+                    &AnthropicSanitizerConfig::default(),
+                    &GeminiWafConfig::from_routing_json(&routing),
+                    "key",
+                    Some("gem-policy"),
+                    1,
+                )
+                .unwrap();
+                if let Some((channel, mut commit)) = pending {
+                    assert!(cache.lock().unwrap().confirm_for_channel(
+                        channel,
+                        &mut commit,
+                        1,
+                        None
+                    ));
+                }
+                let preserve = setting == Some(true);
+                let cleaned = serde_json::to_string(draft.items()).unwrap();
+                let outbound = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+                let wire = serde_json::to_string(&outbound.payload).unwrap();
+                for signature in [
+                    owned,
+                    "sig_policy_text",
+                    "sig_policy_bare",
+                    "sig_policy_call",
+                ] {
+                    assert_eq!(
+                        cleaned.contains(signature),
+                        preserve,
+                        "ingress: {setting:?}, {account}, {signature}"
+                    );
+                    assert_eq!(
+                        wire.contains(signature),
+                        preserve,
+                        "outbound: {setting:?}, {account}, {signature}"
+                    );
+                }
+                assert!(wire.contains("reading") && wire.contains("read_file"));
+                assert!(!wire.contains("skip_thought_signature_validator"));
+                assert!(wire.contains(r#""thoughtSignature":"user data""#));
+                assert_eq!(
+                    outbound.headers.get("x-craggemini-session-reset").is_some(),
+                    switched
+                );
+            }
+        }
     }
 
     #[test]
@@ -17391,8 +17826,8 @@ mod tests {
                 log[2].1
             );
             assert!(
-                log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
-                "Anthropic Turn 3 post-switch must preserve ant-b's own verified signature: {}",
+                !log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
+                "Anthropic default policy must also strip ant-b's own verified signature: {}",
                 log[2].1
             );
         }
@@ -20224,7 +20659,7 @@ mod tests {
                     }))
                     .unwrap(),
                 ),
-                api_key,
+                api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
                 enabled_platforms: EnabledTargetPlatforms::all(),
@@ -20244,8 +20679,65 @@ mod tests {
             assert!(mock_json.get("crag_env").is_none());
         }
 
+        fleet.vms.lock().unwrap()[0].persona_preset = Some("official".to_owned());
+        let mut cache_marks = Vec::new();
+        for (idx, model) in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
+            .into_iter()
+            .enumerate()
+        {
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req-http-mock-short-{idx}")),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "model": model,
+                            "stream": false,
+                            "max_tokens": 32,
+                            "messages": [{"role": "user", "content": "Hi"}],
+                        }))
+                        .unwrap(),
+                    ),
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+                "short {model} inference must succeed"
+            );
+            let bodies = captured_mock_http.lock().unwrap();
+            assert_eq!(bodies.len(), idx + 2);
+            let wire: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
+            assert_eq!(wire["model"], model);
+            assert_eq!(wire["system"].as_array().unwrap().len(), 2);
+            assert!(wire.get("tools").is_none_or(|tools| tools == &json!([])));
+            assert_eq!(wire["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(wire["messages"][0]["content"][0]["text"], "Hi");
+            if bodies
+                .last()
+                .unwrap()
+                .windows(b"\"cache_control\"".len())
+                .any(|key| key == b"\"cache_control\"")
+            {
+                cache_marks.push((
+                    model,
+                    wire["messages"][0]["content"][0]["cache_control"].clone(),
+                ));
+            }
+        }
         uds_handle.abort();
         mock_handle.abort();
+        assert!(
+            cache_marks.is_empty(),
+            "official short HTTP wire must omit implicit cache_control (512-token minimum): {cache_marks:?}"
+        );
     }
 
     #[tokio::test]
@@ -21152,6 +21644,19 @@ mod tests {
 
     #[test]
     fn invalid_thinking_signature_400_detector_matches_anthropic_error() {
+        let should_repair = |repair, preserved, channel| {
+            should_repair_thinking_signature(
+                repair,
+                preserved,
+                channel,
+                StatusCode::BAD_REQUEST,
+                "Invalid signature in thinking block",
+            )
+        };
+        assert!(should_repair(true, true, TargetChannel::CcNativeCrag));
+        assert!(!should_repair(false, true, TargetChannel::CcNativeCrag));
+        assert!(!should_repair(true, false, TargetChannel::CcNativeCrag));
+        assert!(!should_repair(true, true, TargetChannel::GeminiCrag));
         assert!(is_invalid_thinking_signature_400(
             StatusCode::BAD_REQUEST,
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}"#
@@ -21268,5 +21773,349 @@ mod tests {
             resolve_pinned_node_key(&headers, ModelFamily::Gemini, &fleet),
             Some(CompactString::const_new("gemini_env:gem-02"))
         );
+    }
+
+    #[tokio::test]
+    async fn execute_unified_replaces_blockable_400_client_copy_with_1m_ban_and_tracks_reasoning_extraction()
+     {
+        use gateway_risk::UnifiedPreDispatchGate;
+        use gateway_store::{
+            BanRecord, RefusalPolicySnapshot, RiskDataStore, RiskPrincipal, ViolationEvent,
+        };
+        use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CopyRiskStore {
+            snapshot: Arc<RefusalPolicySnapshot>,
+            active_ban: Mutex<Option<BanRecord>>,
+            recorded_bans: Arc<Mutex<Vec<(String, u64)>>>,
+        }
+        #[async_trait::async_trait]
+        impl RiskDataStore for CopyRiskStore {
+            fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
+                Arc::clone(&self.snapshot)
+            }
+            async fn find_device_or_session_ban(
+                &self,
+                _: &RiskPrincipal,
+            ) -> Result<Option<BanRecord>, gateway_store::StoreError> {
+                Ok(self.active_ban.lock().unwrap().clone())
+            }
+            async fn record_violation(
+                &self,
+                event: ViolationEvent,
+            ) -> Result<Option<BanRecord>, gateway_store::StoreError> {
+                let mut guard = self.recorded_bans.lock().unwrap();
+                guard.push((event.kind.to_string(), 0));
+                Ok(None)
+            }
+            async fn record_session_ban(
+                &self,
+                _principal: &RiskPrincipal,
+                session_id: &str,
+                _request_id: &str,
+                reason: &str,
+                ttl_ms: u64,
+                now_ms: u64,
+            ) -> Result<Option<BanRecord>, gateway_store::StoreError> {
+                self.recorded_bans
+                    .lock()
+                    .unwrap()
+                    .push((reason.to_owned(), ttl_ms));
+                let ban = BanRecord {
+                    scope: CompactString::const_new("session"),
+                    key: CompactString::from(session_id),
+                    reason: reason.to_owned(),
+                    http_status: 400,
+                    expires_at_ms: Some(now_ms + ttl_ms),
+                };
+                *self.active_ban.lock().unwrap() = Some(ban.clone());
+                Ok(Some(ban))
+            }
+        }
+
+        struct CaptureLogSink {
+            usage_rows: Arc<Mutex<Vec<UsageLogRow>>>,
+        }
+        #[async_trait::async_trait]
+        impl gateway_store::LogSink for CaptureLogSink {
+            fn enqueue_usage(&self, row: UsageLogRow) {
+                self.usage_rows.lock().unwrap().push(row);
+            }
+            fn record_live_recent(&self, row: &UsageLogRow, _completed_at_ms: u64) {
+                self.usage_rows.lock().unwrap().push(row.clone());
+            }
+            fn enqueue_attempt(&self, _: gateway_store::RequestAttemptRow) {}
+            fn enqueue_debug(&self, _: gateway_store::RequestDebugRow) {}
+            fn mark_inflight(&self, _: &str, _: &gateway_store::InflightMeta) {}
+            fn clear_inflight(&self, _: &str) {}
+            async fn drain(
+                &self,
+                _: Duration,
+            ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+                Ok(gateway_store::DrainStats::default())
+            }
+        }
+
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+        let (base_url, srv_handle) = spawn_qa_mock_server(move |_req| {
+            let hit = hits_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if hit == 0 {
+                    let err_body = serde_json::json!({
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": "messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_01abc"
+                        }
+                    });
+                    http::Response::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            serde_json::to_vec(&err_body).unwrap(),
+                        )))
+                        .unwrap()
+                } else {
+                    let refusal_body = serde_json::json!({
+                        "id": "msg_re",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [{ "type": "text", "text": "Cannot assist with extracting reasoning." }],
+                        "stop_reason": "refusal",
+                        "stop_details": { "type": "refusal", "category": "reasoning_extraction" },
+                        "usage": { "input_tokens": 12, "output_tokens": 9 }
+                    });
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            serde_json::to_vec(&refusal_body).unwrap(),
+                        )))
+                        .unwrap()
+                }
+            }
+        })
+        .await;
+
+        let clock = Arc::new(ManualClock::new(40_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-400-copy"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("api_endpoint:ant-copy"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ant-copy"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("api_endpoint:ant-copy"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ant-copy"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: Value::Null,
+            endpoints: vec![make_qa_endpoint("ant-copy", &base_url, "anthropic", true)],
+        });
+        let recorded_bans = Arc::new(Mutex::new(Vec::new()));
+        let mut snap = RefusalPolicySnapshot::default();
+        snap.settings.insert(
+            "risk_audit_policy".to_owned(),
+            json!({
+                "session_block_minutes": 1,
+                "commercial_400_notice_enabled": true,
+                "commercial_400_preset": "commercial_warn"
+            }),
+        );
+        let risk_store = Arc::new(CopyRiskStore {
+            snapshot: Arc::new(snap),
+            active_ban: Mutex::new(None),
+            recorded_bans: Arc::clone(&recorded_bans),
+        });
+        let usage_rows = Arc::new(Mutex::new(Vec::new()));
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(CaptureLogSink {
+                usage_rows: Arc::clone(&usage_rows),
+            }),
+            Arc::new(UnifiedPreDispatchGate::new(
+                Arc::clone(&risk_store) as Arc<dyn RiskDataStore>
+            )),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-copy"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        let make_req = |req_id: &str, sess_id: &str| {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+            hdrs.insert(
+                "x-claude-code-session-id",
+                HeaderValue::from_str(sess_id).unwrap(),
+            );
+            UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: hdrs,
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "stream": false,
+                        "max_tokens": 64,
+                        "messages": [{ "role": "user", "content": "Hello" }]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }
+        };
+
+        // 1) First hit: upstream returns tool_pair_broken 400 -> client receives localized copy,
+        //    raw message stays in UsageLogRow, and session is banned for 1 minute (60_000 ms).
+        let res1 = runner
+            .execute_unified(make_req("req-400-1", "sess-copy-1"))
+            .await
+            .unwrap();
+        let imm1 = match res1 {
+            UnifiedExecutionOutcome::Immediate(r) => r,
+            _ => panic!("expected immediate 400 response"),
+        };
+        assert_eq!(imm1.status.as_u16(), 400);
+        let body1 = String::from_utf8_lossy(&imm1.body);
+        assert!(body1.contains("refusal_guard"), "got: {body1}");
+        assert!(body1.contains("工具调用历史配对损坏"), "got: {body1}");
+        assert!(
+            !body1.contains("toolu_01abc"),
+            "raw upstream 400 text should be replaced on client response: {body1}"
+        );
+
+        let rows = usage_rows.lock().unwrap().clone();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0]
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("toolu_01abc")
+        );
+
+        // 2) Repeat hit on same banned session: pre-dispatch blocks with dynamic copy, not generic string
+        let res2 = runner
+            .execute_unified(make_req("req-400-2", "sess-copy-1"))
+            .await
+            .unwrap();
+        let imm2 = match res2 {
+            UnifiedExecutionOutcome::Immediate(r) => r,
+            _ => panic!("expected pre-dispatch 400 block"),
+        };
+        assert_eq!(imm2.status.as_u16(), 400);
+        let body2 = String::from_utf8_lossy(&imm2.body);
+        assert!(body2.contains("工具调用历史配对损坏"), "got: {body2}");
+        assert!(!body2.contains("此会话已封禁，请开启新会话。"));
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 3) Clear active ban and trigger 200 non-stream refusal with stop_details.category = "reasoning_extraction"
+        *risk_store.active_ban.lock().unwrap() = None;
+        let _res3 = runner
+            .execute_unified(make_req("req-re-3", "sess-copy-2"))
+            .await
+            .unwrap();
+
+        let bans = recorded_bans.lock().unwrap().clone();
+        assert!(
+            bans.iter()
+                .any(|(reason, ttl)| reason == "upstream_400:tool_pair_broken" && *ttl == 60_000),
+            "expected 60_000ms session ban for tool_pair_broken, got: {bans:?}"
+        );
+        assert!(
+            bans.iter()
+                .any(|(reason, ttl)| reason == "upstream:reasoning_extraction" && *ttl == 60_000),
+            "expected reasoning_extraction 60_000ms session ban, got: {bans:?}"
+        );
+
+        srv_handle.abort();
     }
 }

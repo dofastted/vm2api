@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { LogsPane } from './logs-pane'
+import { SETTINGS_NAV_ITEMS, settingsTabId } from './navigation'
 import { OpenaiPane } from './openai-pane'
 import { PoolLivePanel } from './pool-live-panel'
 import { ProtocolPane } from './protocol-pane'
@@ -34,6 +35,7 @@ import {
   validateRedactionDraft,
 } from './routing-draft'
 import { StickyPane } from './sticky-pane'
+import { ThinkingSignaturesPane } from './thinking-signatures-pane'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({
@@ -58,6 +60,52 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 
 describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-tab toasts', () => {
+  it('routes to independent thinking signature switches and saves only changed policies', () => {
+    const tab = 'thinking-signatures'
+    expect(settingsTabId(tab)).toBe(tab)
+    expect(SETTINGS_NAV_ITEMS.filter(({ id }) => id === tab)).toHaveLength(1)
+    const render = (compat: Record<string, unknown>) =>
+      renderToStaticMarkup(
+        <ThinkingSignaturesPane compat={compat} onChange={() => {}} />
+      )
+    expect(render({}).match(/aria-checked="false"/g)).toHaveLength(2)
+    const server = {
+      compatibility: {
+        preserve_thinking_signatures: false,
+        craggemini_preserve_thought_signatures: true,
+        count_tokens: true,
+      },
+      failover: { signature_repair: true },
+    }
+    const html = render(server.compatibility)
+    expect(html).toMatch(
+      /data-state="unchecked"[^>]*aria-label="保留 Anthropic 思考签名"/
+    )
+    expect(html).toMatch(
+      /data-state="checked"[^>]*aria-label="保留 Google 思考签名"/
+    )
+    for (const patch of [
+      { preserve_thinking_signatures: true },
+      { craggemini_preserve_thought_signatures: false },
+    ]) {
+      const draft = {
+        ...server,
+        compatibility: { ...server.compatibility, ...patch },
+      }
+      expect(dirtySettingsTabLabels(draft, server)).toEqual(['思考签名'])
+      expect(buildRoutingSavePayload(draft, server).body).toEqual({
+        compatibility: patch,
+      })
+    }
+    const protocol = {
+      ...server,
+      compatibility: { ...server.compatibility, count_tokens: false },
+    }
+    const saved = buildRoutingSavePayload(protocol, server).body.compatibility
+    expect(saved).not.toHaveProperty('preserve_thinking_signatures')
+    expect(saved).not.toHaveProperty('craggemini_preserve_thought_signatures')
+  })
+
   it('preserves unexposed compatibility fields instead of clobbering overlay_preset/cache_breakpoints', () => {
     const server = {
       compatibility: {

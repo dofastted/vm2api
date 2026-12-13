@@ -99,6 +99,41 @@ function makePanelHarness({
   return { invoke, ctx }
 }
 
+test('thinking signature switches default off and persist independently of signature repair', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-thinking-signature-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'))
+  const routingConfigPath = path.join(root, 'routing.json')
+  fs.writeFileSync(routingConfigPath, '{}')
+  const { invoke, ctx } = makePanelHarness({ projectRoot: root })
+  const runtime = createRoutingRuntime({ ...ctx, routingConfigPath })
+  ctx.persistRoutingPatch = (body) => runtime.persistRoutingPatch(body)
+  const initial = (await invoke('GET')).body.data
+  assert.equal(initial.compatibility.preserve_thinking_signatures, false)
+  assert.equal(initial.compatibility.craggemini_preserve_thought_signatures, false)
+  assert.equal(initial.failover.signature_repair, false)
+  for (const patch of [
+    { compatibility: { preserve_thinking_signatures: 'true' } },
+    { compatibility: { preserve_thinking_signatures: null } },
+    { failover: { signature_repair: 'false' } },
+  ]) {
+    assert.equal((await invoke('PUT', patch)).status, 400)
+  }
+  assert.equal(fs.readFileSync(routingConfigPath, 'utf8'), '{}')
+  for (const enabled of [true, false]) {
+    assert.equal((await invoke('PUT', { compatibility: { preserve_thinking_signatures: enabled } })).status, 200)
+    const updated = await invoke('PUT', { compatibility: { craggemini_preserve_thought_signatures: !enabled } })
+    assert.equal(updated.status, 200)
+    assert.equal(updated.body.data.compatibility.preserve_thinking_signatures, enabled)
+    assert.equal((await invoke('GET')).body.data.failover.signature_repair, false)
+    const saved = runtime.loadRoutingConfig().compatibility
+    assert.equal(saved.preserve_thinking_signatures, enabled)
+    assert.equal(saved.craggemini_preserve_thought_signatures, !enabled)
+  }
+  assert.equal((await invoke('PUT', { failover: { signature_repair: true } })).status, 200)
+  assert.equal((await invoke('GET')).body.data.failover.signature_repair, true)
+})
+
 test('P1-04: ensureRedaction terminates old helper on policy replacement and disable, resetting redactionStatus', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-p1-04-runtime-'))
   const bin = path.join(root, 'bin', 'kin-redact')

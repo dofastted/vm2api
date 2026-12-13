@@ -6638,7 +6638,7 @@ impl SchedulerEngine {
                         quota_util_5h_pct: st.effective_quota_5h_pct(now),
                         quota_util_7d_pct: st.effective_quota_7d_pct(now),
                         quota_reset_7d_at_ms: st.quota_reset_7d_at_ms,
-                        sink_seq: st.sink_seq,
+                        sink_seq: st.effective_sink_seq(now),
                         consecutive_failures: st.consecutive_failures,
                         probe_in_flight: st.probe_in_flight,
                         permanent_unschedulable: st.permanent_unschedulable,

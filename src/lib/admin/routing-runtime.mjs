@@ -702,6 +702,16 @@ export function createRoutingRuntime(ctx) {
         })
       }
     }
+    if (
+      body.failover &&
+      Object.hasOwn(body.failover, 'signature_repair') &&
+      typeof body.failover.signature_repair !== 'boolean'
+    ) {
+      throw Object.assign(new TypeError('failover.signature_repair 必须是布尔值'), {
+        code: 'invalid_failover_signature_repair',
+        status: 400,
+      })
+    }
     validateNotifyRoutingPatch(body)
     const hasCodexQuota = body?.codex && Object.prototype.hasOwnProperty.call(body.codex, 'quota')
     if (hasCodexQuota) validateOpenAIQuotaPatch(body.codex.quota)
@@ -713,6 +723,12 @@ export function createRoutingRuntime(ctx) {
     validateCredentialHealthRoutingPatch(body)
     if (body.compatibility) {
       const compatProblems = validateCragGeminiInboundSystemConfig(body.compatibility)
+      if (
+        Object.hasOwn(body.compatibility, 'preserve_thinking_signatures') &&
+        typeof body.compatibility.preserve_thinking_signatures !== 'boolean'
+      ) {
+        compatProblems.push('preserve_thinking_signatures 必须是布尔值')
+      }
       if (compatProblems.length > 0) {
         throw Object.assign(new TypeError(compatProblems.join('; ')), {
           code: 'invalid_persona_template',
