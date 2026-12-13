@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.190 — 2026-12-13 · 隔离 count_tokens beta 拒收，避免误封消息会话与污染账号（#4087）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.189` 之后至 `origin/dev`（`8f9ada0b9`）合入的 `count_tokens` 隔离修复 PR（#4087），与 `v2.0.189` 已发布的 #4085（原池并发满本地估算回退）和 #4089（CRAG 6.0.23 钉选）配套完成 #4056 闭环。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json` 与配置项，按常规流程升级即可。
+
+- **隔离 `count_tokens` 的 beta 拒收，避免误封消息会话与污染账号**（#4087，kamionichan / holeenlu / dofastted，修 #4056）：
+  - 改前：`/v1/messages/count_tokens` 遭遇上游 beta 400 会触发同会话封禁（影响正常 `/v1/messages` 请求）；Rust `cc_native` 计数出站默认注入 `tool-provenance-2026-10-26`，且将拒收写回账号 `sticky_rejected_betas`。
+  - 改后：Node kernel/worker 与 Rust 计数请求均跳过 `beta_or_header_invalid` / 明确点名 beta 400 的会话封禁；仅对错误体明确点名（含反引号及文档尾句格式）的 beta 做请求内一次性剥离并重试；重试后仍被明确拒收时，`calibrated` 模式回退本地估算返回 200，`passthrough` 仍返回 400。Rust `cc_native` 计数默认不发送 `tool-provenance`，也不再写入账号级 `sticky_rejected_betas`。正常 `/v1/messages` 的封禁与 beta 学习、以及计数非 beta 400 错误处理保持不变。
+- **验证与未验证项**：PR #4087（合并 `origin/dev` 解决 `gateway-upstream/src/lib.rs` 测试 helper 冲突后提交 `949d554a7`，合并至 `dev` 提交 `8f9ada0b9`）已通过 GitHub CI run `49078527166`（`backend` / `rust` / `ci` 全绿）及本地 WSL `cargo +1.86.0 fmt --check`、`clippy -p gateway-upstream --tests -- -D warnings`、`test -p gateway-upstream --locked count_tokens`（6/6 通过，完整保留 #4085 与 #4087 全部用例）。**未验证**：未在生产机 `ph24`/`claudeify` 实槽或真实上游流量上做线上部署回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
+
 ## 2.0.189 — 2026-12-13 · 保留上游 Gemini/CRAGGemini 响应思考签名（#4095）、钉选 CRAG 6.0.23（#4089）、并发满时 count_tokens 本地估算回退（#4085）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.188` 之后至 `origin/dev`（`57bbcfc6f`）合入的 3 个修复 PR（#4085、#4089、#4095）。**升级后需要做的事**：无新增 PostgreSQL 迁移；`deploy/payload.json` 将 `crag_release` 升级为 `payload-2026.12.13-crag-6.0.23`（同步修复 `count_tokens` 的 `tool-provenance` 400），升级控制面后按需热更新 CRAG 槽位内核；如使用 CRAGGemini，配套升级至 CF R2 签名包 `payload-2026.12.13-gemini-0.6.29` 以完整恢复 ACP 响应方向的 `thoughtSignature`。
