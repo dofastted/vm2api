@@ -3737,7 +3737,7 @@ pub fn is_count_tokens_enabled(routing_raw: &Value) -> bool {
     proto_is_count_tokens_enabled(routing_raw)
 }
 
-fn extract_pinned_vm_id(headers: &HeaderMap) -> Option<String> {
+pub fn extract_pinned_vm_id(headers: &HeaderMap) -> Option<String> {
     ["x-kin-pin-vm", "x-kin-vm-id", "x-kin-vm", "x-vm2api-pin-vm"]
         .iter()
         .find_map(|hdr| {

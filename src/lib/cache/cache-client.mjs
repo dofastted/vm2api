@@ -1938,6 +1938,7 @@ export class MultiTierCacheClient {
       }
       const isStillOwner = () => this._activeSetOwners.get(key) === mySeq
       let expectedEp = epStart
+      let evalAttempted = false
       this._incActiveSetCount(key)
       try {
         if (isRedisBacked) {
@@ -1996,6 +1997,7 @@ export class MultiTierCacheClient {
             this._removeOwnedL1(key, mySeq)
             return false
           }
+          evalAttempted = true
           const res = await this.redis.eval(
             SET_IF_GEN_LUA,
             1 + ver.versionKeys.length,
@@ -2043,7 +2045,11 @@ export class MultiTierCacheClient {
         return true
       } catch {
         this._recordRedisFailure()
-        if (
+        if (evalAttempted) {
+          this._removeOwnedL1(key, mySeq)
+          this.l1.deleteIfOlderThan(key, mySeq)
+          this._recordL1KeyWrite(key)
+        } else if (
           this._invalidationEpoch !== expectedEp ||
           this._isKeyL2Skipped(key) ||
           this._hasPendingInvalidationFor(key, keyPrefixes)
@@ -2090,6 +2096,8 @@ export class MultiTierCacheClient {
       ) {
         return false
       }
+      let guardedSeq = null
+      let guardedEvalAttempted = false
       try {
         const encoded = JSON.stringify(value)
         const rKey = expectedVersion ? expectedVersion.rKey : await this._resolveRedisKeyChecked(key, prefixes)
@@ -2103,6 +2111,8 @@ export class MultiTierCacheClient {
         ) {
           return false
         }
+        guardedSeq = ++this._l1WriteSeq
+        guardedEvalAttempted = true
         const setScript = onlyIfAbsent ? SET_IF_GEN_NX_LUA : SET_IF_GEN_LUA
         const res = await this.redis.eval(
           setScript,
@@ -2124,6 +2134,8 @@ export class MultiTierCacheClient {
           absentBlocked() ||
           writeSeqBlocked()
         ) {
+          this.l1.deleteIfOlderThan(key, guardedSeq)
+          this._recordL1KeyWrite(key)
           return false
         }
         this._l2SkipKeysUntil.delete(key)
@@ -2131,6 +2143,10 @@ export class MultiTierCacheClient {
         return true
       } catch {
         this._recordRedisFailure()
+        if (guardedEvalAttempted && guardedSeq != null) {
+          this.l1.deleteIfOlderThan(key, guardedSeq)
+          this._recordL1KeyWrite(key)
+        }
         return false
       }
     }

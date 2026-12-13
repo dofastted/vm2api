@@ -2615,13 +2615,8 @@ impl GatewayCache {
             }
             None => {
                 let _g = self.l1_invalidation_gate.write();
-                if !is_still_owner()
-                    || self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
-                    || self.is_key_l2_skipped(key)
-                    || self.has_pending_invalidation_for(key, &prefixes)
-                {
-                    self.remove_owned_l1_locked(key, my_seq);
-                }
+                self.remove_owned_l1_locked(key, my_seq);
+                self.remove_l1_older_than_locked(key, my_seq);
                 false
             }
             Some(_) => {
@@ -2897,6 +2892,7 @@ impl GatewayCache {
             return CheckedSetOutcome::StaleGeneration;
         }
         let px = l2_ttl.as_millis().max(1) as u64;
+        let my_seq = self.l1_write_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let script = set_if_gen_script();
         let set_res: Option<i32> = self
             .redis_op(async {
@@ -2914,7 +2910,11 @@ impl GatewayCache {
             .await;
         match set_res {
             Some(0) => CheckedSetOutcome::StaleGeneration,
-            None => CheckedSetOutcome::RedisUnavailable,
+            None => {
+                let _g = self.l1_invalidation_gate.write();
+                self.remove_l1_older_than_locked(key, my_seq);
+                CheckedSetOutcome::RedisUnavailable
+            }
             Some(_) => {
                 after_eval().await;
                 let is_fresh = {
@@ -2926,6 +2926,7 @@ impl GatewayCache {
                         self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, None);
                         true
                     } else {
+                        self.remove_l1_older_than_locked(key, my_seq);
                         false
                     }
                 };
@@ -6815,6 +6816,255 @@ mod tests {
             );
             assert!(r26_cache.active_set_owners.is_empty());
             assert!(r26_cache.active_set_counts.is_empty());
+        }
+
+        // Subcase 4 (Round 36): Ambiguous Redis eval (`None` after commit) evicts stale warm L1 entry
+        // while preserving any newer local write published concurrently during the in-flight EVAL,
+        // across both unguarded `set` and guarded `set_checked_if_epoch_and_gen`.
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::TcpListener;
+            use tokio::sync::Mutex as TokioMutex;
+
+            async fn read_resp_cmd(
+                reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+            ) -> Option<Vec<String>> {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.ok()? == 0 {
+                    return None;
+                }
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if let Some(cnt_str) = trimmed.strip_prefix('*') {
+                    let cnt = cnt_str.parse::<usize>().ok()?;
+                    let mut args = Vec::with_capacity(cnt);
+                    for _ in 0..cnt {
+                        let mut len_line = String::new();
+                        if reader.read_line(&mut len_line).await.ok()? == 0 {
+                            return None;
+                        }
+                        let len = len_line
+                            .trim_end_matches(&['\r', '\n'][..])
+                            .strip_prefix('$')?
+                            .parse::<isize>()
+                            .ok()?;
+                        if len < 0 {
+                            args.push(String::new());
+                            continue;
+                        }
+                        let mut buf = vec![0u8; len as usize + 2];
+                        reader.read_exact(&mut buf).await.ok()?;
+                        buf.truncate(len as usize);
+                        args.push(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    Some(args)
+                } else {
+                    Some(trimmed.split_whitespace().map(ToOwned::to_owned).collect())
+                }
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let on_eval_cache: Arc<TokioMutex<Option<(Arc<GatewayCache>, String, String)>>> =
+                Arc::new(TokioMutex::new(None));
+            let on_eval_hook = Arc::clone(&on_eval_cache);
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let on_eval_hook = Arc::clone(&on_eval_hook);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        while let Some(args) = read_resp_cmd(&mut reader).await {
+                            let cmd = args
+                                .first()
+                                .map(|s| s.to_ascii_uppercase())
+                                .unwrap_or_default();
+                            match cmd.as_str() {
+                                "PING" => {
+                                    if w.write_all(b"+PONG\r\n").await.is_err() {
+                                        break;
+                                    }
+                                }
+                                "CLIENT" => {
+                                    if w.write_all(b"+OK\r\n").await.is_err() {
+                                        break;
+                                    }
+                                }
+                                "MGET" => {
+                                    if w.write_all(b"*2\r\n$-1\r\n$-1\r\n").await.is_err() {
+                                        break;
+                                    }
+                                }
+                                "GET" => {
+                                    if w.write_all(b"$-1\r\n").await.is_err() {
+                                        break;
+                                    }
+                                }
+                                "EVAL" | "EVALSHA" => {
+                                    if let Some((target_cache, target_key, val_json)) =
+                                        on_eval_hook.lock().await.take()
+                                    {
+                                        target_cache.set_l1_raw(
+                                            &target_key,
+                                            val_json,
+                                            Duration::from_secs(30),
+                                        );
+                                    }
+                                    // Drop connection without replying to simulate ambiguous write
+                                    // after EVAL reached Redis (bb8 retries with Err/None).
+                                    drop(w);
+                                    break;
+                                }
+                                _ => {
+                                    if w.write_all(b"+OK\r\n").await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let amb_cache = Arc::new(
+                GatewayCache::connect(GatewayCacheConfig {
+                    redis_url: Some(format!("redis://{addr}")),
+                    key_prefix: format!("amb_test_{}:", std::process::id()),
+                    circuit_failure_threshold: 100,
+                    ..Default::default()
+                })
+                .await,
+            );
+            assert!(amb_cache.has_redis());
+
+            // (a) Unguarded set: ambiguous Redis eval evicts pre-write warm L1 entry.
+            let k_amb_stale = "dash:r36_ambiguous_evict_warm";
+            amb_cache.set_l1_raw(
+                k_amb_stale,
+                serde_json::to_string(&"warm_old".to_string()).unwrap(),
+                Duration::from_secs(30),
+            );
+            assert_eq!(
+                amb_cache.get_l1::<String>(k_amb_stale).as_deref(),
+                Some("warm_old")
+            );
+            let did_amb = amb_cache
+                .set_checked_with_all_hooks(
+                    k_amb_stale,
+                    &"ambiguous_v1".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    || async {},
+                    || async {},
+                    || async {},
+                )
+                .await;
+            assert!(!did_amb);
+            assert!(
+                amb_cache.get_l1::<String>(k_amb_stale).is_none(),
+                "ambiguous Redis result must evict pre-write warm L1 entry"
+            );
+
+            // (b) Unguarded set: concurrent newer local write arriving while EVAL is in flight is preserved.
+            let k_amb_newer = "dash:r36_ambiguous_preserve_newer";
+            amb_cache.set_l1_raw(
+                k_amb_newer,
+                serde_json::to_string(&"warm_old".to_string()).unwrap(),
+                Duration::from_secs(30),
+            );
+            *on_eval_cache.lock().await = Some((
+                Arc::clone(&amb_cache),
+                k_amb_newer.to_string(),
+                serde_json::to_string(&"newer_local_v2".to_string()).unwrap(),
+            ));
+            let did_amb2 = amb_cache
+                .set_checked_with_all_hooks(
+                    k_amb_newer,
+                    &"ambiguous_v1".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    || async {},
+                    || async {},
+                    || async {},
+                )
+                .await;
+            assert!(!did_amb2);
+            assert_eq!(
+                amb_cache.get_l1::<String>(k_amb_newer).as_deref(),
+                Some("newer_local_v2"),
+                "ambiguous Redis result must NOT evict newer local write"
+            );
+
+            // (c) Guarded set_checked_if_epoch_and_gen: evicts stale warm L1 entry while preserving newer local write.
+            let k_guard_stale = "dash:r36_guarded_amb_evict_warm";
+            let ver_stale = amb_cache
+                .read_key_version(k_guard_stale, &["dash:"])
+                .await
+                .unwrap();
+            let ep_stale = amb_cache.invalidate_epoch.load(Ordering::Acquire);
+            amb_cache.set_l1_raw(
+                k_guard_stale,
+                serde_json::to_string(&"warm_old".to_string()).unwrap(),
+                Duration::from_secs(30),
+            );
+            let out_stale = amb_cache
+                .set_checked_if_epoch_and_gen(
+                    k_guard_stale,
+                    &"ambiguous_v1".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    ep_stale,
+                    Some(&ver_stale),
+                )
+                .await;
+            assert_eq!(out_stale, CheckedSetOutcome::RedisUnavailable);
+            assert!(
+                amb_cache.get_l1::<String>(k_guard_stale).is_none(),
+                "ambiguous guarded Redis result must evict pre-write warm L1 entry"
+            );
+
+            let k_guard_newer = "dash:r36_guarded_amb_preserve_newer";
+            let ver_newer = amb_cache
+                .read_key_version(k_guard_newer, &["dash:"])
+                .await
+                .unwrap();
+            let ep_newer = amb_cache.invalidate_epoch.load(Ordering::Acquire);
+            amb_cache.set_l1_raw(
+                k_guard_newer,
+                serde_json::to_string(&"warm_old".to_string()).unwrap(),
+                Duration::from_secs(30),
+            );
+            *on_eval_cache.lock().await = Some((
+                Arc::clone(&amb_cache),
+                k_guard_newer.to_string(),
+                serde_json::to_string(&"newer_local_v2".to_string()).unwrap(),
+            ));
+            let out_newer = amb_cache
+                .set_checked_if_epoch_and_gen(
+                    k_guard_newer,
+                    &"ambiguous_v1".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    ep_newer,
+                    Some(&ver_newer),
+                )
+                .await;
+            assert_eq!(out_newer, CheckedSetOutcome::RedisUnavailable);
+            assert_eq!(
+                amb_cache.get_l1::<String>(k_guard_newer).as_deref(),
+                Some("newer_local_v2"),
+                "ambiguous guarded Redis result must NOT evict newer local write"
+            );
+
+            assert!(amb_cache.active_set_owners.is_empty());
+            assert!(amb_cache.active_set_counts.is_empty());
+            srv.abort();
         }
     }
 }

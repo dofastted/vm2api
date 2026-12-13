@@ -4976,6 +4976,57 @@ return g
               assert.equal(clientC._activeSetOwners.size, 0)
               assert.equal(clientC._activeSetCounts.size, 0)
             }
+
+            // 19g. Ambiguous Redis eval error (Redis committed, client threw) evicts pre-write warm L1 entry
+            //      while preserving any newer local write published before eval settled.
+            {
+              const ambKey = 'dash:r36_ambiguous_warm_l1'
+              const ambRKey = await clientA.resolveRedisKey(ambKey, ['dash:'])
+              assert.equal(await clientC.set(ambKey, { v: 'warm_v0' }, { prefixes: ['dash:'], ttlMs: 30_000 }), true)
+              assert.deepEqual(clientC.getL1(ambKey).value, { v: 'warm_v0' })
+
+              const origEval19g = clientC.redis.eval.bind(clientC.redis)
+              clientC.redis.eval = async (script, numKeys, ...rest) => {
+                if (script.includes("redis.call('SET', KEYS[1]") && String(rest[0] || '') === ambRKey) {
+                  clientC.redis.eval = origEval19g
+                  await origEval19g(script, numKeys, ...rest)
+                  throw new Error('simulated lost Redis ack')
+                }
+                return origEval19g(script, numKeys, ...rest)
+              }
+              assert.equal(
+                await clientC.set(ambKey, { v: 'committed_v1' }, { prefixes: ['dash:'], ttlMs: 30_000 }),
+                false,
+              )
+              assert.equal(
+                clientC.getL1(ambKey).hit,
+                false,
+                'stale warm_v0 L1 entry must be evicted after ambiguous Redis write failure',
+              )
+              assert.deepEqual((await clientC.get(ambKey, { prefixes: ['dash:'] })).value, { v: 'committed_v1' })
+
+              // Newer concurrent local write must be preserved if ambiguous eval catches afterward.
+              const ambNewKey = 'dash:r36_ambiguous_preserve_newer'
+              const ambNewRKey = await clientA.resolveRedisKey(ambNewKey, ['dash:'])
+              assert.equal(await clientC.set(ambNewKey, { v: 'warm_v0' }, { prefixes: ['dash:'], ttlMs: 30_000 }), true)
+              clientC.redis.eval = async (script, numKeys, ...rest) => {
+                if (script.includes("redis.call('SET', KEYS[1]") && String(rest[0] || '') === ambNewRKey) {
+                  clientC.redis.eval = origEval19g
+                  clientC.setL1(ambNewKey, { v: 'newer_local_v2' }, 30_000)
+                  throw new Error('simulated lost Redis ack after newer local write')
+                }
+                return origEval19g(script, numKeys, ...rest)
+              }
+              assert.equal(
+                await clientC.set(ambNewKey, { v: 'stale_v1' }, { prefixes: ['dash:'], ttlMs: 30_000 }),
+                false,
+              )
+              assert.deepEqual(
+                clientC.getL1(ambNewKey).value,
+                { v: 'newer_local_v2' },
+                'ambiguous Redis catch must NOT evict newer local L1 entry',
+              )
+            }
           } finally {
             sharedRedis.multi = origMulti11iR26
           }

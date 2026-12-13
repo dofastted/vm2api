@@ -9,7 +9,7 @@ use crate::error::StoreError;
 use crate::models::{
     ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, KeyRecentCursor, KeyRecentRequestRow,
     KeyRecentRequestsPage, KeyUsagePeriodBucket, KeyUsagePeriodModel, KeyUsagePeriodSpec,
-    RpmCheckResult, WindowQuotaState,
+    RpmChargeBackend, RpmCheckResult, RpmReservation, WindowQuotaState,
 };
 use crate::traits::AuthStore;
 use async_trait::async_trait;
@@ -1908,6 +1908,36 @@ impl GatewayAuthStore {
         self.local_rpm.retain(|_, (_, exp)| *exp > now_ms);
     }
 
+    async fn rollback_redis_rpm_bucket(&self, key_id: &str, bucket: u64) -> bool {
+        let Some(mut conn) = self.cache.state_redis_connection() else {
+            return false;
+        };
+        let rkey = self
+            .cache
+            .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
+        let rolled: Option<i64> = self
+            .cache
+            .state_redis_op(async {
+                redis::Script::new(
+                    "local v = tonumber(redis.call('GET', KEYS[1]) or '0') or 0; \
+                     if v > 0 then return redis.call('DECR', KEYS[1]) end; \
+                     return 0",
+                )
+                .key(&rkey)
+                .invoke_async(&mut conn)
+                .await
+            })
+            .await;
+        rolled.is_some()
+    }
+
+    fn rollback_local_rpm_bucket(&self, key_id: &str, bucket: u64) {
+        let local_key = format!("key:{key_id}:{bucket}");
+        if let Some(mut entry) = self.local_rpm.get_mut(&local_key) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
+    }
+
     async fn redis_now_sec(&self) -> Option<u64> {
         let mut conn = self.cache.state_redis_connection()?;
         let sec: Option<i64> = self
@@ -3438,6 +3468,7 @@ impl AuthStore for GatewayAuthStore {
                             limit,
                             retry_after_sec,
                             reset_at_ms: reset_sec * 1_000,
+                            reservation: None,
                         });
                     }
                     return Ok(RpmCheckResult {
@@ -3446,6 +3477,11 @@ impl AuthStore for GatewayAuthStore {
                         limit,
                         retry_after_sec: 0,
                         reset_at_ms: reset_sec * 1_000,
+                        reservation: Some(RpmReservation {
+                            backend: RpmChargeBackend::Redis,
+                            bucket,
+                            reset_at_ms: reset_sec * 1_000,
+                        }),
                     });
                 }
             }
@@ -3473,6 +3509,7 @@ impl AuthStore for GatewayAuthStore {
                 limit,
                 retry_after_sec,
                 reset_at_ms: reset_sec * 1_000,
+                reservation: None,
             });
         }
         entry.0 += 1;
@@ -3482,6 +3519,11 @@ impl AuthStore for GatewayAuthStore {
             limit,
             retry_after_sec: 0,
             reset_at_ms: reset_sec * 1_000,
+            reservation: Some(RpmReservation {
+                backend: RpmChargeBackend::Local,
+                bucket,
+                reset_at_ms: reset_sec * 1_000,
+            }),
         })
     }
 
@@ -3555,6 +3597,7 @@ impl AuthStore for GatewayAuthStore {
                             limit,
                             retry_after_sec,
                             reset_at_ms: reset_sec * 1_000,
+                            reservation: None,
                         });
                     }
                     return Ok(RpmCheckResult {
@@ -3563,6 +3606,7 @@ impl AuthStore for GatewayAuthStore {
                         limit,
                         retry_after_sec: 0,
                         reset_at_ms: reset_sec * 1_000,
+                        reservation: None,
                     });
                 }
             }
@@ -3586,6 +3630,7 @@ impl AuthStore for GatewayAuthStore {
                 limit,
                 retry_after_sec,
                 reset_at_ms: reset_sec * 1_000,
+                reservation: None,
             });
         }
         Ok(RpmCheckResult {
@@ -3594,6 +3639,7 @@ impl AuthStore for GatewayAuthStore {
             limit,
             retry_after_sec: 0,
             reset_at_ms: reset_sec * 1_000,
+            reservation: None,
         })
     }
 
@@ -3603,30 +3649,26 @@ impl AuthStore for GatewayAuthStore {
             return;
         }
         let bucket = (reset_at_ms / 1_000 / WIN_SEC).saturating_sub(1);
-        if let Some(mut conn) = self.cache.state_redis_connection() {
-            let rkey = self
-                .cache
-                .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
-            let rolled: Option<i64> = self
-                .cache
-                .state_redis_op(async {
-                    redis::Script::new(
-                        "local v = tonumber(redis.call('GET', KEYS[1]) or '0') or 0; \
-                         if v > 0 then return redis.call('DECR', KEYS[1]) end; \
-                         return 0",
-                    )
-                    .key(&rkey)
-                    .invoke_async(&mut conn)
-                    .await
-                })
-                .await;
-            if rolled.is_some() {
-                return;
-            }
+        if self.rollback_redis_rpm_bucket(key_id, bucket).await {
+            return;
         }
-        let local_key = format!("key:{key_id}:{bucket}");
-        if let Some(mut entry) = self.local_rpm.get_mut(&local_key) {
-            entry.0 = entry.0.saturating_sub(1);
+        self.rollback_local_rpm_bucket(key_id, bucket);
+    }
+
+    async fn rollback_rpm_reservation(&self, key_id: &str, reservation: RpmReservation) {
+        if key_id.is_empty() {
+            return;
+        }
+        match reservation.backend {
+            RpmChargeBackend::Redis => {
+                let _ = self
+                    .rollback_redis_rpm_bucket(key_id, reservation.bucket)
+                    .await;
+            }
+            RpmChargeBackend::Local => {
+                self.rollback_local_rpm_bucket(key_id, reservation.bucket);
+            }
+            RpmChargeBackend::None => {}
         }
     }
 
@@ -7005,6 +7047,56 @@ mod atomic_window_tests {
             .unwrap();
         assert!(r3.allowed && r3.current == 1);
         auth.rollback_rpm("ak_atomic_rpm", r3.reset_at_ms).await;
+    }
+
+    #[tokio::test]
+    async fn rpm_rollback_targets_charging_backend_when_redis_recovers() {
+        let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(redis_url) = redis_url else {
+            return;
+        };
+
+        let prefix = format!("test_rpm_backend_rb_{}:", uuid::Uuid::new_v4().simple());
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig {
+            key_prefix: prefix,
+            ..GatewayCacheConfig::default()
+        }));
+        let db = StoreDatabase::Postgres(
+            build_pg_pool("postgresql://postgres:postgres@127.0.0.1:1/vm2api", 2).unwrap(),
+        );
+        let auth = GatewayAuthStore::new(db, Arc::clone(&cache), AuthStoreConfig::default());
+        let now_ms = current_time_ms();
+        let key_id = "ak_rpm_recover";
+
+        // 1. Redis unavailable -> charges local counter & returns Local reservation.
+        let local_charge = auth.check_and_incr_rpm(key_id, 5, now_ms).await.unwrap();
+        assert!(local_charge.allowed);
+        let local_res = local_charge.reservation_for_rollback().unwrap();
+        assert_eq!(local_res.backend, RpmChargeBackend::Local);
+        assert_eq!(auth.peek_rpm_count(key_id, now_ms).await, 1);
+
+        // 2. Redis recovers -> next charge hits Redis & returns Redis reservation.
+        cache.connect_state_redis(&redis_url).await.unwrap();
+        let redis_charge = auth.check_and_incr_rpm(key_id, 5, now_ms).await.unwrap();
+        assert!(redis_charge.allowed);
+        let redis_res = redis_charge.reservation_for_rollback().unwrap();
+        assert_eq!(redis_res.backend, RpmChargeBackend::Redis);
+        assert_eq!(redis_charge.current, 1);
+        assert_eq!(auth.peek_rpm_count(key_id, now_ms).await, 1);
+
+        // 3. Roll back the earlier Local reservation AFTER Redis recovered:
+        //    must decrement ONLY local_rpm (to 0) and leave Redis count at 1!
+        auth.rollback_rpm_reservation(key_id, local_res).await;
+        assert_eq!(auth.peek_rpm_count(key_id, now_ms).await, 1);
+        let local_key = format!("key:{key_id}:{}", local_res.bucket);
+        assert_eq!(auth.local_rpm.get(&local_key).map(|e| e.0), Some(0));
+
+        // 4. Roll back the Redis reservation -> decrements Redis count cleanly to 0.
+        auth.rollback_rpm_reservation(key_id, redis_res).await;
+        assert_eq!(auth.peek_rpm_count(key_id, now_ms).await, 0);
     }
 }
 

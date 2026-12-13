@@ -560,7 +560,7 @@ pub async fn handle_native_interactions(
             }
         };
 
-    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota_bounded(
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
         &state.handover,
         state.rate_limiter.as_ref(),
@@ -581,12 +581,12 @@ pub async fn handle_native_interactions(
     let access = match authorize_google_ai_plan_key(&api_key, &parts.headers, &snap) {
         Ok(a) => a,
         Err((status, code, msg)) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
+            if let Some(reservation) = rpm_reservation {
                 rollback_rpm_bounded(
                     dp,
                     &state.handover,
                     api_key.id.as_str(),
-                    reset_ms,
+                    reservation,
                     req_deadline,
                 )
                 .await;
@@ -600,12 +600,12 @@ pub async fn handle_native_interactions(
         match rewrite_native_interactions_request(&plain_bytes, &cfg) {
             Ok(v) => v,
             Err(msg) => {
-                if let Some(reset_ms) = rpm_reset_at_ms {
+                if let Some(reservation) = rpm_reservation {
                     rollback_rpm_bounded(
                         dp,
                         &state.handover,
                         api_key.id.as_str(),
-                        reset_ms,
+                        reservation,
                         req_deadline,
                     )
                     .await;
@@ -616,12 +616,12 @@ pub async fn handle_native_interactions(
     let rewritten_body = Bytes::from(rewritten_bytes);
 
     if !api_key.allows_model(spec.id) {
-        if let Some(reset_ms) = rpm_reset_at_ms {
+        if let Some(reservation) = rpm_reservation {
             rollback_rpm_bounded(
                 dp,
                 &state.handover,
                 api_key.id.as_str(),
-                reset_ms,
+                reservation,
                 req_deadline,
             )
             .await;
@@ -642,12 +642,12 @@ pub async fn handle_native_interactions(
     {
         Ok(Ok(p)) => p,
         Ok(Err(resp)) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
+            if let Some(reservation) = rpm_reservation {
                 rollback_rpm_bounded(
                     dp,
                     &state.handover,
                     api_key.id.as_str(),
-                    reset_ms,
+                    reservation,
                     req_deadline,
                 )
                 .await;
@@ -655,12 +655,12 @@ pub async fn handle_native_interactions(
             return resp;
         }
         Err(_) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
+            if let Some(reservation) = rpm_reservation {
                 rollback_rpm_bounded(
                     dp,
                     &state.handover,
                     api_key.id.as_str(),
-                    reset_ms,
+                    reservation,
                     req_deadline,
                 )
                 .await;
@@ -812,10 +812,15 @@ pub async fn handle_native_interactions(
                 }
                 Err(sched_err) => {
                     if attempt_no == 1 {
-                        if let Some(reset_ms) = rpm_reset_at_ms {
-                            dp.auth_store
-                                .rollback_rpm(api_key.id.as_str(), reset_ms)
-                                .await;
+                        if let Some(reservation) = rpm_reservation {
+                            rollback_rpm_bounded(
+                                dp,
+                                &state.handover,
+                                api_key.id.as_str(),
+                                reservation,
+                                req_deadline,
+                            )
+                            .await;
                         }
                     }
                     let (msg, _) = summarize_schedule_error(&sched_err);

@@ -9716,12 +9716,18 @@ async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and_shares_bud
             limit: u32,
             now_ms: u64,
         ) -> Result<gateway_store::RpmCheckResult, StoreError> {
+            let reset_at_ms = now_ms + 60_000;
             Ok(gateway_store::RpmCheckResult {
                 allowed: true,
                 current: 1,
                 limit,
                 retry_after_sec: 0,
-                reset_at_ms: now_ms + 60_000,
+                reset_at_ms,
+                reservation: Some(gateway_store::RpmReservation {
+                    backend: gateway_store::RpmChargeBackend::Local,
+                    bucket: (now_ms / 1_000) / 60,
+                    reset_at_ms,
+                }),
             })
         }
 
@@ -10760,6 +10766,72 @@ async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while_master_get
     );
     assert!(body_text_a.contains("55000ms"), "{body_text_a}");
 
+    // Subcase A2: Non-master slow body with forged pin header must still cap at 55s, NOT 90s.
+    let slow_body_nm = Body::from_stream(stream::once(async move {
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        Ok::<Bytes, Infallible>(Bytes::new())
+    }));
+    let t_body_nm = tokio::time::Instant::now();
+    let resp_body_nm = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-non-master-pin")
+                .header("x-kin-vm", "vm-diag")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(slow_body_nm)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let elapsed_body_nm = t_body_nm.elapsed();
+    assert_eq!(resp_body_nm.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body_text_a2 =
+        String::from_utf8_lossy(&resp_body_nm.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(
+        elapsed_body_nm >= Duration::from_secs(55) && elapsed_body_nm < Duration::from_secs(60),
+        "expected 55s ordinary cap on non-master body read, got {elapsed_body_nm:?}: {body_text_a2}"
+    );
+    assert!(body_text_a2.contains("55000ms"), "{body_text_a2}");
+
+    // Subcase A3: Verified master key with pin header preserves full 90s budget across slow body read.
+    let slow_body_master = Body::from_stream(stream::once(async move {
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        Ok::<Bytes, Infallible>(Bytes::new())
+    }));
+    let t_body_master = tokio::time::Instant::now();
+    let resp_body_master = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-master-pin")
+                .header("x-kin-vm", "vm-diag")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(slow_body_master)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let elapsed_body_master = t_body_master.elapsed();
+    assert_eq!(resp_body_master.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body_text_a3 = String::from_utf8_lossy(
+        &resp_body_master
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .into_owned();
+    assert!(
+        elapsed_body_master >= Duration::from_secs(90),
+        "expected 90s diagnostics deadline across master slow body read, got {elapsed_body_master:?}: {body_text_a3}"
+    );
+    assert!(body_text_a3.contains("90000ms"), "{body_text_a3}");
+
     // Subcase B: Stalled auth with forged pin header must also cap at 55s, NOT 90s.
     auth_concrete.auth_delay_ms.store(120_000, Ordering::SeqCst);
     let t_auth = tokio::time::Instant::now();
@@ -10915,11 +10987,30 @@ async fn unified_auth_rpm_timeout_rolls_back_late_commit_and_holds_handover_drai
                 limit,
                 retry_after_sec: 0,
                 reset_at_ms: 1_800_000_060_000,
+                reservation: Some(gateway_store::RpmReservation {
+                    backend: gateway_store::RpmChargeBackend::Local,
+                    bucket: 30_000_000,
+                    reset_at_ms: 1_800_000_060_000,
+                }),
             })
         }
 
         async fn rollback_rpm(&self, key_id: &str, reset_at_ms: u64) {
             if key_id == "ak_rpm_timeout" && reset_at_ms == 1_800_000_060_000 {
+                self.rollback_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        async fn rollback_rpm_reservation(
+            &self,
+            key_id: &str,
+            reservation: gateway_store::RpmReservation,
+        ) {
+            if key_id == "ak_rpm_timeout"
+                && reservation.backend == gateway_store::RpmChargeBackend::Local
+                && reservation.bucket == 30_000_000
+                && reservation.reset_at_ms == 1_800_000_060_000
+            {
                 self.rollback_calls.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -11082,6 +11173,262 @@ async fn unified_auth_rpm_timeout_rolls_back_late_commit_and_holds_handover_drai
             .await
             .is_err(),
         "wait_inflight_drain must wait while late-RPM rollback task is active"
+    );
+
+    gate_open.store(true, Ordering::SeqCst);
+    gate_notify.notify_waiters();
+    assert!(drain_fut.await);
+    assert_eq!(handover.in_flight_count(), 0);
+    assert_eq!(rpm_committed.load(Ordering::SeqCst), 1);
+    assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unified_auth_rpm_handler_drop_rolls_back_late_commit_and_holds_handover_drain() {
+    use async_trait::async_trait;
+    use gateway_bin::GatewayDataPlane;
+    use gateway_risk::{CragLicenseVerifier, NoopPreDispatchGate, PreDispatchGate};
+    use gateway_store::{
+        ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+        InflightMeta, RequestAttemptRow, RequestDebugRow, RoutingSnapshot, StoreError, UsageLogRow,
+        VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragUdsClient, FailoverRunner,
+        PriceCatalog,
+    };
+    use std::path::Path;
+    use std::sync::RwLock;
+    use std::sync::atomic::AtomicBool;
+
+    struct CancelRpmAuth {
+        gate_open: Arc<AtomicBool>,
+        gate_notify: Arc<tokio::sync::Notify>,
+        rpm_entered: Arc<tokio::sync::Notify>,
+        rpm_committed: Arc<AtomicUsize>,
+        rollback_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AuthStore for CancelRpmAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            if raw_key == "sk-rpm-drop" {
+                Ok(Some(ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak_rpm_drop"),
+                    role: CompactString::const_new("user"),
+                    status: CompactString::const_new("active"),
+                    rpm: 10,
+                    ..Default::default()
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+
+        async fn check_and_incr_rpm(
+            &self,
+            _key_id: &str,
+            limit: u32,
+            _now_ms: u64,
+        ) -> Result<gateway_store::RpmCheckResult, StoreError> {
+            self.rpm_entered.notify_waiters();
+            loop {
+                let notified = self.gate_notify.notified();
+                if self.gate_open.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            self.rpm_committed.fetch_add(1, Ordering::SeqCst);
+            Ok(gateway_store::RpmCheckResult {
+                allowed: true,
+                current: 1,
+                limit,
+                retry_after_sec: 0,
+                reset_at_ms: 1_800_000_060_000,
+                reservation: Some(gateway_store::RpmReservation {
+                    backend: gateway_store::RpmChargeBackend::Redis,
+                    bucket: 30_000_000,
+                    reset_at_ms: 1_800_000_060_000,
+                }),
+            })
+        }
+
+        async fn rollback_rpm_reservation(
+            &self,
+            key_id: &str,
+            reservation: gateway_store::RpmReservation,
+        ) {
+            if key_id == "ak_rpm_drop"
+                && reservation.backend == gateway_store::RpmChargeBackend::Redis
+                && reservation.bucket == 30_000_000
+                && reservation.reset_at_ms == 1_800_000_060_000
+            {
+                self.rollback_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _max: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(key_id, "slot-rpm-drop", None))
+        }
+
+        async fn record_billing_delta(&self, _delta: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    struct StubFleet {
+        routing: RwLock<Arc<RoutingSnapshot>>,
+    }
+    impl FleetSnapshotStore for StubFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            self.routing.read().unwrap().clone()
+        }
+        fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
+            None
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            vec![]
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            vec![]
+        }
+        fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound("no token".into()))
+        }
+    }
+
+    #[derive(Default)]
+    struct DummySink;
+    #[async_trait]
+    impl LogSink for DummySink {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    struct StubLicense;
+    impl CragLicenseVerifier for StubLicense {
+        fn check_slot(
+            &self,
+            _: &Path,
+            _: &VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let tmp = TempDir::new("rpm-handler-drop-rb");
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StubFleet {
+        routing: RwLock::new(Arc::new(RoutingSnapshot {
+            version: 1,
+            loaded_at_ms: 1,
+            raw: json!({
+                "failover": {
+                    "max_account_switches": 0,
+                    "total_retry_deadline_ms": 10_000
+                }
+            }),
+        })),
+    });
+    let gate_open = Arc::new(AtomicBool::new(false));
+    let gate_notify = Arc::new(tokio::sync::Notify::new());
+    let rpm_entered = Arc::new(tokio::sync::Notify::new());
+    let rpm_committed = Arc::new(AtomicUsize::new(0));
+    let rollback_calls = Arc::new(AtomicUsize::new(0));
+    let auth: Arc<dyn AuthStore> = Arc::new(CancelRpmAuth {
+        gate_open: Arc::clone(&gate_open),
+        gate_notify: Arc::clone(&gate_notify),
+        rpm_entered: Arc::clone(&rpm_entered),
+        rpm_committed: Arc::clone(&rpm_committed),
+        rollback_calls: Arc::clone(&rollback_calls),
+    });
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let crag_client = Arc::new(CragUdsClient::new(
+        tmp.path.clone(),
+        fleet.clone(),
+        Arc::new(StubLicense),
+    ));
+    let pre_dispatch: Arc<dyn PreDispatchGate> = Arc::new(NoopPreDispatchGate);
+    let failover = Arc::new(FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::clone(&auth),
+        fleet.clone(),
+        Arc::clone(&log_sink),
+        Arc::clone(&pre_dispatch),
+        Arc::clone(&crag_client),
+        Arc::new(ApiDirectClient::new(Duration::from_secs(5))),
+    ));
+    let dp = GatewayDataPlane {
+        engine,
+        auth_store: auth,
+        fleet_store: fleet,
+        pre_dispatch,
+        failover,
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag_client)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::clone(&handover),
+            DataplaneMode::Anthropic,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all()),
+    );
+
+    let mut req_fut = Box::pin(app.oneshot(
+        Request::post("/v1/messages")
+            .header("x-api-key", "sk-rpm-drop")
+            .header("anthropic-version", "2023-06-01")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"rpm-drop"}]}"#,
+            ))
+            .unwrap(),
+    ));
+
+    let entered = rpm_entered.notified();
+    tokio::select! {
+        _ = &mut req_fut => panic!("request finished while check_and_incr_rpm gate closed"),
+        _ = entered => {}
+    }
+
+    // Simulate client disconnect cancelling the handler future BEFORE the timeout branch runs!
+    drop(req_fut);
+
+    assert_eq!(rpm_committed.load(Ordering::SeqCst), 0);
+    assert_eq!(rollback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(handover.in_flight_count(), 1);
+
+    let mut drain_fut = Box::pin(handover.wait_inflight_drain(Duration::from_secs(2)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut drain_fut)
+            .await
+            .is_err(),
+        "wait_inflight_drain must wait for PendingRpmChargeGuard cleanup after handler drop"
     );
 
     gate_open.store(true, Ordering::SeqCst);

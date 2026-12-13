@@ -4841,7 +4841,7 @@ async fn handle_alpha_search_inner(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota_bounded(
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
         &state.handover,
         state.rate_limiter.as_ref(),
@@ -4872,12 +4872,12 @@ async fn handle_alpha_search_inner(
     {
         Ok(Ok(v)) => v,
         Ok(Err(resp)) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
+            if let Some(reservation) = rpm_reservation {
                 rollback_rpm_bounded(
                     dp,
                     &state.handover,
                     key_id_for_rb.as_str(),
-                    reset_ms,
+                    reservation,
                     action_deadline,
                 )
                 .await;
@@ -4885,12 +4885,12 @@ async fn handle_alpha_search_inner(
             return resp;
         }
         Err(_) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
+            if let Some(reservation) = rpm_reservation {
                 rollback_rpm_bounded(
                     dp,
                     &state.handover,
                     key_id_for_rb.as_str(),
-                    reset_ms,
+                    reservation,
                     action_deadline,
                 )
                 .await;
@@ -5193,7 +5193,7 @@ async fn handle_images_inner(
         }
     }
 
-    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota_bounded(
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
         &state.handover,
         state.rate_limiter.as_ref(),
@@ -5229,12 +5229,12 @@ async fn handle_images_inner(
     {
         Ok(Ok(v)) => v,
         Ok(Err(resp)) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
+            if let Some(reservation) = rpm_reservation {
                 rollback_rpm_bounded(
                     dp,
                     &state.handover,
                     key_id_for_rb.as_str(),
-                    reset_ms,
+                    reservation,
                     action_deadline,
                 )
                 .await;
@@ -5242,12 +5242,12 @@ async fn handle_images_inner(
             return resp;
         }
         Err(_) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
+            if let Some(reservation) = rpm_reservation {
                 rollback_rpm_bounded(
                     dp,
                     &state.handover,
                     key_id_for_rb.as_str(),
-                    reset_ms,
+                    reservation,
                     action_deadline,
                 )
                 .await;

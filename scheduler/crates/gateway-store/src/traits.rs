@@ -3,7 +3,8 @@ use crate::models::{
     ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
     InflightMeta, KeyRecentCursor, KeyRecentRequestsPage, KeyUsagePeriodBucket, KeyUsagePeriodSpec,
     RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskPrincipal, RoutingSnapshot,
-    RpmCheckResult, ToolContinuationRecord, UsageLogRow, ViolationEvent, VmRuntimeRecord,
+    RpmCheckResult, RpmReservation, ToolContinuationRecord, UsageLogRow, ViolationEvent,
+    VmRuntimeRecord,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -69,6 +70,7 @@ pub trait AuthStore: Send + Sync {
                 limit,
                 retry_after_sec,
                 reset_at_ms: reset_sec * 1_000,
+                reservation: None,
             });
         }
         Ok(RpmCheckResult {
@@ -77,10 +79,15 @@ pub trait AuthStore: Send + Sync {
             limit,
             retry_after_sec: 0,
             reset_at_ms: reset_sec * 1_000,
+            reservation: None,
         })
     }
 
     async fn rollback_rpm(&self, _key_id: &str, _reset_at_ms: u64) {}
+
+    async fn rollback_rpm_reservation(&self, key_id: &str, reservation: RpmReservation) {
+        self.rollback_rpm(key_id, reservation.reset_at_ms).await;
+    }
 
     async fn active_concurrency_counts(
         &self,
