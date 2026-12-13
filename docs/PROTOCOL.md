@@ -281,6 +281,8 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 
 ## Antigravity / Gemini 路由统一预准入与会话边界（V2）
 
+Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要求每个调用 ID 唯一且恰有一个结果。允许结果乱序并保留原始 ID；缺失、重复或未知 ID 返回 HTTP 400 `unmatched_tool_result`。仅有名称的旧格式仍走原有配对逻辑。一次响应能否下发整批调用取决于所用 Gemini 内核，入口校验不会把历史的多轮响应拼接成一轮。
+
 面向 `target = 'antigravity'` 的四协议入口（Anthropic `/v1/messages`、OpenAI `/v1/chat/completions`、OpenAI `/v1/responses`、Gemini `/v1beta/models/*:(stream)generateContent`）在进入直连透传或 `/infer` 回退前统一经过幂等预准入（SSOT：`src/lib/gemini/prompt-normalizer.mjs::canonicalizeInboundForAntigravity` 与 `src/lib/protocol/gemini-convert.mjs::validateAntigravityTargetAdmission`）：
 
 - **统一清洗与前缀稳定**：剥离上游计费头（`cch=`）、CLI 自报身份与双用途工作区标签、C0/ANSI 控制符与全层级 `cache_control`；8 类保留宿主标签（含孤立开/闭标签）无条件改名避让，TypeScript 泛型不受影响；对话中段 `system`/`developer` 就地折叠为相邻 `user` 轮的 `<system-reminder>`，不改动 `system_sha256` 与历史前缀摘要；内联 `text/*` 文档块就地展开为纯文本；工具 `toolSummary` 参数自动改写为 `_client_toolSummary` 并在回包还原。
