@@ -13,6 +13,7 @@ import {
 } from '../../src/lib/admin/panel-api.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createQuotaFeed, createPoolSeatStreamHub, servePoolSeatStream } from '../../src/lib/admin/pool-seat-stream.mjs'
+import { DashboardCache, MultiTierCacheClient } from '../../src/lib/cache/index.mjs'
 import { deriveSlotMachineProfile } from '../../src/lib/identity/slot-machine-profile.mjs'
 import { summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 
@@ -537,4 +538,83 @@ test('quota deltas coalesce, respect tenant visibility and invalidate without vi
   await flush()
   assert.equal(invalidations, 3)
   assert.equal(frames.length, 2)
+})
+
+test('one coalesced quota batch is scoped per subscriber, never crossing tenants', async (t) => {
+  const feed = createQuotaFeed(() => {}, 10)
+  const hub = createPoolSeatStreamHub({ quotaFeed: feed, pollMs: 0, pingMs: 0 })
+  t.after(() => hub.stop())
+  const open = (visible) => {
+    const frames = []
+    const res = new EventEmitter()
+    res.write = (chunk) => {
+      if (String(chunk).startsWith('event: quota')) frames.push(JSON.parse(String(chunk).split('data: ')[1]))
+      return true
+    }
+    const sub = hub.subscribe({
+      req: new EventEmitter(),
+      res,
+      writeSSEHeaders() {},
+      ...(visible ? { visibleVmIds: () => new Set(visible) } : {}),
+    })
+    return { frames, sub }
+  }
+  const tenantA = open(['vm-a'])
+  const tenantB = open(['vm-b'])
+  const admin = open(null)
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 30))
+
+  // A single batch carries three slots; each subscriber may only ever see its own.
+  feed.update('vm-a', () => ({ quota: { utilization_5h: 0.11 } }))
+  feed.update('vm-b', () => ({ quota: { utilization_5h: 0.22 } }))
+  feed.update('vm-orphan', () => ({ quota: { utilization_5h: 0.33 } }))
+  await flush()
+  assert.deepEqual(Object.keys(tenantA.frames[0]), ['vm-a'])
+  assert.equal(tenantA.frames[0]['vm-a'].utilization_5h, 0.11)
+  assert.deepEqual(Object.keys(tenantB.frames[0]), ['vm-b'])
+  assert.equal(tenantB.frames[0]['vm-b'].utilization_5h, 0.22)
+  // No `visibleVmIds` means admin scope: the unowned slot reaches admins only.
+  assert.deepEqual(Object.keys(admin.frames[0]).sort(), ['vm-a', 'vm-b', 'vm-orphan'])
+
+  // A batch holding nothing visible to a tenant must not write an empty frame to it.
+  feed.update('vm-b', () => ({ quota: { utilization_5h: 0.44 } }))
+  await flush()
+  assert.equal(tenantA.frames.length, 1)
+  assert.equal(tenantB.frames.length, 2)
+  assert.equal(tenantB.frames[1]['vm-b'].utilization_5h, 0.44)
+  tenantA.sub.close()
+  tenantB.sub.close()
+  admin.sub.close()
+})
+
+test('the panel namespace alias expires the panel-vms list cache the quota feed writes to', async (t) => {
+  const client = new MultiTierCacheClient({ redisConfig: null, enablePubSub: false })
+  t.after(() => client.close?.())
+  const dashboard = new DashboardCache(client)
+  let builds = 0
+  const params = { ep: 'vms', scope: 'test', role: 'admin', ownerUserId: null }
+  const read = () =>
+    dashboard.getOrSetSWRWithMeta('panel-vms', params, async () => ({ items: [{ id: 'vm-1', build: ++builds }] }), {
+      freshTtlMs: 10_000,
+      ttlMs: 30_000,
+    })
+
+  // Produce, then immediately re-use: the second read must come from cache, not a rebuild.
+  assert.equal((await read()).cacheStatus, 'miss')
+  assert.equal((await read()).cacheStatus, 'hit')
+  assert.equal(builds, 1)
+
+  // Only-violates-the-alias counter-example: an unrelated namespace must leave `panel-vms` intact.
+  await dashboard.invalidateNamespace('stats')
+  assert.equal((await read()).cacheStatus, 'hit')
+  assert.equal(builds, 1)
+
+  // `createQuotaFeed` invalidates `panel-vms` directly; every other panel writer still says `panel`,
+  // so the `panel` alias must keep covering `panel-vms` or the list would serve stale readings.
+  await dashboard.invalidateNamespace('panel-vms')
+  assert.equal((await read()).cacheStatus, 'miss')
+  assert.equal((await read()).cacheStatus, 'hit')
+  await dashboard.invalidateNamespace('panel')
+  assert.equal((await read()).cacheStatus, 'miss')
+  assert.equal(builds, 3)
 })
