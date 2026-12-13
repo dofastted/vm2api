@@ -404,7 +404,8 @@ export function dirtySettingsTabLabels(
     if (section === 'failover') {
       const df = objOf(draft, 'failover')
       const sf = objOf(server, 'failover')
-      if (!sameJson(df.max_request_mib, sf.max_request_mib)) tabs.add('quota')
+      if (!sameJson(df.max_request_mib, sf.max_request_mib))
+        tabs.add('request-size')
       const dfRest = { ...df }
       const sfRest = { ...sf }
       delete dfRest.max_request_mib
