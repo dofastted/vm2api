@@ -410,6 +410,36 @@ test('GET /api/panel/gemini batch-prefetches PG stores, reuses unchanged views a
   // The 55 untouched environment views are reused by reference (no full rebuild).
   assert.equal(second.body.data.environments[2], first.body.data.environments[2])
   assert.equal(second.body.data.environments[54], first.body.data.environments[54])
+
+  // Reuse is keyed on the raw host row, not only on the overlay: when a fresh `list`
+  // reports changed host-side fields for an environment whose overlay row is identical,
+  // that environment must be reprojected instead of serving the stale cached view.
+  envs[3].kernel_version = '0.6.24'
+  envs[3].name = 'acct-3-renamed'
+  const createReq2 = {
+    method: 'POST',
+    url: '/api/panel/gemini/environments',
+    headers: {},
+    body: { name: 'acct-56', proxy_id: 'proxy-1' },
+  }
+  const createRes2 = {
+    headers: {},
+    setHeader(k, v) {
+      this.headers[k] = v
+    },
+  }
+  await handler(createReq2, createRes2, '/api/panel/gemini/environments')
+  assert.equal(createRes2.statusCode, 200)
+
+  const third = await runGet()
+  assert.equal(third.statusCode, 200)
+  assert.equal(third.body.data.environments.length, 57)
+  const changedRow = third.body.data.environments[3]
+  assert.notEqual(changedRow, second.body.data.environments[3])
+  assert.equal(changedRow.kernel_version, '0.6.24')
+  assert.equal(changedRow.name, 'acct-3-renamed')
+  // Environments whose raw row and overlay are both unchanged still reuse their view.
+  assert.equal(third.body.data.environments[4], second.body.data.environments[4])
 })
 
 test('PoolScheduler.seatSnapshot emits live gemini_seats from Rust scheduler liveSnapshot', () => {
