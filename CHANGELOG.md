@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.194 — 2026-12-14 · Gemini Compact 识别加固、载荷瘦身、超限归类豁免与 2 轮缩容重试（#4142）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.193` 之后至 `origin/dev`（`db91d83b6`）合入的 Rust 网关 Gemini Compact 韧性加固 PR（#4142），与已上线 `dl.vm2api.org` 的 CRAGGemini **`0.6.32`**（`payload-2026.12.13-gemini-0.6.32`，含 `antigravity-cli-proxy#67`、`#68`）配套。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用已核验的 `payload-2026.12.12-codex-kernel-0.5.9`、`payload-2026.12.13-crag-6.0.23` 与 `geminiPublicKeyPin`）、`docker/` 与宿主机守护脚本；启用宿主机 `vm2api-gemini` 的实例建议同步从 `dl.vm2api.org` 拉取升级至 CRAGGemini `0.6.32` 载荷；若从 `v2.0.191` 或更早版本直跳本版，请一并按 `v2.0.192` 说明同步更新宿主机 `scripts/gemini-host.py` 与 `scripts/gemini_host_account.py` 并重启 `vm2api-gemini`。
+
+- **Gemini Compact 识别、载荷瘦身与超限重试**：
+  - **加固 Compact 识别、瘦身、超限归类与响应式 2 轮缩容重试**（#4142，dofastted）：在 `wire/openai_responses.rs` 内联 `OPENCODE_STOCK_COMPACT_SHA256` 校验并放宽 `/compact <自定义指令>` 及续写总结提示识别；在 `gemini_native.rs` 前置 `is_compact` 判定，compact 时剥离历史 `Thinking` / `thoughtSignature`、将内联多模态附件降级为文本占位、对 `GeminiCrag` 跳过默认 `thinkingConfig` 与 `response_format` 透传，并在超 ACP 字节上限时以 UTF-8 安全策略 `trim_compact_gemini_payload_to_fit` 裁剪替代直接 400；在 `error_localize.rs`、`quota_headers.rs`、`pre_dispatch.rs` 补全 CRAGGemini/ACP 上下文超限 400 识别词并豁免 `context_too_long` 风控封禁（`block_session: false`）；在 `unified.rs` 为 `TargetChannel::GeminiCrag` 的 compact 请求增加最多 2 轮渐进缩容重试（`gemini_compact_trim_pass` + `trim_compact_flat_draft`）。
+- **验证与未验证项**：`origin/dev` `db91d83b6` 集成 push CI（`ci` run `49129860796`、`pr-rerun` run `49130426482`）及 #4142（`check-gate` 1050 passed、`check-contracts` 与双项手破）均已通过验证；`deploy/payload.json` 与 `v2.0.193` 逐字节一致。**未验证**：发版切版提交尚未在生产机 `ph24`/`claudeify` 实槽上回放；ARM64 镜像与全套发布资产由 `release.yml` 流水线构建并烟测。
+
 ## 2.0.193 — 2026-12-13 · Gemini 503 不可用切号与会话锁解耦（#4135）、Gemini 结构化输出透传与思考 Token 计数去重（#4137）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.192` 之后至 `origin/dev`（`24fd341cf`）合入的全部 2 个 Rust 网关 Gemini 修复 PR。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.191`/`v2.0.192` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）、`docker/` 与宿主机脚本；若从 `v2.0.191` 或更早版本直跳本版，请一并按 `v2.0.192` 说明同步更新宿主机 `scripts/gemini-host.py` 与 `scripts/gemini_host_account.py` 并重启 `vm2api-gemini`。
