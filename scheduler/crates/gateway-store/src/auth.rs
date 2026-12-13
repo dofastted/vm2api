@@ -2742,7 +2742,8 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.key_prefix,
     k.key_suffix,
     k.created_at,
-    k.last_used_at
+    k.last_used_at,
+    COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted')
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -2791,7 +2792,8 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.key_prefix,
     k.key_suffix,
     k.created_at,
-    k.last_used_at
+    k.last_used_at,
+    COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted')
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -2915,6 +2917,13 @@ async fn load_api_key_pg_with_client(
         .get::<_, Option<String>>(41)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    // Read through `to_jsonb` so a gateway that starts before migration 036 has run
+    // (blue-green / rolling mount) still authenticates and treats every key as trusted.
+    let device_id_trust: String = row
+        .get::<_, Option<String>>(42)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "untrusted")
+        .unwrap_or_else(|| "trusted".to_owned());
 
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
     let mut default_binding_pool_id: Option<String> = None;
@@ -3014,6 +3023,7 @@ async fn load_api_key_pg_with_client(
         "api_endpoint_id": api_endpoint_id,
         "allowed_endpoints": parse_string_list(Some(&allowed_endpoints_raw)),
         "allowed_gemini_envs": parse_string_list(Some(&allowed_gemini_envs_raw)),
+        "device_id_trust": device_id_trust,
     });
 
     let resolved_role = owner_role.unwrap_or_else(|| "user".to_string());

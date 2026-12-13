@@ -150,6 +150,7 @@ import {
   isGeminiNonBan429Code,
   refusalPreview,
   refusalSessionId,
+  requestTrustsInboundDevice,
   resolveAuditSessionIdentity,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
@@ -8889,6 +8890,7 @@ export function createGeminiPublicHandler({
       body,
       headers: req.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     })
     const explicitGeminiIdentity =
       !baseGeminiIdentity.sessionId && stickyHeader

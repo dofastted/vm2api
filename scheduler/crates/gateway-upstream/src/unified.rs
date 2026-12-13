@@ -8520,17 +8520,16 @@ impl FailoverRunner {
                         && !skip_gap_refusal
                         && !skip_count_tokens_ban
                     {
-                        let risk_principal = RiskPrincipal {
-                            api_key_id: Some(ctx.api_key.id.clone()),
-                            owner_id: ctx.api_key.owner_id.clone(),
-                            session_id: resolve_risk_session_id(
+                        let risk_principal = RiskPrincipal::for_api_key(
+                            &ctx.api_key,
+                            resolve_risk_session_id(
                                 &ctx.headers,
                                 effective_pre_session_id.as_ref(),
                                 facts.session_key.as_deref(),
                             ),
-                            device_id: effective_device_id.clone(),
-                            client_ip: ctx.client_ip.clone(),
-                        };
+                            effective_device_id.clone(),
+                            ctx.client_ip.clone(),
+                        );
                         let recorded_ban = self
                             .pre_dispatch()
                             .record_upstream_400_refusal_or_session_ban(
@@ -8908,17 +8907,16 @@ impl FailoverRunner {
                                     }
                                 }
                                 if native.stop_reason == FlatStopReason::Refusal {
-                                    let risk_principal = RiskPrincipal {
-                                        api_key_id: Some(ctx.api_key.id.clone()),
-                                        owner_id: ctx.api_key.owner_id.clone(),
-                                        session_id: resolve_risk_session_id(
+                                    let risk_principal = RiskPrincipal::for_api_key(
+                                        &ctx.api_key,
+                                        resolve_risk_session_id(
                                             &ctx.headers,
                                             effective_pre_session_id.as_ref(),
                                             facts.session_key.as_deref(),
                                         ),
-                                        device_id: effective_device_id.clone(),
-                                        client_ip: ctx.client_ip.clone(),
-                                    };
+                                        effective_device_id.clone(),
+                                        ctx.client_ip.clone(),
+                                    );
                                     let refusal_marker =
                                         if native.stop_details_category.as_deref().is_some_and(
                                             |c| c.eq_ignore_ascii_case("reasoning_extraction"),
@@ -9191,17 +9189,16 @@ impl FailoverRunner {
                             }
 
                             if collected.stop_reason == FlatStopReason::Refusal {
-                                let risk_principal = RiskPrincipal {
-                                    api_key_id: Some(ctx.api_key.id.clone()),
-                                    owner_id: ctx.api_key.owner_id.clone(),
-                                    session_id: resolve_risk_session_id(
+                                let risk_principal = RiskPrincipal::for_api_key(
+                                    &ctx.api_key,
+                                    resolve_risk_session_id(
                                         &ctx.headers,
                                         effective_pre_session_id.as_ref(),
                                         facts.session_key.as_deref(),
                                     ),
-                                    device_id: effective_device_id.clone(),
-                                    client_ip: ctx.client_ip.clone(),
-                                };
+                                    effective_device_id.clone(),
+                                    ctx.client_ip.clone(),
+                                );
                                 let refusal_marker =
                                     if extra_billing.stop_details_category.as_deref().is_some_and(
                                         |c| c.eq_ignore_ascii_case("reasoning_extraction"),
@@ -10020,17 +10017,16 @@ impl FailoverRunner {
                         let resp_headers_for_debug = resp_headers.clone();
                         let mut raw_outbound_capture = attempt_outbound_capture;
                         let raw_persona_hide = attempt_persona_hide;
-                        let risk_principal = RiskPrincipal {
-                            api_key_id: Some(ctx.api_key.id.clone()),
-                            owner_id: ctx.api_key.owner_id.clone(),
-                            session_id: resolve_risk_session_id(
+                        let risk_principal = RiskPrincipal::for_api_key(
+                            &ctx.api_key,
+                            resolve_risk_session_id(
                                 &ctx.headers,
                                 effective_pre_session_id.as_ref(),
                                 facts.session_key.as_deref(),
                             ),
-                            device_id: effective_device_id.clone(),
-                            client_ip: ctx.client_ip.clone(),
-                        };
+                            effective_device_id.clone(),
+                            ctx.client_ip.clone(),
+                        );
 
                         let raw_keepalive_interval_ms = gateway_proto::stream_keepalive_ms(
                             Some(&routing_snap.raw),
@@ -10690,15 +10686,14 @@ impl FailoverRunner {
                     let stream_outbound_capture = attempt_outbound_capture;
                     let generic_persona_mask = attempt_persona_mask;
                     let generic_persona_hide = attempt_persona_hide;
-                    let risk_principal = RiskPrincipal {
-                        api_key_id: Some(ctx.api_key.id.clone()),
-                        owner_id: ctx.api_key.owner_id.clone(),
-                        session_id: effective_pre_session_id
+                    let risk_principal = RiskPrincipal::for_api_key(
+                        &ctx.api_key,
+                        effective_pre_session_id
                             .clone()
                             .or_else(|| facts.session_key.as_deref().map(CompactString::from)),
-                        device_id: effective_device_id.clone(),
-                        client_ip: ctx.client_ip.clone(),
-                    };
+                        effective_device_id.clone(),
+                        ctx.client_ip.clone(),
+                    );
 
                     let conv_keepalive_interval_ms =
                         gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
@@ -12746,13 +12741,8 @@ impl FailoverRunner {
         error_text: &str,
         log_ctx: Gemini429StopLossLogCtx<'_>,
     ) -> RenderedClientResponse {
-        let principal = RiskPrincipal {
-            owner_id: ctx.api_key.owner_id.clone(),
-            api_key_id: (!ctx.api_key.id.is_empty()).then(|| ctx.api_key.id.clone()),
-            session_id,
-            device_id,
-            client_ip: ctx.client_ip.clone(),
-        };
+        let principal =
+            RiskPrincipal::for_api_key(&ctx.api_key, session_id, device_id, ctx.client_ip.clone());
         let is_res_exhausted =
             is_gemini_resource_exhausted_429(http_status, error_code, error_text);
         let ban_written = matches!(

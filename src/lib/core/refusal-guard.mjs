@@ -18,6 +18,7 @@ import { claudeCodeAgentRootSession, extractCallerSession, parseUserId } from '.
 import { encodeSignature, refusalAskTurns, refusalSignature, refusalUserDocument } from './refusal-similarity.mjs'
 import { stripEnvironmentSection, stripReminders } from '../protocol/jev-prepare.mjs'
 import { isGeminiCooldownFastFailMessage, isIndividualQuotaReachedMessage } from '../gemini/direct-client.mjs'
+export { apiKeyTrustsInboundDevice, requestTrustsInboundDevice } from './device-id-trust.mjs'
 
 export { REFUSAL_GUARD_MESSAGE }
 
@@ -1859,7 +1860,20 @@ export function inboundRefusalDeviceId({ inbound, body, headers } = {}) {
   return refusalAuditIdentity({ inbound, body, headers }).deviceId
 }
 
-export function refusalAuditIdentity({ inbound, body = inbound, headers = {}, principal = '' } = {}) {
+/**
+ * Risk identity of the caller. `trustDevice: false` (an API key with
+ * `device_id_trust = 'untrusted'`, i.e. a relay that forwards many end users
+ * under one shared device id) drops deviceId/machineId, so nothing downstream
+ * can write or match a device ban for it; the session id is kept.
+ * Pass `trustDevice: requestTrustsInboundDevice(req)` wherever a request exists.
+ */
+export function refusalAuditIdentity({
+  inbound,
+  body = inbound,
+  headers = {},
+  principal = '',
+  trustDevice = true,
+} = {}) {
   const valid = (value, min = 1) => {
     const text = typeof value === 'string' ? value.trim() : ''
     return text.length >= min && text.length <= DEVICE_ID_MAX && /^[\w.:@+/-]+$/.test(text) ? text : ''
@@ -1906,6 +1920,7 @@ export function refusalAuditIdentity({ inbound, body = inbound, headers = {}, pr
     headerValueOf(headers, 'session_id'),
     headerValueOf(headers, 'thread-id'),
   ])
+  if (trustDevice === false) return { deviceId: '', machineId: '', sessionId, principal, deviceTrusted: false }
   return { deviceId: device || machine, machineId: machine, sessionId, principal }
 }
 
@@ -2093,8 +2108,9 @@ export function resolveAuditSessionIdentity({
   channel = '',
   apiKeyId = '',
   model = '',
+  trustDevice = true,
 } = {}) {
-  const base = identity || refusalAuditIdentity({ inbound, body, headers, principal })
+  const base = identity || refusalAuditIdentity({ inbound, body, headers, principal, trustDevice })
   const extracted =
     refusalSessionId({ inbound, body, headers }) ||
     refusalAuditIdentity({ inbound, body, headers, principal: base?.principal || principal }).sessionId
@@ -2336,8 +2352,10 @@ export function matchStoredRefusal({
   similarityEnabled = true,
   similarity = 0.9,
   deviceBlockEnabled = true,
+  // false for a relay key (`device_id_trust = 'untrusted'`): never match device rows.
+  deviceTrusted = true,
 } = {}) {
-  const deviceId = inboundRefusalDeviceId({ inbound, body, headers })
+  const deviceId = deviceTrusted === false ? '' : inboundRefusalDeviceId({ inbound, body, headers })
   if (deviceBlockEnabled && deviceId && typeof devices?.get === 'function') {
     const banned = devices.get(deviceId)
     if (banned) return { kind: 'device', deviceId, row: banned }

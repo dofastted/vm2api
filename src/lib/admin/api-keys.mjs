@@ -20,6 +20,7 @@ import {
   normalizeMultiTierKeyConfig,
 } from './key-scope.mjs'
 import { normalizeKeyAllowedModels, parseKeyAllowedModels } from './key-models.mjs'
+import { DEFAULT_DEVICE_ID_TRUST, deviceIdTrustOf, normalizeDeviceIdTrust } from '../core/device-id-trust.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import crypto from 'node:crypto'
 import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen, resolveStoreDb, withTransaction } from '../db/database.mjs'
@@ -193,10 +194,23 @@ export function publicKeyView(rec, { reveal = false } = {}) {
     owner_id: keyTierPolicyFromRecord(rec).owner_id,
     allowed_endpoints: keyTierPolicyFromRecord(rec).allowed_endpoints,
     allowed_gemini_envs: keyTierPolicyFromRecord(rec).allowed_gemini_envs,
+    device_id_trust: deviceIdTrustOf(rec),
     ...keyScopeFromRecord(rec),
     allowed_models: parseKeyAllowedModels(rec.allowed_models),
     inflight: undefined, // filled by store.snapshot
   }
+}
+
+/** null/'' → null (caller applies the default); anything else must be a known value. */
+function parseDeviceIdTrustInput(value) {
+  if (value === undefined || value === null || value === '') return null
+  const normalized = normalizeDeviceIdTrust(value)
+  if (!normalized) {
+    throw Object.assign(new Error('device_id_trust 只能是 trusted 或 untrusted'), {
+      code: 'invalid_device_id_trust',
+    })
+  }
+  return normalized
 }
 
 function timingSafeEqualStr(a, b) {
@@ -728,6 +742,7 @@ export class ApiKeyStore {
       owner_id: multiTier.owner_id,
       allowed_endpoints: JSON.stringify(multiTier.allowed_endpoints),
       allowed_gemini_envs: JSON.stringify(multiTier.allowed_gemini_envs),
+      device_id_trust: parseDeviceIdTrustInput(input.device_id_trust) || DEFAULT_DEVICE_ID_TRUST,
       ...storedKeyScope(
         normalizeKeyScope(
           {
@@ -819,6 +834,9 @@ export class ApiKeyStore {
     rec.owner_id = multiTier.owner_id
     rec.allowed_endpoints = JSON.stringify(multiTier.allowed_endpoints)
     rec.allowed_gemini_envs = JSON.stringify(multiTier.allowed_gemini_envs)
+    if (Object.hasOwn(patch, 'device_id_trust')) {
+      rec.device_id_trust = parseDeviceIdTrustInput(patch.device_id_trust) || DEFAULT_DEVICE_ID_TRUST
+    }
     if (rec.category !== 'api' && rec.category !== 'all') rec.api_endpoint_id = null
     else if (Object.hasOwn(patch, 'api_endpoint_id')) rec.api_endpoint_id = patch.api_endpoint_id ?? null
     const scope = normalizeKeyScope(
