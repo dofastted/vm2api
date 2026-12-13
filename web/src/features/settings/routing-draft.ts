@@ -404,7 +404,8 @@ export function dirtySettingsTabLabels(
     if (section === 'failover') {
       const df = objOf(draft, 'failover')
       const sf = objOf(server, 'failover')
-      if (!sameJson(df.max_request_mib, sf.max_request_mib)) tabs.add('quota')
+      if (!sameJson(df.max_request_mib, sf.max_request_mib))
+        tabs.add('request-size')
       if (!sameJson(df.signature_repair, sf.signature_repair)) {
         tabs.add('thinking-signatures')
       }
