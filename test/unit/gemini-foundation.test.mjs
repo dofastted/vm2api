@@ -1084,7 +1084,6 @@ test('Gemini 400 invalid_request, local unsupported turn, and license 403 are re
   })
   const handler = createGeminiPublicHandler({ json: jsonResponder, readBody: async () => ({}), scheduler })
 
-  // 1. Real upstream 400 returns HTTP 400 "上游不支持" (refusal_guard) without failover and never records circuit failure.
   const res400 = makeRes()
   await handler(
     makeReq({
@@ -1094,9 +1093,9 @@ test('Gemini 400 invalid_request, local unsupported turn, and license 403 are re
     res400,
   )
   assert.equal(res400.statusCode, 400)
-  assert.equal(res400.headers['x-should-retry'], 'false')
-  assert.equal(res400.jsonBody().error.type, 'policy_blocked')
-  assert.equal(res400.jsonBody().error.code, 'refusal_guard')
+  assert.equal(res400.headers['x-should-retry'], undefined)
+  assert.equal(res400.jsonBody().error.type, 'invalid_request_error')
+  assert.equal(res400.jsonBody().error.code, 'gemini_invalid_request')
   assert.match(res400.jsonBody().error.message, /^上游不支持/)
   assert.equal(inferCalls, 1)
   assert.equal(tracker.calls.failure.length, 0)
@@ -1137,6 +1136,40 @@ test('Gemini 400 invalid_request, local unsupported turn, and license 403 are re
     [403, 'client4xx'],
   ])
   assert.equal(inferCalls, 3, 'none of the three local/client failures may fail over to the second account')
+})
+
+test('Gemini Responses distinguishes upstream 400 from the ACP 502 and missing-status contracts (#4031)', async () => {
+  const model = 'gemini-4-neon'
+  for (const upstreamStatus of [502, undefined, 400]) {
+    const scheduler = {
+      catalog: async () => ({ models: [{ id: model }] }),
+      stream: async () => {
+        throw Object.assign(new Error('RAW-ACP-4031'), {
+          status: 502,
+          upstreamStatus,
+          code: 'gemini_inference_invalid_output',
+          workerCode: 'acp_builtin_tool_denied',
+        })
+      },
+    }
+    const handler = createGeminiPublicHandler({ json: jsonResponder, scheduler })
+    const res = makeRes()
+    await handler(makeReq({ url: '/v1/responses', body: { model, input: 'hello', stream: false } }), res)
+    const { error } = res.jsonBody()
+    assert.equal(res.statusCode, 400)
+    assert.doesNotMatch(error.message, /RAW-ACP-4031/)
+    if (upstreamStatus === 400) {
+      assert.equal(error.code, 'gemini_invalid_request')
+      assert.equal(error.type, 'invalid_request_error')
+      assert.deepEqual(error.details, { gemini_upstream_unsupported_category: 'acp_builtin_tool_denied' })
+      assert.equal(res.headers['x-should-retry'], undefined)
+    } else {
+      assert.equal(error.code, 'refusal_guard')
+      assert.equal(error.type, 'policy_blocked')
+      assert.equal(error.details.retryable, false)
+      assert.equal(res.headers['x-should-retry'], 'false')
+    }
+  }
 })
 
 test('Gemini public ports support /v1 native generateContent, single-model GET, /v1/models ?key= auth, and CORS headers', async () => {
@@ -3177,6 +3210,37 @@ test('P2-B direct Unix socket data plane streams 1-hop from Node to CRAGGemini a
     })
     assert.equal(r2.text, 'direct-1hop-ok')
     assert.equal(targetCalls, 1, 'second warm turn must reuse cached direct target')
+    assert.equal(pythonInferCalls, 0)
+
+    const handler = createGeminiPublicHandler({ json: jsonResponder, readBody: async (req) => req.body, scheduler })
+    const url = '/v1beta/models/gemini-4-neon:streamGenerateContent'
+    const data = 'AQID'.repeat(1_125_000)
+    const parts = Array.from({ length: 5 }, () => ({ inlineData: { mimeType: 'image/png', data } }))
+    const body = { contents: [{ role: 'user', parts }] }
+    const large = makeRes()
+    await handler(makeReq({ url, body }), large)
+    assert.equal(large.statusCode, 200)
+    assert.match(large.bodyText(), /direct-1hop-ok/)
+    const received = receivedPaths.at(-1).body.body.contents.flatMap((content) => content.parts)
+    assert.equal(received.filter((part) => part.inlineData?.data === data).length, 5)
+    assert.equal(pythonInferCalls, 0)
+
+    const submitted = receivedPaths.length
+    parts.at(-1).inlineData.data = `${data}!`
+    const invalid = makeRes()
+    const logBag = {}
+    await handler(makeReq({ url, body }), invalid, { logBag })
+    assert.equal(invalid.statusCode, 400)
+    const info = invalid.jsonBody().error.details[0]
+    assert.equal(info.reason, 'gemini_invalid_request')
+    assert.equal(info.metadata.reason, 'invalid_media')
+    assert.equal(info.metadata.retryable, 'false')
+    assert.equal(invalid.headers['x-should-retry'], 'false')
+    assert.equal(invalid.headers['retry-after'], undefined)
+    assert.equal(logBag.error_code, 'gemini_invalid_request')
+    assert.doesNotMatch(invalid.bodyText() + logBag.error_message, /AQIDAQID/)
+    assert.equal(logBag.attempt_count, 0)
+    assert.equal(receivedPaths.length, submitted)
     assert.equal(pythonInferCalls, 0)
 
     // Structured 429 content_rejected from direct socket maps identically without falling back.

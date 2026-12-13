@@ -25,26 +25,42 @@ function terminalLimit() {
   return Object.assign(new Error('gemini_terminal_limit'), { code: 'gemini_terminal_limit' })
 }
 
-export function createGeminiTerminalBridge({ callHost, resolveTarget, errorMessage }) {
+export function createGeminiTerminalBridge({ callHost, resolveTarget, errorMessage, onLoginComplete = null }) {
   const tickets = new Map()
   const sessions = new Map()
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_QUEUE_BYTES, perMessageDeflate: false })
   let stopping = false
+  let loginHandler = typeof onLoginComplete === 'function' ? onLoginComplete : null
+
+  function setOnLoginComplete(fn) {
+    loginHandler = typeof fn === 'function' ? fn : null
+  }
+
+  async function awaitClosingSession(id) {
+    const entry = sessions.get(id)
+    if (!entry) return
+    if (entry.closing || (entry.ws && entry.ws.readyState !== entry.ws.OPEN)) {
+      await Promise.race([entry.done.catch(() => {}), delay(2_000)])
+    }
+  }
 
   function checkCapacity(id) {
     if (stopping || sessions.has(id) || sessions.size >= MAX_SESSIONS) throw terminalLimit()
   }
 
-  async function issueTicket(id) {
+  async function issueTicket(id, options = {}) {
+    const login = options?.login === true
+    await awaitClosingSession(id)
     checkCapacity(id)
-    await resolveTarget(id)
+    await resolveTarget(id, { login })
+    await awaitClosingSession(id)
     checkCapacity(id)
     const now = Date.now()
     for (const [token, entry] of tickets) if (entry.expiresAt <= now) tickets.delete(token)
     if (tickets.size >= MAX_TICKETS) throw terminalLimit()
     const ticket = randomBytes(24).toString('base64url')
-    tickets.set(ticket, { id, expiresAt: now + TICKET_TTL_MS })
-    return { ticket, expires_in: TICKET_TTL_MS / 1000 }
+    tickets.set(ticket, { id, login, expiresAt: now + TICKET_TTL_MS })
+    return { ticket, expires_in: TICKET_TTL_MS / 1000, ...(login ? { login: true } : {}) }
   }
 
   function handleUpgrade(req, socket, head) {
@@ -72,16 +88,28 @@ export function createGeminiTerminalBridge({ callHost, resolveTarget, errorMessa
       socket.end(`HTTP/1.1 ${rejection}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
     } else {
       wss.handleUpgrade(req, socket, head, (ws) => {
-        const done = attach(ws, id, size(url.searchParams.get('cols'), url.searchParams.get('rows'))).finally(() =>
-          sessions.delete(id),
-        )
-        sessions.set(id, done)
+        const entryState = { closing: false, ws, done: null }
+        const markClosing = () => {
+          entryState.closing = true
+        }
+        ws.once('close', markClosing)
+        ws.once('error', markClosing)
+        const done = attach(ws, id, size(url.searchParams.get('cols'), url.searchParams.get('rows')), {
+          login: entry.login === true,
+          markClosing,
+        }).finally(() => {
+          if (sessions.get(id) === entryState) sessions.delete(id)
+        })
+        entryState.done = done
+        sessions.set(id, entryState)
       })
     }
     return true
   }
 
-  async function attach(ws, id, initialSize) {
+  async function attach(ws, id, initialSize, options = {}) {
+    const login = options?.login === true
+    const markClosing = typeof options?.markClosing === 'function' ? options.markClosing : () => {}
     const session = { id, session_id: randomBytes(16).toString('hex') }
     const disconnect = new AbortController()
     const queue = []
@@ -90,6 +118,7 @@ export function createGeminiTerminalBridge({ callHost, resolveTarget, errorMessa
     let pong = true
 
     const cancel = () => {
+      markClosing()
       disconnect.abort()
       queue.length = 0
       queuedBytes = 0
@@ -160,10 +189,15 @@ export function createGeminiTerminalBridge({ callHost, resolveTarget, errorMessa
     }
 
     try {
-      const target = await resolveTarget(id)
+      const target = await resolveTarget(id, { login })
       if (!active()) return
       stage = 'start'
-      const started = await callHost('terminal-start', { ...target, ...session, ...initialSize })
+      const started = await callHost('terminal-start', {
+        ...target,
+        ...session,
+        ...initialSize,
+        ...(login ? { login: true } : {}),
+      })
       if (started?.ok !== true) throw new Error('invalid terminal-start response')
       stage = 'io'
       while (active()) {
@@ -185,15 +219,33 @@ export function createGeminiTerminalBridge({ callHost, resolveTarget, errorMessa
           break
         }
         if (output.length) ws.send(output, { binary: true })
+        if (result.login_complete === true) {
+          let committedEnv = result.environment || null
+          if (loginHandler) {
+            try {
+              const synced = await loginHandler(id, committedEnv)
+              if (synced) committedEnv = synced
+            } catch {
+              // The host already committed the profile; never mask a committed login as a terminal error.
+            }
+          }
+          if (active()) {
+            ws.send(JSON.stringify({ t: 'login', ok: true, ...(committedEnv ? { environment: committedEnv } : {}) }))
+            markClosing()
+            ws.close(1000)
+          }
+          break
+        }
         if (result.closed) {
           ws.send(JSON.stringify({ t: 'exit' }))
+          markClosing()
           ws.close(1000)
           break
         }
         if (!queue.length && !output.length) await delay(POLL_MS, undefined, { signal: disconnect.signal })
       }
     } catch (error) {
-      if (active()) fail(errorMessage(error?.code, stage))
+      if (active()) fail(errorMessage(error?.code, error?.stage || stage, error))
     } finally {
       cancel()
       clearInterval(heartbeat)
@@ -213,8 +265,8 @@ export function createGeminiTerminalBridge({ callHost, resolveTarget, errorMessa
     stopping = true
     tickets.clear()
     for (const ws of wss.clients) ws.terminate()
-    return Promise.allSettled(sessions.values())
+    return Promise.allSettled([...sessions.values()].map((entry) => entry.done))
   }
 
-  return { issueTicket, handleUpgrade, close }
+  return { issueTicket, handleUpgrade, close, setOnLoginComplete }
 }

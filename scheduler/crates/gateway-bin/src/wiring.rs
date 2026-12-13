@@ -690,8 +690,11 @@ impl WiredGatewayRuntime {
         let _ =
             refresh_topology_from_db(&store.scheduler_store, store.runtime_view.as_ref(), &engine)
                 .await;
-        let _ =
-            hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await;
+        if let Err(e) =
+            hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await
+        {
+            warn!(error = %e, "best-effort startup scheduler state hydration failed");
+        }
         let _ = sync_runtime_vm_telemetry(store.runtime_view.as_ref(), &engine);
 
         let cache_sink: Arc<dyn CacheInvalidationSink> =
@@ -729,6 +732,7 @@ impl WiredGatewayRuntime {
                 store.runtime_view.clone(),
                 Arc::clone(&api_direct_client),
             )
+            .with_turn_cache(Arc::clone(&store.cache))
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
         let google_ai_plan_store = match GoogleAiPlanStore::new(
@@ -1630,6 +1634,7 @@ mod tests {
                 is_fable_model: false,
                 model_group: None,
                 bypass_model_group_quota: false,
+                ..Default::default()
             })
             .await
             .expect("acquire must succeed after DB hydration + telemetry sync");

@@ -619,11 +619,11 @@ test('the stale-egress hold tag is the one the rebind routes write', () => {
   assert.equal(REBIND_EGRESS_STALE_TAG, 'proxy_rebind_egress_stale')
 })
 
-test('reconcileRebindEgressStaleHolds lifts the hold once the running container is back on the bound network', (t) => {
+test('reconcileRebindEgressStaleHolds lifts the hold once the running container is back on the bound network', async (t) => {
   const root = stalePool(t)
   assert.equal(getVm(root, 'vm-01', { mergeRuntime: false }).schedulable, false)
   const calls = []
-  const lifted = reconcileRebindEgressStaleHolds(root, {
+  const lifted = await reconcileRebindEgressStaleHolds(root, {
     check: (id, proxyId, opts) => {
       calls.push([id, proxyId, opts.vm?.id])
       return { ok: true, checked: true, network: 'kin-eg-px-new' }
@@ -636,13 +636,15 @@ test('reconcileRebindEgressStaleHolds lifts the hold once the running container 
   assert.equal(vm.schedulable, true)
 })
 
-test('reconcileRebindEgressStaleHolds also lifts when the egress check no longer applies', (t) => {
+test('reconcileRebindEgressStaleHolds also lifts when the egress check no longer applies', async (t) => {
   const root = stalePool(t)
-  assert.deepEqual(reconcileRebindEgressStaleHolds(root, { check: () => ({ ok: true, checked: false }) }), ['vm-01'])
+  assert.deepEqual(await reconcileRebindEgressStaleHolds(root, { check: () => ({ ok: true, checked: false }) }), [
+    'vm-01',
+  ])
   assert.equal(heldTag(root, 'vm-01'), null)
 })
 
-test('reconcileRebindEgressStaleHolds keeps the hold unless the container is verified on the bound network', (t) => {
+test('reconcileRebindEgressStaleHolds keeps the hold unless the container is verified on the bound network', async (t) => {
   const root = stalePool(t)
   const verdicts = [
     [
@@ -654,13 +656,13 @@ test('reconcileRebindEgressStaleHolds keeps the hold unless the container is ver
     ['no verdict at all', undefined],
   ]
   for (const [label, verdict] of verdicts) {
-    assert.deepEqual(reconcileRebindEgressStaleHolds(root, { check: () => verdict }), [], label)
+    assert.deepEqual(await reconcileRebindEgressStaleHolds(root, { check: () => verdict }), [], label)
     assert.equal(heldTag(root, 'vm-01'), REBIND_EGRESS_STALE_TAG, label)
     assert.equal(getVm(root, 'vm-01', { mergeRuntime: false }).schedulable, false, label)
   }
 })
 
-test('reconcileRebindEgressStaleHolds only touches that exact hold, and skips slots with no bound proxy', (t) => {
+test('reconcileRebindEgressStaleHolds only touches that exact hold, and skips slots with no bound proxy', async (t) => {
   const root = stalePool(t, ['vm-stale', 'vm-reload', 'vm-kernel', 'vm-proxy', 'vm-free', 'vm-noproxy'])
   setScheduleHold(root, 'vm-reload', 'maintenance', { tag: 'proxy_rebind_worker_reload' })
   setScheduleHold(root, 'vm-kernel', 'maintenance', { tag: 'kernel_update' })
@@ -676,7 +678,7 @@ test('reconcileRebindEgressStaleHolds only touches that exact hold, and skips sl
   rec2.proxy = null
   fs.writeFileSync(noproxy, JSON.stringify(rec2))
   const asked = []
-  const lifted = reconcileRebindEgressStaleHolds(root, {
+  const lifted = await reconcileRebindEgressStaleHolds(root, {
     check: (id) => {
       asked.push(id)
       return { ok: true, checked: true, network: 'kin-eg-px-new' }
@@ -691,10 +693,10 @@ test('reconcileRebindEgressStaleHolds only touches that exact hold, and skips sl
   assert.equal(heldTag(root, 'vm-noproxy'), REBIND_EGRESS_STALE_TAG)
 })
 
-test('reconcileRebindEgressStaleHolds does not lift a hold that a newer rebind rewrote while the check ran', (t) => {
+test('reconcileRebindEgressStaleHolds does not lift a hold that a newer rebind rewrote while the check ran', async (t) => {
   const root = stalePool(t)
   const before = getVm(root, 'vm-01', { mergeRuntime: false }).schedule_hold.at
-  const lifted = reconcileRebindEgressStaleHolds(root, {
+  const lifted = await reconcileRebindEgressStaleHolds(root, {
     check: () => {
       // A second rebind lands on the old network again between our docker inspect and our write.
       const later = new Date(Date.parse(before) + 5000).toISOString()
@@ -708,4 +710,55 @@ test('reconcileRebindEgressStaleHolds does not lift a hold that a newer rebind r
   assert.deepEqual(lifted, [])
   assert.equal(heldTag(root, 'vm-01'), REBIND_EGRESS_STALE_TAG)
   assert.notEqual(getVm(root, 'vm-01', { mergeRuntime: false }).schedule_hold.at, before)
+})
+
+test('slow Docker inspection yields to timers and cannot clear a changed proxy with the same hold', async (t) => {
+  const root = stalePool(t)
+  const savedPath = process.env.PATH
+  const savedMock = process.env.KIN_CRS_MOCK
+  t.after(() => {
+    process.env.PATH = savedPath
+    if (savedMock === undefined) delete process.env.KIN_CRS_MOCK
+    else process.env.KIN_CRS_MOCK = savedMock
+  })
+  fs.writeFileSync(path.join(root, 'docker'), '#!/bin/sh\n/bin/sleep 0.1\necho "true|kin-eg-px-new"\n', { mode: 0o700 })
+  process.env.PATH = root
+  process.env.KIN_CRS_MOCK = '0'
+  const file = path.join(root, 'vms', 'vm-01.json')
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const pending = Promise.resolve(reconcileRebindEgressStaleHolds(root))
+  const first = await Promise.race([
+    pending.then(() => 'sweep'),
+    new Promise((resolve) => setTimeout(resolve, 0, 'timer')),
+  ])
+  assert.equal(first, 'timer')
+  fs.writeFileSync(file, JSON.stringify({ ...record, proxy: { ...record.proxy, id: 'px-other' } }))
+  assert.deepEqual(await pending, [])
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).schedule_hold, record.schedule_hold)
+  fs.writeFileSync(file, JSON.stringify(record))
+  assert.deepEqual(await reconcileRebindEgressStaleHolds(root), ['vm-01'])
+})
+
+test('sweeps cap inspections, skip overlapping ticks and abandon results after handover', async (t) => {
+  const ids = ['vm-01', 'vm-02', 'vm-03', 'vm-04', 'vm-05']
+  const root = stalePool(t, ids)
+  const gate = Promise.withResolvers()
+  let active = true
+  let calls = 0
+  const options = {
+    isActive: () => active,
+    check: async () => {
+      calls++
+      await gate.promise
+      return { ok: true, checked: true }
+    },
+  }
+  const first = reconcileRebindEgressStaleHolds(root, options)
+  assert.equal(calls, 4)
+  assert.deepEqual(await reconcileRebindEgressStaleHolds(root, options), [])
+  active = false
+  gate.resolve()
+  assert.deepEqual(await first, [])
+  assert.equal(calls, 4)
+  for (const id of ids) assert.equal(heldTag(root, id), REBIND_EGRESS_STALE_TAG)
 })

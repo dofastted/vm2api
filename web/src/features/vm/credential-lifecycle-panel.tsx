@@ -10,6 +10,7 @@ import {
   lifecycleEndReasonLabel,
   lifecycleLoadSourceLabel,
   lifecycleStatusMeta,
+  resolveActiveLifecycleHealth,
 } from '@/features/lifecycles/labels'
 
 function successRateText(req: number, ok: number): string {
@@ -167,6 +168,10 @@ export function CredentialLifecyclePanel({
   const isTerminalDead =
     lifecycle?.status === 'revoked' || lifecycle?.status === 'banned'
 
+  const activeHealth = lifecycle
+    ? resolveActiveLifecycleHealth(lifecycle)
+    : { reasonKey: null, reasonLabel: null, detail: null }
+
   return (
     <section
       data-credential-lifecycle-panel
@@ -248,6 +253,24 @@ export function CredentialLifecyclePanel({
           {lifecycle.end_detail ? (
             <div className='mt-0.5 font-mono text-[11px] break-all opacity-90'>
               {lifecycle.end_detail}
+            </div>
+          ) : null}
+        </div>
+      ) : lifecycle && (activeHealth.reasonLabel || activeHealth.detail) ? (
+        <div
+          className={cn(
+            'rounded-lg border px-2.5 py-1.5 text-xs',
+            lifecycle.current_availability === 'unavailable'
+              ? 'border-[color:var(--status-bad)]/30 bg-[color:var(--status-bad-bg)] text-[color:var(--status-bad)]'
+              : 'border-border/60 bg-muted/35 text-muted-foreground'
+          )}
+        >
+          <div className='font-medium'>
+            当前状态：{activeHealth.reasonLabel || '当前异常'}
+          </div>
+          {activeHealth.detail ? (
+            <div className='mt-0.5 font-mono text-[11px] break-all opacity-90'>
+              {activeHealth.detail}
             </div>
           ) : null}
         </div>
@@ -407,6 +430,7 @@ export function CredentialLifecyclePanel({
                   const itemOk = Number(item.success_requests || 0)
                   const itemMeta = lifecycleStatusMeta(item.status)
                   const itemTip = endDetailTooltip(item)
+
                   return (
                     <tr key={item.lifecycle_id}>
                       <td

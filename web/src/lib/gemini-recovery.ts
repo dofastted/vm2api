@@ -12,6 +12,7 @@ const hostIssues: Record<string, true> = {
   gemini_payload_not_configured: true,
   gemini_public_key_missing: true,
   gemini_payload_source_missing: true,
+  gemini_agy_missing: true,
   gemini_payload_incomplete: true,
   gemini_payload_invalid: true,
   gemini_payload_not_installed: true,

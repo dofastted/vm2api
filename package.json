@@ -25,6 +25,7 @@
     "build:proxy": "mkdir -p bin && cd scheduler && cargo build --release --locked --bin kin-proxy && cp \"${CARGO_TARGET_DIR:-target}/release/kin-proxy\" ../bin/kin-proxy.new && chmod 755 ../bin/kin-proxy.new && mv -f ../bin/kin-proxy.new ../bin/kin-proxy",
     "build:web": "pnpm -C web build",
     "fetch:payload": "node scripts/fetch-payload.mjs",
+    "check:contracts": "node scripts/ci/check-contracts.mjs",
     "test:web": "pnpm -C web test",
     "format": "biome format --write && gofmt -w worker && pnpm -C web format",
     "format:check": "biome format && node scripts/check-gofmt.mjs && pnpm -C web format:check"
@@ -32,12 +33,12 @@
   "dependencies": {
     "croner": "^10.0.1",
     "https-proxy-agent": "^9.1.0",
-    "ioredis": "^6.1.0",
+    "ioredis": "^6.1.1",
     "node-fetch": "^2.7.0",
     "pg": "^8.23.1",
     "socks-proxy-agent": "^10.1.0",
     "ssh2": "^1.17.0",
-    "ws": "^8.22.0"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.11",

@@ -98,6 +98,7 @@ import { lastClosedWindow } from '../pool/window-history.mjs'
 import { hardBlockOf } from '../pool/rate-limit-service.mjs'
 import { kernelFaults } from '../transport/rust-kernel-client.mjs'
 import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
+import { deriveLiveLifecycleHealth } from '../stats/credential-lifecycle-tracker.mjs'
 import { accountIdOf, familyLimitsOf, normalizePoolRouting } from '../pool/pool-scheduler.mjs'
 import { codexMaxSessions, codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
 import { resolveCredentialScheduleLevel, resolveVmWeeklyResetAt } from '../pool/credential-weight.mjs'
@@ -705,6 +706,13 @@ export function validatePersonaRoutingPatch(body = {}) {
   }
   if (compat.count_tokens != null && typeof compat.count_tokens !== 'boolean') {
     problems.push('count_tokens 必须是布尔')
+  }
+  if (
+    compat.count_tokens_mode != null &&
+    compat.count_tokens_mode !== '' &&
+    !['calibrated', 'local', 'passthrough'].includes(String(compat.count_tokens_mode).trim().toLowerCase())
+  ) {
+    problems.push(`count_tokens_mode 必须是 calibrated / local / passthrough，收到 ${compat.count_tokens_mode}`)
   }
   if (compat.blocked_clients != null) {
     const map = compat.blocked_clients
@@ -1316,6 +1324,21 @@ export async function buildVmDetail({
     credentialAggregate: lcDetail ? lcDetail.credential_aggregate : lifecycleTracker ? null : undefined,
     credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })
+  if (lcDetail?.credential_lifecycle?.status === 'active') {
+    const liveNodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', id)
+    const liveNode = liveNodesByKey.get(liveNodeKey) || rt?.liveNodeState?.(liveNodeKey) || null
+    summary.credential_lifecycle = {
+      ...lcDetail.credential_lifecycle,
+      ...deriveLiveLifecycleHealth({
+        item: lcDetail.credential_lifecycle,
+        vm: {
+          ...vm,
+          ...summary,
+        },
+        liveNode,
+      }),
+    }
+  }
   const acc = findAccount(accountQuota, summary, snap)
   const billingVms = (() => {
     try {
@@ -1388,7 +1411,7 @@ export async function buildVmDetail({
     vm: summary,
     ...(lcDetail
       ? {
-          credential_lifecycle: lcDetail.credential_lifecycle,
+          credential_lifecycle: summary.credential_lifecycle ?? lcDetail.credential_lifecycle,
           credential_aggregate: lcDetail.credential_aggregate,
           credential_history: lcDetail.credential_history,
         }

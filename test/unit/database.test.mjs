@@ -262,8 +262,21 @@ test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt
     assert.equal(lc1Same.email, 'u1-renamed@example.com')
 
     // 2. State transitions accumulate active_ms accurately (60s healthy -> 120s unhealthy -> 60s healthy = 120s active)
-    tracker.onCredentialStateChange({ slotId: 'vm-01', isHealthy: false, state: 'cooldown', at: t1 })
-    tracker.onCredentialStateChange({ slotId: 'vm-01', isHealthy: true, state: 'ok', at: t2 })
+    const cooled = tracker.onCredentialStateChange({
+      slotId: 'vm-01',
+      isHealthy: false,
+      state: 'cooldown',
+      reason: 'rate_limited_429',
+      detail: 'upstream 429 cooldown',
+      at: t1,
+    })
+    assert.equal(cooled.last_state, 'cooldown')
+    assert.equal(cooled.last_reason, 'rate_limited_429')
+    assert.equal(cooled.last_detail, 'upstream 429 cooldown')
+    const recovered = tracker.onCredentialStateChange({ slotId: 'vm-01', isHealthy: true, state: 'ok', at: t2 })
+    assert.equal(recovered.last_state, 'ok')
+    assert.equal(recovered.last_reason, null)
+    assert.equal(recovered.last_detail, null)
     tracker.onCredentialRefresh({ slotId: 'vm-01', ok: true, at: t2 })
     tracker.onCredentialRefresh({ slotId: 'vm-01', ok: false, at: t2 })
 
@@ -481,12 +494,12 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.equal(queries.at(-1).params.length, 10)
   assert.match(queries.at(-1).sql, /INSERT INTO slot_identities[\s\S]*UNNEST/i)
 
-  // Credential lifecycles UNNEST structural (44 cols) & deltas (26 cols)
+  // Credential lifecycles UNNEST structural (46 cols) & deltas (26 cols)
   const structCount = await upsertCredentialLifecyclesBatchPgAsync(mockPgPool, [
     { lifecycle_id: 'lc-pg-1', credential_key: 'openai:acc-1', provider: 'openai', slot_id: 'vm-31' },
   ])
   assert.equal(structCount, 1)
-  assert.equal(queries.at(-1).params.length, 44)
+  assert.equal(queries.at(-1).params.length, 46)
   assert.match(queries.at(-1).sql, /INSERT INTO credential_lifecycles[\s\S]*UNNEST/i)
 
   // Credential lifecycle events UNNEST batch insert (15 cols, ON CONFLICT DO NOTHING)
@@ -1348,4 +1361,62 @@ test('time_field=active retains pre-window live lifecycles across PG18 queries a
   })
   assert.deepEqual(memRes.items.map((r) => r.slot_id).sort(), ['vm-ended-recent', 'vm-mem-old', 'vm-old-live'])
   assert.equal(memRes.summary.by_status.active, 2)
+})
+
+test('credential lifecycle persists and clears last_reason and last_detail across DB reloads', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'db_lc_last_health' })
+  t.after(async () => await close())
+
+  const tracker = createCredentialLifecycleTracker({ db, pgPool, flushIntervalMs: 0 })
+  try {
+    const loaded = tracker.onCredentialLoaded({
+      slotId: 'vm-health-1',
+      provider: 'openai',
+      credentialKey: 'openai:acc-health-1',
+      loadedAt: '2026-12-11T00:00:00.000Z',
+      state: 'active',
+    })
+    assert.equal(loaded.last_reason, null)
+    assert.equal(loaded.last_detail, null)
+
+    tracker.onCredentialStateChange({
+      slotId: 'vm-health-1',
+      provider: 'openai',
+      isHealthy: false,
+      state: 'auth_dead',
+      reason: 'auth_dead',
+      detail: 'Bearer sk-ant-secret1234567890 token revoked',
+      at: '2026-12-11T00:01:00.000Z',
+    })
+    await tracker.flush()
+
+    const reloaded = createCredentialLifecycleTracker({ db, pgPool, flushIntervalMs: 0 })
+    await reloaded.hydrateAsync()
+    const afterFailure = reloaded.getSlotLifecycleSummary('vm-health-1')
+    assert.equal(afterFailure?.last_state, 'auth_dead')
+    assert.equal(afterFailure?.last_reason, 'auth_dead')
+    assert.equal(afterFailure?.last_detail, 'Bearer [redacted] token revoked')
+
+    const listedFail = await reloaded.listLifecyclesAsync({ slotId: 'vm-health-1' })
+    assert.equal(listedFail.items[0]?.last_reason, 'auth_dead')
+    assert.equal(listedFail.items[0]?.last_detail, 'Bearer [redacted] token revoked')
+
+    reloaded.onCredentialStateChange({
+      slotId: 'vm-health-1',
+      provider: 'openai',
+      isHealthy: true,
+      state: 'active',
+      at: '2026-12-11T00:02:00.000Z',
+    })
+    await reloaded.flush()
+
+    const reloadedHealthy = createCredentialLifecycleTracker({ db, pgPool, flushIntervalMs: 0 })
+    await reloadedHealthy.hydrateAsync()
+    const afterRecovery = reloadedHealthy.getSlotLifecycleSummary('vm-health-1')
+    assert.equal(afterRecovery?.last_state, 'active')
+    assert.equal(afterRecovery?.last_reason, null)
+    assert.equal(afterRecovery?.last_detail, null)
+  } finally {
+    await tracker.stop()
+  }
 })

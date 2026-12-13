@@ -53,6 +53,7 @@ import {
   lifecycleProviderLabel,
   lifecycleStatusMeta,
   lifecycleVmRouteId,
+  resolveActiveLifecycleHealth,
 } from './labels'
 import { LifecycleDetailSheet } from './lifecycle-detail-sheet'
 import {
@@ -482,6 +483,11 @@ function LedgerTable({
                   .join('\n')
                 const isDead =
                   item.status === 'revoked' || item.status === 'banned'
+                const activeHealth = resolveActiveLifecycleHealth(item)
+                const liveStateLabel = activeHealth.reasonLabel
+                const inlineReason = item.end_reason ? endLabel : liveStateLabel
+                const inlineDetail =
+                  item.end_detail || activeHealth.detail || null
 
                 return (
                   <tr
@@ -526,6 +532,25 @@ function LedgerTable({
                       >
                         {stMeta.label}
                       </span>
+                      {item.status === 'active' &&
+                      (item.current_availability === 'unavailable' ||
+                        item.current_availability === 'restricted' ||
+                        liveStateLabel) ? (
+                        <div
+                          className={cn(
+                            'mt-0.5 text-[10.5px] font-medium',
+                            item.current_availability === 'restricted'
+                              ? 'text-[color:var(--status-warn)]'
+                              : 'text-[color:var(--status-bad)]'
+                          )}
+                          title={inlineDetail || liveStateLabel || undefined}
+                        >
+                          {liveStateLabel ||
+                            (item.current_availability === 'restricted'
+                              ? '受限中'
+                              : '当前不可用')}
+                        </div>
+                      ) : null}
                     </td>
                     <td className='px-3 py-2.5 whitespace-nowrap'>
                       <div className='font-mono text-[11px] text-foreground tabular-nums'>
@@ -537,23 +562,30 @@ function LedgerTable({
                         </div>
                       ) : null}
                     </td>
-                    <td className='max-w-[200px] px-3 py-2.5'>
+                    <td className='max-w-[240px] px-3 py-2.5'>
                       <div className='font-mono text-[11px] whitespace-nowrap text-muted-foreground tabular-nums'>
-                        {item.ended_at ? fmtExpiresAt(item.ended_at) : '—'}
+                        {item.ended_at
+                          ? fmtExpiresAt(item.ended_at)
+                          : inlineReason || inlineDetail
+                            ? '当前异常'
+                            : '—'}
                       </div>
-                      {item.end_reason ? (
+                      {inlineReason ? (
                         hasDetailTip ? (
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <div
                                 className={cn(
                                   'mt-0.5 truncate text-[11px]',
-                                  isDead
+                                  isDead ||
+                                    item.current_availability === 'unavailable'
                                     ? 'font-medium text-[color:var(--status-bad)]'
-                                    : 'text-muted-foreground'
+                                    : item.current_availability === 'restricted'
+                                      ? 'font-medium text-[color:var(--status-warn)]'
+                                      : 'text-muted-foreground'
                                 )}
                               >
-                                {endLabel}
+                                {inlineReason}
                               </div>
                             </TooltipTrigger>
                             <TooltipContent className='max-w-xs whitespace-pre-line'>
@@ -561,10 +593,25 @@ function LedgerTable({
                             </TooltipContent>
                           </Tooltip>
                         ) : (
-                          <div className='mt-0.5 truncate text-[11px] text-muted-foreground'>
-                            {endLabel}
+                          <div
+                            className={cn(
+                              'mt-0.5 truncate text-[11px]',
+                              item.current_availability === 'unavailable'
+                                ? 'font-medium text-[color:var(--status-bad)]'
+                                : 'text-muted-foreground'
+                            )}
+                          >
+                            {inlineReason}
                           </div>
                         )
+                      ) : null}
+                      {inlineDetail ? (
+                        <div
+                          className='mt-0.5 truncate font-mono text-[10.5px] text-muted-foreground'
+                          title={inlineDetail}
+                        >
+                          {inlineDetail}
+                        </div>
                       ) : null}
                     </td>
                     <td className='px-2 py-2.5 text-right font-mono whitespace-nowrap text-muted-foreground tabular-nums'>

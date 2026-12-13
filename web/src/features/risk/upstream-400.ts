@@ -38,11 +38,49 @@ export const GEMINI_UPSTREAM_UNSUPPORTED_CATEGORY_LABELS: Record<
   unprocessable_entity: '上游无法处理请求语义',
 }
 
+export const DEFAULT_SESSION_BLOCK_MINUTES = 10
+
+export function resolveSessionBlockMinutes(minutes?: number | null) {
+  const n = Number(minutes)
+  return Number.isInteger(n) && n >= 1 && n <= 525_600
+    ? n
+    : DEFAULT_SESSION_BLOCK_MINUTES
+}
+
+export function formatDurationMinutes(minutes?: number | null) {
+  const n = resolveSessionBlockMinutes(minutes)
+  if (n >= 1440 && n % 1440 === 0) return `${n / 1440} 天`
+  if (n >= 60 && n % 60 === 0) return `${n / 60} 小时`
+  return `${n} 分钟`
+}
+
+export function formatDurationMinutesEn(minutes?: number | null) {
+  const n = resolveSessionBlockMinutes(minutes)
+  return n === 1 ? '1 minute' : `${n} minutes`
+}
+
 export const UPSTREAM_400_ACTION_LABELS: Record<string, string> = {
   session_10m: '已封锁会话 10 分钟',
   skipped: '已清洗跳过封锁',
   no_session: '无会话标识未封锁',
   permanent_kept: '维持永久封禁',
+}
+
+export function formatUpstream400ActionLabel(
+  action: string | null | undefined,
+  errorDetails?: Record<string, unknown> | null
+) {
+  const key = String(action || '').trim()
+  if (!key) return ''
+  if (key === 'session_10m') {
+    const rawMins = errorDetails?.session_block_minutes
+    const mins =
+      typeof rawMins === 'number' && Number.isInteger(rawMins) && rawMins >= 1
+        ? rawMins
+        : DEFAULT_SESSION_BLOCK_MINUTES
+    return `已封锁会话 ${formatDurationMinutes(mins)}`
+  }
+  return UPSTREAM_400_ACTION_LABELS[key] || key
 }
 
 export function upstream400CategoryLabel(category: string | null | undefined) {
@@ -53,13 +91,14 @@ export function upstream400CategoryLabel(category: string | null | undefined) {
 const UPSTREAM_REFUSAL_REASON_LABELS: Record<string, string> = {
   'upstream:flagged_session': 'Flag Session · 上游已标记会话',
   'upstream:api_error_refusal': 'API Error Refusal · 上游违规拒答',
+  'upstream:reasoning_extraction':
+    'Reasoning Extraction · 涉嫌提取模型推理过程违规拒答',
   'upstream:unable_to_respond': 'Unable to Respond · 上游策略违规',
   'upstream:usage_policy': 'Usage Policy · 上游使用政策拒答',
   'upstream:configured_policy': '自定义上游拒答短语',
   'upstream:gemini_429_refusal':
-    'Google 429 拒答 · Resource has been exhausted（仅拦 Google/Gemini · 10 分钟）',
-  'upstream:gemini_429_session':
-    'Google 429 会话封禁（仅拦 Google/Gemini · 10 分钟）',
+    'Google 429 拒答 · Resource has been exhausted（仅拦 Google/Gemini）',
+  'upstream:gemini_429_session': 'Google 429 会话封禁（仅拦 Google/Gemini）',
   upstream_refusal: '上游拒答封锁',
 }
 

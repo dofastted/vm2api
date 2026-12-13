@@ -356,6 +356,15 @@ pub struct AcquireRequest {
     pub pin_node_key: Option<NodeKey>,
     #[serde(default)]
     pub exclude_nodes: Vec<NodeKey>,
+    /// Nodes already attempted during the current non-blocking pass due to transient
+    /// capacity/429/503/timeout faults. Excluded during fast-pass scanning across pools,
+    /// and automatically cleared when entering `PoolAdmissionQueue` recovery waiting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transient_tried_nodes: Vec<NodeKey>,
+    /// True when the current turn is an active mid-tool-loop continuation (`ToolResult` turn)
+    /// that should preserve degraded (`Standby`) session affinity until the next fresh user turn.
+    #[serde(default)]
+    pub is_tool_continuation: bool,
     /// 238 `pool.keep_pin_on_model_gate`: when the session's pinned node is out
     /// only because it cannot serve this model, the request borrows another node
     /// and the session / machine pins stay home.
@@ -369,8 +378,9 @@ pub struct AcquireRequest {
     /// but concurrent requests of one member are not serialized by SessionGate.
     #[serde(default)]
     pub skip_session_gate: bool,
-    /// Pool-level `session_affinity_first` (defaults to `true`): when `false`,
-    /// a `stood_in` spill preserves the existing session pin instead of moving it on commit.
+    /// Pool-level `session_affinity_first` (defaults to `true`): for a `stood_in` spill
+    /// that does not borrow a busy home pin, controls whether commit moves the existing pin.
+    /// A transient busy spill always borrows the home pin and remains a temporary stand-in.
     #[serde(default = "default_true")]
     pub session_affinity_first: bool,
     /// Nodes where `session_id` was already committed on an earlier calendar day
@@ -396,6 +406,46 @@ pub struct AcquireRequest {
     /// True when third-party / exempt traffic bypasses Gemini model-group quota checks.
     #[serde(default)]
     pub bypass_model_group_quota: bool,
+}
+
+impl Default for AcquireRequest {
+    fn default() -> Self {
+        Self {
+            request_id: CompactString::default(),
+            attempt_no: default_attempt_no(),
+            controller_epoch: CompactString::default(),
+            min_config_version: 0,
+            origin_pool_id: CompactString::default(),
+            jev_downgrade_pool_id: None,
+            api_key_scope: ApiKeyScope::default(),
+            model: CompactString::default(),
+            model_family: ModelFamily::default(),
+            protocol: CompactString::default(),
+            machine_id: None,
+            session_id: CompactString::default(),
+            legacy_session_id: None,
+            session_id_source: None,
+            parent_session_id: None,
+            is_ephemeral_probe: false,
+            no_queue: false,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes: Vec::new(),
+            transient_tried_nodes: Vec::new(),
+            is_tool_continuation: false,
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: Vec::new(),
+            skip_session_gate: false,
+            session_affinity_first: true,
+            continuing_node_keys: Vec::new(),
+            quota_group: None,
+            is_large_cold: false,
+            estimated_uncached_tokens: None,
+            is_fable_model: false,
+            model_group: None,
+            bypass_model_group_quota: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

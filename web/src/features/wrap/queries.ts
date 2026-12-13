@@ -175,7 +175,7 @@ export function updateCragTargets(targets: KernelTarget[]) {
   return runKernelJob('/api/panel/kernels/crag-update', targets)
 }
 
-/** Abandons one VM's in-flight install and frees the kernel cache for other VMs. */
+/** Abandons one VM's in-flight install. */
 export function cancelKernelInstall(id: string) {
   return api<{ id: string; kernel: string; phase: string }>(
     '/api/panel/kernels/install/cancel',

@@ -262,7 +262,12 @@ import { createImportCommit } from './lib/oauth/import-commit.mjs'
 import { createHandleProtocol } from './lib/protocol/handle-protocol.mjs'
 import { createHandleAgentSessions } from './lib/protocol/handle-agent-sessions.mjs'
 import { createResponsesWsHandler } from './lib/protocol/responses-ws.mjs'
-import { countTokensEnabled, handleUserCountTokens, handleUserUsage } from './lib/protocol/user-count-tokens.mjs'
+import {
+  COUNT_TOKENS_MODES,
+  countTokensEnabled,
+  handleUserCountTokens,
+  handleUserUsage,
+} from './lib/protocol/user-count-tokens.mjs'
 import { createKeySelfHandler, KEY_SELF_PATHS } from './lib/protocol/key-self.mjs'
 import { createPanelHandler, syncInstalledKernels } from './lib/admin/panel-routes.mjs'
 import { IntegrationTokenStore } from './lib/admin/integration-tokens.mjs'
@@ -2170,7 +2175,10 @@ const geminiSlotPrefs = createGeminiSlotPrefs({
     set: (key, value) => new SettingsRepo().set(key, value),
   },
 })
+const geminiTurnState = getCacheRuntime().stateClient
+if (!geminiTurnState.redisConfig) console.warn('[gemini] No shared Redis configured; turn isolation is process-local')
 const geminiScheduler = createGeminiScheduler({
+  turnStateClient: geminiTurnState.redisConfig ? geminiTurnState : null,
   callHost: callGeminiHost,
   resolveProxy: (proxyId, envOwnerId) => geminiProxyFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
   resolveProxyEgressOptions: (proxyId, envOwnerId) =>
@@ -2828,6 +2836,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && p === '/v1/meta') {
+      const ctOpen = countTokensEnabled(routingConfig)
       return json(res, 200, {
         base_url: cfg.base_url,
         rewrite_default: cfg.rewrite.enabled,
@@ -2838,6 +2847,7 @@ const server = http.createServer(async (req, res) => {
           chat_completions: '/v1/chat/completions',
           responses: '/v1/responses',
           messages: '/v1/messages',
+          ...(ctOpen ? { count_tokens: '/v1/messages/count_tokens' } : {}),
           usage: '/v1/usage',
           me_quota: '/v1/me/quota',
           me_usage: '/v1/me/usage',
@@ -3211,7 +3221,7 @@ const pub = {
   rewrite_default: false,
   vm_id: cfg.vm.id,
   version: '2.1',
-  features: FEATURES,
+  features: [...FEATURES, 'count_tokens'],
   capabilities: GATEWAY_CAPABILITIES,
   limitations: LIMITATIONS,
   endpoints: {
@@ -3219,6 +3229,7 @@ const pub = {
     chat: publicEndpoint('/v1/chat/completions'),
     responses: publicEndpoint('/v1/responses'),
     messages: publicEndpoint('/v1/messages'),
+    count_tokens: publicEndpoint('/v1/messages/count_tokens'),
     usage: publicEndpoint('/v1/usage'),
     me_quota: publicEndpoint('/v1/me/quota'),
     me_usage: publicEndpoint('/v1/me/usage'),
@@ -3485,9 +3496,11 @@ server.listen(cfg.port, cfg.host, () => {
     // A rebind that left a slot's container on its old egress network holds the slot out of the pool
     // until the container follows the bound proxy again; nothing else re-checks that hold.
     if (process.env.KIN_CRS_MOCK !== '1') {
-      const reconcileEgressStaleHolds = () => {
+      const reconcileEgressStaleHolds = async () => {
         try {
-          const lifted = reconcileRebindEgressStaleHolds(cfg.paths.project)
+          const lifted = await reconcileRebindEgressStaleHolds(cfg.paths.project, {
+            isActive: () => !leaderJobsStopped,
+          })
           if (lifted.length) {
             console.warn(
               `[egress-guard] ${lifted.join(', ')} back on the bound egress network; stale-egress hold lifted`,

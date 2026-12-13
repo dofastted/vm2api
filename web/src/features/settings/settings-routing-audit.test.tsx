@@ -97,6 +97,7 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       server.compatibility.cache_breakpoints
     )
     expect(compat.count_tokens).toBe(true)
+    expect(compat.count_tokens_mode).toBe('calibrated')
     expect(compat.preserve_pruned_tool_results).toBe(false)
     expect(compat.tool_result_prune_cache_mib).toBe(32)
   })
@@ -245,7 +246,7 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
         'utf8'
       )
     )
-    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(3)
+    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(4)
     expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(
       shipped.failover.max_accounts_per_request
     )

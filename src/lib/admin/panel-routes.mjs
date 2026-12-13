@@ -311,6 +311,7 @@ import {
   validateTelemetryRoutingPatch,
 } from '../vm/native-telemetry.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
+import { mapPool } from '../core/map-pool.mjs'
 import * as panel from './panel-api.mjs'
 import { GATEWAY_CAPABILITIES } from '../vm/execution-context.mjs'
 import { withVmLock, atomicWriteJson, isValidVmId, invalidateVmSlotReadCache } from '../vm/vm-file.mjs'
@@ -336,6 +337,7 @@ import { cragReleasePin, describeKernelCatalog, geminiReleasePin, pullKernelRele
 import {
   hasKernelInstallSafetyHold,
   installKernelTargets,
+  kernelInstallConcurrency,
   cancelKernelInstall,
   cancelAllKernelInstalls,
   listActiveKernelInstalls,
@@ -380,7 +382,7 @@ import {
 } from '../vm/vm-package.mjs'
 import { createSlotInventoryRunner, handleSlotInventoryRoute } from './slot-inventory-runner.mjs'
 import { resolveMigratedVmName } from '../vm/slot-code.mjs'
-import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
+import { deriveCredentialKey, deriveLiveLifecycleHealth } from '../stats/credential-lifecycle-tracker.mjs'
 import { slotMigrationBusy, slotMigrationJob, startSlotMigration } from '../cluster/slot-migration.mjs'
 import { isNativeNodeVm, preflightNode, vmNodeId } from '../cluster/placement.mjs'
 import { stageFreshClaudeKernels } from '../cluster/remote-slot-files.mjs'
@@ -1067,15 +1069,15 @@ async function runKernelSync({
     ? inspectKernelChanges(project, localVms, { routing: routingConfig })
     : syncWrapSample(project, localVms, { routing: routingConfig })
   if (!checkOnly) {
-    for (const item of local.items || []) {
-      if (!item.ok || item.kernel_changed !== true) continue
+    const restartItem = async (item) => {
+      if (!item.ok || item.kernel_changed !== true) return
       const vm = getVm(project, item.id)
       if (!vm || vm.status !== 'running') {
         if (vm && item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
         item.kernel = { ok: true, skipped: true, reason: 'vm_stopped' }
-        continue
+        return
       }
-      if (resolveInferenceEngine(vm, routingConfig) !== 'rust') continue
+      if (resolveInferenceEngine(vm, routingConfig) !== 'rust') return
       writeKernelConfig(project, vm, { routing: routingConfig, timezone: vm.timezone })
       const exec = slotExec(project, vm)
       // A callback may return a plain result instead of a promise; neither may abort the loop.
@@ -1095,6 +1097,16 @@ async function runKernelSync({
         if (item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
       }
     }
+    let restartFailure
+    await mapPool(local.items || [], kernelInstallConcurrency(), async (item) => {
+      if (restartFailure) return
+      try {
+        await restartItem(item)
+      } catch (error) {
+        restartFailure ??= { error }
+      }
+    })
+    if (restartFailure) throw restartFailure.error
   }
   const traits = body.mode === 'traits' && !checkOnly
   if (traits) {
@@ -5221,24 +5233,86 @@ export function createPanelHandler(ctx) {
           limit,
           offset,
         }
+        const enrichLifecycles = async (rawItems) => {
+          if (!Array.isArray(rawItems) || !rawItems.length) return []
+          let vmsById = new Map()
+          try {
+            const list = listVms(cfg.paths.project)
+            if (Array.isArray(list)) {
+              vmsById = new Map(list.filter((v) => v?.id).map((v) => [v.id, v]))
+            }
+          } catch {}
+          let geminiById = new Map()
+          try {
+            const envs =
+              typeof ctx.geminiScheduler?.listEnvironments === 'function' ? ctx.geminiScheduler.listEnvironments() : []
+            if (Array.isArray(envs)) {
+              geminiById = new Map(envs.filter((e) => e?.id).map((e) => [e.id, e]))
+            }
+          } catch {}
+          const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime || null
+          let liveNodesByKey = new Map()
+          try {
+            const liveSnap =
+              typeof rt?.fetchLiveSnapshot === 'function'
+                ? await rt.fetchLiveSnapshot().catch(() => null)
+                : typeof rt?.liveSnapshot === 'function'
+                  ? await rt.liveSnapshot().catch(() => null)
+                  : null
+            if (Array.isArray(liveSnap?.nodes)) {
+              liveNodesByKey = new Map(liveSnap.nodes.filter((n) => n?.node_key).map((n) => [n.node_key, n]))
+            }
+          } catch {}
+          return rawItems.map((item) => {
+            if (!item || typeof item !== 'object') return item
+            if (item.status !== 'active') return item
+            const slotId = String(item.slot_id || '').trim()
+            const isGemini = item.provider === 'gemini' || slotId.startsWith('gemini:')
+            const envId = isGemini && slotId.startsWith('gemini:') ? slotId.slice('gemini:'.length) : slotId
+            if (isGemini) {
+              const env = geminiById.get(envId) || null
+              const pref = ctx.geminiSlotPrefs?.resolved?.(envId) || null
+              const liveNode =
+                liveNodesByKey.get(formatNodeKey('gemini_env', envId)) ||
+                rt?.liveNodeState?.(formatNodeKey('gemini_env', envId)) ||
+                null
+              return {
+                ...item,
+                ...deriveLiveLifecycleHealth({ item, env, pref, liveNode }),
+              }
+            }
+            const vm = vmsById.get(slotId) || null
+            const nodeType = (vm && isCodexVm(vm)) || (!vm && item.provider === 'openai') ? 'codex_vm' : 'claude_vm'
+            const liveNode =
+              liveNodesByKey.get(formatNodeKey(nodeType, slotId)) ||
+              rt?.liveNodeState?.(formatNodeKey(nodeType, slotId)) ||
+              null
+            return {
+              ...item,
+              ...deriveLiveLifecycleHealth({ item, vm, liveNode }),
+            }
+          })
+        }
         if (includeSummary && typeof lifecycleTracker.queryLifecyclesWithSummaryAsync === 'function') {
           const resList = await lifecycleTracker.queryLifecyclesWithSummaryAsync(filters)
+          const enrichedItems = await enrichLifecycles(resList?.items || [])
           return json(
             res,
             200,
             panel.ok({
-              lifecycles: resList?.items || [],
+              lifecycles: enrichedItems,
               total: Number(resList?.total || 0),
               summary: resList?.summary || createEmptyLifecycleSummary(),
             }),
           )
         }
         const resList = await lifecycleTracker.listLifecyclesAsync(filters)
+        const enrichedItems = await enrichLifecycles(resList?.items || [])
         return json(
           res,
           200,
           panel.ok({
-            lifecycles: resList?.items || [],
+            lifecycles: enrichedItems,
             total: Number(resList?.total || 0),
             ...(includeSummary ? { summary: createEmptyLifecycleSummary() } : {}),
           }),
@@ -7151,9 +7225,49 @@ export function createPanelHandler(ctx) {
           timeoutMs: body.timeout_ms || body.timeoutMs,
           baseUrl: resolveSelfLoopbackBaseUrl(cfg),
           apiKey: cfg.api_key,
+          catalogClientVersion: ctx.routingConfig.codex?.catalog_client_version,
           accountQuota,
           nodePenalty: ctx.poolScheduler?.nodePenalties?.()?.get(id) || null,
         })
+        if (result?.ok) {
+          const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+          const hasUnrest = typeof rt?.unrestNode === 'function'
+          const vm = getVm(cfg.paths.project, id)
+          if (vm) {
+            try {
+              panel.clearVmCooldown({
+                cfg,
+                accountQuota,
+                poolScheduler: ctx.poolScheduler,
+                schedulerRuntime: ctx.schedulerRuntime,
+                id,
+                clearBan: true,
+                skipRuntimeUnrest: hasUnrest,
+              })
+            } catch {}
+            const nodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm.id)
+            if (hasUnrest) {
+              await rt.unrestNode(nodeKey, { clearBan: true }).catch(() => {})
+            }
+            await rt
+              ?.observeCredentialHealth?.({
+                node_key: nodeKey,
+                source: 'test_chat',
+                http_status: 200,
+              })
+              .catch(() => {})
+            try {
+              lifecycleTracker?.onCredentialStateChange?.({
+                slotId: id,
+                provider: isCodexVm(vm) ? 'openai' : 'anthropic',
+                isHealthy: true,
+                state: 'active',
+                reason: 'test_chat_recovered',
+                actor: 'system',
+              })
+            } catch {}
+          }
+        }
         return json(res, 200, panel.ok(result))
       }
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/count-tokens$/.test(p)) {

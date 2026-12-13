@@ -4108,6 +4108,80 @@ test('K2 & P1 tool call ID pairing: id-less/mismatched FIFO binding, legacy func
   )
 })
 
+test('Antigravity rejects partial, duplicate, or unknown results for an explicit tool batch', () => {
+  const makeBody = (results) => ({
+    model: 'gemini-3-pro',
+    messages: [
+      { role: 'user', content: 'read three files' },
+      {
+        role: 'assistant',
+        content: ['a', 'b', 'c'].map((id) => ({
+          type: 'tool_use',
+          id: `toolu_${id}`,
+          name: 'read_probe',
+          input: { path: `${id}.txt` },
+        })),
+      },
+      {
+        role: 'user',
+        content: results.map(([id, content]) => ({
+          type: 'tool_result',
+          tool_use_id: id,
+          content,
+        })),
+      },
+    ],
+  })
+  const complete = makeBody([
+    ['toolu_c', 'result-c'],
+    ['toolu_a', 'result-a'],
+    ['toolu_b', 'result-b'],
+  ])
+  const completeIr = parseInboundToGemini('anthropic', complete)
+  const duplicateCalls = makeBody([
+    ['toolu_a', 'result-a'],
+    ['toolu_b', 'result-b'],
+  ])
+  duplicateCalls.messages[1].content[2].id = 'toolu_b'
+  assert.throws(
+    () => validateAntigravityTargetAdmission('anthropic', duplicateCalls),
+    (error) => error?.status === 400 && error?.details?.reason === 'unmatched_tool_result',
+  )
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('anthropic', complete, { ir: completeIr }))
+  const wire = buildGeminiRequest(completeIr, { target: 'antigravity' })
+  assert.deepEqual(
+    wire.contents.at(-1).parts.map(({ functionResponse }) => [functionResponse.id, functionResponse.response.result]),
+    [
+      ['toolu_c', 'result-c'],
+      ['toolu_a', 'result-a'],
+      ['toolu_b', 'result-b'],
+    ],
+  )
+  for (const results of [
+    [
+      ['toolu_a', 'result-a'],
+      ['toolu_c', 'result-c'],
+    ],
+    [
+      ['toolu_a', 'result-a'],
+      ['toolu_a', 'duplicate'],
+      ['toolu_b', 'result-b'],
+    ],
+    [
+      ['toolu_a', 'result-a'],
+      ['toolu_b', 'result-b'],
+      ['unknown', 'wrong'],
+    ],
+  ]) {
+    const body = makeBody(results)
+    const ir = parseInboundToGemini('anthropic', body)
+    assert.throws(
+      () => validateAntigravityTargetAdmission('anthropic', body, { ir }),
+      (error) => error?.status === 400 && error?.details?.reason === 'unmatched_tool_result',
+    )
+  }
+})
+
 test('K1 & K3 control-char stripping, surgical CLI slash escaping, media-only fallback, and strict multi-turn prefix byte stability', () => {
   // 1. Control chars: C0, DEL, Unicode C1, and ANSI OSC/CSI/DCS stripped cleanly
   const noisy = 'A\x00\x07\x08\x0b\x0c\x1f\x7f\u0085\u009b31m\x1b]0;title\x07\x1bP1$r\x1b\\B\n\tC'
@@ -4365,6 +4439,22 @@ test('parseInboundToGemini normalizes ultra reasoning effort to xhigh across inb
   })
   assert.equal(parenIr.model, 'gemini-4-neon')
   assert.equal(parenIr.thinking?.effort, 'xhigh')
+})
+
+test('#3820: Antigravity admits multi-megabyte inline images and rejects malformed base64', () => {
+  const admit = (data) =>
+    validateAntigravityTargetAdmission('gemini', {
+      model: 'gemini-4-neon',
+      contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data } }] }],
+    })
+  const large = 'AAAA'.repeat(1_126_960)
+  assert.doesNotThrow(() => admit(large))
+  for (const invalid of [`${large}===`, 'A=AA', 'AB=', 'abcde', '+-/_', 'abcd!xyz']) {
+    assert.throws(
+      () => admit(invalid),
+      (err) => err.status === 400 && err.code === 'gemini_invalid_request' && err.details?.reason === 'invalid_media',
+    )
+  }
 })
 
 test('IMG-3 & IMG-5: MIME aliasing, uppercase DATA URLs, URL-safe/unpadded base64, assistant turn admission, and single-object Anthropic tool_result media', async () => {
@@ -4725,4 +4815,155 @@ test('a nameless history functionCall is repaired from a padded id, and malforme
       JSON.stringify(contents),
     )
   }
+})
+
+test('Google Gemini missing or invalid thinking params fall back to semantic auto across all 4 inbound protocols while preserving disable and clamping', () => {
+  // 1. Missing thinking params across all 4 protocols default to semantic auto even when buildThinkingConfig omits defaultEffort
+  const bareCases = [
+    [
+      'gemini',
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      { routeModel: 'gemini-4-neon', routeStream: false },
+    ],
+    ['openai-chat', { model: 'gemini-3-pro', messages: [{ role: 'user', content: 'hi' }] }, {}],
+    ['openai-responses', { model: 'gemini-4-carbon', input: 'hi' }, {}],
+    ['anthropic', { model: 'gemini-3.8-flash', max_tokens: 128, messages: [{ role: 'user', content: 'hi' }] }, {}],
+  ]
+  for (const [proto, body, opts] of bareCases) {
+    const ir = parseInboundToGemini(proto, body, opts)
+    assert.deepEqual(
+      buildThinkingConfig(ir, ir.model),
+      { includeThoughts: true, thinkingLevel: 'medium' },
+      `[${proto}] bare Google model should default to semantic auto (medium)`,
+    )
+  }
+
+  // 2. Invalid thinking params across all 4 protocols + invalid parenthesized model effort fallback to semantic auto (never 400 or drop)
+  const invalidCases = [
+    [
+      'gemini-invalid-level',
+      'gemini',
+      {
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+        generationConfig: { thinkingConfig: { thinkingLevel: 'turbo' } },
+      },
+      { routeModel: 'gemini-4-neon', routeStream: false },
+    ],
+    [
+      'gemini-non-object-tc',
+      'gemini',
+      {
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+        generation_config: { thinking_config: 'not-an-object' },
+      },
+      { routeModel: 'gemini-3-pro', routeStream: false },
+    ],
+    [
+      'gemini-invalid-budget',
+      'gemini',
+      {
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+        generationConfig: { thinkingConfig: { thinkingBudget: -99 } },
+      },
+      { routeModel: 'gemini-3-pro', routeStream: false },
+    ],
+    [
+      'gemini-empty-tc',
+      'gemini',
+      {
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+        generationConfig: { thinkingConfig: {} },
+      },
+      { routeModel: 'gemini-4-neon', routeStream: false },
+    ],
+    [
+      'openai-chat-invalid-effort-and-paren',
+      'openai-chat',
+      { model: 'gemini-4-neon(bogus)', reasoning_effort: 'turbo', messages: [{ role: 'user', content: 'hi' }] },
+      {},
+    ],
+    [
+      'openai-chat-non-string-effort',
+      'openai-chat',
+      { model: 'gemini-3-pro', reasoning_effort: 123, messages: [{ role: 'user', content: 'hi' }] },
+      {},
+    ],
+    [
+      'openai-chat-invalid-thinking-type',
+      'openai-chat',
+      { model: 'gemini-3-pro', thinking: { type: 'unknown_mode' }, messages: [{ role: 'user', content: 'hi' }] },
+      {},
+    ],
+    [
+      'openai-responses-invalid-effort',
+      'openai-responses',
+      { model: 'gemini-4-carbon', reasoning: { effort: 'not_a_tier' }, input: 'hi' },
+      {},
+    ],
+    [
+      'anthropic-invalid-effort-and-thinking',
+      'anthropic',
+      {
+        model: 'gemini-4-argon',
+        max_tokens: 128,
+        thinking: { type: 'bogus' },
+        output_config: { effort: 'bogus' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+      {},
+    ],
+  ]
+  for (const [label, proto, body, opts] of invalidCases) {
+    const ir = parseInboundToGemini(proto, body, opts)
+    assert.equal(ir.model.includes('('), false, `[${label}] invalid paren must be stripped from model`)
+    const out = buildGeminiRequest(ir, { target: 'gemini' })
+    assert.deepEqual(
+      out.generationConfig?.thinkingConfig,
+      { includeThoughts: true, thinkingLevel: 'medium' },
+      `[${label}] invalid thinking param must fall back to semantic auto (medium)`,
+    )
+    assert.equal(
+      out.generationConfig?.thinking_config,
+      undefined,
+      `[${label}] snake_case thinking_config must not leak`,
+    )
+  }
+
+  // Gemini 2.5 invalid thinking param falls back to 8192 (medium budget)
+  const invalid25 = parseInboundToGemini(
+    'gemini',
+    {
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      generationConfig: { thinkingConfig: { thinkingBudget: 'bad' } },
+    },
+    { routeModel: 'gemini-2.5-pro(invalid)', routeStream: false },
+  )
+  assert.equal(invalid25.model, 'gemini-2.5-pro')
+  assert.deepEqual(buildGeminiRequest(invalid25, { target: 'gemini' }).generationConfig?.thinkingConfig, {
+    includeThoughts: true,
+    thinkingBudget: 8192,
+  })
+
+  // 3. Explicit disable and valid out-of-range clamping remain intact
+  const offIr = parseInboundToGemini(
+    'gemini',
+    {
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      generationConfig: { thinkingConfig: { thinkingLevel: 'off' } },
+    },
+    { routeModel: 'gemini-4-neon', routeStream: false },
+  )
+  assert.deepEqual(buildThinkingConfig(offIr, 'gemini-4-neon'), {
+    thinkingLevel: 'low',
+    includeThoughts: false,
+  })
+  const clampedIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-4-carbon',
+    reasoning_effort: 'xhigh',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.deepEqual(buildThinkingConfig(clampedIr, 'gemini-4-carbon'), {
+    includeThoughts: true,
+    thinkingLevel: 'high',
+  })
 })

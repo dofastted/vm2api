@@ -336,21 +336,31 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         )()
         fake_egress = type("FakeEgress", (), {"poll": staticmethod(lambda: None)})()
 
-        login = self.mod.Login.__new__(self.mod.Login)
-        login.host = fake_host
-        login.attempt = "a" * 32
-        login.terminal = master
-        login.egress = fake_egress
-        login.egress_relay = None
-        login.pid = 999999
-        login._exit_status = None
-        login.buffer = b""
-        login.state = None
-        login.sent = False
-        return login, slave
+        terminal = self.mod.Terminal.__new__(self.mod.Terminal)
+        terminal.host = fake_host
+        terminal.attempt = "a" * 32
+        terminal.session_id = "b" * 32
+        terminal.size = (80, 24)
+        terminal.login = True
+        terminal.use_terminal_exec = True
+        terminal.login_committed = False
+        terminal._token_seen_at = None
+        terminal._oauth_menu_selected = False
+        terminal._plain_tail = ""
+        terminal._eof = False
+        terminal.display = self.mod.Display()
+        terminal.input = bytearray()
+        terminal.output = bytearray()
+        terminal.credentials = ()
+        terminal.terminal = master
+        terminal.egress = fake_egress
+        terminal.egress_relay = None
+        terminal.pid = 999999
+        terminal._exit_status = None
+        return terminal, slave
 
     def test_login_challenge_early_exit_confirms_sandbox_and_redacts_pty_buffer(self):
-        login, slave = self._make_login_with_pty(
+        terminal, slave = self._make_login_with_pty(
             sandbox_issue="gemini_sandbox_apparmor_restricted"
         )
         secret_pty = (
@@ -358,10 +368,10 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
             b"bwrap: setting up uid map: Permission denied\n"
         )
         os.write(slave, secret_pty)
-        login._exit_status = {"exit_code": 1}
+        terminal._exit_status = {"exit_code": 1}
 
         with self.assertRaises(self.mod.Failure) as ctx:
-            login.challenge()
+            terminal.await_start()
         err = ctx.exception
         self.assertEqual(err.code, "gemini_sandbox_apparmor_restricted")
         self.assertEqual(err.stage, "sandbox_denied")
@@ -371,12 +381,12 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         self.assertNotIn("Permission denied", repr(err.__dict__))
 
     def test_login_challenge_early_exit_without_sandbox_issue_reports_cli_early_exit(self):
-        login, slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal, slave = self._make_login_with_pty(sandbox_issue=None)
         os.write(slave, b"SECRET_OAUTH_TOKEN_XYZ\n")
-        login._exit_status = {"exit_code": 2}
+        terminal._exit_status = {"exit_code": 2}
 
         with self.assertRaises(self.mod.Failure) as ctx:
-            login.challenge()
+            terminal.await_start()
         err = ctx.exception
         self.assertIsNone(err.code)
         self.assertEqual(err.stage, "cli_early_exit")
@@ -384,7 +394,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         self.assertNotIn("SECRET_OAUTH_TOKEN_XYZ", repr(err.__dict__))
 
     def test_login_challenge_alive_at_8s_reports_genuine_timeout(self):
-        login, _slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal, _slave = self._make_login_with_pty(sandbox_issue=None)
         clock = [0.0]
 
         def advance_select(*_args):
@@ -392,13 +402,13 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
             return ([], [], [])
 
         with (
-            patch.object(login, "alive", return_value=True),
-            patch.object(login, "poll_exit_status", return_value=None),
+            patch.object(terminal, "alive", return_value=True),
+            patch.object(terminal, "poll_exit_status", return_value=None),
             patch.object(self.mod.select, "select", side_effect=advance_select),
             patch.object(self.mod.time, "monotonic", side_effect=lambda: clock[0]),
         ):
             with self.assertRaises(self.mod.Failure) as ctx:
-                login.challenge()
+                terminal.await_start()
         err = ctx.exception
         self.assertEqual(err.stage, "challenge_wait")
         self.assertEqual(err.reason, "timeout")
@@ -409,7 +419,6 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
             host = self.mod.Host.__new__(self.mod.Host)
             host.directory = root
             host.state_file = root / "environments.json"
-            host.pending = {}
             host.terminals = {}
             host.runs = {}
             host.active_infers = {}
@@ -421,7 +430,6 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
             host._sandbox_probe_cache = None
             env_id = "gemini-" + "1" * 24
             proxy_url = "socks5h://user:SUPER_SECRET_PASS@192.0.2.25:1080"
-            proxy_sha = hashlib.sha256(proxy_url.encode()).hexdigest()
             host.environments = {
                 env_id: {
                     "id": env_id,
@@ -433,11 +441,8 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
                 }
             }
 
-            class FakeLogin:
-                def __init__(inner_self, *_args):
-                    inner_self.buffer = b"PTY_SECRET_URL_STATE_999"
-
-                def challenge(inner_self):
+            class FakeTerminal:
+                def __init__(inner_self, *_args, **_kwargs):
                     raise self.mod.Failure(
                         503,
                         "gemini_sandbox_apparmor_restricted",
@@ -445,24 +450,24 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
                         reason="exit_code=1",
                     )
 
-                def close(inner_self):
-                    pass
-
             captured = io.StringIO()
             with (
                 patch.object(host, "ensure_oauth_runtime"),
                 patch.object(host, "save"),
-                patch.object(self.mod, "Login", FakeLogin),
+                patch.object(self.mod, "Terminal", FakeTerminal),
                 patch.object(self.mod.sys, "stderr", captured),
             ):
                 with self.assertRaises(self.mod.Failure) as ctx:
                     host._request(
-                        "authorize",
+                        "terminal-start",
                         {
                             "id": env_id,
+                            "session_id": "c" * 32,
+                            "cols": 80,
+                            "rows": 24,
+                            "login": True,
                             "proxy_id": "px-1",
                             "proxy_url": proxy_url,
-                            "proxy_sha256": proxy_sha,
                         },
                     )
             self.assertEqual(ctx.exception.code, "gemini_sandbox_apparmor_restricted")
@@ -474,6 +479,72 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
             )
             self.assertNotIn("PTY_SECRET_URL_STATE_999", stderr_out)
             self.assertNotIn("SUPER_SECRET_PASS", stderr_out)
+
+    def test_login_display_preserves_osc8_and_menu_while_non_login_rejects_and_secrets_block(self):
+        url = "https://accounts.google.com/o/oauth2/auth?client_id=c1&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=s1"
+        payload = (
+            b"> 1. Google OAuth\r\n"
+            + f"\x1b]8;;{url}\x07Sign in with Google\x1b]8;;\x07\r\nEnter authorization code: ".encode()
+        )
+        login_display = self.mod.Display()
+        rendered = login_display.screen(payload, ("ya29.supersecret",), allow_oauth=True)
+        self.assertIn(url.encode("ascii"), rendered)
+        self.assertIn(b"> 1. Google OAuth", rendered)
+        with self.assertRaises(self.mod.Failure) as secret_ctx:
+            login_display.screen(b"leaked ya29.supersecret here", ("ya29.supersecret",), allow_oauth=True)
+        self.assertEqual(secret_ctx.exception.status, 409)
+
+        normal_display = self.mod.Display()
+        with self.assertRaises(self.mod.Failure) as oauth_ctx:
+            normal_display.screen(b"> 1. Google OAuth\r\n", (), {}, allow_oauth=False)
+        self.assertEqual(oauth_ctx.exception.code, self.mod.TERMINAL_OAUTH)
+
+        terminal, _slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+        terminal._maybe_select_oauth_menu(b"\x1b[32m> 1. Google OAuth\x1b[0m\r\n")
+        self.assertEqual(bytes(terminal.input), b"\r")
+        self.assertTrue(terminal._oauth_menu_selected)
+        terminal._maybe_select_oauth_menu(b"> 1. Google OAuth\r\n")
+        self.assertEqual(bytes(terminal.input), b"\r")
+
+    def test_login_terminal_relay_drains_final_pty_output_after_process_exit_before_409(self):
+        master, slave = pty.openpty()
+        tty.setraw(slave)
+        os.set_blocking(master, False)
+        self.addCleanup(lambda: os.close(master))
+        terminal = self.mod.Terminal.__new__(self.mod.Terminal)
+        terminal.host = type("FakeHost", (), {"probe_sandbox": staticmethod(lambda *, force=False: None)})()
+        terminal.attempt = "a" * 32
+        terminal.session_id = "b" * 32
+        terminal.size = (80, 24)
+        terminal.login = True
+        terminal.use_terminal_exec = True
+        terminal.login_committed = False
+        terminal._token_seen_at = None
+        terminal._oauth_menu_selected = False
+        terminal._plain_tail = ""
+        terminal._eof = False
+        terminal.display = self.mod.Display()
+        terminal.input = bytearray()
+        terminal.output = bytearray()
+        terminal.credentials = ()
+        terminal.terminal = master
+        terminal.egress = type("FakeEgress", (), {"poll": staticmethod(lambda: None)})()
+        terminal.egress_relay = None
+        terminal.pid = 999999
+        terminal._exit_status = None
+        terminal.directory = Path(tempfile.mkdtemp(prefix="gemini-relay-eof-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(terminal.directory, ignore_errors=True))
+        terminal.uid = os.getuid()
+        terminal.alive = lambda: False
+
+        os.write(slave, b"Authentication failed: invalid code\r\n")
+        os.close(slave)
+        chunk_b64 = terminal.relay(b"", None)
+        self.assertIn(b"Authentication failed: invalid code", __import__("base64").b64decode(chunk_b64))
+        with self.assertRaises(self.mod.Failure) as ctx:
+            terminal.relay(b"", None)
+        self.assertEqual(ctx.exception.status, 409)
 
     def test_sandbox_ca_cert_mounts_cover_multi_distro_public_trust_only(self):
         mounts = self.mod._sandbox_ca_cert_mounts()
@@ -605,6 +676,27 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
                 shard_argv[shard_ca_start : shard_ca_start + len(expected_ca)],
                 expected_ca,
             )
+
+    def test_control_handler_rejects_retired_authorize_and_complete_with_404(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        for path in ("/authorize", "/complete"):
+            handler = self.mod.ControlHandler.__new__(self.mod.ControlHandler)
+            handler.path = path
+            handler.headers = {"Content-Length": "16"}
+            handler.rfile = io.BytesIO(b'{"id":"env-001"}')
+            handler.wfile = io.BytesIO()
+            handler._headers_sent = False
+            sent_status = []
+            handler.send_response = lambda code: sent_status.append(code)
+            handler.send_header = lambda *_a: None
+            handler.end_headers = lambda: None
+            host_mock = Mock()
+            handler.server = SimpleNamespace(host=host_mock)
+            handler.do_POST()
+            self.assertEqual(sent_status, [404], path)
+            host_mock.request.assert_not_called()
 
 
 if __name__ == "__main__":

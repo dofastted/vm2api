@@ -42,6 +42,20 @@ export type ToolResultPruneCacheMib =
 export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
 
 /**
+ * `routing.compatibility.count_tokens_mode`。
+ * - `calibrated`（默认）：转发上游计数并自动校算扣减网关注入的 system / 工具改写开销；不支持时回退本地估算。
+ * - `local`：纯本地 CJK 感知与结构化估算，不发起上游请求。
+ * - `passthrough`：上游原值透传（遵循预设遮罩规则），不支持时回退本地估算。
+ */
+export const COUNT_TOKENS_MODES = [
+  'calibrated',
+  'local',
+  'passthrough',
+] as const
+export type CountTokensMode = (typeof COUNT_TOKENS_MODES)[number]
+export const DEFAULT_COUNT_TOKENS_MODE: CountTokensMode = 'calibrated'
+
+/**
  * persona / overlay 模板的一个 system 块。
  * `id` / `note` / `drop_if_empty` / `hide` 是 meta，渲染时被剥离；
  * 只有 `type` / `text` / `cache_control` 会到达 Anthropic。
@@ -151,6 +165,7 @@ export type SessionBlockCopyScenarioId =
   | 'third_party_client'
   | 'flagged_session'
   | 'api_error_refusal'
+  | 'reasoning_extraction'
   | 'unable_to_respond'
   | 'upstream_400'
   | 'gemini_upstream_unsupported'
@@ -173,6 +188,7 @@ export type SessionBlockCopyScenario = {
 
 export type RiskAuditPolicy = {
   ban_steps: number[]
+  session_block_minutes?: number
   blocked_tools: { name: string; message: string }[]
   block_system_prompt_rewrite: boolean
   upstream_policy_phrases: string[]
@@ -206,7 +222,7 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
-  /** Google/Gemini 上游 429 止损与 10 分钟会话封禁，默认 false（不拦截）。 */
+  /** Google/Gemini 上游 429 止损与临时会话封禁，默认 false（不拦截）。 */
   gemini_429_block_enabled?: boolean
   session_block_copy_presets?: SessionBlockCopyPreset[]
   session_block_copy_scenarios?: SessionBlockCopyScenario[]

@@ -26,8 +26,9 @@ import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
 import { FieldLine, Group, ToggleItem, ToggleList } from './blocks'
 import { jevKeyStatusTone } from './model'
-import { jevInterceptQueryOptions } from './queries'
+import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
+import { formatDurationMinutes } from './upstream-400'
 
 const KEY_MAX = 999
 const EXAMPLES = [
@@ -212,6 +213,7 @@ export function ModelSettings({
 }) {
   const qc = useQueryClient()
   const q = useQuery(jevInterceptQueryOptions())
+  const guards = useQuery(refusalGuardsQueryOptions())
   // 只同步本块字段：别的块保存会改写同一份缓存，本块有未保存改动时保留草稿。
   const [draftState, setDraft] = useServerDraft(q.data, asDraft, ownedDiffers)
   const draft = draftState ?? q.data ?? null
@@ -564,6 +566,9 @@ export function ModelSettings({
   const modelPlaceholder = isTypeSafe(forms[0]?.base_url || '')
     ? 'jev-latest'
     : '留空则由上游路由'
+  const sessionBlockLabel = formatDurationMinutes(
+    guards.data?.risk_audit?.session_block_minutes
+  )
 
   return (
     <div className='space-y-8 p-4'>
@@ -574,7 +579,7 @@ export function ModelSettings({
         <ToggleList>
           <ToggleItem
             label='决策模型'
-            desc='内置 4 题（含蒸馏），支持自定义至 24 题。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 10 分钟。'
+            desc={`内置 4 题（含蒸馏），支持自定义至 24 题。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 ${sessionBlockLabel}。`}
           >
             <Switch
               checked={draft.enabled}

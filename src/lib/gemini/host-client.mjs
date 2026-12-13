@@ -166,11 +166,7 @@ export function callGeminiHostOp(operation, payload = {}, options = {}) {
                   })
                 }
                 if (response.statusCode === 503 && stage) {
-                  throw hostError(
-                    op === 'authorize' ? 'gemini_authorization_unavailable' : 'gemini_egress_setup_failed',
-                    503,
-                    { stage },
-                  )
+                  throw hostError('gemini_egress_setup_failed', 503, { stage })
                 }
                 if (response.statusCode === 401) throw hostError('gemini_oauth_required', 401)
                 if (response.statusCode === 403) throw hostError('gemini_account_ineligible', 403)
