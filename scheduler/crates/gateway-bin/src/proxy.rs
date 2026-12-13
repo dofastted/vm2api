@@ -1,6 +1,7 @@
 use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig};
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::{GatewayRole, HandoverCoordinator, InflightGuard};
+use crate::route_manifest::RouteOwnership;
 use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
 use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator, parse_spec_reload_request_body};
 use axum::body::Body;
@@ -13,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use bytes::Bytes;
 use compact_str::CompactString;
-use futures_util::stream;
+use futures_util::{SinkExt, stream};
 use gateway_ir::{CanonicalStreamError, WireProtocol};
 use gateway_proto::wire::InboundParser;
 use gateway_proto::wire::error_localize::write_error_as;
@@ -258,6 +259,8 @@ pub struct GatewayHttpState {
     pub max_body_bytes: usize,
     pub restoring: Arc<AtomicBool>,
     pub runtime_meta: Arc<GatewayRuntimeMeta>,
+    /// Route ownership manifest: classifies every request forwarded to Node (observe only).
+    pub route_ownership: Arc<RouteOwnership>,
 }
 
 impl GatewayHttpState {
@@ -290,7 +293,13 @@ impl GatewayHttpState {
             max_body_bytes: crate::config::DEFAULT_MAX_BODY_CEILING_BYTES,
             restoring: Arc::new(AtomicBool::new(restoring_env)),
             runtime_meta: Arc::new(GatewayRuntimeMeta::default()),
+            route_ownership: Arc::new(RouteOwnership::embedded_default()),
         }
+    }
+
+    pub fn with_route_ownership(mut self, route_ownership: Arc<RouteOwnership>) -> Self {
+        self.route_ownership = route_ownership;
+        self
     }
 
     pub fn with_internal_token(mut self, internal_token: impl Into<String>) -> Self {
@@ -364,6 +373,12 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     // 1b. Internal operational stats endpoint (token-protected, available in all roles)
     if method == Method::GET && path == "/internal/v1/gateway/stats" {
         return handle_internal_gateway_stats(&state, req.headers());
+    }
+
+    // 1b'. Internal route-ownership counters (token-protected): what was forwarded to Node and
+    //      whether the route manifest knows it.
+    if method == Method::GET && path == "/internal/v1/gateway/routes" {
+        return handle_internal_gateway_routes(&state, req.headers());
     }
 
     // 1c. Internal protocol spec hot-reload endpoint (token-protected, available in all roles)
@@ -720,6 +735,22 @@ fn handle_internal_gateway_stats(state: &GatewayHttpState, headers: &http::Heade
         )
             .into_response(),
     }
+}
+
+fn handle_internal_gateway_routes(state: &GatewayHttpState, headers: &http::HeaderMap) -> Response {
+    if !is_internal_token_authorized(state, headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": {
+                    "code": "unauthorized",
+                    "message": "missing or invalid x-kin-internal-token",
+                }
+            })),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(state.route_ownership.snapshot())).into_response()
 }
 
 async fn handle_internal_spec_reload(state: &GatewayHttpState, req: Request) -> Response {
@@ -3817,7 +3848,13 @@ async fn run_responses_ws_session(
                 continue;
             }
             WsMessage::Pong(_) => continue,
-            WsMessage::Close(_) => break,
+            WsMessage::Close(_) => {
+                // Tungstenite queued the reply while reading Close. Dropping the
+                // socket here without driving the sink makes peers observe 1006.
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), socket.flush()).await;
+                break;
+            }
         };
 
         if frame_bytes.iter().all(u8::is_ascii_whitespace) {
@@ -4170,6 +4207,9 @@ pub(crate) async fn proxy_http_streaming(
     mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    state
+        .route_ownership
+        .observe_forward(req.method().as_str(), req.uri().path());
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -4228,6 +4268,9 @@ async fn proxy_websocket_upgrade(
     mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    state
+        .route_ownership
+        .observe_forward("WS", req.uri().path());
     let path_and_query = req
         .uri()
         .path_and_query()

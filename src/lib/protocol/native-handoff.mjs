@@ -16,6 +16,7 @@ const STOPS = new Set([
   'pause_turn',
   'refusal',
   'model_context_window_exceeded',
+  'compaction',
 ])
 const PUBLIC_EVENTS = new Set([
   'message_start',

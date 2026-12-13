@@ -13,6 +13,72 @@ export const TENANT_VISIBLE_VM_CACHE_TTL_MS = 5_000
 
 const activeHubs = []
 
+// One coalescing timer per control plane, including when the list has no live viewers.
+export function createQuotaFeed(invalidate, interval = 1000) {
+  const listeners = new Set()
+  const last = new Map()
+  const pending = new Map()
+  let timer
+  const flush = () => {
+    timer = null
+    const changed = Object.create(null)
+    for (const [id, read] of pending) {
+      let row
+      try {
+        row = read()
+        if (!row) continue
+      } catch {
+        continue
+      }
+      const signature = JSON.stringify(row)
+      if (last.get(id) === signature) continue
+      if (!last.has(id) && last.size >= 10000) last.delete(last.keys().next().value)
+      last.set(id, signature)
+      changed[id] = row
+    }
+    pending.clear()
+    if (!Object.keys(changed).length) return
+    Promise.resolve()
+      .then(invalidate)
+      .catch(() => {})
+    for (const notify of listeners) {
+      try {
+        notify(changed)
+      } catch {
+        // A stale subscriber must not interrupt quota writes or other viewers.
+      }
+    }
+  }
+  return {
+    subscribe(callback) {
+      listeners.add(callback)
+      return () => listeners.delete(callback)
+    },
+    update(id, source) {
+      pending.set(id, () => {
+        const value = source()
+        if (!value) return null
+        const { quota, windows } = value
+        const row = {}
+        for (const key of ['5h', '7d', '7d_oi']) {
+          row['utilization_' + key] = quota['utilization_' + key] ?? null
+          row['reset_' + key] = quota['reset_' + key] ?? null
+        }
+        if (windows)
+          row.windows = windows.map(({ id, used_percent, reset_at, window_minutes, label }) => ({
+            id,
+            used_percent,
+            reset_at,
+            window_minutes,
+            label,
+          }))
+        return row
+      })
+      timer ??= setTimeout(flush, interval).unref()
+    },
+  }
+}
+
 function scopeByVisible(byVm, visible) {
   return visible ? Object.fromEntries(Object.entries(byVm).filter(([id]) => visible.has(id))) : byVm
 }
@@ -59,11 +125,13 @@ export function createPoolSeatStreamHub({
   throttleMs = SEAT_STREAM_THROTTLE_MS,
   pollMs = SEAT_STREAM_POLL_MS,
   pingMs = SEAT_STREAM_PING_MS,
+  quotaFeed = null,
   onEmpty = null,
 } = {}) {
   const subscribers = new Set()
   const visibleVmCache = new Map() // cacheKey -> { ids: Set<string>, expiresAt: number }
   let scheduler = null
+  let unsubscribeQuota
   let seatTimer = null
   let proxyTimer = null
   let pollTimer = null
@@ -209,6 +277,13 @@ export function createPoolSeatStreamHub({
   const start = () => {
     if (active) return
     active = true
+    unsubscribeQuota = quotaFeed?.subscribe((updates) => {
+      const now = Date.now()
+      for (const sub of subscribers) {
+        const quota = scopeByVisible(updates, resolveSubscriberVisible(sub, now))
+        if (Object.keys(quota).length) writeToSubscriber(sub, `event: quota\ndata: ${JSON.stringify(quota)}\n\n`)
+      }
+    })
     bind()
     proxyPool?.on?.('change', onProxyChange)
     if (pollMs > 0) {
@@ -233,6 +308,7 @@ export function createPoolSeatStreamHub({
   const stop = () => {
     if (!active) return
     active = false
+    unsubscribeQuota?.()
     if (seatTimer) {
       clearTimeout(seatTimer)
       seatTimer = null
@@ -327,6 +403,7 @@ export function servePoolSeatStream({
   visibleVmIdsCacheKey = null,
   visibleVmIdsCacheTtlMs = 0,
   hub = null,
+  quotaFeed = null,
   hubKey = null,
   throttleMs = SEAT_STREAM_THROTTLE_MS,
   pollMs = SEAT_STREAM_POLL_MS,
@@ -353,6 +430,7 @@ export function servePoolSeatStream({
         throttleMs,
         pollMs,
         pingMs,
+        quotaFeed,
         onEmpty: () => {
           const idx = activeHubs.indexOf(entry)
           if (idx !== -1) activeHubs.splice(idx, 1)

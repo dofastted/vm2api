@@ -26,6 +26,35 @@ const HEX64 = /^[a-f0-9]{64}$/
 const ORDER_ID_RE = /^[0-9a-zA-Z_-]{1,64}$/
 const VOUCHER_RE = /^CRAGR1\.[A-Za-z0-9_-]{43}$/
 const RENEWAL_PROOF_RE = /^CRAGRP1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
+const EXPIRY_PROBE_BACKOFF_MS = [60_000, 300_000, 900_000, 1_800_000, 3_600_000]
+const RETRYABLE_READ_ACTIONS = new Set(['status', 'orders'])
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504])
+const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 1_500
+const MAX_TRANSIENT_RETRY_DELAY_MS = 5_000
+
+function parseRetryAfterSec(value) {
+  if (typeof value !== 'string') return 0
+  const trimmed = value.trim()
+  if (!trimmed) return 0
+  if (/^\d+$/.test(trimmed)) return Math.min(3600, Number(trimmed))
+  const parsedMs = Date.parse(trimmed)
+  if (!Number.isFinite(parsedMs)) return 0
+  return Math.max(0, Math.min(3600, Math.ceil((parsedMs - Date.now()) / 1000)))
+}
+
+function applyJitter(baseMs, ratio = 0.15) {
+  if (!Number.isFinite(baseMs) || baseMs <= 0 || !ratio) return Math.max(0, Math.round(baseMs || 0))
+  const factor = 1 + (Math.random() * 2 - 1) * ratio
+  return Math.max(0, Math.round(baseMs * factor))
+}
+
+function sleepMs(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
 
 const AUTHORITY_ERRORS = new Map([
   ['redeem_unavailable', 404],
@@ -511,6 +540,9 @@ export function createGeminiCragSubscription({
   fetchImpl = globalThis.fetch,
   origin = null,
   machineIdFile = process.env.KIN_CRAG_HOST_ID_FILE || null,
+  transientRetryDelayMs = DEFAULT_TRANSIENT_RETRY_DELAY_MS,
+  expiryBackoffMs = EXPIRY_PROBE_BACKOFF_MS,
+  expiryJitterRatio = 0.15,
 } = {}) {
   const authorityOrigin = resolveOrigin(origin)
   const publicDir = cragGeminiSubscriptionPublicDirectory(projectRoot, dataDir)
@@ -525,7 +557,21 @@ export function createGeminiCragSubscription({
   const autoBindBackoff = new Map()
   let deferredFlushBackoffUntil = 0
   let lastExpiryRefresh = null
+  let consecutiveProbeFailures = 0
+  let supportsKnownRevision = true
   let busy = false
+
+  function resetExpiryRefreshBackoff() {
+    lastExpiryRefresh = null
+    consecutiveProbeFailures = 0
+  }
+
+  function nextExpiryBackoffMs(attempt, retryAfterSec = 0) {
+    const ladder = Array.isArray(expiryBackoffMs) && expiryBackoffMs.length ? expiryBackoffMs : EXPIRY_PROBE_BACKOFF_MS
+    const idx = Math.min(Math.max(0, attempt), ladder.length - 1)
+    const base = applyJitter(ladder[idx], expiryJitterRatio)
+    return retryAfterSec > 0 ? Math.max(base, retryAfterSec * 1000) : base
+  }
 
   function resolvedPayloadDir() {
     return payloadDir || process.env.KIN_GEMINI_PAYLOAD_DIR || path.join(projectRoot, 'share', 'gemini', 'current')
@@ -683,44 +729,82 @@ export function createGeminiCragSubscription({
     return { hostId, code, claims }
   }
 
-  async function callAuthority(action, hostId, credential, body, { extraHeaders = null } = {}) {
+  async function callAuthority(
+    action,
+    hostId,
+    credential,
+    body,
+    { extraHeaders = null, retryTransient = RETRYABLE_READ_ACTIONS.has(action) } = {},
+  ) {
+    const maxAttempts = retryTransient ? 2 : 1
     let status = 502
     let code = null
     let requestId = null
-    try {
-      const headers = {
-        'content-type': 'application/json',
-        accept: 'application/json',
-        ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
+    let retryAfterSec = 0
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      status = 502
+      code = null
+      requestId = null
+      retryAfterSec = 0
+      let transientFailure = false
+      try {
+        const headers = {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
+        }
+        if (credential) headers.authorization = `Bearer ${credential}`
+        const response = await fetchImpl(`${authorityOrigin}/v1/host-subscriptions/${action}`, {
+          method: 'POST',
+          redirect: 'error',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(10_000),
+          headers,
+          body: JSON.stringify(action === 'migrate' ? body : { host_id: hostId, ...body }),
+        })
+        status = response.status
+        requestId = response.headers.get('x-request-id') || null
+        retryAfterSec = parseRetryAfterSec(response.headers.get('retry-after'))
+        if (RETRYABLE_HTTP_STATUSES.has(status)) {
+          transientFailure = true
+        }
+        const json = await response.json()
+        if (response.ok && json?.ok === true && json.data && typeof json.data === 'object') {
+          return json.data
+        }
+        if (json?.ok === false && typeof json.error?.code === 'string' && AUTHORITY_ERRORS.has(json.error.code)) {
+          code = json.error.code
+        }
+      } catch {
+        // Transport failure
+        transientFailure = !code
       }
-      if (credential) headers.authorization = `Bearer ${credential}`
-      const response = await fetchImpl(`${authorityOrigin}/v1/host-subscriptions/${action}`, {
-        method: 'POST',
-        redirect: 'error',
-        cache: 'no-store',
-        signal: AbortSignal.timeout(10_000),
-        headers,
-        body: JSON.stringify(action === 'migrate' ? body : { host_id: hostId, ...body }),
-      })
-      status = response.status
-      requestId = response.headers.get('x-request-id') || null
-      const json = await response.json()
-      if (response.ok && json?.ok === true && json.data && typeof json.data === 'object') {
-        return json.data
+      if (attempt < maxAttempts && transientFailure && !code) {
+        const delayMs =
+          retryAfterSec > 0
+            ? Math.min(MAX_TRANSIENT_RETRY_DELAY_MS, retryAfterSec * 1000)
+            : applyJitter(transientRetryDelayMs, 0.2)
+        await sleepMs(delayMs)
+        continue
       }
-      if (json?.ok === false && typeof json.error?.code === 'string' && AUTHORITY_ERRORS.has(json.error.code)) {
-        code = json.error.code
-      }
-    } catch {
-      // Transport failure
+      break
     }
-    if (code) throw fail(code, AUTHORITY_ERRORS.get(code) || status, { authorityRequestId: requestId })
-    throw fail('gemini_subscription_authority_unavailable', 502, { authorityRequestId: requestId })
+    const extra = { authorityRequestId: requestId, ...(retryAfterSec > 0 ? { retryAfterSec } : {}) }
+    if (code) throw fail(code, AUTHORITY_ERRORS.get(code) || status, extra)
+    throw fail('gemini_subscription_authority_unavailable', 502, extra)
   }
 
-  async function callAuthorityWithRecovery(action, hostId, credential, body, local, allowRecovery = true) {
+  async function callAuthorityWithRecovery(
+    action,
+    hostId,
+    credential,
+    body,
+    local,
+    allowRecovery = true,
+    callOptions = {},
+  ) {
     try {
-      return await callAuthority(action, hostId, credential, body)
+      return await callAuthority(action, hostId, credential, body, callOptions)
     } catch (error) {
       if (error?.code !== 'auth_forbidden' || !allowRecovery || !credential) throw error
       if (!local) {
@@ -741,7 +825,7 @@ export function createGeminiCragSubscription({
       }
       ensureStorage()
       publishFile(credentialFile, `${replacement}\n`, 0o600)
-      return callAuthority(action, hostId, replacement, body)
+      return callAuthority(action, hostId, replacement, body, callOptions)
     }
   }
 
@@ -755,7 +839,7 @@ export function createGeminiCragSubscription({
     publishFile(hostIdFile, `${nextHostId}\n`, 0o644)
     autoBindBackoff.clear()
     deferredFlushBackoffUntil = 0
-    lastExpiryRefresh = null
+    resetExpiryRefreshBackoff()
     return nextHostId
   }
 
@@ -969,7 +1053,7 @@ export function createGeminiCragSubscription({
     }
   }
 
-  async function syncFromAuthorityLocked(authority) {
+  async function syncFromAuthorityLocked(authority, { allowKnownRevision = false, retryTransient = true } = {}) {
     const hostId = resolveHostId(false)
     let local = null
     try {
@@ -987,7 +1071,7 @@ export function createGeminiCragSubscription({
     // a random local device credential on first sync.
     if (!local && !pendingSync) {
       try {
-        const data = await callAuthority('status', hostId, cred, {})
+        const data = await callAuthority('status', hostId, cred, {}, { retryTransient })
         if (typeof data?.entitlement === 'string' && data.entitlement.trim()) {
           const trimmed = data.entitlement.trim()
           const nextClaims = verifyCragGeminiHostEntitlement(trimmed, hostId, authority.publicKey, {
@@ -996,6 +1080,7 @@ export function createGeminiCragSubscription({
           ensureStorage()
           resolveHostId(true)
           publishFile(entitlementFile, `${trimmed}\n`, 0o644)
+          resetExpiryRefreshBackoff()
           local = { hostId, code: trimmed, claims: nextClaims }
           if (!cred) {
             cred = resolveCredential(hostId, true)
@@ -1042,7 +1127,37 @@ export function createGeminiCragSubscription({
     }
 
     try {
-      const data = await callAuthorityWithRecovery('status', hostId, cred, {}, local)
+      let data
+      const knownRevision =
+        allowKnownRevision && supportsKnownRevision && local && Number.isSafeInteger(local.claims?.revision)
+          ? local.claims.revision
+          : undefined
+      if (knownRevision !== undefined) {
+        try {
+          data = await callAuthorityWithRecovery(
+            'status',
+            hostId,
+            cred,
+            { known_revision: knownRevision },
+            local,
+            true,
+            { retryTransient },
+          )
+        } catch (krError) {
+          if (krError?.code !== 'invalid_request') throw krError
+          supportsKnownRevision = false
+          data = await callAuthorityWithRecovery('status', hostId, cred, {}, local, true, { retryTransient })
+        }
+      } else {
+        data = await callAuthorityWithRecovery('status', hostId, cred, {}, local, true, { retryTransient })
+      }
+      if (data?.unchanged === true && local && data.revision === local.claims.revision) {
+        if (pendingSync) {
+          removeFile(syncMarkerFile)
+          autoBindBackoff.clear()
+        }
+        return { hostId, local, remote: null, clearedOrphan: false, unchanged: true }
+      }
       if (typeof data?.entitlement === 'string' && data.entitlement.trim()) {
         const trimmed = data.entitlement.trim()
         const nextClaims = verifyCragGeminiHostEntitlement(trimmed, hostId, authority.publicKey, {
@@ -1053,6 +1168,7 @@ export function createGeminiCragSubscription({
         }
         if (!local || nextClaims.revision > local.claims.revision || trimmed !== local.code) {
           publishFile(entitlementFile, `${trimmed}\n`, 0o644)
+          resetExpiryRefreshBackoff()
           local = { hostId, code: trimmed, claims: nextClaims }
         }
       }
@@ -1353,28 +1469,56 @@ export function createGeminiCragSubscription({
         return { refreshed: false }
       }
       const nowMs = Date.now()
-      if (!local || local.claims.expires_at * 1000 > nowMs) return { refreshed: false }
-      if (lastExpiryRefresh?.code === local.code && nowMs < lastExpiryRefresh.retryAfter) {
+      if (!local) return { refreshed: false }
+      if (local.claims.expires_at * 1000 > nowMs) {
+        if (lastExpiryRefresh || consecutiveProbeFailures) resetExpiryRefreshBackoff()
         return { refreshed: false }
       }
-      lastExpiryRefresh = { code: local.code, retryAfter: nowMs + AUTO_BIND_BACKOFF_MS }
-      return withLock(async () => {
-        if (fs.existsSync(syncMarkerFile)) return { refreshed: false }
-        const synced = await syncFromAuthorityLocked(authority)
-        const status = formatStatus({
-          hostId: synced.hostId,
-          authority,
-          local: synced.local,
-          remote: synced.remote,
-          credentialRecovery: synced.credentialRecovery ?? null,
-        })
-        if (status.active) {
-          lastExpiryRefresh = null
-          autoBindBackoff.clear()
-          return { refreshed: true, status }
+      let attempt = 0
+      if (lastExpiryRefresh?.code === local.code) {
+        if (nowMs < lastExpiryRefresh.retryAfter) {
+          return { refreshed: false }
         }
-        return { refreshed: false, status }
-      })
+        attempt = lastExpiryRefresh.attempt
+      }
+      lastExpiryRefresh = {
+        code: local.code,
+        attempt: attempt + 1,
+        retryAfter: nowMs + nextExpiryBackoffMs(attempt),
+      }
+      try {
+        return await withLock(async () => {
+          if (fs.existsSync(syncMarkerFile)) return { refreshed: false }
+          const synced = await syncFromAuthorityLocked(authority, {
+            allowKnownRevision: true,
+            retryTransient: false,
+          })
+          const status = formatStatus({
+            hostId: synced.hostId,
+            authority,
+            local: synced.local,
+            remote: synced.remote,
+            credentialRecovery: synced.credentialRecovery ?? null,
+          })
+          if (status.active) {
+            resetExpiryRefreshBackoff()
+            autoBindBackoff.clear()
+            return { refreshed: true, status }
+          }
+          consecutiveProbeFailures = 0
+          return { refreshed: false, status }
+        })
+      } catch (error) {
+        consecutiveProbeFailures += 1
+        // Allow one transient failure with a grace retry at the first step before escalating backoff.
+        const backoffStep = consecutiveProbeFailures === 1 ? 0 : attempt
+        lastExpiryRefresh = {
+          code: local.code,
+          attempt: backoffStep + 1,
+          retryAfter: Date.now() + nextExpiryBackoffMs(backoffStep, error?.retryAfterSec || 0),
+        }
+        throw error
+      }
     },
 
     async status({ sync = false } = {}) {
@@ -1437,6 +1581,7 @@ export function createGeminiCragSubscription({
           }
           publishFile(entitlementFile, `${data.entitlement}\n`, 0o644)
           removeFile(syncMarkerFile)
+          resetExpiryRefreshBackoff()
           autoBindBackoff.clear()
           return formatStatus({ hostId, authority, local: { hostId, code: data.entitlement, claims }, remote: data })
         } catch (error) {
@@ -1559,6 +1704,7 @@ export function createGeminiCragSubscription({
           }
           publishFile(entitlementFile, `${data.entitlement}\n`, 0o644)
           removeFile(syncMarkerFile)
+          resetExpiryRefreshBackoff()
           autoBindBackoff.clear()
           return formatStatus({ hostId, authority, local: { hostId, code: data.entitlement, claims }, remote: data })
         } catch (error) {
@@ -1634,6 +1780,7 @@ export function createGeminiCragSubscription({
           }
           publishFile(entitlementFile, `${trimmedEnt}\n`, 0o644)
           removeFile(syncMarkerFile)
+          resetExpiryRefreshBackoff()
           autoBindBackoff.clear()
           local = { hostId, code: trimmedEnt, claims: nextClaims }
           remote = data.rights
@@ -1679,6 +1826,7 @@ export function createGeminiCragSubscription({
           }
           publishFile(entitlementFile, `${data.entitlement}\n`, 0o644)
           removeFile(syncMarkerFile)
+          resetExpiryRefreshBackoff()
           autoBindBackoff.clear()
           const upgradedLocal = { hostId, code: data.entitlement, claims }
           const flushed = await flushDeferredReleasesLocked(authority, {

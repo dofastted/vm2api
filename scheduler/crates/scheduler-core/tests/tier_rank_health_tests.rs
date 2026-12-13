@@ -388,6 +388,158 @@ async fn health_sub_buckets_order_healthy_before_soft_quota_before_sunk() {
     }
 }
 
+/// #3686: a transport sink is intra-tier and not a 429. It used to stay in
+/// `sub_bucket = 2` until a success or an operator `unrest`, so with one healthy peer that always
+/// had room, the sunk accounts never saw another request. It now lapses after
+/// `TRANSIENT_SINK_RECOVERY_WINDOW_MS`; a 429 sink keeps its existing "until success" semantics.
+#[tokio::test]
+async fn non_429_sink_lapses_after_recovery_window_while_429_sink_stays() {
+    use scheduler_core::ManualClock;
+    use scheduler_core::health::TRANSIENT_SINK_RECOVERY_WINDOW_MS as WINDOW_MS;
+
+    let t0: u64 = 1_790_000_000_000;
+    let clock = Arc::new(ManualClock::new(t0));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let keys = ["a", "transport", "r429"];
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        members: keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                member(
+                    &format!("claude_vm:{k}"),
+                    k,
+                    MemberRole::Active,
+                    i as i32 + 1,
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: keys
+                .iter()
+                .map(|k| node_cfg(&format!("claude_vm:{k}"), k, 8, 100, 4, 4))
+                .collect(),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    fail_pinned(&eng, "transport", 502, ErrorClass::Transport, Some(0)).await;
+    fail_pinned(&eng, "r429", 429, ErrorClass::RateLimit429, Some(1)).await;
+
+    // The status output reports the sink the ranking actually applies.
+    let live_sink = |node: &str| -> u64 {
+        eng.live_snapshot()
+            .nodes
+            .iter()
+            .find(|n| n.node_key == format!("claude_vm:{node}"))
+            .unwrap_or_else(|| panic!("{node} missing from live_snapshot"))
+            .sink_seq
+    };
+    assert!(live_sink("transport") > 0 && live_sink("r429") > 0);
+
+    // Inside the window every failure is still demoted (unchanged behaviour).
+    clock.advance_ms(60_000);
+    assert_eq!(
+        rank_of(&eng, "w1", "transport").await,
+        (2, true),
+        "transport sink holds in window"
+    );
+    assert_eq!(
+        rank_of(&eng, "w3", "r429").await,
+        (2, true),
+        "429 sink holds in window"
+    );
+
+    // One millisecond before the window closes: still sunk.
+    clock.advance_ms(WINDOW_MS - 60_000 - 1);
+    assert_eq!(rank_of(&eng, "e1", "transport").await, (2, true));
+
+    // The window closes: the non-429 sinks lapse, the 429 sink does not.
+    clock.advance_ms(1);
+    // Checked before any new request, so a success cannot be what cleared the raw sink.
+    assert_eq!(
+        live_sink("transport"),
+        0,
+        "status output follows the lapsed sink"
+    );
+    assert!(live_sink("r429") > 0);
+    assert_eq!(
+        rank_of(&eng, "x1", "transport").await,
+        (0, false),
+        "transport sink lapsed"
+    );
+    assert_eq!(rank_of(&eng, "x3", "a").await, (0, false));
+    assert_eq!(
+        rank_of(&eng, "x4", "r429").await,
+        (2, true),
+        "429 sink must not lapse by time"
+    );
+
+    // Far past the window the 429 sink still waits for a success (existing semantics).
+    clock.advance_ms(3_600_000);
+    assert_eq!(rank_of(&eng, "z1", "r429").await, (2, true));
+}
+
+/// Pins a diagnostic request to `claude_vm:<node>` and fails it with the given outcome.
+async fn fail_pinned(
+    eng: &SchedulerEngine,
+    node: &str,
+    status: u16,
+    class: ErrorClass,
+    retry_after: Option<u64>,
+) {
+    let mut r = req(&format!("pin_{node}"), "p1", "m", &format!("s_pin_{node}"));
+    r.is_admin_diagnostic = true;
+    r.pin_node_key = Some(CompactString::from(format!("claude_vm:{node}")));
+    let lease = eng.acquire(r).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(status),
+        error_class: Some(class),
+        error_signature: None,
+        error_message: Some("injected".to_owned()),
+        retry_after_sec: retry_after,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+        ..Default::default()
+    });
+}
+
+/// `(sub_bucket, sunk)` of `claude_vm:<node>` in the ranking of one fresh request.
+async fn rank_of(eng: &SchedulerEngine, tag: &str, node: &str) -> (u8, bool) {
+    let r = eng.acquire(req(tag, "p1", "m", tag)).await.unwrap();
+    let key = format!("claude_vm:{node}");
+    let o = r
+        .explain
+        .order
+        .iter()
+        .find(|o| o.node == key)
+        .unwrap_or_else(|| panic!("{node} missing from explain.order"));
+    let out = (o.sub_bucket, o.sunk);
+    release_ok(eng, &r.lease_id);
+    out
+}
+
 #[tokio::test]
 async fn swrr_distributes_proportionally_by_sub_weight() {
     let pool = PoolConfig {
@@ -5254,6 +5406,246 @@ async fn auth_error_403_across_two_healthy_google_nodes_never_triggers_poison_ab
     assert!(
         eng.node_health_snapshot(n2.as_str()).0 > now,
         "2nd failed node cooldown must NOT be rolled back"
+    );
+    release_ok(&eng, &r3.lease_id);
+}
+
+#[tokio::test]
+async fn non_account_403_auth_error_across_two_healthy_nodes_triggers_poison_abort_and_rolls_back()
+{
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_poison_403"),
+        members: vec![
+            member("claude_vm:n1", "n1", MemberRole::Active, 1),
+            member("claude_vm:n2", "n2", MemberRole::Active, 2),
+            member("claude_vm:n3", "n3", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:n1", "n1", 9, 10, 4, 4),
+            node_cfg("claude_vm:n2", "n2", 8, 10, 4, 4),
+            node_cfg("claude_vm:n3", "n3", 7, 10, 4, 4),
+        ],
+        vec![],
+    );
+
+    // Prime provider health so poison_tracker is armed.
+    let prime = eng
+        .acquire(req(
+            "req_prime_403",
+            "p_poison_403",
+            "claude-sonnet-4-6",
+            "sess_p",
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: prime.lease_id.clone(),
+    });
+    release_ok(&eng, &prime.lease_id);
+
+    let r1 = eng
+        .acquire(req(
+            "req_toxic_403",
+            "p_poison_403",
+            "claude-sonnet-4-6",
+            "sess_t",
+        ))
+        .await
+        .unwrap();
+    let n1 = r1.selected_node.node_key.clone();
+
+    let mut a2 = req(
+        "req_toxic_403",
+        "p_poison_403",
+        "claude-sonnet-4-6",
+        "sess_t",
+    );
+    a2.attempt_no = 2;
+    let r2 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("toxic_forbidden_payload".to_owned()),
+                error_message: Some(
+                    "toxic request rejected identically across healthy slots".to_owned(),
+                ),
+                retry_after_sec: Some(180),
+                exit_id: Some("proxy-n1".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: a2,
+        })
+        .await
+        .expect("1st 403 hop switches to 2nd healthy node");
+    let n2 = r2.selected_node.node_key.clone();
+    assert_ne!(n1, n2);
+    assert!(
+        eng.node_health_snapshot(n1.as_str()).0 > 0,
+        "1st node cooled prior to poison confirmation"
+    );
+
+    let mut a3 = req(
+        "req_toxic_403",
+        "p_poison_403",
+        "claude-sonnet-4-6",
+        "sess_t",
+    );
+    a3.attempt_no = 3;
+    let err = eng
+        .switch(SwitchRequest {
+            release_lease_id: r2.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("toxic_forbidden_payload".to_owned()),
+                error_message: Some(
+                    "toxic request rejected identically across healthy slots".to_owned(),
+                ),
+                retry_after_sec: Some(180),
+                exit_id: Some("proxy-n2".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: a3,
+        })
+        .await
+        .expect_err("2nd independent healthy node with identical non-account 403 must PoisonAbort");
+    assert_eq!(err.code(), ErrorCode::PoisonAbort);
+    assert_eq!(err.http_status_code(), 422);
+
+    assert_eq!(
+        eng.node_health_snapshot(n1.as_str()).0,
+        0,
+        "1st node cooldown must be rolled back on PoisonAbort"
+    );
+    assert_eq!(
+        eng.node_health_snapshot(n2.as_str()).0,
+        0,
+        "2nd node cooldown must be rolled back on PoisonAbort"
+    );
+    let delta = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        delta
+            .penalty_deletes
+            .iter()
+            .any(|d| d.node_key == n1 && d.model_scope == "*"),
+        "persisted node penalty delete must be emitted for 1st node"
+    );
+    assert!(
+        delta
+            .penalty_deletes
+            .iter()
+            .any(|d| d.node_key == n2 && d.model_scope == "*"),
+        "persisted node penalty delete must be emitted for 2nd node"
+    );
+}
+
+#[tokio::test]
+async fn wording_only_ban_403_in_enforce_mode_never_triggers_poison_abort_or_rolls_back() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_ban_403"),
+        members: vec![
+            member("claude_vm:n1", "n1", MemberRole::Active, 1),
+            member("claude_vm:n2", "n2", MemberRole::Active, 2),
+            member("claude_vm:n3", "n3", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:n1", "n1", 9, 10, 4, 4),
+            node_cfg("claude_vm:n2", "n2", 8, 10, 4, 4),
+            node_cfg("claude_vm:n3", "n3", 7, 10, 4, 4),
+        ],
+        vec![],
+    );
+
+    let prime = eng
+        .acquire(req(
+            "req_prime_ban",
+            "p_ban_403",
+            "claude-sonnet-4-6",
+            "sess_pb",
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: prime.lease_id.clone(),
+    });
+    release_ok(&eng, &prime.lease_id);
+
+    let r1 = eng
+        .acquire(req(
+            "req_ban_403",
+            "p_ban_403",
+            "claude-sonnet-4-6",
+            "sess_b",
+        ))
+        .await
+        .unwrap();
+    let n1 = r1.selected_node.node_key.clone();
+
+    let mut a2 = req("req_ban_403", "p_ban_403", "claude-sonnet-4-6", "sess_b");
+    a2.attempt_no = 2;
+    let r2 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("ban_suspected".to_owned()),
+                error_message: Some("Your account has been disabled".to_owned()),
+                wording_only_ban: true,
+                exit_id: Some("proxy-n1".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: a2,
+        })
+        .await
+        .expect("1st wording-only ban 403 must switch to 2nd node");
+    let n2 = r2.selected_node.node_key.clone();
+    assert_ne!(n1, n2);
+
+    let mut a3 = req("req_ban_403", "p_ban_403", "claude-sonnet-4-6", "sess_b");
+    a3.attempt_no = 3;
+    let r3 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r2.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("ban_suspected".to_owned()),
+                error_message: Some("Your account has been disabled".to_owned()),
+                wording_only_ban: true,
+                exit_id: Some("proxy-n2".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: a3,
+        })
+        .await
+        .expect(
+            "2nd wording-only ban 403 must NOT trigger PoisonAbort; must fail over to 3rd node",
+        );
+    let n3 = r3.selected_node.node_key.clone();
+    assert_ne!(n3, n1);
+    assert_ne!(n3, n2);
+
+    let now = scheduler_core::now_ms();
+    assert!(
+        eng.node_health_snapshot(n1.as_str()).0 > now,
+        "1st suspected-ban node cooldown must remain active"
+    );
+    assert!(
+        eng.node_health_snapshot(n2.as_str()).0 > now,
+        "2nd suspected-ban node cooldown must remain active"
     );
     release_ok(&eng, &r3.lease_id);
 }

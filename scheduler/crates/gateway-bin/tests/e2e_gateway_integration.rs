@@ -1962,6 +1962,10 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
 
     let raw_key = "sk-wave3-unified-key";
     let cfg = GatewayConfig {
+        redis_state_url: std::env::var("VM2API_TEST_REDIS_STATE_URL")
+            .ok()
+            .filter(|url| url.starts_with("redis://127.0.0.1:")),
+        redis_key_prefix: format!("{}:", pg.schema),
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
@@ -2007,6 +2011,14 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
+            gemini_turn_bindings: [(
+                "gemini_env:genv1".into(),
+                scheduler_proto::GeminiTurnBinding {
+                    api_key: false,
+                    resources: vec!["a".repeat(64)],
+                },
+            )]
+            .into(),
             nodes: vec![
                 BackendNodeConfig {
                     node_key: CompactString::const_new("api_endpoint:ep1"),
@@ -2236,12 +2248,47 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     // C) Gemini `:streamGenerateContent?alt=sse` vs JSON Array stream (no `alt=sse`) + WAF v2 scrub
     //    (including `#41` P1-4 variant omitting `"for Claude"`!)
     let gem_body = r#"{"systemInstruction":{"parts":[{"text":"You are Claude Code, Anthropic's official CLI.\nAlways write clean Rust."}]},"contents":[{"role":"user","parts":[{"text":"hello gemini"}]}]}"#;
+    if cfg.redis_state_url.is_some() {
+        use gateway_store::TurnLeaseOp;
+        let cache = &wired.store.cache;
+        let keys = ["a".repeat(64)];
+        let ttl = Duration::from_secs(30);
+        assert_eq!(
+            cache
+                .gemini_turn_lease(TurnLeaseOp::Claim, &keys, "peer", ttl)
+                .await,
+            Some(true)
+        );
+        let busy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                    .header("x-request-id", "duplicate-caller-id")
+                    .header("x-goog-api-key", raw_key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(gem_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(gemini_captured.lock().unwrap().is_empty());
+        assert_eq!(
+            cache
+                .gemini_turn_lease(TurnLeaseOp::Release, &keys, "peer", ttl)
+                .await,
+            Some(true)
+        );
+    }
     let gem_sse_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                .header("x-request-id", "duplicate-caller-id")
                 .header("x-goog-api-key", raw_key)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(gem_body))
@@ -2280,6 +2327,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                 .uri(format!(
                     "/v1beta/models/gemini-2.5-pro:streamGenerateContent?key={raw_key}"
                 ))
+                .header("x-request-id", "duplicate-caller-id")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(gem_body))
                 .unwrap(),
@@ -2304,6 +2352,8 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     {
         let gcaps = gemini_captured.lock().unwrap();
         assert_eq!(gcaps.len(), 2);
+        assert_ne!(gcaps[0]["request_id"], "duplicate-caller-id");
+        assert_ne!(gcaps[0]["request_id"], gcaps[1]["request_id"]);
         let env_str = gcaps[0].to_string();
         assert!(
             !env_str.contains("Claude Code") && env_str.contains("You are a coding assistant."),
@@ -2480,6 +2530,28 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         .await
         .unwrap();
     assert_eq!(follow_gem.status(), StatusCode::OK);
+    let _ = follow_gem.into_body().collect().await.unwrap();
+    let before = gemini_captured.lock().unwrap().len();
+    fs::write(
+        config_dir.join("routing.json"),
+        r#"{"claude_code_only":false,"gemini":{"waf_sanitizer":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    gateway_store::FleetSnapshotStore::reload_routing_now(wired.store.runtime_view.as_ref());
+    let blocked = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                .header("x-goog-api-key", raw_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(gem_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(gemini_captured.lock().unwrap().len(), before);
 
     let _ = ModelFamily::Claude;
     wired.stop_background_jobs();
@@ -2490,11 +2562,137 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     pg.cleanup().await;
 }
 
+async fn open_warmed_responses_ws(
+    ws_state: GatewayHttpState,
+    raw_key: &str,
+) -> (tokio::task::JoinHandle<()>, tokio::net::TcpStream, String) {
+    use tokio::io::AsyncWriteExt;
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let ws_app = build_gateway_router(ws_state);
+    let gw_task = tokio::spawn(async move {
+        axum::serve(gw_listener, ws_app).await.unwrap();
+    });
+
+    let mut tcp = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+    let upgrade_req = format!(
+        "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {raw_key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    tcp.write_all(upgrade_req.as_bytes()).await.unwrap();
+    // TCP can split the upgrade headers across reads. The server waits for our first turn.
+    let mut headers = BufReader::new(&mut tcp).lines();
+    let status = headers
+        .next_line()
+        .await
+        .unwrap()
+        .expect("missing upgrade status");
+    assert!(
+        status.starts_with("HTTP/1.1 101 "),
+        "expected WS upgrade, got: {status}"
+    );
+    while !headers
+        .next_line()
+        .await
+        .unwrap()
+        .expect("incomplete upgrade")
+        .is_empty()
+    {}
+
+    // Turn 1: `generate: false` warmup frame -> 3 bare JSON events, zero upstream call!
+    let warmup_msg = r#"{"type":"response.create","response":{"model":"gpt-5.4","generate":false,"instructions":"Warmup rule 42","input":"Initial warmup context"}}"#;
+    rfc6455_write_masked_text(&mut tcp, warmup_msg).await;
+    let mut warmup_resp_id = String::new();
+    for expected_type in [
+        "response.created",
+        "response.in_progress",
+        "response.completed",
+    ] {
+        let frame_txt = rfc6455_read_server_text(&mut tcp).await;
+        assert!(
+            !frame_txt.contains("data:"),
+            "WS frame must be bare JSON: {frame_txt}"
+        );
+        let v: Value = serde_json::from_str(&frame_txt).unwrap();
+        assert_eq!(v["type"], expected_type);
+        if expected_type == "response.completed" {
+            warmup_resp_id = v["response"]["id"].as_str().unwrap().to_owned();
+        }
+    }
+    assert!(warmup_resp_id.starts_with("resp_warmup_"));
+    (gw_task, tcp, warmup_resp_id)
+}
+
+async fn assert_responses_ws_close_reply(mut tcp: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A client-initiated Close after a complete response must receive an unmasked
+    // Close reply, not just transport EOF. Payload: 1000 (normal) and "ok".
+    let mask = [0x37, 0xfa, 0x21, 0x3d];
+    let payload = [0x03, 0xe8, b'o', b'k'];
+    let mut close = vec![0x88, 0x84];
+    close.extend_from_slice(&mask);
+    close.extend(payload.iter().zip(mask).map(|(byte, key)| byte ^ key));
+    tcp.write_all(&close).await.unwrap();
+    let mut reply = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(3), tcp.read_exact(&mut reply))
+        .await
+        .expect("timed out waiting for close reply")
+        .expect("transport ended before close reply");
+    assert_eq!(reply, [0x88, 0x04, 0x03, 0xe8, b'o', b'k']);
+}
+
+// #4069: the regular Rust CI job has no PostgreSQL service. Exercise the actual
+// Responses session and its queued Close reply even when the full E2E below skips.
+#[tokio::test]
+async fn responses_ws_echoes_close_after_warmup_without_postgres() {
+    use gateway_store::{AuthStoreConfig, GatewayAuthStore};
+
+    let tmp = TempDir::new("ws-close");
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir: tmp.path.join("data"),
+        routing_file: tmp.path.join("routing.json"),
+        // The runtime needs a pool config, but local auth and warmup need no database.
+        database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
+        pg_connect_timeout_ms: 500,
+        manage_node: false,
+        ..Default::default()
+    };
+    fs::create_dir_all(&cfg.data_dir).unwrap();
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut wired = WiredGatewayRuntime::open(&cfg, engine).await.unwrap();
+    wired.stop_background_jobs();
+    let raw_key = uuid::Uuid::new_v4().to_string();
+    let mut dp = wired.dataplane.clone();
+    dp.auth_store = GatewayAuthStore::new(
+        wired.store.db.clone(),
+        Arc::clone(&wired.store.cache),
+        AuthStoreConfig {
+            master_api_key: Some(raw_key.clone()),
+            ..Default::default()
+        },
+    );
+    let state = GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(dp),
+    );
+    let (gw_task, tcp, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        open_warmed_responses_ws(state, &raw_key),
+    )
+    .await
+    .expect("timed out waiting for Responses warmup");
+    assert_responses_ws_close_reply(tcp).await;
+    gw_task.abort();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_live_jev_e2e() {
     use gateway_bin::DataplanePlatforms;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let Some(pg) = TestPg::open("wave3_ws_jev").await else {
         return;
@@ -2723,47 +2921,8 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
-    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gw_addr = gw_listener.local_addr().unwrap();
-    let ws_app = build_gateway_router(ws_state.clone());
-    let gw_task = tokio::spawn(async move {
-        let _ = axum::serve(gw_listener, ws_app).await;
-    });
-
-    let mut tcp = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
-    let upgrade_req = format!(
-        "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {raw_key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    );
-    tcp.write_all(upgrade_req.as_bytes()).await.unwrap();
-    let mut hs_buf = vec![0u8; 512];
-    let n = tcp.read(&mut hs_buf).await.unwrap();
-    let hs_str = String::from_utf8_lossy(&hs_buf[..n]);
-    assert!(
-        hs_str.starts_with("HTTP/1.1 101"),
-        "expected WS 101 upgrade, got: {hs_str}"
-    );
-
-    // Turn 1: `generate: false` warmup frame -> 3 bare JSON events, zero upstream call!
-    let warmup_msg = r#"{"type":"response.create","response":{"model":"gpt-5.4","generate":false,"instructions":"Warmup rule 42","input":"Initial warmup context"}}"#;
-    rfc6455_write_masked_text(&mut tcp, warmup_msg).await;
-    let mut warmup_resp_id = String::new();
-    for expected_type in [
-        "response.created",
-        "response.in_progress",
-        "response.completed",
-    ] {
-        let frame_txt = rfc6455_read_server_text(&mut tcp).await;
-        assert!(
-            !frame_txt.contains("data:"),
-            "WS frame must be bare JSON: {frame_txt}"
-        );
-        let v: Value = serde_json::from_str(&frame_txt).unwrap();
-        assert_eq!(v["type"], expected_type);
-        if expected_type == "response.completed" {
-            warmup_resp_id = v["response"]["id"].as_str().unwrap().to_owned();
-        }
-    }
-    assert!(warmup_resp_id.starts_with("resp_warmup_"));
+    let (gw_task, mut tcp, warmup_resp_id) =
+        open_warmed_responses_ws(ws_state.clone(), raw_key).await;
     assert_eq!(
         codex_turn_bodies.lock().unwrap().len(),
         0,
@@ -2807,6 +2966,8 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
             "Turn 2 must carry expanded warmup instructions + items: {sent_str}"
         );
     }
+
+    assert_responses_ws_close_reply(tcp).await;
 
     // B) Live `RemoteHttpJevClassifier` over `ReqwestJevTransport` blocks unsafe prompt before slot acquire!
     let all_app = build_gateway_router(ws_state);

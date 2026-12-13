@@ -584,12 +584,15 @@ impl CcNativeBuilder {
                 == Some(true);
 
         // 3. Collect sticky-rejected betas (case-insensitive) for atomic header+field pairing.
-        let rejected_betas: HashSet<String> = ctx
+        let mut rejected_betas: HashSet<String> = ctx
             .sticky_rejected_betas
             .iter()
             .map(|b| b.trim().to_ascii_lowercase())
             .filter(|b| !b.is_empty())
             .collect();
+        if is_count_tokens {
+            rejected_betas.insert(BETA_TOOL_PROVENANCE.to_owned());
+        }
 
         // 4. Determine thinking config & conditional feature betas.
         let max_tokens = resolve_cc_max_tokens(
@@ -4999,6 +5002,7 @@ pub struct ClaudeUpstreamEventDecoder {
     last_service_tier: Option<CompactString>,
     last_usage_iterations: Option<Vec<Value>>,
     last_message_id: Option<String>,
+    last_stop_details_category: Option<CompactString>,
     active_blocks: BTreeMap<u32, ActiveAnthropicBlock>,
     pending_stop: Option<(FlatStopReason, Option<String>)>,
     saw_stream_activity: bool,
@@ -5032,6 +5036,10 @@ impl ClaudeUpstreamEventDecoder {
 
     pub fn last_message_id(&self) -> Option<&str> {
         self.last_message_id.as_deref()
+    }
+
+    pub fn stop_details_category(&self) -> Option<&str> {
+        self.last_stop_details_category.as_deref()
     }
 
     fn capture_usage_service_tier(&mut self, usage_obj: &Map<String, Value>) {
@@ -5305,6 +5313,15 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             "message_delta" => {
                 self.saw_stream_activity = true;
                 if let Some(delta_obj) = obj.get("delta").and_then(Value::as_object) {
+                    if let Some(cat) = delta_obj
+                        .get("stop_details")
+                        .and_then(|sd| sd.get("category"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.last_stop_details_category = Some(CompactString::from(cat));
+                    }
                     let stop_sequence = delta_obj
                         .get("stop_sequence")
                         .and_then(Value::as_str)
@@ -5781,6 +5798,31 @@ mod tests {
         TurnControls, WireProtocol,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn count_tokens_excludes_tool_provenance_without_changing_messages() {
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+            for count_tokens in [true, false] {
+                let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                    WireProtocol::Anthropic,
+                    model,
+                    false,
+                ));
+                req.items.push(FlatItem::user_text(0, "hello"));
+                req.semantics.is_count_tokens = count_tokens;
+                req.after_parse();
+                let draft = AttemptDraft::from_shared(Arc::new(req));
+                let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+                let betas = out.headers["anthropic-beta"].to_str().unwrap();
+                assert_eq!(
+                    betas.contains(BETA_TOOL_PROVENANCE),
+                    !count_tokens,
+                    "{model}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn third_party_fill_enforces_system_4_blocks_c3_fp3_bare_reminder_and_turn1_env() {

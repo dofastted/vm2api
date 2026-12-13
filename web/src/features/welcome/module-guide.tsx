@@ -137,7 +137,7 @@ const GROUPS: { title: string; items: GuideItem[] }[] = [
         view: 'settings',
         to: '/settings/$tab',
         summary:
-          '粘性、账号池、配额、探测、通知这些全局开关。配额在「配额」页：5h/7d 闸线、并发和请求体上限。',
+          '共享配置管理粘性、账号池、请求体上限、探测和通知。Claude 配额在 Anthropic，Gemini 配置和维护在 Google，GPT 配额在 OpenAI。',
         detail: '个人自用把闸关掉并把闸线和并发拉满；中转站用出厂闸线。',
       },
       {
@@ -163,7 +163,11 @@ function GuideTitle({ item }: { item: GuideItem }) {
     'text-sm font-medium underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
   if (item.to === '/settings/$tab') {
     return (
-      <Link to='/settings/$tab' params={{ tab: 'quota' }} className={className}>
+      <Link
+        to='/settings/$tab'
+        params={{ tab: 'sticky' }}
+        className={className}
+      >
         {item.title}
       </Link>
     )

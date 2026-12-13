@@ -174,6 +174,12 @@ export function normalizeCragGeminiSystemPromptRules(raw) {
 export function validateCragGeminiInboundSystemConfig(compat = {}) {
   if (!isPlainObj(compat)) return []
   const problems = []
+  if (
+    Object.hasOwn(compat, 'craggemini_preserve_thought_signatures') &&
+    typeof compat.craggemini_preserve_thought_signatures !== 'boolean'
+  ) {
+    problems.push('craggemini_preserve_thought_signatures 必须是布尔值')
+  }
   if (compat.craggemini_inbound_system_mode != null && String(compat.craggemini_inbound_system_mode).trim() !== '') {
     const raw = String(compat.craggemini_inbound_system_mode).trim()
     if (!CRAGGEMINI_INBOUND_SYSTEM_MODES.includes(raw)) {
