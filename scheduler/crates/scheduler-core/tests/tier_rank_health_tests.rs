@@ -5411,6 +5411,246 @@ async fn auth_error_403_across_two_healthy_google_nodes_never_triggers_poison_ab
 }
 
 #[tokio::test]
+async fn non_account_403_auth_error_across_two_healthy_nodes_triggers_poison_abort_and_rolls_back()
+{
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_poison_403"),
+        members: vec![
+            member("claude_vm:n1", "n1", MemberRole::Active, 1),
+            member("claude_vm:n2", "n2", MemberRole::Active, 2),
+            member("claude_vm:n3", "n3", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:n1", "n1", 9, 10, 4, 4),
+            node_cfg("claude_vm:n2", "n2", 8, 10, 4, 4),
+            node_cfg("claude_vm:n3", "n3", 7, 10, 4, 4),
+        ],
+        vec![],
+    );
+
+    // Prime provider health so poison_tracker is armed.
+    let prime = eng
+        .acquire(req(
+            "req_prime_403",
+            "p_poison_403",
+            "claude-sonnet-4-6",
+            "sess_p",
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: prime.lease_id.clone(),
+    });
+    release_ok(&eng, &prime.lease_id);
+
+    let r1 = eng
+        .acquire(req(
+            "req_toxic_403",
+            "p_poison_403",
+            "claude-sonnet-4-6",
+            "sess_t",
+        ))
+        .await
+        .unwrap();
+    let n1 = r1.selected_node.node_key.clone();
+
+    let mut a2 = req(
+        "req_toxic_403",
+        "p_poison_403",
+        "claude-sonnet-4-6",
+        "sess_t",
+    );
+    a2.attempt_no = 2;
+    let r2 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("toxic_forbidden_payload".to_owned()),
+                error_message: Some(
+                    "toxic request rejected identically across healthy slots".to_owned(),
+                ),
+                retry_after_sec: Some(180),
+                exit_id: Some("proxy-n1".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: a2,
+        })
+        .await
+        .expect("1st 403 hop switches to 2nd healthy node");
+    let n2 = r2.selected_node.node_key.clone();
+    assert_ne!(n1, n2);
+    assert!(
+        eng.node_health_snapshot(n1.as_str()).0 > 0,
+        "1st node cooled prior to poison confirmation"
+    );
+
+    let mut a3 = req(
+        "req_toxic_403",
+        "p_poison_403",
+        "claude-sonnet-4-6",
+        "sess_t",
+    );
+    a3.attempt_no = 3;
+    let err = eng
+        .switch(SwitchRequest {
+            release_lease_id: r2.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("toxic_forbidden_payload".to_owned()),
+                error_message: Some(
+                    "toxic request rejected identically across healthy slots".to_owned(),
+                ),
+                retry_after_sec: Some(180),
+                exit_id: Some("proxy-n2".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: a3,
+        })
+        .await
+        .expect_err("2nd independent healthy node with identical non-account 403 must PoisonAbort");
+    assert_eq!(err.code(), ErrorCode::PoisonAbort);
+    assert_eq!(err.http_status_code(), 422);
+
+    assert_eq!(
+        eng.node_health_snapshot(n1.as_str()).0,
+        0,
+        "1st node cooldown must be rolled back on PoisonAbort"
+    );
+    assert_eq!(
+        eng.node_health_snapshot(n2.as_str()).0,
+        0,
+        "2nd node cooldown must be rolled back on PoisonAbort"
+    );
+    let delta = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        delta
+            .penalty_deletes
+            .iter()
+            .any(|d| d.node_key == n1 && d.model_scope == "*"),
+        "persisted node penalty delete must be emitted for 1st node"
+    );
+    assert!(
+        delta
+            .penalty_deletes
+            .iter()
+            .any(|d| d.node_key == n2 && d.model_scope == "*"),
+        "persisted node penalty delete must be emitted for 2nd node"
+    );
+}
+
+#[tokio::test]
+async fn wording_only_ban_403_in_enforce_mode_never_triggers_poison_abort_or_rolls_back() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_ban_403"),
+        members: vec![
+            member("claude_vm:n1", "n1", MemberRole::Active, 1),
+            member("claude_vm:n2", "n2", MemberRole::Active, 2),
+            member("claude_vm:n3", "n3", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:n1", "n1", 9, 10, 4, 4),
+            node_cfg("claude_vm:n2", "n2", 8, 10, 4, 4),
+            node_cfg("claude_vm:n3", "n3", 7, 10, 4, 4),
+        ],
+        vec![],
+    );
+
+    let prime = eng
+        .acquire(req(
+            "req_prime_ban",
+            "p_ban_403",
+            "claude-sonnet-4-6",
+            "sess_pb",
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: prime.lease_id.clone(),
+    });
+    release_ok(&eng, &prime.lease_id);
+
+    let r1 = eng
+        .acquire(req(
+            "req_ban_403",
+            "p_ban_403",
+            "claude-sonnet-4-6",
+            "sess_b",
+        ))
+        .await
+        .unwrap();
+    let n1 = r1.selected_node.node_key.clone();
+
+    let mut a2 = req("req_ban_403", "p_ban_403", "claude-sonnet-4-6", "sess_b");
+    a2.attempt_no = 2;
+    let r2 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("ban_suspected".to_owned()),
+                error_message: Some("Your account has been disabled".to_owned()),
+                wording_only_ban: true,
+                exit_id: Some("proxy-n1".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: a2,
+        })
+        .await
+        .expect("1st wording-only ban 403 must switch to 2nd node");
+    let n2 = r2.selected_node.node_key.clone();
+    assert_ne!(n1, n2);
+
+    let mut a3 = req("req_ban_403", "p_ban_403", "claude-sonnet-4-6", "sess_b");
+    a3.attempt_no = 3;
+    let r3 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r2.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("ban_suspected".to_owned()),
+                error_message: Some("Your account has been disabled".to_owned()),
+                wording_only_ban: true,
+                exit_id: Some("proxy-n2".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: a3,
+        })
+        .await
+        .expect(
+            "2nd wording-only ban 403 must NOT trigger PoisonAbort; must fail over to 3rd node",
+        );
+    let n3 = r3.selected_node.node_key.clone();
+    assert_ne!(n3, n1);
+    assert_ne!(n3, n2);
+
+    let now = scheduler_core::now_ms();
+    assert!(
+        eng.node_health_snapshot(n1.as_str()).0 > now,
+        "1st suspected-ban node cooldown must remain active"
+    );
+    assert!(
+        eng.node_health_snapshot(n2.as_str()).0 > now,
+        "2nd suspected-ban node cooldown must remain active"
+    );
+    release_ok(&eng, &r3.lease_id);
+}
+
+#[tokio::test]
 async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fresh_sessions() {
     // Reproduces the single-account hammering bug in mixed-weight sticky pools:
     // 6 equal sw=10 accounts + 1 sw=1 account holding a busy sticky conversation.
