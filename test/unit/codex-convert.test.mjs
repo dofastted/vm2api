@@ -219,6 +219,47 @@ test('new GPT family requests keep ultra reasoning through each public dialect',
   }
 })
 
+test('native Responses preserves the persistent wire effort without changing off or unknown levels', () => {
+  for (const [effort, expected] of [
+    ['disabled', 'disabled'],
+    [' Disabled ', 'disabled'],
+    ['xhigh', 'xhigh'],
+    ['none', undefined],
+    ['off', undefined],
+    ['persistent', 'medium'],
+  ]) {
+    const reasoning = { effort, summary: 'auto' }
+    const converted = toCodexResponses('openai.responses', {
+      model: 'gpt-6.3-astra',
+      input: [{ role: 'user', content: 'hello' }],
+      reasoning,
+    })
+    assert.equal(converted.ok, true)
+    assert.deepEqual(converted.body.reasoning, expected ? { effort: expected, summary: 'auto' } : undefined)
+    assert.equal(reasoning.effort, effort)
+  }
+})
+
+test('converted dialects do not gain a persistent tier from a disabled effort', () => {
+  // `disabled` is a native Codex wire level. Chat and Anthropic have no persistent tier, so a
+  // literal `disabled` there stays an unknown level and keeps falling back to the default.
+  const chat = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: 'hello' }],
+    reasoning: { effort: 'disabled', summary: 'auto' },
+  })
+  assert.equal(chat.ok, true)
+  assert.deepEqual(chat.body.reasoning, { effort: 'medium', summary: 'auto' })
+
+  const completions = toCodexResponses('openai.completions', {
+    model: 'gpt-6.3-astra',
+    prompt: 'hello',
+    reasoning_effort: 'disabled',
+  })
+  assert.equal(completions.ok, true)
+  assert.deepEqual(completions.body.reasoning, { effort: 'medium' })
+})
+
 test('anthropic base64 image converts to input_image data url', () => {
   const converted = toCodexResponses(
     'anthropic.messages',
