@@ -2449,13 +2449,20 @@ impl GatewayCache {
             key: key.to_string(),
             seq: my_seq,
         };
+        let is_redis_backed = !l2_ttl.is_zero() && self.has_redis();
         let ep_start = {
             let _g = self.l1_invalidation_gate.write();
             if self.is_key_l2_skipped(key) {
                 return false;
             }
             let ep = self.invalidate_epoch.load(Ordering::Acquire);
-            self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
+            if is_redis_backed {
+                // Defer L1 publish until Redis CAS succeeds so losing replicas never expose uncommitted values.
+                self.active_set_owners.insert(key.to_string(), my_seq);
+                self.l1_key_write_seq.lock().record(key);
+            } else {
+                self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
+            }
             ep
         };
         let is_still_owner = || {
@@ -2596,7 +2603,7 @@ impl GatewayCache {
                     self.remove_owned_l1_locked(key, my_seq);
                     return false;
                 }
-                if total_bumps > 0 && is_still_owner() {
+                if is_still_owner() {
                     self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
                 } else {
                     self.l1_key_write_seq.lock().record(key);
@@ -6315,6 +6322,8 @@ mod tests {
         let set_release_ok = set_release_task.await.unwrap();
         assert!(set_release_ok);
         assert!(!r26_cache.active_set_owners.contains_key(k_released));
+        // Remove newly published L1 without bumping write_seq so `get_release_task` only sees the owner-drop seq fence.
+        r26_cache.l1.remove(k_released);
         assert!(r26_cache.l1.get(k_released).is_none());
         set_completed.notify_one();
         let get_release_res = get_release_task.await.unwrap();
@@ -6496,6 +6505,18 @@ mod tests {
                     &["dash:"],
                 )
                 .await
+        );
+        // While losing replica A's CAS is still pending, A's L1 must not expose "xrep-old-A" and reads converge to B.
+        assert!(
+            r26_cache.get_l1::<String>(k_xrep_race).is_none(),
+            "losing replica A must not publish uncommitted value to L1 while CAS is pending"
+        );
+        assert_eq!(
+            r26_cache
+                .get::<String>(k_xrep_race, &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("xrep-winner-B")
         );
         xrep_release.notify_one();
         let xrep_a_ok = xrep_a_task.await.unwrap();

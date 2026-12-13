@@ -2032,4 +2032,206 @@ mod pre_first_frame_failure_exits {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn pre_commit_deadline_abandons_slot_switch_when_enqueue_buffer_cannot_fit() {
+        use scheduler_proto::ProviderScope;
+        use std::sync::atomic::Ordering as AtomicOrdering;
+        use std::time::Duration;
+
+        let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&upstream_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits_c = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let hits_c = Arc::clone(&hits_c);
+                                async move {
+                                    hits_c.fetch_add(1, AtomicOrdering::SeqCst);
+                                    tokio::time::sleep(Duration::from_millis(15)).await;
+                                    let boxed: BoxBody<Bytes, Infallible> = BodyExt::boxed(
+                                        http_body_util::Full::new(Bytes::from_static(
+                                            b"{\"error\":{\"message\":\"upstream 502\"}}",
+                                        )),
+                                    );
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::BAD_GATEWAY)
+                                            .header("content-type", "application/json")
+                                            .body(boxed)
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mk_node = |id: &str| BackendNodeConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 10,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let mk_member = |id: &str, order: i32| PoolMemberConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: order,
+        };
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![mk_node("vm-sw-1"), mk_node("vm-sw-2")],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    provider_scope: ProviderScope::Anthropic,
+                    enabled: true,
+                    slot_switch_enqueue_buffer_ms: 600,
+                    members: vec![mk_member("vm-sw-1", 1), mk_member("vm-sw-2", 2)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
+            credential_health_states: vec![],
+        });
+
+        let mut fleet = TestFleet {
+            routing_raw: json!({
+                "failover": {
+                    "max_account_switches": 2,
+                    "max_total_attempts": 2,
+                    "max_same_account_retries": 0,
+                    "first_byte_timeout_ms": 5000,
+                    "stream_idle_timeout_ms": 5000,
+                    "total_retry_deadline_ms": 120
+                }
+            }),
+            ..Default::default()
+        };
+        for id in ["vm-sw-1", "vm-sw-2"] {
+            fleet.vms.insert(
+                id.to_owned(),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: CompactString::from(id),
+                    node_key: CompactString::from(format!("claude_vm:{id}")),
+                    dataplane: CompactString::const_new("http_mock"),
+                    account_id: Some(CompactString::from(format!("acc-{id}"))),
+                    proxy_url: Some(format!("http://{addr}")),
+                    schedulable: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let log_sink = Arc::new(RecordingLogSink::default());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(NoopAuthStore),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/nonexistent-uds"),
+                fleet_arc,
+                Arc::new(AllowAllLicense),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+        let body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 32,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        );
+
+        let t0 = std::time::Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_switch_deadline_abort"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: body,
+                api_key: master_key,
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("switch must fail fast when remaining deadline < slot_switch_enqueue_buffer_ms")
+        .unwrap();
+        let elapsed = t0.elapsed();
+
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected immediate response after aborted slot switch");
+        };
+        assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            upstream_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "must not dispatch a second attempt when switch buffer cannot fit in deadline"
+        );
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "slot switch slept past pre-commit deadline: {elapsed:?}"
+        );
+        assert_eq!(engine.health().active_leases, 0);
+
+        srv.abort();
+    }
 }

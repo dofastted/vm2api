@@ -6660,7 +6660,14 @@ impl FailoverRunner {
                     &attempt_model_gated_nodes,
                     queue_recovered,
                 );
-                match prev_guard.switch_to(fail_report, next_acq).await {
+                match prev_guard
+                    .switch_to_before(
+                        fail_report,
+                        next_acq,
+                        tokio::time::Instant::from_std(deadline),
+                    )
+                    .await
+                {
                     Ok((next, next_guard)) => {
                         active_lease = Some((next_guard, next.clone()));
                         next
@@ -6708,7 +6715,11 @@ impl FailoverRunner {
                     && acq_req.parent_session_id.is_none()
                     && !codex_skip_session_gate;
                 allow_queue = !acq_req.no_queue;
-                match self.engine().acquire(acq_req).await {
+                match self
+                    .engine()
+                    .acquire_with_deadline(acq_req, Some(tokio::time::Instant::from_std(deadline)))
+                    .await
+                {
                     Ok(acq) => {
                         if keep_home_eligible && acquired_with_session_pin(&acq) {
                             home_node_key = Some(acq.selected_node.node_key.clone());

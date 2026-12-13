@@ -4826,6 +4826,38 @@ return g
             assert.deepEqual(clientA.getL1(r30XrepKey).value, { v: 'xrep-winner-B' })
             assert.deepEqual(JSON.parse(await sharedRedis.get(r30XrepRKey)), { v: 'xrep-winner-B' })
             assert.deepEqual((await clientC.get(r30XrepKey, { prefixes: ['dash:'] })).value, { v: 'xrep-winner-B' })
+
+            // 19d. Two-replica losing CAS never exposes uncommitted value to L1 readers while CAS is pending
+            const r31PendKey = 'dash:r31_losing_cas_l1_hidden'
+            const r31PendRKey = await clientA.resolveRedisKey(r31PendKey, ['dash:'])
+            const origEvalSpyR31 = clientC.redis.eval.bind(clientC.redis)
+            let releaseEvalPendR31 = null
+            const arrivedEvalPendR31 = new Promise((resolve) => {
+              clientC.redis.eval = async (script, numKeys, ...rest) => {
+                if (script.includes("redis.call('SET', KEYS[1]") && String(rest[0] || '') === r31PendRKey) {
+                  clientC.redis.eval = origEvalSpyR31
+                  await new Promise((r) => {
+                    releaseEvalPendR31 = r
+                    resolve()
+                  })
+                }
+                return origEvalSpyR31(script, numKeys, ...rest)
+              }
+            })
+            const losingSetP = clientC.set(r31PendKey, { v: 'loser-C' }, { prefixes: ['dash:'], ttlMs: 30_000 })
+            await arrivedEvalPendR31
+            assert.equal(await clientA.set(r31PendKey, { v: 'winner-A' }, { prefixes: ['dash:'], ttlMs: 30_000 }), true)
+            // While clientC's losing CAS is still pending, clientC must NOT expose 'loser-C' in L1 or get()
+            assert.equal(
+              clientC.getL1(r31PendKey).hit,
+              false,
+              'Redis-backed set must not publish uncommitted value to L1 while CAS is pending',
+            )
+            assert.deepEqual((await clientC.get(r31PendKey, { prefixes: ['dash:'] })).value, { v: 'winner-A' })
+            releaseEvalPendR31()
+            assert.equal(await losingSetP, false, 'losing replica C CAS must fail gen check')
+            assert.deepEqual(JSON.parse(await sharedRedis.get(r31PendRKey)), { v: 'winner-A' })
+            assert.deepEqual((await clientC.get(r31PendKey, { prefixes: ['dash:'] })).value, { v: 'winner-A' })
           } finally {
             sharedRedis.multi = origMulti11iR26
           }

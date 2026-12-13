@@ -1904,11 +1904,18 @@ export class MultiTierCacheClient {
       if (this._isKeyL2Skipped(key)) return false
       this._l1WriteSeq += 1
       const mySeq = this._l1WriteSeq
-      this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
+      const isRedisBacked = Boolean(useL2 && this.hasRedis && effectiveTtl > 0)
+      if (isRedisBacked) {
+        // Defer L1 publish until Redis CAS succeeds so losing replicas never expose uncommitted values
+        this._activeSetOwners.set(key, mySeq)
+        this._recordL1KeyWrite(key)
+      } else {
+        this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
+      }
       const isStillOwner = () => this._activeSetOwners.get(key) === mySeq
       let expectedEp = epStart
       try {
-        if (useL2 && this.hasRedis && effectiveTtl > 0) {
+        if (isRedisBacked) {
           const encoded = JSON.stringify(value)
           const prefRes = await this._flushPendingPrefixBumpsWithCount(keyPrefixes)
           let totalBumps = prefRes.selfEpochBumps
@@ -1987,7 +1994,7 @@ export class MultiTierCacheClient {
             this._removeOwnedL1(key, mySeq)
             return false
           }
-          if (totalBumps > 0 && isStillOwner()) {
+          if (isStillOwner()) {
             this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
           } else {
             this._recordL1KeyWrite(key)
