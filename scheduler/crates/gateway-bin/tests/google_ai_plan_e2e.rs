@@ -2785,6 +2785,7 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
         gap_store.sync_standalone_envs_to_scheduler(&engine);
         fail_interactions.store(true, Ordering::SeqCst);
         let crag_hits_before = audit_craggemini_hits.load(Ordering::SeqCst);
+        let google_hits_before = google_hits.lock().unwrap().len();
         let no_fb_resp = app
             .clone()
             .oneshot(
@@ -2806,6 +2807,17 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
             .await
             .unwrap();
         fail_interactions.store(false, Ordering::SeqCst);
+        engine.unrest(scheduler_proto::UnrestRequest {
+            node_key: CompactString::const_new("gemini_env:env-pin-target"),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: true,
+            credential_replaced: false,
+        });
+        assert!(
+            google_hits.lock().unwrap().len() > google_hits_before,
+            "auto_fallback test must hit mock Google AI Plan upstream (not scheduler-only 503)"
+        );
         assert!(
             no_fb_resp.status().is_server_error(),
             "auto_fallback on overlay-only model should fail when Google AI Plan returns 503, got {}",
