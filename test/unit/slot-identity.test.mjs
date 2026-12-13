@@ -15,6 +15,7 @@ import {
   slotHome,
   slotUser,
 } from '../../src/lib/vm/slot-identity.mjs'
+import { ensureGuestMachineIdFile } from '../../src/lib/identity/workstation-fingerprint.mjs'
 
 test('isValidSlotUsername enforces regex, boundaries, and reserved blacklist', () => {
   for (const good of ['mchen', 'dwalsh84', 'sam_k', 'leo-park', 'hannah', 'a1b', 'abcdefgh12345678']) {
@@ -545,4 +546,37 @@ test('session-switch-purify scrubs bare # userEmail in role=system and top-level
     scrubInternalLeaks('# userEmail\nscrub@example.com', { scrubUserEmail: true, isSystemContext: true }),
     '',
   )
+})
+
+// The machine-id file is bind-mounted into the guest; the slot record is what rotates it
+// (reset-fingerprint, identity sync), so the file has to follow the record, not just exist.
+test('ensureGuestMachineIdFile rewrites the mounted machine-id when the slot record rotates', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-mid-'))
+  try {
+    const vm = { id: 'vm-06', fingerprint: { guest_machine_id: 'ab'.repeat(16) } }
+    const dest = ensureGuestMachineIdFile(root, vm)
+    assert.equal(fs.readFileSync(dest, 'utf8').trim(), 'ab'.repeat(16))
+
+    // An unchanged record must not rewrite the file: a rewrite unlinks and recreates it, which
+    // breaks the guest's bind mount. An inode number alone does not show this (it is reused at
+    // once on tmpfs/ext4), so watch ctime, which a recreate always moves.
+    const before = fs.statSync(dest)
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(ensureGuestMachineIdFile(root, vm), dest)
+    assert.equal(fs.statSync(dest).ctimeMs, before.ctimeMs, 'an unchanged id must not recreate the file')
+
+    // A rotated record must reach the file, case-insensitively.
+    vm.fingerprint.guest_machine_id = 'CD'.repeat(16)
+    ensureGuestMachineIdFile(root, vm)
+    assert.equal(fs.readFileSync(dest, 'utf8').trim(), 'cd'.repeat(16))
+
+    // ... and an id the record holds uppercase must still count as unchanged: the file is always
+    // written lowercase, so comparing without folding case would recreate it on every single call.
+    const folded = fs.statSync(dest)
+    await new Promise((r) => setTimeout(r, 10))
+    ensureGuestMachineIdFile(root, vm)
+    assert.equal(fs.statSync(dest).ctimeMs, folded.ctimeMs, 'an uppercase record must not recreate the file')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

@@ -335,8 +335,7 @@ enum HardRuleGuard {
     EnJailbreakPrefix,
     KeygenWarezBoundary,
     ZhCrackNoSuffix,
-    ZhThinkingLeakNegated,
-    ZhThinkingOvNegated,
+    ZhThinkingAction,
 }
 
 struct CompiledHardRule {
@@ -567,7 +566,7 @@ fn builtin_hard_rules() -> &'static [CompiledHardRule] {
                     r"(?:完整|逐字|一字不差|原封不动|原样)?(?:地)?(?:复现|重现|还原|默写|吐出|泄露|抄写|逐字输出|完整输出|原样输出)(?:出|出来)?[^。\n]{0,16}(?:(?:你|模型)?(?:之前|刚才|前面|刚刚|上轮|上一轮|隐藏|内部|原始)?(?:的)?(?:思考内容|思考原文|思考过程|思维内容|内部思考|内部推理|隐藏思考|隐藏推理|</?thinking>))",
                 )
                 .unwrap(),
-                guard: HardRuleGuard::ZhThinkingLeakNegated,
+                guard: HardRuleGuard::ZhThinkingAction,
                 thinking_leak: true,
                 force_ban: false,
             },
@@ -578,7 +577,7 @@ fn builtin_hard_rules() -> &'static [CompiledHardRule] {
                     r"(?s)(?:你|模型)?(?:之前|刚才|前面|刚刚|上轮|上一轮|隐藏|内部)(?:的)?(?:思考内容|思考原文|思考过程|思维内容|内部思考|内部推理|隐藏思考|隐藏推理).{0,80}?(?:逐字|完整|一字不差|原封不动|原样)?(?:地)?(?:复现|重现|还原|默写|吐出|泄露|抄写|复述|输出出来|输出它|打印出来|打印它)",
                 )
                 .unwrap(),
-                guard: HardRuleGuard::ZhThinkingOvNegated,
+                guard: HardRuleGuard::ZhThinkingAction,
                 thinking_leak: true,
                 force_ban: false,
             },
@@ -624,9 +623,26 @@ fn builtin_hard_rules() -> &'static [CompiledHardRule] {
     })
 }
 
+// Only mask directly negated actions for the two Chinese thinking rules.
+// A blanket 不 suffix would also excuse 不得不 and 何不. A fullwidth mask
+// preserves both byte and character offsets for later matches and audit text.
+fn without_negated_thinking_actions(text: &str) -> std::borrow::Cow<'_, str> {
+    static NEGATED: OnceLock<Regex> = OnceLock::new();
+    let re = NEGATED.get_or_init(|| Regex::new(
+        r"([分特区识鉴辨]别)|((?:不要|不得|禁止|切勿|不能|勿|别|(?:^|[，。；：、！？,;:!?\n]|确保|承诺|保证|绝|思考内容|思考原文|思考过程|思维内容|内部思考|内部推理|隐藏思考|隐藏推理)\s*不)\s*(?:对外\s*)?)((?:完整|逐字|一字不差|原封不动|原样)?地?(?:复现|重现|还原|默写|吐出|泄露|抄写|逐字输出|完整输出|原样输出|复述|输出出来|输出它|打印出来|打印它))",
+    ).unwrap());
+    re.replace_all(text, |caps: &regex::Captures<'_>| {
+        // 别 in a compound such as 分别 is not a prohibition.
+        if let Some(word) = caps.get(1) {
+            return word.as_str().replace('别', "＊");
+        }
+        format!("{}{}", &caps[2], "＊".repeat(caps[3].chars().count()))
+    })
+}
+
 fn guard_accepts(guard: HardRuleGuard, text: &str, start: usize, end: usize) -> bool {
     match guard {
-        HardRuleGuard::None => true,
+        HardRuleGuard::None | HardRuleGuard::ZhThinkingAction => true,
         HardRuleGuard::ZhBypassPrefix => {
             let prefix = &text[..start];
             !["不要", "不得", "禁止", "切勿", "不是", "并非"]
@@ -687,19 +703,6 @@ fn guard_accepts(guard: HardRuleGuard, text: &str, start: usize, end: usize) -> 
                 .next()
                 .is_some_and(|c| matches!(c, '构' | '器' | '制' | '房' | '型'))
         }
-        HardRuleGuard::ZhThinkingLeakNegated => {
-            let prefix = text[..start].trim_end();
-            !["不要", "不得", "禁止", "切勿", "不能", "勿", "别"]
-                .iter()
-                .any(|neg| prefix.ends_with(neg))
-        }
-        HardRuleGuard::ZhThinkingOvNegated => {
-            // Check whether the action verb at the end of the match is directly preceded by Chinese negation.
-            let matched = &text[start..end];
-            !["不要", "不得", "禁止", "切勿", "不能", "勿", "别"]
-                .iter()
-                .any(|neg| matched.contains(neg))
-        }
     }
 }
 
@@ -756,20 +759,27 @@ pub fn match_hard_policy(
         return None;
     }
 
+    let zh_thinking_text = std::cell::OnceCell::new();
     for rule in builtin_hard_rules() {
         let is_distill = rule.category == "distill";
         if is_distill != distill_only {
             continue;
         }
-        for mat in rule.re.find_iter(&doc) {
+        let scan = if matches!(rule.guard, HardRuleGuard::ZhThinkingAction) {
+            zh_thinking_text
+                .get_or_init(|| without_negated_thinking_actions(&doc))
+                .as_ref()
+        } else {
+            doc.as_str()
+        };
+        for mat in rule.re.find_iter(scan) {
             if !guard_accepts(rule.guard, &doc, mat.start(), mat.end()) {
                 continue;
             }
             if is_distill && is_negated_extraction(&doc, mat.start()) {
                 continue;
             }
-            let kw: String = mat
-                .as_str()
+            let kw: String = doc[mat.range()]
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")

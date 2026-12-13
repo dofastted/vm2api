@@ -526,6 +526,7 @@ pub struct AttemptDraft {
     params_override: Option<GenerationParams>,
     semantics_override: Option<ProtocolSemantics>,
     passthrough_override: Option<PlatformPassthrough>,
+    pub preserve_thinking_signatures: bool,
     pub id_map: AttemptIdMap,
 }
 
@@ -542,6 +543,7 @@ impl AttemptDraft {
             params_override: None,
             semantics_override: None,
             passthrough_override: None,
+            preserve_thinking_signatures: false,
             id_map: AttemptIdMap::new(),
         }
     }
@@ -561,6 +563,7 @@ impl AttemptDraft {
             && self.params_override.is_none()
             && self.semantics_override.is_none()
             && self.passthrough_override.is_none()
+            && !self.preserve_thinking_signatures
             && self.id_map.is_empty()
     }
 

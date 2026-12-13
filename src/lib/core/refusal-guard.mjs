@@ -32,14 +32,35 @@ export const REFUSAL_UPSTREAM_400_BLOCK_SETTING = 'refusal_upstream_400_block_en
 export const REFUSAL_SIMILARITY_CHOICES = Object.freeze([80, 85, 90, 95])
 export const RISK_AUDIT_SETTING = 'risk_audit_policy'
 export const DEFAULT_BAN_STEPS = Object.freeze([10, 10, 0])
-export const UPSTREAM_400_SESSION_BLOCK_MS = 10 * 60_000
+export const DEFAULT_SESSION_BLOCK_MINUTES = 10
+export const MAX_SESSION_BLOCK_MINUTES = 525_600
+export const UPSTREAM_400_SESSION_BLOCK_MS = DEFAULT_SESSION_BLOCK_MINUTES * 60_000
 export const UPSTREAM_400_SESSION_REASON = 'upstream_400'
 export const GEMINI_UPSTREAM_UNSUPPORTED_REASON = 'gemini_upstream_unsupported'
 export const GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE = '上游不支持'
 export const GEMINI_429_REFUSAL_REASON = 'upstream:gemini_429_refusal'
 export const GEMINI_429_SESSION_REASON = 'upstream:gemini_429_session'
-export const GEMINI_429_SESSION_BLOCK_MS = 10 * 60_000
-export const GEMINI_429_BLOCK_MESSAGE = '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟'
+export const GEMINI_429_SESSION_BLOCK_MS = DEFAULT_SESSION_BLOCK_MINUTES * 60_000
+
+export function normalizeSessionBlockMinutes(value) {
+  const n = Number(value)
+  return Number.isInteger(n) && n >= 1 && n <= MAX_SESSION_BLOCK_MINUTES ? n : null
+}
+
+export function sessionBlockDurationMinutes(policy = null) {
+  return normalizeSessionBlockMinutes(policy?.risk_audit?.session_block_minutes) ?? DEFAULT_SESSION_BLOCK_MINUTES
+}
+
+export function sessionBlockDurationMs(policy = null) {
+  return sessionBlockDurationMinutes(policy) * 60_000
+}
+
+export function gemini429BlockMessage(minutes = DEFAULT_SESSION_BLOCK_MINUTES) {
+  const mins = normalizeSessionBlockMinutes(minutes) ?? DEFAULT_SESSION_BLOCK_MINUTES
+  return `此会话不符合google规范,请更换更为标准的请求格式.封禁${mins}分钟`
+}
+
+export const GEMINI_429_BLOCK_MESSAGE = gemini429BlockMessage(DEFAULT_SESSION_BLOCK_MINUTES)
 
 /**
  * Single source of truth for upstream HTTP 400 classification & session-block sanitization.
@@ -183,11 +204,15 @@ export const SESSION_BLOCK_COPY_SCENARIOS = Object.freeze([
   Object.freeze({ id: 'third_party_client', label: '商用 400 · 第三方伪装 / 高频重试' }),
   Object.freeze({ id: 'flagged_session', label: 'Flag Session · 会话被 Anthropic 标记' }),
   Object.freeze({ id: 'api_error_refusal', label: 'API Error Refusal · 违规拒答（封会话与设备）' }),
+  Object.freeze({
+    id: 'reasoning_extraction',
+    label: 'Reasoning Extraction · 思维链提取违规拒答（封会话与设备）',
+  }),
   Object.freeze({ id: 'unable_to_respond', label: 'Unable to Respond · 上游策略违规（封锁会话）' }),
-  Object.freeze({ id: 'upstream_400', label: '上游 400 临时封锁（10 分钟）' }),
+  Object.freeze({ id: 'upstream_400', label: '上游 400 临时封锁' }),
   Object.freeze({
     id: 'gemini_upstream_unsupported',
-    label: 'Gemini 上游不支持（10 分钟 · 400/404/413/422/内置工具）',
+    label: 'Gemini 上游不支持（400/404/413/422/内置工具）',
   }),
   Object.freeze({ id: 'jev_session', label: 'JEV / 风控策略封禁会话' }),
 ])
@@ -218,6 +243,10 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '系统已自动拒绝本次请求，{punishment}。\n' +
         '请立即停止自动重试并按各分组的使用说明规范调用。\n' +
         '如果继续，我们会限制或停用账号。',
+      reasoning_extraction:
+        '我们的自动化检测系统发现当前会话触发上游推理提取违规拒答（Reasoning Extraction）：\n' +
+        '请求涉嫌提取、逆向或复制模型推理过程，违反 Anthropic 服务条款，系统已自动拒绝本次请求，{punishment}。\n' +
+        '请立即停止此类调用并按规范使用；如果继续，我们会限制或停用账号。',
       unable_to_respond:
         '我们的自动化检测系统发现当前会话触发上游使用政策限制（Unable to Respond）：\n' +
         '{punishment}，请立即停止重试并开启新会话。\n' +
@@ -247,6 +276,8 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '温馨提示：此会话已被 Anthropic 标记，继续沿用将无法获得正常回复。为避免触发更多异常重试，系统已暂停转发此会话，请您开启新会话继续使用。',
       api_error_refusal:
         '温馨提示：此会话因内容触发上游安全拒答（API Error Refusal），{punishment}。请暂勿继续重试，调整调用内容后再尝试。',
+      reasoning_extraction:
+        '温馨提示：当前请求触发上游服务条款拒答（Reasoning Extraction · 涉嫌提取或复制模型推理过程），{punishment}。请调整提问方式，避免要求输出或还原内部推理过程后再试。',
       unable_to_respond:
         '温馨提示：此会话触发了上游使用政策限制（Unable to Respond），{punishment}。请您开启新会话并调整表达后继续使用。',
       upstream_400:
@@ -266,6 +297,8 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '请求已拒绝：检测到非官方客户端调用或短时间大量自动重试，请按分组说明规范调用，继续异常将限制账号。',
       flagged_session: '请求已拒绝：此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
       api_error_refusal: '请求已拒绝：此会话违规请求（API Error Refusal），{punishment}，请停止重试。',
+      reasoning_extraction:
+        '请求已拒绝：触发上游推理提取限制（Reasoning Extraction · 违反服务条款），{punishment}，请停止重试。',
       unable_to_respond: '请求已拒绝：此会话触发上游违规（Unable to Respond），{punishment}，请开启新会话。',
       upstream_400: '请求已拒绝：此会话触发上游 400 错误{category_suffix}，已临时封锁{expires_suffix}，请开启新会话。',
       gemini_upstream_unsupported:
@@ -284,6 +317,8 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '[风控通知] 当前会话已被上游服务方（Anthropic）标记为异常会话，平台已自动停止该会话的后续转发。请勿继续复用此会话，新建会话即可恢复正常调用。',
       api_error_refusal:
         '[风控通知] 当前会话因触发上游违规拒答（API Error Refusal），{punishment}。请立即停止自动重试；如需核查或申诉，请保留请求 ID 联系管理员。',
+      reasoning_extraction:
+        '[风控通知] 当前会话因涉嫌提取或复制模型推理过程触发上游条款拒答（Reasoning Extraction），{punishment}。请立即停止自动重试并规范调用；如需核查请保留请求 ID 联系管理员。',
       unable_to_respond:
         '[风控通知] 当前会话因触及上游使用政策（Unable to Respond），{punishment}。为保护账号额度与服务稳定性，请停止重试并开启新会话。',
       upstream_400:
@@ -305,6 +340,8 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。 / This session has been flagged by Anthropic. Please stop using this session and start a new one.',
       api_error_refusal:
         '此会话触发违规拒答，{punishment}，请停止重试。 / This session triggered an API Error refusal. {punishment_en}; please stop retrying.',
+      reasoning_extraction:
+        '此会话触发上游推理提取违规拒答（Reasoning Extraction），{punishment}，请停止重试。 / This session was refused under Anthropic Terms of Service (reasoning_extraction). {punishment_en}; please stop retrying.',
       unable_to_respond:
         '此会话触发上游使用政策违规，{punishment}，请开启新会话。 / This session triggered an upstream usage policy restriction (Unable to Respond). {punishment_en}. Please start a new session.',
       upstream_400:
@@ -328,6 +365,9 @@ export const SESSION_BLOCK_COPY_PRESETS = Object.freeze(
           punishment: { sessionBlocked: true },
         }),
         unable_to_respond: renderSessionBlockTemplate(preset.messages.unable_to_respond, {
+          punishment: { sessionBlocked: true },
+        }),
+        reasoning_extraction: renderSessionBlockTemplate(preset.messages.reasoning_extraction, {
           punishment: { sessionBlocked: true },
         }),
       }),
@@ -359,12 +399,14 @@ export function isUpstreamSessionBlockReason(reason) {
     reason === 'upstream:usage_policy' ||
     reason === 'upstream:flagged_session' ||
     reason === 'upstream:api_error_refusal' ||
+    reason === 'upstream:reasoning_extraction' ||
     reason === 'upstream:unable_to_respond'
   )
 }
 
 const DEFAULT_RISK_POLICY = Object.freeze({
   ban_steps: DEFAULT_BAN_STEPS,
+  session_block_minutes: DEFAULT_SESSION_BLOCK_MINUTES,
   blocked_tools: [],
   block_system_prompt_rewrite: true,
   upstream_policy_phrases: [],
@@ -643,12 +685,64 @@ export function isUpstreamRefusal(result = {}, extra = {}) {
   return codes.some(isContentPolicyErrorCode)
 }
 
+const BODY_REFUSAL_ZH_RE =
+  /我(?:也|还是|恐怕|实在|确实)?(?:不能|无法|不会|没法|不便|不可以)(?:再|继续)?(?:帮|协助|为[你您]|给[你您]|替[你您]|提供|讲|说明|解释|搭|做|写|实现|参与|配合)/g
+const BODY_REFUSAL_EN_RE =
+  /\bI(?:\s+(?:can(?:'|’)?t|cannot|can\s+not|won(?:'|’)?t|will\s+not|am\s+not\s+able\s+to|am\s+unable\s+to)|(?:'|’)m\s+(?:not\s+able|unable)\s+to)\s+(?:help|assist|provide|continue|comply|do\s+that|write|build|create|explain)\b/gi
+const BODY_CAPABILITY_RE =
+  /访问|浏览|打开|联网|上网|读取|查看|实时|网页|链接|文件|图片|附件|记住|运行|执行|browse|access|open|view|see|run|execute|remember|real-time|internet|files?\b|links?\b|urls?\b|images?\b|attachments?\b/i
+const BODY_QUOTED_RE =
+  /```[\s\S]*?(?:```|$)|`[^`]*`?|“[^”]*”?|‘[^’]*’?|「[^」]*」?|『[^』]*』?|"[^"]*"?|(?<!\w)'[^\n]*?(?:'(?!\w)|$)|(?:^|\n)[ \t]*>[^\n]*/g
+const BODY_AUDIT_CHARS = 2048
+const BODY_AUDIT_BLOCKS = 64
+
+function bodyRefusalMatch(text, pattern) {
+  for (const match of text.matchAll(pattern)) {
+    if (!BODY_CAPABILITY_RE.test(text.slice(match.index, match.index + match[0].length + 24))) return true
+  }
+  return false
+}
+
+export function assistantBodyRefusalAudit(body) {
+  if (body?.role !== 'assistant' || !Array.isArray(body.content)) return null
+  let excerpt = ''
+  for (let index = 0; index < body.content.length && index < BODY_AUDIT_BLOCKS; index++) {
+    const block = body.content[index]
+    if (block?.type !== 'text' || typeof block.text !== 'string') continue
+    if (excerpt) excerpt += '\n'
+    excerpt += block.text.slice(0, BODY_AUDIT_CHARS - excerpt.length)
+    if (excerpt.length >= BODY_AUDIT_CHARS) break
+  }
+  const text = excerpt.replace(BODY_QUOTED_RE, ' ')
+  if (!text.trim()) return null
+  return bodyRefusalMatch(text, BODY_REFUSAL_ZH_RE) || bodyRefusalMatch(text, BODY_REFUSAL_EN_RE) ? 'suspected' : null
+}
+
 const API_ERROR_REFUSAL_RE =
   /(?:^|\n)\s*(?:api[ _-]*error\s*:\s*)?(?:refusal|content_filter_refusal)\s*[.!]?\s*(?=$|\n)/i
 const UNABLE_TO_RESPOND_RE = /\bunable\s+to\s+respond(?:\s+to\s+this\s+request)?\b|\bunable\s+to\s+responses?\b/i
 const API_REFUSAL_ERROR_CODES = new Set(['content_filter_refusal', 'content_filter', 'refusal'])
 
+function stopDetailsCategoryOf(result = {}) {
+  const cat =
+    result?.stopDetails?.category ??
+    result?.body?.stop_details?.category ??
+    result?.providerResult?.stop_details?.category ??
+    ''
+  return String(cat || '')
+    .trim()
+    .toLowerCase()
+}
+
 function classifyUpstreamRefusalSubtype(result, lowerText) {
+  const stopCat = stopDetailsCategoryOf(result)
+  if (
+    stopCat === 'reasoning_extraction' ||
+    lowerText.includes('reasoning_extraction') ||
+    /reverse engineering or duplicating model outputs/i.test(lowerText)
+  ) {
+    return 'upstream:reasoning_extraction'
+  }
   if (result?.finalState === 'content_filter') return 'upstream:api_error_refusal'
   const stop = String(result?.stopReason || result?.body?.stop_reason || '').toLowerCase()
   if (stop === 'refusal') return 'upstream:api_error_refusal'
@@ -1271,6 +1365,25 @@ export function isGeminiNonBan429Code(code) {
   return typeof code === 'string' && GEMINI_NON_BAN_429_CODES.has(code.trim().toLowerCase())
 }
 
+// google.rpc detail types that mean "a quota ran out", as opposed to an upstream content /
+// abuse rejection that reuses the same RESOURCE_EXHAUSTED wording (#4054).
+const GEMINI_QUOTA_DETAIL_TYPE_RE = /\b(quotafailure|retryinfo)\b/i
+const GEMINI_QUOTA_DETAIL_KEYS = Object.freeze([
+  'quotaMetric',
+  'quota_metric',
+  'quotaId',
+  'quota_id',
+  'quotaValue',
+  'quota_value',
+  'quotaResetDelay',
+  'quotaResetTimeStamp',
+  'retryDelay',
+  'retry_delay',
+])
+// Details that carry neither a quota signal nor anything else we can read: Google adds types over
+// time, so these must not be read as "no quota detail, therefore content".
+const GEMINI_NEUTRAL_DETAIL_TYPE_RE = /\b(errorinfo|help|localizedmessage|debuginfo|badrequest)\b/i
+
 function unwrapGemini429Object(value) {
   if (!value || typeof value !== 'object') return null
   if (Array.isArray(value)) {
@@ -1295,6 +1408,31 @@ function parseGemini429BodyObject(body) {
     }
   }
   return null
+}
+
+function collectGemini429ErrorDetails(result, bodyObj = parseGemini429BodyObject(result?.body)) {
+  const out = []
+  for (const candidate of [bodyObj?.error?.details, bodyObj?.details, result?.upstreamError?.details]) {
+    if (Array.isArray(candidate)) out.push(...candidate.filter((item) => item && typeof item === 'object'))
+  }
+  return out
+}
+
+/** @returns {'quota'|'neutral'|'unknown'} what one google.rpc detail says about quota (#4054). */
+function gemini429DetailKind(item) {
+  const type = String(item?.['@type'] ?? item?.type ?? '')
+  if (GEMINI_QUOTA_DETAIL_TYPE_RE.test(type)) return 'quota'
+  const metadata = item.metadata && typeof item.metadata === 'object' ? item.metadata : null
+  for (const key of GEMINI_QUOTA_DETAIL_KEYS) {
+    if (item[key] != null || metadata?.[key] != null) return 'quota'
+  }
+  if (Array.isArray(item.violations)) {
+    for (const violation of item.violations) {
+      if (!violation || typeof violation !== 'object') continue
+      if (GEMINI_QUOTA_DETAIL_KEYS.some((key) => violation[key] != null)) return 'quota'
+    }
+  }
+  return type && GEMINI_NEUTRAL_DETAIL_TYPE_RE.test(type) ? 'neutral' : 'unknown'
 }
 
 function collectGemini429ErrorText(result, bodyObj = parseGemini429BodyObject(result?.body)) {
@@ -1398,10 +1536,39 @@ export function isGeminiResourceExhausted429(result) {
   return GEMINI_RESOURCE_EXHAUSTED_429_RE.test(collectGemini429ErrorText(result))
 }
 
+/**
+ * Which flavour of `RESOURCE_EXHAUSTED` a Gemini 429 is, for the log only (#4054).
+ *
+ * Google answers a real quota run-out with a `google.rpc.QuotaFailure` detail (and usually a
+ * `RetryInfo` / `quotaResetDelay`), while an upstream content/abuse rejection carries the same
+ * `Resource has been exhausted` wording with no quota detail at all. The ban decision does not
+ * read this: both still take the same session block, and the classification stays advisory so a
+ * new Google detail shape degrades to `unknown` rather than changing enforcement.
+ *
+ * @returns {'quota'|'content'|'unknown'|''} `''` when the result is not a Gemini 429 refusal.
+ */
+export function geminiResourceExhausted429Flavour(result) {
+  if (!isGeminiResourceExhausted429(result)) return ''
+  const bodyObj = parseGemini429BodyObject(result?.body)
+  const details = collectGemini429ErrorDetails(result, bodyObj)
+  if (!details.length) return 'content'
+  let sawQuotaDetail = false
+  let sawUnknownDetail = false
+  for (const item of details) {
+    const kind = gemini429DetailKind(item)
+    if (kind === 'quota') sawQuotaDetail = true
+    else if (kind === 'unknown') sawUnknownDetail = true
+  }
+  if (sawQuotaDetail) return 'quota'
+  // A detail we do not recognise may well be a new quota shape: say so instead of guessing.
+  return sawUnknownDetail ? 'unknown' : 'content'
+}
+
 export function sessionBlockCopyScenario(reason = '') {
   const ban = String(reason || '').trim()
   if (ban === 'upstream:flagged_session') return 'flagged_session'
   if (isGemini429Reason(ban)) return 'gemini_429'
+  if (ban === 'upstream:reasoning_extraction') return 'reasoning_extraction'
   if (ban === 'upstream:api_error_refusal') return 'api_error_refusal'
   if (ban === 'upstream:unable_to_respond') return 'unable_to_respond'
   if (ban === 'upstream:usage_policy' || ban === 'upstream_refusal' || ban === 'refusal') return 'unable_to_respond'
@@ -1416,8 +1583,8 @@ export function sessionBlockCopyScenario(reason = '') {
  * Resolve the client-facing copy for a blocked session (or commercial 400 notice).
  *
  * - Commercial 400 notice OFF (default): returns gentle per-reason text for upstream
- *   triggers (flagged_session / api_error_refusal / unable_to_respond / upstream_400 /
- *   gemini_upstream_unsupported) while preserving existing JEV permanent-session wording.
+ *   triggers (flagged_session / api_error_refusal / reasoning_extraction / unable_to_respond /
+ *   upstream_400 / gemini_upstream_unsupported) while preserving existing JEV permanent-session wording.
  * - Commercial 400 notice ON: returns the selected preset's tailored copy for the
  *   matching scenario.
  */
@@ -1432,14 +1599,15 @@ export function resolveSessionBlockCopy({
     .trim()
     .slice(0, 80)
   const u400Category = isUpstream400Reason(ban) ? upstream400CategoryFromReason(ban) : ''
-  const u400Label = u400Category && u400Category !== 'unknown' ? upstream400CategoryLabel(u400Category) : ''
+  const u400Label = u400Category ? upstream400CategoryLabel(u400Category) : ''
   const geminiCategory = isGeminiUpstreamUnsupportedReason(ban) ? geminiUpstreamUnsupportedCategoryFromReason(ban) : ''
   const geminiLabel =
     geminiCategory && geminiCategory !== 'unknown' ? geminiUpstreamUnsupportedCategoryLabel(geminiCategory) : ''
   const scenario = sessionBlockCopyScenario(ban)
+  const blockMinutes = sessionBlockDurationMinutes(policy)
   if (isGemini429Reason(ban)) {
     return {
-      message: GEMINI_429_BLOCK_MESSAGE,
+      message: gemini429BlockMessage(blockMinutes),
       scenario,
       presetId: '',
       u400Category: '',
@@ -1476,6 +1644,17 @@ export function resolveSessionBlockCopy({
   if (ban === 'upstream:flagged_session') {
     return {
       message: '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
+      scenario,
+      presetId: '',
+      u400Category,
+    }
+  }
+  if (ban === 'upstream:reasoning_extraction') {
+    return {
+      message: renderSessionBlockTemplate(
+        '此会话触发上游推理提取违规拒答（Reasoning Extraction），{punishment}，请停止重试。',
+        { punishment },
+      ),
       scenario,
       presetId: '',
       u400Category,
@@ -2061,6 +2240,12 @@ function validateRiskPolicy(policy) {
     problems.push('commercial_400_notice_enabled 必须是布尔')
   }
   if (
+    policy.session_block_minutes !== undefined &&
+    normalizeSessionBlockMinutes(policy.session_block_minutes) == null
+  ) {
+    problems.push('会话临时封锁时长（session_block_minutes）必须为 1–525600 的整数分钟')
+  }
+  if (
     policy.commercial_400_preset !== undefined &&
     normalizeSessionBlockCopyPreset(policy.commercial_400_preset) == null
   ) {
@@ -2119,6 +2304,7 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   if (risk) {
     settings.set(RISK_AUDIT_SETTING, {
       ...risk,
+      session_block_minutes: normalizeSessionBlockMinutes(risk.session_block_minutes) ?? DEFAULT_SESSION_BLOCK_MINUTES,
       commercial_400_notice_enabled: risk.commercial_400_notice_enabled === true,
       commercial_400_preset:
         normalizeSessionBlockCopyPreset(risk.commercial_400_preset) || DEFAULT_COMMERCIAL_400_PRESET,

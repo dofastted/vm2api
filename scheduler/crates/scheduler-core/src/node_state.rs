@@ -29,8 +29,22 @@ pub const FLAG_PROBE_IN_FLIGHT: u16 = 1 << 8;
 /// Set when cold maps/overrides/cooldowns need inspection OR before first `sync_fast`.
 pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
 /// Set when `sink_seq > 0` was caused by HTTP 429 rate-limiting (global `restricted_band = 1`).
-/// Pre-commit timeout `sink_seq` leaves this clear so it only demotes within its own tier.
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
+
+/// Effective `sink_seq` at `now_ms`.
+///
+/// A non-429 sink carries `sink_expires_at_ms != 0` and
+/// stops demoting the node once that instant has passed, so it can win a trial request again
+/// without waiting for a success or an operator `unrest`. `expires_at_ms == 0` never expires
+/// (429 sinks and every sink written before this field existed).
+#[inline]
+fn effective_sink_seq_at(sink_seq: u64, expires_at_ms: u64, now_ms: u64) -> u64 {
+    if sink_seq > 0 && expires_at_ms != 0 && now_ms >= expires_at_ms {
+        0
+    } else {
+        sink_seq
+    }
+}
 
 /// Flags that make a node immediately unavailable (regardless of request type).
 pub const HARD_UNAVAIL_FLAGS: u16 =
@@ -94,6 +108,8 @@ pub struct AtomicNodeFast {
     pub rpm_oldest_ms: AtomicU64,
     pub node_cooldown_until_ms: AtomicU64,
     pub sink_seq: AtomicU64,
+    /// Mirror of `NodeMutable::sink_expires_at_ms` (`0` = the sink never expires).
+    pub sink_expires_at_ms: AtomicU64,
     pub quota_5h_bps: AtomicU32,
     pub quota_7d_bps: AtomicU32,
     pub quota_fable_7d_bps: AtomicU32,
@@ -118,6 +134,7 @@ impl Default for AtomicNodeFast {
             rpm_oldest_ms: AtomicU64::new(0),
             node_cooldown_until_ms: AtomicU64::new(0),
             sink_seq: AtomicU64::new(0),
+            sink_expires_at_ms: AtomicU64::new(0),
             quota_5h_bps: AtomicU32::new(0),
             quota_7d_bps: AtomicU32::new(0),
             quota_fable_7d_bps: AtomicU32::new(0),
@@ -209,7 +226,11 @@ impl AtomicNodeFast {
     }
 
     #[inline]
-    pub fn snapshot_metrics_fast(&self, cap: &NodeCapacityConfig) -> NodeMetricsSnapshot {
+    pub fn snapshot_metrics_fast(
+        &self,
+        cap: &NodeCapacityConfig,
+        now_ms: u64,
+    ) -> NodeMetricsSnapshot {
         let (in_f, ext, cached_max, flags) = self.load_packed();
         let eff_max = if cached_max == u16::MAX {
             cap.max_concurrency
@@ -238,7 +259,11 @@ impl AtomicNodeFast {
                 0 => None,
                 ts => Some(ts),
             },
-            sink_seq: self.sink_seq.load(Ordering::Acquire),
+            sink_seq: effective_sink_seq_at(
+                self.sink_seq.load(Ordering::Acquire),
+                self.sink_expires_at_ms.load(Ordering::Acquire),
+                now_ms,
+            ),
             kernel_busy: (flags & FLAG_KERNEL_BUSY) != 0,
         }
     }
@@ -306,6 +331,9 @@ pub struct NodeMutable {
     // Health / cooldown / sink state
     pub sink_seq: u64,
     pub sink_is_rate_limit: bool,
+    /// When a non-429 sink stops demoting the node;
+    /// `0` = never expires (429 sinks always leave this at `0`).
+    pub sink_expires_at_ms: u64,
     pub permanent_unschedulable: bool,
     pub permanent_reason: Option<CompactString>,
     pub node_cooldown_until_ms: u64,
@@ -410,6 +438,7 @@ impl Default for NodeMutable {
             recent_sessions: SmallVec::new(),
             sink_seq: 0,
             sink_is_rate_limit: false,
+            sink_expires_at_ms: 0,
             permanent_unschedulable: false,
             permanent_reason: None,
             node_cooldown_until_ms: 0,
@@ -622,6 +651,8 @@ impl NodeMutable {
         fast.node_cooldown_until_ms
             .store(self.node_cooldown_until_ms, Ordering::Release);
         fast.sink_seq.store(self.sink_seq, Ordering::Release);
+        fast.sink_expires_at_ms
+            .store(self.sink_expires_at_ms, Ordering::Release);
         fast.quota_5h_bps.store(
             (self.quota_util_5h_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
             Ordering::Release,
@@ -1199,6 +1230,12 @@ impl NodeMutable {
         self.compute_soonest_reset_at(0)
     }
 
+    /// `sink_seq` as ranking sees it at `now_ms` (an expired non-429 sink reads as `0`).
+    #[inline]
+    pub fn effective_sink_seq(&self, now_ms: u64) -> u64 {
+        effective_sink_seq_at(self.sink_seq, self.sink_expires_at_ms, now_ms)
+    }
+
     pub fn snapshot_metrics_at(
         &self,
         cap: &NodeCapacityConfig,
@@ -1218,7 +1255,7 @@ impl NodeMutable {
             quota_util_5h_pct: self.effective_quota_5h_pct(now_ms),
             quota_util_7d_pct: self.effective_quota_7d_pct(now_ms),
             soonest_reset_at_ms: self.compute_soonest_reset_at(now_ms),
-            sink_seq: self.sink_seq,
+            sink_seq: self.effective_sink_seq(now_ms),
             kernel_busy: self.kernel_busy,
         }
     }

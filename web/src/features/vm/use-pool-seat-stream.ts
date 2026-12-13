@@ -12,6 +12,32 @@ import { panelFetch } from '@/lib/api'
 import { hasSession } from '@/lib/session'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 
+type QuotaDelta = Pick<
+  Vm,
+  'utilization_5h' | 'utilization_7d' | 'reset_5h' | 'reset_7d'
+> &
+  Partial<Pick<Vm, 'utilization_7d_oi' | 'reset_7d_oi'>> &
+  Pick<NonNullable<Vm['codex_usage']>, 'windows'>
+
+export function mergeQuotaVm(vm: Vm, changes: Record<string, QuotaDelta>): Vm {
+  if (!Object.prototype.hasOwnProperty.call(changes, vm.id)) return vm
+  const { windows, ...quota } = changes[vm.id]
+  if (!windows) return { ...vm, ...quota }
+  return {
+    ...vm,
+    ...quota,
+    codex_usage: {
+      ...vm.codex_usage,
+      windows,
+      quota: {
+        ...vm.codex_usage?.quota,
+        utilization_5h: quota.utilization_5h,
+        utilization_7d: quota.utilization_7d,
+      },
+    },
+  }
+}
+
 const RETRY_MS = 5000
 
 type SseFrame = { event: string; data: string }
@@ -185,6 +211,7 @@ export function usePoolSeatStream() {
     const ctrl = new AbortController()
     let retry: number | undefined
     let liveSnap: PoolSeatSnapshot | null = null
+    const pending = new Map<string, Record<string, QuotaDelta>>()
     let streamOpen = false
     let applying = false
 
@@ -231,6 +258,46 @@ export function usePoolSeatStream() {
       )
     }
 
+    // Save deltas for in-flight polls only. Later polls may have newer data.
+    const applyQuota = (changes: Record<string, QuotaDelta>, target?: string) => {
+      applying = true
+      try {
+        for (const query of qc.getQueryCache().getAll()) {
+          const key = query.queryKey
+          if (!isLiveSeatQueryKey(key) || (target && query.queryHash !== target)) continue
+          if (!target && query.state.fetchStatus === 'fetching') {
+            pending.set(query.queryHash, { ...pending.get(query.queryHash), ...changes })
+          }
+          const merge = (vm: Vm) => mergeQuotaVm(vm, changes)
+          if (key[1] === 'vm') {
+            qc.setQueryData<VmDetailPayload>(key, (old) => {
+              if (!old?.vm) return old
+              const vm = merge(old.vm)
+              if (vm === old.vm) return old
+              const delta = changes[vm.id]
+              return {
+                ...old,
+                vm,
+                ...(old.account && !delta.windows
+                  ? { account: { ...old.account, ...delta } }
+                  : {}),
+              }
+            })
+          } else if (key[1] === 'dashboard') {
+            qc.setQueryData<Dashboard>(key, (old) =>
+              old?.vms ? { ...old, vms: old.vms.map(merge) } : old
+            )
+          } else {
+            qc.setQueryData<VmList>(key, (old) =>
+              old ? { ...old, items: old.items.map(merge) } : old
+            )
+          }
+        }
+      } finally {
+        applying = false
+      }
+    }
+
     const applyLiveSnap = () => {
       if (!liveSnap || applying) return
       applying = true
@@ -245,10 +312,18 @@ export function usePoolSeatStream() {
     // 列表 / 总览 / 详情的 refetch 整份替换缓存。连接还在时，用最近一帧席位盖回去，
     // 否则请求进行中会被发出更早的轮询清成 0。setQueryData 自身的通知在 applying 里跳过。
     const unsubscribe = qc.getQueryCache().subscribe((event) => {
-      if (applying || !streamOpen || !liveSnap) return
-      if (event.type !== 'updated') return
-      if (event.action.type !== 'success') return
+      if (applying || !streamOpen) return
+      if (event.type !== 'updated' && event.type !== 'removed') return
       if (!isLiveSeatQueryKey(event.query.queryKey)) return
+      const key = event.query.queryHash
+      if (event.type === 'removed' || event.action.type === 'error' || event.action.type === 'fetch') {
+        pending.delete(key)
+        return
+      }
+      if (event.action.type !== 'success' || event.action.manual) return
+      const changes = pending.get(key)
+      pending.delete(key)
+      if (changes) applyQuota(changes, key)
       applyLiveSnap()
     })
 
@@ -277,6 +352,12 @@ export function usePoolSeatStream() {
                 const snap = JSON.parse(frame.data) as PoolSeatSnapshot
                 liveSnap = snap
                 applyLiveSnap()
+              } else if (frame.event === 'quota') {
+                const changes = JSON.parse(frame.data) as Record<
+                  string,
+                  QuotaDelta
+                >
+                applyQuota(changes)
               } else if (frame.event === 'proxy') {
                 const snap = JSON.parse(frame.data) as PoolProxySnapshot
                 patchVms((vm) => mergeProxyVm(vm, snap))
@@ -289,6 +370,7 @@ export function usePoolSeatStream() {
       } catch {
         // 网络中断或 abort：abort 由 finally 判定，不重连。
       } finally {
+        pending.clear()
         streamOpen = false
         if (!ctrl.signal.aborted && !fatal) {
           retry = window.setTimeout(() => void connect(), RETRY_MS)

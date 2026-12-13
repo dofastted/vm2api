@@ -231,7 +231,7 @@ import {
   vmOwnerId,
 } from './resource-owner.mjs'
 import { buildUserVmDirectory, parseUserVmPage } from './user-vm-directory.mjs'
-import { servePoolSeatStream } from './pool-seat-stream.mjs'
+import { createQuotaFeed, servePoolSeatStream } from './pool-seat-stream.mjs'
 import { logsToCsv, logsToJsonl, validateLoggingRoutingPatch } from './request-log.mjs'
 import {
   listVms,
@@ -311,9 +311,11 @@ import {
   validateTelemetryRoutingPatch,
 } from '../vm/native-telemetry.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
+import { mapPool } from '../core/map-pool.mjs'
 import * as panel from './panel-api.mjs'
 import { GATEWAY_CAPABILITIES } from '../vm/execution-context.mjs'
 import { withVmLock, atomicWriteJson, isValidVmId, invalidateVmSlotReadCache } from '../vm/vm-file.mjs'
+import { applyRunPlacement, newCragSlotRunPaths, removeRecordedRunPlacement } from '../vm/new-slot-run-dir.mjs'
 import { graduateWarmup, normalizeWarmupConfig, startWarmup, warmupOf, warmupSummary } from '../pool/account-warmup.mjs'
 import { successCountSince } from '../pool/warmup-monitor.mjs'
 import { snapshotDatabaseMetricsAsync } from '../db/database-metrics.mjs'
@@ -336,6 +338,7 @@ import { cragReleasePin, describeKernelCatalog, geminiReleasePin, pullKernelRele
 import {
   hasKernelInstallSafetyHold,
   installKernelTargets,
+  kernelInstallConcurrency,
   cancelKernelInstall,
   cancelAllKernelInstalls,
   listActiveKernelInstalls,
@@ -409,7 +412,7 @@ import {
   dnsUpstreamChain,
 } from '../vm/egress.mjs'
 import { sharedEgressId } from '../vm/shared-egress.mjs'
-import { slotEgressFollowsProxy, slotsStillOnEgress } from '../vm/proxy-egress-guard.mjs'
+import { REBIND_EGRESS_STALE_TAG, slotEgressFollowsProxy, slotsStillOnEgress } from '../vm/proxy-egress-guard.mjs'
 import { socksEndpoint } from '../vm/socks-address.mjs'
 import { collectSlotIdentity } from '../vm/guest-identity.mjs'
 import { applyOfficialFingerprintToVm, reconcileOfficialFingerprints } from '../identity/official-fingerprint.mjs'
@@ -1067,15 +1070,15 @@ async function runKernelSync({
     ? inspectKernelChanges(project, localVms, { routing: routingConfig })
     : syncWrapSample(project, localVms, { routing: routingConfig })
   if (!checkOnly) {
-    for (const item of local.items || []) {
-      if (!item.ok || item.kernel_changed !== true) continue
+    const restartItem = async (item) => {
+      if (!item.ok || item.kernel_changed !== true) return
       const vm = getVm(project, item.id)
       if (!vm || vm.status !== 'running') {
         if (vm && item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
         item.kernel = { ok: true, skipped: true, reason: 'vm_stopped' }
-        continue
+        return
       }
-      if (resolveInferenceEngine(vm, routingConfig) !== 'rust') continue
+      if (resolveInferenceEngine(vm, routingConfig) !== 'rust') return
       writeKernelConfig(project, vm, { routing: routingConfig, timezone: vm.timezone })
       const exec = slotExec(project, vm)
       // A callback may return a plain result instead of a promise; neither may abort the loop.
@@ -1095,6 +1098,16 @@ async function runKernelSync({
         if (item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
       }
     }
+    let restartFailure
+    await mapPool(local.items || [], kernelInstallConcurrency(), async (item) => {
+      if (restartFailure) return
+      try {
+        await restartItem(item)
+      } catch (error) {
+        restartFailure ??= { error }
+      }
+    })
+    if (restartFailure) throw restartFailure.error
   }
   const traits = body.mode === 'traits' && !checkOnly
   if (traits) {
@@ -1345,6 +1358,29 @@ export function createPanelHandler(ctx) {
   const routingConfigPath = ctx.routingConfigPath
   const stickyRouter = ctx.stickyRouter
   const accountQuota = ctx.accountQuota
+  const quotaFeed = createQuotaFeed(() => getCacheRuntime()?.dashboard?.invalidateNamespace('panel-vms'))
+  // `onWindowUpdate` is a single-slot callback assignment, not an event subscription: the last
+  // `createPanelHandler` to run wins. Production builds exactly one handler (`src/server.mjs`),
+  // so this stays a 1:1 binding; tests that build several handlers share one store and therefore
+  // only ever feed the newest handler's `quotaFeed`. Turn these into `on(...)` subscriptions before
+  // any second production handler is introduced, or the earlier one goes silently deaf.
+  if (accountQuota) {
+    accountQuota.onWindowUpdate = (acc) => {
+      const id = acc?.vm_id
+      if (!id) return
+      quotaFeed.update(id, () => {
+        const vm = getVm(cfg.paths.project, id)
+        if (!vm || isCodexVm(vm)) return null
+        const current = panel.findAccount(accountQuota, vm)
+        const uuid = vm.account_uuid || vm.claude?.account_uuid
+        if (!current || (uuid && uuid !== current.account_id)) return null
+        return { quota: panel.quotaFromAccount(current, accountQuota.config) }
+      })
+    }
+  }
+  if (ctx.codexRuntimeStore) {
+    ctx.codexRuntimeStore.onWindowUpdate = (id, read) => quotaFeed.update(id, read)
+  }
   const proxyPool = ctx.proxyPool
   const apiKeyStore = ctx.apiKeyStore
   const apiEndpointStore = ctx.apiEndpointStore
@@ -5369,7 +5405,7 @@ export function createPanelHandler(ctx) {
           ident.role === 'admin' ? String(url.searchParams.get('supplier_id') || '').trim() || null : null
         const bypass = url.searchParams.get('refresh') === '1'
         const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
-          'panel',
+          'panel-vms',
           {
             ep: 'vms',
             scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
@@ -5429,6 +5465,7 @@ export function createPanelHandler(ctx) {
         return servePoolSeatStream({
           req,
           res,
+          quotaFeed,
           hubKey: ctx,
           getScheduler: () => ctx.poolScheduler,
           getSchedulerRuntime: resolveSchedulerRuntime,
@@ -7550,6 +7587,7 @@ export function createPanelHandler(ctx) {
               error: { code: gone.code || 'vm_destroy_failed', message: gone.error || 'VM teardown failed' },
             })
           }
+          removeRecordedRunPlacement(cfg.paths.project, vm)
           // Detach this VM only — do not unbind other slots sharing the SOCKS5.
           try {
             proxyPool.unbindVm(id)
@@ -9313,6 +9351,7 @@ export function createPanelHandler(ctx) {
         stampVmKind(vm, body)
         if (!codexCreate) vm.dataplane = effectiveDataplane
         if (selectedCrag) {
+          applyRunPlacement(vm, newCragSlotRunPaths(cfg.paths.project, vm))
           vm.crag_kernel_version = 'v2'
           // Do not publish a running record before the selected CRAG has passed licensing.
           vm.status = 'stopped'
@@ -11527,6 +11566,23 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'PUT' && p === '/api/panel/jev-intercept') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
+        const bypassId = typeof body?.bypass_api_key_id === 'string' ? body.bypass_api_key_id.trim() : ''
+        if (bypassId) {
+          const key =
+            typeof apiKeyStore?.getByIdAsync === 'function'
+              ? await apiKeyStore.getByIdAsync(bypassId)
+              : apiKeyStore?.getById?.(bypassId)
+          if (!key) {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                type: 'invalid_request_error',
+                code: 'invalid_jev_intercept',
+                message: 'bypass_api_key_id 必须对应现有 API Key',
+              },
+            })
+          }
+        }
         const patched = applyJevPatch(new SettingsRepo(), body || {})
         if (!patched.ok) {
           return json(res, 400, {
@@ -11909,7 +11965,7 @@ export function createPanelHandler(ctx) {
                 vm: getVm(cfg.paths.project, bindVmId),
               })
               if (egress.ok === false) {
-                setScheduleHold(cfg.paths.project, bindVmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_egress_stale' })
+                setScheduleHold(cfg.paths.project, bindVmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
               } else if (worker.ok) {
                 restoreSchedulableIfReady(bindVmId, { by: 'proxy_rebind' })
               }
@@ -12249,7 +12305,7 @@ export function createPanelHandler(ctx) {
           })
           egress = checkSlotEgress(vmId, id, { vm: getVm(cfg.paths.project, vmId) })
           if (egress.ok === false) {
-            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_egress_stale' })
+            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
           } else if (worker.ok) {
             restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
           }
@@ -12361,7 +12417,7 @@ export function createPanelHandler(ctx) {
           })
           egress = checkSlotEgress(vmId, allocated?.id || '', { vm: getVm(cfg.paths.project, vmId) })
           if (egress.ok === false) {
-            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_egress_stale' })
+            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
           } else if (worker.ok) {
             restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
           }

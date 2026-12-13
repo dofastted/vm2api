@@ -58,6 +58,8 @@ jobs:
               - 'test/fixtures/**'
               - 'test/harness.mjs'
               - 'scripts/**/*.mjs'
+              - 'contracts/**'
+              - 'scripts/ci/**'
               - 'package.json'
               - 'package-lock.json'
               - 'pnpm-lock.yaml'
@@ -65,6 +67,8 @@ jobs:
               - '.github/workflows/test.yml'
             rust_scheduler:
               - 'scheduler/**'
+              - 'contracts/**'
+              - 'scripts/ci/**'
               - '.github/workflows/test.yml'
             go_worker:
               - 'worker/**'
@@ -115,7 +119,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.packaging == 'true' || needs.changes.outputs.oauth == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     services:
       postgres:
         image: postgres:18-alpine
@@ -163,9 +167,9 @@ jobs:
           go-version: '1.26.x'
           cache-dependency-path: worker/go.sum
       - uses: dtolnay/rust-toolchain@1.86.0
-        if: needs.changes.outputs.backend == 'true' || inputs.full
+        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'test/unit/scheduler-client.test.mjs') || contains(needs.changes.outputs.unit_tests, 'test/unit/rust-kernel-health.test.mjs')
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.backend == 'true' || inputs.full
+        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'test/unit/scheduler-client.test.mjs') || contains(needs.changes.outputs.unit_tests, 'test/unit/rust-kernel-health.test.mjs')
         env:
           RUSTUP_TOOLCHAIN: '1.86.0'
         with:
@@ -182,7 +186,20 @@ jobs:
           python3 -m unittest discover -s test/deploy -p test_install_pg.py -v
       - name: backend syntax
         if: needs.changes.outputs.backend == 'true'
-        run: find src scripts -name '*.mjs' -print0 | xargs -0 -n1 node --check
+        run: find src scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
+      - name: contract gates (vendored copies, data ownership, surface registry & freeze)
+        if: needs.changes.outputs.backend == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          node scripts/ci/check-contracts.mjs
+          node scripts/ci/check-data-ownership.mjs
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/ci/check-surfaces.mjs --diff FETCH_HEAD..HEAD
+          else
+            node scripts/ci/check-surfaces.mjs
+          fi
       - name: OAuth binary contract
         if: needs.changes.outputs.oauth == 'true' && !inputs.full
         run: |
@@ -204,8 +221,11 @@ jobs:
           if [ "$FULL" = true ] || jq -e 'index("test/unit/egress.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
             (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
           fi
-          # Backend tests (pool-scheduler, api-channel-routing, scheduler-*, rust-kernel-health) spawn bin/kin-scheduler and bin/kin-gateway.
-          (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --release --locked --bin kin-scheduler --bin kin-gateway && mkdir -p ../bin && cp target/release/kin-scheduler ../bin/kin-scheduler && cp target/release/kin-gateway ../bin/kin-gateway)
+          # Only build Rust helper binaries when full sweep or changed Node tests actually spawn them.
+          # Debug profile avoids release LTO/codegen-units=1 overhead in PR CI.
+          if [ "$FULL" = true ] || jq -e 'any(.[]; . == "test/unit/scheduler-client.test.mjs" or . == "test/unit/rust-kernel-health.test.mjs")' <<< "$CHANGED_TESTS" >/dev/null; then
+            (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --locked --bin kin-scheduler --bin kin-gateway && mkdir -p ../bin && cp target/debug/kin-scheduler ../bin/kin-scheduler && cp target/debug/kin-gateway ../bin/kin-gateway)
+          fi
           if [ "$FULL" = true ]; then
             # Four workers for the four vCPUs a standard runner has.
             VM2API_TEST_CONCURRENCY=4 npm run test:unit
@@ -215,7 +235,7 @@ jobs:
             if [ -n "$tests" ]; then
               mapfile -t changed <<< "$tests"
             fi
-            npm run test:ci -- "${changed[@]}"
+            VM2API_TEST_CONCURRENCY=4 npm run test:ci -- "${changed[@]}"
           fi
       - name: Node formatting check
         if: inputs.full
@@ -249,11 +269,29 @@ jobs:
         working-directory: scheduler
         env:
           RUSTUP_TOOLCHAIN: '1.86.0'
+          FULL: ${{ inputs.full }}
         run: |
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
-          cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
+          cargo build --locked --bin kin-gateway
+          if [ "$FULL" = true ]; then
+            cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
+          fi
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - name: contract & route-ownership gates
+        env:
+          GATEWAY_BIN: ${{ github.workspace }}/scheduler/target/debug/kin-gateway
+        run: |
+          node scripts/ci/check-contracts.mjs
+          node scripts/ci/check-data-ownership.mjs
+          node scripts/ci/check-surfaces.mjs
+          bash scripts/ci/route-ownership/ci.sh
 
   go:
     needs: changes
@@ -399,7 +437,7 @@ jobs:
         env:
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
           VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        run: npm run test:unit -- pg-integration pg-redis-cache-e2e sqlite-to-pg-migration bg-migration-guard
+        run: VM2API_TEST_CONCURRENCY=2 npm run test:db
 
   ci:
     needs: [changes, backend, rust, go, web, pg-redis-integration]
