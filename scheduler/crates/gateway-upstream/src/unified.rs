@@ -3815,10 +3815,6 @@ fn resolve_risk_session_id(
     })
 }
 
-pub fn has_panel_diagnostics_pin_header(headers: &HeaderMap) -> bool {
-    extract_pinned_vm_id(headers).is_some()
-}
-
 pub fn is_panel_diagnostics_request(api_key: &ApiKeyAuthRecord, headers: &HeaderMap) -> bool {
     let is_master = api_key.role.eq_ignore_ascii_case("master") || api_key.id == "__master__";
     if !is_master {
@@ -8339,6 +8335,7 @@ impl FailoverRunner {
                                     Some(class.reason.as_str()),
                                     &err_text,
                                     deadline,
+                                    inflight_token.clone(),
                                     gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                                 )
                                 .await,
@@ -8429,6 +8426,7 @@ impl FailoverRunner {
                             err_text.clone(),
                             None,
                             deadline,
+                            inflight_token.clone(),
                         )
                         .await;
                     }
@@ -8852,6 +8850,7 @@ impl FailoverRunner {
                                         String::new(),
                                         Some("refusal"),
                                         deadline,
+                                        inflight_token.clone(),
                                     )
                                     .await;
                                 }
@@ -9130,6 +9129,7 @@ impl FailoverRunner {
                                     String::new(),
                                     Some("refusal"),
                                     deadline,
+                                    inflight_token.clone(),
                                 )
                                 .await;
                             }
@@ -9356,6 +9356,7 @@ impl FailoverRunner {
                                             Some(err.code.as_str()),
                                             &err.message,
                                             deadline,
+                                            inflight_token.clone(),
                                             gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                                         )
                                         .await,
@@ -10406,6 +10407,7 @@ impl FailoverRunner {
                                                 Some(err.code.as_str()),
                                                 &err.message,
                                                 deadline,
+                                                inflight_token.clone(),
                                                 gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                                             )
                                             .await,
@@ -12677,10 +12679,12 @@ impl FailoverRunner {
         err_text: String,
         stop_reason: Option<&'static str>,
         deadline: Instant,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let req_id_log = request_id.clone();
         let mut risk_task = tokio::spawn(async move {
+            let _inflight = inflight_token;
             let _ = pre_dispatch
                 .record_upstream_400_refusal_or_session_ban(
                     &principal,
@@ -12730,6 +12734,7 @@ impl FailoverRunner {
         error_code: Option<&str>,
         error_text: &str,
         deadline: Instant,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
         log_ctx: Gemini429StopLossLogCtx<'_>,
     ) -> RenderedClientResponse {
         let principal = RiskPrincipal {
@@ -12747,6 +12752,7 @@ impl FailoverRunner {
         let ban_model_bg = ban_model.to_owned();
         let prefix_seed_bg = prefix_seed.to_owned();
         let mut ban_task = tokio::spawn(async move {
+            let _inflight = inflight_token;
             pre_dispatch
                 .record_gemini_429_session_ban(
                     &principal_bg,
@@ -22187,28 +22193,36 @@ mod tests {
             "x-session-id",
             HeaderValue::from_static("sess-gem-429-stalled"),
         );
+        let inflight_marker = Arc::new(());
+        let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::clone(&inflight_marker) as Arc<dyn std::any::Any + Send + Sync>;
         let t0 = Instant::now();
         let out = runner
-            .execute_unified(UnifiedRequestContext {
-                request_id: CompactString::const_new("req-gem-429-stalled"),
-                endpoint_kind: InboundEndpointKind::Gemini {
-                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+            .execute_unified_with_deadline(
+                UnifiedRequestContext {
+                    request_id: CompactString::const_new("req-gem-429-stalled"),
+                    endpoint_kind: InboundEndpointKind::Gemini {
+                        path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                    },
+                    method: "POST".to_owned(),
+                    path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                    headers: hdrs,
+                    raw_body: Bytes::from_static(
+                        br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
+                    ),
+                    api_key: ApiKeyAuthRecord {
+                        id: CompactString::const_new("ak-gem-stalled"),
+                        status: CompactString::const_new("active"),
+                        ..Default::default()
+                    },
+                    client_ip: Some(CompactString::const_new("127.0.0.1")),
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
                 },
-                method: "POST".to_owned(),
-                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
-                headers: hdrs,
-                raw_body: Bytes::from_static(
-                    br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
-                ),
-                api_key: ApiKeyAuthRecord {
-                    id: CompactString::const_new("ak-gem-stalled"),
-                    status: CompactString::const_new("active"),
-                    ..Default::default()
-                },
-                client_ip: Some(CompactString::const_new("127.0.0.1")),
-                device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
-            })
+                None,
+                None,
+                Some(inflight_token),
+            )
             .await
             .unwrap();
         let UnifiedExecutionOutcome::Immediate(rendered) = out else {
@@ -22234,14 +22248,282 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(ban_done.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            Arc::strong_count(&inflight_marker),
+            2,
+            "detached Gemini 429 ban task must retain inflight_token until completion"
+        );
 
         gate_open.store(true, Ordering::SeqCst);
         gate_notify.notify_waiters();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while ban_done.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        while (ban_done.load(Ordering::SeqCst) == 0 || Arc::strong_count(&inflight_marker) > 1)
+            && tokio::time::Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(ban_done.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&inflight_marker), 1);
+        assert_eq!(eng.health().active_leases, 0);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_refusal_stalled_risk_store_retains_inflight_token_and_respects_deadline() {
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct GatedRefusalGate {
+            refusal_done: Arc<AtomicUsize>,
+            gate_open: Arc<AtomicBool>,
+            gate_notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl gateway_risk::PreDispatchGate for GatedRefusalGate {
+            async fn evaluate(
+                &self,
+                _: &gateway_risk::PreDispatchInput<'_>,
+            ) -> Result<PreDispatchDecision, gateway_risk::RiskError> {
+                Ok(PreDispatchDecision::Allow)
+            }
+            async fn record_upstream_400_refusal_or_session_ban(
+                &self,
+                _: &gateway_store::RiskPrincipal,
+                _: &str,
+                _: u16,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<gateway_store::BanRecord>, gateway_risk::RiskError> {
+                loop {
+                    let notified = self.gate_notify.notified();
+                    if self.gate_open.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    notified.await;
+                }
+                self.refusal_done.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let (url, srv) = spawn_qa_mock_server(move |_req| async move {
+            http::Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from_static(
+                    br#"{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}"#,
+                )))
+                .unwrap()
+        })
+        .await;
+
+        let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-refusal-inflight"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-refusal"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-refusal"),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    queue_wait_ms: 0,
+                    recovery_wait_ms: 0,
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm-refusal"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-refusal"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                        prompt_mask_override: None,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        struct VmFleetStore {
+            routing: Value,
+            vms: Vec<gateway_store::VmRuntimeRecord>,
+        }
+        impl FleetSnapshotStore for VmFleetStore {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: self.routing.clone(),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == vm_id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms.iter().cloned().map(Arc::new).collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                vec![]
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Err(gateway_store::StoreError::NotFound("no token".into()))
+            }
+        }
+
+        let fleet = Arc::new(VmFleetStore {
+            routing: json!({
+                "failover": {
+                    "max_account_switches": 0,
+                    "total_retry_deadline_ms": 150
+                }
+            }),
+            vms: vec![gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-refusal"),
+                node_key: CompactString::const_new("claude_vm:vm-refusal"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("vm-refusal")),
+                proxy_url: Some(url),
+                schedulable: true,
+                ..Default::default()
+            }],
+        });
+
+        let refusal_done = Arc::new(AtomicUsize::new(0));
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let gate_notify = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(GatedRefusalGate {
+            refusal_done: Arc::clone(&refusal_done),
+            gate_open: Arc::clone(&gate_open),
+            gate_notify: Arc::clone(&gate_notify),
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&eng),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            gate,
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet.clone(),
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+
+        let inflight_marker = Arc::new(());
+        let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::clone(&inflight_marker) as Arc<dyn std::any::Any + Send + Sync>;
+        let t0 = Instant::now();
+        let out = runner
+            .execute_unified_with_deadline(
+                UnifiedRequestContext {
+                    request_id: CompactString::const_new("req-refusal-stalled"),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from_static(
+                        br#"{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}"#,
+                    ),
+                    api_key: ApiKeyAuthRecord {
+                        id: CompactString::const_new("ak-refusal"),
+                        status: CompactString::const_new("active"),
+                        ..Default::default()
+                    },
+                    client_ip: Some(CompactString::const_new("127.0.0.1")),
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                },
+                None,
+                None,
+                Some(inflight_token),
+            )
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(rendered) = out else {
+            panic!("expected Immediate 400");
+        };
+        assert_eq!(rendered.status, StatusCode::BAD_REQUEST);
+        assert!(
+            t0.elapsed() < Duration::from_millis(350),
+            "upstream refusal record stalled past pre-commit deadline: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(refusal_done.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            Arc::strong_count(&inflight_marker),
+            2,
+            "detached refusal risk write must retain inflight_token until completion"
+        );
+
+        gate_open.store(true, Ordering::SeqCst);
+        gate_notify.notify_waiters();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while (refusal_done.load(Ordering::SeqCst) == 0 || Arc::strong_count(&inflight_marker) > 1)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(refusal_done.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&inflight_marker), 1);
         assert_eq!(eng.health().active_leases, 0);
 
         srv.abort();

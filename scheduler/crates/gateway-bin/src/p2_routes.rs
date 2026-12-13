@@ -8,10 +8,10 @@
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
+    GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_gate_quota_bounded,
     authenticate_and_peek_quota, current_time_ms, extract_api_key_token_with_uri,
     extract_client_ip, extract_device_id, flatten_headers_lowercase, is_model_allowed_by_key,
-    localized_error_response, proxy_http_streaming,
+    localized_error_response, proxy_http_streaming, rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::body::Body;
@@ -4841,29 +4841,23 @@ async fn handle_alpha_search_inner(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let api_key = match tokio::time::timeout_at(
+    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota_bounded(
+        dp,
+        &state.handover,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        WireProtocol::OpenAiResponses,
+        true,
         action_deadline,
-        authenticate_and_check_quota(
-            dp,
-            state.rate_limiter.as_ref(),
-            &parts.headers,
-            &parts.uri,
-            WireProtocol::OpenAiResponses,
-        ),
+        format!("Codex search pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
     )
     .await
     {
-        Ok(Ok(k)) => k,
-        Ok(Err(resp)) => return resp,
-        Err(_) => {
-            return localized_error_response(
-                WireProtocol::OpenAiResponses,
-                504,
-                "gateway_timeout",
-                format!("Codex search pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
-            );
-        }
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
+    let key_id_for_rb = api_key.id.clone();
     let (conc_permit, api_key) = match tokio::time::timeout_at(
         action_deadline,
         acquire_action_conc_and_recheck_quota(
@@ -4877,8 +4871,30 @@ async fn handle_alpha_search_inner(
     .await
     {
         Ok(Ok(v)) => v,
-        Ok(Err(resp)) => return resp,
+        Ok(Err(resp)) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    key_id_for_rb.as_str(),
+                    reset_ms,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
         Err(_) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    key_id_for_rb.as_str(),
+                    reset_ms,
+                    action_deadline,
+                )
+                .await;
+            }
             return localized_error_response(
                 WireProtocol::OpenAiResponses,
                 504,
@@ -5177,33 +5193,27 @@ async fn handle_images_inner(
         }
     }
 
-    let api_key = match tokio::time::timeout_at(
+    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota_bounded(
+        dp,
+        &state.handover,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        WireProtocol::OpenAiResponses,
+        true,
         action_deadline,
-        authenticate_and_check_quota(
-            dp,
-            state.rate_limiter.as_ref(),
-            &parts.headers,
-            &parts.uri,
-            WireProtocol::OpenAiResponses,
-        ),
+        format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
     )
     .await
     {
-        Ok(Ok(k)) => k,
-        Ok(Err(resp)) => return resp,
-        Err(_) => {
-            return localized_error_response(
-                WireProtocol::OpenAiResponses,
-                504,
-                "gateway_timeout",
-                format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
-            );
-        }
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
 
     let group_type = api_key.effective_group_type();
     let is_gemini_image_key = !api_key.is_master_session() && group_type == "gemini";
     let wants_gemini_images = is_gemini_image_key || is_gemini_image_model;
+    let key_id_for_rb = api_key.id.clone();
 
     let (conc_permit, api_key) = match tokio::time::timeout_at(
         action_deadline,
@@ -5218,8 +5228,30 @@ async fn handle_images_inner(
     .await
     {
         Ok(Ok(v)) => v,
-        Ok(Err(resp)) => return resp,
+        Ok(Err(resp)) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    key_id_for_rb.as_str(),
+                    reset_ms,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
         Err(_) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    key_id_for_rb.as_str(),
+                    reset_ms,
+                    action_deadline,
+                )
+                .await;
+            }
             return localized_error_response(
                 WireProtocol::OpenAiResponses,
                 504,

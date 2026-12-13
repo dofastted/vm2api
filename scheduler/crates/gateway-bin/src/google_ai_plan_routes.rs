@@ -22,9 +22,9 @@ use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
-    authenticate_and_gate_quota, authenticate_and_peek_quota, current_time_ms, extract_client_ip,
-    extract_device_id, is_internal_token_authorized, is_model_allowed_by_key,
-    localized_error_response, resolve_request_id,
+    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, current_time_ms,
+    extract_client_ip, extract_device_id, is_internal_token_authorized, is_model_allowed_by_key,
+    localized_error_response, resolve_request_id, rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::body::Body;
@@ -560,29 +560,21 @@ pub async fn handle_native_interactions(
             }
         };
 
-    let (api_key, rpm_reset_at_ms) = match tokio::time::timeout_at(
+    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota_bounded(
+        dp,
+        &state.handover,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        WireProtocol::Gemini,
+        true,
         req_deadline,
-        authenticate_and_gate_quota(
-            dp,
-            state.rate_limiter.as_ref(),
-            &parts.headers,
-            &parts.uri,
-            WireProtocol::Gemini,
-            true,
-        ),
+        format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
     )
     .await
     {
-        Ok(Ok(res)) => res,
-        Ok(Err(resp)) => return resp,
-        Err(_) => {
-            return localized_error_response(
-                WireProtocol::Gemini,
-                504,
-                "gateway_timeout",
-                format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
-            );
-        }
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
 
     let snap = dp.engine.config_snapshot();
@@ -590,9 +582,14 @@ pub async fn handle_native_interactions(
         Ok(a) => a,
         Err((status, code, msg)) => {
             if let Some(reset_ms) = rpm_reset_at_ms {
-                dp.auth_store
-                    .rollback_rpm(api_key.id.as_str(), reset_ms)
-                    .await;
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    reset_ms,
+                    req_deadline,
+                )
+                .await;
             }
             return localized_error_response(WireProtocol::Gemini, status, code, msg);
         }
@@ -604,9 +601,14 @@ pub async fn handle_native_interactions(
             Ok(v) => v,
             Err(msg) => {
                 if let Some(reset_ms) = rpm_reset_at_ms {
-                    dp.auth_store
-                        .rollback_rpm(api_key.id.as_str(), reset_ms)
-                        .await;
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reset_ms,
+                        req_deadline,
+                    )
+                    .await;
                 }
                 return localized_error_response(WireProtocol::Gemini, 400, "invalid_request", msg);
             }
@@ -615,9 +617,14 @@ pub async fn handle_native_interactions(
 
     if !api_key.allows_model(spec.id) {
         if let Some(reset_ms) = rpm_reset_at_ms {
-            dp.auth_store
-                .rollback_rpm(api_key.id.as_str(), reset_ms)
-                .await;
+            rollback_rpm_bounded(
+                dp,
+                &state.handover,
+                api_key.id.as_str(),
+                reset_ms,
+                req_deadline,
+            )
+            .await;
         }
         return localized_error_response(
             WireProtocol::Gemini,
@@ -636,21 +643,27 @@ pub async fn handle_native_interactions(
         Ok(Ok(p)) => p,
         Ok(Err(resp)) => {
             if let Some(reset_ms) = rpm_reset_at_ms {
-                dp.auth_store
-                    .rollback_rpm(api_key.id.as_str(), reset_ms)
-                    .await;
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    reset_ms,
+                    req_deadline,
+                )
+                .await;
             }
             return resp;
         }
         Err(_) => {
             if let Some(reset_ms) = rpm_reset_at_ms {
-                let auth_store = Arc::clone(&dp.auth_store);
-                let key_id = api_key.id.clone();
-                let inflight_rb = inflight;
-                tokio::spawn(async move {
-                    let _inflight = inflight_rb;
-                    auth_store.rollback_rpm(key_id.as_str(), reset_ms).await;
-                });
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    reset_ms,
+                    req_deadline,
+                )
+                .await;
             }
             return localized_error_response(
                 WireProtocol::Gemini,

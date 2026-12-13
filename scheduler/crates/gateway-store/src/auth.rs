@@ -460,6 +460,86 @@ end
 return 1
 "#;
 
+const CHECK_AND_INCR_RPM_LUA: &str = r#"
+local cur = tonumber(redis.call('GET', KEYS[1]) or '0') or 0
+local limit = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+if cur >= limit then
+  return {0, cur}
+end
+local next = redis.call('INCR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], ttl)
+return {1, next}
+"#;
+
+struct ScopeSlotGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl ScopeSlotGuard {
+    fn new(cb: Box<dyn FnOnce() + Send>) -> Self {
+        Self(Some(cb))
+    }
+
+    fn take(mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.0.take()
+    }
+}
+
+impl Drop for ScopeSlotGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.0.take() {
+            cb();
+        }
+    }
+}
+
+struct PendingRedisSlotGuard {
+    armed: bool,
+    cache: Arc<GatewayCache>,
+    conn: redis::aio::ConnectionManager,
+    slot_key: String,
+    active_key: String,
+    token: String,
+    scope: String,
+    rt: Option<tokio::runtime::Handle>,
+}
+
+impl PendingRedisSlotGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRedisSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(rt) = self.rt.take() else {
+            return;
+        };
+        let cache = Arc::clone(&self.cache);
+        let mut conn = self.conn.clone();
+        let slot_key = std::mem::take(&mut self.slot_key);
+        let active_key = std::mem::take(&mut self.active_key);
+        let token = std::mem::take(&mut self.token);
+        let scope = std::mem::take(&mut self.scope);
+        rt.spawn(async move {
+            let script = release_slot_script();
+            let _: Option<i32> = cache
+                .state_redis_op(async {
+                    script
+                        .key(&slot_key)
+                        .key(&active_key)
+                        .arg(&token)
+                        .arg(&scope)
+                        .invoke_async(&mut conn)
+                        .await
+                })
+                .await;
+        });
+    }
+}
+
 fn accumulate_key_usage_script() -> &'static Script {
     static SCRIPT: OnceLock<Script> = OnceLock::new();
     SCRIPT.get_or_init(|| Script::new(ACCUMULATE_KEY_USAGE_LUA))
@@ -488,6 +568,11 @@ fn acquire_slot_script() -> &'static Script {
 fn release_slot_script() -> &'static Script {
     static SCRIPT: OnceLock<Script> = OnceLock::new();
     SCRIPT.get_or_init(|| Script::new(RELEASE_SLOT_LUA))
+}
+
+fn check_and_incr_rpm_script() -> &'static Script {
+    static SCRIPT: OnceLock<Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| Script::new(CHECK_AND_INCR_RPM_LUA))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1654,6 +1739,16 @@ impl GatewayAuthStore {
                 .redis_key(&format!("{}{}", CONC_SLOT_PREFIX, scope));
             let active_key = self.cache.redis_key(CONC_ACTIVE_INDEX_KEY);
             let script = acquire_slot_script();
+            let mut pending_guard = PendingRedisSlotGuard {
+                armed: true,
+                cache: Arc::clone(&self.cache),
+                conn: conn.clone(),
+                slot_key: slot_key.clone(),
+                active_key: active_key.clone(),
+                token: token.to_string(),
+                scope: scope.to_string(),
+                rt: tokio::runtime::Handle::try_current().ok(),
+            };
             let res: Option<i32> = self
                 .cache
                 .state_redis_op(async {
@@ -1670,6 +1765,7 @@ impl GatewayAuthStore {
                 .await;
             match res {
                 Some(1) => {
+                    pending_guard.disarm();
                     let release_cache = Arc::clone(&self.cache);
                     let release_conn = conn.clone();
                     let release_token = token.to_string();
@@ -1699,9 +1795,11 @@ impl GatewayAuthStore {
                     return Ok(on_drop);
                 }
                 Some(_) => {
+                    pending_guard.disarm();
                     return Err(());
                 }
                 None => {
+                    // `pending_guard` stays armed on drop in case Redis committed before timeout/circuit trip.
                     // Fail-open to local concurrency tracker if Redis timed out / tripped circuit.
                 }
             }
@@ -1733,6 +1831,74 @@ impl GatewayAuthStore {
             }
         });
         Ok(on_drop)
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn acquire_key_and_user_concurrency_inner(
+        &self,
+        key_id: &str,
+        key_max: u32,
+        user_id: Option<&str>,
+        user_max: u32,
+        #[cfg(test)] pause_before_user: Option<(&tokio::sync::Notify, &tokio::sync::Notify)>,
+    ) -> Result<ConcurrencyPermit, StoreError> {
+        let seq = self.slot_seq.fetch_add(1, Ordering::Relaxed);
+        let token = format!("{}:{}:{seq}", std::process::id(), current_time_ms());
+
+        let key_guard = if key_max > 0 {
+            let scope = format!("key:{key_id}");
+            match self.acquire_scope_slot(&scope, &token, key_max).await {
+                Ok(cb) => Some(ScopeSlotGuard::new(cb)),
+                Err(()) => {
+                    return Err(StoreError::ConcurrencyLimitExceeded {
+                        key_id: key_id.to_string(),
+                        max: key_max,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        #[cfg(test)]
+        if let Some((entered, gate)) = pause_before_user {
+            entered.notify_waiters();
+            gate.notified().await;
+        }
+
+        let user_guard = if user_max > 0 {
+            if let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let scope = format!("user:{uid}");
+                match self.acquire_scope_slot(&scope, &token, user_max).await {
+                    Ok(cb) => Some(ScopeSlotGuard::new(cb)),
+                    Err(()) => {
+                        drop(key_guard);
+                        return Err(StoreError::UserConcurrencyLimitExceeded {
+                            user_id: uid.to_string(),
+                            max: user_max,
+                        });
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let on_drop: Option<Box<dyn FnOnce() + Send>> = match (
+            key_guard.and_then(ScopeSlotGuard::take),
+            user_guard.and_then(ScopeSlotGuard::take),
+        ) {
+            (None, None) => None,
+            (Some(k), None) => Some(k),
+            (None, Some(u)) => Some(u),
+            (Some(k), Some(u)) => Some(Box::new(move || {
+                k();
+                u();
+            })),
+        };
+        Ok(ConcurrencyPermit::new(key_id, token, on_drop))
     }
 
     fn prune_local_rpm(&self, now_ms: u64) {
@@ -3221,56 +3387,16 @@ impl AuthStore for GatewayAuthStore {
         user_id: Option<&str>,
         user_max: u32,
     ) -> Result<ConcurrencyPermit, StoreError> {
-        let seq = self.slot_seq.fetch_add(1, Ordering::Relaxed);
-        let token = format!("{}:{}:{seq}", std::process::id(), current_time_ms());
-
-        let key_release = if key_max > 0 {
-            let scope = format!("key:{key_id}");
-            match self.acquire_scope_slot(&scope, &token, key_max).await {
-                Ok(cb) => Some(cb),
-                Err(()) => {
-                    return Err(StoreError::ConcurrencyLimitExceeded {
-                        key_id: key_id.to_string(),
-                        max: key_max,
-                    });
-                }
-            }
-        } else {
-            None
-        };
-
-        let user_release = if user_max > 0 {
-            if let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) {
-                let scope = format!("user:{uid}");
-                match self.acquire_scope_slot(&scope, &token, user_max).await {
-                    Ok(cb) => Some(cb),
-                    Err(()) => {
-                        if let Some(cb) = key_release {
-                            cb();
-                        }
-                        return Err(StoreError::UserConcurrencyLimitExceeded {
-                            user_id: uid.to_string(),
-                            max: user_max,
-                        });
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let on_drop: Option<Box<dyn FnOnce() + Send>> = match (key_release, user_release) {
-            (None, None) => None,
-            (Some(k), None) => Some(k),
-            (None, Some(u)) => Some(u),
-            (Some(k), Some(u)) => Some(Box::new(move || {
-                k();
-                u();
-            })),
-        };
-        Ok(ConcurrencyPermit::new(key_id, token, on_drop))
+        #[cfg(test)]
+        {
+            self.acquire_key_and_user_concurrency_inner(key_id, key_max, user_id, user_max, None)
+                .await
+        }
+        #[cfg(not(test))]
+        {
+            self.acquire_key_and_user_concurrency_inner(key_id, key_max, user_id, user_max)
+                .await
+        }
     }
 
     async fn check_and_incr_rpm(
@@ -3291,35 +3417,24 @@ impl AuthStore for GatewayAuthStore {
                 let rkey = self
                     .cache
                     .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
-                let count_opt: Option<i64> = self
+                let script = check_and_incr_rpm_script();
+                let res: Option<(i32, i64)> = self
                     .cache
                     .state_redis_op(async {
-                        let count: i64 =
-                            redis::cmd("INCR").arg(&rkey).query_async(&mut conn).await?;
-                        let _: i64 = redis::cmd("EXPIRE")
-                            .arg(&rkey)
+                        script
+                            .key(&rkey)
+                            .arg(limit as i64)
                             .arg((WIN_SEC * 2) as i64)
-                            .query_async(&mut conn)
-                            .await?;
-                        Ok(count)
+                            .invoke_async(&mut conn)
+                            .await
                     })
                     .await;
-                if let Some(raw_count) = count_opt {
+                if let Some((allowed_flag, raw_count)) = res {
                     let count = raw_count.max(0) as u32;
-                    if count > limit {
-                        let mut decr_conn = conn;
-                        let _: Option<i64> = self
-                            .cache
-                            .state_redis_op(async {
-                                redis::cmd("DECR")
-                                    .arg(&rkey)
-                                    .query_async(&mut decr_conn)
-                                    .await
-                            })
-                            .await;
+                    if allowed_flag == 0 {
                         return Ok(RpmCheckResult {
                             allowed: false,
-                            current: limit.max(count.saturating_sub(1)),
+                            current: limit.max(count),
                             limit,
                             retry_after_sec,
                             reset_at_ms: reset_sec * 1_000,
@@ -6786,6 +6901,110 @@ mod atomic_window_tests {
         assert!(auth.pending_overlay.get(key_id).is_none());
 
         pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn acquire_key_and_user_concurrency_cancel_mid_user_slot_releases_key_slot_immediately() {
+        let db = StoreDatabase::Postgres(
+            build_pg_pool("postgresql://postgres:postgres@127.0.0.1:1/vm2api", 2).unwrap(),
+        );
+        let auth = GatewayAuthStore::new(
+            db,
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            AuthStoreConfig::default(),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let auth_task = Arc::clone(&auth);
+        let entered_task = Arc::clone(&entered);
+        let gate_task = Arc::clone(&gate);
+        let mut fut = Box::pin(async move {
+            auth_task
+                .acquire_key_and_user_concurrency_inner(
+                    "ak_cancel_conc",
+                    1,
+                    Some("u_cancel_conc"),
+                    1,
+                    Some((entered_task.as_ref(), gate_task.as_ref())),
+                )
+                .await
+        });
+
+        let notified = entered.notified();
+        tokio::select! {
+            _ = &mut fut => panic!("paused acquire finished unexpectedly"),
+            _ = notified => {}
+        }
+        assert_eq!(
+            auth.active_concurrency_counts("ak_cancel_conc", Some("u_cancel_conc"))
+                .await,
+            (1, 0),
+            "key slot must be held while paused before user slot"
+        );
+
+        // Cancel/drop the in-flight concurrency future without opening the gate.
+        drop(fut);
+
+        assert_eq!(
+            auth.active_concurrency_counts("ak_cancel_conc", Some("u_cancel_conc"))
+                .await,
+            (0, 0),
+            "dropping in-flight concurrency acquire must immediately release key slot"
+        );
+
+        let next_permit = auth
+            .acquire_key_and_user_concurrency("ak_cancel_conc", 1, Some("u_cancel_conc"), 1)
+            .await
+            .expect("follow-up acquire must succeed immediately without 429");
+        drop(next_permit);
+    }
+
+    #[tokio::test]
+    async fn check_and_incr_rpm_atomic_limit_and_rollback_with_optional_redis() {
+        let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let prefix = format!("test_rpm_lua_{}:", uuid::Uuid::new_v4().simple());
+        let cache = if let Some(url) = redis_url {
+            Arc::new(
+                GatewayCache::connect(GatewayCacheConfig {
+                    key_prefix: prefix,
+                    redis_url: Some(url),
+                    ..GatewayCacheConfig::default()
+                })
+                .await,
+            )
+        } else {
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default()))
+        };
+        let db = StoreDatabase::Postgres(
+            build_pg_pool("postgresql://postgres:postgres@127.0.0.1:1/vm2api", 2).unwrap(),
+        );
+        let auth = GatewayAuthStore::new(db, cache, AuthStoreConfig::default());
+        let now_ms = current_time_ms();
+
+        let r1 = auth
+            .check_and_incr_rpm("ak_atomic_rpm", 1, now_ms)
+            .await
+            .unwrap();
+        assert!(r1.allowed && r1.current == 1 && r1.reset_at_ms > 0);
+        let r2 = auth
+            .check_and_incr_rpm("ak_atomic_rpm", 1, now_ms)
+            .await
+            .unwrap();
+        assert!(!r2.allowed && r2.current == 1 && r2.retry_after_sec >= 1);
+        assert_eq!(auth.peek_rpm_count("ak_atomic_rpm", now_ms).await, 1);
+
+        auth.rollback_rpm("ak_atomic_rpm", r1.reset_at_ms).await;
+        assert_eq!(auth.peek_rpm_count("ak_atomic_rpm", now_ms).await, 0);
+        let r3 = auth
+            .check_and_incr_rpm("ak_atomic_rpm", 1, now_ms)
+            .await
+            .unwrap();
+        assert!(r3.allowed && r3.current == 1);
+        auth.rollback_rpm("ak_atomic_rpm", r3.reset_at_ms).await;
     }
 }
 

@@ -1579,6 +1579,29 @@ pub(crate) async fn authenticate_and_peek_quota(
         .map(|(rec, _)| rec)
 }
 
+pub(crate) async fn rollback_rpm_bounded(
+    dp: &GatewayDataPlane,
+    handover: &Arc<HandoverCoordinator>,
+    key_id: &str,
+    reset_ms: u64,
+    deadline: tokio::time::Instant,
+) {
+    let auth_store = Arc::clone(&dp.auth_store);
+    let key_id = key_id.to_owned();
+    let inflight_rb = handover.track_request();
+    let mut rb_task = tokio::spawn(async move {
+        let _inflight = inflight_rb;
+        auth_store.rollback_rpm(key_id.as_str(), reset_ms).await;
+    });
+    let wait_until = std::cmp::min(
+        deadline,
+        tokio::time::Instant::now() + std::time::Duration::from_millis(500),
+    );
+    if tokio::time::Instant::now() < wait_until {
+        let _ = tokio::time::timeout_at(wait_until, &mut rb_task).await;
+    }
+}
+
 pub(crate) async fn authenticate_and_gate_quota(
     dp: &GatewayDataPlane,
     rate_limiter: Option<&GatewayRateLimiter>,
@@ -1586,6 +1609,43 @@ pub(crate) async fn authenticate_and_gate_quota(
     uri: &Uri,
     proto: WireProtocol,
     consume_rpm: bool,
+) -> Result<(ApiKeyAuthRecord, Option<u64>), Response> {
+    authenticate_and_gate_quota_inner(dp, rate_limiter, headers, uri, proto, consume_rpm, None)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authenticate_and_gate_quota_bounded(
+    dp: &GatewayDataPlane,
+    handover: &Arc<HandoverCoordinator>,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+    deadline: tokio::time::Instant,
+    timeout_msg: String,
+) -> Result<(ApiKeyAuthRecord, Option<u64>), Response> {
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        consume_rpm,
+        Some((handover, deadline, timeout_msg)),
+    )
+    .await
+}
+
+async fn authenticate_and_gate_quota_inner(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+    bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
 ) -> Result<(ApiKeyAuthRecord, Option<u64>), Response> {
     let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
         return Err(localized_error_response(
@@ -1596,7 +1656,34 @@ pub(crate) async fn authenticate_and_gate_quota(
         ));
     };
 
-    let api_key = match dp.auth_store.authenticate_api_key(&raw_key).await {
+    let auth_res = match &bound {
+        Some((_, deadline, timeout_msg)) => {
+            if tokio::time::Instant::now() >= *deadline {
+                return Err(localized_error_response(
+                    proto,
+                    504,
+                    "gateway_timeout",
+                    timeout_msg.clone(),
+                ));
+            }
+            match tokio::time::timeout_at(*deadline, dp.auth_store.authenticate_api_key(&raw_key))
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg.clone(),
+                    ));
+                }
+            }
+        }
+        None => dp.auth_store.authenticate_api_key(&raw_key).await,
+    };
+
+    let api_key = match auth_res {
         Ok(Some(rec)) => rec,
         Ok(None) => {
             return Err(localized_error_response(
@@ -1690,9 +1777,86 @@ pub(crate) async fn authenticate_and_gate_quota(
     let mut rpm_reset_at_ms = None;
     if rpm_limit > 0 {
         let rpm_check = if consume_rpm {
-            dp.auth_store
-                .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
-                .await
+            if let Some((handover, deadline, timeout_msg)) = bound {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg,
+                    ));
+                }
+                let auth_store = Arc::clone(&dp.auth_store);
+                let key_id = api_key.id.clone();
+                let mut rpm_task = tokio::spawn(async move {
+                    auth_store
+                        .check_and_incr_rpm(key_id.as_str(), rpm_limit, now_ms)
+                        .await
+                });
+                match tokio::time::timeout_at(deadline, &mut rpm_task).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(join_err)) => {
+                        warn!(error = %join_err, "AuthStore RPM check task failed");
+                        return Err(localized_error_response(
+                            proto,
+                            503,
+                            "rate_limiter_unavailable",
+                            "Rate limiter unavailable",
+                        ));
+                    }
+                    Err(_) => {
+                        let rb_inflight = handover.track_request();
+                        let auth_store_rb = Arc::clone(&dp.auth_store);
+                        let key_id_rb = api_key.id.clone();
+                        tokio::spawn(async move {
+                            let _inflight = rb_inflight;
+                            if let Ok(Ok(res)) = rpm_task.await {
+                                if res.allowed && res.reset_at_ms > 0 {
+                                    auth_store_rb
+                                        .rollback_rpm(key_id_rb.as_str(), res.reset_at_ms)
+                                        .await;
+                                }
+                            }
+                        });
+                        return Err(localized_error_response(
+                            proto,
+                            504,
+                            "gateway_timeout",
+                            timeout_msg,
+                        ));
+                    }
+                }
+            } else {
+                dp.auth_store
+                    .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+                    .await
+            }
+        } else if let Some((_, deadline, timeout_msg)) = bound {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(localized_error_response(
+                    proto,
+                    504,
+                    "gateway_timeout",
+                    timeout_msg,
+                ));
+            }
+            match tokio::time::timeout_at(
+                deadline,
+                dp.auth_store
+                    .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg,
+                    ));
+                }
+            }
         } else {
             dp.auth_store
                 .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms)
@@ -1853,14 +2017,12 @@ async fn handle_unified_http_inner(
 
     let routing_snap = dp.fleet_store.routing();
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
-    let ingress_deadline_ms = gateway_upstream::effective_pre_commit_deadline_ms(
-        eff_cfg.total_retry_deadline_ms,
-        gateway_upstream::has_panel_diagnostics_pin_header(req.headers()),
-    );
+    let pre_auth_deadline_ms =
+        gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false);
     let ingress_started_at = std::time::Instant::now();
-    let req_deadline_std =
-        ingress_started_at + std::time::Duration::from_millis(ingress_deadline_ms);
-    let req_deadline = tokio::time::Instant::from_std(req_deadline_std);
+    let ingress_started_tokio = tokio::time::Instant::now();
+    let pre_auth_deadline =
+        ingress_started_tokio + std::time::Duration::from_millis(pre_auth_deadline_ms);
 
     let body_ceiling = if is_explicit_gap {
         state.max_body_bytes.max(100 * 1024 * 1024)
@@ -1874,7 +2036,7 @@ async fn handle_unified_http_inner(
     };
     let (mut parts, body) = req.into_parts();
     let raw_bytes = match tokio::time::timeout_at(
-        req_deadline,
+        pre_auth_deadline,
         axum::body::to_bytes(body, body_limit),
     )
     .await
@@ -1894,7 +2056,7 @@ async fn handle_unified_http_inner(
                 504,
                 "gateway_timeout",
                 format!(
-                    "pre-commit deadline ({ingress_deadline_ms}ms) exceeded while reading request body"
+                    "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded while reading request body"
                 ),
             );
         }
@@ -1954,7 +2116,7 @@ async fn handle_unified_http_inner(
                         extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
                     {
                         match tokio::time::timeout_at(
-                            req_deadline,
+                            pre_auth_deadline,
                             dp.auth_store.authenticate_api_key(&raw_tok),
                         )
                         .await
@@ -1981,7 +2143,7 @@ async fn handle_unified_http_inner(
                                     504,
                                     "gateway_timeout",
                                     format!(
-                                        "pre-commit deadline ({ingress_deadline_ms}ms) exceeded during pre-auth platform check"
+                                        "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded during pre-auth platform check"
                                     ),
                                 );
                             }
@@ -1997,32 +2159,33 @@ async fn handle_unified_http_inner(
     }
 
     let consume_rpm = !endpoint_kind.is_count_tokens();
-    let (api_key, rpm_reset_at_ms) = match tokio::time::timeout_at(
-        req_deadline,
-        authenticate_and_gate_quota(
-            dp,
-            state.rate_limiter.as_ref(),
-            &parts.headers,
-            &parts.uri,
-            proto,
-            consume_rpm,
-        ),
+    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota_bounded(
+        dp,
+        &state.handover,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        proto,
+        consume_rpm,
+        pre_auth_deadline,
+        format!("pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded during authentication"),
     )
     .await
     {
-        Ok(Ok(res)) => res,
-        Ok(Err(resp)) => return resp,
-        Err(_) => {
-            return localized_error_response(
-                proto,
-                504,
-                "gateway_timeout",
-                format!(
-                    "pre-commit deadline ({ingress_deadline_ms}ms) exceeded during authentication"
-                ),
-            );
-        }
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
+
+    let panel_diagnostics =
+        gateway_upstream::is_panel_diagnostics_request(&api_key, &parts.headers);
+    let ingress_deadline_ms = gateway_upstream::effective_pre_commit_deadline_ms(
+        eff_cfg.total_retry_deadline_ms,
+        panel_diagnostics,
+    );
+    let req_deadline =
+        ingress_started_tokio + std::time::Duration::from_millis(ingress_deadline_ms);
+    let req_deadline_std =
+        ingress_started_at + std::time::Duration::from_millis(ingress_deadline_ms);
 
     // `req_id` is resolved once at `handle_unified_http` entry (RFC 4122 UUID v4 fallback).
 
@@ -2033,50 +2196,66 @@ async fn handle_unified_http_inner(
 
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
     let inflight = Arc::new(inflight);
-    let conc_permit = match tokio::time::timeout_at(
-        req_deadline,
-        acquire_key_and_user_conc_or_429(dp, &api_key, proto),
-    )
-    .await
-    {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(resp)) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
-                let auth_store = Arc::clone(&dp.auth_store);
-                let key_id = api_key.id.clone();
-                let inflight_rb = Arc::clone(&inflight);
-                let mut rb_task = tokio::spawn(async move {
-                    let _inflight = inflight_rb;
-                    auth_store.rollback_rpm(key_id.as_str(), reset_ms).await;
-                });
-                let wait_until = std::cmp::min(
-                    req_deadline,
-                    tokio::time::Instant::now() + std::time::Duration::from_millis(500),
-                );
-                if tokio::time::Instant::now() < wait_until {
-                    let _ = tokio::time::timeout_at(wait_until, &mut rb_task).await;
-                }
-            }
-            return resp;
+    let conc_permit = if tokio::time::Instant::now() >= req_deadline {
+        if let Some(reset_ms) = rpm_reset_at_ms {
+            rollback_rpm_bounded(
+                dp,
+                &state.handover,
+                api_key.id.as_str(),
+                reset_ms,
+                req_deadline,
+            )
+            .await;
         }
-        Err(_) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
-                let auth_store = Arc::clone(&dp.auth_store);
-                let key_id = api_key.id.clone();
-                let inflight_rb = Arc::clone(&inflight);
-                tokio::spawn(async move {
-                    let _inflight = inflight_rb;
-                    auth_store.rollback_rpm(key_id.as_str(), reset_ms).await;
-                });
+        return localized_error_response(
+            proto,
+            504,
+            "gateway_timeout",
+            format!(
+                "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
+            ),
+        );
+    } else {
+        match tokio::time::timeout_at(
+            req_deadline,
+            acquire_key_and_user_conc_or_429(dp, &api_key, proto),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(resp)) => {
+                if let Some(reset_ms) = rpm_reset_at_ms {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reset_ms,
+                        req_deadline,
+                    )
+                    .await;
+                }
+                return resp;
             }
-            return localized_error_response(
-                proto,
-                504,
-                "gateway_timeout",
-                format!(
-                    "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
-                ),
-            );
+            Err(_) => {
+                if let Some(reset_ms) = rpm_reset_at_ms {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reset_ms,
+                        req_deadline,
+                    )
+                    .await;
+                }
+                return localized_error_response(
+                    proto,
+                    504,
+                    "gateway_timeout",
+                    format!(
+                        "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
+                    ),
+                );
+            }
         }
     };
 
@@ -2110,18 +2289,14 @@ async fn handle_unified_http_inner(
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
             if let Some(reset_ms) = rpm_reset_at_ms {
-                let auth_store = Arc::clone(&dp.auth_store);
-                let key_id = api_key_id.clone();
-                let mut rb_task = tokio::spawn(async move {
-                    auth_store.rollback_rpm(key_id.as_str(), reset_ms).await;
-                });
-                let wait_until = std::cmp::min(
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key_id.as_str(),
+                    reset_ms,
                     req_deadline,
-                    tokio::time::Instant::now() + std::time::Duration::from_millis(500),
-                );
-                if tokio::time::Instant::now() < wait_until {
-                    let _ = tokio::time::timeout_at(wait_until, &mut rb_task).await;
-                }
+                )
+                .await;
             }
             let inflight_owned =
                 Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
