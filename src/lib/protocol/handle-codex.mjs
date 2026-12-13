@@ -904,7 +904,7 @@ export async function handleCodexProtocol({
       error: {
         type: 'invalid_request_error',
         code: converted.code,
-        message: 'request could not be converted to Codex Responses',
+        message: converted.message || 'request could not be converted to Codex Responses',
       },
     })
   }

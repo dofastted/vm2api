@@ -13,6 +13,7 @@ import {
 } from '../../src/lib/admin/vm-test-chat.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { getGptModelPolicy, loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
+import { toCodexResponses } from '../../src/lib/protocol/codex-convert.mjs'
 
 async function withDb(t) {
   const db = await openTestDatabase({ global: true, prefix: 'vm_test_codex' })
@@ -227,6 +228,82 @@ test('runVmTestChat Codex slot rejects Claude models', async (t) => {
   })
   assert.equal(result.ok, false)
   assert.equal(result.error?.code, 'model_not_allowed')
+})
+
+// Issue #4128: Chat `input_audio` used to be dropped by `userContentParts`, so the converted
+// Codex Responses body still returned 200 with the audio gone.
+test('Chat -> Codex keeps input_audio in order and rejects unforwardable audio with a 4xx code', () => {
+  const text = { type: 'text', text: 'Transcribe.' }
+  const wav = { type: 'input_audio', input_audio: { format: 'wav', data: 'UklGRg==' } }
+
+  const mixed = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [text, wav] }],
+  })
+  assert.equal(mixed.ok, true)
+  assert.deepEqual(mixed.body.input[0].content, [
+    { type: 'input_text', text: 'Transcribe.' },
+    { type: 'input_audio', input_audio: { data: 'UklGRg==', format: 'wav' } },
+  ])
+
+  // Audio-only turns must not collapse into an empty user message either.
+  const audioOnly = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [wav] }],
+  })
+  assert.equal(audioOnly.ok, true)
+  assert.deepEqual(audioOnly.body.input[0].content, [
+    { type: 'input_audio', input_audio: { data: 'UklGRg==', format: 'wav' } },
+  ])
+
+  // A `data:audio/<mime>;base64,` URL names the format and must not leak the prefix into `data`.
+  const dataUrl = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [
+      { role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'data:audio/mpeg;base64,SUQz' } }] },
+    ],
+  })
+  assert.deepEqual(dataUrl.body.input[0].content, [
+    { type: 'input_audio', input_audio: { data: 'SUQz', format: 'mp3' } },
+  ])
+
+  // Images keep their existing mapping next to audio.
+  const withImage = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://e.test/a.png' } }, wav] }],
+  })
+  assert.deepEqual(
+    withImage.body.input[0].content.map((p) => p.type),
+    ['input_image', 'input_audio'],
+  )
+
+  // Unsupported format / missing data fail loudly instead of being silently stripped.
+  const flac = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [
+      { role: 'user', content: [text, { type: 'input_audio', input_audio: { format: 'flac', data: 'AAAA' } }] },
+    ],
+  })
+  assert.equal(flac.ok, false)
+  assert.equal(flac.code, 'unsupported_audio_format')
+  assert.match(flac.message, /wav, mp3/)
+
+  const noData = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { format: 'wav', data: '   ' } }] }],
+  })
+  assert.equal(noData.ok, false)
+  assert.equal(noData.code, 'invalid_audio_input')
+
+  // Text-only requests stay byte-identical to the pre-fix conversion.
+  const textOnly = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [text] }],
+  })
+  assert.equal(textOnly.ok, true)
+  assert.deepEqual(textOnly.body.input, [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Transcribe.' }] },
+  ])
 })
 
 test('resolveTestModels(vm_id) returns only GPT ids and responses protocol', async (t) => {
