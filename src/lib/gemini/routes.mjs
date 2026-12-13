@@ -32,6 +32,7 @@ import {
   buildGeminiRequest,
   buildThinkingConfig,
   createGeminiProtocolStreamEncoder,
+  detectGeminiInboundBodyProtocol,
   formatGeminiProtocolError,
   formatGeminiProtocolStreamError,
   hasCompactHeader,
@@ -8698,7 +8699,7 @@ export function createGeminiPublicHandler({
         return respondJson(status, protocolErrorBody(protocol, status, code, msg, error?.details))
       }
     } else {
-      requested = geminiTurnFromBody(body, protocol, modelFromPath)
+      requested = geminiTurnFromBody(body, detectGeminiInboundBodyProtocol(protocol, body), modelFromPath)
       if (!requested) {
         const status = 400
         logBag.error_code = 'gemini_unsupported_turn'
@@ -9713,12 +9714,25 @@ export function createGeminiPublicHandler({
       )
       const builtTargetBodies = new Map()
       let lastIrPrefixCommit = null
+      const schedulerInboundProtocol = detectGeminiInboundBodyProtocol(protocol, effectiveRawBody)
+      const schedulerRawBody =
+        schedulerInboundProtocol !== protocol &&
+        effectiveRawBody &&
+        typeof effectiveRawBody === 'object' &&
+        !Array.isArray(effectiveRawBody)
+          ? (() => {
+              const cloned = { ...effectiveRawBody }
+              delete cloned.contents
+              if (!cloned.model && parsed?.model) cloned.model = parsed.model
+              return cloned
+            })()
+          : effectiveRawBody
       const turn = await scheduler.stream({
         model: parsed.model,
         requestedEffort,
         thinkingDisabled,
-        inboundProtocol: protocol,
-        rawInboundBody: effectiveRawBody,
+        inboundProtocol: schedulerInboundProtocol,
+        rawInboundBody: schedulerRawBody,
         parsedIr: parsed,
         inboundHeaders: req.headers,
         sessionEphemeral,
