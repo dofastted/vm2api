@@ -32,8 +32,10 @@ import {
   refusalSessionId,
   resolveAuditSessionIdentity,
   resolveSessionBlockCopy,
-  UPSTREAM_400_SESSION_BLOCK_MS,
+  sessionBlockDurationMinutes,
+  sessionBlockDurationMs,
   UPSTREAM_400_SESSION_REASON,
+  upstream400CategoryFromReason,
 } from '../core/refusal-guard.mjs'
 import {
   HARD_POLICY_RULES,
@@ -765,6 +767,13 @@ export function recordUpstream400SessionBlock({
       upstream_400_category: verdict.category,
       upstream_400_action: 'skipped',
     })
+    if (logBag) {
+      logBag.risk_upstream_400_reason = verdict.reason || UPSTREAM_400_SESSION_REASON
+      logBag.risk_request_id = requestId || logBag.risk_request_id || ''
+      logBag._riskPolicy ||= policy
+      logBag._riskExpiresAt = ''
+      logBag._riskPunishment ||= { sessionBlocked: false, deviceBlocked: false }
+    }
     return null
   }
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
@@ -773,21 +782,38 @@ export function recordUpstream400SessionBlock({
       upstream_400_category: verdict.category,
       upstream_400_action: 'no_session',
     })
+    if (logBag) {
+      logBag.risk_upstream_400_reason = verdict.reason || UPSTREAM_400_SESSION_REASON
+      logBag.risk_request_id = requestId || logBag.risk_request_id || ''
+      logBag._riskPolicy ||= policy
+      logBag._riskExpiresAt = ''
+      logBag._riskPunishment ||= { sessionBlocked: false, deviceBlocked: false }
+    }
     return null
   }
+  const ttlMs = sessionBlockDurationMs(policy)
+  const blockMinutes = sessionBlockDurationMinutes(policy)
   try {
     const ban =
       devices?.blockSession?.(effectiveIdentity, {
         requestId,
         reason: verdict.reason || UPSTREAM_400_SESSION_REASON,
-        ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
+        ttlMs,
         now,
       }) || null
     if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+    if (logBag) {
+      logBag.risk_upstream_400_reason = verdict.reason || UPSTREAM_400_SESSION_REASON
+      logBag.risk_request_id = requestId || logBag.risk_request_id || ''
+      logBag._riskPolicy ||= policy
+      logBag._riskExpiresAt = ban?.expires_at || ''
+      logBag._riskPunishment = { ...(logBag._riskPunishment || {}), sessionBlocked: !!ban, deviceBlocked: false }
+    }
     if (ban && ban.expires_at) {
       mergeLogErrorDetails(logBag, {
         upstream_400_category: verdict.category,
         upstream_400_action: 'session_10m',
+        session_block_minutes: blockMinutes,
         punishment: 'session_10m_400',
       })
     } else if (ban && !ban.expires_at) {
@@ -867,12 +893,14 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
         gemini_upstream_unsupported_category: verdict.category,
       })
     } else {
+      const ttlMs = sessionBlockDurationMs(policy)
+      const blockMinutes = sessionBlockDurationMinutes(policy)
       try {
         ban =
           devices?.blockSession?.(effectiveIdentity, {
             requestId,
             reason: verdict.reason || GEMINI_UPSTREAM_UNSUPPORTED_REASON,
-            ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
+            ttlMs,
             now,
           }) || null
         if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
@@ -880,6 +908,7 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
           mergeLogErrorDetails(logBag, {
             upstream_400_category: verdict.category,
             upstream_400_action: 'session_10m',
+            session_block_minutes: blockMinutes,
             gemini_upstream_unsupported_category: verdict.category,
             punishment: 'session_10m_400',
           })
@@ -943,6 +972,7 @@ export function recordGeminiUpstream429Risk({
   // Mark this session only as a 10-minute refusal_guard session ban enforced exclusively
   // for Google/Gemini channel requests.
   let ban = null
+  const gemini429TtlMs = sessionBlockDurationMs(policy)
   if (
     policy?.session_block_enabled !== false &&
     policy?.gemini_429_block_enabled === true &&
@@ -954,7 +984,7 @@ export function recordGeminiUpstream429Risk({
         devices.blockSession(effectiveIdentity, {
           requestId,
           reason,
-          ttlMs: GEMINI_429_SESSION_BLOCK_MS,
+          ttlMs: gemini429TtlMs,
           now,
         }) || null
       if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
@@ -1092,6 +1122,7 @@ export function observeUpstreamRisk({
     !!logBag._jevPassed &&
     (reason === 'upstream:usage_policy' ||
       reason === 'upstream:api_error_refusal' ||
+      reason === 'upstream:reasoning_extraction' ||
       reason === 'upstream:unable_to_respond') &&
     minScore !== null &&
     minScore >= OVER_REFUSAL_SAFE_FLOOR &&
@@ -1143,15 +1174,18 @@ export function refusalSessionBlockDecision(reason, classifier = null) {
   return { block: true }
 }
 
-export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}) {
+export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}, { expiresAt = '' } = {}) {
+  const u400Category = isUpstream400Reason(reason) ? upstream400CategoryFromReason(reason) : ''
   if (
     policy?.risk_audit?.commercial_400_notice_enabled === true ||
     reason === 'upstream:api_error_refusal' ||
     // Copy depends on what was actually recorded: with session blocking off, nothing is blocked.
     reason === 'upstream:unable_to_respond' ||
+    reason === 'upstream:reasoning_extraction' ||
+    isUpstream400Reason(reason) ||
     isGemini429Reason(reason)
   ) {
-    const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
+    const resolved = resolveSessionBlockCopy({ reason, expiresAt, policy, punishment })
     return makeRefusalGuardError({
       requestId,
       message: resolved.message,
@@ -1159,6 +1193,8 @@ export function upstreamRiskClientError(reason, requestId, policy = null, punish
         ban_reason: String(reason || '').slice(0, 80),
         session_block_scenario: resolved.scenario,
         ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+        ...(u400Category ? { upstream_400_category: u400Category } : {}),
+        ...(expiresAt ? { expires_at: expiresAt } : {}),
       },
     })
   }
@@ -1578,6 +1614,7 @@ export async function evaluateProtocolIntercept({
         const keyword = hard.keyword || hard.category
         const error = distillBlockError(distillRules, requestId)
         const sessionOnly = isThinkingLeakHardRule(hard)
+        const distillBlockMs = sessionBlockDurationMs(policy)
         return reject({
           kind: 'distill',
           via: 'distill-detect',
@@ -1589,7 +1626,7 @@ export async function evaluateProtocolIntercept({
           banSession: sessionOnly,
           ...(sessionOnly
             ? {
-                sessionBlockMs: DISTILL_SESSION_BLOCK_MS,
+                sessionBlockMs: distillBlockMs,
                 sessionBlockReason: DISTILL_THINKING_LEAK_REASON,
               }
             : {}),
@@ -1717,6 +1754,7 @@ export async function evaluateProtocolIntercept({
       if (distillOnlyJev) {
         // Same configured reply as a distill rule hit (admin-set status / code / message).
         const error = distillBlockError(distillRules, requestId)
+        const distillBlockMs = sessionBlockDurationMs(policy)
         return reject({
           kind: 'jev',
           via: 'jev',
@@ -1725,7 +1763,7 @@ export async function evaluateProtocolIntercept({
           logErrorCode: 'policy_blocked',
           errorDetails: {
             reason: 'jev:distill',
-            session_block_ms: DISTILL_SESSION_BLOCK_MS,
+            session_block_ms: distillBlockMs,
             ...jevScoreDetails(verdict.scores),
           },
           errorMessage: `${POLICY_BLOCK_MESSAGE}: distill`,
@@ -1738,7 +1776,7 @@ export async function evaluateProtocolIntercept({
           category: 'distill',
           banSession: true,
           banDevice: false,
-          sessionBlockMs: DISTILL_SESSION_BLOCK_MS,
+          sessionBlockMs: distillBlockMs,
           sessionBlockReason: 'jev:distill',
           reason: 'jev:distill',
         })
