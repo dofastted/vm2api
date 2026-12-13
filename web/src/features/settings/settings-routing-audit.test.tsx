@@ -60,33 +60,53 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 
 describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-tab toasts', () => {
-  it('routes to independent thinking signature switches and saves only changed policies', () => {
+  it('routes to unified thinking signature controls and saves only changed policies', () => {
     const tab = 'thinking-signatures'
     expect(settingsTabId(tab)).toBe(tab)
     expect(SETTINGS_NAV_ITEMS.filter(({ id }) => id === tab)).toHaveLength(1)
-    const render = (compat: Record<string, unknown>) =>
+    const render = (
+      compat: Record<string, unknown>,
+      failover: Record<string, unknown> = {}
+    ) =>
       renderToStaticMarkup(
-        <ThinkingSignaturesPane compat={compat} onChange={() => {}} />
+        <ThinkingSignaturesPane
+          compat={compat}
+          failover={failover}
+          onChange={() => {}}
+          onFailoverChange={() => {}}
+        />
       )
-    expect(render({}).match(/aria-checked="false"/g)).toHaveLength(2)
+    const defaultHtml = render({})
+    expect(
+      defaultHtml.match(/role="switch"[^>]*aria-checked="false"/g)
+    ).toHaveLength(3)
+    expect(
+      defaultHtml.match(/role="radio"[^>]*aria-checked="true"/g)
+    ).toHaveLength(1)
     const server = {
       compatibility: {
         preserve_thinking_signatures: false,
         craggemini_preserve_thought_signatures: true,
+        crag_drop_foreign_thinking: 'off',
         count_tokens: true,
       },
-      failover: { signature_repair: true },
+      failover: { signature_repair: true, max_same_account_retries: 2 },
     }
-    const html = render(server.compatibility)
+    const html = render(server.compatibility, server.failover)
     expect(html).toMatch(
       /data-state="unchecked"[^>]*aria-label="保留 Anthropic 思考签名"/
     )
     expect(html).toMatch(
       /data-state="checked"[^>]*aria-label="保留 Google 思考签名"/
     )
+    expect(html).toMatch(
+      /data-state="checked"[^>]*aria-label="思考签名自动修复"/
+    )
+    expect(html).toContain('旧版 Node：CRAG 丢弃外来 thinking')
     for (const patch of [
       { preserve_thinking_signatures: true },
       { craggemini_preserve_thought_signatures: false },
+      { crag_drop_foreign_thinking: 'foreign_only' },
     ]) {
       const draft = {
         ...server,
@@ -97,6 +117,14 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
         compatibility: patch,
       })
     }
+    const repairDraft = {
+      ...server,
+      failover: { ...server.failover, signature_repair: false },
+    }
+    expect(dirtySettingsTabLabels(repairDraft, server)).toEqual(['思考签名'])
+    expect(buildRoutingSavePayload(repairDraft, server).body).toEqual({
+      failover: { signature_repair: false },
+    })
     const protocol = {
       ...server,
       compatibility: { ...server.compatibility, count_tokens: false },

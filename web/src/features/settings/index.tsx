@@ -460,8 +460,22 @@ export function SettingsPage() {
                     (draft.compatibility as
                       Record<string, unknown> | undefined) || {}
                   }
+                  failover={
+                    (draft.failover as Record<string, unknown> | undefined) ||
+                    {}
+                  }
                   onChange={(next) =>
                     setDraft((current) => ({ ...current, compatibility: next }))
+                  }
+                  onFailoverChange={(patch) =>
+                    setDraft((current) => ({
+                      ...current,
+                      failover: {
+                        ...((current.failover as
+                          Record<string, unknown> | undefined) || {}),
+                        ...patch,
+                      },
+                    }))
                   }
                 />
               ) : null}
