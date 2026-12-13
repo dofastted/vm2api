@@ -311,6 +311,7 @@ import {
   validateTelemetryRoutingPatch,
 } from '../vm/native-telemetry.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
+import { mapPool } from '../core/map-pool.mjs'
 import * as panel from './panel-api.mjs'
 import { GATEWAY_CAPABILITIES } from '../vm/execution-context.mjs'
 import { withVmLock, atomicWriteJson, isValidVmId, invalidateVmSlotReadCache } from '../vm/vm-file.mjs'
@@ -336,6 +337,7 @@ import { cragReleasePin, describeKernelCatalog, geminiReleasePin, pullKernelRele
 import {
   hasKernelInstallSafetyHold,
   installKernelTargets,
+  kernelInstallConcurrency,
   cancelKernelInstall,
   cancelAllKernelInstalls,
   listActiveKernelInstalls,
@@ -1067,15 +1069,15 @@ async function runKernelSync({
     ? inspectKernelChanges(project, localVms, { routing: routingConfig })
     : syncWrapSample(project, localVms, { routing: routingConfig })
   if (!checkOnly) {
-    for (const item of local.items || []) {
-      if (!item.ok || item.kernel_changed !== true) continue
+    const restartItem = async (item) => {
+      if (!item.ok || item.kernel_changed !== true) return
       const vm = getVm(project, item.id)
       if (!vm || vm.status !== 'running') {
         if (vm && item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
         item.kernel = { ok: true, skipped: true, reason: 'vm_stopped' }
-        continue
+        return
       }
-      if (resolveInferenceEngine(vm, routingConfig) !== 'rust') continue
+      if (resolveInferenceEngine(vm, routingConfig) !== 'rust') return
       writeKernelConfig(project, vm, { routing: routingConfig, timezone: vm.timezone })
       const exec = slotExec(project, vm)
       // A callback may return a plain result instead of a promise; neither may abort the loop.
@@ -1095,6 +1097,16 @@ async function runKernelSync({
         if (item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
       }
     }
+    let restartFailure
+    await mapPool(local.items || [], kernelInstallConcurrency(), async (item) => {
+      if (restartFailure) return
+      try {
+        await restartItem(item)
+      } catch (error) {
+        restartFailure ??= { error }
+      }
+    })
+    if (restartFailure) throw restartFailure.error
   }
   const traits = body.mode === 'traits' && !checkOnly
   if (traits) {

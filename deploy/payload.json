@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.12-codex-kernel-0.5.9",
-  "crag_release": "payload-2026.12.11-crag-6.0.20",
+  "crag_release": "payload-2026.12.12-crag-6.0.22",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.20-crag-v2",
-      "size": 824496,
-      "sha256": "f6e7c0eec94a44e038ab8ece7db70ecca94e2d7732d35ef9853499690d16b662"
+      "asset": "crag-v2-amd64-v6.0.22-crag-v2",
+      "size": 824512,
+      "sha256": "7f0313abb35d62408dd0b1b8e46684bcb41014cd5d01dfc05c9168d840960063"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.20-crag-v2.payload.enc",
-      "size": 9627836,
-      "sha256": "0635199265cb7255bdabff6104b8d8574e1ed5574b37442f416453b2443c87f5"
+      "asset": "crag-v2-amd64-v6.0.22-crag-v2.payload.enc",
+      "size": 9632844,
+      "sha256": "6997cebcdda9ee9a327de8aad7ac54e839ecba0fa5e93e73713667d9be0a2967"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.20-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.22-manifest.json",
       "size": 3311,
-      "sha256": "73b675f4bf7757ed67a0826868dbf5754d221061528992c272244aed3e1cda92"
+      "sha256": "c36bab592975768b1d74073753ac6235fba2ac443f245d085e3971dd6fa908c2"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204042582,
-      "sha256": "55ed1456ecea6f9ef537b50848bc6a8d588b6cc8d7fb8ec175ba2ffa75a9b5a5"
+      "size": 204047372,
+      "sha256": "a5f2b01226f987e5d956253ce1bcb277c6f14b21c967919efe1f35f14038ac51"
     }
   ]
 }

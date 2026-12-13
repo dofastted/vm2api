@@ -2418,6 +2418,7 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
       getDb: () => db,
       getVms: () => [],
       geminiScheduler: { listEnvironments: () => [environment] },
+      getRoutingConfig: () => ({ gemini: { pool: { queue_timeout_ms: 0 } } }),
       telemetryIntervalMs: 0,
       auxCacheTtlMs: 0,
       clientOptions: {
@@ -2510,6 +2511,14 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
   assert.equal(penalties().length, 0)
   const lease = await acquire(ctx, 'after-operator')
   assert.equal(lease.selected_node.node_id, 'gem-ban')
+  await assert.rejects(() => acquire(ctx, 'overlapping-turn'), { code: 'pool_exhausted' })
+  await ctx.runtime.releaseLease(lease.lease_id, { outcome: 'success', http_status: 200 })
+  const nextTurn = await acquire(ctx, 'next-turn')
+  assert.equal(nextTurn.selected_node.node_id, 'gem-ban')
+  await ctx.runtime.releaseLease(nextTurn.lease_id, { outcome: 'success', http_status: 200 })
+  await ctx.runtime.shutdown({ drain: true, stopProcess: true })
+  environment.auth_method = 'api_key'
+  ctx = await boot('multi-lease')
 
   // With no ban in place the same switch leaves an ordinary cooldown running.
   const l1 = await acquire(ctx, 'concurrent-1')
