@@ -1,8 +1,8 @@
 # Changelog
 
-## 2.0.191 — 2026-12-13 · Codex 原生 Responses 保留持久思考档位（#4102）与 9 项社区/数据面稳定性修复（#3462、#4042、#4050、#4068、#4069、#4070、#4071、#4079、#4080）
+## 2.0.191 — 2026-12-13 · Codex 原生 Responses 保留持久思考档位（#4102）、清理旧 Node 测试并精简 Rust 优先 CI（#4103）与 9 项社区/数据面稳定性修复（#3462、#4042、#4050、#4068、#4069、#4070、#4071、#4079、#4080）
 
-本版按 `dev → main` 正式发版，打包 `v2.0.190` 之后至 `origin/dev`（`ae28a6526`）合入的全部 10 个 PR（1 条本人修复 + 9 条社区修复，34 个文件）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.190` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）及 `docker/`，按常规流程升级即可。
+本版按 `dev → main` 正式发版，打包 `v2.0.190` 之后至 `origin/dev`（`5c259b95c`）合入的全部 11 个 PR（2 条本人项 + 9 条社区修复）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.190` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）及 `docker/`，按常规流程升级即可。
 
 - **协议、网关与计费修复**：
   - **Codex 原生 Responses 保留持久思考档位**（#4102，dofastted，修 #4055）：在原生 Responses 路径上保持持久化的 reasoning 档位，避免切槽或续接时丢失配置档位。
@@ -11,12 +11,13 @@
   - **隐藏缓存 persona 前缀时保留调用方 token 计数**（#4050，akihitohyh）。
   - **全平台接管时避免 Node 重复领取 Rust 的待写回用量**（#4068，tianbocheng）。
   - **Responses WebSocket 写完关闭回复再退出会话**（#4069，tianbocheng）。
-- **风控、终端与运维修复**：
+- **风控、终端、运维与 CI 工程瘦身**：
   - **修正中文保密指令误拦与预筛蒸馏分类不一致**（#4071，xidongyuandong）。
   - **Gemini 终端登录在 WebSocket 存活/背压检查前触发回调**（#4079，DNAlec）：避免连接断开瞬间丢失登录完成回执。
   - **Windows Docker Desktop 新建 Claude 槽位改用已挂载的 Linux 运行时卷**（#3462，dumplin233）。
   - **工作树回收脚本改为可恢复隔离锁定并加固远端删除 fail-closed**（#4080，DNAlec）。
-- **验证与未验证项**：`origin/dev` `ae28a6526` 集成 push CI（run `49088520860`）及上述 10 个 PR 均已通过各自验收与门禁；`deploy/payload.json` 与 `v2.0.190` 逐字节一致。**未验证**：未在生产机 `ph24`/`claudeify` 实槽或真实上游流量上做线上部署回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
+  - **清理过时 Node 单测/E2E 并精简 Rust 优先 CI 流水线**（#4103，dofastted）：移除 334 个已由 Rust 接管或过时的旧 Node 单测与 21 个 Node 推理面 E2E，收口 `test:ci` 核心集并新增 `test:contracts` / `test:db` 分域入口，日常 PR 改用按需 debug 构建（全量 release 保留于 `full=true` 与 `release.yml`），不改业务运行时源码。
+- **验证与未验证项**：`origin/dev` `5c259b95c` 集成 push CI（run `49089394350`）及上述 11 个 PR 均已通过各自验收与门禁；`deploy/payload.json` 与 `v2.0.190` 逐字节一致。**未验证**：未在生产机 `ph24`/`claudeify` 实槽或真实上游流量上做线上部署回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
 
 ## 2.0.190 — 2026-12-13 · 隔离 count_tokens beta 拒收，避免误封消息会话与污染账号（#4087）
 
