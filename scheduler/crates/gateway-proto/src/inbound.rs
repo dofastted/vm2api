@@ -508,19 +508,6 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
-fn semver_at_least(ver: &str, min_major: u32, min_minor: u32, min_patch: u32) -> bool {
-    let mut parts = ver.split('.');
-    let (Some(maj), Some(min), Some(pat), None) = (
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next(),
-    ) else {
-        return false;
-    };
-    (maj, min, pat) >= (min_major, min_minor, min_patch)
-}
-
 /// Anchored official Claude Code `# Environment` block detector.
 /// Requires an exact `# Environment` heading line (NOT `# Environment Variables` / `# Environment Setup`)
 /// paired with official Claude Code environment metadata sub-features.
@@ -2795,18 +2782,6 @@ pub fn verify_official_claude_code_detailed(
             return make_result(
                 OfficialCcTier::ThirdParty,
                 &[CompactString::const_new("proxied_entrypoint_not_allowed")],
-                &fail_reasons,
-                &clone_id,
-                &user_id,
-                &billing,
-            );
-        }
-        if semver_at_least(&billing.version, 2, 1, 296)
-            && (billing.cch.is_empty() || (opts.raw_body_bytes.is_some() && !billing.cch_verified))
-        {
-            return make_result(
-                OfficialCcTier::ThirdParty,
-                &[CompactString::const_new("proxied_cch_required")],
                 &fail_reasons,
                 &clone_id,
                 &user_id,
