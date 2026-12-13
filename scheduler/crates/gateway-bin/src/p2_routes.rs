@@ -8,11 +8,10 @@
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, acquire_key_and_user_conc_or_429,
-    authenticate_and_check_quota, authenticate_and_peek_quota, current_time_ms,
-    extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
-    flatten_headers_lowercase, is_model_allowed_by_key, localized_error_response,
-    proxy_http_streaming,
+    GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_gate_quota_bounded,
+    authenticate_and_peek_quota, current_time_ms, extract_api_key_token_with_uri,
+    extract_client_ip, extract_device_id, flatten_headers_lowercase, is_model_allowed_by_key,
+    localized_error_response, proxy_http_streaming, rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::body::Body;
@@ -26,9 +25,10 @@ use gateway_ir::{AttemptIdMap, WireProtocol};
 use gateway_risk::{PreDispatchDecision, PreDispatchInput};
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{
-    ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore, KeyRecentCursor, KeyUsagePeriodSpec,
-    MASTER_API_KEY_ID, NO_ELIGIBLE_NODE_SENTINEL, PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict,
-    UsageLogRow, VmRuntimeRecord, WINDOW_1D_MS, WINDOW_5H_MS, WINDOW_7D_MS, check_api_key_quota,
+    ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, FleetSnapshotStore, KeyRecentCursor,
+    KeyUsagePeriodSpec, MASTER_API_KEY_ID, NO_ELIGIBLE_NODE_SENTINEL, PANEL_SESSION_KEY_PREFIX,
+    QuotaCheckVerdict, StoreError, UsageLogRow, VmRuntimeRecord, WINDOW_1D_MS, WINDOW_5H_MS,
+    WINDOW_7D_MS, check_api_key_quota,
 };
 use gateway_upstream::{
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ImageUsageInput,
@@ -3086,25 +3086,36 @@ fn read_request_plain_bytes_err(err: DecompressError) -> Response {
 
 async fn read_decompressed_request_parts(
     state: &GatewayHttpState,
-    dp: &GatewayDataPlane,
+    routing_raw: &Value,
     req: Request,
+    deadline: tokio::time::Instant,
+    deadline_ms: u64,
 ) -> Result<(axum::http::request::Parts, Bytes), Response> {
-    let body_limit = crate::config::resolve_inbound_body_limit_bytes(
-        &dp.fleet_store.routing().raw,
-        state.max_body_bytes,
-    );
+    let body_limit =
+        crate::config::resolve_inbound_body_limit_bytes(routing_raw, state.max_body_bytes);
     let (mut parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
-        Ok(b) => b,
-        Err(e) => {
-            return Err(localized_error_response(
-                WireProtocol::OpenAiResponses,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
-            ));
-        }
-    };
+    let raw_bytes =
+        match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, body_limit)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                return Err(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    413,
+                    "payload_too_large",
+                    format!("request body error: {e}"),
+                ));
+            }
+            Err(_) => {
+                return Err(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "gateway_timeout",
+                    format!(
+                        "Pre-commit deadline ({deadline_ms}ms) exceeded while reading request body"
+                    ),
+                ));
+            }
+        };
     let plain_bytes = decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit)
         .map_err(read_request_plain_bytes_err)?;
     Ok((parts, plain_bytes))
@@ -3352,6 +3363,7 @@ struct ActionAcquireSpec<'a> {
     transient_tried_nodes: Vec<NodeKey>,
     force_no_queue: bool,
     session_id_override: Option<CompactString>,
+    max_wait_ms: Option<u64>,
 }
 
 fn resolve_action_session_identity(
@@ -3390,6 +3402,7 @@ fn build_action_acquire_request(
         transient_tried_nodes,
         force_no_queue,
         session_id_override,
+        max_wait_ms,
     } = spec;
     let default_pool_cs = CompactString::from(default_pool);
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
@@ -3490,6 +3503,7 @@ fn build_action_acquire_request(
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        max_wait_ms,
         ..Default::default()
     }
 }
@@ -3580,6 +3594,7 @@ fn action_failure_report(
     let error_class = match status {
         429 => ErrorClass::RateLimit429,
         529 => ErrorClass::Overloaded529,
+        504 => ErrorClass::Timeout,
         401 | 403 => ErrorClass::AuthError,
         402 => ErrorClass::QuotaExhausted,
         400..=499 => ErrorClass::Client4xx,
@@ -3953,10 +3968,207 @@ struct ActionBillingLogSpec<'a> {
     error_message: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_action_pre_dispatch_with_deadline(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    req_id: &CompactString,
+    protocol: &'static str,
+    model: &str,
+    default_pool: &'static str,
+    body: &Value,
+    action_deadline: tokio::time::Instant,
+) -> Result<(Option<CompactString>, Option<String>), Response> {
+    match tokio::time::timeout_at(
+        action_deadline,
+        run_pre_dispatch_gate(
+            dp,
+            api_key,
+            headers,
+            req_id,
+            protocol,
+            model,
+            default_pool,
+            body,
+        ),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(localized_error_response(
+            WireProtocol::OpenAiResponses,
+            504,
+            "action_deadline_exceeded",
+            "Request exceeded action retry deadline in pre-dispatch gate",
+        )),
+    }
+}
+
+async fn acquire_action_conc_and_recheck_quota(
+    dp: &GatewayDataPlane,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    api_key: ApiKeyAuthRecord,
+    proto: WireProtocol,
+) -> Result<(ConcurrencyPermit, ApiKeyAuthRecord), Response> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3_000);
+    let mut waited = false;
+    let permit = loop {
+        match dp
+            .auth_store
+            .acquire_key_and_user_concurrency(
+                api_key.id.as_str(),
+                api_key.max_concurrency.unwrap_or(0),
+                api_key.owner_id.as_deref(),
+                api_key.effective_owner_max_concurrency(),
+            )
+            .await
+        {
+            Ok(p) => break p,
+            Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
+                waited = true;
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                let mut resp = localized_error_response(
+                    proto,
+                    429,
+                    "concurrency_limit_exceeded",
+                    format!("API key max concurrency ({max}) exceeded"),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return Err(resp);
+            }
+            Err(StoreError::UserConcurrencyLimitExceeded { max, .. }) => {
+                waited = true;
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                let mut resp = localized_error_response(
+                    proto,
+                    429,
+                    "user_concurrency_limit",
+                    format!("User max concurrency ({max}) exceeded"),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return Err(resp);
+            }
+            Err(_) => {
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "concurrency_limiter_unavailable",
+                    "Concurrency limiter unavailable",
+                ));
+            }
+        }
+    };
+
+    if api_key.is_master_session() {
+        return Ok((permit, api_key));
+    }
+    let has_conc_limit =
+        api_key.max_concurrency.unwrap_or(0) > 0 || api_key.effective_owner_max_concurrency() > 0;
+    if !waited && !has_conc_limit {
+        return Ok((permit, api_key));
+    }
+
+    // After waiting on concurrency, re-check key auth/quota so usage staged by an earlier
+    // request before dropping its permit blocks a queued waiter before dispatching upstream.
+    let raw_key = extract_api_key_token_with_uri(headers, Some(uri)).unwrap_or_default();
+    let fresh = match dp.auth_store.authenticate_api_key(&raw_key).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            drop(permit);
+            return Err(localized_error_response(
+                proto,
+                401,
+                "invalid_api_key",
+                "Invalid API key",
+            ));
+        }
+        Err(_) => {
+            drop(permit);
+            return Err(localized_error_response(
+                proto,
+                503,
+                "auth_unavailable",
+                "Authentication service unavailable",
+            ));
+        }
+    };
+    let now_ms = current_time_ms();
+    match check_api_key_quota(&fresh, now_ms) {
+        QuotaCheckVerdict::Allowed => Ok((permit, fresh)),
+        QuotaCheckVerdict::StatusDisabled { status } => {
+            drop(permit);
+            Err(localized_error_response(
+                proto,
+                403,
+                "api_key_disabled",
+                format!("API key status is {status}"),
+            ))
+        }
+        QuotaCheckVerdict::Expired { expires_at } => {
+            drop(permit);
+            Err(localized_error_response(
+                proto,
+                403,
+                "api_key_expired",
+                format!("API key expired at {expires_at}"),
+            ))
+        }
+        QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => {
+            drop(permit);
+            Err(localized_error_response(
+                proto,
+                429,
+                "api_key_quota_exhausted",
+                format!("API key request quota exhausted ({used}/{limit})"),
+            ))
+        }
+        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
+            drop(permit);
+            Err(localized_error_response(
+                proto,
+                429,
+                "quota_exhausted",
+                "API key quota exhausted",
+            ))
+        }
+        QuotaCheckVerdict::WindowExceeded {
+            window,
+            reset_at_ms,
+            ..
+        } => {
+            drop(permit);
+            let retry_after = reset_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "rate_limit_exceeded",
+                format!("API key {window} spend limit exceeded"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            Err(resp)
+        }
+    }
+}
+
 async fn record_action_billing_and_log(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
+    mut conc: Option<ConcurrencyPermit>,
+    inflight: InflightGuard,
+    req_deadline: tokio::time::Instant,
     spec: ActionBillingLogSpec<'_>,
 ) {
     let ActionBillingLogSpec {
@@ -4009,20 +4221,37 @@ async fn record_action_billing_and_log(
     let actual_cost = cost.as_ref().map(|c| c.actual_cost).unwrap_or(0.0);
     if status < 300 && (actual_cost > 0.0 || api_key.effective_quota_requests() > 0) {
         let force_sync = should_force_sync_flush_for_request(api_key, actual_cost, 1, now_ms);
-        let _ = dp
-            .auth_store
-            .record_billing_delta(BillingDelta {
-                api_key_id: api_key.id.clone(),
-                requests: 1,
-                tokens_in: 0,
-                tokens_out: 0,
-                cache_read: 0,
-                cache_write: 0,
-                cost_usd: actual_cost,
-                now_ms,
-                force_sync_flush: force_sync,
-            })
-            .await;
+        let delta = BillingDelta {
+            api_key_id: api_key.id.clone(),
+            requests: 1,
+            tokens_in: 0,
+            tokens_out: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cost_usd: actual_cost,
+            now_ms,
+            force_sync_flush: force_sync,
+        };
+        let staged = dp.auth_store.stage_billing_overlay(&delta);
+        drop(conc.take());
+        let auth_store = Arc::clone(&dp.auth_store);
+        let mut billing_task = tokio::spawn(async move {
+            let _inflight = inflight;
+            let _ = auth_store
+                .record_billing_delta_with_stage(delta, staged)
+                .await;
+        });
+        const MAX_PRE_RESPONSE_BILLING_WAIT_MS: u64 = 500;
+        let billing_wait_until = std::cmp::min(
+            req_deadline,
+            tokio::time::Instant::now() + Duration::from_millis(MAX_PRE_RESPONSE_BILLING_WAIT_MS),
+        );
+        if tokio::time::Instant::now() < billing_wait_until {
+            let _ = tokio::time::timeout_at(billing_wait_until, &mut billing_task).await;
+        }
+    } else {
+        drop(conc.take());
+        drop(inflight);
     }
 
     let log_cfg = resolve_request_log(&dp.fleet_store.routing(), headers);
@@ -4154,11 +4383,18 @@ async fn record_action_billing_and_log(
 }
 
 fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
-    let cfg = dp.failover.config();
+    let routing = dp.fleet_store.routing();
+    let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let max_attempts = cfg
+        .max_account_switches
+        .saturating_add(1)
+        .min(cfg.max_total_attempts.max(1))
+        .min(cfg.effective_account_cap())
+        .clamp(1, 16);
     (
-        Duration::from_millis(cfg.first_byte_timeout_ms.max(1_000)),
-        Duration::from_millis(cfg.stream_idle_timeout_ms.max(1_000)),
-        cfg.max_account_switches.max(1),
+        Duration::from_millis(cfg.first_byte_timeout_ms.max(1)),
+        Duration::from_millis(cfg.stream_idle_timeout_ms.max(1)),
+        max_attempts,
     )
 }
 
@@ -4170,6 +4406,7 @@ struct CodexAccountOpSpec<'a> {
     outbound_body: &'a Value,
     jev_downgrade_pool_id: Option<CompactString>,
     exclude_nodes: Vec<NodeKey>,
+    action_deadline: tokio::time::Instant,
 }
 
 async fn execute_codex_account_op_with_failover(
@@ -4186,9 +4423,9 @@ async fn execute_codex_account_op_with_failover(
         outbound_body,
         jev_downgrade_pool_id,
         exclude_nodes,
+        action_deadline,
     } = spec;
-    let (fb_timeout, idle_timeout, max_switches) = action_timeouts_for_codex(dp);
-    let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
+    let (fb_timeout, idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
@@ -4210,6 +4447,8 @@ async fn execute_codex_account_op_with_failover(
     let mut attempts_done: u32 = 0;
 
     for attempt_idx in 1..=max_attempts {
+        let attempt_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
         let req_acq = build_action_acquire_request(
             dp,
             api_key,
@@ -4226,6 +4465,7 @@ async fn execute_codex_account_op_with_failover(
                 transient_tried_nodes: transient_tried_nodes.clone(),
                 force_no_queue: queue_recovered,
                 session_id_override: session_override.clone(),
+                max_wait_ms: Some(attempt_rem_ms),
             },
         );
         let acquired = if let Some(prev_guard) = active_lease.take() {
@@ -4256,7 +4496,22 @@ async fn execute_codex_account_op_with_failover(
                 prev_exit_id,
                 prev_qh,
             );
-            match prev_guard.switch_to(fail, req_acq).await {
+            if attempt_rem_ms == 0 {
+                prev_guard.release_failure(scheduler_proto::ReleaseOutcome::Error, fail, None);
+                if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                    return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
+                }
+                return Err(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "worker_timeout",
+                    "Codex operation retry deadline exceeded",
+                ));
+            }
+            match prev_guard
+                .switch_to_before(fail, req_acq, action_deadline)
+                .await
+            {
                 Ok((next, next_guard)) => {
                     active_lease = Some(next_guard);
                     next
@@ -4269,7 +4524,11 @@ async fn execute_codex_account_op_with_failover(
                 }
             }
         } else {
-            match dp.engine.acquire(req_acq).await {
+            match dp
+                .engine
+                .acquire_with_deadline(req_acq, Some(action_deadline))
+                .await
+            {
                 Ok(acq) => {
                     active_lease = Some(LeaseGuard::with_node(
                         Arc::clone(&dp.engine),
@@ -4310,38 +4569,147 @@ async fn execute_codex_account_op_with_failover(
             &vm_id,
         );
         let acct_ref = codex_account_ref(&vm).to_owned();
-        let env_gen = resolve_codex_env_generation(dp, &vm).await;
+        let env_gen =
+            match tokio::time::timeout_at(action_deadline, resolve_codex_env_generation(dp, &vm))
+                .await
+            {
+                Ok(g) => g,
+                Err(_) => {
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
+                    }
+                    if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                        return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
+                    }
+                    return Err(localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "worker_timeout",
+                        "Codex operation retry deadline exceeded",
+                    ));
+                }
+            };
 
-        let dispatch_res = dp
-            .failover
-            .codex_client()
-            .dispatch_account_op(
-                &vm,
-                &acct_ref,
-                op,
-                env_gen,
-                Some(request_id.as_str()),
-                Some(outbound_body),
-                &op_headers,
-                fb_timeout,
-                idle_timeout,
-            )
-            .await;
+        let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if hop_rem.is_zero() {
+            if let Some(guard) = active_lease.take() {
+                let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
+            }
+            if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
+            }
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "worker_timeout",
+                "Codex operation retry deadline exceeded",
+            ));
+        }
+        let dispatch_fut = dp.failover.codex_client().dispatch_account_op(
+            &vm,
+            &acct_ref,
+            op,
+            env_gen,
+            Some(request_id.as_str()),
+            Some(outbound_body),
+            &op_headers,
+            fb_timeout.min(hop_rem),
+            idle_timeout.min(hop_rem),
+        );
+        let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(guard) = active_lease.take() {
+                    guard.release_failure(
+                        scheduler_proto::ReleaseOutcome::Error,
+                        action_failure_report(
+                            504,
+                            Some("worker_timeout"),
+                            Some("Codex operation retry deadline exceeded"),
+                            None,
+                            vm_exit_id.clone(),
+                            None,
+                        ),
+                        None,
+                    );
+                }
+                if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                    return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
+                }
+                return Err(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "worker_timeout",
+                    "Codex operation retry deadline exceeded",
+                ));
+            }
+        };
 
         match dispatch_res {
             Ok(mut resp) => {
-                let raw = resp
-                    .body
-                    .collect_bounded(MAX_ACTION_RESPONSE_BYTES)
-                    .await
-                    .map_err(|e| {
-                        localized_error_response(
+                let raw = match tokio::time::timeout_at(
+                    action_deadline,
+                    resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
+                )
+                .await
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(e)) => {
+                        let is_to = matches!(
+                            e.kind,
+                            gateway_upstream::UpstreamTransportKind::Timeout
+                                | gateway_upstream::UpstreamTransportKind::IdleTimeout
+                        );
+                        let st = if is_to { 504 } else { 502 };
+                        let code = if is_to {
+                            "worker_timeout"
+                        } else {
+                            "upstream_transport"
+                        };
+                        if let Some(guard) = active_lease.take() {
+                            guard.release_failure(
+                                scheduler_proto::ReleaseOutcome::Error,
+                                action_failure_report(
+                                    st,
+                                    Some(code),
+                                    Some(&e.to_string()),
+                                    None,
+                                    vm_exit_id.clone(),
+                                    None,
+                                ),
+                                None,
+                            );
+                        }
+                        return Err(localized_error_response(
                             WireProtocol::OpenAiResponses,
-                            502,
-                            "upstream_transport",
+                            st,
+                            code,
                             e.to_string(),
-                        )
-                    })?;
+                        ));
+                    }
+                    Err(_) => {
+                        if let Some(guard) = active_lease.take() {
+                            guard.release_failure(
+                                scheduler_proto::ReleaseOutcome::Error,
+                                action_failure_report(
+                                    504,
+                                    Some("worker_timeout"),
+                                    Some("Codex operation response body deadline exceeded"),
+                                    None,
+                                    vm_exit_id.clone(),
+                                    None,
+                                ),
+                                None,
+                            );
+                        }
+                        return Err(localized_error_response(
+                            WireProtocol::OpenAiResponses,
+                            504,
+                            "worker_timeout",
+                            "Codex operation response body deadline exceeded",
+                        ));
+                    }
+                };
                 let raw_text = String::from_utf8_lossy(&raw).into_owned();
                 let qh = if !resp.status.is_success() {
                     let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
@@ -4445,13 +4813,20 @@ async fn execute_codex_account_op_with_failover(
                 last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_ref, qh));
             }
             Err(e) => {
+                let is_to = e.is_timeout();
+                let st = if is_to { 504 } else { 502 };
+                let code = if is_to {
+                    "worker_timeout"
+                } else {
+                    "upstream_transport"
+                };
                 if attempt_idx == max_attempts {
                     if let Some(guard) = active_lease.take() {
                         guard.release_failure(
                             scheduler_proto::ReleaseOutcome::Error,
                             action_failure_report(
-                                502,
-                                Some("upstream_transport"),
+                                st,
+                                Some(code),
                                 Some(&e.to_string()),
                                 None,
                                 vm_exit_id.clone(),
@@ -4462,26 +4837,30 @@ async fn execute_codex_account_op_with_failover(
                     }
                     return Err(localized_error_response(
                         WireProtocol::OpenAiResponses,
-                        502,
-                        "upstream_transport",
+                        st,
+                        code,
                         e.to_string(),
                     ));
                 }
                 classify_action_failed_node(
                     node.node_key.clone(),
-                    502,
+                    st,
                     queue_recovered,
                     &node_attempt_counts,
                     &mut hard_exclude_nodes,
                     &mut transient_tried_nodes,
                 );
                 last_outcome = Some((
-                    StatusCode::BAD_GATEWAY,
+                    if is_to {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
                     HeaderMap::new(),
                     json!({
                         "error": {
                             "type": "api_error",
-                            "code": "upstream_transport",
+                            "code": code,
                             "message": e.to_string(),
                         }
                     }),
@@ -4526,30 +4905,88 @@ async fn handle_alpha_search_inner(
     dp: &GatewayDataPlane,
     req_id: CompactString,
     req: Request,
-    _inflight: InflightGuard,
+    inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
-    let (parts, plain_bytes) = match read_decompressed_request_parts(state, dp, req).await {
+    let routing = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let action_deadline = tokio::time::Instant::now() + Duration::from_millis(eff_deadline_ms);
+    let (parts, plain_bytes) = match read_decompressed_request_parts(
+        state,
+        &routing.raw,
+        req,
+        action_deadline,
+        eff_deadline_ms,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let api_key = match authenticate_and_check_quota(
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
+        &state.handover,
         state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         WireProtocol::OpenAiResponses,
+        true,
+        action_deadline,
+        format!("Codex search pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
     )
     .await
     {
-        Ok(k) => k,
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    let _conc =
-        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        };
+    let key_id_for_rb = api_key.id.clone();
+    let (conc_permit, api_key) = match tokio::time::timeout_at(
+        action_deadline,
+        acquire_action_conc_and_recheck_quota(
+            dp,
+            &parts.headers,
+            &parts.uri,
+            api_key,
+            WireProtocol::OpenAiResponses,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(resp)) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    key_id_for_rb.as_str(),
+                    reservation,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
+        Err(_) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    key_id_for_rb.as_str(),
+                    reservation,
+                    action_deadline,
+                )
+                .await;
+            }
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "gateway_timeout",
+                format!("Codex search pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+            );
+        }
+    };
+    let mut conc = Some(conc_permit);
 
     let group_type = api_key.effective_group_type();
     if !matches!(group_type, "all" | "openai") {
@@ -4583,7 +5020,6 @@ async fn handle_alpha_search_inner(
         );
     }
 
-    let routing = dp.fleet_store.routing();
     if routing
         .raw
         .get("codex")
@@ -4607,7 +5043,7 @@ async fn handle_alpha_search_inner(
         );
     }
 
-    let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
+    let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
         dp,
         &api_key,
         &parts.headers,
@@ -4616,6 +5052,7 @@ async fn handle_alpha_search_inner(
         &model,
         "__virtual_codex__",
         &body,
+        action_deadline,
     )
     .await
     {
@@ -4648,6 +5085,7 @@ async fn handle_alpha_search_inner(
                 outbound_body: &outbound,
                 jev_downgrade_pool_id,
                 exclude_nodes: Vec::new(),
+                action_deadline,
             },
         )
         .await
@@ -4689,6 +5127,9 @@ async fn handle_alpha_search_inner(
         dp,
         &api_key,
         &parts.headers,
+        conc.take(),
+        inflight,
+        action_deadline,
         ActionBillingLogSpec {
             request_id: &req_id,
             method: "POST",
@@ -4749,7 +5190,19 @@ async fn handle_images_inner(
     inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
-    let (parts, plain_bytes) = match read_decompressed_request_parts(state, dp, req).await {
+    let routing = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let action_deadline = tokio::time::Instant::now() + Duration::from_millis(eff_deadline_ms);
+    let (parts, plain_bytes) = match read_decompressed_request_parts(
+        state,
+        &routing.raw,
+        req,
+        action_deadline,
+        eff_deadline_ms,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -4790,9 +5243,25 @@ async fn handle_images_inner(
         if !is_gemini_image_model {
             if let Some(raw_tok) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
             {
-                if let Ok(Some(rec)) = dp.auth_store.authenticate_api_key(&raw_tok).await {
-                    is_gemini_image_key_peek =
-                        !rec.is_master_session() && rec.effective_group_type() == "gemini";
+                match tokio::time::timeout_at(
+                    action_deadline,
+                    dp.auth_store.authenticate_api_key(&raw_tok),
+                )
+                .await
+                {
+                    Ok(Ok(Some(rec))) => {
+                        is_gemini_image_key_peek =
+                            !rec.is_master_session() && rec.effective_group_type() == "gemini";
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        return localized_error_response(
+                            WireProtocol::OpenAiResponses,
+                            504,
+                            "gateway_timeout",
+                            format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+                        );
+                    }
                 }
             }
         }
@@ -4807,28 +5276,74 @@ async fn handle_images_inner(
         }
     }
 
-    let api_key = match authenticate_and_check_quota(
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
+        &state.handover,
         state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         WireProtocol::OpenAiResponses,
+        true,
+        action_deadline,
+        format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
     )
     .await
     {
-        Ok(k) => k,
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
     let group_type = api_key.effective_group_type();
     let is_gemini_image_key = !api_key.is_master_session() && group_type == "gemini";
     let wants_gemini_images = is_gemini_image_key || is_gemini_image_model;
+    let key_id_for_rb = api_key.id.clone();
 
-    let _conc =
-        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        };
+    let (conc_permit, api_key) = match tokio::time::timeout_at(
+        action_deadline,
+        acquire_action_conc_and_recheck_quota(
+            dp,
+            &parts.headers,
+            &parts.uri,
+            api_key,
+            WireProtocol::OpenAiResponses,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(resp)) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    key_id_for_rb.as_str(),
+                    reservation,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
+        Err(_) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    key_id_for_rb.as_str(),
+                    reservation,
+                    action_deadline,
+                )
+                .await;
+            }
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "gateway_timeout",
+                format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+            );
+        }
+    };
+    let mut conc = Some(conc_permit);
 
     if !api_key.is_master_session()
         && !api_key.allowed_models.is_empty()
@@ -4851,7 +5366,6 @@ async fn handle_images_inner(
         );
     }
 
-    let routing = dp.fleet_store.routing();
     let snap = dp.engine.config_snapshot();
 
     if wants_gemini_images {
@@ -4888,7 +5402,7 @@ async fn handle_images_inner(
         }
 
         let effective_model = canonicalize_gemini_image_model(&raw_model);
-        let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
+        let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
             dp,
             &api_key,
             &parts.headers,
@@ -4897,6 +5411,7 @@ async fn handle_images_inner(
             &effective_model,
             "__virtual_gemini__",
             &body,
+            action_deadline,
         )
         .await
         {
@@ -4918,18 +5433,15 @@ async fn handle_images_inner(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-        let (fb_ms, idle_ms) = dp
-            .failover
-            .config()
-            .resolve_gemini_timeouts_ms(&routing.raw);
-        let fb_timeout = Duration::from_millis(fb_ms);
-        let idle_timeout = Duration::from_millis(idle_ms);
-        let max_switches = dp
-            .failover
-            .config()
-            .resolve_gemini_max_switches(&routing.raw)
-            .max(1);
-        let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
+        let (fb_ms, idle_ms) = eff_cfg.resolve_gemini_timeouts_ms(&routing.raw);
+        let fb_timeout = Duration::from_millis(fb_ms.max(1));
+        let idle_timeout = Duration::from_millis(idle_ms.max(1));
+        let max_switches = eff_cfg.resolve_gemini_max_switches(&routing.raw);
+        let max_attempts = max_switches
+            .saturating_add(1)
+            .min(eff_cfg.max_total_attempts.max(1))
+            .min(eff_cfg.effective_account_cap())
+            .clamp(1, 16);
 
         let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
@@ -4948,6 +5460,9 @@ async fn handle_images_inner(
         let mut attempts_done: u32 = 0;
 
         for attempt_idx in 1..=max_attempts {
+            let attempt_rem =
+                action_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
             let req_acq = build_action_acquire_request(
                 dp,
                 &api_key,
@@ -4964,6 +5479,7 @@ async fn handle_images_inner(
                     transient_tried_nodes: transient_tried_nodes.clone(),
                     force_no_queue: queue_recovered,
                     session_id_override: None,
+                    max_wait_ms: Some(attempt_rem_ms),
                 },
             );
             let acquired = if let Some(prev_guard) = active_lease.take() {
@@ -5000,7 +5516,22 @@ async fn handle_images_inner(
                     prev_exit_id,
                     prev_qh,
                 );
-                match prev_guard.switch_to(fail, req_acq).await {
+                if attempt_rem_ms == 0 {
+                    prev_guard.release_failure(scheduler_proto::ReleaseOutcome::Error, fail, None);
+                    if last_outcome.is_some() {
+                        break;
+                    }
+                    return localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "gemini_inference_failed",
+                        "Gemini images retry deadline exceeded",
+                    );
+                }
+                match prev_guard
+                    .switch_to_before(fail, req_acq, action_deadline)
+                    .await
+                {
                     Ok((next, next_guard)) => {
                         active_lease = Some(next_guard);
                         next
@@ -5013,7 +5544,11 @@ async fn handle_images_inner(
                     }
                 }
             } else {
-                match dp.engine.acquire(req_acq).await {
+                match dp
+                    .engine
+                    .acquire_with_deadline(req_acq, Some(action_deadline))
+                    .await
+                {
                     Ok(acq) => {
                         active_lease = Some(LeaseGuard::with_node(
                             Arc::clone(&dp.engine),
@@ -5057,35 +5592,116 @@ async fn handle_images_inner(
                     fwd_hdrs.insert(header::HeaderName::from_static("x-account-id"), hv);
                 }
             }
-            match dp
-                .failover
-                .gemini_client()
-                .dispatch_images(
-                    vm_rec.as_deref(),
-                    kind,
-                    &outbound,
-                    &fwd_hdrs,
-                    fb_timeout,
-                    idle_timeout,
-                )
-                .await
-            {
+            let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if hop_rem.is_zero() {
+                if let Some(guard) = active_lease.take() {
+                    let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
+                }
+                if last_outcome.is_some() {
+                    break;
+                }
+                return localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "gemini_inference_failed",
+                    "Gemini images retry deadline exceeded",
+                );
+            }
+            let dispatch_fut = dp.failover.gemini_client().dispatch_images(
+                vm_rec.as_deref(),
+                kind,
+                &outbound,
+                &fwd_hdrs,
+                fb_timeout.min(hop_rem),
+                idle_timeout.min(hop_rem),
+            );
+            let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    if let Some(guard) = active_lease.take() {
+                        guard.release_failure(
+                            scheduler_proto::ReleaseOutcome::Error,
+                            action_failure_report(
+                                504,
+                                Some("gemini_inference_failed"),
+                                Some("Gemini images retry deadline exceeded"),
+                                None,
+                                vm_exit_id.clone(),
+                                None,
+                            ),
+                            None,
+                        );
+                    }
+                    if last_outcome.is_some() {
+                        break;
+                    }
+                    return localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "gemini_inference_failed",
+                        "Gemini images retry deadline exceeded",
+                    );
+                }
+            };
+            match dispatch_res {
                 Ok(mut resp) => {
-                    let raw = resp
-                        .body
-                        .collect_bounded(MAX_ACTION_RESPONSE_BYTES)
-                        .await
-                        .map_err(|e| {
-                            localized_error_response(
+                    let raw = match tokio::time::timeout_at(
+                        action_deadline,
+                        resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
+                    )
+                    .await
+                    {
+                        Ok(Ok(b)) => b,
+                        Ok(Err(e)) => {
+                            let is_to = matches!(
+                                e.kind,
+                                gateway_upstream::UpstreamTransportKind::Timeout
+                                    | gateway_upstream::UpstreamTransportKind::IdleTimeout
+                            );
+                            let st = if is_to { 504 } else { 502 };
+                            if let Some(guard) = active_lease.take() {
+                                guard.release_failure(
+                                    scheduler_proto::ReleaseOutcome::Error,
+                                    action_failure_report(
+                                        st,
+                                        Some("gemini_inference_failed"),
+                                        Some(&e.to_string()),
+                                        None,
+                                        vm_exit_id.clone(),
+                                        None,
+                                    ),
+                                    None,
+                                );
+                            }
+                            return localized_error_response(
                                 WireProtocol::OpenAiResponses,
-                                502,
+                                st,
                                 "gemini_inference_failed",
                                 e.to_string(),
-                            )
-                        });
-                    let raw = match raw {
-                        Ok(b) => b,
-                        Err(r) => return r,
+                            );
+                        }
+                        Err(_) => {
+                            if let Some(guard) = active_lease.take() {
+                                guard.release_failure(
+                                    scheduler_proto::ReleaseOutcome::Error,
+                                    action_failure_report(
+                                        504,
+                                        Some("gemini_inference_failed"),
+                                        Some("Gemini images response body deadline exceeded"),
+                                        None,
+                                        vm_exit_id.clone(),
+                                        None,
+                                    ),
+                                    None,
+                                );
+                            }
+                            return localized_error_response(
+                                WireProtocol::OpenAiResponses,
+                                504,
+                                "gemini_inference_failed",
+                                "Gemini images response body deadline exceeded",
+                            );
+                        }
                     };
                     let raw_text = String::from_utf8_lossy(&raw).into_owned();
                     let qh = if !resp.status.is_success() {
@@ -5160,12 +5776,14 @@ async fn handle_images_inner(
                     last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_id, qh));
                 }
                 Err(e) => {
+                    let is_to = e.is_timeout();
+                    let st = if is_to { 504 } else { 502 };
                     if attempt_idx == max_attempts {
                         if let Some(guard) = active_lease.take() {
                             guard.release_failure(
                                 scheduler_proto::ReleaseOutcome::Error,
                                 action_failure_report(
-                                    502,
+                                    st,
                                     Some("gemini_inference_failed"),
                                     Some(&e.to_string()),
                                     None,
@@ -5177,21 +5795,25 @@ async fn handle_images_inner(
                         }
                         return localized_error_response(
                             WireProtocol::OpenAiResponses,
-                            502,
+                            st,
                             "gemini_inference_failed",
                             e.to_string(),
                         );
                     }
                     classify_action_failed_node(
                         node.node_key.clone(),
-                        502,
+                        st,
                         queue_recovered,
                         &node_attempt_counts,
                         &mut hard_exclude_nodes,
                         &mut transient_tried_nodes,
                     );
                     last_outcome = Some((
-                        StatusCode::BAD_GATEWAY,
+                        if is_to {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        },
                         HeaderMap::new(),
                         json!({
                             "error": {
@@ -5251,6 +5873,9 @@ async fn handle_images_inner(
             dp,
             &api_key,
             &parts.headers,
+            conc.take(),
+            inflight,
+            action_deadline,
             ActionBillingLogSpec {
                 request_id: &req_id,
                 method: "POST",
@@ -5384,7 +6009,7 @@ async fn handle_images_inner(
         );
     }
 
-    let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
+    let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
         dp,
         &api_key,
         &parts.headers,
@@ -5393,6 +6018,7 @@ async fn handle_images_inner(
         &raw_model,
         "__virtual_codex__",
         &body,
+        action_deadline,
     )
     .await
     {
@@ -5424,6 +6050,7 @@ async fn handle_images_inner(
                 outbound_body: &outbound,
                 jev_downgrade_pool_id,
                 exclude_nodes: free_excluded_nodes,
+                action_deadline,
             },
         )
         .await
@@ -5466,6 +6093,9 @@ async fn handle_images_inner(
         dp,
         &api_key,
         &parts.headers,
+        conc.take(),
+        inflight,
+        action_deadline,
         ActionBillingLogSpec {
             request_id: &req_id,
             method: "POST",
@@ -6470,5 +7100,44 @@ mod tests {
 
         let mut bad_n = json!({"prompt": "bad n", "n": 0});
         assert!(normalize_gemini_image_outbound_body(&mut bad_n, "").is_err());
+    }
+
+    #[test]
+    fn action_failure_report_and_max_switches_zero_semantics() {
+        let r504 = action_failure_report(
+            504,
+            Some("worker_timeout"),
+            Some("timed out"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(r504.error_class, ErrorClass::Timeout);
+        let r502 = action_failure_report(502, Some("upstream_transport"), None, None, None, None);
+        assert_eq!(r502.error_class, ErrorClass::Server5xx);
+
+        let routing = json!({
+            "failover": {
+                "max_account_switches": 0,
+                "max_total_attempts": 12,
+                "total_retry_deadline_ms": 150
+            },
+            "gemini": {
+                "failover": {
+                    "max_account_switches": 0
+                }
+            }
+        });
+        let eff = gateway_upstream::FailoverConfig::default().resolve_with_routing(&routing);
+        assert_eq!(eff.max_account_switches, 0);
+        assert_eq!(eff.resolve_gemini_max_switches(&routing), 0);
+        assert_eq!(eff.total_retry_deadline_ms, 150);
+        let max_attempts = eff
+            .max_account_switches
+            .saturating_add(1)
+            .min(eff.max_total_attempts.max(1))
+            .min(eff.effective_account_cap())
+            .clamp(1, 16);
+        assert_eq!(max_attempts, 1);
     }
 }

@@ -45,11 +45,14 @@ export const geminiPhaseLabels: Record<string, string> = {
   diagnosing: '诊断宿主',
   fetching: '下载签名载荷',
   preparing_runtime: '准备运行文件',
+  draining: '排空在途请求（宽限等待）',
+  interrupting: '超时强制中断在途任务',
   restoring: '恢复未完成的维护',
   downloading: '下载签名载荷',
   verifying: '验证载荷',
   applying: '应用变更',
   starting: '启动 Gemini 服务',
+  verifying_health: '验证宿主服务健康',
   installing: '安装运行环境',
   restarting: '重启 Gemini 服务',
   completed: '执行完成',
@@ -95,6 +98,11 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     'Gemini 运行服务（vm2api-gemini.service）当前未运行',
   gemini_maintenance_service_start_failed:
     'Gemini 服务启动失败，已自动恢复原版本',
+  gemini_maintenance_service_health_failed:
+    'Gemini 服务重启后健康探针未通过，已自动原子回滚到上一版本',
+  gemini_maintenance_rollback_failed:
+    'Gemini 服务启动失败且自动回滚未能恢复，请登录宿主机排查服务日志',
+  gemini_maintenance_draining: 'Gemini 宿主服务正在维护排空并重启，请稍后重试',
   gemini_maintenance_incomplete:
     '检测到上次未完成的维护事务，请执行「修复安装」或「恢复推理环境」',
   gemini_host_bundle_outdated:
@@ -249,7 +257,7 @@ export function classifyMaintenanceSubmitError(
       title: `任务未提交：${reason}`,
       detail:
         code === 'gemini_maintenance_busy'
-          ? '宿主当前有进行中的任务，请等待授权、终端、推理或维护任务结束后再重试。'
+          ? '宿主当前有进行中的任务，请等待授权、终端、推理或维护任务结束后重试；如需立即切换，可在确认框中开启「强制更新（5–10s 排空后中断在途请求并无损恢复）」。'
           : '服务端已明确拒绝本次维护请求，不会启动后台任务。',
       code,
     }
@@ -351,11 +359,21 @@ export const maintenanceActionLabels = {
 type MaintenanceAction = keyof typeof maintenanceActionLabels
 
 export type MaintenanceRequest =
-  | { action: 'update_cli' | 'update_native'; release_id: string }
-  | { action: 'install'; release_id?: string }
   | {
-      action: 'diagnose' | 'repair' | 'recover' | 'rollback'
+      action: 'update_cli' | 'update_native'
+      release_id: string
+      force?: boolean
+    }
+  | { action: 'install'; release_id?: string; force?: boolean }
+  | {
+      action: 'repair' | 'recover' | 'rollback'
       release_id?: never
+      force?: boolean
+    }
+  | {
+      action: 'diagnose'
+      release_id?: never
+      force?: never
     }
 
 export type MaintenanceRelease = {
@@ -457,10 +475,14 @@ export const maintenanceQueryOptions = queryOptions({
 export async function startMaintenance({
   action,
   release_id,
+  force,
 }: MaintenanceRequest) {
+  const payload: Record<string, unknown> = { action }
+  if (release_id) payload.release_id = release_id
+  if (force === true) payload.force = true
   const snapshot = await api<MaintenanceSnapshot>(`${ROOT}/jobs`, {
     method: 'POST',
-    body: JSON.stringify(release_id ? { action, release_id } : { action }),
+    body: JSON.stringify(payload),
   })
   if (
     snapshot?.available !== true ||

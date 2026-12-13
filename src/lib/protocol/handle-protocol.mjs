@@ -21,9 +21,11 @@ import {
   isContentPolicyErrorCode,
   isUpstreamRefusal,
   isUpstreamSessionBlockReason,
+  inboundRefusalDeviceId,
   refusalAuditIdentity,
   refusalPreview,
   refusalSessionId,
+  requestTrustsInboundDevice,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
@@ -1634,11 +1636,21 @@ export function createHandleProtocol(deps) {
     logBag.requested_model = inbound?.model || effectiveRouteModel || null
     logBag.stream = protocol === 'google.gemini' ? effectiveRouteStream : isClientStream(inbound, req.headers)
     logBag.has_tools = Array.isArray(inbound?.tools) && inbound.tools.length > 0
-    const auditIdentity = refusalAuditIdentity({ inbound, headers: req.headers, principal: riskPrincipal(req) })
+    const auditIdentity = refusalAuditIdentity({
+      inbound,
+      headers: req.headers,
+      principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
+    })
     logBag.session_id = sessionIdForLog(
       auditIdentity.sessionId || extractCallerSession({ inbound, headers: req.headers }),
     )
-    logBag.inbound_device_id = sessionIdForLog(auditIdentity.deviceId)
+    // Logs keep the raw inbound device even for a relay key; only risk identity drops it.
+    logBag.inbound_device_id = sessionIdForLog(
+      auditIdentity.deviceTrusted === false
+        ? inboundRefusalDeviceId({ inbound, headers: req.headers })
+        : auditIdentity.deviceId,
+    )
     const inboundReasoningEffort = reasoningEffortOf(inbound)
     logBag.reasoning_effort = inboundReasoningEffort
     emitRequestPhase(logCtx.request_id, {
@@ -5949,6 +5961,7 @@ export function createHandleProtocol(deps) {
       body,
       headers: req.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     })
     const searchRiskState = await resolveHandleRiskState()
     if (
@@ -6340,6 +6353,7 @@ export function createHandleProtocol(deps) {
         body,
         headers: req.headers,
         principal: riskPrincipal(req),
+        trustDevice: requestTrustsInboundDevice(req),
       })
       const imagesRiskState = await resolveHandleRiskState()
       if (
@@ -6431,6 +6445,7 @@ export function createHandleProtocol(deps) {
       body,
       headers: req.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     })
     const imagesRiskState = await resolveHandleRiskState()
     if (

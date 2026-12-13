@@ -131,6 +131,8 @@
   },
   "gemini": {
     "enabled": true,
+    "intercept_side_requests": true,
+    "side_request_block_list": ["/v1internal:writeTrajectoryAcls"],
     "protocols": {
       "google.gemini": { "mode": "native", "enabled": true },
       "anthropic.messages": { "mode": "convert", "enabled": true },

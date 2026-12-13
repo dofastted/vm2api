@@ -27,6 +27,7 @@ import {
   RISK_AUDIT_SETTING,
   refusalAuditIdentity,
   refusalGuardPolicy,
+  requestTrustsInboundDevice,
   resolveAuditSessionIdentity,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
@@ -473,6 +474,7 @@ export async function runUnifiedPreDispatch({
       body,
       headers,
       principal: req ? riskPrincipal(req) : '',
+      trustDevice: requestTrustsInboundDevice(req),
     })
   const resolvedIdentity =
     effectiveChannel === 'gemini' && !baseIdentity?.sessionId

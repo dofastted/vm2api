@@ -365,3 +365,33 @@ async fn raw_sse_first_chunk_larger_than_channel_returns_and_preserves_all_bytes
         }
     }
 }
+
+#[tokio::test]
+async fn raw_sse_many_non_ping_pre_commit_frames_no_channel_deadlock() {
+    let mut payload = Vec::new();
+    for idx in 0..16 {
+        payload.extend_from_slice(
+            format!("event: custom_init\ndata: {{\"type\":\"custom_init\",\"idx\":{idx}}}\n\n")
+                .as_bytes(),
+        );
+    }
+    payload.extend_from_slice(MESSAGE_START);
+    payload.extend_from_slice(MESSAGE_END);
+    let expected = payload.clone();
+
+    let (url, chunks, server) = gated_endpoint(Bytes::from(payload)).await;
+    drop(chunks);
+    let (runner, engine, _auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
+    let response = tokio::time::timeout(Duration::from_secs(2), async {
+        raw_response(&runner, "raw-many-custom-init").await
+    })
+    .await
+    .expect("16 non-ping pre-commit frames with channel_cap=8 must not deadlock");
+    let body = tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+        .await
+        .unwrap();
+    assert_eq!(body, expected);
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(logs.usage.lock().unwrap().len(), 1);
+    server.abort();
+}

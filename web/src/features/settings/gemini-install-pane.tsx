@@ -78,6 +78,7 @@ const restartCopy =
 type Confirmation = {
   request: MaintenanceRequest
   target: string | null
+  force?: boolean
 }
 
 function Code({ value }: { value: string }) {
@@ -719,7 +720,7 @@ export function GeminiInstallPane({
         !downloadAllowed
       )
         return
-      setConfirm({ request, target })
+      setConfirm({ request, target, force: false })
     }
   }
 
@@ -1024,6 +1025,34 @@ export function GeminiInstallPane({
                 {confirm?.request.release_id ? (
                   <p>如果签名清单变更，可能需要重新兑换激活。</p>
                 ) : null}
+                {confirm && confirm.request.action !== 'diagnose' ? (
+                  <div className='rounded-lg border bg-muted/40 p-3'>
+                    <div className='flex items-start justify-between gap-3'>
+                      <div className='space-y-1'>
+                        <Label
+                          htmlFor={`${id}-force-update`}
+                          className='text-sm font-medium text-foreground'
+                        >
+                          强制更新（5–10s 排空后中断在途请求并无损恢复）
+                        </Label>
+                        <p className='text-xs text-muted-foreground'>
+                          先在后台零中断完成下载、验签与暂存；切换前排空 5–10
+                          秒，超时强制中断剩余在途请求并重启服务。未输出首字节的请求将在维护窗内自动等待重试，重启探活失败将自动原子回滚。
+                        </p>
+                      </div>
+                      <Switch
+                        id={`${id}-force-update`}
+                        checked={confirm.force === true}
+                        onCheckedChange={(checked) =>
+                          setConfirm((prev) =>
+                            prev ? { ...prev, force: checked } : prev
+                          )
+                        }
+                        aria-label='强制更新（5–10s 排空后中断在途请求并无损恢复）'
+                      />
+                    </div>
+                  </div>
+                ) : null}
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -1032,7 +1061,15 @@ export function GeminiInstallPane({
             <Button
               type='button'
               disabled={confirmDisabled}
-              onClick={() => confirm && start(confirm.request)}
+              onClick={() => {
+                if (!confirm) return
+                const req: MaintenanceRequest =
+                  confirm.force === true &&
+                  confirm.request.action !== 'diagnose'
+                    ? { ...confirm.request, force: true }
+                    : confirm.request
+                start(req)
+              }}
             >
               {confirm
                 ? maintenanceActionLabels[confirm.request.action]

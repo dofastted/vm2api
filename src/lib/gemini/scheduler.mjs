@@ -90,6 +90,7 @@ import {
   targetSupportsProviderResult,
   targetSupportsWireProtocol,
 } from './direct-client.mjs'
+import { TRANSIENT_HOST_CONNECT_CODES } from './host-client.mjs'
 import { projectGeminiQuotaAccount } from './quota-admission.mjs'
 import { callGeminiHost, callGeminiHostStream } from './routes.mjs'
 import { DEFAULT_GEMINI_ROUTING, normalizeGeminiRouting, resolveMaterializeRemoteImages } from './routing-config.mjs'
@@ -115,6 +116,7 @@ import {
   buildGeminiFailureReport,
   classifyGeminiFailure,
   isGeminiContextOverflowFailure,
+  isGeminiMaintenanceRecoveryFailure,
   isIndividualQuotaReachedFailure,
   isLocalBridgeDisconnectFailure,
   isLocalGeminiFailure,
@@ -435,6 +437,7 @@ const FAILURES = {
   gemini_proxy_unavailable: [503, 'The selected Gemini account has no usable proxy.'],
   gemini_proxy_calibration_mismatch: [409, 'Bound Gemini proxy calibration digest mismatch.'],
   gemini_operation_busy: [503, 'Gemini accounts are busy. Retry shortly.'],
+  gemini_maintenance_draining: [503, 'Gemini host is restarting for maintenance; retry shortly.'],
   gemini_turn_state_unavailable: [503, 'Shared turn ownership could not be confirmed.'],
   gemini_cancellation_unconfirmed: [503, 'The previous turn cancellation could not be confirmed.'],
   gemini_waf_required: [503, 'Antigravity requests require prompt sanitization.'],
@@ -542,6 +545,23 @@ export function localSocketResetFailure(error) {
 const DEFAULT_RETRY_DEADLINE_MS = 120_000
 const DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS = 500
 const DEFAULT_SAME_ACCOUNT_RETRY_MAX_HOP_MS = 10_000
+const DEFAULT_MAINTENANCE_RETRY_WINDOW_MS = 18_000
+const DEFAULT_MAINTENANCE_RETRY_DELAYS_MS = Object.freeze([300, 500, 800, 1200, 1500])
+const MAX_MAINTENANCE_RETRIES = 30
+
+function resolveMaintenanceRetryWindowMs(explicitValue) {
+  if (typeof explicitValue === 'number' && Number.isFinite(explicitValue)) {
+    return Math.max(0, Math.min(30_000, Math.round(explicitValue)))
+  }
+  const raw = String(process.env.KIN_GEMINI_MAINTENANCE_RETRY_WINDOW_MS ?? '').trim()
+  if (raw) {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.max(0, Math.min(30_000, Math.round(parsed)))
+    }
+  }
+  return DEFAULT_MAINTENANCE_RETRY_WINDOW_MS
+}
 
 function resolveInferFailureCode(errBody, statusCode) {
   const extracted = extractCragErrorFields(errBody)
@@ -600,6 +620,7 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   if (typeof mapped.retryable === 'boolean') err.retryable = mapped.retryable
   if (typeof mapped.failoverable === 'boolean') err.failoverable = mapped.failoverable
   if (mapped.tripCircuit === false) err.tripCircuit = false
+  if (mapped.maintenanceDraining === true) err.maintenanceDraining = true
   if (mapped.proxyEdgeForbidden || (errCode === 'gemini_proxy_error' && effectiveErrStatus === 403)) {
     err.proxyEdgeForbidden = true
   }
@@ -3764,6 +3785,8 @@ export function createGeminiScheduler({
   deadSlotReaper = null,
   rateLimitRetryDelayMs = 250,
   sameAccountRetryDelayMs = DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS,
+  maintenanceRetryWindowMs = undefined,
+  maintenanceRetryDelaysMs = DEFAULT_MAINTENANCE_RETRY_DELAYS_MS,
   retryDeadlineMs = DEFAULT_RETRY_DEADLINE_MS,
   streamSilenceGraceMs = STREAM_SILENCE_GRACE_MS,
   thinkingCommitGraceMs: defaultThinkingCommitGraceMs = undefined,
@@ -3777,6 +3800,12 @@ export function createGeminiScheduler({
   let boundLifecycleTracker = lifecycleTracker || null
   let boundSlotRegistry = slotRegistry || null
   let boundDeadSlotReaper = deadSlotReaper || null
+  let maintenanceObservedUntil = 0
+  const effectiveMaintenanceRetryWindowMs = () => resolveMaintenanceRetryWindowMs(maintenanceRetryWindowMs)
+  const effectiveMaintenanceRetryDelaysMs =
+    Array.isArray(maintenanceRetryDelaysMs) && maintenanceRetryDelaysMs.length > 0
+      ? maintenanceRetryDelaysMs
+      : DEFAULT_MAINTENANCE_RETRY_DELAYS_MS
   const resolveSchedulerRuntime = (override = null) =>
     override ||
     boundSchedulerRuntime ||
@@ -5234,6 +5263,9 @@ export function createGeminiScheduler({
       let accountSwitches = 0
       let localBridgeDisconnects = 0
       let localSocketResetRetries = 0
+      let maintenanceWindowStartedAt = null
+      let maintenanceRetries = 0
+      let sawMaintenanceSignal = false
       let activeInfer = null
       let activeLeaseId = null
       let activeCommitted = false
@@ -7037,6 +7069,119 @@ export function createGeminiScheduler({
               })
               await releaseActiveLeaseNow({ outcome: 'aborted' })
               throw attachAttemptMeta(failure)
+            }
+
+            const maintenanceWindowMs = effectiveMaintenanceRetryWindowMs()
+            const explicitMaintenanceFailure = isGeminiMaintenanceRecoveryFailure(failure, failureCode, {
+              allowRestartDisconnect: false,
+            })
+            if (explicitMaintenanceFailure && maintenanceWindowMs > 0) {
+              sawMaintenanceSignal = true
+              maintenanceObservedUntil = Math.max(maintenanceObservedUntil, failedAt + maintenanceWindowMs)
+            }
+            const isTransientSocketRestart =
+              TRANSIENT_HOST_CONNECT_CODES.has(failure?.rawSocketCode) ||
+              failureCode === 'gemini_host_socket_missing' ||
+              failureCode === 'gemini_host_socket_refused'
+            const isMaintenanceFailure =
+              explicitMaintenanceFailure ||
+              (isTransientSocketRestart && maintenanceWindowMs > 0) ||
+              ((sawMaintenanceSignal || maintenanceObservedUntil > failedAt) &&
+                isGeminiMaintenanceRecoveryFailure(failure, failureCode, { allowRestartDisconnect: true }))
+
+            if (isMaintenanceFailure) {
+              effectiveDirectClient?.invalidate?.(id)
+              cancellationUnconfirmed = false
+              if (emittedOutput) {
+                try {
+                  attemptsRepoRef?.complete?.(requestId, attempts, {
+                    upstreamStatus: attemptUpstreamStatus,
+                    errorScope: 'stream',
+                    action: 'stop',
+                    cooldownUntil: null,
+                    downstreamCommitted: true,
+                    terminalState: 'failed',
+                    usage: error?.usage || null,
+                    ttftMs: error?.timing?.ttftMs ?? null,
+                    latencyMs: attemptLatencyMs,
+                  })
+                } catch {}
+                attemptRecords.push({
+                  attempt_no: attempts,
+                  account_id: id,
+                  vm_id: vmId,
+                  upstream_model: resolved.upstreamModel,
+                  ...(attemptConversationId ? { conversation_id: attemptConversationId } : {}),
+                  selection_reason: selectionReason,
+                  upstream_status: attemptUpstreamStatus,
+                  error_code: failureCode || 'gemini_maintenance_draining',
+                  action: 'stop',
+                  latency_ms: attemptLatencyMs,
+                })
+                if (activeCommitted && activeLeaseId) {
+                  await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
+                }
+                await releaseActiveLeaseNow({ outcome: 'aborted' })
+                throw attachAttemptMeta(failure)
+              }
+
+              if (maintenanceWindowStartedAt === null) {
+                maintenanceWindowStartedAt = failedAt
+              }
+              const maintenanceDeadline = Math.min(budget.deadline, maintenanceWindowStartedAt + maintenanceWindowMs)
+              const canMaintenanceRetry =
+                maintenanceWindowMs > 0 &&
+                !signal?.aborted &&
+                maintenanceRetries < MAX_MAINTENANCE_RETRIES &&
+                failedAt < maintenanceDeadline
+              const maintenanceAction = canMaintenanceRetry ? 'maintenance_wait_retry' : 'stop'
+              try {
+                attemptsRepoRef?.complete?.(requestId, attempts, {
+                  upstreamStatus: attemptUpstreamStatus ?? 503,
+                  errorScope: 'maintenance',
+                  action: maintenanceAction,
+                  cooldownUntil: null,
+                  downstreamCommitted: false,
+                  terminalState: canMaintenanceRetry ? 'failed_retryable' : 'failed',
+                  usage: error?.usage || null,
+                  ttftMs: error?.timing?.ttftMs ?? null,
+                  latencyMs: attemptLatencyMs,
+                })
+              } catch {}
+              attemptRecords.push({
+                attempt_no: attempts,
+                account_id: id,
+                vm_id: vmId,
+                upstream_model: resolved.upstreamModel,
+                ...(attemptConversationId ? { conversation_id: attemptConversationId } : {}),
+                selection_reason: selectionReason,
+                upstream_status: attemptUpstreamStatus ?? 503,
+                error_code: failureCode || 'gemini_maintenance_draining',
+                action: maintenanceAction,
+                latency_ms: attemptLatencyMs,
+              })
+              lastError = attachAttemptMeta(failure)
+
+              if (!canMaintenanceRetry) {
+                await releaseActiveLeaseNow({ outcome: 'aborted' })
+                throw lastError
+              }
+
+              const delayIdx = Math.min(maintenanceRetries, effectiveMaintenanceRetryDelaysMs.length - 1)
+              const rawDelay = Math.max(0, Math.round(Number(effectiveMaintenanceRetryDelaysMs[delayIdx]) || 0))
+              const waitMs = Math.max(0, Math.min(rawDelay, maintenanceDeadline - now()))
+              maintenanceRetries += 1
+              if (waitMs > 0) {
+                try {
+                  await sleep(waitMs, undefined, signal ? { signal } : undefined)
+                } catch (sleepErr) {
+                  await releaseActiveLeaseNow({ outcome: 'aborted' })
+                  throw attachAttemptMeta(sleepErr)
+                }
+              }
+              attempts = Math.max(0, attempts - 1)
+              await reacquireForSameAccountRetry()
+              continue
             }
 
             const isLocalToolFailure = isLocalToolContractFailure(failure)

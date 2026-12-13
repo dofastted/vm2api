@@ -1276,7 +1276,7 @@ mod tests {
         use axum::routing::post;
         use gateway_store::{
             ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
-            StoreError,
+            RpmReservation, StoreError,
         };
         use std::collections::HashMap;
         use tower::ServiceExt;
@@ -1339,6 +1339,12 @@ mod tests {
 
             async fn rollback_rpm(&self, key_id: &str, reset_at_ms: u64) {
                 self.inner.rollback_rpm(key_id, reset_at_ms).await;
+            }
+
+            async fn rollback_rpm_reservation(&self, key_id: &str, reservation: RpmReservation) {
+                self.inner
+                    .rollback_rpm_reservation(key_id, reservation)
+                    .await;
             }
 
             async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
@@ -1595,7 +1601,7 @@ mod tests {
         use async_trait::async_trait;
         use gateway_store::{
             ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
-            StoreError,
+            RpmReservation, StoreError,
         };
         use std::collections::HashMap;
         use tower::ServiceExt;
@@ -1658,6 +1664,12 @@ mod tests {
 
             async fn rollback_rpm(&self, key_id: &str, reset_at_ms: u64) {
                 self.inner.rollback_rpm(key_id, reset_at_ms).await;
+            }
+
+            async fn rollback_rpm_reservation(&self, key_id: &str, reservation: RpmReservation) {
+                self.inner
+                    .rollback_rpm_reservation(key_id, reservation)
+                    .await;
             }
 
             async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {

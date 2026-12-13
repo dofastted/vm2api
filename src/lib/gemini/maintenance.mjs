@@ -247,10 +247,12 @@ export function createGeminiMaintenanceHandler({
         !body ||
         Array.isArray(body) ||
         typeof body !== 'object' ||
-        Object.keys(body).some((key) => !['action', 'release_id'].includes(key)) ||
+        Object.keys(body).some((key) => !['action', 'release_id', 'force'].includes(key)) ||
         !ACTIONS.has(body.action) ||
         (body.release_id !== undefined &&
-          (typeof body.release_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(body.release_id)))
+          (typeof body.release_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(body.release_id))) ||
+        (body.force !== undefined && typeof body.force !== 'boolean') ||
+        (body.force === true && body.action === 'diagnose')
       )
         return fail(400, 'gemini_maintenance_invalid_request')
       if (['install', 'repair', 'update_cli', 'update_native'].includes(body.action)) {
@@ -263,8 +265,13 @@ export function createGeminiMaintenanceHandler({
           throw failure('gemini_maintenance_download_unavailable', 503)
         }
       }
+      const forwardBody = {
+        action: body.action,
+        ...(body.release_id !== undefined ? { release_id: body.release_id } : {}),
+        ...(body.force === true ? { force: true } : {}),
+      }
       return ok(
-        snapshotView(await callMaintenance('jobs', body), {
+        snapshotView(await callMaintenance('jobs', forwardBody), {
           controlPlaneVersion,
         }),
       )

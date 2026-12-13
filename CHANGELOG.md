@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.195 — 2026-12-14 · Agent Sessions 严格防跨槽重放（#4154）、Anthropic SSE/超时/RPM/缓存韧性加固（#4152）、`scheduler-core` 并发与时限防护（#4077）、Gemini 旁路拦截 UI 与强制更新无损恢复（#4151、#4150、#4145）、中转 Key `device_id_trust` 与 Claude Desktop 2.1.345 / Codex 并发展示（#4141、#4143、#4149）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.194` 之后至 `origin/dev`（`4fdead450`）合入的全部 9 个 PR（`#4145`、`#4150`、`#4149`、`#4141`、`#4143`、`#4077`、`#4152`、`#4151`、`#4154`）。**升级后需要做的事**：新增纯增量 PostgreSQL 迁移 `036_api_keys_device_id_trust.sql`（`ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS device_id_trust TEXT NOT NULL DEFAULT 'trusted'`，蓝绿兼容，控制面启动自动执行）；未改动 `deploy/payload.json`（沿用 `v2.0.194` 已核验载荷清单与 `geminiPublicKeyPin`）与 `docker/`；本版更新了宿主机脚本 `scripts/gemini-host.py` 与 `scripts/gemini-maintenance.py`（#4150、#4151），启用宿主机 `vm2api-gemini` 与 `vm2api-gemini-maintenance` 的实例升级控制面后请同步更新宿主机脚本并重启对应服务。
+
+- **Rust 网关、调度器与协议韧性加固**：
+  - **Rust Agent Sessions 严格 `x-crag-execution-phase: pre_execution` 校验与路径/JSON 规范化**（#4154，dofastted，接管 #4081）：拒绝重复 JSON 键、按 WHATWG 点段规则规范化 Agent Sessions 路由并强制 restore-in-progress 保护，并在本地 413 `body_too_large` 时保持槽位健康。**注意**：上游未回传 `x-crag-execution-phase: pre_execution` 时，非 2xx 响应不再盲目跨槽重放。
+  - **Anthropic SSE pre-commit staging、超时传播、RAII RPM 回滚与 L1 缓存驱逐**（#4152，dofastted，接管 #4078）：防止 pre-commit 心跳事件挤掉 `message_start`、补齐 pre-commit 与 diagnostics 超时传播、为后端作用域引入 drop-safe RAII RPM 预留回滚，并在 Redis EVAL 返回不明状态时驱逐 L1 缓存。
+  - **`scheduler-core` 联合队列与时限防护**（#4077，DNAlec）：保留联合队列 waiter、增加显式 `req_deadline` 校验、支持 30s 临时封禁路由与 `quality_escape` L1 保护。
+  - **接受新版 macOS Claude Desktop 2.1.345 local-agent Cowork 信封**（#4143，DoyoDia）：兼容新版桌面端 local-agent Cowork 身份与协议信封。
+- **Gemini 旁路拦截、强制更新无损恢复与原生路由适配**：
+  - **Gemini side-request interception Web UI 与策略同步**（#4151，dofastted）：新增面板配置与宿主机策略同步闭环。**注意**：需 CRAGGemini 内核通告 `side_request_intercept_v1` 能力后生效，旧内核下自动安全剥离，不影响现网请求。
+  - **CRAGGemini 强制更新排空与无损恢复**（#4150，dofastted）：在宿主机 `gemini-host.py` 与 `gemini-maintenance.py` 支持优雅排空、中断与无损恢复升级流程。
+  - **原生 Gemini 端点适配 Anthropic/OpenAI `messages` 载荷**（#4145，dofastted）：补齐原生 Gemini 路由对 Anthropic/OpenAI `messages` 载荷的适配与 Rust 信封风控盲区修补。
+- **风控信任边界与面板观测**：
+  - **中转 API Key `device_id_trust` 信任边界**（#4141，panjinhe）：新增 `036_api_keys_device_id_trust.sql` 增量迁移，支持将中转 Key 标为 `untrusted` 以剔除共享 `device_id`/`machine_id` 带来的误连坐设备封禁，同时保留会话封禁与拒答指纹。
+  - **Web Codex 机架卡片展示在途请求与并发上限**（#4149，dumplin233）。
+- **验证与未验证项**：`origin/dev` `4fdead450` 集成 push CI（`ci` run `49154078652`、`pr-rerun` run `49154714832`）及上述 9 个 PR 均已通过门禁验证；`deploy/payload.json` 与 `v2.0.194` 逐字节一致。**未验证**：发版切版提交尚未在生产机 `ph24`/`claudeify`/`dididi` 实槽上回放；ARM64 镜像与全套发布资产由 `release.yml` 流水线构建并烟测。
+
 ## 2.0.194 — 2026-12-14 · Gemini Compact 识别加固、载荷瘦身、超限归类豁免与 2 轮缩容重试（#4142）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.193` 之后至 `origin/dev`（`db91d83b6`）合入的 Rust 网关 Gemini Compact 韧性加固 PR（#4142），与已上线 `dl.vm2api.org` 的 CRAGGemini **`0.6.32`**（`payload-2026.12.13-gemini-0.6.32`，含 `antigravity-cli-proxy#67`、`#68`）配套。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用已核验的 `payload-2026.12.12-codex-kernel-0.5.9`、`payload-2026.12.13-crag-6.0.23` 与 `geminiPublicKeyPin`）、`docker/` 与宿主机守护脚本；启用宿主机 `vm2api-gemini` 的实例建议同步从 `dl.vm2api.org` 拉取升级至 CRAGGemini `0.6.32` 载荷；若从 `v2.0.191` 或更早版本直跳本版，请一并按 `v2.0.192` 说明同步更新宿主机 `scripts/gemini-host.py` 与 `scripts/gemini_host_account.py` 并重启 `vm2api-gemini`。
