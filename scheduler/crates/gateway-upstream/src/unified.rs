@@ -7141,6 +7141,7 @@ impl FailoverRunner {
             // `ApiEndpoint` multi-subkey rotation on retryable errors!
             let mut codex_schema_retried = false;
             let mut codex_enc_retried = false;
+            let mut gemini_compact_trim_pass = 0u8;
             let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
             let mut thinking_sig_retried = false;
@@ -7397,6 +7398,16 @@ impl FailoverRunner {
                         Value::Bool(is_responses_compact_route),
                     );
                     extra.insert("body_is_compact".to_owned(), Value::Bool(body_is_compact));
+                    if gemini_compact_trim_pass > 0 {
+                        extra.insert(
+                            "request_id".to_owned(),
+                            Value::String(format!(
+                                "{}-compact-gw{}",
+                                ctx.request_id, gemini_compact_trim_pass
+                            )),
+                        );
+                        trim_compact_flat_draft(&mut draft, gemini_compact_trim_pass);
+                    }
                 }
 
                 // Resolve account-scoped CRAGGemini tool-continuation binding and pin exact `conversation_id`.
@@ -8178,6 +8189,29 @@ impl FailoverRunner {
                                 }
                             }
                         }
+                        continue;
+                    }
+
+                    // Gemini CRAG `/compact` reactive 400/413 overflow retry (also protects older
+                    // deployed CRAGGemini binaries without kernel-level retry): progressively trim
+                    // middle history + oversized texts and retry on the same slot up to 2 times.
+                    if target_channel == TargetChannel::GeminiCrag
+                        && is_gemini_compact
+                        && gemini_compact_trim_pass < 2
+                        && matches!(
+                            up_status,
+                            StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
+                        )
+                        && is_gemini_compact_overflow_retryable(&err_text)
+                    {
+                        gemini_compact_trim_pass += 1;
+                        tracing::warn!(
+                            request_id = %ctx.request_id,
+                            env_id = %node.node_id,
+                            status = up_status.as_u16(),
+                            trim_pass = gemini_compact_trim_pass,
+                            "gemini compact hit upstream overflow; retrying on same slot with progressively trimmed draft"
+                        );
                         continue;
                     }
 
@@ -14017,6 +14051,141 @@ fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> boo
         && body_text
             .to_ascii_lowercase()
             .contains("invalid signature in thinking")
+}
+
+fn is_gemini_compact_overflow_retryable(err_text: &str) -> bool {
+    if is_context_length_exceeded_message(err_text) {
+        return true;
+    }
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("reduce the size of the prompt or conversation history")
+        || lower.contains("exceeds acp oom safety limit")
+        || lower.contains("exceeds acp single-part limit")
+}
+
+fn compact_floor_utf8(s: &str, idx: usize) -> usize {
+    let mut end = idx.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn compact_ceil_utf8(s: &str, idx: usize) -> usize {
+    let mut start = idx.min(s.len());
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+fn compact_truncate_utf8_keep_head_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let worst_marker = format!(
+        "\n[... omitted {} bytes during gateway compaction retry ...]\n",
+        text.len()
+    );
+    if max_bytes <= worst_marker.len() {
+        return text[..compact_floor_utf8(text, max_bytes)].to_owned();
+    }
+    let budget = max_bytes - worst_marker.len();
+    let head_budget = (budget * 2) / 5;
+    let tail_budget = budget - head_budget;
+    let head_end = compact_floor_utf8(text, head_budget);
+    let tail_start = compact_ceil_utf8(text, text.len().saturating_sub(tail_budget)).max(head_end);
+    let omitted = tail_start.saturating_sub(head_end);
+    let marker = format!("\n[... omitted {omitted} bytes during gateway compaction retry ...]\n");
+    let mut out = String::with_capacity(head_end + marker.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&text[tail_start..]);
+    out
+}
+
+fn measure_flat_draft_text_bytes(draft: &AttemptDraft) -> usize {
+    let mut total = 0usize;
+    for dir in draft.directives() {
+        total += dir.text.len();
+    }
+    for item in draft.items() {
+        match &item.block {
+            FlatBlock::Text { text, .. } => total += text.len(),
+            FlatBlock::ToolResult { output_text, .. } => total += output_text.len(),
+            FlatBlock::ToolCall { args_json, .. } => total += args_json.len(),
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Progressively shrink a `/compact` `AttemptDraft` before retrying on the same CRAGGemini slot
+/// after an upstream 400/413 context-overflow error. Preserves the opening user goal (item 0) and
+/// trailing compact instruction while dropping older middle history and truncating oversized texts
+/// on valid UTF-8 boundaries. Returns `true` iff total draft text bytes strictly decreased.
+fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> bool {
+    let before = measure_flat_draft_text_bytes(draft);
+    let (sys_cap, keep_tail_items, per_item_cap) = match pass {
+        1 => (4_096usize, 8usize, 24_000usize),
+        _ => (2_048usize, 4usize, 8_000usize),
+    };
+
+    // 1. Shed non-leading mid-turn reminders & cap leading system directives
+    {
+        let dirs = draft.directives_mut();
+        dirs.retain(|d| matches!(d.position, DirectivePos::Leading));
+        for d in dirs.iter_mut() {
+            if d.text.len() > sys_cap {
+                d.text = compact_truncate_utf8_keep_head_tail(&d.text, sys_cap);
+            }
+        }
+        if pass >= 2 && dirs.len() > 1 {
+            dirs.truncate(1);
+        }
+    }
+
+    // 2. Drop older middle items (keeping opening item 0 + trailing `keep_tail_items`),
+    //    inserting a compact omission marker so the summarizer knows middle turns were elided.
+    {
+        let items = draft.items_mut();
+        let min_keep = 1 + keep_tail_items;
+        if items.len() > min_keep {
+            let tail_start = items.len() - keep_tail_items;
+            let dropped = tail_start.saturating_sub(1);
+            let mut next = Vec::with_capacity(min_keep + 1);
+            next.push(items[0].clone());
+            next.push(FlatItem::user_text(
+                items[0].turn_index.saturating_add(1),
+                format!(
+                    "[... {dropped} older middle conversation items omitted during compaction retry ...]"
+                ),
+            ));
+            next.extend_from_slice(&items[tail_start..]);
+            *items = next;
+        }
+        // 3. Truncate oversized individual item texts / tool outputs on valid UTF-8 boundaries
+        for item in items.iter_mut() {
+            match &mut item.block {
+                FlatBlock::Text { text, .. } if text.len() > per_item_cap => {
+                    *text = compact_truncate_utf8_keep_head_tail(text, per_item_cap);
+                }
+                FlatBlock::ToolResult { output_text, .. } if output_text.len() > per_item_cap => {
+                    *output_text = compact_truncate_utf8_keep_head_tail(output_text, per_item_cap);
+                }
+                FlatBlock::ToolCall { args_json, .. } if args_json.len() > per_item_cap => {
+                    *args_json = "{}".to_owned();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let after = measure_flat_draft_text_bytes(draft);
+    after < before
 }
 
 #[cfg(test)]
@@ -22508,6 +22677,7 @@ mod tests {
             Ok,
             GatewayTimeout504,
             Empty200Eof,
+            CompactOverflowOver(usize),
         }
 
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -22519,8 +22689,10 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
         let slot_a_mode = Arc::new(Mutex::new(SlotAMode::Ok));
         let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let body_lens: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
         let mode_ref = Arc::clone(&slot_a_mode);
         let hits_ref = Arc::clone(&hits);
+        let lens_ref = Arc::clone(&body_lens);
         let uds_server = tokio::spawn(async move {
             let ok_sse = b"data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello from genv-b\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":5}}}\n\n";
             loop {
@@ -22529,14 +22701,20 @@ mod tests {
                 };
                 let mode_ref = Arc::clone(&mode_ref);
                 let hits_ref = Arc::clone(&hits_ref);
+                let lens_ref = Arc::clone(&lens_ref);
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
                         let mode = *mode_ref.lock().unwrap();
                         let hits_ref = Arc::clone(&hits_ref);
+                        let lens_ref = Arc::clone(&lens_ref);
                         async move {
                             let path = req.uri().path().to_owned();
-                            let _ = http_body_util::BodyExt::collect(req.into_body()).await;
+                            let body_bytes = http_body_util::BodyExt::collect(req.into_body())
+                                .await
+                                .map(|c| c.to_bytes().len())
+                                .unwrap_or(0);
                             hits_ref.lock().unwrap().push(path.clone());
+                            lens_ref.lock().unwrap().push(body_bytes);
                             if path.ends_with("/cancel") {
                                 return Ok::<_, hyper::Error>(
                                     http::Response::builder()
@@ -22566,7 +22744,16 @@ mod tests {
                                             .body(http_body_util::Full::new(Bytes::new()))
                                             .unwrap());
                                     }
-                                    SlotAMode::Ok => {}
+                                    SlotAMode::CompactOverflowOver(cap) if body_bytes > cap => {
+                                        return Ok(http::Response::builder()
+                                            .status(StatusCode::BAD_REQUEST)
+                                            .header("content-type", "application/json")
+                                            .body(http_body_util::Full::new(Bytes::from_static(
+                                                br#"{"error":{"code":400,"message":"serializing trajectory: maxMessageTokens must be positive, got 0"}}"#,
+                                            )))
+                                            .unwrap());
+                                    }
+                                    SlotAMode::CompactOverflowOver(_) | SlotAMode::Ok => {}
                                 }
                             }
                             Ok(http::Response::builder()
@@ -22995,7 +23182,159 @@ mod tests {
             }
         }
 
+        // 5) Compact reactive 400 overflow retry on a single CRAGGemini slot:
+        //    When upstream rejects oversized compact with `maxMessageTokens must be positive`,
+        //    gateway progressively trims middle turns and retries on the same slot to 200 OK.
+        {
+            *slot_a_mode.lock().unwrap() = SlotAMode::CompactOverflowOver(60_000);
+            hits.lock().unwrap().clear();
+            body_lens.lock().unwrap().clear();
+            let mut bindings = BTreeMap::new();
+            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+            let (runner, _engine, _gemini_client, _usage, _attempts) =
+                build_runner(bindings, false);
+            let mut contents = vec![json!({
+                "role": "user",
+                "parts": [{ "text": "Opening task: fix auth module" }]
+            })];
+            for i in 0..14 {
+                contents.push(json!({
+                    "role": "model",
+                    "parts": [{ "text": format!("Step {i}: {}", "a".repeat(6_000)) }]
+                }));
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{ "text": format!("Reply {i}: {}", "b".repeat(6_000)) }]
+                }));
+            }
+            contents.push(json!({
+                "role": "user",
+                "parts": [{ "text": "Provide a detailed but concise summary of our conversation above." }]
+            }));
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+            hdrs.insert(
+                "x-session-id",
+                HeaderValue::from_static("sess-compact-retry"),
+            );
+            let compact_req = UnifiedRequestContext {
+                request_id: CompactString::const_new("req-compact-reactive-retry"),
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                },
+                headers: hdrs,
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({ "contents": contents })).unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            };
+            let out = runner.execute_unified(compact_req).await.unwrap();
+            let UnifiedExecutionOutcome::Immediate(ir) = out else {
+                panic!("expected immediate 200 after reactive compact trim retry");
+            };
+            assert_eq!(
+                ir.status,
+                StatusCode::OK,
+                "reactive compact retry must succeed 200 OK, got: {}",
+                String::from_utf8_lossy(&ir.body)
+            );
+            let observed_lens = body_lens.lock().unwrap().clone();
+            assert!(
+                observed_lens.len() >= 2
+                    && observed_lens.last().unwrap() < observed_lens.first().unwrap(),
+                "gateway reactive compact retry must shrink body across attempts: {observed_lens:?}"
+            );
+        }
+
         uds_server.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn gemini_compact_overflow_retryable_and_draft_trimmer_preserve_head_tail_utf8() {
+        assert!(is_gemini_compact_overflow_retryable(
+            "serializing trajectory: maxMessageTokens must be positive, got 0"
+        ));
+        assert!(is_gemini_compact_overflow_retryable(
+            "prompt_part_too_long: ACP systemPrompt.append length exceeds limit"
+        ));
+        assert!(is_gemini_compact_overflow_retryable(
+            "The request could not be processed by the model. Please retry; if the error persists, reduce the size of the prompt or conversation history."
+        ));
+        assert!(!is_gemini_compact_overflow_retryable(
+            "invalid JSON syntax near line 1"
+        ));
+
+        let mut flat = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        flat.directives
+            .push(SystemDirective::custom_leading("S".repeat(12_000)));
+        flat.items.push(FlatItem::user_text(
+            0,
+            "开局目标：重构网关路由 🎯".to_owned(),
+        ));
+        for i in 0..16u32 {
+            flat.items.push(FlatItem::assistant_text(
+                i * 2 + 1,
+                format!("中间步骤 {i}: {}", "中".repeat(4_000)),
+            ));
+            flat.items.push(FlatItem::user_text(
+                i * 2 + 2,
+                format!("中间回复 {i}: {}", "文".repeat(4_000)),
+            ));
+        }
+        flat.items.push(FlatItem::user_text(
+            40,
+            "Provide a detailed but concise summary of our conversation above.".to_owned(),
+        ));
+        flat.after_parse();
+
+        let shared = Arc::new(flat);
+        let mut draft1 = AttemptDraft::from_shared(Arc::clone(&shared));
+        let before_bytes = measure_flat_draft_text_bytes(&draft1);
+        assert!(trim_compact_flat_draft(&mut draft1, 1));
+        let after_pass1 = measure_flat_draft_text_bytes(&draft1);
+        assert!(
+            after_pass1 < before_bytes,
+            "pass 1 must strictly shrink draft ({after_pass1} vs {before_bytes})"
+        );
+        assert!(
+            draft1
+                .items()
+                .first()
+                .and_then(|i| match &i.block {
+                    FlatBlock::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .is_some_and(|t| t.contains("开局目标：重构网关路由")),
+            "head user goal must survive pass 1"
+        );
+        assert!(
+            draft1
+                .items()
+                .last()
+                .and_then(|i| match &i.block {
+                    FlatBlock::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .is_some_and(|t| t.contains("Provide a detailed but concise summary")),
+            "trailing compact prompt must survive pass 1"
+        );
+
+        let mut draft2 = AttemptDraft::from_shared(shared);
+        assert!(trim_compact_flat_draft(&mut draft2, 2));
+        let after_pass2 = measure_flat_draft_text_bytes(&draft2);
+        assert!(
+            after_pass2 < after_pass1,
+            "pass 2 must shrink further than pass 1 ({after_pass2} vs {after_pass1})"
+        );
     }
 }

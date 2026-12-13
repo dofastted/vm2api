@@ -1385,8 +1385,14 @@ fn is_gemini_context_overflow_text(text_lower: &str) -> bool {
         || text_lower.contains("context length")
         || text_lower.contains("too many tokens")
         || text_lower.contains("input token count exceeds")
+        || text_lower.contains("token count exceeds")
         || text_lower.contains("exceeds the maximum number of tokens")
         || text_lower.contains("request payload size exceeds")
+        || text_lower.contains("prompt_part_too_long")
+        || text_lower.contains("maxmessagetokens must be positive")
+        || text_lower.contains("max_message_tokens must be positive")
+        || text_lower.contains("acp systemprompt.append length")
+        || text_lower.contains("compiled acp prompt length")
 }
 
 fn is_gemini_refusal_text(text_lower: &str) -> bool {
@@ -2392,5 +2398,17 @@ mod tests {
             passive_verify.auth_dead_reason.as_deref(),
             Some("verification_required")
         );
+
+        // CRAGGemini ACP `prompt_part_too_long` and `maxMessageTokens must be positive` classify as ContextTooLong
+        for body in [
+            r#"{"error":{"code":"prompt_part_too_long","message":"ACP systemPrompt.append length (4200000 bytes) exceeds limit"}}"#,
+            r#"{"error":{"code":400,"message":"serializing trajectory: maxMessageTokens must be positive, got 0"}}"#,
+        ] {
+            let cls =
+                classify_gemini_upstream_response(StatusCode::BAD_REQUEST, &headers, Some(body), 0);
+            assert_eq!(cls.error_class, ErrorClass::ContextTooLong);
+            assert_eq!(cls.reason.as_str(), "context_length_exceeded");
+            assert!(!cls.retryable);
+        }
     }
 }
