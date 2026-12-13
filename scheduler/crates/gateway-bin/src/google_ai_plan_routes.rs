@@ -499,22 +499,38 @@ pub async fn handle_native_interactions(
         );
     };
 
+    let routing_snap = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
+    let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let req_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(eff_deadline_ms);
     let body_limit = crate::config::resolve_inbound_body_limit_bytes(
-        &dp.fleet_store.routing().raw,
+        &routing_snap.raw,
         state.max_body_bytes.max(100 * 1024 * 1024),
     );
     let (mut parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
-        Ok(b) => b,
-        Err(e) => {
-            return localized_error_response(
-                WireProtocol::Gemini,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
-            );
-        }
-    };
+    let raw_bytes =
+        match tokio::time::timeout_at(req_deadline, axum::body::to_bytes(body, body_limit)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    413,
+                    "payload_too_large",
+                    format!("request body error: {e}"),
+                );
+            }
+            Err(_) => {
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    504,
+                    "gateway_timeout",
+                    format!(
+                        "Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                    ),
+                );
+            }
+        };
     let plain_bytes =
         match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
             Ok(b) => b,
@@ -544,18 +560,29 @@ pub async fn handle_native_interactions(
             }
         };
 
-    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota(
-        dp,
-        state.rate_limiter.as_ref(),
-        &parts.headers,
-        &parts.uri,
-        WireProtocol::Gemini,
-        true,
+    let (api_key, rpm_reset_at_ms) = match tokio::time::timeout_at(
+        req_deadline,
+        authenticate_and_gate_quota(
+            dp,
+            state.rate_limiter.as_ref(),
+            &parts.headers,
+            &parts.uri,
+            WireProtocol::Gemini,
+            true,
+        ),
     )
     .await
     {
-        Ok(res) => res,
-        Err(resp) => return resp,
+        Ok(Ok(res)) => res,
+        Ok(Err(resp)) => return resp,
+        Err(_) => {
+            return localized_error_response(
+                WireProtocol::Gemini,
+                504,
+                "gateway_timeout",
+                format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+            );
+        }
     };
 
     let snap = dp.engine.config_snapshot();
@@ -600,18 +627,39 @@ pub async fn handle_native_interactions(
         );
     }
 
-    let conc_permit =
-        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::Gemini).await {
-            Ok(p) => p,
-            Err(resp) => {
-                if let Some(reset_ms) = rpm_reset_at_ms {
-                    dp.auth_store
-                        .rollback_rpm(api_key.id.as_str(), reset_ms)
-                        .await;
-                }
-                return resp;
+    let conc_permit = match tokio::time::timeout_at(
+        req_deadline,
+        acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::Gemini),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(resp)) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key.id.as_str(), reset_ms)
+                    .await;
             }
-        };
+            return resp;
+        }
+        Err(_) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                let auth_store = Arc::clone(&dp.auth_store);
+                let key_id = api_key.id.clone();
+                let inflight_rb = inflight;
+                tokio::spawn(async move {
+                    let _inflight = inflight_rb;
+                    auth_store.rollback_rpm(key_id.as_str(), reset_ms).await;
+                });
+            }
+            return localized_error_response(
+                WireProtocol::Gemini,
+                504,
+                "gateway_timeout",
+                format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+            );
+        }
+    };
 
     // Build excluded node list: keep ONLY GeminiEnv nodes with ready Google AI Plan OAuth credentials.
     let mut exclude_nodes: Vec<NodeKey> = Vec::new();
@@ -636,11 +684,6 @@ pub async fn handle_native_interactions(
     let allowed_node_keys = access.allowed_node_keys;
     let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
 
-    let routing_snap = dp.fleet_store.routing();
-    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
-    let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
-    let req_deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_millis(eff_deadline_ms);
     let max_attempts = eff_cfg
         .resolve_gemini_max_switches(&routing_snap.raw)
         .saturating_add(1)
@@ -729,7 +772,10 @@ pub async fn handle_native_interactions(
 
         let acquired = if let Some((prev_guard, _)) = active_lease.take() {
             let fail_rep = std::mem::take(&mut last_failure_report);
-            match prev_guard.switch_to(fail_rep, acq_req).await {
+            match prev_guard
+                .switch_to_before(fail_rep, acq_req, req_deadline)
+                .await
+            {
                 Ok((next, guard)) => {
                     active_lease = Some((guard, next.clone()));
                     next
@@ -737,7 +783,11 @@ pub async fn handle_native_interactions(
                 Err(_) => break,
             }
         } else {
-            match dp.engine.acquire(acq_req).await {
+            match dp
+                .engine
+                .acquire_with_deadline(acq_req, Some(req_deadline))
+                .await
+            {
                 Ok(acq) => {
                     let guard = LeaseGuard::with_node(
                         Arc::clone(&dp.engine),

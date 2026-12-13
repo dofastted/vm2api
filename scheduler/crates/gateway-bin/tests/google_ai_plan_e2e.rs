@@ -4262,3 +4262,254 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
     mock_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn native_gap_pre_commit_deadline_bounds_slow_auth_and_slow_concurrency_permit() {
+    use futures_util::stream;
+    use http_body_util::{StreamBody, combinators::BoxBody};
+    use hyper::body::Frame;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::net::TcpListener;
+
+    struct ConfigurableSlowPreCommitAuth {
+        auth_delay_ms: AtomicU64,
+        conc_delay_ms: AtomicU64,
+    }
+
+    #[async_trait]
+    impl AuthStore for ConfigurableSlowPreCommitAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            let ms = self.auth_delay_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+            if raw_key == "sk-gap-deadline" {
+                Ok(Some(ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak_gap_deadline"),
+                    role: CompactString::const_new("user"),
+                    status: CompactString::const_new("active"),
+                    max_concurrency: Some(1),
+                    ..Default::default()
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _max: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            let ms = self.conc_delay_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+            Ok(ConcurrencyPermit::new(key_id, "slot-1", None))
+        }
+
+        async fn record_billing_delta(&self, _delta: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    let dir = temp_test_dir("gap_precommit_deadline");
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits_srv = Arc::clone(&upstream_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&upstream_hits_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let sse = concat!(
+                            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-ok\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"total_input_tokens\":10,\"total_output_tokens\":5}}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let s = stream::once(async move {
+                            Ok::<_, Infallible>(Frame::data(Bytes::from(sse)))
+                        });
+                        let body: BoxBody<Bytes, Infallible> = BodyExt::boxed(StreamBody::new(s));
+                        Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(body)
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let fleet = FileBackedTestFleet::new(
+        data_dir.join("routing.json"),
+        json!({
+            "failover": {
+                "max_account_switches": 0,
+                "total_retry_deadline_ms": 120
+            },
+            "gemini": {
+                "official_forward": {
+                    "enabled": true,
+                    "base_url": format!("http://127.0.0.1:{port}/v1beta"),
+                    "header_timeout_ms": 5000,
+                    "stream_idle_timeout_ms": 2000
+                }
+            }
+        }),
+    );
+
+    let auth_concrete = Arc::new(ConfigurableSlowPreCommitAuth {
+        auth_delay_ms: AtomicU64::new(0),
+        conc_delay_ms: AtomicU64::new(0),
+    });
+    let auth_store: Arc<dyn AuthStore> = auth_concrete.clone();
+    let log_sink = Arc::new(TestLogSink::default());
+    let engine = bootstrap_gemini_engine(&["env-pd"]);
+
+    let gap_store = GoogleAiPlanStore::new(data_dir.clone(), None).unwrap();
+    gap_store
+        .save_credential(
+            "env-pd",
+            StoredGoogleAiPlanCredential {
+                access_token: "tok-pd".to_owned(),
+                refresh_token: "rt-pd".to_owned(),
+                expires_at_ms: current_time_ms() + 3_600_000,
+                dpop_key: generate_dpop_key().unwrap(),
+                dpop_nonce: None,
+                granted_scopes: vec!["openid".to_owned()],
+                email: Some("pd@ultra.dev".to_owned()),
+                sub: Some("sub-pd".to_owned()),
+                reauth_required: false,
+                last_error: None,
+                updated_at_ms: current_time_ms(),
+            },
+        )
+        .await
+        .unwrap();
+    let gap_client = GoogleAiPlanClient::new(Arc::clone(&gap_store), fleet.clone());
+    gap_store.sync_standalone_envs_to_scheduler(&engine);
+
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let crag_client = Arc::new(CragUdsClient::new(
+        dir.clone(),
+        fleet.clone(),
+        Arc::new(AllowAllLicense),
+    ));
+    let gemini_client = Arc::new(CragGeminiClient::new(
+        dir.clone(),
+        fleet.clone(),
+        Arc::clone(&api_direct),
+    ));
+    let failover = Arc::new(
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth_store),
+            fleet.clone(),
+            log_sink.clone(),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag_client),
+            api_direct,
+        )
+        .with_gemini_client(gemini_client)
+        .with_google_ai_plan_client(Arc::clone(&gap_client)),
+    );
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store,
+        fleet_store: fleet,
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover,
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag_client)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    let app = build_gateway_router(
+        GatewayHttpState::new(handover, DataplaneMode::Anthropic, "127.0.0.1:1", Some(dp))
+            .with_dataplane_platforms(DataplanePlatforms::all())
+            .with_runtime_meta(GatewayRuntimeMeta {
+                project_root: Some(dir.clone()),
+                data_dir: Some(data_dir),
+                base_url: Some("https://gw.example.test".to_owned()),
+                rewrite_enabled: false,
+            }),
+    );
+
+    let send_req = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+            .header("authorization", "Bearer sk-gap-deadline")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "gemini-4-hydrogen",
+                    "stream": false,
+                    "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "hello" }] }]
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+
+    // Subcase A: Slow auth lookup (> total_retry_deadline_ms) must return 504 with zero upstream dispatches.
+    auth_concrete.auth_delay_ms.store(400, Ordering::SeqCst);
+    auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
+    let t_auth = std::time::Instant::now();
+    let resp_auth = app.clone().oneshot(send_req()).await.unwrap();
+    assert_eq!(resp_auth.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        t_auth.elapsed() < std::time::Duration::from_millis(300),
+        "slow auth exceeded pre-commit deadline: {:?}",
+        t_auth.elapsed()
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+
+    // Subcase B: Slow concurrency permit acquisition (> total_retry_deadline_ms) must return 504 with zero upstream dispatches.
+    auth_concrete.auth_delay_ms.store(0, Ordering::SeqCst);
+    auth_concrete.conc_delay_ms.store(400, Ordering::SeqCst);
+    let t_conc = std::time::Instant::now();
+    let resp_conc = app.clone().oneshot(send_req()).await.unwrap();
+    assert_eq!(resp_conc.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        t_conc.elapsed() < std::time::Duration::from_millis(300),
+        "slow conc exceeded pre-commit deadline: {:?}",
+        t_conc.elapsed()
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+
+    // Subcase C: Normal fast control dispatches once cleanly.
+    auth_concrete.auth_delay_ms.store(0, Ordering::SeqCst);
+    auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
+    let resp_ok = app.oneshot(send_req()).await.unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.health().active_leases, 0);
+
+    mock_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
