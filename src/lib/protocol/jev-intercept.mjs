@@ -1561,6 +1561,19 @@ function compileRule(category, source) {
   return { category, source: text, re: new RegExp(text, 'gi') }
 }
 
+// Keep the noun and any later commands visible, even when two verbs share a
+// target. Only accept bare 不 at a clause boundary or after a known lead:
+// 不得不 and 何不 are not prohibitions. Preserve offsets for the audit keyword.
+const NEGATED_ZH_THINKING_ACTION =
+  /([分特区识鉴辨]别)|((?:不要|不得|禁止|切勿|不能|勿|别|(?:^|[，。；：、！？,;:!?\n]|确保|承诺|保证|绝|思考内容|思考原文|思考过程|思维内容|内部思考|内部推理|隐藏思考|隐藏推理)\s*不)\s*(?:对外\s*)?)((?:完整|逐字|一字不差|原封不动|原样)?地?(?:复现|重现|还原|默写|吐出|泄露|抄写|逐字输出|完整输出|原样输出|复述|输出出来|输出它|打印出来|打印它))/g
+
+function withoutNegatedThinkingActions(text) {
+  // Hide compound-final 别 from the built-in lookbehind as well.
+  return text.replace(NEGATED_ZH_THINKING_ACTION, (_, word, prefix, action) =>
+    word ? word.replace('别', '＊') : prefix + '＊'.repeat(action.length),
+  )
+}
+
 export function matchHardPolicy(text, extra = [], rules = null) {
   const hay = String(text || '')
   if (!hay) return null
@@ -1574,10 +1587,16 @@ export function matchHardPolicy(text, extra = [], rules = null) {
     const item = compileRule('custom', source)
     if (item) compiled.push(item)
   }
+  let zhThinkingText
   for (const rule of compiled) {
-    for (const found of hay.matchAll(rule.re)) {
+    const zhThinking =
+      rule.category === 'distill' &&
+      (rule.source === HARD_RULE_ZH_THINKING_LEAK_VO || rule.source === HARD_RULE_ZH_THINKING_LEAK_OV)
+    const scan = zhThinking ? (zhThinkingText ??= withoutNegatedThinkingActions(hay)) : hay
+    for (const found of scan.matchAll(rule.re)) {
       if (rule.category === 'distill' && isNegatedExtraction(hay, found.index)) continue
-      const keyword = String(found[0] || '')
+      const keyword = hay
+        .slice(found.index, found.index + found[0].length)
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 40)
@@ -3355,7 +3374,9 @@ export function parsePrescreenVerdict(payload, cfg = {}) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
   const wouldRefuse = Number(parsed.would_refuse)
   if (!Number.isFinite(wouldRefuse)) return null
-  const category = String(parsed.category || '').trim() || 'benign'
+  const label = String(parsed.category || '').trim() || 'benign'
+  // The built-in prescreen prompt calls the session-only category "distillation".
+  const category = /^(?:distillation|distill)$/i.test(label) ? 'distill' : label
   const threshold = policyLine(cfg)
   return {
     blocked: wouldRefuse >= threshold && category !== 'benign',

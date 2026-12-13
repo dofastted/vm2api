@@ -202,6 +202,36 @@ export function createGeminiTerminalBridge({ callHost, resolveTarget, errorMessa
       stage = 'io'
       while (active()) {
         const result = await callHost('terminal-io', { ...session, ...nextInput() })
+        if (result?.login_complete === true) {
+          if (active() && typeof result.data === 'string' && result.data.length <= Math.ceil(MAX_OUTPUT / 3) * 4) {
+            const output = Buffer.from(result.data, 'base64')
+            if (
+              output.length > 0 &&
+              output.length <= MAX_OUTPUT &&
+              output.toString('base64') === result.data &&
+              ws.bufferedAmount + output.length <= MAX_BUFFERED_OUTPUT
+            ) {
+              try {
+                ws.send(output, { binary: true })
+              } catch {}
+            }
+          }
+          let committedEnv = result.environment || null
+          if (loginHandler) {
+            try {
+              const synced = await loginHandler(id, committedEnv)
+              if (synced) committedEnv = synced
+            } catch {
+              // The host already committed the profile; never mask a committed login as a terminal error.
+            }
+          }
+          if (active()) {
+            ws.send(JSON.stringify({ t: 'login', ok: true, ...(committedEnv ? { environment: committedEnv } : {}) }))
+            markClosing()
+            ws.close(1000)
+          }
+          break
+        }
         if (!active()) break
         if (
           typeof result?.data !== 'string' ||
@@ -219,23 +249,6 @@ export function createGeminiTerminalBridge({ callHost, resolveTarget, errorMessa
           break
         }
         if (output.length) ws.send(output, { binary: true })
-        if (result.login_complete === true) {
-          let committedEnv = result.environment || null
-          if (loginHandler) {
-            try {
-              const synced = await loginHandler(id, committedEnv)
-              if (synced) committedEnv = synced
-            } catch {
-              // The host already committed the profile; never mask a committed login as a terminal error.
-            }
-          }
-          if (active()) {
-            ws.send(JSON.stringify({ t: 'login', ok: true, ...(committedEnv ? { environment: committedEnv } : {}) }))
-            markClosing()
-            ws.close(1000)
-          }
-          break
-        }
         if (result.closed) {
           ws.send(JSON.stringify({ t: 'exit' }))
           markClosing()
