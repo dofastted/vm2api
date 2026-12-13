@@ -51,8 +51,16 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.13-crag-6.0.23',
+    label:
+      '6.0.23（推荐）修复 count_tokens 因 tool-provenance 被拒返回 400，保留正常推理的 beta 顺序（crag#98 / #4056）',
+    size: 204047981,
+    manifestSha256: 'b91e4ace59b1e77f08d724157ef99a9f1bb67bfabb864689e95b79c06d9a325b',
+    sha256: '9b9f001bf1b559867c45021156b4b16dbe06fe468e57af7203d375134c193386',
+  },
+  {
     tag: 'payload-2026.12.12-crag-6.0.22',
-    label: '6.0.22（推荐）修复 Anthropic 长对话压缩后工具续接误报 409，保留真正断流时的重放保护（crag#96）',
+    label: '6.0.22 修复 Anthropic 长对话压缩后工具续接误报 409，保留真正断流时的重放保护（crag#96）',
     size: 204047372,
     manifestSha256: 'c36bab592975768b1d74073753ac6235fba2ac443f245d085e3971dd6fa908c2',
     sha256: 'a5f2b01226f987e5d956253ce1bcb277c6f14b21c967919efe1f35f14038ac51',
