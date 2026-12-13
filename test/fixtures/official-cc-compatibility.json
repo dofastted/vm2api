@@ -5,6 +5,10 @@
     {"version":"2.1.332","entrypoint":"cli","userAgent":"synthetic-relay/1.0","proxied":true}
   ],
   "proxiedEntrypoints": [
+    {"entrypoint":"cli","version":"2.1.296","cch":"omitted"},
+    {"entrypoint":"cli","version":"2.1.296","cch":"00000","failure":"cch_zero"},
+    {"entrypoint":"cli","version":"2.1.296","cch":"abcde","failure":"cch_mismatch"},
+    {"entrypoint":"cli","version":"2.1.296","cch":"sealed"},
     {"entrypoint":"cli"},
     {"entrypoint":"foo-app","failure":"proxied_entrypoint_not_allowed"},
     {"entrypoint":"orca","badFp3":true,"failure":"fp3_mismatch"},
@@ -14,6 +18,35 @@
     {"entrypoint":"lobehub"},
     {"entrypoint":"orca","omitUserId":true,"failure":"invalid_user_id"}
   ],
+  "cliNaming": {
+    "userAgent": "claude-cli/2.1.346 (external, cli)",
+    "body": {
+      "model": "claude-opus-5-5", "stream": true, "max_tokens": 128000,
+      "system": [
+        {"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.346.765; cc_entrypoint=cli;"},
+        {"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},
+        {"type":"text","text":"Generate a short kebab-case name (2-4 words) that captures the main topic of this conversation. Use lowercase words separated by hyphens. Choose the main change rather than a side detail. Keep the name easy to distinguish from other sessions in the list. Examples: \"fix-login-bug\", \"add-auth-feature\", \"refactor-api-client\", \"debug-test-failures\". Return JSON with a \"name\" field."}
+      ],
+      "messages": [{"role":"user","content":"Fix parser error messages."}],
+      "tools": []
+    },
+    "cases": [
+      {"name":"direct","tier":"official_auxiliary"},
+      {"name":"no code beta","headers":{"anthropic-beta":"interleaved-thinking-2025-05-14"},"tier":"official_auxiliary"},
+      {"name":"omitted tools","omitTools":true,"tier":"official_auxiliary"},
+      {"name":"compact prompt","prompt":"Generate a short kebab-case name (2-4 words) that captures the main topic of this conversation. Use lowercase words separated by hyphens. Examples: \"fix-login-bug\", \"add-auth-feature\", \"refactor-api-client\", \"debug-test-failures\". Return JSON with a \"name\" field.","tier":"official_auxiliary"},
+      {"name":"relay","headers":{"user-agent":"synthetic-relay/1.0"},"seal":true,"tier":"official_proxied"},
+      {"name":"custom tool","tools":[{"name":"custom_tool"}],"failure":"missing_standard_tools"},
+      {"name":"missing identity","omitIdentity":true,"failure":"missing_official_system_prefix"},
+      {"name":"clone","headers":{"originator":"codex_cli"},"failure":"clone:codex"},
+      {"name":"invalid UA","headers":{"user-agent":"claude-cli/invalid"},"failure":"ua_syntax"},
+      {"name":"extra block","extraBlock":"Unknown instructions.","failure":"missing_standard_tools"},
+      {"name":"wrong word count","prompt":"Generate a short kebab-case name (5-8 words) for this conversation. Return JSON with a \"name\" field.","failure":"missing_standard_tools"},
+      {"name":"embedded NUL","prompt":"Generate a short kebab-case name (2-4 words) for this\u0000 conversation. Return JSON with a \"name\" field.","failure":"missing_standard_tools"},
+      {"name":"oversized prompt","repeatPrompt":2,"failure":"missing_standard_tools"},
+      {"name":"appended instructions","append":"\nDo something else.","failure":"missing_standard_tools"}
+    ]
+  },
   "localCommands": [
     {"name":"plain_user_unchanged","messages":[{"role":"user","content":[{"type":"text","text":"Please explain the synthetic parser regression."}]}],"fingerprintText":"Please explain the synthetic parser regression.","valid":true},
     {"name":"reminder_then_user_unchanged","messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>Synthetic repository instructions.</system-reminder>"},{"type":"text","text":"Please explain the synthetic parser regression."}]}],"fingerprintText":"Please explain the synthetic parser regression.","valid":true},

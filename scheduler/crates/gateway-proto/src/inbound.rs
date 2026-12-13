@@ -508,19 +508,6 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
-fn semver_at_least(ver: &str, min_major: u32, min_minor: u32, min_patch: u32) -> bool {
-    let mut parts = ver.split('.');
-    let (Some(maj), Some(min), Some(pat), None) = (
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next(),
-    ) else {
-        return false;
-    };
-    (maj, min, pat) >= (min_major, min_minor, min_patch)
-}
-
 /// Anchored official Claude Code `# Environment` block detector.
 /// Requires an exact `# Environment` heading line (NOT `# Environment Variables` / `# Environment Setup`)
 /// paired with official Claude Code environment metadata sub-features.
@@ -2148,6 +2135,14 @@ fn is_official_agent_prompt_text(text: &str) -> bool {
     t.contains("Help the user complete the current request")
 }
 
+fn is_cli_naming_block(text: &str) -> bool {
+    let prompt = text.trim();
+    prompt.starts_with("Generate a short kebab-case name (2-4 words) ")
+        && prompt.ends_with("Return JSON with a \"name\" field.")
+        && !prompt.contains('\0')
+        && prompt.len() <= 512
+}
+
 fn is_official_title_block(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t.contains('\0') {
@@ -2245,6 +2240,9 @@ pub fn is_foreign_official_system_block(
         return false;
     }
     if is_official_environment_block(text) {
+        return false;
+    }
+    if allow_title && is_cli_naming_block(text) {
         return false;
     }
     if is_anchored_official_prefix(text, true, allow_title) {
@@ -2560,6 +2558,12 @@ pub fn verify_official_claude_code_detailed(
         return make_result(tier, &[], &fail_reasons, &clone_id, &user_id, &billing);
     }
 
+    let is_cli_naming = zero_tools
+        && billing.present
+        && blocks.len() == 3
+        && is_anchored_official_prefix(&blocks[1], false, false)
+        && is_cli_naming_block(&blocks[2]);
+
     // --- Direct CC Path ---
     if ua_starts_with_claude_cli {
         let header_check = verify_direct_claude_code_headers_map(&h, false);
@@ -2641,8 +2645,9 @@ pub fn verify_official_claude_code_detailed(
         let is_explicit_aux_class = AUXILIARY_REQUEST_CLASSES.contains(&request_class.as_str())
             && is_anchored_official_prefix(anchor_block, true, zero_tools);
 
-        if !header_check.has_code_beta
-            && (is_explicit_aux_class || (zero_tools && is_child_or_title_only))
+        if is_cli_naming
+            || (!header_check.has_code_beta
+                && (is_explicit_aux_class || (zero_tools && is_child_or_title_only)))
         {
             return make_result(
                 OfficialCcTier::OfficialAuxiliary,
@@ -2755,7 +2760,8 @@ pub fn verify_official_claude_code_detailed(
     let is_proxied_explicit_aux = AUXILIARY_REQUEST_CLASSES
         .contains(&proxied_request_class.as_str())
         && is_anchored_official_prefix(proxied_anchor_block, true, zero_tools);
-    let is_proxied_aux = is_security_monitor
+    let is_proxied_aux = is_cli_naming
+        || is_security_monitor
         || is_side_query_body(body, &billing, &blocks)
         || is_proxied_explicit_aux
         || is_verified_subagent_request(&h, &billing, proxied_anchor_block, tools, zero_tools)
@@ -2776,18 +2782,6 @@ pub fn verify_official_claude_code_detailed(
             return make_result(
                 OfficialCcTier::ThirdParty,
                 &[CompactString::const_new("proxied_entrypoint_not_allowed")],
-                &fail_reasons,
-                &clone_id,
-                &user_id,
-                &billing,
-            );
-        }
-        if semver_at_least(&billing.version, 2, 1, 296)
-            && (billing.cch.is_empty() || (opts.raw_body_bytes.is_some() && !billing.cch_verified))
-        {
-            return make_result(
-                OfficialCcTier::ThirdParty,
-                &[CompactString::const_new("proxied_cch_required")],
                 &fail_reasons,
                 &clone_id,
                 &user_id,
