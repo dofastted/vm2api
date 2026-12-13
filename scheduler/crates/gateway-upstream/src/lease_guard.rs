@@ -177,9 +177,29 @@ impl LeaseGuard {
     /// Cancellation-safe: `self` is only disarmed immediately before calling `engine.switch`,
     /// which synchronously pops the old lease before any `.await` point.
     pub async fn switch_to(
+        self,
+        failure: FailureReport,
+        next_attempt: AcquireRequest,
+    ) -> Result<(AcquireResponse, LeaseGuard), ScheduleError> {
+        self.switch_to_inner(failure, next_attempt, None).await
+    }
+
+    /// Atomically switch this lease bounded by an explicit caller deadline.
+    pub async fn switch_to_before(
+        self,
+        failure: FailureReport,
+        next_attempt: AcquireRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<(AcquireResponse, LeaseGuard), ScheduleError> {
+        self.switch_to_inner(failure, next_attempt, Some(deadline))
+            .await
+    }
+
+    async fn switch_to_inner(
         mut self,
         mut failure: FailureReport,
         next_attempt: AcquireRequest,
+        explicit_deadline: Option<tokio::time::Instant>,
     ) -> Result<(AcquireResponse, LeaseGuard), ScheduleError> {
         let engine = Arc::clone(&self.engine);
         let old_lease_id = self.lease_id.clone();
@@ -189,11 +209,14 @@ impl LeaseGuard {
         self.released = true;
 
         let resp = engine
-            .switch(SwitchRequest {
-                release_lease_id: old_lease_id,
-                failure,
-                next_attempt,
-            })
+            .switch_with_deadline(
+                SwitchRequest {
+                    release_lease_id: old_lease_id,
+                    failure,
+                    next_attempt,
+                },
+                explicit_deadline,
+            )
             .await?;
 
         let next_guard = LeaseGuard::with_node(

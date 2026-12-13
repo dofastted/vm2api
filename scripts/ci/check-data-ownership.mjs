@@ -66,7 +66,10 @@ function isTestFile(side, rel) {
 export function productionText(side, text) {
   let body = text
   if (side === 'rust') {
-    const cut = body.search(/^\s*#\[cfg\(test\)\]/m)
+    // Anchor at column 0: an indented `#[cfg(test)]` can be a test-only fn parameter or an inner
+    // statement attribute (gateway-store `auth.rs`/`cache.rs`), and cutting there would hide the
+    // production SQL that follows it.
+    const cut = body.search(/^#\[cfg\(test\)\]/m)
     if (cut >= 0) body = body.slice(0, cut)
   }
   // Whole-line comments only: SQL is often written inside template strings and block comments are rare.

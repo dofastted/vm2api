@@ -1206,11 +1206,124 @@ test('F05 BillingCache + ApiKeyStore post-commit leaseGen ACK, stale ACK rejecti
       .rows[0]
     assert.equal(Number(persisted2.requests), 3)
     assert.ok(Math.abs(Number(persisted2.quota_used) - 2.25) < 1e-6)
+
+    // 3. Cross-runtime _op:<id> parity: Node flushes Redis _op:<id> into billing_applied_ops and ignores replay
+    const key3 = store.create({ name: 'f05-op-parity' })
+    await billingA.accumulateKeyUsage(key3.id, { op_id: 'rust-op-shared-1', requests: 2, tokens_in: 50, cost: 1.25 })
+    await billingA.accumulateKeyUsage(key3.id, { op_id: 'rust-op-shared-1', requests: 2, tokens_in: 50, cost: 1.25 })
+    const claimOp = await billingB.claimDirtyKeyUsage(50)
+    assert.equal(claimOp.entries.length, 1)
+    assert.equal(claimOp.entries[0].requests, 2, 'duplicate op_id in Redis must not accumulate twice')
+    assert.equal(claimOp.entries[0].ops?.length, 1)
+    await store._applyUsageBatchToPg(tdb.pgPool, claimOp.entries, new Date().toISOString())
+    await billingB.ackDirtyKeyUsage(claimOp.redisClaims)
+    // Replay the exact same op via readdDirtyKeyUsage -> billing_applied_ops ON CONFLICT DO NOTHING prevents double-charge
+    await billingB.readdDirtyKeyUsage(claimOp.entries)
+    await store.flushPendingUsage(50)
+    const persisted3 = (await tdb.pgPool.query('SELECT requests, quota_used FROM api_keys WHERE id = $1', [key3.id]))
+      .rows[0]
+    assert.equal(Number(persisted3.requests), 2, 'replayed op_id must not double-charge PG')
+    assert.ok(Math.abs(Number(persisted3.quota_used) - 1.25) < 1e-6)
+
+    // 4. Duplicate opIds inside a single _applyUsageBatchToPg call must charge strictly once
+    const key4 = store.create({ name: 'f05-single-batch-dedup' })
+    await store._applyUsageBatchToPg(
+      tdb.pgPool,
+      [
+        {
+          keyId: key4.id,
+          ops: [
+            { opId: 'dup-in-batch-1', requests: 2, quota_requests_used: 0, tokens_in: 50, tokens_out: 10, cost: 1.25 },
+            { opId: 'dup-in-batch-1', requests: 2, quota_requests_used: 0, tokens_in: 50, tokens_out: 10, cost: 1.25 },
+          ],
+        },
+        {
+          keyId: key4.id,
+          ops: [
+            { opId: 'dup-in-batch-1', requests: 2, quota_requests_used: 0, tokens_in: 50, tokens_out: 10, cost: 1.25 },
+          ],
+        },
+      ],
+      new Date().toISOString(),
+    )
+    const persisted4 = (await tdb.pgPool.query('SELECT requests, quota_used FROM api_keys WHERE id = $1', [key4.id]))
+      .rows[0]
+    assert.equal(Number(persisted4.requests), 2, 'duplicate opId within one PG batch must charge only once')
+    assert.ok(Math.abs(Number(persisted4.quota_used) - 1.25) < 1e-6)
   } finally {
     store.stopUsageFlusher()
     const leftover = await rawRedis.keys(`${prefix}*`).catch(() => [])
     if (leftover.length) await rawRedis.del(...leftover).catch(() => {})
     await closeCacheRuntime().catch(() => {})
     await tdb.close()
+  }
+})
+
+test('Ambiguous Redis EVAL failure evicts superseded pre-write warm L1 while preserving newer local writes', {
+  skip: !REDIS_URL && 'VM2API_TEST_REDIS_URL not set',
+}, async () => {
+  const prefix = `vm2api_amb_${Date.now()}_${Math.floor(Math.random() * 1e5)}:`
+  const redisConfig = {
+    url: REDIS_URL,
+    keyPrefix: prefix,
+    connectTimeout: 3000,
+    commandTimeout: 2000,
+    maxRetriesPerRequest: 1,
+  }
+  const client = new MultiTierCacheClient({ redisConfig })
+  await client.connect()
+  assert.equal(client.hasRedis, true)
+  try {
+    const origEval = client.redis.eval.bind(client.redis)
+
+    // 1. Redis committed the write but the client observed a failure (ambiguous ack):
+    //    the stale pre-write warm L1 entry must be evicted so readers never serve `warm_v0`.
+    const ambKey = 'dash:amb_warm_l1'
+    const ambRKey = await client.resolveRedisKey(ambKey, ['dash:'])
+    assert.equal(await client.set(ambKey, { v: 'warm_v0' }, { prefixes: ['dash:'], ttlMs: 30_000 }), true)
+    assert.deepEqual(client.getL1(ambKey).value, { v: 'warm_v0' })
+
+    client.redis.eval = async (script, numKeys, ...rest) => {
+      if (script.includes("redis.call('SET', KEYS[1]") && String(rest[0] || '') === ambRKey) {
+        client.redis.eval = origEval
+        await origEval(script, numKeys, ...rest)
+        throw new Error('simulated lost Redis ack')
+      }
+      return origEval(script, numKeys, ...rest)
+    }
+    assert.equal(await client.set(ambKey, { v: 'committed_v1' }, { prefixes: ['dash:'], ttlMs: 30_000 }), false)
+    assert.equal(
+      client.getL1(ambKey).hit,
+      false,
+      'stale warm_v0 L1 entry must be evicted after an ambiguous Redis write failure',
+    )
+    assert.deepEqual((await client.get(ambKey, { prefixes: ['dash:'] })).value, { v: 'committed_v1' })
+
+    // 2. A newer local write published while the EVAL was in flight must survive the catch branch,
+    //    i.e. eviction is strictly bounded by `seq <= my_seq`.
+    const newerKey = 'dash:amb_preserve_newer'
+    const newerRKey = await client.resolveRedisKey(newerKey, ['dash:'])
+    assert.equal(await client.set(newerKey, { v: 'warm_v0' }, { prefixes: ['dash:'], ttlMs: 30_000 }), true)
+    client.redis.eval = async (script, numKeys, ...rest) => {
+      if (script.includes("redis.call('SET', KEYS[1]") && String(rest[0] || '') === newerRKey) {
+        client.redis.eval = origEval
+        client.setL1(newerKey, { v: 'newer_local_v2' }, 30_000)
+        throw new Error('simulated lost Redis ack after newer local write')
+      }
+      return origEval(script, numKeys, ...rest)
+    }
+    assert.equal(await client.set(newerKey, { v: 'stale_v1' }, { prefixes: ['dash:'], ttlMs: 30_000 }), false)
+    assert.deepEqual(
+      client.getL1(newerKey).value,
+      { v: 'newer_local_v2' },
+      'ambiguous Redis catch must NOT evict a newer local L1 entry',
+    )
+    client.redis.eval = origEval
+  } finally {
+    const leftover = await client.redis?.keys(`${prefix}*`).catch(() => [])
+    if (leftover?.length) {
+      await client.redis.del(...leftover.map((k) => k.slice(prefix.length))).catch(() => {})
+    }
+    await client.close().catch(() => {})
   }
 })

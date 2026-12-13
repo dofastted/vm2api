@@ -529,6 +529,22 @@ impl ApiKeyAuthRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpmChargeBackend {
+    #[default]
+    None,
+    Redis,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RpmReservation {
+    pub backend: RpmChargeBackend,
+    pub bucket: u64,
+    pub reset_at_ms: u64,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RpmCheckResult {
     pub allowed: bool,
@@ -536,6 +552,8 @@ pub struct RpmCheckResult {
     pub limit: u32,
     pub retry_after_sec: u64,
     pub reset_at_ms: u64,
+    #[serde(default)]
+    pub reservation: Option<RpmReservation>,
 }
 
 impl RpmCheckResult {
@@ -546,6 +564,25 @@ impl RpmCheckResult {
             limit: 0,
             retry_after_sec: 0,
             reset_at_ms: now_ms,
+            reservation: None,
+        }
+    }
+
+    pub fn reservation_for_rollback(&self) -> Option<RpmReservation> {
+        if !self.allowed || self.limit == 0 {
+            return None;
+        }
+        if let Some(res) = self.reservation {
+            return (res.backend != RpmChargeBackend::None).then_some(res);
+        }
+        if self.reset_at_ms >= 60_000 {
+            Some(RpmReservation {
+                backend: RpmChargeBackend::None,
+                bucket: (self.reset_at_ms / 1_000 / 60).saturating_sub(1),
+                reset_at_ms: self.reset_at_ms,
+            })
+        } else {
+            None
         }
     }
 }

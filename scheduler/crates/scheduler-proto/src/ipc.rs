@@ -406,6 +406,10 @@ pub struct AcquireRequest {
     /// True when third-party / exempt traffic bypasses Gemini model-group quota checks.
     #[serde(default)]
     pub bypass_model_group_quota: bool,
+    /// Optional remaining caller deadline in milliseconds (bounds SessionGate wait, slot-switch
+    /// enqueue buffer, and pool/recovery queue waits so scheduling never outlives the caller).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_ms: Option<u64>,
 }
 
 impl Default for AcquireRequest {
@@ -444,6 +448,7 @@ impl Default for AcquireRequest {
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            max_wait_ms: None,
         }
     }
 }

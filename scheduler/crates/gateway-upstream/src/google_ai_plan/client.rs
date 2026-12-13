@@ -219,6 +219,31 @@ impl GoogleAiPlanClient {
         config_override: Option<&GoogleAiPlanConfig>,
         proxy_override: Option<&str>,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
+        self.dispatch_prewritten_native_interactions_with_timeouts(
+            env_id,
+            model_id,
+            rewritten_body,
+            config_override,
+            proxy_override,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Dispatches an already-validated and rewritten native Google Interactions JSON payload
+    /// with explicit first-byte/header deadline and body stream idle timeout overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_prewritten_native_interactions_with_timeouts(
+        &self,
+        env_id: &str,
+        model_id: &str,
+        rewritten_body: Bytes,
+        config_override: Option<&GoogleAiPlanConfig>,
+        proxy_override: Option<&str>,
+        first_byte_timeout: Option<Duration>,
+        stream_idle_timeout: Option<Duration>,
+    ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
         let cfg = config_override
             .cloned()
             .unwrap_or_else(|| self.current_config());
@@ -232,8 +257,8 @@ impl GoogleAiPlanClient {
             &headers,
             &cfg,
             proxy_override,
-            None,
-            None,
+            first_byte_timeout,
+            stream_idle_timeout,
         )
         .await
     }
@@ -250,28 +275,86 @@ impl GoogleAiPlanClient {
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
-        let proxy_url = self
-            .store
-            .resolve_proxy_url(env_id, proxy_override)
-            .await
-            .map_err(|e| GatewayError::Upstream(format!("resolve proxy for '{env_id}': {e}")))?;
+        let header_timeout =
+            first_byte_timeout.unwrap_or_else(|| Duration::from_millis(cfg.header_timeout_ms));
+        let idle_timeout = stream_idle_timeout
+            .unwrap_or_else(|| Duration::from_millis(cfg.stream_idle_timeout_ms));
+        let call_deadline = tokio::time::Instant::now() + header_timeout;
+
+        let proxy_url = tokio::time::timeout_at(
+            call_deadline,
+            self.store.resolve_proxy_url(env_id, proxy_override),
+        )
+        .await
+        .map_err(|_| {
+            GatewayError::UpstreamTimeout(format!(
+                "Google proxy lookup timed out after {}ms",
+                header_timeout.as_millis()
+            ))
+        })?
+        .map_err(|e| GatewayError::Upstream(format!("resolve proxy for '{env_id}': {e}")))?;
         let http_client = self
             .http_client_for_proxy(proxy_url.as_deref())
             .map_err(|e| GatewayError::Upstream(format!("proxy client init failed: {e}")))?;
 
         let endpoint_url = cfg.interactions_endpoint_url();
-        let header_timeout =
-            first_byte_timeout.unwrap_or_else(|| Duration::from_millis(cfg.header_timeout_ms));
-        let idle_timeout = stream_idle_timeout
-            .unwrap_or_else(|| Duration::from_millis(cfg.stream_idle_timeout_ms));
+
+        const MAX_GAP_ERROR_BODY_BYTES: usize = 256 * 1024;
+
+        async fn read_bounded_error_text(
+            mut resp: reqwest::Response,
+            max_bytes: usize,
+            deadline: tokio::time::Instant,
+            total_timeout: Duration,
+        ) -> Result<String, GatewayError> {
+            tokio::time::timeout_at(deadline, async {
+                let mut buf: Vec<u8> = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    let rem = max_bytes.saturating_sub(buf.len());
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(rem);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() || buf.len() >= max_bytes {
+                        break;
+                    }
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+            .await
+            .map_err(|_| {
+                GatewayError::UpstreamTimeout(format!(
+                    "Google error response body timed out after {}ms",
+                    total_timeout.as_millis()
+                ))
+            })
+        }
 
         let mut force_refresh = false;
         for attempt in 0..2 {
-            let access_token = self
-                .store
-                .get_valid_access_token(env_id, &http_client, cfg, force_refresh)
-                .await
-                .map_err(map_oauth_error_to_gateway)?;
+            if call_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .is_zero()
+            {
+                return Err(GatewayError::UpstreamTimeout(format!(
+                    "Google response headers timed out after {}ms",
+                    header_timeout.as_millis()
+                )));
+            }
+            let access_token = tokio::time::timeout_at(
+                call_deadline,
+                self.store
+                    .get_valid_access_token(env_id, &http_client, cfg, force_refresh),
+            )
+            .await
+            .map_err(|_| {
+                GatewayError::UpstreamTimeout(format!(
+                    "Google OAuth token refresh timed out after {}ms",
+                    header_timeout.as_millis()
+                ))
+            })?
+            .map_err(map_oauth_error_to_gateway)?;
 
             let mut req_headers = base_headers.clone();
             if !req_headers.contains_key(USER_AGENT) {
@@ -285,22 +368,28 @@ impl GoogleAiPlanClient {
                 .map_err(|e| GatewayError::Upstream(format!("invalid bearer token header: {e}")))?;
             req_headers.insert(AUTHORIZATION, bearer);
 
-            // Header-only timeout: wait for response headers under `header_timeout`,
+            // Header-only timeout: wait for response headers under shared `call_deadline`,
             // while body chunks use `idle_timeout` independently (matching pi#12614).
             let send_fut = http_client
                 .post(&endpoint_url)
                 .headers(req_headers)
                 .body(body_bytes.clone())
                 .send();
-            let resp = match tokio::time::timeout(header_timeout, send_fut).await {
+            let resp = match tokio::time::timeout_at(call_deadline, send_fut).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
-                    return Err(GatewayError::Upstream(format!(
-                        "Google Interactions HTTP request failed: {e}"
-                    )));
+                    return Err(if e.is_timeout() {
+                        GatewayError::UpstreamTimeout(format!(
+                            "Google Interactions HTTP request timed out: {e}"
+                        ))
+                    } else {
+                        GatewayError::Upstream(format!(
+                            "Google Interactions HTTP request failed: {e}"
+                        ))
+                    });
                 }
                 Err(_) => {
-                    return Err(GatewayError::Upstream(format!(
+                    return Err(GatewayError::UpstreamTimeout(format!(
                         "Google response headers timed out after {}ms",
                         header_timeout.as_millis()
                     )));
@@ -317,7 +406,13 @@ impl GoogleAiPlanClient {
             }
 
             if !status.is_success() {
-                let raw_err = resp.text().await.unwrap_or_default();
+                let raw_err = read_bounded_error_text(
+                    resp,
+                    MAX_GAP_ERROR_BODY_BYTES,
+                    call_deadline,
+                    header_timeout,
+                )
+                .await?;
                 let classified = classify_google_interactions_error(
                     status.as_u16(),
                     &headers,
@@ -328,10 +423,12 @@ impl GoogleAiPlanClient {
                     classified.kind,
                     gateway_platform::google_interactions::GoogleInteractionsErrorKind::ReauthRequired
                 ) {
-                    let _ = self
-                        .store
-                        .mark_reauth_required(env_id, &classified.message)
-                        .await;
+                    let _ = tokio::time::timeout_at(
+                        call_deadline,
+                        self.store
+                            .mark_reauth_required(env_id, &classified.message),
+                    )
+                    .await;
                 }
                 // Preserve exact raw Google response body (including `google.rpc.*` details) so
                 // downstream classifiers and native `pi` clients never suffer double-wrapping.
@@ -866,6 +963,163 @@ mod tests {
         assert_eq!(res.text.as_deref(), Some("Pong!"));
         assert_eq!(api_calls.load(Ordering::SeqCst), 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dispatch_interactions_enforces_header_timeout_on_dripping_503_error_body() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::body::Frame;
+        use hyper::{
+            Request, Response, StatusCode, body::Incoming, server::conn::http1, service::service_fn,
+        };
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gap_drip_err_test_{}_{}",
+            std::process::id(),
+            current_time_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let chunks = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let chunks_srv = Arc::clone(&chunks);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits_c = Arc::clone(&hits_srv);
+                let chunks_c = Arc::clone(&chunks_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits_c = Arc::clone(&hits_c);
+                        let chunks_c = Arc::clone(&chunks_c);
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            hits_c.fetch_add(1, Ordering::SeqCst);
+                            let stream = futures_util::stream::unfold((), move |_| {
+                                let chunks_c = Arc::clone(&chunks_c);
+                                async move {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    chunks_c.fetch_add(1, Ordering::SeqCst);
+                                    Some((
+                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                            b"slow-gap-error-",
+                                        ))),
+                                        (),
+                                    ))
+                                }
+                            });
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .header("content-type", "text/plain")
+                                    .body(BodyExt::boxed(StreamBody::new(stream)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
+        store
+            .save_credential(
+                "env-drip",
+                StoredGoogleAiPlanCredential {
+                    access_token: "valid-tok".to_owned(),
+                    refresh_token: "rt-drip".to_owned(),
+                    expires_at_ms: current_time_ms() + 3_600_000,
+                    dpop_key: generate_dpop_key().unwrap(),
+                    dpop_nonce: None,
+                    granted_scopes: vec![],
+                    email: Some("drip@ultra.dev".to_owned()),
+                    sub: None,
+                    reauth_required: false,
+                    last_error: None,
+                    updated_at_ms: current_time_ms(),
+                },
+            )
+            .await
+            .unwrap();
+        let routing = json!({
+            "gemini": {
+                "official_forward": {
+                    "enabled": true,
+                    "base_url": format!("http://127.0.0.1:{port}/v1beta"),
+                    "header_timeout_ms": 120000,
+                    "stream_idle_timeout_ms": 10000
+                }
+            }
+        });
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(DummyFleet {
+            routing: routing.clone(),
+        });
+        let client = GoogleAiPlanClient::new(Arc::clone(&store), fleet);
+        let cfg = GoogleAiPlanConfig::from_routing_json(&routing);
+        let payload = GoogleInteractionsPayload {
+            model: "gemini-4-hydrogen".to_owned(),
+            store: false,
+            stream: true,
+            system_instruction: None,
+            tools: None,
+            generation_config: None,
+            input: vec![json!({
+                "type": "user_input",
+                "content": [{ "type": "text", "text": "hi" }],
+            })],
+        };
+        let outbound = OutboundRequest {
+            payload,
+            headers: HeaderMap::new(),
+            endpoint_path: compact_str::CompactString::const_new(
+                gateway_platform::google_interactions::INTERACTIONS_CREATE_PATH,
+            ),
+            transport_envelope: None,
+        };
+
+        let t0 = std::time::Instant::now();
+        let err = match client
+            .dispatch_interactions(
+                "env-drip",
+                &outbound,
+                Some(&cfg),
+                None,
+                Some(Duration::from_millis(120)),
+                Some(Duration::from_secs(10)),
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(resp) => panic!(
+                "dripping GAP 503 error body must respect tight first_byte_timeout, got status {}",
+                resp.status
+            ),
+        };
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected err: {err}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            chunks.load(Ordering::SeqCst) >= 2,
+            "expected >= 2 dripped chunks before timeout, got {}",
+            chunks.load(Ordering::SeqCst)
+        );
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

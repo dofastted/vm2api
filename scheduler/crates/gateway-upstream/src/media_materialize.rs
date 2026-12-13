@@ -523,11 +523,9 @@ async fn materialize_one_media(
     for hop in 0..=opts.max_redirects {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(GatewayError::Proto(
-                gateway_proto::ProtoError::InvalidRequest(format!(
-                    "timed out fetching remote image `{initial_url}`"
-                )),
-            ));
+            return Err(GatewayError::UpstreamTimeout(format!(
+                "timed out fetching remote image `{initial_url}`"
+            )));
         }
         let (parsed_url, pinned) =
             validate_remote_image_url_ssrf_parsed(&current_url, opts.block_private_ips).await?;
@@ -538,9 +536,15 @@ async fn materialize_one_media(
             .send()
             .await
             .map_err(|e| {
-                GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
-                    "failed to fetch remote image `{current_url}`: {e}"
-                )))
+                if e.is_timeout() {
+                    GatewayError::UpstreamTimeout(format!(
+                        "timed out fetching remote image `{current_url}`: {e}"
+                    ))
+                } else {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
+                        "failed to fetch remote image `{current_url}`: {e}"
+                    )))
+                }
             })?;
 
         let status_code = resp.status().as_u16();
@@ -618,11 +622,26 @@ async fn materialize_one_media(
 
     let mut raw = Vec::new();
     let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
-                "failed reading remote image `{current_url}`: {e}"
-            )))
+    loop {
+        let next = match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(res)) => res,
+            Ok(None) => break,
+            Err(_) => {
+                return Err(GatewayError::UpstreamTimeout(format!(
+                    "timed out reading remote image `{current_url}`"
+                )));
+            }
+        };
+        let chunk = next.map_err(|e| {
+            if e.is_timeout() {
+                GatewayError::UpstreamTimeout(format!(
+                    "timed out reading remote image `{current_url}`: {e}"
+                ))
+            } else {
+                GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
+                    "failed reading remote image `{current_url}`: {e}"
+                )))
+            }
         })?;
         if raw.len().saturating_add(chunk.len()) > opts.max_bytes {
             return Err(GatewayError::Proto(
@@ -1002,6 +1021,15 @@ mod tests {
                         let _ = sock
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html></html>")
                             .await;
+                    } else if first_line.starts_with("GET /timeout-404 ") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /slow ") {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
                     }
                 });
             }
@@ -1093,6 +1121,37 @@ mod tests {
             html_err
                 .to_string()
                 .contains("unsupported remote image content-type")
+        );
+
+        let slow_opts = RemoteImageMaterializeOptions {
+            block_private_ips: false,
+            fetch_timeout: Duration::from_millis(120),
+            ..RemoteImageMaterializeOptions::default()
+        };
+        let mut slow_req = make_req(format!("http://{addr}/slow"));
+        let t_slow = std::time::Instant::now();
+        let slow_err = materialize_remote_image_sources(&mut slow_req, &client, &slow_opts)
+            .await
+            .unwrap_err();
+        assert!(
+            t_slow.elapsed() < Duration::from_secs(1),
+            "slow fetch took {:?}",
+            t_slow.elapsed()
+        );
+        assert!(
+            slow_err.is_timeout(),
+            "expected UpstreamTimeout, got {slow_err:?}"
+        );
+
+        // A fast 404 whose URL happens to contain `"timeout"` MUST remain a client 400 Proto error,
+        // never misclassified as `UpstreamTimeout` (504).
+        let mut timeout_name_404 = make_req(format!("http://{addr}/timeout-404"));
+        let err_404 = materialize_remote_image_sources(&mut timeout_name_404, &client, &slow_opts)
+            .await
+            .unwrap_err();
+        assert!(
+            !err_404.is_timeout() && matches!(err_404, GatewayError::Proto(_)),
+            "URL containing 'timeout' returning HTTP 404 must not become UpstreamTimeout: {err_404:?}"
         );
 
         srv.abort();
