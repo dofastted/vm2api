@@ -8192,17 +8192,19 @@ export function createGeminiScheduler({
           } catch (err) {
             lastError = err
             const aborted = Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+            let attemptStatus = null
+            let classifiedPolicy = null
             if (aborted) {
               await releaseLeaseSafe({ outcome: 'aborted' })
             } else {
-              const attemptStatus = Number.isInteger(err?.upstreamStatus)
+              attemptStatus = Number.isInteger(err?.upstreamStatus)
                 ? err.upstreamStatus
                 : Number.isInteger(lastUpstreamStatus)
                   ? lastUpstreamStatus
                   : Number.isInteger(err?.status)
                     ? err.status
                     : null
-              const classifiedPolicy = classifyGeminiFailure(err, {
+              classifiedPolicy = classifyGeminiFailure(err, {
                 attemptUpstreamStatus: attemptStatus,
                 committed: false,
                 model: resolved.publicId,
@@ -8225,12 +8227,28 @@ export function createGeminiScheduler({
                 ...(failureReport.cooldown_scope ? { cooldown_scope: failureReport.cooldown_scope } : {}),
               })
             }
+            const failureCode = String(err?.code || 'gemini_inference_failed')
+            const isIndividualQuota429 = isIndividualQuotaReachedFailure(err)
+            const isUpstream429FailoverBlocked =
+              !err?.localError &&
+              !isIndividualQuota429 &&
+              (attemptStatus === 429 || failureCode === 'gemini_quota_exhausted')
+            const explicitFailoverAllowed =
+              !isUpstream429FailoverBlocked && (err?.failoverable === true || isIndividualQuota429)
+            const explicitFailoverBlocked =
+              isUpstream429FailoverBlocked ||
+              err?.failoverable === false ||
+              classifiedPolicy?.failoverable === false ||
+              isGeminiContextOverflowFailure(err) ||
+              err?.workerCode === 'acp_builtin_tool_denied' ||
+              err?.workerCode === 'partial_output_nonretryable' ||
+              (!explicitFailoverAllowed && (attemptStatus === 400 || attemptStatus === 413 || attemptStatus === 422))
             const canFailover =
-              !signal?.aborted &&
-              err?.failoverable !== false &&
-              err?.localError !== true &&
-              !NON_RETRYABLE_GEMINI_CODES.has(err?.code) &&
-              (err?.status >= 500 || err?.failoverable === true)
+              !aborted &&
+              !explicitFailoverBlocked &&
+              err?.contentRejected !== true &&
+              (explicitFailoverAllowed || shouldContinue(classifiedPolicy) || FAILOVER_ERRORS.has(failureCode)) &&
+              (explicitFailoverAllowed || !NON_RETRYABLE_GEMINI_CODES.has(failureCode))
             if (canFailover && attempts < maxTries) {
               excludedNodeKeys.add(formatNodeKey('gemini_env', id))
               continue
