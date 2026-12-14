@@ -1,0 +1,1497 @@
+//! `credential_lifecycles` (+ append-only `credential_lifecycle_events`): one row per credential
+//! from load to swap / revoke / ban / unload / delete. Port of
+//! `src/lib/db/repos/credential-lifecycles-repo.mjs` (PostgreSQL paths).
+//!
+//! Structural upserts never touch counters; counters only move through additive UNNEST updates
+//! (`col = col + delta`), so the structural and counter writers never lose each other's work.
+//! [`CredentialLifecyclesRepo::flush_batch`] (used by [`crate::flushers::LifecycleFlusher`]) writes
+//! structural rows, deltas and events in one transaction (Node issued three independent queries).
+
+use super::{Committed, committed_if};
+use crate::Store;
+use crate::error::Result;
+use crate::jscompat_local::{
+    js_trim, json_stringify, math_round, to_js_string, to_number, utf16_prefix,
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use tokio_postgres::Row;
+use tokio_postgres::types::ToSql;
+
+pub const LIFECYCLE_STATUSES: &[&str] = &[
+    "active", "swapped", "unloaded", "revoked", "banned", "disabled", "deleted", "migrated",
+];
+
+const SELECT_COLS: &str = "lifecycle_id, credential_key, provider, auth_method, slot_id, slot_code, \
+     external_account_id, email, status, loaded_at, first_used_at, last_used_at, ended_at, end_reason, active_since, \
+     active_ms, last_state, refresh_count, refresh_fail_count, last_refreshed_at, requests, success_requests, \
+     error_requests, status_429_count, status_401_count, status_403_count, status_5xx_count, status_529_count, \
+     attempt_errors, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, actual_cost, \
+     duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at, owner_user_id, load_source, end_detail, actor, \
+     last_reason, last_detail";
+const EVENT_SELECT_COLS: &str = "event_id, idempotency_key, lifecycle_id, credential_key, provider, slot_id, \
+     slot_code, email, owner_user_id, event_type, reason, detail, actor, meta_json, created_at";
+
+const UPSERT_STRUCTURAL_SQL: &str = "INSERT INTO credential_lifecycles (lifecycle_id, credential_key, provider, \
+     auth_method, slot_id, slot_code, external_account_id, email, status, loaded_at, first_used_at, last_used_at, \
+     ended_at, end_reason, active_since, active_ms, last_state, refresh_count, refresh_fail_count, last_refreshed_at, \
+     requests, success_requests, error_requests, status_429_count, status_401_count, status_403_count, \
+     status_5xx_count, status_529_count, attempt_errors, input_tokens, output_tokens, cache_read_tokens, \
+     cache_creation_tokens, total_cost, actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at, \
+     owner_user_id, load_source, end_detail, actor, last_reason, last_detail) SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], \
+     $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], \
+     $13::text[], $14::text[], $15::text[], $16::bigint[], $17::text[], $18::bigint[], $19::bigint[], $20::text[], \
+     $21::bigint[], $22::bigint[], $23::bigint[], $24::bigint[], $25::bigint[], $26::bigint[], $27::bigint[], \
+     $28::bigint[], $29::bigint[], $30::bigint[], $31::bigint[], $32::bigint[], $33::bigint[], \
+     $34::double precision[], $35::double precision[], $36::bigint[], $37::bigint[], $38::bigint[], $39::text[], \
+     $40::text[], $41::text[], $42::text[], $43::text[], $44::text[], $45::text[], $46::text[]) \
+     ON CONFLICT (lifecycle_id) DO UPDATE SET slot_id = EXCLUDED.slot_id, \
+     slot_code = COALESCE(EXCLUDED.slot_code, credential_lifecycles.slot_code), \
+     external_account_id = COALESCE(EXCLUDED.external_account_id, credential_lifecycles.external_account_id), \
+     email = COALESCE(EXCLUDED.email, credential_lifecycles.email), \
+     auth_method = COALESCE(EXCLUDED.auth_method, credential_lifecycles.auth_method), status = EXCLUDED.status, \
+     ended_at = COALESCE(EXCLUDED.ended_at, credential_lifecycles.ended_at), \
+     end_reason = COALESCE(EXCLUDED.end_reason, credential_lifecycles.end_reason), \
+     active_since = EXCLUDED.active_since, last_state = COALESCE(EXCLUDED.last_state, credential_lifecycles.last_state), \
+     owner_user_id = COALESCE(EXCLUDED.owner_user_id, credential_lifecycles.owner_user_id), \
+     load_source = COALESCE(EXCLUDED.load_source, credential_lifecycles.load_source), \
+     end_detail = COALESCE(EXCLUDED.end_detail, credential_lifecycles.end_detail), \
+     actor = COALESCE(EXCLUDED.actor, credential_lifecycles.actor), \
+     last_reason = EXCLUDED.last_reason, last_detail = EXCLUDED.last_detail, updated_at = EXCLUDED.updated_at";
+
+const APPLY_DELTAS_SQL: &str = "UPDATE credential_lifecycles AS t SET active_ms = t.active_ms + d.active_ms_delta, \
+     refresh_count = t.refresh_count + d.refresh_count, refresh_fail_count = t.refresh_fail_count + d.refresh_fail_count, \
+     last_refreshed_at = CASE WHEN d.last_refreshed_at IS NULL THEN t.last_refreshed_at \
+       WHEN t.last_refreshed_at IS NULL OR d.last_refreshed_at > t.last_refreshed_at THEN d.last_refreshed_at ELSE t.last_refreshed_at END, \
+     first_used_at = CASE WHEN d.first_used_at IS NULL THEN t.first_used_at \
+       WHEN t.first_used_at IS NULL OR d.first_used_at < t.first_used_at THEN d.first_used_at ELSE t.first_used_at END, \
+     last_used_at = CASE WHEN d.last_used_at IS NULL THEN t.last_used_at \
+       WHEN t.last_used_at IS NULL OR d.last_used_at > t.last_used_at THEN d.last_used_at ELSE t.last_used_at END, \
+     requests = t.requests + d.requests, success_requests = t.success_requests + d.success_requests, \
+     error_requests = t.error_requests + d.error_requests, status_429_count = t.status_429_count + d.status_429_count, \
+     status_401_count = t.status_401_count + d.status_401_count, status_403_count = t.status_403_count + d.status_403_count, \
+     status_5xx_count = t.status_5xx_count + d.status_5xx_count, status_529_count = t.status_529_count + d.status_529_count, \
+     attempt_errors = t.attempt_errors + d.attempt_errors, input_tokens = t.input_tokens + d.input_tokens, \
+     output_tokens = t.output_tokens + d.output_tokens, cache_read_tokens = t.cache_read_tokens + d.cache_read_tokens, \
+     cache_creation_tokens = t.cache_creation_tokens + d.cache_creation_tokens, total_cost = t.total_cost + d.total_cost, \
+     actual_cost = t.actual_cost + d.actual_cost, duration_ms_sum = t.duration_ms_sum + d.duration_ms_sum, \
+     ttft_ms_sum = t.ttft_ms_sum + d.ttft_ms_sum, ttft_count = t.ttft_count + d.ttft_count, updated_at = d.updated_at \
+     FROM UNNEST($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[], $6::text[], $7::text[], \
+     $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[], $14::bigint[], \
+     $15::bigint[], $16::bigint[], $17::bigint[], $18::bigint[], $19::bigint[], $20::bigint[], \
+     $21::double precision[], $22::double precision[], $23::bigint[], $24::bigint[], $25::bigint[], $26::text[]) \
+     AS d(lifecycle_id, active_ms_delta, refresh_count, refresh_fail_count, last_refreshed_at, first_used_at, \
+     last_used_at, requests, success_requests, error_requests, status_429_count, status_401_count, status_403_count, \
+     status_5xx_count, status_529_count, attempt_errors, input_tokens, output_tokens, cache_read_tokens, \
+     cache_creation_tokens, total_cost, actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, updated_at) \
+     WHERE t.lifecycle_id = d.lifecycle_id";
+
+const INSERT_EVENTS_SQL: &str = "INSERT INTO credential_lifecycle_events (event_id, idempotency_key, lifecycle_id, \
+     credential_key, provider, slot_id, slot_code, email, owner_user_id, event_type, reason, detail, actor, meta_json, \
+     created_at) SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], \
+     $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::text[], $15::text[]) \
+     ON CONFLICT DO NOTHING";
+
+/// Counter columns shared by records and deltas, in table order.
+const COUNTERS: &[&str] = &[
+    "requests",
+    "success_requests",
+    "error_requests",
+    "status_429_count",
+    "status_401_count",
+    "status_403_count",
+    "status_5xx_count",
+    "status_529_count",
+    "attempt_errors",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+];
+
+fn camel(snake: &str) -> String {
+    let mut out = String::new();
+    let mut up = false;
+    for c in snake.chars() {
+        if c == '_' {
+            up = true;
+        } else if up {
+            out.extend(c.to_uppercase());
+            up = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `rec.snake ?? rec.camelCase`.
+fn pick<'a>(m: &'a Map<String, Value>, snake: &str) -> Option<&'a Value> {
+    m.get(snake)
+        .filter(|v| !v.is_null())
+        .or_else(|| m.get(&camel(snake)).filter(|v| !v.is_null()))
+}
+
+/// `filters.camelCase ?? filters.snake` (the query filters check camelCase first).
+fn pick_filter<'a>(m: &'a Map<String, Value>, snake: &str) -> Option<&'a Value> {
+    m.get(&camel(snake))
+        .filter(|v| !v.is_null())
+        .or_else(|| m.get(snake).filter(|v| !v.is_null()))
+}
+
+/// `cleanStr(val)`.
+fn clean(v: Option<&Value>) -> Option<String> {
+    match v {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = js_trim(&to_js_string(v)).to_string();
+            (!s.is_empty()).then_some(s)
+        }
+    }
+}
+
+/// `cleanNonNegInt(val)`.
+fn non_neg_int(v: Option<&Value>) -> i64 {
+    let n = v.map(to_number).unwrap_or(f64::NAN);
+    if !n.is_finite() || n <= 0.0 {
+        0
+    } else {
+        n.floor() as i64
+    }
+}
+
+/// `cleanNonNegNum(val)`.
+fn non_neg_num(v: Option<&Value>) -> f64 {
+    let n = v.map(to_number).unwrap_or(f64::NAN);
+    if !n.is_finite() || n <= 0.0 { 0.0 } else { n }
+}
+
+/// `normalizeProviderFilter(provider)`.
+pub fn normalize_provider(v: Option<&Value>) -> Option<String> {
+    let s = clean(v)?.to_lowercase();
+    Some(match s.as_str() {
+        "anthropic" | "claude" => "anthropic".into(),
+        "openai" | "codex" | "chatgpt" | "gpt" => "openai".into(),
+        "gemini" | "google" | "antigravity" => "gemini".into(),
+        _ => s,
+    })
+}
+
+fn split_list(v: Option<&Value>) -> Vec<Value> {
+    match v {
+        Some(Value::Array(a)) => a.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => to_js_string(v)
+            .split(',')
+            .map(|s| Value::String(s.into()))
+            .collect(),
+    }
+}
+
+/// `normalizeStatusFilter(status)` (`dead` → revoked + banned).
+pub fn normalize_status_filter(v: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in split_list(v) {
+        let Some(s) = clean(Some(&item)).map(|s| s.to_lowercase()) else {
+            continue;
+        };
+        if s == "dead" {
+            for e in ["revoked", "banned"] {
+                if !out.iter().any(|x| x == e) {
+                    out.push(e.into());
+                }
+            }
+            continue;
+        }
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// `normalizeEventTypeFilter(eventType)`.
+pub fn normalize_event_type_filter(v: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in split_list(v) {
+        if let Some(s) = clean(Some(&item)).map(|s| s.to_lowercase()) {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn secret_patterns() -> &'static [(Regex, &'static str)] {
+    static P: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    P.get_or_init(|| {
+        let mk = |re: &str| Regex::new(re).unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()));
+        vec![
+            (mk(r"(?-u:\b)sk-ant-[A-Za-z0-9_-]{8,}(?-u:\b)"), "[redacted]"),
+            (mk(r"(?-u:\b)sk-[A-Za-z0-9_-]{12,}(?-u:\b)"), "[redacted]"),
+            (mk(r"(?i)(?-u:\b)Bearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [redacted]"),
+            (
+                mk(r"(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?"),
+                "[redacted_jwt]",
+            ),
+            (
+                mk(r#"(?i)((?:refresh_token|access_token|id_token|api_key|session_key|sessionKey|authorization)\s*[:=]\s*["']?)([^\s"',;}&]+)"#),
+                "${1}[redacted]",
+            ),
+        ]
+    })
+}
+
+/// `sanitizeLifecycleDetail(val, maxLen = 300)`: redact credential-looking tokens, collapse
+/// whitespace, clamp to 300 UTF-16 units.
+pub fn sanitize_detail(v: Option<&Value>) -> Option<String> {
+    let raw = clean(v)?;
+    let mut s = raw;
+    for (re, rep) in secret_patterns() {
+        s = re.replace_all(&s, *rep).into_owned();
+    }
+    static WS: OnceLock<Regex> = OnceLock::new();
+    let ws = WS.get_or_init(|| Regex::new(r"\s+").unwrap_or_else(|_| unreachable!()));
+    let s = ws.replace_all(&s, " ");
+    let s = js_trim(&s);
+    if s.is_empty() {
+        return None;
+    }
+    Some(utf16_prefix(s, 300).into_owned())
+}
+
+/// Decoded lifecycle row (`decodeCredentialLifecycleRow`); also the normalized write record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lifecycle {
+    pub lifecycle_id: String,
+    pub credential_key: String,
+    pub provider: String,
+    pub auth_method: String,
+    pub slot_id: String,
+    pub slot_code: Option<String>,
+    pub external_account_id: Option<String>,
+    pub email: Option<String>,
+    pub status: String,
+    pub loaded_at: String,
+    pub first_used_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub end_reason: Option<String>,
+    pub active_since: Option<String>,
+    pub active_ms: i64,
+    pub last_state: Option<String>,
+    pub refresh_count: i64,
+    pub refresh_fail_count: i64,
+    pub last_refreshed_at: Option<String>,
+    pub requests: i64,
+    pub success_requests: i64,
+    pub error_requests: i64,
+    pub status_429_count: i64,
+    pub status_401_count: i64,
+    pub status_403_count: i64,
+    pub status_5xx_count: i64,
+    pub status_529_count: i64,
+    pub attempt_errors: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_cost: f64,
+    pub actual_cost: f64,
+    pub duration_ms_sum: i64,
+    pub ttft_ms_sum: i64,
+    pub ttft_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub owner_user_id: Option<String>,
+    pub load_source: Option<String>,
+    pub end_detail: Option<String>,
+    pub actor: Option<String>,
+    pub last_reason: Option<String>,
+    pub last_detail: Option<String>,
+}
+
+impl Lifecycle {
+    fn counter(&self, k: &str) -> i64 {
+        match k {
+            "requests" => self.requests,
+            "success_requests" => self.success_requests,
+            "error_requests" => self.error_requests,
+            "status_429_count" => self.status_429_count,
+            "status_401_count" => self.status_401_count,
+            "status_403_count" => self.status_403_count,
+            "status_5xx_count" => self.status_5xx_count,
+            "status_529_count" => self.status_529_count,
+            "attempt_errors" => self.attempt_errors,
+            "input_tokens" => self.input_tokens,
+            "output_tokens" => self.output_tokens,
+            "cache_read_tokens" => self.cache_read_tokens,
+            _ => self.cache_creation_tokens,
+        }
+    }
+
+    fn from_map(m: &Map<String, Value>) -> Lifecycle {
+        // Shared by decode (row JSON) and normalize: callers fix up defaults afterwards.
+        let n = |k: &str| non_neg_int(pick(m, k));
+        Lifecycle {
+            lifecycle_id: clean(pick(m, "lifecycle_id")).unwrap_or_default(),
+            credential_key: clean(pick(m, "credential_key")).unwrap_or_default(),
+            provider: String::new(),
+            auth_method: clean(pick(m, "auth_method")).unwrap_or_else(|| "oauth".into()),
+            slot_id: clean(pick(m, "slot_id")).unwrap_or_default(),
+            slot_code: clean(pick(m, "slot_code")),
+            external_account_id: clean(pick(m, "external_account_id")),
+            email: clean(m.get("email")),
+            status: String::new(),
+            loaded_at: String::new(),
+            first_used_at: clean(pick(m, "first_used_at")),
+            last_used_at: clean(pick(m, "last_used_at")),
+            ended_at: clean(pick(m, "ended_at")),
+            end_reason: clean(pick(m, "end_reason")),
+            active_since: clean(pick(m, "active_since")),
+            active_ms: n("active_ms"),
+            last_state: clean(pick(m, "last_state")),
+            refresh_count: n("refresh_count"),
+            refresh_fail_count: n("refresh_fail_count"),
+            last_refreshed_at: clean(pick(m, "last_refreshed_at")),
+            requests: non_neg_int(m.get("requests")),
+            success_requests: n("success_requests"),
+            error_requests: n("error_requests"),
+            status_429_count: n("status_429_count"),
+            status_401_count: n("status_401_count"),
+            status_403_count: n("status_403_count"),
+            status_5xx_count: n("status_5xx_count"),
+            status_529_count: n("status_529_count"),
+            attempt_errors: n("attempt_errors"),
+            input_tokens: n("input_tokens"),
+            output_tokens: n("output_tokens"),
+            cache_read_tokens: n("cache_read_tokens"),
+            cache_creation_tokens: n("cache_creation_tokens"),
+            total_cost: non_neg_num(pick(m, "total_cost")),
+            actual_cost: non_neg_num(pick(m, "actual_cost")),
+            duration_ms_sum: n("duration_ms_sum"),
+            ttft_ms_sum: n("ttft_ms_sum"),
+            ttft_count: n("ttft_count"),
+            created_at: String::new(),
+            updated_at: String::new(),
+            owner_user_id: clean(pick(m, "owner_user_id")),
+            load_source: clean(pick(m, "load_source")),
+            end_detail: None,
+            actor: clean(m.get("actor")),
+            last_reason: clean(pick(m, "last_reason")),
+            last_detail: None,
+        }
+    }
+
+    /// `decodeCredentialLifecycleRow(row)`.
+    fn decode(r: &Row) -> Option<Lifecycle> {
+        let m = super::row_json(r);
+        let id = m.get("lifecycle_id").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() {
+            return None;
+        }
+        let s = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let mut l = Lifecycle::from_map(&m);
+        l.lifecycle_id = id.to_string();
+        l.credential_key = s("credential_key");
+        l.provider = s("provider");
+        l.slot_id = s("slot_id");
+        l.status = clean(m.get("status")).unwrap_or_else(|| "active".into());
+        l.loaded_at = s("loaded_at");
+        l.created_at = clean(m.get("created_at")).unwrap_or_else(|| l.loaded_at.clone());
+        l.updated_at = clean(m.get("updated_at")).unwrap_or_else(|| l.loaded_at.clone());
+        l.end_detail = clean(m.get("end_detail"));
+        l.last_detail = clean(m.get("last_detail"));
+        Some(l)
+    }
+
+    /// `normalizeCredentialLifecycleRecord(record, nowIso)`.
+    pub fn normalize(m: &Map<String, Value>, now_iso: &str) -> Option<Lifecycle> {
+        let mut l = Lifecycle::from_map(m);
+        let provider = normalize_provider(m.get("provider"))?;
+        if l.lifecycle_id.is_empty() || l.credential_key.is_empty() || l.slot_id.is_empty() {
+            return None;
+        }
+        l.provider = provider;
+        l.status = clean(m.get("status"))
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(|| "active".into());
+        l.loaded_at = clean(pick(m, "loaded_at")).unwrap_or_else(|| now_iso.into());
+        l.created_at = clean(pick(m, "created_at")).unwrap_or_else(|| l.loaded_at.clone());
+        l.updated_at = clean(pick(m, "updated_at")).unwrap_or_else(|| now_iso.into());
+        l.end_detail = sanitize_detail(pick(m, "end_detail"));
+        l.last_detail = sanitize_detail(pick(m, "last_detail"));
+        Some(l)
+    }
+}
+
+/// Normalized additive delta (`normalizeCredentialLifecycleDelta`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LifecycleDelta {
+    pub lifecycle_id: String,
+    pub active_ms_delta: i64,
+    pub refresh_count: i64,
+    pub refresh_fail_count: i64,
+    pub last_refreshed_at: Option<String>,
+    pub first_used_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub counters: [i64; 13],
+    pub total_cost: f64,
+    pub actual_cost: f64,
+    pub duration_ms_sum: i64,
+    pub ttft_ms_sum: i64,
+    pub ttft_count: i64,
+    pub updated_at: String,
+}
+
+impl LifecycleDelta {
+    pub fn normalize(m: &Map<String, Value>, now_iso: &str) -> Option<LifecycleDelta> {
+        let id = clean(pick(m, "lifecycle_id"))?;
+        let l = Lifecycle::from_map(m);
+        let mut counters = [0i64; 13];
+        for (i, k) in COUNTERS.iter().enumerate() {
+            counters[i] = l.counter(k);
+        }
+        Some(LifecycleDelta {
+            lifecycle_id: id,
+            active_ms_delta: non_neg_int(pick(m, "active_ms_delta")),
+            refresh_count: l.refresh_count,
+            refresh_fail_count: l.refresh_fail_count,
+            last_refreshed_at: l.last_refreshed_at,
+            first_used_at: l.first_used_at,
+            last_used_at: l.last_used_at,
+            counters,
+            total_cost: l.total_cost,
+            actual_cost: l.actual_cost,
+            duration_ms_sum: l.duration_ms_sum,
+            ttft_ms_sum: l.ttft_ms_sum,
+            ttft_count: l.ttft_count,
+            updated_at: clean(pick(m, "updated_at")).unwrap_or_else(|| now_iso.into()),
+        })
+    }
+
+    /// Merge `d` into `self` (`mergeDeltas` / tracker `addIntoDelta`): sums, earliest first use,
+    /// latest refresh / last use / update.
+    pub fn absorb(&mut self, d: &LifecycleDelta) {
+        self.active_ms_delta += d.active_ms_delta;
+        self.refresh_count += d.refresh_count;
+        self.refresh_fail_count += d.refresh_fail_count;
+        if let Some(x) = &d.last_refreshed_at {
+            if self.last_refreshed_at.as_ref().is_none_or(|p| x > p) {
+                self.last_refreshed_at = Some(x.clone());
+            }
+        }
+        if let Some(x) = &d.first_used_at {
+            if self.first_used_at.as_ref().is_none_or(|p| x < p) {
+                self.first_used_at = Some(x.clone());
+            }
+        }
+        if let Some(x) = &d.last_used_at {
+            if self.last_used_at.as_ref().is_none_or(|p| x > p) {
+                self.last_used_at = Some(x.clone());
+            }
+        }
+        for i in 0..13 {
+            self.counters[i] += d.counters[i];
+        }
+        self.total_cost += d.total_cost;
+        self.actual_cost += d.actual_cost;
+        self.duration_ms_sum += d.duration_ms_sum;
+        self.ttft_ms_sum += d.ttft_ms_sum;
+        self.ttft_count += d.ttft_count;
+        if d.updated_at > self.updated_at {
+            self.updated_at = d.updated_at.clone();
+        }
+    }
+}
+
+/// Normalized event (`normalizeCredentialLifecycleEvent`) / decoded event row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LifecycleEvent {
+    pub event_id: String,
+    pub idempotency_key: Option<String>,
+    pub lifecycle_id: Option<String>,
+    pub credential_key: Option<String>,
+    pub provider: String,
+    pub slot_id: String,
+    pub slot_code: Option<String>,
+    pub email: Option<String>,
+    pub owner_user_id: Option<String>,
+    pub event_type: String,
+    pub reason: Option<String>,
+    pub detail: Option<String>,
+    pub actor: String,
+    pub meta: Value,
+    pub meta_json: Option<String>,
+    pub created_at: String,
+}
+
+fn parse_meta(s: Option<&str>) -> Value {
+    match s
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        Some(v @ (Value::Object(_) | Value::Array(_))) => v,
+        _ => Value::Null,
+    }
+}
+
+impl LifecycleEvent {
+    pub fn normalize(m: &Map<String, Value>, now_iso: &str) -> Option<LifecycleEvent> {
+        let provider = normalize_provider(m.get("provider"))?;
+        let slot_id = clean(pick(m, "slot_id"))?;
+        let event_type = clean(pick(m, "event_type"))?.to_lowercase();
+        let created_at =
+            clean(pick(m, "created_at").or_else(|| m.get("at").filter(|v| !v.is_null())))
+                .unwrap_or_else(|| now_iso.into());
+        let meta_json = match pick(m, "meta_json") {
+            Some(Value::String(s)) if !js_trim(s).is_empty() => Some(js_trim(s).to_string()),
+            _ => match m.get("meta") {
+                Some(v @ (Value::Object(_) | Value::Array(_))) => Some(json_stringify(v)),
+                _ => None,
+            },
+        };
+        Some(LifecycleEvent {
+            event_id: clean(pick(m, "event_id")).unwrap_or_else(crate::log_writer::new_uuid),
+            idempotency_key: clean(pick(m, "idempotency_key")),
+            lifecycle_id: clean(pick(m, "lifecycle_id")),
+            credential_key: clean(pick(m, "credential_key")),
+            provider,
+            slot_id,
+            slot_code: clean(pick(m, "slot_code")),
+            email: clean(m.get("email")),
+            owner_user_id: clean(pick(m, "owner_user_id")),
+            event_type,
+            reason: clean(m.get("reason")),
+            detail: sanitize_detail(m.get("detail")),
+            actor: clean(m.get("actor")).unwrap_or_else(|| "system".into()),
+            meta: parse_meta(meta_json.as_deref()),
+            meta_json,
+            created_at,
+        })
+    }
+
+    fn decode(r: &Row) -> Option<LifecycleEvent> {
+        let m = super::row_json(r);
+        let id = m
+            .get("event_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let s = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let meta_json = clean(m.get("meta_json"));
+        Some(LifecycleEvent {
+            event_id: id,
+            idempotency_key: clean(m.get("idempotency_key")),
+            lifecycle_id: clean(m.get("lifecycle_id")),
+            credential_key: clean(m.get("credential_key")),
+            provider: s("provider"),
+            slot_id: s("slot_id"),
+            slot_code: clean(m.get("slot_code")),
+            email: clean(m.get("email")),
+            owner_user_id: clean(m.get("owner_user_id")),
+            event_type: s("event_type"),
+            reason: clean(m.get("reason")),
+            detail: clean(m.get("detail")),
+            actor: clean(m.get("actor")).unwrap_or_else(|| "system".into()),
+            meta: parse_meta(meta_json.as_deref()),
+            meta_json,
+            created_at: s("created_at"),
+        })
+    }
+}
+
+/// `mergeDeltas(deltas)`: one delta per lifecycle, first-seen order.
+pub fn merge_deltas(deltas: &[LifecycleDelta]) -> Vec<LifecycleDelta> {
+    let mut out: Vec<LifecycleDelta> = Vec::new();
+    for d in deltas {
+        match out.iter_mut().find(|x| x.lifecycle_id == d.lifecycle_id) {
+            Some(prev) => prev.absorb(d),
+            None => out.push(d.clone()),
+        }
+    }
+    out
+}
+
+/// `dedupeNormalizedEvents`: drop repeated event ids / idempotency keys.
+pub fn dedupe_events(events: &[LifecycleEvent]) -> Vec<LifecycleEvent> {
+    let mut ids = std::collections::HashSet::new();
+    let mut keys = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in events {
+        if ids.contains(&e.event_id) {
+            continue;
+        }
+        if let Some(k) = &e.idempotency_key {
+            if keys.contains(k) {
+                continue;
+            }
+        }
+        ids.insert(e.event_id.clone());
+        if let Some(k) = &e.idempotency_key {
+            keys.insert(k.clone());
+        }
+        out.push(e.clone());
+    }
+    out
+}
+
+fn escape_like(q: &str) -> String {
+    q.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn clamp_limit(v: Option<&Value>, fallback: i64, max: i64) -> i64 {
+    let n = v.map(to_number).unwrap_or(f64::NAN);
+    if !n.is_finite() || n < 1.0 {
+        fallback
+    } else {
+        (n.floor() as i64).min(max)
+    }
+}
+
+fn clamp_offset(v: Option<&Value>) -> i64 {
+    let n = v.map(to_number).unwrap_or(f64::NAN);
+    if !n.is_finite() || n < 0.0 {
+        0
+    } else {
+        n.floor() as i64
+    }
+}
+
+/// Positional parameters of a dynamic WHERE.
+#[derive(Default)]
+struct Ph {
+    params: Vec<Box<dyn ToSql + Sync + Send>>,
+}
+
+impl Ph {
+    fn add<T: ToSql + Sync + Send + 'static>(&mut self, v: T) -> String {
+        self.params.push(Box::new(v));
+        format!("${}", self.params.len())
+    }
+    fn refs(&self) -> Vec<&(dyn ToSql + Sync)> {
+        self.params
+            .iter()
+            .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+            .collect()
+    }
+}
+
+fn slot_ids_or(f: &Map<String, Value>, ph: &mut Ph) -> String {
+    let Some(Value::Array(a)) = f.get("qSlotIds") else {
+        return String::new();
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for v in a {
+        if let Some(s) = clean(Some(v)) {
+            if !ids.contains(&s) {
+                ids.push(s);
+            }
+        }
+    }
+    ids.truncate(500);
+    if ids.is_empty() {
+        return String::new();
+    }
+    format!(" OR slot_id = ANY({}::text[])", ph.add(ids))
+}
+
+/// `buildLifecycleWhere(filters, { dialect: 'postgres', ignoreStatus })`.
+fn lifecycle_where(f: &Map<String, Value>, ignore_status: bool) -> (String, Ph) {
+    let mut ph = Ph::default();
+    let mut w: Vec<String> = Vec::new();
+    if let Some(p) = normalize_provider(f.get("provider")) {
+        w.push(format!("provider = {}", ph.add(p)));
+    }
+    if let Some(s) = clean(pick_filter(f, "slot_id")) {
+        w.push(format!("slot_id = {}", ph.add(s)));
+    }
+    if let Some(s) = clean(pick_filter(f, "credential_key")) {
+        w.push(format!("credential_key = {}", ph.add(s)));
+    }
+    if !ignore_status {
+        let st = normalize_status_filter(f.get("status"));
+        if st.len() == 1 {
+            w.push(format!("status = {}", ph.add(st[0].clone())));
+        } else if st.len() > 1 {
+            w.push(format!("status = ANY({}::text[])", ph.add(st)));
+        }
+    }
+    if let Some(s) = clean(pick_filter(f, "owner_user_id")) {
+        w.push(format!("owner_user_id = {}", ph.add(s)));
+    }
+    if let Some(s) = clean(pick_filter(f, "end_reason")) {
+        w.push(format!(
+            "LOWER(COALESCE(end_reason, '')) = {}",
+            ph.add(s.to_lowercase())
+        ));
+    }
+    if let Some(q) = clean(f.get("q")) {
+        let r = ph.add(format!("%{}%", escape_like(&q)));
+        let extra = slot_ids_or(f, &mut ph);
+        w.push(format!(
+            "(COALESCE(email, '') ILIKE {r} ESCAPE '\\' OR COALESCE(slot_code, '') ILIKE {r} ESCAPE '\\' OR \
+             COALESCE(slot_id, '') ILIKE {r} ESCAPE '\\' OR COALESCE(credential_key, '') ILIKE {r} ESCAPE '\\' OR \
+             COALESCE(end_reason, '') ILIKE {r} ESCAPE '\\'{extra})"
+        ));
+    }
+    let tf = clean(pick_filter(f, "time_field")).map(|s| s.to_lowercase());
+    let since = clean(f.get("since"));
+    let until = clean(f.get("until"));
+    if tf.as_deref() == Some("active") {
+        if let Some(s) = since {
+            w.push(format!("(ended_at IS NULL OR ended_at >= {})", ph.add(s)));
+        }
+        if let Some(u) = until {
+            w.push(format!("loaded_at <= {}", ph.add(u)));
+        }
+    } else {
+        let col = if tf.as_deref() == Some("ended_at") {
+            "ended_at"
+        } else {
+            "loaded_at"
+        };
+        if let Some(s) = since {
+            w.push(format!("{col} >= {}", ph.add(s)));
+        }
+        if let Some(u) = until {
+            w.push(format!("{col} <= {}", ph.add(u)));
+        }
+    }
+    let sql = if w.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", w.join(" AND "))
+    };
+    (sql, ph)
+}
+
+/// `buildEventsWhere(filters, { dialect: 'postgres', ignoreEventType })`.
+fn events_where(f: &Map<String, Value>, ignore_type: bool) -> (String, Ph) {
+    let mut ph = Ph::default();
+    let mut w: Vec<String> = Vec::new();
+    if let Some(p) = normalize_provider(f.get("provider")) {
+        w.push(format!("provider = {}", ph.add(p)));
+    }
+    for k in ["slot_id", "lifecycle_id", "credential_key", "owner_user_id"] {
+        if let Some(s) = clean(pick_filter(f, k)) {
+            w.push(format!("{k} = {}", ph.add(s)));
+        }
+    }
+    if !ignore_type {
+        let t = normalize_event_type_filter(pick_filter(f, "event_type"));
+        if t.len() == 1 {
+            w.push(format!("event_type = {}", ph.add(t[0].clone())));
+        } else if t.len() > 1 {
+            w.push(format!("event_type = ANY({}::text[])", ph.add(t)));
+        }
+    }
+    if let Some(q) = clean(f.get("q")) {
+        let r = ph.add(format!("%{}%", escape_like(&q)));
+        let extra = slot_ids_or(f, &mut ph);
+        w.push(format!(
+            "(COALESCE(email, '') ILIKE {r} ESCAPE '\\' OR COALESCE(slot_code, '') ILIKE {r} ESCAPE '\\' OR \
+             COALESCE(slot_id, '') ILIKE {r} ESCAPE '\\' OR COALESCE(credential_key, '') ILIKE {r} ESCAPE '\\' OR \
+             COALESCE(reason, '') ILIKE {r} ESCAPE '\\' OR COALESCE(detail, '') ILIKE {r} ESCAPE '\\' OR \
+             COALESCE(actor, '') ILIKE {r} ESCAPE '\\'{extra})"
+        ));
+    }
+    if let Some(s) = clean(f.get("since")) {
+        w.push(format!("created_at >= {}", ph.add(s)));
+    }
+    if let Some(u) = clean(f.get("until")) {
+        w.push(format!("created_at <= {}", ph.add(u)));
+    }
+    let sql = if w.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", w.join(" AND "))
+    };
+    (sql, ph)
+}
+
+/// `resolveLifecycleOrderBy(sort)`.
+fn order_by(sort: Option<&Value>) -> &'static str {
+    let s = sort
+        .map(|v| js_trim(&to_js_string(v)).to_lowercase())
+        .unwrap_or_default();
+    match s.as_str() {
+        "ended_at_desc" => {
+            "ORDER BY CASE WHEN ended_at IS NULL THEN 1 ELSE 0 END ASC, ended_at DESC, loaded_at DESC, created_at DESC"
+        }
+        "total_cost_desc" => "ORDER BY total_cost DESC, loaded_at DESC, created_at DESC",
+        "requests_desc" => "ORDER BY requests DESC, loaded_at DESC, created_at DESC",
+        _ => "ORDER BY loaded_at DESC, created_at DESC",
+    }
+}
+
+fn empty_provider_bucket() -> Value {
+    serde_json::json!({"total": 0, "active": 0, "dead": 0, "unloaded": 0, "swapped": 0, "disabled": 0, "deleted": 0, "migrated": 0})
+}
+
+/// `createEmptyLifecycleSummary()`.
+pub fn empty_summary() -> Value {
+    serde_json::json!({
+        "total_imported": 0,
+        "distinct_accounts": 0,
+        "by_status": {"active": 0, "swapped": 0, "unloaded": 0, "revoked": 0, "banned": 0, "disabled": 0, "deleted": 0, "migrated": 0},
+        "dead_total": 0,
+        "by_provider": {"anthropic": empty_provider_bucket(), "openai": empty_provider_bucket(), "gemini": empty_provider_bucket()},
+        "totals": {"requests": 0, "success_requests": 0, "error_requests": 0, "input_tokens": 0, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "total_tokens": 0, "total_cost": 0, "actual_cost": 0,
+                   "active_ms": 0},
+    })
+}
+
+fn add_int(m: &mut Value, path: &[&str], n: i64) {
+    let mut cur = m;
+    for p in &path[..path.len() - 1] {
+        cur = &mut cur[*p];
+    }
+    let last = path[path.len() - 1];
+    let v = cur.get(last).and_then(Value::as_i64).unwrap_or(0) + n;
+    cur[last] = Value::from(v);
+}
+
+fn add_num(m: &mut Value, key: &str, n: f64) {
+    let v = m["totals"].get(key).and_then(Value::as_f64).unwrap_or(0.0) + n;
+    m["totals"][key] = crate::jscompat_local::number_value(v);
+}
+
+const SUMMARY_COLS: &str = "provider, status, COUNT(*) AS cnt, COALESCE(SUM(requests), 0)::float8 AS requests, \
+     COALESCE(SUM(success_requests), 0)::float8 AS success_requests, COALESCE(SUM(error_requests), 0)::float8 AS error_requests, \
+     COALESCE(SUM(input_tokens), 0)::float8 AS input_tokens, COALESCE(SUM(output_tokens), 0)::float8 AS output_tokens, \
+     COALESCE(SUM(cache_read_tokens), 0)::float8 AS cache_read_tokens, \
+     COALESCE(SUM(cache_creation_tokens), 0)::float8 AS cache_creation_tokens, \
+     COALESCE(SUM(total_cost), 0) AS total_cost, COALESCE(SUM(actual_cost), 0) AS actual_cost, \
+     COALESCE(SUM(active_ms), 0)::float8 AS active_ms";
+
+const AGGREGATE_COLS: &str = "COUNT(*) AS lifecycles_count, MIN(loaded_at) AS first_loaded_at, \
+     MAX(loaded_at) AS last_loaded_at, MIN(first_used_at) AS first_used_at, MAX(last_used_at) AS last_used_at, \
+     COALESCE(SUM(active_ms), 0)::float8 AS active_ms, COALESCE(SUM(refresh_count), 0)::float8 AS refresh_count, \
+     COALESCE(SUM(refresh_fail_count), 0)::float8 AS refresh_fail_count, COALESCE(SUM(requests), 0)::float8 AS requests, \
+     COALESCE(SUM(success_requests), 0)::float8 AS success_requests, COALESCE(SUM(error_requests), 0)::float8 AS error_requests, \
+     COALESCE(SUM(status_429_count), 0)::float8 AS status_429_count, COALESCE(SUM(status_401_count), 0)::float8 AS status_401_count, \
+     COALESCE(SUM(status_403_count), 0)::float8 AS status_403_count, COALESCE(SUM(status_5xx_count), 0)::float8 AS status_5xx_count, \
+     COALESCE(SUM(status_529_count), 0)::float8 AS status_529_count, COALESCE(SUM(attempt_errors), 0)::float8 AS attempt_errors, \
+     COALESCE(SUM(input_tokens), 0)::float8 AS input_tokens, COALESCE(SUM(output_tokens), 0)::float8 AS output_tokens, \
+     COALESCE(SUM(cache_read_tokens), 0)::float8 AS cache_read_tokens, \
+     COALESCE(SUM(cache_creation_tokens), 0)::float8 AS cache_creation_tokens, COALESCE(SUM(total_cost), 0) AS total_cost, \
+     COALESCE(SUM(actual_cost), 0) AS actual_cost, COALESCE(SUM(duration_ms_sum), 0)::float8 AS duration_ms_sum, \
+     COALESCE(SUM(ttft_ms_sum), 0)::float8 AS ttft_ms_sum, COALESCE(SUM(ttft_count), 0)::float8 AS ttft_count";
+
+const TABLES: &[&str] = &["credential_lifecycles"];
+
+pub struct CredentialLifecyclesRepo {
+    store: Store,
+}
+
+impl CredentialLifecyclesRepo {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    async fn lifecycles(&self, sql: &str, p: &[&(dyn ToSql + Sync)]) -> Result<Vec<Lifecycle>> {
+        let c = self.store.db().heavy().await?;
+        Ok(c.query(sql, p)
+            .await?
+            .iter()
+            .filter_map(Lifecycle::decode)
+            .collect())
+    }
+
+    pub async fn get(&self, lifecycle_id: &str) -> Result<Option<Lifecycle>> {
+        Ok(self
+            .lifecycles(
+                &format!("SELECT {SELECT_COLS} FROM credential_lifecycles WHERE lifecycle_id = $1"),
+                &[&lifecycle_id],
+            )
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// `getActiveBySlot(slotId)`.
+    pub async fn get_active_by_slot(&self, slot_id: &str) -> Result<Option<Lifecycle>> {
+        Ok(self
+            .lifecycles(
+                &format!(
+                    "SELECT {SELECT_COLS} FROM credential_lifecycles WHERE slot_id = $1 AND status = 'active' \
+                     ORDER BY loaded_at DESC, created_at DESC LIMIT 1"
+                ),
+                &[&slot_id],
+            )
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// `listActiveCredentialLifecyclesPgAsync({ provider })`.
+    pub async fn list_active(&self, provider: Option<&str>) -> Result<Vec<Lifecycle>> {
+        match normalize_provider(provider.map(|p| Value::String(p.into())).as_ref()) {
+            Some(p) => {
+                self.lifecycles(
+                    &format!(
+                        "SELECT {SELECT_COLS} FROM credential_lifecycles WHERE status = 'active' AND provider = $1 \
+                         ORDER BY loaded_at DESC, created_at DESC"
+                    ),
+                    &[&p],
+                )
+                .await
+            }
+            None => {
+                self.lifecycles(
+                    &format!(
+                        "SELECT {SELECT_COLS} FROM credential_lifecycles WHERE status = 'active' ORDER BY loaded_at DESC, created_at DESC"
+                    ),
+                    &[],
+                )
+                .await
+            }
+        }
+    }
+
+    /// `listActiveCredentialLifecyclesBySlotsPgAsync(slotIds)`: latest active lifecycle per slot.
+    pub async fn list_active_by_slots(
+        &self,
+        slot_ids: &[String],
+    ) -> Result<BTreeMap<String, Lifecycle>> {
+        let mut ids: Vec<String> = Vec::new();
+        for s in slot_ids {
+            if let Some(c) = clean(Some(&Value::String(s.clone()))) {
+                if !ids.contains(&c) {
+                    ids.push(c);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for l in self
+            .lifecycles(
+                &format!(
+                    "SELECT DISTINCT ON (slot_id) {SELECT_COLS} FROM credential_lifecycles WHERE slot_id = ANY($1::text[]) \
+                     AND status = 'active' ORDER BY slot_id ASC, loaded_at DESC, created_at DESC"
+                ),
+                &[&ids],
+            )
+            .await?
+        {
+            out.entry(l.slot_id.clone()).or_insert(l);
+        }
+        Ok(out)
+    }
+
+    /// `listSlotCredentialLifecyclesPgAsync(slotId, { includeActive, limit, offset })`.
+    pub async fn list_by_slot(
+        &self,
+        slot_id: &str,
+        include_active: bool,
+        limit: Option<f64>,
+        offset: Option<f64>,
+    ) -> Result<Vec<Lifecycle>> {
+        if slot_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = clamp_limit(limit.map(Value::from).as_ref(), 50, 500);
+        let off = clamp_offset(offset.map(Value::from).as_ref());
+        let filter = if include_active {
+            ""
+        } else {
+            " AND status <> 'active'"
+        };
+        self.lifecycles(
+            &format!(
+                "SELECT {SELECT_COLS} FROM credential_lifecycles WHERE slot_id = $1{filter} \
+                 ORDER BY loaded_at DESC, created_at DESC LIMIT $2 OFFSET $3"
+            ),
+            &[&slot_id, &lim, &off],
+        )
+        .await
+    }
+
+    /// `aggregateCredentialKeyPgAsync(credentialKey)`.
+    pub async fn aggregate_by_credential_key(&self, key: &str) -> Result<Option<Value>> {
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let c = self.store.db().heavy().await?;
+        let row = c
+            .query_one(
+                &format!(
+                    "SELECT {AGGREGATE_COLS} FROM credential_lifecycles WHERE credential_key = $1"
+                ),
+                &[&key],
+            )
+            .await?;
+        let m = super::row_json(&row);
+        if non_neg_int(m.get("lifecycles_count")) == 0 {
+            return Ok(None);
+        }
+        let n = |k: &str| non_neg_int(m.get(k));
+        let (it, ot, cr, cc) = (
+            n("input_tokens"),
+            n("output_tokens"),
+            n("cache_read_tokens"),
+            n("cache_creation_tokens"),
+        );
+        let (req, dur, ttft, ttftc) = (
+            n("requests"),
+            n("duration_ms_sum"),
+            n("ttft_ms_sum"),
+            n("ttft_count"),
+        );
+        let mut o = Map::new();
+        o.insert("credential_key".into(), Value::String(key.into()));
+        o.insert(
+            "lifecycles_count".into(),
+            Value::from(n("lifecycles_count")),
+        );
+        for k in [
+            "first_loaded_at",
+            "last_loaded_at",
+            "first_used_at",
+            "last_used_at",
+        ] {
+            o.insert(
+                k.into(),
+                clean(m.get(k)).map(Value::String).unwrap_or(Value::Null),
+            );
+        }
+        for k in ["active_ms", "refresh_count", "refresh_fail_count"] {
+            o.insert(k.into(), Value::from(n(k)));
+        }
+        o.insert("requests".into(), Value::from(req));
+        for k in &COUNTERS[1..9] {
+            o.insert((*k).into(), Value::from(n(k)));
+        }
+        o.insert("input_tokens".into(), Value::from(it));
+        o.insert("output_tokens".into(), Value::from(ot));
+        o.insert("cache_read_tokens".into(), Value::from(cr));
+        o.insert("cache_creation_tokens".into(), Value::from(cc));
+        o.insert("total_tokens".into(), Value::from(it + ot + cr + cc));
+        for k in ["total_cost", "actual_cost"] {
+            o.insert(
+                k.into(),
+                crate::jscompat_local::number_value(non_neg_num(m.get(k))),
+            );
+        }
+        o.insert("duration_ms_sum".into(), Value::from(dur));
+        o.insert("ttft_ms_sum".into(), Value::from(ttft));
+        o.insert("ttft_count".into(), Value::from(ttftc));
+        let avg = |a: i64, b: i64| {
+            if b > 0 {
+                math_round(a as f64 / b as f64) as i64
+            } else {
+                0
+            }
+        };
+        o.insert("avg_duration_ms".into(), Value::from(avg(dur, req)));
+        o.insert("avg_ttft_ms".into(), Value::from(avg(ttft, ttftc)));
+        Ok(Some(Value::Object(o)))
+    }
+
+    /// `listCredentialLifecyclesPgAsync(filters)` → `{ items, total }`.
+    pub async fn list(&self, f: &Map<String, Value>) -> Result<(Vec<Lifecycle>, i64)> {
+        let (where_sql, mut ph) = lifecycle_where(f, false);
+        let c = self.store.db().heavy().await?;
+        let total: i64 = c
+            .query_one(
+                &format!("SELECT COUNT(*) AS c FROM credential_lifecycles{where_sql}"),
+                &ph.refs(),
+            )
+            .await?
+            .get(0);
+        let lim = ph.add(clamp_limit(f.get("limit"), 100, 500));
+        let off = ph.add(clamp_offset(f.get("offset")));
+        let items = c
+            .query(
+                &format!(
+                    "SELECT {SELECT_COLS} FROM credential_lifecycles{where_sql} {} LIMIT {lim} OFFSET {off}",
+                    order_by(f.get("sort"))
+                ),
+                &ph.refs(),
+            )
+            .await?
+            .iter()
+            .filter_map(Lifecycle::decode)
+            .collect();
+        Ok((items, total))
+    }
+
+    /// `summarizeCredentialLifecyclesPgAsync(filters)` (`reduceSummaryRows`).
+    pub async fn summarize(&self, f: &Map<String, Value>) -> Result<Value> {
+        let (where_sql, ph) = lifecycle_where(f, true);
+        let c = self.store.db().heavy().await?;
+        let groups = c
+            .query(
+                &format!("SELECT {SUMMARY_COLS} FROM credential_lifecycles{where_sql} GROUP BY provider, status"),
+                &ph.refs(),
+            )
+            .await?;
+        let distinct: i64 = c
+            .query_one(
+                &format!("SELECT COUNT(DISTINCT credential_key) AS distinct_accounts FROM credential_lifecycles{where_sql}"),
+                &ph.refs(),
+            )
+            .await?
+            .get(0);
+        let mut s = empty_summary();
+        s["distinct_accounts"] = Value::from(distinct.max(0));
+        for r in &groups {
+            let m = super::row_json(r);
+            let cnt = non_neg_int(m.get("cnt"));
+            let st = clean(m.get("status"))
+                .map(|s| s.to_lowercase())
+                .unwrap_or_else(|| "active".into());
+            let prov = normalize_provider(m.get("provider")).unwrap_or_else(|| "anthropic".into());
+            add_int(&mut s, &["total_imported"], cnt);
+            add_int(&mut s, &["by_status", &st], cnt);
+            let dead = st == "revoked" || st == "banned";
+            if dead {
+                add_int(&mut s, &["dead_total"], cnt);
+            }
+            if s["by_provider"].get(&prov).is_none() {
+                s["by_provider"][&prov] = empty_provider_bucket();
+            }
+            add_int(&mut s, &["by_provider", &prov, "total"], cnt);
+            if dead {
+                add_int(&mut s, &["by_provider", &prov, "dead"], cnt);
+            } else if s["by_provider"][&prov].get(&st).is_some() {
+                add_int(&mut s, &["by_provider", &prov, &st], cnt);
+            }
+            let n = |k: &str| non_neg_int(m.get(k));
+            let (it, ot, cr, cc) = (
+                n("input_tokens"),
+                n("output_tokens"),
+                n("cache_read_tokens"),
+                n("cache_creation_tokens"),
+            );
+            for k in ["requests", "success_requests", "error_requests"] {
+                add_int(&mut s, &["totals", k], n(k));
+            }
+            add_int(&mut s, &["totals", "input_tokens"], it);
+            add_int(&mut s, &["totals", "output_tokens"], ot);
+            add_int(&mut s, &["totals", "cache_read_tokens"], cr);
+            add_int(&mut s, &["totals", "cache_creation_tokens"], cc);
+            add_int(&mut s, &["totals", "total_tokens"], it + ot + cr + cc);
+            add_num(&mut s, "total_cost", non_neg_num(m.get("total_cost")));
+            add_num(&mut s, "actual_cost", non_neg_num(m.get("actual_cost")));
+            add_int(&mut s, &["totals", "active_ms"], n("active_ms"));
+        }
+        Ok(s)
+    }
+
+    /// `queryCredentialLifecycleEventsPgAsync(filters)` → `(items, total, by_event_type)`.
+    pub async fn query_events(
+        &self,
+        f: &Map<String, Value>,
+    ) -> Result<(Vec<LifecycleEvent>, i64, Map<String, Value>)> {
+        let (where_sql, mut ph) = events_where(f, false);
+        let (type_where, type_ph) = events_where(f, true);
+        let c = self.store.db().heavy().await?;
+        let total: i64 = c
+            .query_one(
+                &format!("SELECT COUNT(*) AS c FROM credential_lifecycle_events{where_sql}"),
+                &ph.refs(),
+            )
+            .await?
+            .get(0);
+        let lim = ph.add(clamp_limit(f.get("limit"), 50, 500));
+        let off = ph.add(clamp_offset(f.get("offset")));
+        let items = c
+            .query(
+                &format!(
+                    "SELECT {EVENT_SELECT_COLS} FROM credential_lifecycle_events{where_sql} \
+                     ORDER BY created_at DESC, event_id DESC LIMIT {lim} OFFSET {off}"
+                ),
+                &ph.refs(),
+            )
+            .await?
+            .iter()
+            .filter_map(LifecycleEvent::decode)
+            .collect();
+        let mut by_type = Map::new();
+        for r in c
+            .query(
+                &format!("SELECT event_type, COUNT(*) AS cnt FROM credential_lifecycle_events{type_where} GROUP BY event_type"),
+                &type_ph.refs(),
+            )
+            .await?
+        {
+            if let Some(t) = clean(Some(&Value::String(r.get(0)))).map(|s| s.to_lowercase()) {
+                by_type.insert(t, Value::from(r.get::<_, i64>(1).max(0)));
+            }
+        }
+        Ok((items, total, by_type))
+    }
+
+    async fn upsert_structural_on(
+        c: &impl tokio_postgres::GenericClient,
+        recs: &[Lifecycle],
+    ) -> Result<usize> {
+        let mut by_id: Vec<&Lifecycle> = Vec::new();
+        for r in recs {
+            match by_id.iter_mut().find(|x| x.lifecycle_id == r.lifecycle_id) {
+                Some(slot) => *slot = r,
+                None => by_id.push(r),
+            }
+        }
+        if by_id.is_empty() {
+            return Ok(0);
+        }
+        let t = |f: &dyn Fn(&Lifecycle) -> Option<String>| {
+            by_id.iter().map(|l| f(l)).collect::<Vec<_>>()
+        };
+        let i = |f: &dyn Fn(&Lifecycle) -> i64| by_id.iter().map(|l| f(l)).collect::<Vec<_>>();
+        let d = |f: &dyn Fn(&Lifecycle) -> f64| by_id.iter().map(|l| f(l)).collect::<Vec<_>>();
+        let cols_t1 = [
+            t(&|l| Some(l.lifecycle_id.clone())),
+            t(&|l| Some(l.credential_key.clone())),
+            t(&|l| Some(l.provider.clone())),
+            t(&|l| Some(l.auth_method.clone())),
+            t(&|l| Some(l.slot_id.clone())),
+            t(&|l| l.slot_code.clone()),
+            t(&|l| l.external_account_id.clone()),
+            t(&|l| l.email.clone()),
+            t(&|l| Some(l.status.clone())),
+            t(&|l| Some(l.loaded_at.clone())),
+            t(&|l| l.first_used_at.clone()),
+            t(&|l| l.last_used_at.clone()),
+            t(&|l| l.ended_at.clone()),
+            t(&|l| l.end_reason.clone()),
+            t(&|l| l.active_since.clone()),
+        ];
+        let active_ms = i(&|l| l.active_ms);
+        let last_state = t(&|l| l.last_state.clone());
+        let rc = i(&|l| l.refresh_count);
+        let rfc = i(&|l| l.refresh_fail_count);
+        let lra = t(&|l| l.last_refreshed_at.clone());
+        let counters: Vec<Vec<i64>> = COUNTERS.iter().map(|k| i(&|l| l.counter(k))).collect();
+        let tc = d(&|l| l.total_cost);
+        let ac = d(&|l| l.actual_cost);
+        let dur = i(&|l| l.duration_ms_sum);
+        let tt = i(&|l| l.ttft_ms_sum);
+        let ttc = i(&|l| l.ttft_count);
+        let tail = [
+            t(&|l| Some(l.created_at.clone())),
+            t(&|l| Some(l.updated_at.clone())),
+            t(&|l| l.owner_user_id.clone()),
+            t(&|l| l.load_source.clone()),
+            t(&|l| l.end_detail.clone()),
+            t(&|l| l.actor.clone()),
+            t(&|l| l.last_reason.clone()),
+            t(&|l| l.last_detail.clone()),
+        ];
+        let mut p: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(46);
+        for c in &cols_t1 {
+            p.push(c);
+        }
+        p.push(&active_ms);
+        p.push(&last_state);
+        p.push(&rc);
+        p.push(&rfc);
+        p.push(&lra);
+        for c in &counters {
+            p.push(c);
+        }
+        p.push(&tc);
+        p.push(&ac);
+        p.push(&dur);
+        p.push(&tt);
+        p.push(&ttc);
+        for c in &tail {
+            p.push(c);
+        }
+        c.execute(UPSERT_STRUCTURAL_SQL, &p).await?;
+        Ok(by_id.len())
+    }
+
+    async fn apply_deltas_on(
+        c: &impl tokio_postgres::GenericClient,
+        deltas: &[LifecycleDelta],
+    ) -> Result<usize> {
+        let merged = merge_deltas(deltas);
+        if merged.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = merged.iter().map(|d| d.lifecycle_id.clone()).collect();
+        let am: Vec<i64> = merged.iter().map(|d| d.active_ms_delta).collect();
+        let rc: Vec<i64> = merged.iter().map(|d| d.refresh_count).collect();
+        let rfc: Vec<i64> = merged.iter().map(|d| d.refresh_fail_count).collect();
+        let lr: Vec<Option<String>> = merged.iter().map(|d| d.last_refreshed_at.clone()).collect();
+        let fu: Vec<Option<String>> = merged.iter().map(|d| d.first_used_at.clone()).collect();
+        let lu: Vec<Option<String>> = merged.iter().map(|d| d.last_used_at.clone()).collect();
+        let counters: Vec<Vec<i64>> = (0..13)
+            .map(|j| merged.iter().map(|d| d.counters[j]).collect())
+            .collect();
+        let tc: Vec<f64> = merged.iter().map(|d| d.total_cost).collect();
+        let ac: Vec<f64> = merged.iter().map(|d| d.actual_cost).collect();
+        let dur: Vec<i64> = merged.iter().map(|d| d.duration_ms_sum).collect();
+        let tt: Vec<i64> = merged.iter().map(|d| d.ttft_ms_sum).collect();
+        let ttc: Vec<i64> = merged.iter().map(|d| d.ttft_count).collect();
+        let up: Vec<String> = merged.iter().map(|d| d.updated_at.clone()).collect();
+        let mut p: Vec<&(dyn ToSql + Sync)> = vec![&ids, &am, &rc, &rfc, &lr, &fu, &lu];
+        for c in &counters {
+            p.push(c);
+        }
+        p.extend([&tc as &(dyn ToSql + Sync), &ac, &dur, &tt, &ttc, &up]);
+        c.execute(APPLY_DELTAS_SQL, &p).await?;
+        Ok(merged.len())
+    }
+
+    async fn insert_events_on(
+        c: &impl tokio_postgres::GenericClient,
+        events: &[LifecycleEvent],
+    ) -> Result<u64> {
+        let list = dedupe_events(events);
+        if list.is_empty() {
+            return Ok(0);
+        }
+        let col =
+            |f: &dyn Fn(&LifecycleEvent) -> Option<String>| list.iter().map(f).collect::<Vec<_>>();
+        let cols = [
+            col(&|e| Some(e.event_id.clone())),
+            col(&|e| e.idempotency_key.clone()),
+            col(&|e| e.lifecycle_id.clone()),
+            col(&|e| e.credential_key.clone()),
+            col(&|e| Some(e.provider.clone())),
+            col(&|e| Some(e.slot_id.clone())),
+            col(&|e| e.slot_code.clone()),
+            col(&|e| e.email.clone()),
+            col(&|e| e.owner_user_id.clone()),
+            col(&|e| Some(e.event_type.clone())),
+            col(&|e| e.reason.clone()),
+            col(&|e| e.detail.clone()),
+            col(&|e| Some(e.actor.clone())),
+            col(&|e| e.meta_json.clone()),
+            col(&|e| Some(e.created_at.clone())),
+        ];
+        let p: Vec<&(dyn ToSql + Sync)> = cols.iter().map(|c| c as &(dyn ToSql + Sync)).collect();
+        Ok(c.execute(INSERT_EVENTS_SQL, &p).await?)
+    }
+
+    /// `upsertCredentialLifecyclesBatchPgAsync(records)` (structural columns only).
+    pub async fn upsert_structural_batch(
+        &self,
+        recs: &[Map<String, Value>],
+    ) -> Result<Committed<usize>> {
+        let now = self.store.now_iso();
+        let list: Vec<Lifecycle> = recs
+            .iter()
+            .filter_map(|r| Lifecycle::normalize(r, &now))
+            .collect();
+        let c = self.store.db().write().await?;
+        let n = Self::upsert_structural_on(&**c, &list).await?;
+        Ok(committed_if(n, n > 0, TABLES))
+    }
+
+    /// `applyCredentialLifecycleDeltasPgAsync(deltas)` (merged per lifecycle, additive).
+    pub async fn apply_deltas(&self, deltas: &[Map<String, Value>]) -> Result<usize> {
+        let now = self.store.now_iso();
+        let list: Vec<LifecycleDelta> = deltas
+            .iter()
+            .filter_map(|d| LifecycleDelta::normalize(d, &now))
+            .collect();
+        let c = self.store.db().write().await?;
+        Self::apply_deltas_on(&**c, &list).await
+    }
+
+    /// `insertCredentialLifecycleEventsBatchPgAsync(events)`: rows actually inserted.
+    pub async fn insert_events_batch(&self, events: &[Map<String, Value>]) -> Result<u64> {
+        let now = self.store.now_iso();
+        let list: Vec<LifecycleEvent> = events
+            .iter()
+            .filter_map(|e| LifecycleEvent::normalize(e, &now))
+            .collect();
+        let c = self.store.db().write().await?;
+        Self::insert_events_on(&**c, &list).await
+    }
+
+    /// One tracker flush (structural, deltas, events) in a single transaction.
+    pub async fn flush_batch(
+        &self,
+        structural: &[Lifecycle],
+        deltas: &[LifecycleDelta],
+        events: &[LifecycleEvent],
+    ) -> Result<Committed<(usize, usize, u64)>> {
+        let mut conn = self.store.db().write().await?;
+        let tx = conn.transaction().await?;
+        let s = Self::upsert_structural_on(&*tx, structural).await?;
+        let d = Self::apply_deltas_on(&*tx, deltas).await?;
+        let e = Self::insert_events_on(&*tx, events).await?;
+        tx.commit().await?;
+        Ok(committed_if((s, d, e), s > 0, TABLES))
+    }
+
+    /// `backfillMissingOwnerUserIdsPgAsync()` → `(vms_updated, gemini_updated)`; each half is best
+    /// effort like Node's `try {} catch {}`.
+    pub async fn backfill_missing_owner_user_ids(&self) -> Result<(u64, u64)> {
+        let c = self.store.db().write().await?;
+        let vms = c
+            .execute(
+                "UPDATE credential_lifecycles AS c SET owner_user_id = v.owner_user_id FROM vms AS v \
+                 WHERE (c.owner_user_id IS NULL OR c.owner_user_id = '') AND v.id = c.slot_id \
+                 AND v.owner_user_id IS NOT NULL AND v.owner_user_id <> ''",
+                &[],
+            )
+            .await
+            .unwrap_or(0);
+        let gem = c
+            .execute(
+                "UPDATE credential_lifecycles AS c SET owner_user_id = g.owner_user_id FROM gemini_environment_owners AS g \
+                 WHERE (c.owner_user_id IS NULL OR c.owner_user_id = '') AND c.provider = 'gemini' \
+                 AND ('gemini:' || g.env_id = c.slot_id OR g.env_id = c.slot_id) \
+                 AND g.owner_user_id IS NOT NULL AND g.owner_user_id <> ''",
+                &[],
+            )
+            .await
+            .unwrap_or(0);
+        Ok((vms, gem))
+    }
+
+    /// `retargetSlotId(from, to, { slotCode, nowIso })`.
+    pub async fn retarget_slot_id(
+        &self,
+        from: &str,
+        to: &str,
+        slot_code: Option<&str>,
+        now_iso: Option<&str>,
+    ) -> Result<u64> {
+        if from.is_empty() || to.is_empty() || from == to {
+            return Ok(0);
+        }
+        let now = now_iso
+            .map(str::to_string)
+            .unwrap_or_else(|| self.store.now_iso());
+        let c = self.store.db().write().await?;
+        Ok(match slot_code.filter(|s| !s.is_empty()) {
+            Some(code) => {
+                let code = clean(Some(&Value::String(code.into())));
+                c.execute(
+                    "UPDATE credential_lifecycles SET slot_id = $1, slot_code = $2, updated_at = $3 WHERE slot_id = $4",
+                    &[&to, &code, &now, &from],
+                )
+                .await?
+            }
+            None => {
+                c.execute(
+                    "UPDATE credential_lifecycles SET slot_id = $1, updated_at = $2 WHERE slot_id = $3",
+                    &[&to, &now, &from],
+                )
+                .await?
+            }
+        })
+    }
+}

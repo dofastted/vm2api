@@ -23,6 +23,13 @@ members = [
     "crates/vm2-review",
     "crates/vm2-risk",
     "crates/vm2-gate",
+    "crates/vm2-jobs",
+    "crates/vm2-store",
+    "crates/vm2-oauth",
+    "crates/vm2-crag",
+    "crates/vm2-slot",
+    "crates/vm2-slotjobs",
+    "crates/vm2-cluster",
 ]
 
 [workspace.package]
@@ -54,6 +61,13 @@ vm2-admission = { path = "crates/vm2-admission" }
 vm2-review = { path = "crates/vm2-review" }
 vm2-risk = { path = "crates/vm2-risk" }
 vm2-gate = { path = "crates/vm2-gate" }
+vm2-jobs = { path = "crates/vm2-jobs" }
+vm2-store = { path = "crates/vm2-store" }
+vm2-oauth = { path = "crates/vm2-oauth" }
+vm2-crag = { path = "crates/vm2-crag" }
+vm2-slot = { path = "crates/vm2-slot" }
+vm2-slotjobs = { path = "crates/vm2-slotjobs" }
+vm2-cluster = { path = "crates/vm2-cluster" }
 
 # Existing shared dependencies
 arc-swap = "1.7"
@@ -117,6 +131,16 @@ regress = "0.12"
 regex-syntax = "0.8"
 ryu-js = "1"
 unicode-normalization = "0.1"
+
+# vm2 control-plane foundation crates (M3/M4 Wave 3.1)
+# httparse: vm2-crag Node-fetch-compatible HTTPS client, vm2-slot/vm2-cluster Docker Engine API answers.
+httparse = "1.10"
+# sha1: vm2-slot / vm2-cluster `slotEgressNames` (SHA-1 of the VM id).
+sha1 = "0.10"
+# vm2-cluster: SSH links to cluster nodes (exec, SFTP, direct-tcpip, direct-streamlocal) with pinned host keys.
+# `ring` backend only (no aws-lc-rs / C toolchain); RSA kept for nodes that only offer ssh-rsa. Needs rustc >= 1.87
+# (ctutils 0.4.9), satisfied by the workspace 1.98 MSRV.
+russh = { version = "=0.63.1", default-features = false, features = ["ring", "rsa"] }
 
 # Rust 1.86 -> 1.98: clippy lints that are new (or newly triggered) under 1.98 on code that was
 # clean under 1.86. Allowed workspace-wide so the toolchain bump does not rewrite ~2000 lines in
