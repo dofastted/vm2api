@@ -1607,7 +1607,7 @@ function environmentView(
       restrictReasons.add(r.includes('quota') ? 'quota_gate_reached' : 'rate_limited_429')
     }
     if (effectiveMaxConc != null && resolvedInflight != null && resolvedInflight >= effectiveMaxConc) {
-      restrictReasons.add('seats_full')
+      restrictReasons.add('concurrency_full')
     }
   }
   const restricted = availabilityState === 'available' && (Boolean(liveNode?.restricted) || restrictReasons.size > 0)

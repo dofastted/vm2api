@@ -714,13 +714,28 @@ function mainPoolForProviderScope(scope) {
   return null
 }
 
-function resolveMemberTwoState({ liveNode, schedulable, penalty, unschedReason, inflight, maxConcurrency }) {
+export function resolveMemberTwoState({ liveNode, schedulable, penalty, unschedReason, inflight, maxConcurrency }) {
   if (liveNode && (liveNode.availability_state === 'available' || liveNode.availability_state === 'unavailable')) {
     const unavailable = liveNode.availability_state === 'unavailable'
+    const reasons = unavailable ? [] : Array.isArray(liveNode.restrict_reasons) ? [...liveNode.restrict_reasons] : []
+    // The kernel reports one seats_full for every kind of saturation (seats,
+    // concurrency, sessions, primary sessions, RPM). When the seat book is
+    // visibly not full and in-flight requests are at the concurrency cap, the
+    // saturation is concurrency — say so instead of showing 席位满 next to an
+    // almost empty seat book. Anything we cannot attribute stays seats_full.
+    if (!unavailable && reasons.includes('seats_full')) {
+      const sessions = Number(liveNode.active_sessions) || 0
+      const sessionCap = Number(liveNode.max_sessions) || 0
+      const concurrencySaturated = maxConcurrency > 0 && inflight >= maxConcurrency
+      const seatBookFull = sessionCap > 0 && sessions >= sessionCap
+      if (concurrencySaturated && !seatBookFull) {
+        reasons[reasons.indexOf('seats_full')] = 'concurrency_full'
+      }
+    }
     return {
       availability_state: liveNode.availability_state,
       restricted: unavailable ? false : Boolean(liveNode.restricted),
-      restrict_reasons: unavailable ? [] : Array.isArray(liveNode.restrict_reasons) ? liveNode.restrict_reasons : [],
+      restrict_reasons: reasons,
       unavailable_reasons: unavailable
         ? Array.isArray(liveNode.unavailable_reasons)
           ? liveNode.unavailable_reasons

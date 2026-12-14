@@ -73,6 +73,9 @@ const RESTRICTED_SLOT = [
   { match: /^worker_unhealthy$/, text: '槽服务异常' },
   { match: /^maintenance$/, text: '维护中' },
   { match: /^rest_period$/, text: '休息时段' },
+  // Saturated concurrency blocks any new request, not just new sessions, so it
+  // is not a new-session-only state.
+  { match: /^concurrency_full$/, text: '并发满', soft: false },
   { match: /^(cooldown|account_cooldown|restricted)$/, text: '冷却中' },
 ]
 
@@ -80,7 +83,6 @@ const RESTRICTED_SLOT = [
 const RESTRICTED_NEW_SESSION = [
   { match: /^gate_(5h|7d)_draining$/, text: '临近闸线', soft: true },
   { match: /^seats_full$/, text: '席位满', soft: false },
-  { match: /^concurrency_full$/, text: '并发满', soft: false },
   { match: /^sessions_full$/, text: '对话窗口满', soft: false },
   { match: /^daily_session_limit$/, text: '今日新会话上限', soft: false },
   // Machine memory (host-memory-pressure.mjs): tight still takes new conversations when no machine has room.

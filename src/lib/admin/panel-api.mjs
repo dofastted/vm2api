@@ -2897,15 +2897,18 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   // Numerator (seats_used) comes from the live seat book, so the denominator
   // has to come from the same place: the kernel's own seat cap. Falling back to
   // the static slot sizing made a slot read "1/20" while the seat book allowed
-  // 8 — the two halves of one ratio came from different sources.
-  const liveSeatsMax = Number(seatRow?.seats_max) || 0
+  // 8 — the two halves of one ratio came from different sources. Family mode is
+  // the exception: it caps primary sessions below the physical seat count, so
+  // the physical live cap must not override limits.seats there.
+  const liveSeatsRaw = Number(seatRow?.seats_max)
+  const liveSeatsMax = Number.isInteger(liveSeatsRaw) && liveSeatsRaw > 0 ? liveSeatsRaw : 0
   const seatsMax = isCodex
     ? null
-    : liveSeatsMax > 0
-      ? liveSeatsMax
-      : limits.subagents == null
-        ? resolveSessionSlots(v, extras.routingConfig || {})
-        : limits.seats
+    : limits.subagents != null
+      ? limits.seats
+      : liveSeatsMax > 0
+        ? liveSeatsMax
+        : resolveSessionSlots(v, extras.routingConfig || {})
   const now = Date.now()
   const isAnthropicVm = !isCodex && isAnthropicSessionVm(v)
   const dailyVm =
