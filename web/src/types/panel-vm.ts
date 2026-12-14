@@ -893,7 +893,7 @@ export type Vm = {
   /** true = 本槽钉住 RPM；false = 跟随本平台全局默认。 */
   rpm_override?: boolean
   max_sessions_override?: boolean
-  /** Claude CLI native 执行位热准入上限，也是预调度的会话占位上限；内核固定预开 20。 */
+  /** Claude CLI native 会话占位热准入上限，也是预调度的会话占位上限；内核固定预开 20。 */
   session_slots?: number | null
   session_slots_override?: boolean
   /** Claude family mode root-session cap. */

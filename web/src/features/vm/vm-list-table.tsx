@@ -159,7 +159,7 @@ export const DATA_COL_WIDTHS_STORAGE_KEY = 'kin.vm.col-widths'
 export const DATA_COL_MIN_WIDTH = 28
 export const DATA_COL_MAX_WIDTH = 960
 export const DATA_COL_STEP = 8
-/** 顺序即轨道顺序：今日请求数/执行位在途/排队/请求中/7天窗口花费/Token/$每请求/总费用/操作。 */
+/** 顺序即轨道顺序：今日请求数/会话占位在途/排队/请求中/7天窗口花费/Token/$每请求/总费用/操作。 */
 export const DATA_COL_KEYS: readonly string[] = [
   'today',
   'seats',
@@ -1747,7 +1747,7 @@ function SummaryBar({
         }
       />
       <Kpi
-        k='执行位占用'
+        k='会话占位'
         v={
           <>
             {a.unknownSeats ? '—' : a.used}
@@ -2591,7 +2591,7 @@ export function VmTable({
                         </b>
                       </span>
                       <span>
-                        执行位{' '}
+                        会话占位{' '}
                         <b className='font-mono text-foreground'>
                           {sec.agg.used}/{sec.agg.cap}
                         </b>

@@ -142,7 +142,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             )}
             title={seatTitle(vm)}
           >
-            {vm.gemini ? '在途' : '执行位'}{' '}
+            {vm.gemini ? '在途' : '会话占位'}{' '}
             {vm.gemini ? (vm.seats_used ?? '—') : Number(vm.seats_used) || 0}/
             {vm.seats_max}
             {queued > 0 ? ` · 排队 ${queued}` : ''}

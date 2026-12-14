@@ -166,7 +166,7 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 |---|---|
 | `pool.queue_max` | vm2api 全池等待上限，不复制成每个 CRAG worker 的队列深度。 |
 | `pool.max_subagents_per_session` | 每个根会话同时放行的子代理请求数, 整数 0-20. 缺省或 `null` 关闭家族模式, 子代理各占一个会话占位. 0 开启模式并让所有子代理等候. |
-| `pool.max_primary_sessions` | 家族模式下每台 Claude VM 的主会话占位上限, 整数 1-20. 缺省或 `null` 使用该 VM 的物理会话占位上限. 主会话和子代理执行时共同受物理执行位和账号并发约束. |
+| `pool.max_primary_sessions` | 家族模式下每台 Claude VM 的主会话占位上限, 整数 1-20. 缺省或 `null` 使用该 VM 的物理会话占位上限. 主会话和子代理执行时共同受物理会话占位和账号并发约束. |
 | `pool.fallback_wait_timeout_ms` | 约束全池等待阶段。家 VM 忙时 Rust 调度器立即溢出，没有单独的粘性等待阶段。送入 CRAG 的是当前阶段剩余额度，并受 `failover.total_retry_deadline_ms` 截止约束；无额度只尝试立即准入。worker 保留独立容量和队列深度上限，未下发等待额度时才使用启动配置的排队时限。 |
 | `failover.home_slot_busy_max_wait_ms` | `keep_session_home` 下原号内核 slot_busy 时，请求累计等到该时长后返回 529 `session_home_slot_busy`，不再重试到 `total_retry_deadline_ms`。`0`（默认）保持原行为。 |
 | `scheduler_pools.session_queue_timeout_ms` | 同会话进入调度前的串行等待，按号池在号池中心配置（1000–300000，默认 60000）。routing.json 里的 `failover.session_queue_timeout_ms` 不再读取。 |
