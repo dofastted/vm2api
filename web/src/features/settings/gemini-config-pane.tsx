@@ -7,15 +7,13 @@ import {
   Fingerprint,
   Gauge,
   Layers,
-  Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
-  ShieldBan,
   ShieldCheck,
   Sparkles,
   Wrench,
-  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -149,83 +147,8 @@ export function toggleUsageProbeAccountId(
   return list.includes(id) ? list.filter((item) => item !== id) : [...list, id]
 }
 
-export const DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST: readonly string[] = [
-  '/v1internal:writeTrajectoryAcls',
-]
-export const MAX_GEMINI_SIDE_REQUEST_BLOCK_LIST = 64
-const MAX_GEMINI_SIDE_REQUEST_PATH_LEN = 256
-
-export function validateSideRequestPath(raw: string): string | null {
-  const trimmed = raw.trim()
-  if (!trimmed) return '请输入以 / 开头的旁路路径'
-  if (!trimmed.startsWith('/')) return '旁路路径必须以 / 开头'
-  if (trimmed.length > MAX_GEMINI_SIDE_REQUEST_PATH_LEN) {
-    return `旁路路径长度不能超过 ${MAX_GEMINI_SIDE_REQUEST_PATH_LEN} 个字符`
-  }
-  if (
-    /\s/.test(trimmed) ||
-    Array.from(trimmed).some((ch) => {
-      const code = ch.charCodeAt(0)
-      return code <= 0x1f || code === 0x7f
-    })
-  ) {
-    return '旁路路径不能包含空白或控制字符'
-  }
-  if (trimmed === '/internal' || trimmed.startsWith('/internal/')) {
-    return '不允许拦截 /internal/* 内部控制路径'
-  }
-  return null
-}
-
-export function normalizeSideRequestBlockList(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST]
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const item of raw) {
-    if (typeof item !== 'string') continue
-    if (validateSideRequestPath(item) !== null) continue
-    const trimmed = item.trim()
-    if (seen.has(trimmed)) continue
-    seen.add(trimmed)
-    out.push(trimmed)
-    if (out.length >= MAX_GEMINI_SIDE_REQUEST_BLOCK_LIST) break
-  }
-  return out
-}
-
-export function addSideRequestPath(
-  current: readonly string[],
-  rawPath: string
-): { next: string[]; error: string | null } {
-  const list = normalizeSideRequestBlockList(current)
-  const err = validateSideRequestPath(rawPath)
-  if (err) return { next: list, error: err }
-  const trimmed = rawPath.trim()
-  if (list.includes(trimmed)) {
-    return { next: list, error: '该旁路路径已在拦截列表中' }
-  }
-  if (list.length >= MAX_GEMINI_SIDE_REQUEST_BLOCK_LIST) {
-    return {
-      next: list,
-      error: `最多可配置 ${MAX_GEMINI_SIDE_REQUEST_BLOCK_LIST} 条旁路拦截路径`,
-    }
-  }
-  return { next: [...list, trimmed], error: null }
-}
-
-export function removeSideRequestPath(
-  current: readonly string[],
-  targetPath: string
-): string[] {
-  return normalizeSideRequestBlockList(current).filter(
-    (item) => item !== targetPath
-  )
-}
-
 export const GEMINI_DEFAULTS = {
   attach_native_side_requests: true,
-  intercept_side_requests: true,
-  side_request_block_list: [...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST],
   pool: {
     strategy: 'balanced' as Strategy,
     accounts_per_daemon: 50,
@@ -610,21 +533,6 @@ export function GeminiConfigPane({
   const root = asBlock(value)
   const routeOn = root.enabled !== false
   const attachNativeSideRequests = root.attach_native_side_requests !== false
-  const interceptSideRequests = root.intercept_side_requests !== false
-  const sideRequestBlockList = Object.prototype.hasOwnProperty.call(
-    root,
-    'side_request_block_list'
-  )
-    ? normalizeSideRequestBlockList(root.side_request_block_list)
-    : [...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST]
-  const sideRequestListIsDefault =
-    sideRequestBlockList.length ===
-      DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST.length &&
-    sideRequestBlockList.every(
-      (item, idx) => item === DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST[idx]
-    )
-  const [sidePathDraft, setSidePathDraft] = useState('')
-  const [sidePathError, setSidePathError] = useState<string | null>(null)
   const protocols = asBlock(root.protocols)
   const pool = asBlock(root.pool)
   const sticky = asBlock(root.sticky)
@@ -780,17 +688,6 @@ export function GeminiConfigPane({
       },
     })
 
-  const handleAddSideRequestPath = () => {
-    const res = addSideRequestPath(sideRequestBlockList, sidePathDraft)
-    if (res.error) {
-      setSidePathError(res.error)
-      return
-    }
-    setSidePathDraft('')
-    setSidePathError(null)
-    update({ side_request_block_list: res.next })
-  }
-
   return (
     <div className='space-y-4'>
       <DaemonLivePanel
@@ -921,14 +818,19 @@ export function GeminiConfigPane({
       </PaneSection>
 
       <PaneSection
-        icon={ShieldBan}
-        title='旁路请求拦截'
-        desc='保存后热更新至支持相应功能的在线分片。旧内核沿用原有拦截策略。'
+        icon={Radio}
+        title='原生旁路请求'
+        desc='控制会话建立时的 Google / Antigravity 原生激活请求与云端工具权限；保存后热更新至支持相应功能的在线分片。'
+        aside={
+          <Badge variant={attachNativeSideRequests ? 'default' : 'secondary'}>
+            {attachNativeSideRequests ? '已开启' : '已关闭'}
+          </Badge>
+        }
       >
         <div className='space-y-2'>
           <SettingRow
             label='附加完整原生旁路请求'
-            desc='默认开启。执行完整的 Google / Antigravity 会话激活流程，启用云端工具 search_web、generate_image、原生标题和 Clearcut 遥测。宿主本地工具仍禁用。关闭后重新抑制原生标题和遥测，按每次请求的权限开放工具。'
+            desc='默认开启。执行完整的 Google / Antigravity 会话激活流程，启用云端工具 search_web、generate_image、原生标题和 Clearcut 遥测；宿主本地工具仍禁用。关闭后重新抑制原生标题和遥测，仅按请求权限开放工具。'
           >
             <Switch
               data-testid='gemini-attach-native-side-requests-switch'
@@ -941,168 +843,15 @@ export function GeminiConfigPane({
             />
           </SettingRow>
           <details className='text-xs leading-5 text-muted-foreground'>
-            <summary className='cursor-pointer'>查看原生会话激活顺序</summary>
-            <p className='mt-1 font-mono wrap-anywhere'>
+            <summary className='cursor-pointer select-none'>
+              查看原生会话激活顺序（9 步）
+            </summary>
+            <p className='mt-1.5 rounded-md border bg-muted/40 px-2.5 py-2 font-mono text-[11px] leading-5 wrap-anywhere text-foreground/85'>
               userinfo → avatar（头像） → loadCodeAssist → fetchAdminControls →
               fetchUserInfo → fetchAvailableModels → retrieveUserQuotaSummary →
               listExperiments → fetchConfig
             </p>
           </details>
-        </div>
-        <SettingRow
-          label='拦截旁路请求'
-          desc={
-            !interceptSideRequests
-              ? '已关闭：CRAGGemini 不拦截旁路请求，所有路径按原样处理。'
-              : attachNativeSideRequests
-                ? '原生模式下暂停本地拦截，仍可编辑列表。关闭上方开关后，命中列表的请求将由本地直接返回 200 OK。'
-                : 'CRAGGemini 对命中列表的非推理旁路请求在本地直接返回 200 OK（{"status":"ok"}），不再转发给上游。'
-          }
-        >
-          <div className='flex items-center gap-2'>
-            <Badge
-              variant={
-                interceptSideRequests && !attachNativeSideRequests
-                  ? 'default'
-                  : 'secondary'
-              }
-            >
-              {!interceptSideRequests
-                ? '已关闭'
-                : attachNativeSideRequests
-                  ? '已暂停'
-                  : '已开启'}
-            </Badge>
-            <Switch
-              id='gemini-intercept-side-requests'
-              checked={interceptSideRequests}
-              disabled={saving}
-              onCheckedChange={(intercept_side_requests) =>
-                update({ intercept_side_requests })
-              }
-              aria-label='拦截旁路请求'
-            />
-          </div>
-        </SettingRow>
-        <div
-          className={cn(
-            'space-y-3 transition-opacity duration-200',
-            !interceptSideRequests && 'opacity-55'
-          )}
-        >
-          <div className='flex flex-wrap items-center justify-between gap-2'>
-            <div className='flex items-center gap-2'>
-              <Label htmlFor='gemini-side-request-path' className='text-sm'>
-                拦截路径列表
-              </Label>
-              <Badge variant='outline' className='font-mono text-[11px]'>
-                {sideRequestBlockList.length} 条
-              </Badge>
-            </div>
-            {!sideRequestListIsDefault ? (
-              <Button
-                type='button'
-                size='sm'
-                variant='ghost'
-                className='h-7 cursor-pointer gap-1 px-2 text-xs text-muted-foreground'
-                disabled={saving || !interceptSideRequests}
-                onClick={() => {
-                  setSidePathError(null)
-                  update({
-                    side_request_block_list: [
-                      ...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
-                    ],
-                  })
-                }}
-                title='恢复默认拦截路径列表'
-              >
-                <RotateCcw className='size-3' aria-hidden />
-                恢复默认
-              </Button>
-            ) : null}
-          </div>
-
-          {sideRequestBlockList.length > 0 ? (
-            <div
-              role='list'
-              aria-label='旁路请求拦截路径列表'
-              className='flex flex-wrap gap-1.5'
-            >
-              {sideRequestBlockList.map((path) => (
-                <span
-                  key={path}
-                  role='listitem'
-                  className='inline-flex items-center gap-1 rounded-md border bg-muted/40 py-1 pr-1.5 pl-2.5 font-mono text-xs text-foreground'
-                >
-                  <span className='max-w-72 truncate'>{path}</span>
-                  <button
-                    type='button'
-                    disabled={saving || !interceptSideRequests}
-                    aria-label={`移除旁路拦截路径 ${path}`}
-                    onClick={() => {
-                      setSidePathError(null)
-                      update({
-                        side_request_block_list: removeSideRequestPath(
-                          sideRequestBlockList,
-                          path
-                        ),
-                      })
-                    }}
-                    className='inline-flex size-4 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50'
-                  >
-                    <X className='size-3' aria-hidden />
-                  </button>
-                </span>
-              ))}
-            </div>
-          ) : (
-            <p className='text-xs text-muted-foreground'>
-              当前拦截列表为空，不会拦截任何旁路路径；可在下方添加路径或点击「恢复默认」。
-            </p>
-          )}
-
-          <div className='flex flex-wrap items-center gap-2'>
-            <Input
-              id='gemini-side-request-path'
-              aria-label='新增旁路拦截路径'
-              placeholder='/v1internal:writeTrajectoryAcls'
-              value={sidePathDraft}
-              disabled={saving || !interceptSideRequests}
-              className='h-8 max-w-sm font-mono text-xs'
-              onChange={(event) => {
-                setSidePathDraft(event.target.value)
-                if (sidePathError) setSidePathError(null)
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault()
-                  handleAddSideRequestPath()
-                }
-              }}
-            />
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='h-8 cursor-pointer gap-1 px-2.5 text-xs'
-              disabled={saving || !interceptSideRequests}
-              onClick={handleAddSideRequestPath}
-            >
-              <Plus className='size-3.5' aria-hidden />
-              添加路径
-            </Button>
-          </div>
-
-          {sidePathError ? (
-            <p role='status' className='text-xs text-destructive'>
-              {sidePathError}
-            </p>
-          ) : (
-            <p className='text-xs text-muted-foreground'>
-              仅支持以 <code>/</code> 开头且不含空白的路径；禁止拦截{' '}
-              <code>/internal/*</code> 内部控制接口。
-            </p>
-          )}
         </div>
       </PaneSection>
 
