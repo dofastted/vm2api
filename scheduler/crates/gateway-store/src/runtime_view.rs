@@ -1051,7 +1051,7 @@ struct VmDbRuntimeOverlay {
     bypass_model_group_quota: bool,
 }
 
-fn parse_timestamp_str(raw: &str) -> Option<u64> {
+pub(crate) fn parse_timestamp_str(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

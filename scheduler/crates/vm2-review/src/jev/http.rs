@@ -1,0 +1,135 @@
+//! The judge HTTP call. [`JudgeTransport`] is the seam the client uses (tests plug in a scripted
+//! one); [`ReqwestTransport`] is the production one.
+//!
+//! Node (`fetch`, undici) semantics kept:
+//! - one `POST` with `content-type: application/json` and, for a key, `authorization: Bearer <key>`;
+//!   undici adds `accept: */*`, `accept-language: *`, `sec-fetch-mode: cors`, `user-agent: node`
+//!   — sent here too, so the judge sees the same request;
+//! - the timeout covers connect, headers **and** reading the body (`AbortSignal.timeout` aborts
+//!   `response.json()` as well), so the deadline is passed in and applied to the whole exchange;
+//! - a non-2xx answer: status only, body discarded (`response.body.cancel()`);
+//! - HTTP/1.1 only and no proxy from the environment (undici's `fetch` uses neither);
+//! - no redirects followed (undici follows; the judge never redirects — see DIFFERENCES D7);
+//! - `accept-encoding` is not sent: reqwest here has no decompression, and advertising gzip
+//!   without decoding it would break the reply (undici decodes; DIFFERENCES D7);
+//! - an aborted parent (client gone) ends the call at once.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+/// One request to the judge.
+#[derive(Clone, Debug)]
+pub struct JudgeRequest {
+    pub url: String,
+    /// `""` = no `authorization` header.
+    pub api_key: String,
+    /// `JSON.stringify(payload)` as UTF-8 (shared by every attempt of a call).
+    pub body: bytes::Bytes,
+    /// Absolute deadline (`AbortSignal.timeout(timeout_ms)` from the attempt start).
+    pub deadline: Instant,
+}
+
+/// What came back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JudgeReply {
+    /// 2xx and the whole body read before the deadline.
+    Ok { status: u16, body: Vec<u8> },
+    /// Non-2xx (body not read).
+    Status(u16),
+    /// 2xx headers arrived, then reading the body failed (deadline or connection lost): Node has
+    /// already recorded the status when `response.json()` throws.
+    BodyFailed { status: u16, failure: JudgeFailure },
+}
+
+/// Why no reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JudgeFailure {
+    /// The deadline passed (connect, headers or body).
+    Timeout,
+    /// Connection refused/reset, DNS, TLS, protocol error.
+    Network,
+}
+
+pub type JudgeFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<JudgeReply, JudgeFailure>> + Send + 'a>>;
+
+/// Sends one judge request.
+pub trait JudgeTransport: Send + Sync {
+    fn send(&self, req: JudgeRequest) -> JudgeFuture<'_>;
+}
+
+/// The production transport (rustls, HTTP/1.1 + HTTP/2, pooled).
+#[derive(Clone)]
+pub struct ReqwestTransport {
+    client: reqwest::Client,
+}
+
+impl ReqwestTransport {
+    pub fn new() -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .http1_only()
+            .pool_max_idle_per_host(32)
+            .tcp_keepalive(Duration::from_secs(30))
+            // undici's user agent (see the module docs).
+            .user_agent("node")
+            .build()?;
+        Ok(Self { client })
+    }
+
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self { client }
+    }
+}
+
+impl JudgeTransport for ReqwestTransport {
+    fn send(&self, req: JudgeRequest) -> JudgeFuture<'_> {
+        Box::pin(async move {
+            let left = req.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(JudgeFailure::Timeout);
+            }
+            let mut rb = self
+                .client
+                .post(&req.url)
+                .header("content-type", "application/json");
+            if !req.api_key.is_empty() {
+                rb = rb.header("authorization", format!("Bearer {}", req.api_key));
+            }
+            rb = rb
+                .header("accept", "*/*")
+                .header("accept-language", "*")
+                .header("sec-fetch-mode", "cors")
+                .body(req.body);
+            let resp = match tokio::time::timeout_at(req.deadline, rb.send()).await {
+                Err(_) => return Err(JudgeFailure::Timeout),
+                Ok(Err(e)) if e.is_timeout() => return Err(JudgeFailure::Timeout),
+                Ok(Err(_)) => return Err(JudgeFailure::Network),
+                Ok(Ok(resp)) => resp,
+            };
+            let status = resp.status().as_u16();
+            if !resp.status().is_success() {
+                // Dropping the response cancels the body (`response.body.cancel()`).
+                return Ok(JudgeReply::Status(status));
+            }
+            match tokio::time::timeout_at(req.deadline, resp.bytes()).await {
+                Ok(Ok(body)) => Ok(JudgeReply::Ok {
+                    status,
+                    body: body.to_vec(),
+                }),
+                Ok(Err(_)) => Ok(JudgeReply::BodyFailed {
+                    status,
+                    failure: JudgeFailure::Network,
+                }),
+                Err(_) => Ok(JudgeReply::BodyFailed {
+                    status,
+                    failure: JudgeFailure::Timeout,
+                }),
+            }
+        })
+    }
+}

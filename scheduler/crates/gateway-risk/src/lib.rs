@@ -5,6 +5,7 @@ pub mod minhash;
 pub mod pre_dispatch;
 pub mod rules;
 pub mod text_prepare;
+pub mod vm2_engine;
 
 pub use crag_license::*;
 pub use error::*;
@@ -13,6 +14,8 @@ pub use minhash::*;
 pub use pre_dispatch::*;
 pub use rules::*;
 pub use text_prepare::*;
+pub use vm2_admission::classify::ClientClass;
+pub use vm2_engine::*;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,19 @@
+[package]
+name = "vm2-sched-helpers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure (0 IO / 0 DB / 0 HTTP) slot, quota, schedule-level, time-zone and kernel-health helpers shared by vm2-schedcfg (and later vm2-panel), lifted out of vm2-panel / vm2-slot / vm2-slotjobs / vm2-oauth / vm2-dataplane."
+
+[dependencies]
+parking_lot.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+vm2-core.workspace = true
+
+[lints]
+workspace = true

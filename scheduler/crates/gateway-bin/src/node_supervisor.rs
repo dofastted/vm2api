@@ -26,7 +26,8 @@ pub struct NodeEvent {
 /// Manages the hosted Node control-plane child (`src/server.mjs` bound to `127.0.0.1:8788`).
 ///
 /// Safety invariants:
-/// - Injects `KIN_GATEWAY_EMBEDDED=1`, `HOST=127.0.0.1`, `PORT=<node_port>`, the gateway's own
+/// - Injects `KIN_GATEWAY_EMBEDDED=1`, `KIN_SCHEDULER_TOPOLOGY_OWNER=<node|rust>`,
+///   `HOST=127.0.0.1`, `PORT=<node_port>`, the gateway's own
 ///   outer endpoint as `KIN_GATEWAY_LISTEN_HOST` / `KIN_GATEWAY_LISTEN_PORT` (so Node advertises
 ///   and dials the gateway port, not its internal one), and parent scheduler UDS/token env vars.
 /// - Explicitly strips `VM2API_BOOTSTRAP_LOCK_FD` and `VM2API_BOOTSTRAP_WRAP_CHANGED` so
@@ -115,6 +116,10 @@ impl NodeSupervisor {
                     .env("KIN_SCHEDULER_CAP_FILE", &cfg.scheduler_cap_file)
                     .env("KIN_RUST_DATAPLANE_MODE", cfg.dataplane_mode.as_str())
                     .env("KIN_RUST_DATAPLANE_PLATFORMS", &platforms_env)
+                    // Node `SchedulerRuntime` backs off (no bootstrap / config sync / 2s telemetry
+                    // / drain) exactly when the gateway owns the topology; always set so an
+                    // inherited operator value can never disagree with the gateway's own owner.
+                    .env("KIN_SCHEDULER_TOPOLOGY_OWNER", cfg.topology_owner.as_str())
                     .env_remove("VM2API_BOOTSTRAP_LOCK_FD")
                     .env_remove("VM2API_BOOTSTRAP_WRAP_CHANGED")
                     .stdin(Stdio::null())

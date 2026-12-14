@@ -108,12 +108,14 @@
   },
   "jev_usage_events": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "jev_usage_totals": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "notify_deliveries": {
@@ -129,6 +131,11 @@
   "panel_sessions": {
    "writers": [
     "node"
+   ]
+  },
+  "policy_device_cooldowns": {
+   "writers": [
+    "rust"
    ]
   },
   "proxies": {
@@ -154,12 +161,14 @@
   },
   "refusal_guards": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "refusal_session_blocks": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "request_attempts": {
@@ -176,7 +185,8 @@
   },
   "risk_device_aliases": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "scheduler_credential_health_states": {

@@ -11,7 +11,9 @@ pub mod observability;
 pub mod risk_store;
 pub mod runtime_view;
 pub mod scheduler_persistence;
+pub mod topology_inputs;
 pub mod traits;
+pub mod vm2_risk_repo;
 
 pub use auth::*;
 pub use cache::*;
@@ -68,6 +70,7 @@ pub struct GatewayStore {
     pub risk: Arc<RiskSnapshotStore>,
     pub observability: Arc<GatewayObservabilityStore>,
     pub scheduler_store: Arc<SchedulerPersistenceStore>,
+    pub vm2_risk: vm2_risk_repo::Vm2RiskStore,
 }
 
 impl GatewayStore {
@@ -116,11 +119,13 @@ impl GatewayStore {
             config.data_dir.clone(),
         );
         let scheduler_store = Arc::new(SchedulerPersistenceStore::new(db.clone()));
+        let vm2_risk = vm2_risk_repo::Vm2RiskStore::new(db.clone(), Arc::clone(&cache));
 
         // Best-effort initial async warmups (empty DBs in tests succeed cleanly).
         let _ = runtime_view.refresh_api_endpoints_from_db().await;
         let _ = runtime_view.refresh_vm_runtime_states_from_db().await;
         let _ = risk.refresh_all().await;
+        let _ = vm2_risk.refresh_pool_client_policies().await;
 
         Ok(Self {
             db,
@@ -131,6 +136,7 @@ impl GatewayStore {
             risk,
             observability,
             scheduler_store,
+            vm2_risk,
         })
     }
 
