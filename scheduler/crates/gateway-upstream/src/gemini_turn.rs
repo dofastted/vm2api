@@ -35,12 +35,16 @@ pub(crate) struct TurnPool {
 }
 
 enum Lease {
+    Unleased,
     Local(Arc<Mutex<HashSet<String>>>),
     Shared(Arc<GatewayCache>, String),
 }
 
 impl Lease {
     async fn keep_alive(&self, keys: &[String], ttl: Duration, mut since: Instant) {
+        if keys.is_empty() {
+            return std::future::pending().await;
+        }
         let Self::Shared(cache, owner) = self else {
             return std::future::pending().await;
         };
@@ -66,6 +70,7 @@ impl Lease {
             return;
         }
         match self {
+            Self::Unleased => {}
             Self::Local(active) => {
                 if !confirmed {
                     tokio::time::sleep(ttl).await;
@@ -185,7 +190,9 @@ impl TurnPool {
             all_keys.push(sk.clone());
         }
         let since = Instant::now();
-        let lease = if let Some(cache) = self
+        let lease = if all_keys.is_empty() {
+            Lease::Unleased
+        } else if let Some(cache) = self
             .cache
             .as_ref()
             .filter(|cache| cache.is_state_redis_configured())
@@ -565,5 +572,31 @@ mod tests {
         ));
         other_session.complete().await;
         first.complete().await;
+    }
+
+    #[tokio::test]
+    async fn unscoped_claim_with_configured_redis_skips_empty_lease_and_runs_cancel() {
+        let pool = TurnPool {
+            cache: Some(Arc::new(GatewayCache::new(GatewayCacheConfig {
+                redis_state_url: Some("redis://127.0.0.1:1".to_owned()),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let first = pool.claim_scoped(Vec::new(), None).await.unwrap();
+        let second = pool.claim_scoped(Vec::new(), None).await.unwrap();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        first
+            .target
+            .arm(async move { cancel_tx.send(()).is_ok() })
+            .unwrap();
+        drop(first.finish);
+        timeout(CANCEL_LIMIT, cancel_rx).await.unwrap().unwrap();
+        first.task.await.unwrap();
+        second.complete().await;
+        assert!(matches!(
+            pool.claim_scoped(Vec::new(), Some(digest("session-a"))).await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_turn_state_unavailable"
+        ));
     }
 }
