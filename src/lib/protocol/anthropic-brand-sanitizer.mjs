@@ -98,8 +98,9 @@ export const ANTHROPIC_BRAND_CATALOG = Object.freeze({
   replacement_modes: Object.freeze([
     Object.freeze({
       id: 'claude',
-      label: '替换为 Claude',
-      description: '将身份/归属/模型声明句中的第三方厂牌与开源模型名称统一替换为 Claude。',
+      label: '替换为 Anthropic / Claude',
+      description:
+        '在托管受管轨道中按类别替换第三方厂牌：编程客户端/Harness 替换为 Claude Code，模型名替换为 Claude，模型厂商替换为 Anthropic。',
     }),
     Object.freeze({
       id: 'blank',
@@ -445,12 +446,39 @@ export function mergeAnthropicRouting(previous = {}, patch = {}) {
 
 // ============================ Brand & Open-Source Model Matchers (ReDoS-Free) ============================
 
+// Third-party coding harnesses / agents / IDEs / CLIs (maps to `Claude Code` in `claude` mode)
+const COMPETITOR_HARNESS_SOURCE =
+  '(?:' +
+  '\\b(?:deepseek|openai|gpt|codex|qwen|glm|kimi|minimax|llama|mistral|gemini|grok|doubao|hunyuan|ernie|baidu|alibaba|tencent|bytedance|zhipu|moonshot|hermes|openclaw|opencode)-harness\\b' +
+  '|\\bhermes(?:[ \\t_-]+(?:agent|cli|runtime|gateway|assistant|bot))?\\b(?![ \\t]+(?:engine|js|javascript|bytecode|vm|compiler|gc|hermesc)\\b|-(?:engine|js)\\b|[_/]|\\.[a-z0-9])' +
+  '|\\b(?:openclaw|clawdbot|moltbot)(?:[ \\t]+(?:agent|assistant|cli|gateway|control))?\\b(?![_/]|\\.[a-z0-9])' +
+  '|\\bopencode(?:[ \\t]+(?:cli|agent))?\\b(?![_/]|\\.[a-z0-9])' +
+  '|\\b(?:codebuddy|workbuddy)\\b(?![_/]|\\.[a-z0-9])' +
+  '|\\btrae(?:[ \\t]+(?:ide|builder|ai))?\\b(?![_/]|\\.[a-z0-9])' +
+  '|\\bmarscode\\b|豆包[ \\t]*marscode' +
+  '|\\b(?:qoder|tongyi[ \\t]+lingma|qwen[ \\t]+code|baidu[ \\t]+comate|comate|kimi[ \\t]+(?:cli|code)|iflycode|auto[ \\t]*glm|codegee?x|cloudbase|codearts(?:[ \\t]+snap)?|longcat|kwaipilot|codeflicker|manus)\\b(?![_/]|\\.[a-z0-9])' +
+  '|\\b(?:windsurf|codeium|cline|roo[ \\t]+code|kilo[ \\t]+code|aider|kiro|augment[ \\t]+code|devin|factory[ \\t]+droid|github[ \\t]+copilot)\\b(?![_/]|\\.[a-z0-9])' +
+  "|\\bopenai(?:'s|’s)?[ \\t]+codex(?:[ \\t]+cli)?\\b(?![_/]|\\.[a-z0-9])" +
+  '|\\bcodex(?:[ \\t]+cli)?\\b(?!-(?:harness|proxy|cli|sdk|plugin|adapter)\\b|[_/]|\\.[a-z0-9])' +
+  '|\\bcursor(?:[ \\t]+(?:ai|ide|editor|agent))?\\b(?![ \\t]+(?:position|offset|line|column|blink|movement|keys?|pagination|iterator)\\b|[_/]|\\.[a-z0-9])' +
+  "|\\bgoogle(?:'s|’s)?[ \\t]+(?:deepmind[ \\t]+)?antigravity(?:[ \\t]+cli)?\\b(?![_/]|\\.[a-z0-9])" +
+  '|\\bantigravity(?:[ \\t]+cli)?\\b(?![_/]|\\.[a-z0-9])' +
+  '|\\bgemini[ \\t]+(?:cli|code[ \\t]+assist)\\b(?![_/]|\\.[a-z0-9])' +
+  '|\\boh-my-pi(?:[ \\t]*\\([ \\t]*omp[ \\t]*\\))?(?:[ \\t]*/[ \\t]*pi-coding-agent)?\\b' +
+  '|\\bpi-coding-agent\\b' +
+  '|\\bpi(?:[ \\t]+(?:ai[ \\t]+)?(?:coding[ \\t]+)?(?:agent|assistant|cli))\\b' +
+  '|通义灵码|文心快码|华为云[ \\t]*codearts|美团[ \\t]*nocode|快手[ \\t]*kwaipilot' +
+  ')'
+
+const RE_EXPLICIT_HARNESS_VENDOR = /\bnous[ \t]+research\b/gi
+const RE_EXPLICIT_HARNESS_VENDOR_TEST = /\bnous[ \t]+research\b/i
+
 // Compound vendor+model expressions (evaluated before single-word vendor/model tokens when both toggles are on
 // so `"OpenAI GPT-4o"` or `"Meta Llama 3.3"` collapses to a single `"Claude"` instead of `"Claude Claude"`).
 const COMPOUND_VENDOR_MODEL_SOURCE =
   '(?:' +
-  "\\bopenai(?:'s|’s)?[ \\t]+(?:chatgpt(?:-[0-9a-z]+(?:\\.[0-9a-z]+)?){0,2}|gpt(?:-[0-9]+(?:\\.[0-9]+)?(?:[a-z0-9-]{0,20})?|[ \\t]+[0-9]+(?:\\.[0-9]+)?(?:[ \\t]+(?:mini|nano|turbo|pro|preview))?)|codex(?:[ \\t]+cli)?|o[134](?:-(?:mini|pro|preview))?)\\b(?![_/]|\\.[a-z0-9])" +
-  "|\\bgoogle(?:'s|’s)?[ \\t]+(?:deepmind[ \\t]+)?(?:gemini(?:[ \\t-]+v?[0-9]+(?:\\.[0-9]+)?(?:[ \\t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?|gemma(?:[ \\t-]?[0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+){0,2})?|cloud[ \\t]+vertex[ \\t]+ai|vertex[ \\t]+ai|deepmind|ai)\\b(?![_/]|\\.[a-z0-9])" +
+  "\\bopenai(?:'s|’s)?[ \\t]+(?:chatgpt(?:-[0-9a-z]+(?:\\.[0-9a-z]+)?){0,2}|gpt(?:-[0-9]+(?:\\.[0-9]+)?(?:[a-z0-9-]{0,20})?|[ \\t]+[0-9]+(?:\\.[0-9]+)?(?:[ \\t]+(?:mini|nano|turbo|pro|preview))?)|o[134](?:-(?:mini|pro|preview))?)\\b(?![_/]|\\.[a-z0-9])" +
+  "|\\bgoogle(?:'s|’s)?[ \\t]+(?:deepmind[ \\t]+)?(?:gemini(?:[ \\t-]+v?[0-9]+(?:\\.[0-9]+)?(?:[ \\t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?|gemma(?:[ \\t-]?[0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+){0,2})?)\\b(?![_/]|\\.[a-z0-9])" +
   "|\\bmeta(?:'s|’s)?[ \\t]+(?:ai[ \\t]+)?(?:code[ \\t]?)?llama(?:[ \\t]+v?[0-9]+(?:\\.[0-9]+)?(?:[ \\t]+[0-9]+b)?|-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}\\b(?!\\.cpp\\b|-cpp\\b|[_/])" +
   '|\\bmoonshot(?:[ \\t]+ai)?[ \\t]+kimi(?:[ \\t]+k[0-9]+(?:\\.[0-9]+)?|-(?:k[0-9]+(?:\\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?\\b(?![_/])' +
   '|\\bzhipu(?:[ \\t]*ai)?[ \\t]+(?:chat)?glm(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}\\b(?![_/])' +
@@ -471,31 +499,36 @@ const COMPOUND_VENDOR_MODEL_SOURCE =
   '|月之暗面[ \\t]*kimi(?:[ \\t-]*k[0-9]+(?:\\.[0-9]+)?)?' +
   '|智谱(?:清言|华章|[ \\t]*ai)?[ \\t]*(?:chat)?glm(?:-[0-9]+(?:\\.[0-9]+)?)?' +
   '|稀宇科技[ \\t]*minimax(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?)?' +
-  '|阿里(?:云|巴巴)?[ \\t]*(?:通义千问|通义灵码|通义)(?:[ \\t]*qwen(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+){0,2})?' +
+  '|阿里(?:云|巴巴)?[ \\t]*(?:通义千问|通义)(?:[ \\t]*qwen(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+){0,2})?' +
   '|字节跳动[ \\t]*豆包(?:大模型)?' +
   '|腾讯[ \\t]*混元(?:大模型)?' +
   '|小米[ \\t]*mimo(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?)?' +
   '|华为[ \\t]*盘古(?:大模型)?' +
-  '|百度[ \\t]*(?:文心一言|文心快码|文心大模型|文心)' +
+  '|百度[ \\t]*(?:文心一言|文心大模型|文心)' +
   '))'
 
-// Competitor vendor brands & proprietary flagship non-Anthropic names (NEVER Anthropic / Claude!)
-const COMPETITOR_VENDOR_BRAND_SOURCE =
+// Proprietary competitor models (maps to `Claude` in `claude` mode)
+const PROPRIETARY_MODEL_SOURCE =
   '(?:' +
-  "\\bopenai(?:'s|’s)?(?:[ \\t]+codex(?:[ \\t]+cli)?)?\\b(?![_/]|\\.[a-z0-9])" +
-  '|\\bchatgpt(?:-[0-9a-z]+(?:\\.[0-9a-z]+)?){0,2}\\b(?![_/]|\\.[a-z0-9])' +
+  '\\bchatgpt(?:-[0-9a-z]+(?:\\.[0-9a-z]+)?){0,2}\\b(?![_/]|\\.[a-z0-9])' +
   '|\\bgpt-(?:[0-9]+(?:\\.[0-9]+)?(?:[a-z0-9-]{0,20})?)\\b(?![_/]|\\.[a-z0-9])' +
   '|\\bgpt[ \\t]+[0-9]+(?:\\.[0-9]+)?(?:[ \\t]+(?:mini|nano|turbo|pro|preview))?\\b(?![_/]|\\.[a-z0-9])' +
   '|\\bgpt\\b(?!\\d|[-_/:]|\\.[a-z0-9])' +
-  '|\\b(?:google[ \\t]+deepmind|deepmind|google[ \\t]+cloud[ \\t]+vertex[ \\t]+ai|vertex[ \\t]+ai)\\b(?![_/]|\\.[a-z0-9])' +
-  "|\\bgoogle(?:'s|’s)?[ \\t]+gemini(?:[ \\t-]+v?[0-9]+(?:\\.[0-9]+)?(?:[ \\t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?\\b(?![_/]|\\.[a-z0-9])" +
-  "|\\bgoogle(?:'s|’s)?\\b(?![ \\t]+(?:chrome|cloud[ \\t]+storage|fonts|maps|analytics|drive|docs|sheets|calendar|workspace|oauth|search|play|pay|translate)\\b|[-_/:]|\\.[a-z0-9])" +
   '|\\bgemini(?:[ \\t-]+v?[0-9]+(?:\\.[0-9]+)?(?:[ \\t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?(?![-_/:]|\\.[a-z0-9])\\b' +
+  '|\\bgrok(?:[ \\t-][0-9a-z]+(?:\\.[0-9a-z]+)?){0,2}\\b(?!-(?:harness|proxy|cli|sdk|plugin)\\b|[_/]|\\.[a-z0-9])' +
+  ')'
+
+// Competitor vendor organizations (maps to `Anthropic` in `claude` mode; NEVER Anthropic / Claude!)
+const COMPETITOR_VENDOR_ORG_SOURCE =
+  '(?:' +
+  '\\bnous[ \\t]+research\\b(?![_/]|\\.[a-z0-9])' +
+  "|\\bopenai(?:'s|’s)?\\b(?![_/]|\\.[a-z0-9])" +
+  '|\\b(?:google[ \\t]+deepmind|deepmind|google[ \\t]+cloud[ \\t]+vertex[ \\t]+ai|vertex[ \\t]+ai|google[ \\t]+ai)\\b(?![_/]|\\.[a-z0-9])' +
+  "|\\bgoogle(?:'s|’s)?\\b(?![ \\t]+(?:chrome|cloud[ \\t]+storage|fonts|maps|analytics|drive|docs|sheets|calendar|workspace|oauth|search|play|pay|translate)\\b|[-_/:]|\\.[a-z0-9])" +
   '|\\b(?:bytedance|tencent|xiaomi|huawei|alibaba(?:[ \\t]+cloud)?|cohere|xai|stepfun|baichuan|moonshot(?:[ \\t]+ai)?|zhipu(?:[ \\t]*ai)?)\\b(?![_/]|\\.[a-z0-9])' +
   '|\\bmistral[ \\t]+ai\\b(?![_/]|\\.[a-z0-9])' +
   '|(?<=\\b(?:by|from|at)[ \\t]{1,3})mistral\\b(?!-(?:harness|proxy|cli|sdk)\\b|[_/]|\\.[a-z0-9])' +
   '|\\bbaidu\\b(?![ \\t]+(?:bd-?09|map|maps|search|pan|tieba|baike|translate)\\b|[-_/:]|\\.[a-z0-9])' +
-  '|\\bgrok(?:[ \\t-][0-9a-z]+(?:\\.[0-9a-z]+)?){0,2}\\b(?!-(?:harness|proxy|cli|sdk|plugin)\\b|[_/]|\\.[a-z0-9])' +
   '|\\bmeta[ \\t]+(?:ai|platforms)\\b' +
   '|(?<=\\b(?:by|from|at)[ \\t]{1,3})meta\\b(?![ \\t]+(?:tag|tags|data|info|class|model|models|programming|analysis|learning|description|viewport|charset|name|property|content)\\b|[-_:/]|\\.[a-z0-9]|>)' +
   '|\\bminimax[ \\t]+ai\\b' +
@@ -537,12 +570,16 @@ const OPEN_SOURCE_MODEL_SOURCE =
   '|\\bstep-[0-9]+(?:\\.[0-9]+)?(?:[a-z0-9-]{0,16})?\\b(?![_/]|\\.[a-z0-9])' +
   '|\\bseed-(?:coder|thinking|oss|pro|flash|[0-9]+(?:\\.[0-9]+)?)(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}\\b(?![_/]|\\.[a-z0-9])' +
   '|(?:' +
-  '深度求索|通义千问|通义灵码|通义大模型|通义|豆包大模型|豆包|混元大模型|混元|文心一言|文心快码|文心大模型|文心|书生浦语|盘古大模型|盘古' +
+  '深度求索|通义千问|通义大模型|通义|豆包大模型|豆包|混元大模型|混元|文心一言|文心大模型|文心|书生浦语|盘古大模型|盘古' +
   '))'
 
+const RE_COMPETITOR_HARNESS = new RegExp(COMPETITOR_HARNESS_SOURCE, 'gi')
+const RE_COMPETITOR_HARNESS_TEST = new RegExp(COMPETITOR_HARNESS_SOURCE, 'i')
 const RE_COMPOUND_VENDOR_MODEL = new RegExp(COMPOUND_VENDOR_MODEL_SOURCE, 'gi')
-const RE_COMPETITOR_VENDOR = new RegExp(COMPETITOR_VENDOR_BRAND_SOURCE, 'gi')
-const RE_COMPETITOR_VENDOR_TEST = new RegExp(COMPETITOR_VENDOR_BRAND_SOURCE, 'i')
+const RE_PROPRIETARY_MODEL = new RegExp(PROPRIETARY_MODEL_SOURCE, 'gi')
+const RE_PROPRIETARY_MODEL_TEST = new RegExp(PROPRIETARY_MODEL_SOURCE, 'i')
+const RE_COMPETITOR_VENDOR_ORG = new RegExp(COMPETITOR_VENDOR_ORG_SOURCE, 'gi')
+const RE_COMPETITOR_VENDOR_ORG_TEST = new RegExp(COMPETITOR_VENDOR_ORG_SOURCE, 'i')
 const RE_OPEN_SOURCE_MODEL = new RegExp(OPEN_SOURCE_MODEL_SOURCE, 'gi')
 const RE_OPEN_SOURCE_MODEL_TEST = new RegExp(OPEN_SOURCE_MODEL_SOURCE, 'i')
 
@@ -558,7 +595,9 @@ const RE_CJK_IDENTITY_OR_PROVENANCE =
 const RE_NON_IDENTITY_ACTION_START =
   /^\s*you\s+are\s+(?:helping|assisting|debugging|reviewing|migrating|comparing|testing|evaluating|benchmarking|reading|writing|converting|analyzing)\b/i
 
+const RE_DUP_CLAUDE_CODE = /\bClaude[ \t]+Code(?:'s|’s)?[ \t]+Claude[ \t]+Code\b/gi
 const RE_DUP_CLAUDE = /\bClaude(?:'s|’s)?[ \t]+Claude\b/gi
+const RE_DUP_ANTHROPIC = /\bAnthropic(?:'s|’s)?[ \t]+Anthropic\b/gi
 
 function isSentenceDelimiter(text, idx, ch) {
   if (
@@ -623,50 +662,103 @@ function cleanupBlankReplacement(slice) {
 }
 
 function sanitizeBrandSlice(slice, { replacementMode, cleanCompetitorBrands, cleanOpenSourceModels, rulesApplied }) {
-  const hasCompetitor = cleanCompetitorBrands && RE_COMPETITOR_VENDOR_TEST.test(slice)
-  const hasOss = cleanOpenSourceModels && RE_OPEN_SOURCE_MODEL_TEST.test(slice)
-  if (!hasCompetitor && !hasOss) return slice
-  if (!sentenceIsBrandDeclaration(slice)) return slice
+  const trimmed = slice.trim()
+  if (!trimmed || trimmed.endsWith('?') || trimmed.endsWith('？')) return slice
+  if (trimmed.toLowerCase().startsWith('x-anthropic-billing-header:')) return slice
 
-  const replacement = replacementMode === 'blank' ? '' : 'Claude'
+  const isDecl = sentenceIsBrandDeclaration(slice)
+  const hasHarness = cleanCompetitorBrands && RE_COMPETITOR_HARNESS_TEST.test(slice)
+  const hasExplicitVendor = cleanCompetitorBrands && RE_EXPLICIT_HARNESS_VENDOR_TEST.test(slice)
+  if (!isDecl && !hasHarness && !hasExplicitVendor) return slice
+
+  const hasCompetitor =
+    cleanCompetitorBrands &&
+    (hasHarness ||
+      hasExplicitVendor ||
+      (isDecl && (RE_PROPRIETARY_MODEL_TEST.test(slice) || RE_COMPETITOR_VENDOR_ORG_TEST.test(slice))))
+  const hasOss = isDecl && cleanOpenSourceModels && RE_OPEN_SOURCE_MODEL_TEST.test(slice)
+  if (!hasCompetitor && !hasOss) return slice
+
+  const harnessRep = replacementMode === 'blank' ? '' : 'Claude Code'
+  const modelRep = replacementMode === 'blank' ? '' : 'Claude'
+  const vendorRep = replacementMode === 'blank' ? '' : 'Anthropic'
   let current = slice
   let hitCompetitor = false
   let hitOss = false
 
-  // When both toggles are active, collapse compound vendor+model names in one pass so we never emit `Claude Claude`.
-  if (cleanCompetitorBrands && cleanOpenSourceModels) {
-    RE_COMPOUND_VENDOR_MODEL.lastIndex = 0
-    const next = current.replace(RE_COMPOUND_VENDOR_MODEL, () => {
+  if (cleanCompetitorBrands && hasHarness) {
+    RE_COMPETITOR_HARNESS.lastIndex = 0
+    const next = current.replace(RE_COMPETITOR_HARNESS, (match, offset, src) => {
+      const lower = match.toLowerCase()
+      const before = src.slice(0, offset).trimEnd().toLowerCase()
+      if (lower === 'hermes' && (before.endsWith('react native') || before.endsWith('react-native'))) return match
+      if (lower === 'antigravity' && before.endsWith('import')) return match
+      if (lower === 'cursor') {
+        if (!isDecl && !match.startsWith('C')) return match
+        if (/(?:mouse|text|database|db|sql|caret|screen|blinking)$/.test(before)) return match
+      }
       hitCompetitor = true
-      hitOss = true
-      return replacement
+      return harnessRep
     })
     if (next !== current) current = next
   }
 
-  if (cleanOpenSourceModels) {
-    RE_OPEN_SOURCE_MODEL.lastIndex = 0
-    const next = current.replace(RE_OPEN_SOURCE_MODEL, () => {
-      hitOss = true
-      return replacement
+  if (cleanCompetitorBrands && hasExplicitVendor && !isDecl) {
+    RE_EXPLICIT_HARNESS_VENDOR.lastIndex = 0
+    const next = current.replace(RE_EXPLICIT_HARNESS_VENDOR, () => {
+      hitCompetitor = true
+      return vendorRep
     })
     if (next !== current) current = next
   }
 
-  if (cleanCompetitorBrands) {
-    RE_COMPETITOR_VENDOR.lastIndex = 0
-    const next = current.replace(RE_COMPETITOR_VENDOR, () => {
-      hitCompetitor = true
-      return replacement
-    })
-    if (next !== current) current = next
+  if (isDecl) {
+    // When both toggles are active, collapse compound vendor+model names in one pass so we never emit `Claude Claude`.
+    if (cleanCompetitorBrands && cleanOpenSourceModels) {
+      RE_COMPOUND_VENDOR_MODEL.lastIndex = 0
+      const next = current.replace(RE_COMPOUND_VENDOR_MODEL, () => {
+        hitCompetitor = true
+        hitOss = true
+        return modelRep
+      })
+      if (next !== current) current = next
+    }
+
+    if (cleanOpenSourceModels) {
+      RE_OPEN_SOURCE_MODEL.lastIndex = 0
+      const next = current.replace(RE_OPEN_SOURCE_MODEL, () => {
+        hitOss = true
+        return modelRep
+      })
+      if (next !== current) current = next
+    }
+
+    if (cleanCompetitorBrands) {
+      RE_PROPRIETARY_MODEL.lastIndex = 0
+      const nextModel = current.replace(RE_PROPRIETARY_MODEL, () => {
+        hitCompetitor = true
+        return modelRep
+      })
+      if (nextModel !== current) current = nextModel
+
+      RE_COMPETITOR_VENDOR_ORG.lastIndex = 0
+      const nextVendor = current.replace(RE_COMPETITOR_VENDOR_ORG, () => {
+        hitCompetitor = true
+        return vendorRep
+      })
+      if (nextVendor !== current) current = nextVendor
+    }
   }
 
   if (current === slice) return slice
 
   if (replacementMode === 'claude') {
+    RE_DUP_CLAUDE_CODE.lastIndex = 0
+    current = current.replace(RE_DUP_CLAUDE_CODE, 'Claude Code')
     RE_DUP_CLAUDE.lastIndex = 0
     current = current.replace(RE_DUP_CLAUDE, 'Claude')
+    RE_DUP_ANTHROPIC.lastIndex = 0
+    current = current.replace(RE_DUP_ANTHROPIC, 'Anthropic')
   } else {
     current = cleanupBlankReplacement(current)
   }

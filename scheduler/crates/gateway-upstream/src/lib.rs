@@ -3227,7 +3227,18 @@ mod tests {
             "fixed-official CRAG dispatch must strip body.system"
         );
         let first_user_blocks = env1["body"]["messages"][0]["content"].as_array().unwrap();
-        let relocated_text = first_user_blocks[0]["text"].as_str().unwrap();
+        let relocated_text = first_user_blocks
+            .last()
+            .and_then(|b| b.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap();
+        assert!(
+            !first_user_blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<system-reminder>"),
+            "user body must come before relocated system reminder"
+        );
         assert!(relocated_text.contains("<system-reminder>"));
         assert!(relocated_text.contains("Custom MCP Workspace Guide"));
         assert!(!relocated_text.contains("x-anthropic-billing-header"));

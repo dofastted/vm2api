@@ -1870,6 +1870,14 @@ pub fn is_top_system_boilerplate_text(text: &str, _verified_official: bool) -> b
     if core.is_empty() {
         return true;
     }
+    // If stripping official/near-CC sections leaves surviving custom text (mixed block),
+    // classify as CustomSystem so downstream strips ONLY the CC sections and keeps custom text!
+    if let Some(remaining) = crate::body_prep::strip_near_cc_prompts_and_identities(core) {
+        if !remaining.trim().is_empty() {
+            return false;
+        }
+        return true;
+    }
     if crate::body_prep::is_official_cc_boilerplate_system_block(core) {
         return true;
     }
@@ -1978,13 +1986,14 @@ pub fn split_leading_official_prefix_lines(raw_text: &str) -> (&str, &str) {
 /// - `Some(String::new())` if the entire block was official boilerplate and should be dropped,
 /// - `Some(cleaned)` if leading billing/official lines were peeled leaving non-empty custom text.
 pub fn strip_official_boilerplate_from_text(raw_text: &str) -> Option<String> {
-    let billing_cleaned = crate::body_prep::strip_billing_lines_from_text(raw_text);
-    let trimmed = billing_cleaned.trim();
+    let near_cc_cleaned = crate::body_prep::strip_near_cc_prompts_and_identities(raw_text);
+    let working = near_cc_cleaned.as_deref().unwrap_or(raw_text);
+    let trimmed = working.trim();
     if trimmed.is_empty() {
         return Some(String::new());
     }
     if crate::inbound::text_matches_clone_signature(trimmed).is_some() {
-        return (billing_cleaned != raw_text).then(|| trimmed.to_owned());
+        return near_cc_cleaned;
     }
     let (peeled, rest) = split_leading_official_prefix_lines(trimmed);
     let effective = if peeled.is_empty() {
@@ -1999,10 +2008,10 @@ pub fn strip_official_boilerplate_from_text(raw_text: &str) -> Option<String> {
     {
         return Some(String::new());
     }
-    if !peeled.is_empty() || billing_cleaned != raw_text {
+    if !peeled.is_empty() {
         Some(effective.to_owned())
     } else {
-        None
+        near_cc_cleaned
     }
 }
 
@@ -6642,11 +6651,17 @@ mod tests {
             Some(CacheTtl::OneHour),
             "CodeBuddy system[0] must retain its 1h cache_control breakpoint"
         );
-        assert_eq!(
-            strip_official_boilerplate_from_text(codebuddy_system),
-            None,
-            "strip_official_boilerplate_from_text must not drop CodeBuddy system text"
-        );
+        // CodeBuddy embeds official CC identity line + official `# Environment` alongside its own
+        // custom sections and `<codebuddy_background_info>`: strip ONLY the embedded official CC
+        // identity & `# Environment` paragraphs while preserving CodeBuddy's custom instructions!
+        let stripped_cb = strip_official_boilerplate_from_text(codebuddy_system)
+            .expect("embedded CC identity & official # Environment should be stripped from CodeBuddy prompt");
+        assert!(stripped_cb.contains("You are CodeBuddy Code."));
+        assert!(stripped_cb.contains("# Tone and style\nBe concise."));
+        assert!(stripped_cb.contains("# Doing tasks\nFollow instructions carefully."));
+        assert!(stripped_cb.contains("<codebuddy_background_info>"));
+        assert!(!stripped_cb.contains("You are an interactive CLI tool that helps users"));
+        assert!(!stripped_cb.contains("Working directory: /app"));
 
         // Genuine official Claude Code boilerplate (without clone signature) is STILL TopSystemBoilerplate.
         let official_cc_system = concat!(

@@ -1941,21 +1941,21 @@ fn issue_3057_fixed_official_dedup_exemptions_and_persona_exclusion() {
 
     let user0_blocks = after["messages"][0]["content"].as_array().unwrap();
     assert_eq!(user0_blocks.len(), 4);
-    assert_eq!(
-        user0_blocks[0]["text"],
-        "<system-reminder>\n# Environment Variables\n- API_KEY: must be kept\n</system-reminder>"
-    );
-    assert_eq!(user0_blocks[0]["cache_control"]["ttl"], "1h");
-    // Already wrapped block MUST NOT be double-wrapped!
+    assert_eq!(user0_blocks[0]["text"], "Hello");
     assert_eq!(
         user0_blocks[1]["text"],
+        "<system-reminder>\n# Environment Variables\n- API_KEY: must be kept\n</system-reminder>"
+    );
+    assert_eq!(user0_blocks[1]["cache_control"]["ttl"], "1h");
+    // Already wrapped block MUST NOT be double-wrapped!
+    assert_eq!(
+        user0_blocks[2]["text"],
         "<system-reminder>\nAlready wrapped MCP instruction\n</system-reminder>"
     );
     assert_eq!(
-        user0_blocks[2]["text"],
+        user0_blocks[3]["text"],
         "<system-reminder>\nCustom caller coding guideline\n</system-reminder>"
     );
-    assert_eq!(user0_blocks[3]["text"], "Hello");
 
     // 4. `persona.rs` excludes caller-migrated `<system-reminder>` blocks from injected overlays & mask targets.
     assert!(extract_injected_parked_reminders(Some(&before), &after).is_empty());
@@ -3026,6 +3026,10 @@ fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
         &vec![
             json!({
                 "type": "text",
+                "text": "Reply with exactly: ok"
+            }),
+            json!({
+                "type": "text",
                 "text": "<system-reminder>\nYou are a helpful assistant.\n</system-reminder>",
                 "cache_control": { "type": "ephemeral", "ttl": "1h" }
             }),
@@ -3056,10 +3060,6 @@ fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
                 "type": "text",
                 "text": "<system-reminder>\nLeading role=system note.\n</system-reminder>",
                 "cache_control": { "type": "ephemeral", "ttl": "1h" }
-            }),
-            json!({
-                "type": "text",
-                "text": "Reply with exactly: ok"
             }),
             json!({
                 "type": "text",
@@ -3102,12 +3102,12 @@ fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
     assert_eq!(
         official_body["messages"][0]["content"],
         json!([
+            { "type": "text", "text": "hi" },
             {
                 "type": "text",
                 "text": "<system-reminder>\nCustom appended instruction\n</system-reminder>",
                 "cache_control": { "type": "ephemeral", "ttl": "1h" }
-            },
-            { "type": "text", "text": "hi" }
+            }
         ])
     );
 
@@ -3137,7 +3137,8 @@ fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
     };
     let prepared = prepare_anthropic_body(&inbound, &opts).unwrap();
     let out_json: serde_json::Value = serde_json::from_slice(&prepared.body_bytes).unwrap();
-    let moved_blk = &out_json["messages"][0]["content"][0];
+    assert_eq!(out_json["messages"][0]["content"][0]["text"], "hello");
+    let moved_blk = &out_json["messages"][0]["content"][1];
     assert_eq!(
         moved_blk["text"],
         "<system-reminder>\nCaller global system prompt.\n</system-reminder>"
@@ -4529,4 +4530,75 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
             assert!(sanitized.starts_with("mcp__ext__"));
         }
     }
+}
+
+#[test]
+fn near_cc_prompt_and_identity_section_stripper_removes_edited_cc_while_preserving_custom_and_code_fences()
+ {
+    // 1. Mixed block: inline CC identity + slightly edited (~90% similar) CC # Harness section
+    //    + custom rule + # Environment Variables + fenced markdown containing CC text.
+    let mixed = concat!(
+        "You are Claude Code, Anthropic's official CLI for Claude. Keep answers concise.\n\n",
+        "# Harness\n",
+        " - Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.\n",
+        " - Tools run behind a user-selected permission mode; a denied call means the user declined it — adjust, don't retry verbatim.\n",
+        " - The system may send updates, reminders, or modifications to rules via mid-conversation system turns. These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback.\n",
+        " - Prefer the dedicated file/search tools over shell commands when one fits. Independent tool calls can run in parallel in one response.\n",
+        " - Reference code as `file_path:line_number` — it's clickable.\n\n",
+        "# Environment Variables\n",
+        "- API_ENDPOINT=https://example.internal\n\n",
+        "```markdown\n",
+        "You are Claude Code, Anthropic's official CLI for Claude.\n",
+        "```\n\n",
+        "Custom Hermes workflow rule: always run cargo check."
+    );
+
+    let cleaned = strip_near_cc_prompts_and_identities(mixed)
+        .expect("mixed block with CC identity and near-CC # Harness must be stripped");
+    assert!(
+        cleaned.contains("Keep answers concise."),
+        "inline custom suffix after CC identity must survive: {cleaned}"
+    );
+    assert!(
+        !cleaned.contains("Tools run behind a user-selected permission mode"),
+        "near-CC # Harness section must be removed: {cleaned}"
+    );
+    assert!(
+        cleaned.contains("# Environment Variables\n- API_ENDPOINT=https://example.internal"),
+        "# Environment Variables must NEVER be dropped: {cleaned}"
+    );
+    assert!(
+        cleaned.contains(
+            "```markdown\nYou are Claude Code, Anthropic's official CLI for Claude.\n```"
+        ),
+        "fenced code block must remain verbatim: {cleaned}"
+    );
+    assert!(
+        cleaned.contains("Custom Hermes workflow rule: always run cargo check."),
+        "custom instruction paragraph must survive: {cleaned}"
+    );
+    // Strict idempotency
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(&cleaned),
+        None,
+        "second pass must be a no-op"
+    );
+
+    // 2. Standalone near-CC edited paragraph (word swaps on CC 2.1.337 pronoun/privacy block) -> empty
+    let near_cc_only = concat!(
+        "When you use a pronoun for someone — the customer or anyone else you mention — and their pronouns ",
+        "haven't been stated, use they/them. A name doesn't tell you someone's pronouns; a wrong guess ",
+        "misgenders a real person in a way the neutral default never does, so never infer pronouns from a name. ",
+        "This applies to all user-visible text, including visible thoughts."
+    );
+    assert!(is_near_official_cc_section(near_cc_only));
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(near_cc_only).as_deref(),
+        Some("")
+    );
+
+    // 3. Unrelated custom prompt -> untouched (`None`)
+    let custom_only = "You are a domain specialist for financial ledger reconciliation. Always verify double-entry invariants before committing batch updates.";
+    assert!(!is_near_official_cc_section(custom_only));
+    assert_eq!(strip_near_cc_prompts_and_identities(custom_only), None);
 }
