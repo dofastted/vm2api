@@ -25,6 +25,7 @@ import {
   ensureImage,
   imagePresent,
   listImages,
+  pruneDanglingImages,
   removeImageTag,
   sshDocker,
 } from './docker-remote.mjs'
@@ -265,7 +266,7 @@ export function slotImageCheck(ref, present) {
  * `current` (vm2api/kin-slot-<kernel>); KVM images and other repos are never touched.
  * No force: an image a container still uses (even stopped) stays. Returns removed refs.
  */
-export async function pruneStaleSlotImages(nodeId, current, { connect } = {}) {
+export async function pruneStaleSlotImages(nodeId, current, { connect, pruneDangling = pruneDanglingImages } = {}) {
   const keep = new Set(current)
   const repos = new Set(current.map((ref) => ref.slice(0, ref.lastIndexOf(':'))))
   const docker = connect || sshDocker(clusterManager().client(nodeId))
@@ -276,6 +277,10 @@ export async function pruneStaleSlotImages(nodeId, current, { connect } = {}) {
       if (!repos.has(repo) || keep.has(tag)) continue
       if (await removeImageTag(docker, tag)) removed.push(tag)
     }
+  }
+  const dangling = await pruneDangling(docker)
+  if (dangling?.error) {
+    console.warn(`[cluster] dangling image prune ${nodeId} failed: ${dangling.error}`)
   }
   return removed
 }
@@ -291,7 +296,7 @@ const warming = new Map()
  * a second call while it runs returns the same promise. Off with
  * `cluster.slot_image_warm: false`.
  *
- * When every kernel is current, older tags of those same image repos are removed
+ * As each kernel becomes current, older tags of its image repo are removed
  * (pruneStaleSlotImages): each hash change would otherwise leave ~5 GB behind per node.
  *
  * Resolves to [{ kernel, status, ref, built }]; never rejects.
@@ -313,6 +318,7 @@ export function warmNodeSlotImages(
   if (health && health.docker?.ok !== true) return Promise.resolve([])
   const run = (async () => {
     const results = []
+    let hadFailure = false
     for (const kernel of kernels) {
       let job
       try {
@@ -320,9 +326,28 @@ export function warmNodeSlotImages(
       } catch (err) {
         job = { status: 'failed', ref: null, log: String(err?.message || err) }
       }
+      if (
+        job.status !== 'done' &&
+        /no space left on device/i.test(job.log || '') &&
+        bound?.manager?.linkReady?.(nodeId) !== false
+      ) {
+        try {
+          await prune(nodeId, [])
+        } catch (err) {
+          logger.warn?.(`[cluster] dangling image prune ${nodeId} before retry failed: ${err?.message || err}`)
+        }
+        if (bound?.manager?.linkReady?.(nodeId) !== false) {
+          try {
+            job = await awaitSlotImageBuild(start(nodeId, kernel))
+          } catch (err) {
+            job = { status: 'failed', ref: null, log: String(err?.message || err) }
+          }
+        }
+      }
       const built = job.status === 'done' && !/跳过传输/.test(job.log || '')
       results.push({ kernel, status: job.status, ref: job.ref || null, built })
       if (job.status !== 'done') {
+        hadFailure = true
         const last = String(job.log || '')
           .trim()
           .split('\n')
@@ -333,17 +358,20 @@ export function warmNodeSlotImages(
       } else if (built) {
         logger.log?.(JSON.stringify({ event: 'slot-image-warm', node: nodeId, kernel, ref: job.ref }))
       }
+      if (job.status === 'done' && job.ref) {
+        try {
+          const removed = await prune(nodeId, [job.ref])
+          if (removed.length) logger.log?.(JSON.stringify({ event: 'slot-image-prune', node: nodeId, removed }))
+        } catch (err) {
+          logger.warn?.(`[cluster] slot image prune ${nodeId} ${kernel} failed: ${err?.message || err}`)
+        }
+      }
     }
-    // Old tags only go once every warmed kernel has its current image: never leave a node with none.
-    if (results.length === kernels.length && results.every((r) => r.status === 'done' && r.ref)) {
+    if (hadFailure && bound?.manager?.linkReady?.(nodeId) !== false) {
       try {
-        const removed = await prune(
-          nodeId,
-          results.map((r) => r.ref),
-        )
-        if (removed.length) logger.log?.(JSON.stringify({ event: 'slot-image-prune', node: nodeId, removed }))
+        await prune(nodeId, [])
       } catch (err) {
-        logger.warn?.(`[cluster] slot image prune ${nodeId} failed: ${err?.message || err}`)
+        logger.warn?.(`[cluster] dangling image prune ${nodeId} failed: ${err?.message || err}`)
       }
     }
     return results
