@@ -2607,13 +2607,13 @@ fn parse_inline_tool_op(btype: &str, bobj: &Map<String, Value>) -> Option<Inline
         }
         "tool_removal" => {
             let tool_name = bobj
-                .get("tool_name")
+                .get("tool")
+                .and_then(|t| t.get("name").or_else(|| t.get("tool_name")))
+                .or_else(|| bobj.get("tool_name"))
                 .or_else(|| bobj.get("name"))
-                .or_else(|| {
-                    bobj.get("tool")
-                        .and_then(|t| t.get("tool_name").or_else(|| t.get("name")))
-                })
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or_default()
                 .to_owned();
             Some(InlineToolOp::ToolRemoval { tool_name })
