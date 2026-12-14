@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.199 — 2026-12-14 · 修复固定官方模式剥离 `<total_tokens>` 样板块丢失尾部 `cache_control` 断点并建立 Node/Rust 双端断点守恒与尾部滚动守卫（#4202，Fixes #4195），补齐 Rust 网关 SSE 保活饿死与非流式 55s 超时保护（#4201）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.198` 之后合入 `origin/dev`（`89f665887`）的 3 个合并 PR（`#4201`、`#4202`、`#4204`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本，直接升级控制面镜像至 `v2.0.199` 即可生效。
+
+- **Prompt Cache 断点守恒与尾部滚动覆盖双端加固**（#4202，Fixes #4195）：
+  - **消除 `system[]` 迁入 `messages[0]` 静态假断点（对齐原生 CC 2.1.337 / CRAG 布局）**：固定官方模式（`official` / `official_full`）下，Node `dedupAndRelocateSystemForFixedOfficial()` 与 Rust `assemble_cc_messages()` 将调用方 `system[]` 文本包入 `<system-reminder>` 迁入 `messages[0]` 时不再复制其 `cache_control`（TTL 意图已由入站解析保留），释放消息区断点槽给滚动断点并避免 `m0` 僵尸断点欺骗下游兜底或引发 TTL 倒挂。
+  - **块剥离断点守恒（Backward Carry-Over）**：Node 在 `third-party-system.mjs` 新增 `attachCarriedCacheControl()`，统一收口 `extractThirdPartySystemMessages()` → `placeSystemTextInHistory()` / `foldThirdPartyRoleSystemMessages()` / `relocateThirdPartySystem()`，剥离 `<total_tokens>N tokens left</total_tokens>`、空白块、billing/boilerplate 等样板块时将附着的 `cache_control`（剥离 `scope: "global"`）向前顺延至紧邻的最近可缓存非 `thinking` 块；Rust 在 `body_prep.rs` 对齐 standalone `<total_tokens>` 识别，并在 `cc_native.rs`（`StagedMessage::CarryBreakpoint`、`attach_carried_breakpoint_to_out_messages`）与 `crag_uds.rs`（`carry_system_cache_control_backward`）实现同等向前顺延转移。
+  - **出站尾部覆盖终态守卫与预留预算对齐**：Node 在 `cache-ttl.mjs` 新增 `hasTailMessageBreakpoint()` 与 `ensureRollingMessageTailBreakpoint()`，接入 `crag-print-prompt.mjs`（`budgetCragV4TemplateCache`）、`outbound-attempt.mjs`（`fixedDirectSpec` / `shapedFallback`）、`cache-ttl.mjs`（`applyCacheBreakpoints`）与 `handle-protocol.mjs`（`renderApiAttemptBody`）；Rust 在 `apply_cc_2_1_337_rolling_cache_and_repair()` 中确保多轮对话尾部无断点时强制补打并按 `4 - reserved_gateway_system_breakpoints` 优先淘汰陈旧/注入断点，保障长对话跨轮前缀稳定与单调 TTL。
+- **Rust 网关 SSE 保活饿死与非流式 55s 504 修复**（#4201）：
+  - 在 `scheduler/crates/gateway-proto/src/{sse.rs,wire/anthropic.rs}` 与 `scheduler/crates/gateway-upstream/src/{unified.rs,failover.rs}` 细化下游有效输出计数与保活策略，仅在成功向下游发送非空数据后重置保活计时；Raw 与转换流按块状态为 Claude CLI 发送 `ping` 或 noop delta 并补齐 failover 保活；整合 `#4198` 的 `message_start` 顺序、实质进展超时与 `409`/`410` 处理，避免长思考期间约 127s 静默断连及非流式 55s 504。
+- **合并历史基线同步**（#4204）：对齐 `main`/`dev` 合并基线（零文件变更），消除双 merge base 误报冲突。
+- **验证与未验证项**：PR `#4201`（head `16286e733`：`changes`、`rust`、`ci` 全绿）、PR `#4202`（head `5bc738e82`：`changes`、`backend`、`rust`、`ci` 全绿，含本地 Node CLI replay 9/9 基线对照与 Rust `+1.86.0 check-gate` 1,125/1,125 通过及手破验证）与 PR `#4204`（head `83e68856e`，零文件变更基线对齐）均已验收合入 `origin/dev`（`89f665887`）；`deploy/payload.json` 与 `v2.0.198` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与发布资产由 `release.yml` 流水线构建并校验。
+
 ## 2.0.198 — 2026-12-14 · P0 热修：修复非流式长响应 55s 误杀触发 409 冷却死循环、补齐 CRAG 终态 409/410 透传与流式保活饿死（#4198），支持 `gemini-nano-banana-3` 默认图像模型与 Responses SSE 规范（#4196）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.197` 之后合入 `origin/dev`（`916d25c81`）的 2 个修复 PR（`#4196`、`#4198`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json` 与 `docker/`；本版更新了宿主机脚本 `scripts/gemini-host.py`（#4196，将 `gemini-nano-banana-*` 纳入图像输出模型识别），启用宿主机 `vm2api-gemini` 的实例升级控制面后建议按需同步更新宿主机脚本；升级控制面镜像至 `v2.0.198` 即可修复非流式长对话 55s 中断与 `409 partial_provider_output_nonretryable` 连续重试风暴。
