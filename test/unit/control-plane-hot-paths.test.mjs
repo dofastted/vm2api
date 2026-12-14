@@ -179,7 +179,7 @@ test('a lookup that lands while an async write is in flight does not outlive the
   assert.equal(repo.getOwner('env-a'), null)
 })
 
-test('GET /api/panel/gemini batch-prefetches PG stores, reuses unchanged views across +1 account, and surfaces Rust live inflight & OAuth effective_max_concurrency=1', async () => {
+test('GET /api/panel/gemini batch-prefetches PG stores, reuses unchanged views, and preserves Rust live OAuth capacity', async () => {
   const envs = Array.from({ length: 55 }, (_, i) => ({
     id: `gemini-${String(i).padStart(24, '0')}`,
     name: `acct-${i}`,
@@ -283,7 +283,7 @@ test('GET /api/panel/gemini batch-prefetches PG stores, reuses unchanged views a
       node_id: envs[1].id,
       schedulable: true,
       in_flight: 1,
-      max_concurrency: 1,
+      max_concurrency: 20,
       max_sessions: 20,
     },
   ]
@@ -375,18 +375,17 @@ test('GET /api/panel/gemini batch-prefetches PG stores, reuses unchanged views a
   assert.equal(counts.proxySnap, 1)
   assert.ok(counts.settingsGet <= 2, `expected <=2 settings reads via snapshot, got ${counts.settingsGet}`)
 
-  // Rust live in_flight overrides legacy Node inflight=0, and OAuth effective_max_concurrency is 1.
+  // Rust live in_flight overrides legacy Node inflight=0 and preserves OAuth account capacity.
   const apiKeyRow = first.body.data.environments[0]
   const oauthBusyRow = first.body.data.environments[1]
   const oauthIdleRow = first.body.data.environments[2]
   assert.equal(apiKeyRow.inflight, 3)
   assert.equal(apiKeyRow.effective_max_concurrency, 12)
   assert.equal(oauthBusyRow.inflight, 1)
-  assert.equal(oauthBusyRow.effective_max_concurrency, 1)
-  assert.equal(oauthBusyRow.restricted, true)
-  assert.ok(oauthBusyRow.restrict_reasons.includes('seats_full'))
+  assert.equal(oauthBusyRow.effective_max_concurrency, 20)
+  assert.equal(oauthBusyRow.restricted, false)
   assert.equal(oauthIdleRow.inflight, 0)
-  assert.equal(oauthIdleRow.effective_max_concurrency, 1)
+  assert.equal(oauthIdleRow.effective_max_concurrency, 20)
 
   // Adding 1 more account invalidates inventoryCache without rebuilding the 55 unchanged views.
   const createReq = {

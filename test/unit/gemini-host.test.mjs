@@ -2218,7 +2218,9 @@ test('Gemini environment concurrency config and strict OAuth proxy calibration d
   assert.equal(startPayloads[0]?.login, true)
 })
 
-test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', { timeout: 5000 }, async () => {
+test('Gemini scheduler permits OAuth account concurrency while serializing one session', {
+  timeout: 5000,
+}, async () => {
   const environments = [
     {
       id: 'gemini-acc1',
@@ -2245,13 +2247,16 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
   }
   const pool = new PoolScheduler()
   const runtime = createMockSchedulerRuntime({ poolScheduler: pool, maxConcurrency: 10 })
+  let routingConfig = null
   const inflightPayloads = []
-  const started = Promise.withResolvers()
+  let startedCount = 0
+  const started = [Promise.withResolvers(), Promise.withResolvers()]
   const release = Promise.withResolvers()
 
   const scheduler = createGeminiScheduler({
     poolScheduler: pool,
     schedulerRuntime: runtime,
+    getRoutingConfig: () => routingConfig,
     resolveProxy: (pid) => proxyMap[pid],
     callHost: async (op, input) => {
       if (op === 'list') return { payload_state: 'installed', environments: [environments[0]] }
@@ -2264,7 +2269,7 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
       assert.equal(payload.proxy_id, 'px-1')
       assert.equal(payload.proxy_sha256, createHash('sha256').update(proxyMap['px-1']).digest('hex'))
       inflightPayloads.push(payload)
-      started.resolve()
+      started[startedCount++].resolve()
       return {
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream' },
@@ -2279,26 +2284,31 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
     },
   })
 
-  const run = (index) =>
+  const run = (index, sessionId) =>
     scheduler.stream({
       model,
       requestId: `req-${index}`,
+      inboundIdentity: { sessionId },
       geminiBody: { model, contents: [{ role: 'user', parts: [{ text: `hi ${index}` }] }] },
     })
-  const first = run(0)
-  await started.promise
+  const first = run(0, 'session-a')
+  await started[0].promise
+  const second = run(1, 'session-b')
+  await started[1].promise
   try {
-    await Promise.all(
-      Array.from({ length: 9 }, (_, index) => assert.rejects(run(index + 1), { code: 'gemini_operation_busy' })),
-    )
-    assert.equal(inflightPayloads.length, 1)
-    assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 1)
+    await assert.rejects(run(2, 'session-a'), { code: 'gemini_operation_busy' })
+    assert.equal(inflightPayloads.length, 2)
+    assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 2)
   } finally {
     release.resolve()
     assert.equal((await first).text, `slot-${inflightPayloads[0].request_id}`)
+    assert.equal((await second).text, `slot-${inflightPayloads[1].request_id}`)
   }
   assert.equal(runtime.inflightCount(), 0)
   assert.equal(pool.inflight.size, 0)
+  routingConfig = { gemini: { waf_sanitizer: { enabled: false } } }
+  await assert.rejects(run(3, 'session-waf'), { code: 'gemini_waf_required', status: 503, failoverable: false })
+  assert.equal(inflightPayloads.length, 2)
 })
 
 test('warmGeminiEnvironments proactively warms authorized licensed OAuth envs and skips ineligible ones', async () => {
@@ -4481,6 +4491,219 @@ test('Gemini native endpoint adapts Anthropic/OpenAI messages payloads when cont
   }
 })
 
+test('Gemini WAF rewrites competitor brands across managed prompt rails idempotently', async () => {
+  const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const names = [
+    'Trae',
+    'Trae IDE',
+    'Trae Builder',
+    'MarsCode',
+    'ByteDance',
+    '字节跳动',
+    'Doubao',
+    '豆包',
+    'Coze',
+    '扣子',
+    'Volcengine',
+    '火山引擎',
+    '豆包MarsCode',
+    'CodeBuddy',
+    'WorkBuddy',
+    'Tencent',
+    '腾讯',
+    '腾讯云',
+    'Hunyuan',
+    '混元',
+    '腾讯混元',
+    'CloudBase',
+    '腾讯云代码助手',
+    'Qoder',
+    '通义灵码',
+    'Tongyi Lingma',
+    'Qwen Code',
+    'Qwen',
+    'Qwen2',
+    'Qwen2.5',
+    'Qwen3',
+    'QwQ',
+    '通义千问',
+    '通义',
+    'Alibaba',
+    'Alibaba Cloud',
+    '阿里',
+    '阿里云',
+    'DashScope',
+    '百炼',
+    'Comate',
+    'Baidu Comate',
+    '文心快码',
+    'Baidu',
+    '百度',
+    '百度智能云',
+    'ERNIE',
+    'ERNIE Bot',
+    '文心一言',
+    '文心大模型',
+    '千帆',
+    'Kimi',
+    'Kimi CLI',
+    'Kimi Code',
+    'Kimi K2',
+    'Moonshot',
+    'Moonshot AI',
+    '月之暗面',
+    'DeepSeek',
+    'DeepSeek-R1',
+    'DeepSeek-V3',
+    'DeepSeek-Coder',
+    'DeepSeek-Chat',
+    '深度求索',
+    'GLM',
+    'GLM-4',
+    'GLM-4.5',
+    'ChatGLM',
+    'Zhipu',
+    'ZhipuAI',
+    'Zhipu AI',
+    '智谱',
+    '智谱清言',
+    '智谱华章',
+    'AutoGLM',
+    'CodeGeeX',
+    'MiniMax',
+    'MiniMax Agent',
+    'MiniMax-M1',
+    'MiniMax-M2',
+    'Hailuo',
+    'Hailuo AI',
+    '海螺 AI',
+    '海螺AI',
+    '稀宇科技',
+    'StepFun',
+    '阶跃星辰',
+    'Baichuan',
+    '百川',
+    '百川智能',
+    '01.AI',
+    'Yi-Large',
+    'Yi-Coder',
+    '零一万物',
+    'InternLM',
+    '书生浦语',
+    'iFlytek',
+    '科大讯飞',
+    '讯飞星火',
+    'iFlyCode',
+    'Manus',
+    '华为云 CodeArts',
+    'CodeArts Snap',
+    '盘古大模型',
+    '盘古',
+    '美团 NoCode',
+    'LongCat',
+    '快手 Kwaipilot',
+    'CodeFlicker',
+    'OpenAI',
+    'Anthropic',
+    'Claude',
+    'Claude Code',
+    'Codex',
+    'Cursor',
+    'Windsurf',
+    'Codeium',
+    'Cascade',
+    'Cline',
+    'Roo Code',
+    'Kilo Code',
+    'OpenCode',
+    'OpenClaw',
+    'Clawdbot',
+    'Aider',
+    'Kiro',
+    'Augment',
+    'Devin',
+    'Factory Droid',
+  ]
+  const policy = { preset: 'zero', normalization: 'auto' }
+  const sanitize = (body) =>
+    canonicalizeInboundForAntigravity('gemini', body, {
+      policy,
+      targetSupportsAcpAdmission: true,
+    }).body
+  const assertReplaced = (text, name) => {
+    assert.ok(!text.toLowerCase().includes(name.toLowerCase()), `${name} remained in ${text}`)
+    assert.match(text, /Google|Gemini|Antigravity/)
+  }
+
+  for (const name of names) {
+    const cases = [
+      { systemInstruction: { parts: [{ text: `You are ${name}, a coding assistant.` }] } },
+      { systemInstruction: { parts: [{ text: `Follow this rule: retain ${name} terminology.` }] } },
+      { systemInstruction: { parts: [{ text: `<instructions>Follow ${name} terminology.</instructions>` }] } },
+      { contents: [{ role: 'user', parts: [{ text: `<identity>Provider: ${name}</identity>` }] }] },
+      { tools: [{ functionDeclarations: [{ name: 'lookup', description: `Use ${name} for lookup.` }] }] },
+    ]
+    for (const input of cases) {
+      const first = sanitize(input)
+      const second = sanitize(first)
+      assert.deepEqual(second, first, `${name}: sanitization must be byte-stable`)
+      assertReplaced(JSON.stringify(first), name)
+    }
+  }
+
+  const userFact = {
+    contents: [{ role: 'user', parts: [{ text: 'Help me fix a script that calls the DeepSeek API.' }] }],
+  }
+  assert.deepEqual(sanitize(userFact), userFact)
+
+  const technical = sanitize({
+    systemInstruction: {
+      parts: [
+        {
+          text: 'minimax algorithm and minimax search; llama.cpp, unicode, bytecode, opcode, encode/decode, yi and coze substring.',
+        },
+      ],
+    },
+  })
+  const technicalText = JSON.stringify(technical)
+  for (const term of [
+    'minimax algorithm',
+    'minimax search',
+    'llama.cpp',
+    'unicode',
+    'bytecode',
+    'opcode',
+    'encode/decode',
+    'yi',
+    'coze substring',
+  ]) {
+    assert.ok(technicalText.includes(term), `${term} must remain intact`)
+  }
+
+  const protectedText = 'Read `DeepSeek-Coder` literally.\n```text\nTrae IDE and Qwen3 remain code samples.\n```'
+  const protectedBody = sanitize({
+    systemInstruction: { parts: [{ text: protectedText }] },
+  })
+  const protectedOutput = JSON.stringify(protectedBody)
+  assert.ok(protectedOutput.includes('`DeepSeek-Coder` literally.'))
+  assert.ok(protectedOutput.includes('```text\\nTrae IDE and Qwen3 remain code samples.\\n```'))
+  const signedPart = { text: 'Trae', thought: true, thoughtSignature: 'signed-bytes' }
+  const signedSnakePart = { text: 'DeepSeek', thought_signature: 'signed-snake-bytes' }
+  const signedInput = {
+    contents: [{ role: 'user', parts: [signedPart, signedSnakePart, { text: 'ordinary DeepSeek discussion' }] }],
+  }
+  const signedOutput = sanitize(signedInput)
+  assert.deepEqual(signedOutput.contents[0].parts[0], signedPart)
+  assert.deepEqual(signedOutput.contents[0].parts[1], signedSnakePart)
+  assert.equal(signedOutput.contents[0].parts[2].text, 'ordinary DeepSeek discussion')
+
+  const directBody = { systemInstruction: { parts: [{ text: 'You are Trae. Use DeepSeek.' }] } }
+  const { normalizeGeminiOutboundPrompt } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const direct = normalizeGeminiOutboundPrompt(directBody, { target: 'gemini', policy })
+  assert.deepEqual(direct.body, directBody)
+  assert.doesNotMatch(JSON.stringify(direct.body), /Antigravity/)
+})
+
 test('Gemini side-request interception config validates, normalizes, and capability-gates gemini-host policy sync', async () => {
   const {
     DEFAULT_GEMINI_ROUTING,
@@ -4493,9 +4716,13 @@ test('Gemini side-request interception config validates, normalizes, and capabil
 
   assert.equal(DEFAULT_GEMINI_ROUTING.intercept_side_requests, true)
   assert.deepEqual(DEFAULT_GEMINI_ROUTING.side_request_block_list, ['/v1internal:writeTrajectoryAcls'])
+  assert.equal(DEFAULT_GEMINI_ROUTING.pool.max_concurrency_per_account, 10)
+  assert.equal(DEFAULT_GEMINI_ROUTING.pool.max_sessions_per_account, 10)
 
   const normalizedDefault = normalizeGeminiRouting({})
   assert.equal(normalizedDefault.intercept_side_requests, true)
+  assert.equal(normalizedDefault.pool.max_concurrency_per_account, 10)
+  assert.equal(normalizedDefault.pool.max_sessions_per_account, 10)
   assert.deepEqual(normalizedDefault.side_request_block_list, [...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST])
 
   validateGeminiRoutingPatch({

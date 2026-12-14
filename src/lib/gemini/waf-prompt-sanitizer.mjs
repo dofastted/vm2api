@@ -310,6 +310,12 @@ const RE_KNOWN_CLIENT_DECLARATION = new RegExp(
 // and ambiguous technical tokens (`meta`, `glm`, `minimax`, `llama`, `deepseek`) carry strict anti-false-positive guards.
 const COMPETITOR_BRANDS_SOURCE =
   '(?:' +
+  // Harness and coding-agent names must precede shorter model/provider alternatives.
+  '\\b(?:trae(?:[ \\t]+(?:ide|builder))?|marscode|豆包marscode|codebuddy|workbuddy|qoder|tongyi[ \\t]+lingma|qwen[ \\t]+code|comate|baidu[ \\t]+comate|kimi[ \\t]+(?:cli|code)|iflycode|auto[ \\t]*glm|codegee?x|cloudbase|coze|扣子|codearts(?:[ \\t]+snap)?|华为云[ \\t]+codearts|美团[ \\t]+nocode|nocode|longcat|kwaipilot|快手[ \\t]+kwaipilot|codeflicker|manus|cursor(?:[ \\t]+(?:ai|agent))?|windsurf|codeium|cascade|cline|roo[ \\t]+code|kilo[ \\t]+code|opencode|openclaw|clawdbot|aider|kiro|augment(?:[ \\t]+code)?|devin|factory[ \\t]+droid|github[ \\t]+copilot|gemini[ \\t]+cli|gemini[ \\t]+code[ \\t]+assist)\\b' +
+  '|(?:字节跳动|火山引擎|腾讯混元|腾讯云代码助手|腾讯云|腾讯|阿里云|阿里|百炼|百度智能云|百度|千帆|华为云|华为|美团|快手|盘古大模型|盘古|扣子)' +
+  '|\\b(?:bytedance|byte[ \\t]+dance|volcengine|tencent|alibaba(?:[ \\t]+cloud)?|dashscope|baidu|ernie(?:[ \\t]+bot)?|moonshot(?:[ \\t]+ai)?|zhipu(?:[ \\t]*ai)?|hailuo(?:[ \\t]+ai)?|stepfun|baichuan|01\\.ai|iflytek|huawei|meituan)\\b' +
+  '|(?:月之暗面|深度求索|智谱清言|智谱华章|智谱|稀宇科技|稀宇|海螺[ \\t]*ai|海螺|阶跃星辰|百川智能|百川大模型|百川|零一万物|书生浦语|科大讯飞|讯飞星火|腾讯混元|混元|通义千问|通义灵码|通义|豆包|文心快码|文心一言|文心大模型|文心)' +
+  '|\\b(?:anthropic|claude(?:[ \\t]+code)?|openai|chatgpt|gpt-[0-9][a-z0-9.-]{0,20}|codex(?:[ \\t]+cli)?|factory[ \\t]+droid)\\b' +
   "\\bmeta(?:'s|’s)?[ \\t]+(?:code[ \\t]?)?llama(?:[ \\t]+v?[0-9]+(?:\\.[0-9]+)?|-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}\\b(?!\\.cpp\\b|-cpp\\b|[_/])" +
   '|\\bmeta[ \\t]+(?:ai|platforms)\\b' +
   '|(?<=\\b(?:by|from|at)[ \\t]{1,3})meta\\b(?![ \\t]+(?:tag|tags|data|info|class|model|models|programming|analysis|learning|description|viewport|charset|name|property|content)\\b|[-_:/]|\\.[a-z0-9]|>)' +
@@ -324,10 +330,11 @@ const COMPETITOR_BRANDS_SOURCE =
   '|(?<![a-z0-9._/-])z\\.ai\\b(?![/]|\\.[a-z0-9])' +
   '|\\bchatglm(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}\\b(?![_/])' +
   '|\\bglm-[0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}\\b(?![_/])' +
-  '|(?<=\\b(?:by|on|from)[ \\t]{1,3})glm\\b(?!::|[/_-]|\\.[a-z0-9]|[ \\t]+(?:library|header|math|matrix|vector|vec|regression|statistics)\\b)' +
+  '|\\bglm\\b(?!::|[/_-]|\\.[a-z0-9]|[ \\t]+(?:library|header|math|matrix|vector|vec|regression|statistics)\\b)' +
   '|\\bdeepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?\\b(?!-(?:proxy|cli|sdk|plugin|adapter)\\b|[_/]|\\.[a-z0-9])' +
   '|\\bqwen(?:[0-9]+(?:\\.[0-9]+)?)?(?:-(?:coder|max|plus|turbo|long|vl|omni|audio|math|instruct|preview|next|[0-9]+b)(?:\\.[0-9]+)?){0,3}\\b(?!-(?:harness|proxy|cli|sdk)\\b|[_/]|\\.[a-z0-9])' +
   '|\\bqwq(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){1,2}\\b' +
+  '|\\bqwq\\b' +
   '|\\bmistral[ \\t]+ai\\b' +
   '|\\b(?:mistral|mixtral|codestral|devstral)(?:-(?:large|medium|small|tiny|nemo|saba|embed|instruct|[0-9]+[a-z0-9]*)(?:\\.[0-9]+)?){0,2}\\b(?!-(?:harness|proxy|cli|sdk)\\b|[_/]|\\.[a-z0-9])' +
   '|\\bxai(?:[ \\t]+grok(?:-[0-9a-z]+(?:\\.[0-9a-z]+)?){0,2})?\\b' +
@@ -359,6 +366,10 @@ const COMPETITOR_BRANDS_SOURCE =
 
 const RE_COMPETITOR_BRANDS = new RegExp(COMPETITOR_BRANDS_SOURCE, 'gi')
 const RE_COMPETITOR_BRANDS_TEST = new RegExp(COMPETITOR_BRANDS_SOURCE, 'i')
+const RE_HARNESS_BRAND =
+  /^(?:trae(?:[ \t]+(?:ide|builder))?|marscode|豆包marscode|codebuddy|workbuddy|qoder|tongyi[ \t]+lingma|qwen[ \t]+code|comate|baidu[ \t]+comate|kimi[ \t]+(?:cli|code)|iflycode|auto[ \t]*glm|codegee?x|cloudbase|coze|扣子|codearts(?:[ \t]+snap)?|华为云[ \t]+codearts|美团[ \t]+nocode|nocode|longcat|kwaipilot|快手[ \t]+kwaipilot|codeflicker|manus|cursor(?:[ \t]+(?:ai|agent))?|windsurf|codeium|cascade|cline|roo[ \t]+code|kilo[ \t]+code|opencode|openclaw|clawdbot|aider|kiro|augment(?:[ \t]+code)?|devin|factory[ \t]+droid|github[ \t]+copilot|gemini[ \t]+cli|gemini[ \t]+code[ \t]+assist)$/i
+const RE_MODEL_BRAND =
+  /^(?:deepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\.[0-9]+)?)?|kimi(?:[ \t]+k[0-9]+(?:\.[0-9]+)?|-(?:k[0-9]+|vl|dev|research|audio|instruct)(?:-[a-z0-9]+)?)?|moonshot(?:[ \t]+ai)?|minimax(?:[ \t]+ai|-(?:m[0-9]+|text|abab)(?:\.[0-9]+)?)?|hailuo(?:[ \t]+ai)?|chatglm(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+)?|glm(?:-[0-9]+(?:\.[0-9]+)?)?|zhipu(?:[ \t]*ai)?|qwen[0-9]*(?:\.[0-9]+)?|qwq(?:-[a-z0-9]+)?|ernie(?:[ \t]+bot)?|yi-(?:large|coder|lightning|vision|medium|spark|[0-9]+(?:\.[0-9]+)?)|baichuan(?:[ \t-]?[0-9]+(?:\.[0-9]+)?)?|internlm[0-9]*(?:\.[0-9]+)?|hunyuan(?:-[a-z0-9]+)?|doubao(?:-[a-z0-9]+)?|claude(?:[ \t]+code)?|chatgpt|gpt-[0-9][a-z0-9.-]{0,20}|llama(?:[ \t-][0-9a-z.]+)?|mistral|mixtral|codestral|devstral|grok(?:-[0-9a-z.]+)?)$/i
 
 const RE_STANDALONE_PROVENANCE_DECLARATION =
   /^[ \t]*[-*•]?[ \t]*(?:(?:(?:powered|created|built|made|developed|designed|trained|maintained|published|released|provided|authored|written)[ \t]+(?:by|on|upon|at|for)|based[ \t]+on|running[ \t]+(?:inside|in|within|on)|integrated[ \t]+(?:into|in)|architecture[ \t]+(?:by|under)|model[ \t]+(?:by|from|under))\b|(?:(?:本?模型|本?助手|本?ai|系统)?(?:由|基于|采用)[^.!?。！？\r\n]{0,25}?(?:开发|研发|制作|构建|训练|推出|提供|打造|驱动|支持|架构|模型)))/i
@@ -2392,12 +2403,16 @@ export function scrubOpenClawHermesIdentity(text) {
     ) {
       return full
     }
-    return formatIdentityWithVerbAndTail(verb, 'You are a coding assistant in Antigravity CLI.', tail)
+    return formatIdentityWithVerbAndTail(
+      verb,
+      'You are a coding assistant powered by Google Gemini in Antigravity CLI.',
+      tail,
+    )
   })
   RE_OPENCLAW_HERMES_DECL_CJK.lastIndex = 0
   current = current.replace(RE_OPENCLAW_HERMES_DECL_CJK, (full, tail, offset, src) => {
     if (tail === '?' || tail === '？' || hasQuestionTerminator(src, offset + full.length)) return full
-    return `你是 Antigravity CLI 的编程助手${tail || ''}`
+    return `你是 Google Gemini 驱动的 Antigravity CLI 编程助手${tail || ''}`
   })
   return current
 }
@@ -2407,12 +2422,16 @@ export function scrubCompetitorHarnessIdentity(text) {
   RE_COMPETITOR_HARNESS_DECL_EN.lastIndex = 0
   let current = text.replace(RE_COMPETITOR_HARNESS_DECL_EN, (full, verb, tail, offset, src) => {
     if (tail === '?' || tail === '？' || hasQuestionTerminator(src, offset + full.length)) return full
-    return formatIdentityWithVerbAndTail(verb, 'You are a coding assistant in Antigravity.', tail)
+    return formatIdentityWithVerbAndTail(
+      verb,
+      'You are a coding assistant powered by Google Gemini in Antigravity.',
+      tail,
+    )
   })
   RE_COMPETITOR_HARNESS_DECL_CJK.lastIndex = 0
   current = current.replace(RE_COMPETITOR_HARNESS_DECL_CJK, (full, tail, offset, src) => {
     if (tail === '?' || tail === '？' || hasQuestionTerminator(src, offset + full.length)) return full
-    return `你是 Antigravity 的编程助手${tail || ''}`
+    return `你是 Google Gemini 驱动的 Antigravity 编程助手${tail || ''}`
   })
   return current
 }
@@ -2460,7 +2479,14 @@ export function normalizeStructuralClientPersona(text, { preserveLegacyAppositiv
   const { text: protectedText, placeholders } = protectCodeBlocks(text, { includeInline: true })
   let current = protectedText
   const rulesApplied = new Set()
-  const neutralForVerb = (verb) => (/^act/i.test(verb) ? 'Act as a coding assistant' : 'You are a coding assistant')
+  const neutralForVerb = (verb) =>
+    /^act/i.test(verb)
+      ? 'Act as a coding assistant powered by Google Gemini in Antigravity'
+      : 'You are a coding assistant powered by Google Gemini in Antigravity'
+  const isRedundantRoleAppositive = (value) =>
+    /^,[ \t]*(?:an?[ \t]+)?(?:(?:AI|coding|helpful|trusted|software)[ \t]+){0,2}(?:assistant|agent|programmer|engineer)\b/i.test(
+      value || '',
+    )
 
   if (preserveLegacyAppositive) {
     RE_LEGACY_NAMED_CLI_PERSONA.lastIndex = 0
@@ -2485,6 +2511,7 @@ export function normalizeStructuralClientPersona(text, { preserveLegacyAppositiv
       if (!appositive && !/[A-Z]/.test(idClean) && !KNOWN_LOWERCASE_COMPOUND_PERSONAS.has(idLower)) return full
       if (hasQuestionTerminator(source, offset + full.length)) return full
       const base = neutralForVerb(verb)
+      if (isRedundantRoleAppositive(appositive)) return base
       if (appositive && containsCrossClauseMarker(appositive)) {
         return `${base}${appositive}`
       }
@@ -2509,6 +2536,7 @@ export function normalizeStructuralClientPersona(text, { preserveLegacyAppositiv
       if (containsCrossClauseMarker(appositive)) return full
       if (hasQuestionTerminator(source, offset + full.length)) return full
       const base = neutralForVerb(verb)
+      if (isRedundantRoleAppositive(appositive)) return base
       if (preserveLegacyAppositive && LEGACY_GUARDED_CLI_SET.has(idLower)) {
         rulesApplied.add('cli_identity_guarded_cli')
         return `${base}${appositive}`
@@ -2527,7 +2555,7 @@ export function normalizeStructuralClientPersona(text, { preserveLegacyAppositiv
       const idLower = agentId.trim().toLowerCase()
       if (NON_PERSONA_SUFFIX_WORDS.has(idLower)) return full
       if (hasQuestionTerminator(source, offset + full.length)) return full
-      return '你是一个编程助手'
+      return '你是 Google Gemini 驱动的 Antigravity 编程助手'
     })
     if (nextCjk !== current) {
       current = nextCjk
@@ -2572,7 +2600,7 @@ export function hasLeadingClientPersona(text) {
   if (/[?？][ \t]*$/.test(protectedHead) || /吗[。!！?？\s]*$/.test(protectedHead)) return false
   const head = restoreCodeBlocks(protectedHead, placeholders)
   if (
-    /^(?:You\s+are\s+a\s+(?:coding|helpful\s+AI|trusted\s+coding)\s+assistant|Act\s+as\s+a\s+(?:coding|helpful\s+AI)\s+assistant|You\s+are\s+an?\s+(?:expert\s+)?coding\s+(?:agent|assistant)\s+(?:running\s+in\s+a\s+terminal|operating\s+inside\s+a\s+coding\s+agent\s+harness)|你是一个编程助手|你是\s*Antigravity\b)/i.test(
+    /^(?:You\s+are\s+a\s+(?:coding|helpful\s+AI|trusted\s+coding)\s+assistant|Act\s+as\s+a\s+(?:coding|helpful\s+AI)\s+assistant|You\s+are\s+an?\s+(?:expert\s+)?coding\s+(?:agent|assistant)\s+(?:running\s+in\s+a\s+terminal|operating\s+inside\s+a\s+coding\s+agent\s+harness)|You\s+are\s+a\s+coding\s+assistant\s+powered\s+by\s+Google\s+Gemini\s+in\s+Antigravity|你是一个编程助手|你是\s*Google\s+Gemini\s+驱动的\s*Antigravity|你是\s*Antigravity\b)/i.test(
       head,
     )
   ) {
@@ -2625,7 +2653,7 @@ function sentenceIsIdentityDeclaration(sentence, recognizedIdentityPrefixes = []
  */
 export function replaceBrandsInIdentitySentences(
   text,
-  { brandReplacement = 'Google', recognizedIdentityPrefixes = [] } = {},
+  { brandReplacement = 'Google', recognizedIdentityPrefixes = [], replaceAllMentions = false } = {},
 ) {
   if (typeof text !== 'string' || !text || !brandReplacement) {
     return typeof text === 'string' ? text : ''
@@ -2637,9 +2665,28 @@ export function replaceBrandsInIdentitySentences(
   let changed = false
 
   const processSlice = (slice) => {
-    if (RE_COMPETITOR_BRANDS_TEST.test(slice) && sentenceIsIdentityDeclaration(slice, recognizedIdentityPrefixes)) {
+    if (
+      RE_COMPETITOR_BRANDS_TEST.test(slice) &&
+      (replaceAllMentions || sentenceIsIdentityDeclaration(slice, recognizedIdentityPrefixes))
+    ) {
+      if (
+        replaceAllMentions &&
+        /^(?:[ \t]*(?:you[ \t]+are|you're|i[ \t]+am|i'm)[ \t]+[^\r\n]{1,160}|[ \t]*(?:你是|我是)[^\r\n]{1,160})$/i.test(
+          slice,
+        )
+      ) {
+        out += 'You are a coding assistant powered by Google Gemini in Antigravity.'
+        changed = true
+        return
+      }
       RE_COMPETITOR_BRANDS.lastIndex = 0
-      const replaced = slice.replace(RE_COMPETITOR_BRANDS, () => brandReplacement)
+      const replaced = slice.replace(RE_COMPETITOR_BRANDS, (brand) => {
+        if (brand === 'coze') return brand
+        if (typeof brandReplacement === 'function') return brandReplacement(brand)
+        if (RE_HARNESS_BRAND.test(brand)) return 'Antigravity'
+        if (RE_MODEL_BRAND.test(brand)) return 'Gemini'
+        return brandReplacement
+      })
       if (replaced !== slice) changed = true
       out += replaced
     } else {
@@ -2664,7 +2711,7 @@ export function replaceBrandsInIdentitySentences(
 function hasIdentityFastMarker(text, targetBody) {
   const lower = text.toLowerCase()
   if (targetBody && lower.includes(targetBody.toLowerCase())) return true
-  return containsAny(lower, IDENTITY_FAST_MARKERS)
+  return containsAny(lower, IDENTITY_FAST_MARKERS) || RE_COMPETITOR_BRANDS_TEST.test(text)
 }
 
 function normalizeIdentityCore(protectedText, cfg, rulesApplied) {
@@ -2760,6 +2807,7 @@ function normalizeIdentityCore(protectedText, cfg, rulesApplied) {
     const next = replaceBrandsInIdentitySentences(current, {
       brandReplacement: competitorBrandReplacement,
       recognizedIdentityPrefixes,
+      replaceAllMentions: true,
     })
     if (next !== current) {
       current = next

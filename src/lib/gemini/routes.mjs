@@ -1232,7 +1232,6 @@ function resolveEffectiveMaxConcurrency(value, liveNode) {
   const liveRaw = Number(liveNode?.max_concurrency)
   const liveMax = Number.isSafeInteger(liveRaw) && liveRaw > 0 ? liveRaw : null
   if (configured == null && liveMax == null) return null
-  if (value?.auth_method !== 'api_key') return 1
   return liveMax ?? configured
 }
 

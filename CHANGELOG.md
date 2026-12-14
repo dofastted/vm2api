@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.196 — 2026-12-14 · 恢复 Gemini / CRAGGemini OAuth 多并发与默认 10 并发（#4172）、Gemini WAF 国内外 Harness 与大厂牌全轨道清洗并统一替换为 Google/Gemini/Antigravity（#4169）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.195` 之后至 `origin/dev`（`25aac8959`）合入的两个紧急修复 PR（`#4169`、`#4172`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.195` 已核验载荷清单与 `geminiPublicKeyPin`）与 `docker/`；本版同步调整了宿主机脚本 `scripts/gemini-host.py` 的单账号默认并发上限为 `10`（仍支持面板/账号 `1–64` 自定义覆盖），启用宿主机 `vm2api-gemini` 的实例升级控制面后建议同步更新 `scripts/gemini-host.py` 并按需重启。
+
+- **Gemini / CRAGGemini OAuth 并发恢复与默认并发收敛**（#4172）：
+  - **解除单账号/同代理/同出口 IP 硬锁 1 并发**：移除调度器容量层对非 `api_key`（Antigravity OAuth）账号的硬编码 `: 1` 与面板有效并发钳制，Node 与 Rust 双端网关移除 `env`、`proxy`、`ip`、`principal` 全局 1 并发互斥锁，全面恢复单账号 `1–64` 自定义多并发及同代理/同出口 IP 跨账号并发能力。
+  - **保留核心安全边界**：Node 与 Rust 网关继续保留「同一 `session` 串行租约」、取消未确认前的租约隔离保护，以及 `waf_sanitizer` 必开门控（关闭时返回不可 failover 的 `503 gemini_waf_required`）。
+  - **统一默认并发为 `10`**：将后端路由配置、默认 `routing.json`、宿主机 `gemini-host.py`、调度器 fallback、Web 面板默认配置与文档中的默认单账号并发及会话上限统一调整为 `10`（显式自定义值继续生效）。
+- **Gemini WAF 国内外 Harness 与大厂牌彻底清洗替换**（#4169）：
+  - **全受管轨道零残留替换为 Google 厂牌**：扩充带词边界与防误伤规则的国内外主流 Coding Harness、大模型与厂商词表（覆盖字节 Trae/MarsCode/豆包/扣子/火山引擎、腾讯 CodeBuddy/WorkBuddy/混元、阿里 Qoder/通义灵码/Qwen Code/阿里云/百炼、百度 Comate/文心快码/ERNIE/千帆、月之暗面 Kimi CLI/Moonshot、DeepSeek、智谱 GLM/ChatGLM/CodeGeeX、MiniMax/海螺及主流国际 Harness），在 `system` 身份声明、`system` 普通规则、`<instructions>`/`<identity>` 锚点与 `tool description` 四个受管轨道彻底清零并统一替换为 `Antigravity` / `Gemini` / `Google`（129 厂牌 × 4 轨道 = 516 样本实测 0 残留、516/516 严格二次幂等）。
+  - **不变量守卫**：保持 fenced/inline 代码块保护、常见技术词防误伤、`thought`/`thoughtSignature` 不可变、普通 `user` 对话业务事实保留，以及 Google API Key 直连通道（`target='gemini'`）零 `Antigravity` 泄漏。
+- **验证与未验证项**：PR #4169（CI run `49211881722`）与 PR #4172（CI run `49213932656`，含 Node/Web/Python/Rust 全套门禁）均已全绿合入 `origin/dev`（`25aac8959`）；`deploy/payload.json` 与 `v2.0.195` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与全套发布资产由 `release.yml` 流水线构建并校验。
+
 ## 2.0.195 — 2026-12-14 · Agent Sessions 严格防跨槽重放（#4154）、Anthropic SSE/超时/RPM/缓存韧性加固（#4152）、`scheduler-core` 并发与时限防护（#4077）、Gemini 旁路拦截 UI 与强制更新无损恢复（#4151、#4150、#4145）、中转 Key `device_id_trust` 与 Claude Desktop 2.1.345 / Codex 并发展示（#4141、#4143、#4149）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.194` 之后至 `origin/dev`（`4fdead450`）合入的全部 9 个 PR（`#4145`、`#4150`、`#4149`、`#4141`、`#4143`、`#4077`、`#4152`、`#4151`、`#4154`）。**升级后需要做的事**：新增纯增量 PostgreSQL 迁移 `036_api_keys_device_id_trust.sql`（`ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS device_id_trust TEXT NOT NULL DEFAULT 'trusted'`，蓝绿兼容，控制面启动自动执行）；未改动 `deploy/payload.json`（沿用 `v2.0.194` 已核验载荷清单与 `geminiPublicKeyPin`）与 `docker/`；本版更新了宿主机脚本 `scripts/gemini-host.py` 与 `scripts/gemini-maintenance.py`（#4150、#4151），启用宿主机 `vm2api-gemini` 与 `vm2api-gemini-maintenance` 的实例升级控制面后请同步更新宿主机脚本并重启对应服务。
