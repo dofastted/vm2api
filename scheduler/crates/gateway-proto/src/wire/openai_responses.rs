@@ -2030,6 +2030,13 @@ fn parse_responses_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> 
 // OpenAI Responses Stream Encoder (HTTP SSE & WebSocket Bare JSON, #22 Iron Law 1 & 6)
 // ============================================================================
 
+fn is_response_annotation(value: &Value) -> bool {
+    matches!(
+        value["type"].as_str(),
+        Some("url_citation" | "file_citation" | "container_file_citation" | "file_path")
+    )
+}
+
 #[derive(Debug)]
 enum ActiveResponsesItem {
     Reasoning {
@@ -2046,6 +2053,7 @@ enum ActiveResponsesItem {
         output_index: usize,
         item_id: String,
         text_buf: String,
+        annotations: Vec<Value>,
     },
 }
 
@@ -2262,6 +2270,7 @@ impl OpenAiResponsesStreamEncoder {
                 output_index,
                 item_id,
                 text_buf,
+                annotations,
                 ..
             } => {
                 let mut done_txt = Map::new();
@@ -2277,7 +2286,7 @@ impl OpenAiResponsesStreamEncoder {
                 let part_val = json!({
                     "type": "output_text",
                     "text": text_buf,
-                    "annotations": [],
+                    "annotations": annotations,
                 });
                 let mut done_part = Map::new();
                 done_part.insert("item_id".to_owned(), Value::String(item_id.clone()));
@@ -2383,9 +2392,30 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.model = model;
                 }
             }
-            FlatStreamEvent::ThinkingStart { .. }
-            | FlatStreamEvent::TextCitation { .. }
-            | FlatStreamEvent::SearchResult { .. } => {}
+            FlatStreamEvent::ThinkingStart { .. } => {}
+            FlatStreamEvent::TextCitation { index, citation } => {
+                if let Some(ActiveResponsesItem::Message {
+                    upstream_index,
+                    output_index,
+                    item_id,
+                    annotations,
+                    ..
+                }) = self.active_item.as_mut()
+                {
+                    if *upstream_index == index && is_response_annotation(&citation) {
+                        let mut added = Map::new();
+                        added.insert("output_index".into(), Value::from(*output_index));
+                        added.insert("item_id".into(), Value::String(item_id.clone()));
+                        added.insert("content_index".into(), Value::from(0));
+                        added.insert("annotation_index".into(), Value::from(annotations.len()));
+                        added.insert("annotation".into(), citation.clone());
+                        annotations.push(citation);
+                        self.emit_event(out, "response.output_text.annotation.added", added);
+                    }
+                }
+            }
+            FlatStreamEvent::SearchResult { .. } => {}
+
             FlatStreamEvent::MediaOutput { media, .. } => {
                 if let MediaSource::Base64 { data } = media.source {
                     let trimmed = data.trim();
@@ -2756,6 +2786,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         output_index,
                         item_id,
                         text_buf: String::new(),
+                        annotations: Vec::new(),
                     });
                 }
 
@@ -3041,8 +3072,10 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
         let mut pending_text = String::new();
         let mut text_open = false;
 
+        let mut pending_annotations = Vec::<Value>::new();
         let flush_text = |text_open: &mut bool,
                           pending_text: &mut String,
+                          pending_annotations: &mut Vec<Value>,
                           output_items: &mut Vec<Value>,
                           model: &str| {
             if !*text_open {
@@ -3059,7 +3092,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                 "content": [{
                     "type": "output_text",
                     "text": txt,
-                    "annotations": [],
+                    "annotations": std::mem::take(pending_annotations),
                 }]
             }));
         };
@@ -3081,6 +3114,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                         flush_text(
                             &mut text_open,
                             &mut pending_text,
+                            &mut pending_annotations,
                             &mut output_items,
                             &response.model,
                         );
@@ -3116,6 +3150,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                     flush_text(
                         &mut text_open,
                         &mut pending_text,
+                        &mut pending_annotations,
                         &mut output_items,
                         &response.model,
                     );
@@ -3148,6 +3183,18 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                         fallback_gemini_sig = Some(sig.raw_signature.clone());
                     }
                     if !text.is_empty() {
+                        if let Some(citations) = response.text_citations.get(&idx) {
+                            let offset = pending_text.chars().count() as u64;
+                            for value in citations.iter().filter(|v| is_response_annotation(v)) {
+                                let mut annotation = value.clone();
+                                for key in ["start_index", "end_index", "index"] {
+                                    if let Some(n) = annotation[key].as_u64() {
+                                        annotation[key] = Value::from(n.saturating_add(offset));
+                                    }
+                                }
+                                pending_annotations.push(annotation);
+                            }
+                        }
                         pending_text.push_str(text);
                         text_open = true;
                     }
@@ -3171,6 +3218,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                     flush_text(
                         &mut text_open,
                         &mut pending_text,
+                        &mut pending_annotations,
                         &mut output_items,
                         &response.model,
                     );
@@ -3201,6 +3249,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                             flush_text(
                                 &mut text_open,
                                 &mut pending_text,
+                                &mut pending_annotations,
                                 &mut output_items,
                                 &response.model,
                             );
@@ -3224,6 +3273,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
         flush_text(
             &mut text_open,
             &mut pending_text,
+            &mut pending_annotations,
             &mut output_items,
             &response.model,
         );

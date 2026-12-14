@@ -1396,6 +1396,7 @@ struct ReasoningItemState {
 struct TextItemState {
     flat_index: u32,
     streamed_text: String,
+    annotations_sent: usize,
 }
 
 #[derive(Debug)]
@@ -1432,6 +1433,7 @@ pub struct ResponsesUpstreamEventDecoder {
     reasoning_slots: Vec<ReasoningItemState>,
     text_by_key: HashMap<String, usize>,
     text_slots: Vec<TextItemState>,
+    images_sent: std::collections::HashSet<String>,
     tool_by_key: HashMap<String, usize>,
     tool_slots: Vec<ToolCallItemState>,
     open_tool_slot: Option<usize>,
@@ -1533,6 +1535,7 @@ impl ResponsesUpstreamEventDecoder {
         self.text_slots.push(TextItemState {
             flat_index,
             streamed_text: String::new(),
+            annotations_sent: 0,
         });
         for k in keys.iter().flatten() {
             if !k.is_empty() {
@@ -1960,7 +1963,80 @@ impl ResponsesUpstreamEventDecoder {
                             }
                         }
                     }
+                    let slot = &mut self.text_slots[t_idx];
+                    let mut offset = 0u64;
+                    let mut seen = 0usize;
+                    for part in item["content"].as_array().into_iter().flatten() {
+                        if !matches!(part["type"].as_str(), Some("output_text" | "text")) {
+                            continue;
+                        }
+                        for value in part["annotations"].as_array().into_iter().flatten() {
+                            if !matches!(
+                                value["type"].as_str(),
+                                Some(
+                                    "file_citation"
+                                        | "container_file_citation"
+                                        | "file_path"
+                                        | "url_citation"
+                                )
+                            ) {
+                                continue;
+                            }
+                            seen += 1;
+                            if seen <= slot.annotations_sent {
+                                continue;
+                            }
+                            let mut citation = value.clone();
+                            for key in ["start_index", "end_index", "index"] {
+                                if let Some(n) = citation[key].as_u64() {
+                                    citation[key] = Value::from(n.saturating_add(offset));
+                                }
+                            }
+                            out.push(FlatStreamEvent::TextCitation {
+                                index: slot.flat_index,
+                                citation,
+                            });
+                            slot.annotations_sent = seen;
+                        }
+                        offset += part["text"].as_str().unwrap_or("").chars().count() as u64;
+                    }
                 }
+            }
+            "image_generation_call" if is_done => {
+                if item["status"].as_str().is_some_and(|s| s != "completed") {
+                    return;
+                }
+                let Some(data) = item["result"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    return;
+                };
+                if idx_key
+                    .iter()
+                    .chain(id_key.iter())
+                    .any(|key| self.images_sent.contains(key))
+                {
+                    return;
+                }
+                self.images_sent.extend(idx_key.into_iter().chain(id_key));
+                let mime = match item["output_format"].as_str() {
+                    Some("jpeg" | "jpg") => "image/jpeg",
+                    Some("webp") => "image/webp",
+                    _ => "image/png",
+                };
+                self.ensure_message_started(out);
+                out.push(FlatStreamEvent::MediaOutput {
+                    index: self.alloc_index(),
+                    media: FlatMedia {
+                        kind: MediaKind::Image,
+                        media_type: CompactString::from(mime),
+                        source: MediaSource::Base64 {
+                            data: data.to_owned(),
+                        },
+                        detail: None,
+                        filename: None,
+                        context: None,
+                        citations: None,
+                    },
+                });
             }
             "web_search_call" if is_done => {
                 self.ensure_message_started(out);
@@ -2731,6 +2807,106 @@ mod tests {
         );
         assert_eq!(normalize_codex_reasoning_effort(Some("none")), None);
         assert_eq!(normalize_codex_reasoning_effort(Some("OFF")), None);
+    }
+
+    #[test]
+    fn responses_generated_artifacts_survive_stream_and_aggregate() {
+        use gateway_proto::wire::ClientResponseRenderer;
+        use gateway_proto::wire::openai_responses::{
+            OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+        };
+        let citation = json!({"type":"container_file_citation","container_id":"cn_1",
+            "file_id":"file_1","filename":"report.csv","start_index":0,"end_index":10});
+        let text = json!({"type":"message","id":"msg_1","role":"assistant","phase":"final_answer",
+            "content":[{"type":"output_text","text":"report.csv","annotations":[citation]}]});
+        let image = json!({"type":"image_generation_call","id":"ig_1","status":"completed",
+            "output_format":"png","result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+        for compact in [false, true] {
+            let mut decoder = ResponsesUpstreamEventDecoder::new();
+            let mut events = Vec::new();
+            for frame in [
+                json!({"type":"response.created","response":{"id":"resp_1","model":"test"}}),
+                json!({"type":"response.output_item.done","output_index":0,"item":text}),
+                json!({"type":"response.output_item.done","output_index":1,"item":image}),
+                json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":if compact {json!([])} else {json!([text,image])}}}),
+            ] {
+                decoder
+                    .decode_chunk(None, &frame.to_string(), &mut events)
+                    .unwrap();
+            }
+            decoder.finish(&mut events).unwrap();
+            let mut encoder = OpenAiResponsesStreamEncoder::new_websocket();
+            let mut collector = FlatResultCollector::new();
+            let mut frames = Vec::<Value>::new();
+            for event in events {
+                collector.push(event.clone());
+                for raw in encoder.encode_ws_frames(event).unwrap() {
+                    frames.push(serde_json::from_str(&raw).unwrap());
+                }
+            }
+            let body = OpenAiResponsesResponseRenderer
+                .render(&collector.finish().unwrap())
+                .unwrap();
+            let rendered: Value = serde_json::from_slice(&body.body).unwrap();
+            let stream = frames
+                .iter()
+                .find(|val| val["type"] == "response.completed")
+                .unwrap();
+            for result in [&stream["response"], &rendered] {
+                assert_eq!(result["output"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    result["output"][0]["content"][0]["annotations"],
+                    json!([citation])
+                );
+                assert_eq!(result["output"][1]["result"], image["result"]);
+            }
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|f| f["type"] == "response.output_text.annotation.added")
+                    .count(),
+                1
+            );
+            // Cross-protocol safety: OpenAI Responses annotations must not leak into Anthropic wire output.
+            use gateway_proto::wire::ClientStreamEncoder;
+            use gateway_proto::wire::anthropic::{
+                AnthropicResponseRenderer, AnthropicStreamEncoder,
+            };
+            let mut ant_enc = AnthropicStreamEncoder::new();
+            let mut ant_sse = String::new();
+            let mut decoder2 = ResponsesUpstreamEventDecoder::new();
+            let mut events2 = Vec::new();
+            for frame in [
+                json!({"type":"response.created","response":{"id":"resp_1","model":"test"}}),
+                json!({"type":"response.output_item.done","output_index":0,"item":text}),
+                json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":if compact {json!([])} else {json!([text])}}}),
+            ] {
+                decoder2
+                    .decode_chunk(None, &frame.to_string(), &mut events2)
+                    .unwrap();
+            }
+            decoder2.finish(&mut events2).unwrap();
+            let mut ant_col = FlatResultCollector::new();
+            for event in events2 {
+                ant_col.push(event.clone());
+                let mut buf = bytes::BytesMut::new();
+                ant_enc.encode(event, &mut buf).unwrap();
+                ant_sse.push_str(&String::from_utf8_lossy(&buf));
+            }
+            assert!(
+                !ant_sse.contains("citations_delta")
+                    && !ant_sse.contains("container_file_citation"),
+                "OpenAI annotation leaked into Anthropic SSE: {ant_sse}"
+            );
+            let ant_body = AnthropicResponseRenderer
+                .render(&ant_col.finish().unwrap())
+                .unwrap();
+            let ant_json: Value = serde_json::from_slice(&ant_body.body).unwrap();
+            assert!(
+                ant_json["content"][0].get("citations").is_none(),
+                "OpenAI annotation leaked into Anthropic JSON: {ant_json}"
+            );
+        }
     }
 
     #[test]
