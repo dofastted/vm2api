@@ -25,7 +25,12 @@ import {
   resolveSystemPromptSpec,
   sanitizePromptSpec,
 } from '../identity/system-prompt-spec.mjs'
-import { DEFAULT_CACHE_TTL, materializeAutomaticCache, repairCacheBreakpoints } from './cache-ttl.mjs'
+import {
+  DEFAULT_CACHE_TTL,
+  ensureRollingMessageTailBreakpoint,
+  materializeAutomaticCache,
+  repairCacheBreakpoints,
+} from './cache-ttl.mjs'
 import {
   cragV4TemplateCacheBreakpoints,
   isOnlyOfficialCliIdentitySystem,
@@ -620,11 +625,18 @@ function toSpecCustomBlocks(action, blocks) {
 
 function budgetCragV4TemplateCache(body, capabilities, health = null, { routing = null, cacheTtl = null } = {}) {
   const reserved = cragV4TemplateCacheBreakpoints(body, capabilities, health)
-  if (reserved <= 0) return body
   const totalLimit = Number(routing?.compatibility?.cache_control_limit) || 4
-  return repairCacheBreakpoints(body, {
+  const fallbackTtl = cacheTtl || body?.cache_ttl || DEFAULT_CACHE_TTL
+  const withTail = ensureRollingMessageTailBreakpoint(body, {
+    ttl: fallbackTtl,
+    limit: totalLimit,
+    reservedSystemBreakpoints: reserved,
+    requireMultiTurn: true,
+  })
+  if (reserved <= 0) return withTail
+  return repairCacheBreakpoints(withTail, {
     limit: Math.max(0, totalLimit - reserved),
-    fallbackTtl: cacheTtl || body?.cache_ttl || DEFAULT_CACHE_TTL,
+    fallbackTtl,
     fillMissing: false,
   })
 }

@@ -268,6 +268,7 @@ import {
   applyCacheTtlToUsage,
   cacheTtlFromRouting,
   cacheBreakpointsFromRoutingFile,
+  ensureRollingMessageTailBreakpoint,
   pinConversationCacheTtl,
   repairCacheBreakpoints,
   resolveCacheTtl,
@@ -3342,8 +3343,16 @@ export function createHandleProtocol(deps) {
         }
       }
       if (!apiOfficialPassthrough && !requestContext && !apiGemini) {
+        const apiCacheLimit = Number(getRouting()?.compatibility?.cache_control_limit) || 4
+        if (!attemptPreserveCaller) {
+          attemptBody = ensureRollingMessageTailBreakpoint(attemptBody, {
+            ttl: requestedCacheTtl,
+            limit: apiCacheLimit,
+            requireMultiTurn: true,
+          })
+        }
         attemptBody = repairCacheBreakpoints(attemptBody, {
-          limit: Number(getRouting()?.compatibility?.cache_control_limit) || 4,
+          limit: apiCacheLimit,
           fallbackTtl: requestedCacheTtl,
           fillMissing: !attemptPreserveCaller,
         })
