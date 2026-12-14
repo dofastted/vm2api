@@ -1,6 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { TranslationError } from './current-prompt.mjs'
 
+import { remaining } from './prompt-budget.mjs'
+
 function instructions(mode, reply, validator) {
   const target = mode === 'en-zh' ? 'Simplified Chinese' : 'English'
   return `Translate the ${reply ? 'assistant reply' : 'current programming request'} into natural ${target}.
@@ -10,14 +12,15 @@ Copy every ⟦…⟧ token exactly once, unchanged, in order and in its original
 Return only the translation. Do not return commentary.`
 }
 
-export async function requestDeepSeek({ config, mode, reply, key, text, signal, fetchImpl, meta }) {
+export async function requestDeepSeek({ config, mode, reply, key, text, signal, fetchImpl, meta, budget }) {
   if (!key) throw new TranslationError('translation_key_missing')
   // Each attempt gets its own timeout so a stalled first attempt can still be
   // retried. A shared deadline made max_retries unreachable for stalls.
   for (let n = 0; ; n++) {
     if (signal?.aborted) throw new TranslationError('translation_cancelled')
-    meta.retry_count = n
-    const timeout = AbortSignal.timeout(config.timeout_ms)
+    if (!budget) meta.retry_count = n
+    meta.attempts = (meta.attempts || 0) + 1
+    const timeout = AbortSignal.timeout(budget ? remaining(budget) : config.timeout_ms)
     const stop = signal ? AbortSignal.any([signal, timeout]) : timeout
     const last = n >= config.max_retries
     let res
@@ -52,13 +55,13 @@ export async function requestDeepSeek({ config, mode, reply, key, text, signal, 
       if (err instanceof TranslationError) throw err
       // Stall or transport failure: retry while attempts remain.
       if (last) throw new TranslationError(timeout.aborted ? 'translation_timeout' : 'translation_unavailable')
-      await pause(n, signal)
+      await pause(n, signal, budget, meta, res)
       continue
     }
     if (res?.ok) {
       const choice = data?.choices?.[0]
-      meta.input_tokens = Number(data?.usage?.prompt_tokens) || 0
-      meta.output_tokens = Number(data?.usage?.completion_tokens) || 0
+      meta.input_tokens = (meta.input_tokens || 0) + (Number(data?.usage?.prompt_tokens) || 0)
+      meta.output_tokens = (meta.output_tokens || 0) + (Number(data?.usage?.completion_tokens) || 0)
       if (choice?.finish_reason === 'length')
         throw new TranslationError('translation_invalid', 'translation_response_truncated')
       if (choice?.finish_reason !== 'stop')
@@ -71,13 +74,24 @@ export async function requestDeepSeek({ config, mode, reply, key, text, signal, 
     if ([401, 403].includes(res?.status)) throw new TranslationError('translation_auth')
     if (last || (res && res.status !== 429 && res.status < 500))
       throw new TranslationError(res?.status === 429 ? 'translation_rate_limit' : 'translation_unavailable')
-    await pause(n, signal)
+    await pause(n, signal, budget, meta, res)
   }
 }
 
-async function pause(n, signal) {
+async function pause(n, signal, budget, meta, res) {
+  let wait = 150 * (n + 1)
+  if (budget) {
+    const hint = res?.headers?.get?.('retry-after')
+    if (hint) wait = Math.max(wait, (/^\d+$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now()) || 0)
+    if (!budget.retries || remaining(budget) < wait + 1000)
+      throw new TranslationError(
+        res?.status === 429 ? 'translation_rate_limit' : res ? 'translation_unavailable' : 'translation_timeout',
+      )
+    budget.retries--
+    meta.retry_count++
+  }
   try {
-    await delay(150 * (n + 1), undefined, { signal })
+    await delay(wait, undefined, { signal })
   } catch {
     throw new TranslationError('translation_cancelled')
   }

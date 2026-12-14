@@ -306,3 +306,41 @@ unixTest('API replies convert visible text only, in a collected message and spli
     }
   }
 })
+
+unixTest('adaptive API request sends a single oversized original then resumes English', async () => {
+  const input = '查'.repeat(64001)
+  const calls = []
+  const claudeTranslation = createTranslation(
+    { get: () => ({ enabled: true, adaptive_prompt: true, split_prompt: true }) },
+    {
+      envKey: 'fixture',
+      fetchImpl: async (_, opts) => {
+        calls.push(JSON.parse(opts.body).messages[1].content)
+        return Response.json({ choices: [{ message: { content: 'Continue.' }, finish_reason: 'stop' }] })
+      },
+    },
+  )
+  const messages = [{ role: 'user', content: input }]
+  const send = () =>
+    apiBackendHop({ claudeTranslation, body: { ...callerBody(), messages: structuredClone(messages) } })
+  const first = await send()
+  assert.equal(first.response.status, 200)
+  const visible = (packet) =>
+    packet.messages.map(({ role, content }) => {
+      if (typeof content === 'string') return { role, content }
+      const fields = content.map((block) => {
+        assert.equal(block.type, 'text')
+        return block.text
+      })
+      if (fields.length === 2)
+        assert.equal(fields.shift(), '<system-reminder>\n' + CALLER_SYSTEM + '\n</system-reminder>')
+      assert.equal(fields.length, 1)
+      return { role, content: fields[0] }
+    })
+  assert.deepEqual(visible(first.outbound), messages)
+  messages.push({ role: 'assistant', content: 'OK' }, { role: 'user', content: '继续' })
+  const next = await send()
+  assert.equal(next.response.status, 200)
+  assert.deepEqual(visible(next.outbound), [...messages.slice(0, 2), { role: 'user', content: 'Continue.' }])
+  assert.deepEqual(calls, ['继续'])
+})

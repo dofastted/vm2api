@@ -1,7 +1,10 @@
+import { digest, segment } from './annotation.mjs'
+
 // Transform the public copy only. Never translate tool inputs, thinking,
 // signatures, citations, server tool results or the upstream accounting record.
 export async function translateMessage(message, reply, signal) {
   if (!Array.isArray(message?.content)) return message
+  if (reply?.append) return appendMessage(message, reply, signal)
   const content = []
   for (const block of message.content) {
     if (block?.type === 'text' && typeof block.text === 'string' && !block.citations?.length) {
@@ -16,6 +19,7 @@ export async function translateMessage(message, reply, signal) {
 // indexes and framing, including streams without event: fields. Incomplete,
 // oversized or unfamiliar blocks pass through byte-for-byte.
 export function createReplyStream(reply, signal, emit) {
+  if (reply?.append) return createAppendStream(reply, signal, emit)
   let lines = []
   let pieces = []
   let index = null
@@ -92,4 +96,109 @@ export function createReplyStream(reply, signal, emit) {
     flush()
   }
   return { push, flush }
+}
+
+const MAX_BLOCK = 512 * 1024
+
+async function suffix(reply, text, signal) {
+  if (!text || text.length >= MAX_BLOCK || signal?.aborted) return ''
+  const translated = await reply(text, signal)
+  return typeof translated === 'string' && translated.trim() && translated !== text
+    ? segment('zh', translated, digest(text))
+    : ''
+}
+
+// Bilingual copy: the echo block first, then every text block unchanged with
+// its translation appended. Removing the segments restores the original.
+async function appendMessage(message, reply, signal) {
+  const content = reply.echo ? [{ type: 'text', text: reply.echo }] : []
+  for (const block of message.content) {
+    if (block?.type === 'text' && typeof block.text === 'string' && !block.citations?.length) {
+      content.push({ ...block, text: block.text + (await suffix(reply, block.text, signal)) })
+    } else content.push(block)
+  }
+  return { ...message, content }
+}
+
+// Bilingual stream: English deltas pass through immediately. The echo is an
+// extra text block before the first upstream block (later indexes shift by
+// one), and each text block gets its translation as a final text_delta just
+// before content_block_stop. Unparseable lines and non-text blocks pass
+// through unchanged apart from the index shift.
+function createAppendStream(reply, signal, emit) {
+  let shift = 0
+  let injected = !reply.echo
+  let named = false
+  let held = null
+  let block = null
+
+  const ending = (line) => String(line).match(/\r?\n?$/)[0]
+  function release() {
+    if (held !== null) emit(held)
+    held = null
+  }
+  function send(event, end) {
+    if (named) emit('event: ' + event.type + end)
+    emit('data: ' + JSON.stringify(event) + end)
+    emit(end)
+  }
+  async function push(line) {
+    const raw = String(line)
+    const trimmed = raw.trim()
+    if (/^event:/.test(trimmed)) {
+      release()
+      named = true
+      held = line
+      return
+    }
+    if (!trimmed.startsWith('data:')) {
+      release()
+      return emit(line)
+    }
+    let event
+    try {
+      event = JSON.parse(trimmed.slice(5))
+    } catch {
+      release()
+      return emit(line)
+    }
+    const end = ending(line)
+    if (!injected && event?.type === 'content_block_start' && Number.isInteger(event.index)) {
+      injected = true
+      const index = event.index
+      const pending = held
+      held = null
+      send({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }, end)
+      send({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: reply.echo } }, end)
+      send({ type: 'content_block_stop', index }, end)
+      shift = 1
+      held = pending
+    }
+    if (!Number.isInteger(event?.index)) {
+      release()
+      return emit(line)
+    }
+    event.index += shift
+    const out = 'data: ' + JSON.stringify(event) + end
+    if (event.type === 'content_block_start') {
+      const b = event.content_block
+      block = b?.type === 'text' && !b.citations?.length ? { index: event.index, text: b.text || '', ok: true } : null
+    } else if (block && event.index === block.index && event.type === 'content_block_delta') {
+      if (event.delta?.type === 'text_delta' && typeof event.delta.text === 'string') block.text += event.delta.text
+      else block.ok = false
+    } else if (block && event.index === block.index && event.type === 'content_block_stop') {
+      const current = block
+      block = null
+      const tail = current.ok ? await suffix(reply, current.text, signal) : ''
+      if (tail) {
+        const pending = held
+        held = null
+        send({ type: 'content_block_delta', index: current.index, delta: { type: 'text_delta', text: tail } }, end)
+        held = pending
+      }
+    }
+    release()
+    emit(out)
+  }
+  return { push, flush: release }
 }

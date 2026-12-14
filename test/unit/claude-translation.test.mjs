@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createTranslation } from '../../src/lib/translation/translate.mjs'
+import { digest, segment, strip } from '../../src/lib/translation/annotation.mjs'
 
 const user = (content) => ({ role: 'user', content })
 const msg = (content) => ({
@@ -18,6 +19,14 @@ function stall(opts) {
     })
   })
 }
+// A tool-loop follow-up: the current turn is a tool result after a human prompt.
+const loop = (prompt) => ({
+  messages: [
+    { role: 'user', content: prompt },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'done' }] },
+  ],
+})
 function fixture(reply, config = {}, options = {}) {
   const calls = []
   let saved = { enabled: true, on_failure: 'reject', ...config }
@@ -425,10 +434,16 @@ test('English input translates to Simplified Chinese, replies reverse the saved 
   const bad = fixture(() => 'Wrong language', { mode: 'en-zh' })
   await assert.rejects(bad.run('Continue'), { code: 'translation_invalid' })
   const failure = fixture(() => new Response('', { status: 401 }), { translate_replies: true })
-  const request = await failure.run('Continue')
+  assert.equal((await failure.run('Continue')).reply, undefined)
+  const request = await failure.service.translate(loop('继续'))
   assert.equal(await request.reply('Ready'), 'Ready')
   assert.equal(failure.service.publicConfig().stats.reply_fallbacks, 1)
-  assert.equal((await fixture(() => 'Continue').run('继续')).reply, undefined)
+  // Reply translation off: replies stay English, but the echo still carries
+  // the English prompt so later requests can project the history.
+  const echoOnly = (await fixture(() => 'Continue').run('继续')).reply
+  assert.equal(echoOnly.append, true)
+  assert.equal(strip(echoOnly.echo).echoes[0].text, 'Continue')
+  assert.equal(await echoOnly('Ready'), 'Ready')
 })
 
 test('script mode sends only unexpected English replies to DeepSeek when separately opted in', async () => {
@@ -448,8 +463,10 @@ test('script mode sends only unexpected English replies to DeepSeek when separat
 
 test('stream protects fragmented Markdown and untouched tool, thinking, citation and interrupted events', async () => {
   const { createReplyStream, translateMessage } = await import('../../src/lib/translation/reply.mjs')
-  const f = fixture((t) => t.replace('Ready', '已就绪'), { translate_replies: true })
-  const { reply } = await f.run('Continue')
+  const f = fixture((t) => (t === '继续' ? 'Continue' : t.replace('Ready', '已就绪')), { translate_replies: true })
+  const { reply } = await f.service.translate(loop('继续'))
+  assert.equal(reply.append, true)
+  assert.equal(reply.echo, '')
   const message = {
     content: [
       { type: 'thinking', thinking: 'Hidden', signature: 'signed' },
@@ -462,7 +479,8 @@ test('stream protects fragmented Markdown and untouched tool, thinking, citation
   const result = await translateMessage(message, reply)
   assert.deepEqual(message, copy)
   assert.deepEqual(result.content.slice(0, 3), copy.content.slice(0, 3))
-  assert.equal(result.content.at(-1).text, '已就绪')
+  assert.equal(result.content.at(-1).text, 'Ready' + segment('zh', '已就绪', digest('Ready')))
+  assert.equal(strip(result.content.at(-1).text).text, 'Ready')
   const lines = []
   const stream = createReplyStream(reply, null, (line) => lines.push(line))
   const start = 'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}'
@@ -470,25 +488,28 @@ test('stream protects fragmented Markdown and untouched tool, thinking, citation
     'data: ' + JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })
   const stop = 'data: {"type":"content_block_stop","index":0}'
   for (const line of [start, delta('Rea'), delta('dy\n```\nsecret'), delta('Code\n```'), stop]) await stream.push(line)
-  assert.equal(
-    lines
-      .slice(1, 4)
-      .map((line) => JSON.parse(line.slice(6)).delta.text)
-      .join(''),
-    '已就绪\n```\nsecretCode\n```',
-  )
+  const english = 'Ready\n```\nsecretCode\n```'
+  const streamed = lines
+    .filter((line) => line.startsWith('data:') && JSON.parse(line.slice(6)).type === 'content_block_delta')
+    .map((line) => JSON.parse(line.slice(6)).delta.text)
+  assert.deepEqual(streamed.slice(0, 3), ['Rea', 'dy\n```\nsecret', 'Code\n```'])
+  assert.equal(streamed.join(''), english + segment('zh', '已就绪\n```\nsecretCode\n```', digest(english)))
+  assert.equal(strip(streamed.join('')).text, english)
   assert.doesNotMatch(JSON.stringify(f.calls), /secretCode|Hidden|Cited|Tool/)
   const raw = [start, delta('Interrupted'), 'data: {"type":"error"}', start, delta('unfinished')]
   for (const line of raw) await stream.push(line)
   stream.flush()
-  assert.deepEqual(lines.slice(-raw.length), raw)
+  assert.deepEqual(
+    lines.slice(-raw.length).map((l) => JSON.parse(l.slice(5))),
+    raw.map((l) => JSON.parse(l.slice(5))),
+  )
   assert.equal(f.calls.length, 2)
 })
 
 test('reply conversion has a per-request limit and passes through large streams and cancelled work', async () => {
   const { createReplyStream } = await import('../../src/lib/translation/reply.mjs')
-  const f = fixture(() => '好的', { translate_replies: true })
-  const { reply } = await f.run('Continue')
+  const f = fixture((t) => (t === '继续' ? 'Continue' : '好的'), { translate_replies: true })
+  const { reply } = await f.service.translate(loop('继续'))
   const output = []
   const stream = createReplyStream(reply, null, (line) => output.push(line))
   const block = [
@@ -509,7 +530,7 @@ test('reply conversion has a per-request limit and passes through large streams 
   for (let i = 0; i < 8; i++) assert.equal(await reply('Ready'), '好的')
   assert.equal(await reply('Ready'), 'Ready')
   assert.equal(f.calls.length, 8)
-  const next = await f.run('Continue')
+  const next = await f.service.translate(loop('继续'))
   assert.equal(await next.reply('Ready'), '好的')
   assert.equal(f.calls.length, 9)
 })

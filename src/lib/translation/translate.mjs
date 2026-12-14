@@ -2,6 +2,9 @@ import { decryptString, encryptString, encryptionEnabled } from '../db/secure.mj
 import { currentInput, preparePrompt, TranslationError } from './current-prompt.mjs'
 import { requestDeepSeek } from './deepseek.mjs'
 import { convertScript } from './chinese.mjs'
+import { echoText, lastPromptForeign, project } from './annotation.mjs'
+
+import { promptBudget, remaining, planPieces, translatePieces } from './prompt-budget.mjs'
 
 const reverse = { 'zh-en': 'en-zh', 'en-zh': 'zh-en', s2t: 't2s', t2s: 's2t' }
 const local = (mode) => mode === 's2t' || mode === 't2s'
@@ -25,6 +28,10 @@ const defaults = {
   english_fallback: false,
   model: 'deepseek-flash',
   timeout_ms: 8000,
+  adaptive_prompt: false,
+  split_prompt: false,
+  prompt_window_ms: 0,
+  reply_reserve_ms: 15000,
   max_retries: 1,
   // forward: send the original prompt when translation degrades; reject: 503.
   on_failure: 'forward',
@@ -44,6 +51,14 @@ function patchConfig(previous, patch, save) {
     typeof config.enabled !== 'boolean' ||
     typeof config.model !== 'string' ||
     !/^deepseek-[a-z0-9._-]{1,80}$/i.test(config.model) ||
+    typeof config.adaptive_prompt !== 'boolean' ||
+    typeof config.split_prompt !== 'boolean' ||
+    !Number.isInteger(config.prompt_window_ms) ||
+    config.prompt_window_ms < 0 ||
+    config.prompt_window_ms > 600000 ||
+    !Number.isInteger(config.reply_reserve_ms) ||
+    config.reply_reserve_ms < 1000 ||
+    config.reply_reserve_ms > 120000 ||
     !Number.isInteger(config.timeout_ms) ||
     config.timeout_ms < 500 ||
     config.timeout_ms > 120000 ||
@@ -91,6 +106,7 @@ export function createTranslation(
     unchanged: 0,
     failed: 0,
     degraded: 0,
+    projected: 0,
     retries: 0,
     input_tokens: 0,
     output_tokens: 0,
@@ -142,9 +158,15 @@ export function createTranslation(
       output_tokens: 0,
     }
   }
-  async function convert(prompt, c, mode, meta, { signal, reply, key, script = 'Hans' } = {}) {
+  async function convert(prompt, c, mode, meta, { signal, reply, key, budget, split, script = 'Hans' } = {}) {
     let out
-    if (local(mode)) {
+    if (budget) {
+      const parts = split ? planPieces(prompt.text) : [{ text: prompt.text, space: '' }]
+      meta.parts = parts.length
+      out = await translatePieces(parts, budget, signal, (text, stop) =>
+        requestDeepSeek({ config: c, mode, key: getKey(c), text, fetchImpl, signal: stop, meta, budget }),
+      )
+    } else if (local(mode)) {
       out = await convertScript(prompt.text, mode === 's2t' ? 'Hant' : 'Hans', signal)
     } else {
       out = await requestDeepSeek({
@@ -159,7 +181,9 @@ export function createTranslation(
       })
       if (mode === 'en-zh') out = await convertScript(out, script, signal)
     }
-    return prompt.restore(out, meta)
+    const result = prompt.restore(out, meta)
+    if (budget) remaining(budget)
+    return result
   }
   async function preview(patch) {
     const next = patchConfig(config, patch, false)
@@ -252,10 +276,33 @@ export function createTranslation(
       }
     }
   }
-  async function translate(body, { signal, inbound, protocol, managedKeyId, onMeta } = {}) {
+  // zh-en keeps the transcript bilingual: Claude's English stays in place and
+  // the translation is appended as a verifiable segment (annotation.mjs).
+  function bilingual(reply, echo = '') {
+    if (!reply && !echo) return undefined
+    const fn = reply ?? (async (text) => text)
+    fn.append = true
+    fn.echo = echo
+    return fn
+  }
+  async function translate(body, { signal, inbound, protocol, managedKeyId, onMeta, deadline, receivedAt } = {}) {
     const c = config
     if (!c.enabled) return { body }
+    const append = c.mode === 'zh-en'
+    const raw = protocol === 'anthropic.messages' ? (inbound ?? body) : body
+    const began = performance.now()
+    const adaptive = append && c.adaptive_prompt === true
+    const split = adaptive && c.split_prompt === true
     const meta = metadata(c, c.mode)
+    if (append) {
+      // Claude reads the English it wrote and the English it was given.
+      const projected = project(body)
+      if (projected.segments) {
+        body = projected.body
+        meta.projected = { segments: projected.segments, prompts: projected.prompts }
+        stats.projected++
+      }
+    }
     const selected =
       validator === 'v2' ||
       (validator === 'canary' && managedKeyId != null && !!canaryKeyId && String(managedKeyId) === canaryKeyId)
@@ -266,21 +313,40 @@ export function createTranslation(
     const reply = replyTranslator(c, meta)
     const start = Date.now()
     try {
+      if (signal?.aborted) throw new TranslationError('translation_cancelled')
       const prompt = preparePrompt(body, inbound ? currentInput(inbound, protocol) : undefined, {
+        split,
         answers: protocol === 'anthropic.messages',
         mode: c.mode,
       })
       if (prompt.skip) {
         meta.status = prompt.skip
         stats[prompt.skip]++
-        return { body, meta, reply }
+        if (!append) return { body, meta, reply }
+        // A client that already sends English (e.g. a client-side translator)
+        // gets no server reply translation; tool loops follow the human prompt.
+        const human = prompt.skip !== 'english' && lastPromptForeign(raw)
+        return { body, meta, reply: human ? bilingual(reply) : undefined }
       }
-      const translated = await convert(prompt, c, c.mode, meta, { signal })
+      if (adaptive && !getKey(c)) throw new TranslationError('translation_key_missing')
+      if (adaptive && c.prompt_window_ms && Number.isFinite(receivedAt))
+        deadline = Math.min(deadline ?? Infinity, receivedAt + c.prompt_window_ms)
+      const budget = adaptive ? promptBudget(prompt.text.length, began, c, deadline) : undefined
+      if (budget) {
+        meta.tier = budget.tier
+        meta.budget_ms = Math.max(0, Math.floor(budget.until - began))
+      }
+      const translated = await convert(prompt, c, c.mode, meta, { signal, budget, split })
+      if (signal?.aborted) throw new TranslationError('translation_cancelled')
       meta.status = 'translated'
       stats.translated++
-      return { body: translated, meta, reply }
+      return { body: translated, meta, reply: append ? bilingual(reply, echoText(body, translated)) : reply }
     } catch (error) {
-      const e = error instanceof TranslationError ? error : new TranslationError()
+      const e = signal?.aborted
+        ? new TranslationError('translation_cancelled')
+        : error instanceof TranslationError
+          ? error
+          : new TranslationError()
       meta.code = e.code
       meta.reason = e.reason
       stats.errors[e.code] = (stats.errors[e.code] || 0) + 1

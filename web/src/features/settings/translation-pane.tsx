@@ -24,6 +24,10 @@ type Config = {
   english_fallback: boolean
   enabled: boolean
   model: string
+  adaptive_prompt: boolean
+  split_prompt: boolean
+  prompt_window_ms: number
+  reply_reserve_ms: number
   timeout_ms: number
   max_retries: number
   input_price: number
@@ -49,7 +53,9 @@ type Config = {
   }
 }
 const fields = [
-  ['timeout_ms', '总超时（毫秒）', 500, 120000],
+  ['timeout_ms', '固定模式单次超时（毫秒）', 500, 120000],
+  ['prompt_window_ms', '网关可用总时间（毫秒，0 表示未知）', 0, 600000],
+  ['reply_reserve_ms', 'Claude 首次响应预留（毫秒）', 1000, 120000],
   ['max_retries', '最多重试次数', 0, 2],
   ['input_price', '输入单价（元 / 百万 tokens）', 0, 1000000],
   ['output_price', '输出单价（元 / 百万 tokens）', 0, 1000000],
@@ -129,7 +135,7 @@ export function TranslationPane() {
     <PaneSection
       icon={Languages}
       title='Claude 语言转换'
-      desc='默认关闭。仅处理 Node 网关各用户的本轮 Claude 需求，保留历史和普通工具结果。输入转换失败会阻止请求。Rust 原生直连不经过此功能。'
+      desc='默认关闭。仅处理 Node 网关各用户的本轮 Claude 需求，保留历史和普通工具结果。默认在翻译超时或质量异常时保留本轮原文。Rust 原生直连不经过此功能。'
       aside={
         <Switch
           aria-label='启用 Claude 语言转换'
@@ -266,6 +272,34 @@ export function TranslationPane() {
                     onChange={(e) => setKey(e.target.value.trim())}
                   />
                 </label>
+                {mode === 'zh-en' && (
+                  <div className='col-span-full space-y-2'>
+                    <label>
+                      <Switch
+                        checked={!!c.adaptive_prompt}
+                        onCheckedChange={(adaptive_prompt) =>
+                          setDraft({ ...draft, adaptive_prompt })
+                        }
+                      />
+                      按本轮长度调整等待时间（单次 15/30/60 秒，累计 32/65/90
+                      秒）
+                    </label>
+                    <p>
+                      外层时限未知时翻译最多等待 25
+                      秒。仅在确认入口时限后填写总时间。预览和回复沿用固定超时。
+                    </p>
+                    <label>
+                      <Switch
+                        disabled={!c.adaptive_prompt}
+                        checked={!!c.split_prompt}
+                        onCheckedChange={(split_prompt) =>
+                          setDraft({ ...draft, split_prompt })
+                        }
+                      />
+                      长提示按句分段，全部成功才采用译文
+                    </label>
+                  </div>
+                )}
                 {fields.map(([name, label, min, max]) => (
                   <label key={name}>
                     {label}

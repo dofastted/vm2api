@@ -52,6 +52,16 @@ const foreignLetter = /(?=[^\x00-\x7f])\p{L}/u
 const digits = (s) => s.match(/\d+(?:[.,]\d+)*/g)?.join('|') || ''
 // Single pass: a later matcher must never consume a token emitted by
 // an earlier one. Keep every alternative anchored or bounded for long inputs.
+// Fail back to the original if the provider generated an extra copy. Intentional
+// repetition in separate source blocks stays separate.
+function doubled(value) {
+  const text = value.trim()
+  const half = Math.floor(text.length / 2)
+  if (half < 3 || (text.length % 2 && !/\s/.test(text[half]))) return false
+  const first = text.slice(0, half).trimEnd()
+  return first === text.slice(-half).trimStart() && /[.!?。！？]$/.test(first)
+}
+
 const quoted = /“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|‘[^’\n]*’|"[^"\n]*"|'[^'\n]*'/
 const patterns = (reply) =>
   new RegExp(
@@ -109,7 +119,7 @@ function maskText(text, keep, reply) {
 // Claude Code often serializes answers as opaque tool output. Only handle an
 // explicit JSON answer paired with the immediately preceding question. Never
 // guess from a localized transcript or translate other tools' output.
-function typedAnswers(body) {
+export function typedAnswers(body) {
   const turn = body.messages?.at(-1)
   const prev = body.messages?.at(-2)
   if (
@@ -164,7 +174,7 @@ function mostlyChinese(prose) {
   return letters > 0 && (prose.match(/\p{Script=Han}/gu)?.length || 0) * 2 >= letters
 }
 
-export function preparePrompt(body, source, { answers = false, mode = 'zh-en', reply = false } = {}) {
+export function preparePrompt(body, source, { answers = false, mode = 'zh-en', reply = false, split = false } = {}) {
   const last = body.messages?.at(-1)
   const actual = last?.role === 'user' ? texts(last.content) : []
   const wanted = source ?? actual
@@ -185,7 +195,8 @@ export function preparePrompt(body, source, { answers = false, mode = 'zh-en', r
   const inputs = []
   for (const [i, text] of candidates.entries()) {
     if (mode === 'zh-en' && !nonAscii.test(text)) continue
-    const masked = maskText(text, keep, reply)
+    const quotedPrompt = mode === 'zh-en' && !reply && new RegExp('^(' + quoted.source + ')$').test(text.trim())
+    const masked = maskText(text, keep, reply || quotedPrompt)
     const prose = masked.replace(marker, '')
     if (mode === 'zh-en') {
       if (!foreignLetter.test(prose)) continue
@@ -204,8 +215,9 @@ export function preparePrompt(body, source, { answers = false, mode = 'zh-en', r
           ? 'english'
           : 'unchanged',
     }
+  const originals = new Set(candidates)
   const text = inputs.join(boundary)
-  if (text.length > 64000) throw new TranslationError('translation_input_too_large')
+  if (!split && text.length > 64000) throw new TranslationError('translation_input_too_large')
   return {
     text,
     restore(output, meta = {}) {
@@ -260,7 +272,14 @@ export function preparePrompt(body, source, { answers = false, mode = 'zh-en', r
           }
           if (!legacy && numbers.legacyBlock === undefined) numbers.legacyBlock = i
         }
-        replacements.set(selected[i], expand(part))
+        const restored = expand(part)
+        if (mode === 'zh-en' && !reply) {
+          const original = expand(before)
+          if (doubled(restored) && !doubled(original)) invalid('duplicate')
+          if (restored !== original && originals.has(restored)) invalid('duplicate')
+          if (/\n\s*→/.test(original) && /\n\s*→/.test(restored)) invalid('ambiguous')
+        }
+        replacements.set(selected[i], restored)
       }
       if (meta.validator === 'v2' && !numbers.candidate)
         throw new TranslationError('translation_invalid', numbers.reason)

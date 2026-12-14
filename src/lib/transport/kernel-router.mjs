@@ -1,3 +1,4 @@
+import { promptSnapshot } from '../translation/outbound.mjs'
 /**
  * Request-level inference hop router.
  * 公开仓只走 rust cli-hop（kernel → Claude Code）。Go HTTP 转发不再启用。
@@ -476,7 +477,9 @@ async function runHop({ mode, opts }) {
       engine_reason: decision.reason,
     }
   }
-  const send = mode === 'stream' ? streamRustKernel : callRustKernel
+  const transmit = mode === 'stream' ? streamRustKernel : callRustKernel
+  const snapshot = opts.checkPrompt ? promptSnapshot(opts.checkPrompt(opts.body)) : null
+  const send = ({ checkPrompt, ...args }) => transmit(snapshot ? { ...args, body: snapshot(args.body) } : args)
   // The worker that passed readiness may not match the scheduler's snapshot.
   const managedCrag =
     gatewayPolicyReady(ready.health) && (opts.requestPath ?? '/internal/v1/messages') === '/internal/v1/messages'

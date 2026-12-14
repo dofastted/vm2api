@@ -303,6 +303,7 @@ export { createOutboundSlotSseRewriter } from './slot-boundary.mjs'
 import { createRequestBodyContext, shallowCopyBody } from './request-body-context.mjs'
 import { jevInterceptSessionCache } from './jev-intercept.mjs'
 import { ensureClaudeWebSearch, shouldInjectClaudeWebSearch } from './web-search.mjs'
+import { outboundCheck, promptSnapshot } from '../translation/outbound.mjs'
 import { dispatchStreamInference, prepareInferenceHop } from '../transport/kernel-router.mjs'
 import { syncClaudeKernelConfigsFromFile } from '../transport/rust-kernel-supervisor.mjs'
 import { ensureWorkerCredential, isNativeCragV3Plus } from '../transport/go-worker-client.mjs'
@@ -1325,6 +1326,7 @@ export function createHandleProtocol(deps) {
   }
 
   async function streamAndAssembleClaudeMessage({
+    checkPrompt,
     candidate,
     body,
     reqHeaders,
@@ -1370,6 +1372,7 @@ export function createHandleProtocol(deps) {
     const attemptIdentity = loadVmIdentity(candidate.exec)
     if (attemptIdentity && sessionId) attemptIdentity.callerSessionId = sessionId
     const workerResult = await dispatchStreamInference({
+      checkPrompt,
       exec: candidate.exec,
       admitCragInference: deps.admitCragInference,
       resyncCragLicense: deps.resyncCragLicense,
@@ -1513,6 +1516,8 @@ export function createHandleProtocol(deps) {
     res.once('close', discardToolPrune)
     req.once('aborted', discardToolPrune)
     let translationMeta
+    let checkPrompt
+    const receivedAt = performance.now()
     logCtx._logPersister = bindResponseLogPersistence(
       res,
       () => {
@@ -2865,6 +2870,7 @@ export function createHandleProtocol(deps) {
       const client = bindClientAbort(req, res)
       try {
         const translated = await deps.claudeTranslation.translate(ctx.body, {
+          receivedAt,
           managedKeyId: req.apiKeyKind === 'managed' ? req.apiKeyRecord?.id : undefined,
           onMeta: (meta) => {
             translationMeta = meta
@@ -2874,6 +2880,10 @@ export function createHandleProtocol(deps) {
           signal: client.signal,
         })
         if (client.signal.aborted) return
+        if (translated.meta?.mode === 'zh-en' && protocol === 'anthropic.messages') {
+          checkPrompt = outboundCheck(ctx.body, translated.body)
+          if (apiInbound) apiInbound = translated.body
+        }
         translateReply = translated.reply
         ctx = { ...ctx, body: translated.body }
         logBag.hop_meta = { ...logBag.hop_meta, translation: translated.meta }
@@ -3597,10 +3607,11 @@ export function createHandleProtocol(deps) {
             pool_id: attemptPrompt.poolId,
           }
           const rendered = renderApiAttemptBody(attemptPrompt)
-          apiFinalConvertedBody = rendered.attemptBody
+          apiFinalConvertedBody = checkPrompt ? checkPrompt(rendered.attemptBody) : rendered.attemptBody
           personaHideTokens = rendered.hideTokens
           personaResponseMask = rendered.responseMask
 
+          const snapshot = checkPrompt ? promptSnapshot(apiFinalConvertedBody) : null
           let apiStreamingNoted = false
           result = await runApiInference({
             req,
@@ -3611,7 +3622,7 @@ export function createHandleProtocol(deps) {
             store: apiEndpointStore,
             protocol,
             inbound: apiInbound,
-            convertedBody: apiFinalConvertedBody,
+            convertedBody: snapshot ? snapshot(apiFinalConvertedBody) : apiFinalConvertedBody,
             clientStream,
             deliveryMode,
             signal: clientAbort.signal,
@@ -5228,6 +5239,7 @@ export function createHandleProtocol(deps) {
           logBag.hop_meta = { ...logBag.hop_meta, raw_sse_fast_path: rawSseFastPath }
           if (!clientStream) {
             return streamAndAssembleClaudeMessage({
+              checkPrompt,
               candidate,
               body,
               reqHeaders: attemptReqHeaders,
@@ -5399,6 +5411,7 @@ export function createHandleProtocol(deps) {
           }
           try {
             const streamed = await dispatchStreamInference({
+              checkPrompt,
               exec: candidate.exec,
               admitCragInference: deps.admitCragInference,
               resyncCragLicense: deps.resyncCragLicense,

@@ -350,7 +350,11 @@ unixTest(
       {
         envKey: 'fixture',
         fetchImpl: async (_, opts) => {
-          seen.push(JSON.parse(opts.body).messages[1].content)
+          const [system, user] = JSON.parse(opts.body).messages
+          // The current prompt goes to English; replies go to Chinese.
+          if (/into natural English/.test(system.content))
+            return Response.json({ choices: [{ message: { content: 'Continue' }, finish_reason: 'stop' }] })
+          seen.push(user.content)
           return Response.json({ choices: [{ message: { content: '好的' }, finish_reason: 'stop' }] })
         },
       },
@@ -363,7 +367,7 @@ unixTest(
     const messages = [
       { role: 'user', content: '历史' },
       { role: 'assistant', content: '原样' },
-      { role: 'user', content: 'Continue' },
+      { role: 'user', content: '继续' },
     ]
     for (const protocol of ['anthropic.messages', 'openai.chat', 'openai.responses']) {
       for (const stream of [true, false]) {
@@ -371,9 +375,54 @@ unixTest(
         const body = protocol === 'openai.responses' ? { ...base, input: messages } : { ...base, messages }
         const { envelope, publicBody } = await fixture.send(structuredClone(body), ordinaryHealth, { protocol })
         assert.match(JSON.stringify(envelope.body.messages), /原样/)
+        assert.match(JSON.stringify(envelope.body.messages.at(-1)), /Continue/)
         assert.match(publicBody, /好的/, protocol + ' stream=' + stream + ' ' + publicBody.slice(0, 300))
+        assert.match(publicBody, /vm2api:en/, protocol + ' stream=' + stream)
+        assert.match(publicBody, /ok/, protocol + ' stream=' + stream)
       }
     }
     assert.deepEqual(seen, Array(6).fill('ok'))
   },
 )
+
+unixTest('adaptive kernel request discards a truncated draft and preserves the next turn', async (t) => {
+  const calls = []
+  const claudeTranslation = createTranslation(
+    { get: () => ({ enabled: true, adaptive_prompt: true, split_prompt: true }) },
+    {
+      envKey: 'fixture',
+      fetchImpl: async (_, opts) => {
+        calls.push(JSON.parse(opts.body).messages[1].content)
+        return Response.json({
+          choices: [
+            {
+              message: { content: calls.length === 1 ? 'Draft.' : 'Continue.' },
+              finish_reason: calls.length === 1 ? 'length' : 'stop',
+            },
+          ],
+        })
+      },
+    },
+  )
+  const fixture = await protocolKernelFixture(t, {
+    health: ordinaryHealth,
+    staleHealth: ordinaryHealth,
+    claudeTranslation,
+  })
+  const messages = [{ role: 'user', content: '检查' }]
+  const send = (stream) =>
+    fixture.send(
+      { model: 'claude-sonnet-5-5', stream, max_tokens: 1024, messages: structuredClone(messages) },
+      ordinaryHealth,
+    )
+  const first = await send(true)
+  assert.equal(first.extra.hop_meta.translation.status, 'degraded')
+  assert.doesNotMatch(JSON.stringify(first.envelope.body.messages), /Draft|vm2api:/)
+  messages.push({ role: 'assistant', content: 'OK' }, { role: 'user', content: '继续' })
+  const next = await send(false)
+  const packet = JSON.stringify(next.envelope.body.messages)
+  assert.equal(packet.split('检查').length, 2)
+  assert.equal(packet.split('Continue.').length, 2)
+  assert.doesNotMatch(packet, /继续|Draft|vm2api:/)
+  assert.deepEqual(calls, ['检查', '继续'])
+})
