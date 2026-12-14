@@ -31,7 +31,8 @@ export function isGeminiRoutedImageModel(model, { aliasMap = null } = {}) {
   const stripped = model.trim().split('/').filter(Boolean).pop() || ''
   if (!stripped) return false
   const lower = stripped.toLowerCase()
-  if (lower.startsWith('imagen-') || lower.startsWith('nano-banana-')) return true
+  if (lower.startsWith('imagen-') || lower.startsWith('nano-banana-') || lower.startsWith('gemini-nano-banana-'))
+    return true
   return isAntigravityRoutedModel(stripped, { aliasMap })
 }
 

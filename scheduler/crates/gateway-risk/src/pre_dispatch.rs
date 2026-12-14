@@ -29,6 +29,17 @@ const BAN_CACHE_MAX_ITEMS: usize = 4_096;
 const POLICY_BLOCK_MESSAGE: &str = "请求被协议拦截";
 const REFUSAL_GUARD_MESSAGE: &str =
     "Request blocked by the refusal guard. Anthropic's API previously refused this pattern.";
+const OPENAI_REFUSAL_GUARD_MESSAGE: &str =
+    "Request blocked by the refusal guard. OpenAI's API previously refused this pattern.";
+const UPSTREAM_REFUSAL_GUARD_MESSAGE: &str =
+    "Request blocked by the refusal guard. The upstream API previously refused this pattern.";
+
+pub fn refusal_copy_for_protocol(message: String, protocol: &str, model: &str) -> String {
+    if protocol.starts_with("openai") || is_openai_platform_model(model) {
+        return message.replace("Anthropic", "OpenAI");
+    }
+    message
+}
 const DEFAULT_ROUTE_MARGIN: f64 = 0.15;
 const DEFAULT_MAX_STATE_CHARS: usize = 16_000;
 pub const DEFAULT_SESSION_BLOCK_MINUTES: u64 = 10;
@@ -529,6 +540,7 @@ pub struct PreDispatchInput<'a> {
     pub client_ip: Option<CompactString>,
     pub headers: BTreeMap<String, String>,
     pub messages_tail_text: String,
+    pub refusal_text: Option<String>,
     pub is_auto_mode_classifier: bool,
 }
 
@@ -2406,6 +2418,12 @@ impl UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> Result<PreDispatchDecision, RiskError> {
+        let refusal_guard_message = match input.protocol.as_str() {
+            _ if is_openai_platform_model(&input.model) => OPENAI_REFUSAL_GUARD_MESSAGE,
+            "anthropic" | "anthropic.messages" => REFUSAL_GUARD_MESSAGE,
+            protocol if protocol.starts_with("openai") => OPENAI_REFUSAL_GUARD_MESSAGE,
+            _ => UPSTREAM_REFUSAL_GUARD_MESSAGE,
+        };
         let snapshot = self.store.refusal_policy_snapshot();
         let now_ms = Utc::now().timestamp_millis();
         let risk_audit = snapshot.settings.get("risk_audit_policy");
@@ -2726,19 +2744,20 @@ impl UnifiedPreDispatchGate {
                         {
                             "此会话已封禁，请开启新会话。".to_owned()
                         } else {
-                            resolve_session_block_copy(
+                            let message = resolve_session_block_copy(
                                 &ban.reason,
                                 ban.expires_at_ms,
                                 &copy_policy,
                                 true,
                                 false,
-                            )
+                            );
+                            refusal_copy_for_protocol(message, &input.protocol, &input.model)
                         }
                     } else if ban.reason.is_empty() {
-                        format!("{REFUSAL_GUARD_MESSAGE} 该设备此前已被封禁。")
+                        format!("{refusal_guard_message} 该设备此前已被封禁。")
                     } else {
                         format!(
-                            "{REFUSAL_GUARD_MESSAGE} 该设备此前已被封禁（{}）。",
+                            "{refusal_guard_message} 该设备此前已被封禁（{}）。",
                             ban.reason
                         )
                     };
@@ -2821,13 +2840,15 @@ impl UnifiedPreDispatchGate {
         // =========================================================================
         // Stage 4: Refusal guards exact + MinHash check offloaded to spawn_blocking
         // =========================================================================
-        if refusal_enabled && !snapshot.refusal_guards.is_empty() {
+        if let Some(text) = input.refusal_text.as_ref().filter(|text| {
+            refusal_enabled && !snapshot.refusal_guards.is_empty() && !text.trim().is_empty()
+        }) {
             let similarity_enabled =
                 setting_flag(&snapshot.settings, "refusal_similarity_enabled", true);
             let threshold = similarity_threshold(&snapshot.settings);
             let index = self.guard_index_for(snapshot.loaded_at_ms, &snapshot.refusal_guards);
             let model_owned = input.model.to_string();
-            let text_owned = input.messages_tail_text.clone();
+            let text_owned = text.clone();
             let guard_match = tokio::task::spawn_blocking(move || {
                 find_refusal_guard_match(
                     &index,
@@ -2844,12 +2865,12 @@ impl UnifiedPreDispatchGate {
             if let Some(matched) = guard_match {
                 let message = match matched {
                     RefusalGuardMatch::Exact { .. } => {
-                        format!("{REFUSAL_GUARD_MESSAGE} 当前提示词与曾被拒答的内容完全一致。")
+                        format!("{refusal_guard_message} 当前提示词与曾被拒答的内容完全一致。")
                     }
                     RefusalGuardMatch::Similar { score, .. } => {
                         let pct = (score * 100.0).round() as u32;
                         format!(
-                            "{REFUSAL_GUARD_MESSAGE} 当前提示词与曾被拒答的内容相似（相似度 {pct}%）。"
+                            "{refusal_guard_message} 当前提示词与曾被拒答的内容相似（相似度 {pct}%）。"
                         )
                     }
                 };
@@ -3301,6 +3322,7 @@ mod tests {
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             headers: BTreeMap::new(),
             messages_tail_text: text.to_owned(),
+            refusal_text: Some(text.to_owned()),
             is_auto_mode_classifier: false,
         }
     }
@@ -3730,6 +3752,44 @@ mod tests {
             if code == "refusal_guard" && message.contains("相似")
         ));
         assert_eq!(jev_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stage4_uses_user_text_instead_of_the_shared_truncated_tail() {
+        let shared = "a".repeat(8192);
+        let refused = "explain modular arithmetic";
+        let model = "gpt-5-codex";
+        let snapshot = RefusalPolicySnapshot {
+            refusal_guards: vec![
+                serde_json::json!({ "fingerprint": prompt_fingerprint(model, &shared) }),
+                serde_json::json!({ "fingerprint": prompt_fingerprint(model, refused) }),
+                serde_json::json!({ "fingerprint": prompt_fingerprint(model, "") }),
+            ],
+            ..RefusalPolicySnapshot::default()
+        };
+        let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snapshot)));
+        let key = base_api_key();
+        let mut input = base_input(&key, &shared);
+        input.protocol = CompactString::const_new("openai_responses");
+        input.model = CompactString::new(model);
+
+        for ask in ["describe cloud formation", refused, ""] {
+            let body = serde_json::json!({ "input": [
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": ask }] },
+                { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": &shared }] }
+            ] });
+            input.refusal_text = crate::minhash::refusal_user_text(&body);
+            let decision = gate.evaluate(&input).await.unwrap();
+            if ask == refused {
+                assert!(matches!(
+                    decision,
+                    PreDispatchDecision::Block { code, message, http_status: 400 }
+                        if code == "refusal_guard" && message.contains("OpenAI")
+                ));
+            } else {
+                assert_eq!(decision, PreDispatchDecision::Allow, "ask: {ask:?}");
+            }
+        }
     }
 
     #[tokio::test]

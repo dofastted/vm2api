@@ -133,6 +133,81 @@ struct GoogleAiPlanKeyAccess {
     bound_pool_id: Option<CompactString>,
 }
 
+fn is_builtin_google_ai_plan_virtual_pool(pool_id: &str) -> bool {
+    matches!(pool_id, "__virtual_gemini__" | "__virtual_all__")
+}
+
+/// Builds an actionable 503 explanation when a `strict_pool` API key hits `PoolExhausted` on an
+/// explicit Google AI Plan route (`/v1/google-ai-plan/*` or `x-vm2api-gemini-transport: google_ai_plan`)
+/// while none of the evaluated custom pools has a ready enabled CRAGGemini Google AI Plan member
+/// and ready standalone Google AI Plan accounts exist in the built-in virtual pools.
+///
+/// Returns `None` outside this exact condition so status codes, error codes, and all other
+/// `pool_exhausted` / non-`strict_pool` / non-`google-ai-plan` messages remain unchanged.
+pub(crate) fn strict_pool_google_ai_plan_exhausted_hint(
+    dp: &GatewayDataPlane,
+    pool_binding_mode: PoolBindingMode,
+    sched_err: &scheduler_proto::ScheduleError,
+) -> Option<String> {
+    if pool_binding_mode != PoolBindingMode::StrictPool {
+        return None;
+    }
+    let scheduler_proto::ScheduleError::PoolExhausted { explain, .. } = sched_err else {
+        return None;
+    };
+    if explain.concurrency_only_exhausted {
+        return None;
+    }
+
+    let mut evaluated_pools: Vec<&str> = Vec::new();
+    for pid in std::iter::once(explain.origin_pool_id.as_str())
+        .chain(std::iter::once(explain.resolved_pool_id.as_str()))
+        .chain(explain.fallback_chain.iter().map(|p| p.as_str()))
+    {
+        if !pid.is_empty() && !evaluated_pools.contains(&pid) {
+            evaluated_pools.push(pid);
+        }
+    }
+    let primary_pool_id = *evaluated_pools.first()?;
+    if evaluated_pools
+        .iter()
+        .any(|pid| is_builtin_google_ai_plan_virtual_pool(pid))
+    {
+        return None;
+    }
+
+    let gap_store = dp.failover.google_ai_plan_client()?.store();
+    let ready_standalone_count = gap_store
+        .list_standalone_envs()
+        .into_iter()
+        .filter(|env| env.schedulable && gap_store.is_account_ready(&env.id))
+        .count();
+    if ready_standalone_count == 0 {
+        return None;
+    }
+
+    let snap = dp.engine.config_snapshot();
+    let any_pool_has_ready_gap_member = evaluated_pools.iter().any(|pid| {
+        snap.get_pool(pid).is_some_and(|pool| {
+            pool.members.iter().any(|m| {
+                m.enabled
+                    && m.node_type == NodeType::GeminiEnv
+                    && gap_store.is_account_ready(m.node_id.as_str())
+                    && snap
+                        .get_node(m.node_key.as_str())
+                        .is_some_and(|n| n.enabled)
+            })
+        })
+    });
+    if any_pool_has_ready_gap_member {
+        return None;
+    }
+
+    Some(format!(
+        "no eligible available node in pool '{primary_pool_id}': no enabled CRAGGemini member has ready Google AI Plan OAuth. Standalone Google AI Plan accounts ({ready_standalone_count} ready) are currently scheduled only in built-in virtual pools (__virtual_gemini__ / __virtual_all__) and cannot join custom pools under strict_pool; switch this API key to legacy_scope or bind Google AI Plan OAuth on a CRAGGemini account in pool '{primary_pool_id}'."
+    ))
+}
+
 fn pool_allows_gemini(pool: &PoolConfig) -> bool {
     matches!(
         pool.provider_scope,
@@ -823,7 +898,14 @@ pub async fn handle_native_interactions(
                             .await;
                         }
                     }
-                    let (msg, _) = summarize_schedule_error(&sched_err);
+                    let (summary, _) = summarize_schedule_error(&sched_err);
+                    let msg = strict_pool_google_ai_plan_exhausted_hint(
+                        dp,
+                        pool_binding_mode,
+                        &sched_err,
+                    )
+                    .map(|hint| format!("{hint} ({summary})"))
+                    .unwrap_or(summary);
                     return localized_error_response(
                         WireProtocol::Gemini,
                         sched_err.http_status_code(),

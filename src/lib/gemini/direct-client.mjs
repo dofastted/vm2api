@@ -1113,7 +1113,11 @@ export function mapCragWorkerError(httpStatus, payload) {
   }
   if (code === 'gemini_maintenance_draining' || extracted.workerCode === 'gemini_maintenance_draining') {
     const err = markLocalError(
-      makeErr(503, 'gemini_maintenance_draining', message || 'Gemini host is restarting for maintenance; retry shortly.'),
+      makeErr(
+        503,
+        'gemini_maintenance_draining',
+        message || 'Gemini host is restarting for maintenance; retry shortly.',
+      ),
     )
     err.maintenanceDraining = true
     err.retryable = true
@@ -1890,6 +1894,23 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
               if (settled) return
               try {
                 const parsed = JSON.parse(Buffer.concat(chunks, total).toString('utf8'))
+                const hasImage =
+                  Array.isArray(parsed?.data) &&
+                  parsed.data.some(
+                    (row) =>
+                      row &&
+                      typeof row === 'object' &&
+                      ((typeof row.b64_json === 'string' && row.b64_json.trim().length > 0) ||
+                        (typeof row.url === 'string' && row.url.trim().length > 0)),
+                  )
+                if (!hasImage) {
+                  const err = new Error('CRAGGemini images endpoint returned no image data.')
+                  err.status = 502
+                  err.code = 'gemini_inference_invalid_output'
+                  err.failoverable = true
+                  finish({ ok: false, status: 502, error: err })
+                  return
+                }
                 finish({ ok: true, status: 200, body: parsed })
               } catch {
                 const err = new Error('CRAGGemini images endpoint returned invalid JSON.')

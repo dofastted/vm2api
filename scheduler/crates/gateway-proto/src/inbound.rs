@@ -51,6 +51,7 @@ const SIDE_QUERY_IDENTITY_PREFIXES: &[&str] = &[
     "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
     "You are Claude Code, Anthropic's official CLI for Claude.",
 ];
+const AGENT_SDK_SIDE_QUERY_IDENTITY_PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
 
 const OFFICIAL_TITLE_SHORT_RE_PAT: &str = r"^You write short session titles(?:\. Reply with only the tagged fields the prompt asks for\.| for (?:coding (?:sessions|conversations)|the (?:conversation|session))\.|\.)?$";
 const OFFICIAL_TITLE_LONG_SHORT_RE_PAT: &str = r"^You are naming a coding session so the user can pick it out of a long list of sessions\.(?: The title is a name for what the session is about\.)?$";
@@ -1607,6 +1608,7 @@ fn text_from_content_block(block: &Value) -> &str {
 fn candidate_first_user_texts(
     messages: Option<&Value>,
     allow_all_first_user_text_blocks: bool,
+    allow_leading_desktop_reminders: bool,
 ) -> Vec<String> {
     let Some(arr) = messages.and_then(Value::as_array) else {
         return vec![String::new()];
@@ -1636,6 +1638,20 @@ fn candidate_first_user_texts(
             saw_first_user = true;
             let raw_first = first_text_from_message(msg).unwrap_or("");
             add_cand(&mut out, raw_first);
+            if let Some(blocks) = content_arr.filter(|_| allow_leading_desktop_reminders) {
+                // Desktop local-agent can hash a whole reminder before the first user text (#3920).
+                for block in blocks {
+                    let text = text_from_content_block(block);
+                    if !trim_left_ascii(text).starts_with("<system-reminder>") {
+                        break;
+                    }
+                    let parsed = consume_leading_meta_wrappers(text);
+                    if !parsed.valid || parsed.count != 1 || !parsed.stripped.is_empty() {
+                        break;
+                    }
+                    add(&mut out, text);
+                }
+            }
             if allow_all_first_user_text_blocks {
                 if let Some(blocks) = content_arr {
                     for block in blocks {
@@ -2106,7 +2122,10 @@ pub fn verify_billing_header(
     if !base.version.is_empty() && !base.fp3.is_empty() {
         if let Some(msgs) = messages {
             let allow_all = base.entrypoint.eq_ignore_ascii_case("claude-desktop-3p");
-            let cands = candidate_first_user_texts(Some(msgs), allow_all);
+            let allow_leading_desktop_reminders =
+                base.entrypoint.eq_ignore_ascii_case("local-agent");
+            let cands =
+                candidate_first_user_texts(Some(msgs), allow_all, allow_leading_desktop_reminders);
             if cands
                 .iter()
                 .any(|txt| compute_fingerprint_from_text_utf16(txt, &base.version) == base.fp3)
@@ -2416,15 +2435,31 @@ fn is_quota_probe_body(body: &Value) -> bool {
     single_turn_text(msgs[0].get("content")) == Some("quota")
 }
 
-fn is_side_query_body(body: &Value, billing: &BillingHeaderVerdict, blocks: &[String]) -> bool {
+fn has_agent_sdk_ua(ua: &str) -> bool {
+    STRICT_CLAUDE_CLI_UA_RE.is_match(ua) && DESKTOP_AGENT_SDK_RE.is_match(ua)
+}
+
+fn has_allowed_side_query_identity(second: &str, ua: Option<&str>) -> bool {
+    if SIDE_QUERY_IDENTITY_PREFIXES
+        .iter()
+        .any(|p| second.starts_with(p))
+    {
+        return true;
+    }
+    ua.is_some_and(has_agent_sdk_ua) && second.starts_with(AGENT_SDK_SIDE_QUERY_IDENTITY_PREFIX)
+}
+
+fn is_side_query_body(
+    body: &Value,
+    billing: &BillingHeaderVerdict,
+    blocks: &[String],
+    ua: Option<&str>,
+) -> bool {
     if !billing.present || !billing.valid {
         return false;
     }
     let second = blocks.get(1).map(String::as_str).unwrap_or("");
-    if !SIDE_QUERY_IDENTITY_PREFIXES
-        .iter()
-        .any(|p| second.starts_with(p))
-    {
+    if !has_allowed_side_query_identity(second, ua) {
         return false;
     }
     let Some(msgs) = body.get("messages").and_then(Value::as_array) else {
@@ -2698,7 +2733,7 @@ pub fn verify_official_claude_code_detailed(
         }
 
         if is_quota_probe_body(body)
-            || is_side_query_body(body, &billing, &blocks)
+            || is_side_query_body(body, &billing, &blocks, Some(ua))
             || (is_security_monitor && has_transcript_or_classify_tool(body))
         {
             return make_result(
@@ -2839,7 +2874,7 @@ pub fn verify_official_claude_code_detailed(
         && is_anchored_official_prefix(proxied_anchor_block, true, zero_tools);
     let is_proxied_aux = is_cli_naming
         || is_security_monitor
-        || is_side_query_body(body, &billing, &blocks)
+        || is_side_query_body(body, &billing, &blocks, Some(ua))
         || is_proxied_explicit_aux
         || is_verified_subagent_request(&h, &billing, proxied_anchor_block, tools, zero_tools)
         || (zero_tools && is_proxied_child_or_title);
@@ -3247,7 +3282,7 @@ pub fn is_official_auxiliary_request(
         valid: billing_present,
         ..Default::default()
     };
-    if is_side_query_body(body, &billing_stub, &blocks) {
+    if is_side_query_body(body, &billing_stub, &blocks, None) {
         return true;
     }
     let zero_tools = match body.get("tools") {
