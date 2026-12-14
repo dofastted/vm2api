@@ -1117,8 +1117,7 @@ pub(crate) fn is_non_thinking_gemini_model(model: &str) -> bool {
     let lower_model = model.trim().to_ascii_lowercase();
     lower_model.contains("-image")
         || lower_model.contains("imagen")
-        || lower_model == "nano-banana-2"
-        || lower_model.starts_with("nano-banana-")
+        || lower_model.contains("nano-banana")
         || lower_model.starts_with("gemini-1")
         || (lower_model.starts_with("gemini-2.0") && !lower_model.contains("thinking"))
 }
@@ -1606,6 +1605,10 @@ fn build_gemini_tools(
 
     for tool in draft.tools() {
         if let Some(srv_type) = tool.server_tool_type.as_deref() {
+            if srv_type.eq_ignore_ascii_case("image_generation") {
+                // Mapped to `generationConfig.responseModalities` / `imageConfig` in `build_gemini_generation_config`.
+                continue;
+            }
             if srv_type.contains("web_search") || srv_type.contains("google_search") {
                 if !has_google_search_tool(&extra_google_tools) {
                     extra_google_tools.push(json!({ "googleSearch": {} }));
@@ -2015,6 +2018,8 @@ fn build_gemini_generation_config(
         }
     }
 
+    apply_openai_image_generation_tool_to_config(draft, &mut cfg);
+
     if is_crag {
         sanitize_crag_image_generation_fields(&mut cfg);
     }
@@ -2248,6 +2253,65 @@ fn effort_to_gemini25_budget(raw: &str) -> u32 {
         "high" => 16_384,
         "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" => 24_576,
         _ => 8_192,
+    }
+}
+
+fn image_config_from_openai_size_quality(
+    size: Option<&str>,
+    quality: Option<&str>,
+) -> Option<Map<String, Value>> {
+    let mut cfg = Map::new();
+    if let Some(raw_size) = size.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw_size.to_ascii_lowercase();
+        let ratio = match lower.as_str() {
+            "1024x1024" | "512x512" | "1:1" => Some("1:1"),
+            "1536x1024" | "3:2" => Some("3:2"),
+            "1024x1536" | "2:3" => Some("2:3"),
+            "1792x1024" | "16:9" => Some("16:9"),
+            "1024x1792" | "9:16" => Some("9:16"),
+            _ if VALID_CRAG_ASPECT_RATIOS.contains(&raw_size) => Some(raw_size),
+            _ => None,
+        };
+        if let Some(r) = ratio {
+            cfg.insert("aspectRatio".to_owned(), Value::String(r.to_owned()));
+        }
+    }
+    if let Some(raw_quality) = quality.map(str::trim).filter(|s| !s.is_empty()) {
+        let img_size = match raw_quality.to_ascii_lowercase().as_str() {
+            "low" | "1k" => Some("1K"),
+            "medium" | "standard" | "2k" => Some("2K"),
+            "high" | "hd" | "4k" => Some("4K"),
+            _ => None,
+        };
+        if let Some(sz) = img_size {
+            cfg.insert("imageSize".to_owned(), Value::String(sz.to_owned()));
+        }
+    }
+    (!cfg.is_empty()).then_some(cfg)
+}
+
+fn apply_openai_image_generation_tool_to_config(
+    draft: &AttemptDraft,
+    cfg: &mut Map<String, Value>,
+) {
+    let Some(ig_tool) = draft.tools().iter().find(|t| {
+        t.server_tool_type
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("image_generation"))
+    }) else {
+        return;
+    };
+    if !cfg.contains_key("responseModalities") && !cfg.contains_key("response_modalities") {
+        cfg.insert("responseModalities".to_owned(), json!(["TEXT", "IMAGE"]));
+    }
+    if !cfg.contains_key("imageConfig") && !cfg.contains_key("image_config") {
+        if let Some(spec) = ig_tool.raw_server_spec.as_ref().and_then(Value::as_object) {
+            let size = spec.get("size").and_then(Value::as_str);
+            let quality = spec.get("quality").and_then(Value::as_str);
+            if let Some(img_cfg) = image_config_from_openai_size_quality(size, quality) {
+                cfg.insert("imageConfig".to_owned(), Value::Object(img_cfg));
+            }
+        }
     }
 }
 
@@ -6325,5 +6389,59 @@ mod tests {
         );
         assert!(body_str.contains("目标：修复认证与重试模块"));
         assert!(body_str.contains("Provide a detailed but concise summary"));
+    }
+
+    #[test]
+    fn gemini_native_maps_openai_image_generation_tool_and_treats_nano_banana_3_as_non_thinking() {
+        assert!(is_non_thinking_gemini_model("gemini-nano-banana-3"));
+        assert!(is_non_thinking_gemini_model("nano-banana-3"));
+
+        let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gemini-4-hydrogen",
+            true,
+        ));
+        flat.items
+            .push(FlatItem::user_text(0, "Draw a red circle".to_owned()));
+        flat.tools.push(gateway_ir::FlatToolDef {
+            name: "image_generation".to_owned(),
+            description: None,
+            input_schema: Value::Null,
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+            server_tool_type: Some(CompactString::const_new("image_generation")),
+            raw_server_spec: Some(json!({
+                "type": "image_generation",
+                "size": "1792x1024",
+                "quality": "high"
+            })),
+        });
+        flat.after_parse();
+
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-img");
+        let out = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(flat)), &crag_ctx)
+            .expect("builder must map image_generation tool into generationConfig");
+        let body = serde_json::to_value(&out.payload).unwrap();
+        assert_eq!(
+            body["generationConfig"]["responseModalities"],
+            json!(["TEXT", "IMAGE"])
+        );
+        assert_eq!(
+            body["generationConfig"]["imageConfig"]["aspectRatio"],
+            "16:9"
+        );
+        assert_eq!(body["generationConfig"]["imageConfig"]["imageSize"], "4K");
+        if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+            assert!(
+                !tools
+                    .iter()
+                    .any(|t| t.to_string().contains("image_generation")),
+                "image_generation tool must not leak into Gemini tools[]: {tools:?}"
+            );
+        }
     }
 }

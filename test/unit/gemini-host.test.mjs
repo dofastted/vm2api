@@ -4897,4 +4897,45 @@ test('gemini-nano-banana-3 default image model, policy, and OpenAI Responses SSE
   for (const ev of parsedEvents) chatSse += chatEnc.push(ev)
   chatSse += chatEnc.push({ kind: 'done', finishReason: 'STOP' })
   assert.ok(chatSse.includes('data:image/jpeg;base64,QUJDREVGRw=='), 'openai-chat SSE must carry inline data URL')
+
+  // Verify scheduler routes OpenAI image-output requests over `gemini` wire so craggemini emits lossless inlineData
+  const { shouldUseGeminiWireForImageOutput } = await import('../../src/lib/gemini/scheduler.mjs')
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-responses',
+      resolved: { upstreamModel: 'gemini-nano-banana-3', publicId: 'gemini-nano-banana-3' },
+    }),
+    true,
+  )
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-chat',
+      resolved: { upstreamModel: 'gemini-nano-banana-3', publicId: 'gemini-nano-banana-3' },
+    }),
+    true,
+  )
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-responses',
+      resolved: { upstreamModel: 'gemini-4-hydrogen', publicId: 'gemini-4-hydrogen' },
+      passthroughInput: { tools: [{ type: 'image_generation' }] },
+    }),
+    true,
+  )
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-chat',
+      resolved: { upstreamModel: 'gemini-4-hydrogen', publicId: 'gemini-4-hydrogen' },
+      passthroughInput: { messages: [{ role: 'user', content: 'hi' }] },
+    }),
+    false,
+  )
 })
