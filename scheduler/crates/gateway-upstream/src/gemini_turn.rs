@@ -35,6 +35,7 @@ pub(crate) struct TurnPool {
 }
 
 enum Lease {
+    None,
     Local(Arc<Mutex<HashSet<String>>>),
     Shared(Arc<GatewayCache>, String),
 }
@@ -84,7 +85,7 @@ impl Lease {
                     tracing::warn!("Gemini turn release unconfirmed; waiting for expiry");
                 }
             }
-            Self::Shared(..) => {}
+            Self::Shared(..) | Self::None => {}
         }
     }
 }
@@ -185,7 +186,9 @@ impl TurnPool {
             all_keys.push(sk.clone());
         }
         let since = Instant::now();
-        let lease = if let Some(cache) = self
+        let lease = if all_keys.is_empty() {
+            Lease::None
+        } else if let Some(cache) = self
             .cache
             .as_ref()
             .filter(|cache| cache.is_state_redis_configured())
@@ -439,6 +442,28 @@ mod tests {
         assert!(matches!(pool.claim(keys(&["env:one"])).await,
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_turn_state_unavailable"));
         assert!(pool.local.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sessionless_claim_skips_redis_lease_even_when_state_redis_is_configured() {
+        let pool = TurnPool {
+            cache: Some(Arc::new(GatewayCache::new(GatewayCacheConfig {
+                redis_state_url: Some("redis://127.0.0.1:1".to_owned()),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let first = pool.claim_scoped(Vec::new(), None).await.unwrap();
+        let second = pool.claim_scoped(Vec::new(), None).await.unwrap();
+        first.target.arm(async { true }).unwrap();
+        second.target.arm(async { true }).unwrap();
+        first.complete().await;
+        second.complete().await;
+
+        assert!(matches!(
+            pool.claim_scoped(Vec::new(), Some(digest("session:alpha"))).await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_turn_state_unavailable"
+        ));
     }
 
     #[tokio::test]
