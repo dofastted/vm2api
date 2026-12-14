@@ -375,7 +375,22 @@ async fn raw_sse_finish_disconnect_does_not_log_or_bill_success() {
     wait_until_zero_leases(&engine, 2000).await;
     assert_eq!(engine.health().active_leases, 0);
     assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 0);
-    assert!(logs.usage.lock().unwrap().is_empty());
+    let usage = logs.usage.lock().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].status, Some(499));
+    assert_eq!(usage[0].final_state.as_deref(), Some("cancelled"));
+    assert_eq!(usage[0].error_code.as_deref(), Some("client_cancelled"));
+    let attempts = logs.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let attempt = &attempts[0];
+    assert_eq!(attempt.request_id, usage[0].request_id);
+    assert_eq!(attempt.attempt_no, 1);
+    assert_eq!(attempt.terminal_state.as_deref(), Some("cancelled"));
+    assert_eq!(attempt.error_code.as_deref(), Some("client_cancelled"));
+    assert_eq!(attempt.downstream_committed, Some(1));
+    assert_eq!(attempt.upstream_status, Some(200));
+    assert_eq!(attempt.ttft_ms, usage[0].first_byte_ms);
+    assert!(attempt.usage_json.is_none());
     assert!(auth.deltas.lock().unwrap().is_empty());
     server.abort();
 }
@@ -469,7 +484,22 @@ async fn raw_sse_verified_missing_terminal_with_closed_receiver_is_aborted() {
     wait_until_zero_leases(&engine, 2000).await;
     assert_eq!(engine.health().active_leases, 0);
     assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 0);
-    assert!(logs.usage.lock().unwrap().is_empty());
+    let usage = logs.usage.lock().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].status, Some(499));
+    assert_eq!(usage[0].final_state.as_deref(), Some("cancelled"));
+    assert_eq!(usage[0].error_code.as_deref(), Some("client_cancelled"));
+    let attempts = logs.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let attempt = &attempts[0];
+    assert_eq!(attempt.request_id, usage[0].request_id);
+    assert_eq!(attempt.attempt_no, 1);
+    assert_eq!(attempt.terminal_state.as_deref(), Some("cancelled"));
+    assert_eq!(attempt.error_code.as_deref(), Some("client_cancelled"));
+    assert_eq!(attempt.downstream_committed, Some(1));
+    assert_eq!(attempt.upstream_status, Some(200));
+    assert_eq!(attempt.ttft_ms, usage[0].first_byte_ms);
+    assert!(attempt.usage_json.is_none());
     assert!(auth.deltas.lock().unwrap().is_empty());
     server.abort();
 }
