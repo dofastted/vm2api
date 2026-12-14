@@ -108,6 +108,7 @@ const BETA_CACHE_DIAGNOSIS: &str = "cache-diagnosis-2026-04-07";
 const BETA_CONTEXT_1M: &str = "context-1m-2025-08-07";
 const BETA_COMPACT_20260904: &str = "compact-2026-09-04";
 const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15";
+const BETA_INLINE_TOOLS: &str = "inline-tools-2026-09-15";
 
 const DEFAULT_15_BETAS: &[&str] = &[
     BETA_CLAUDE_CODE,
@@ -1014,6 +1015,18 @@ impl CcNativeBuilder {
             tools_val.as_deref().unwrap_or_default(),
         ) {
             messages = rectified;
+        }
+        // Assembly may fold away tool changes, so gate the beta on the final wire blocks.
+        if !rejected_betas.contains(BETA_INLINE_TOOLS)
+            && messages
+                .iter()
+                .filter_map(|msg| msg.get("content").and_then(Value::as_array))
+                .flatten()
+                .any(|block| {
+                    block["type"] == "tool_addition" && block["tool"]["type"] == "tool_definition"
+                })
+        {
+            active_betas.push(BETA_INLINE_TOOLS.to_owned());
         }
         let payload = CcNativeMessagesPayload {
             model: wire_model.clone(),
@@ -7798,6 +7811,70 @@ mod tests {
             }
         }
         keys
+    }
+
+    #[test]
+    fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        const INLINE_BETA: &str = "inline-tools-2026-09-15";
+        let definition = json!({
+            "type": "tool_definition",
+            "definition": {"name": "Lookup", "input_schema": {"type": "object"}}
+        });
+        let reference = json!({"type": "tool_reference", "tool_name": "Lookup"});
+        for (tool, inbound, rejected, expected) in [
+            (&definition, true, false, 1),
+            (&definition, false, false, 1),
+            (&reference, false, false, 0),
+            (&definition, true, true, 0),
+        ] {
+            let tools = if tool == &reference {
+                json!([definition["definition"]])
+            } else {
+                json!([])
+            };
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "tools": tools,
+                "messages": [
+                    {"role": "user", "content": "Look this up"},
+                    {"role": "system", "content": [{"type": "tool_addition", "tool": tool}]},
+                    {"role": "assistant", "content": "I can use Lookup."},
+                    {"role": "user", "content": "Use Lookup"}
+                ]
+            }))
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            if inbound {
+                headers.insert("anthropic-beta", INLINE_BETA.parse().unwrap());
+            }
+            let request = AnthropicWireParser
+                .parse_normalized(&raw, &headers)
+                .unwrap();
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-inline-tools");
+            if rejected {
+                ctx.sticky_rejected_betas.push(INLINE_BETA.to_owned());
+            }
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+                .unwrap();
+            assert!(out.payload.messages.iter().any(|message| {
+                message["role"] == "system"
+                    && message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "tool_addition"
+                                && block["tool"]["type"] == tool["type"]
+                        })
+                    })
+            }));
+            let betas = out.headers["anthropic-beta"].to_str().unwrap();
+            assert_eq!(
+                betas.split(',').filter(|beta| *beta == INLINE_BETA).count(),
+                expected
+            );
+        }
     }
 
     #[test]
