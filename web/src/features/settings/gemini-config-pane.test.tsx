@@ -5,6 +5,7 @@ import type {
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as switchModule from '@/components/ui/switch'
 import {
   addSideRequestPath,
   DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
@@ -26,6 +27,8 @@ import {
   resolveOAuthPollOutcome,
 } from './google-ai-plan-section'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
+import { updatePanelRouting } from './queries'
+import { buildRoutingSavePayload } from './routing-draft'
 
 const slotFixture = vi.hoisted(() => ({
   unknown: false,
@@ -598,6 +601,63 @@ it('renders Rust Google AI Plan standalone section, endpoints, and per-account t
 })
 
 describe('GeminiConfigPane side-request interception controls', () => {
+  it('defaults to native mode and saves both transitions without losing interception settings', async () => {
+    expect(GEMINI_DEFAULTS.attach_native_side_requests).toBe(true)
+    const switches = vi.spyOn(switchModule, 'Switch')
+    const onChange = vi.fn()
+    const put = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () =>
+        Response.json({ gemini_sync: { ok: true } })
+      )
+    vi.stubGlobal('location', { hostname: 'localhost' })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) =>
+        key.includes('token') ? 'test-panel-token' : null,
+    })
+    const interception = {
+      intercept_side_requests: true,
+      side_request_block_list: ['/v1internal:customSide'],
+    }
+    let value: Record<string, unknown> = interception
+    for (const checked of [true, false]) {
+      switches.mockClear()
+      const html = renderToStaticMarkup(
+        <GeminiConfigPane value={value} onChange={onChange} />
+      )
+      const card = html
+        .split('data-slot="card"')
+        .find((part) => part.includes('旁路请求拦截'))
+      expect(card).toContain('附加完整原生旁路请求')
+      expect(card).toContain(
+        'data-testid="gemini-attach-native-side-requests-switch"'
+      )
+      expect(card).toContain('aria-label="拦截旁路请求"')
+      expect(card).toContain(checked ? '暂停本地拦截' : '200 OK')
+      const toggle = switches.mock.calls.find(
+        ([props]) => props['aria-label'] === '附加完整原生旁路请求'
+      )?.[0]
+      expect(toggle?.checked).toBe(checked)
+      toggle?.onCheckedChange?.(!checked)
+      const next = onChange.mock.lastCall?.[0]
+      const { body } = buildRoutingSavePayload(
+        { gemini: next },
+        { gemini: value }
+      )
+      await updatePanelRouting(body)
+      expect(put).toHaveBeenLastCalledWith(
+        '/api/panel/routing',
+        expect.objectContaining({
+          method: 'PUT',
+          body: JSON.stringify({
+            gemini: { ...interception, attach_native_side_requests: !checked },
+          }),
+        })
+      )
+      value = next
+    }
+  })
+
   it('renders default side-request toggle and blocklist, reflects disabled & custom lists', () => {
     const defaultHtml = renderToStaticMarkup(
       <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
