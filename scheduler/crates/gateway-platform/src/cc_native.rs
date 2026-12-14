@@ -286,12 +286,14 @@ pub struct CcPromptSectionsConfig {
 
 impl CcPromptSectionsConfig {
     /// Default sections for a normalized preset when no explicit `routing.compatibility` toggles are provided:
-    /// - Config 1 (`official`): `core_prompt=false, behavior_guidance=false, environment.enabled=false`
+    /// - Config 1 (`official`): `core_prompt=true, behavior_guidance=true, environment.enabled=true`
+    ///   (matches CC 2.1.337 `-strict-v337` 4-block `system[]` + 5.x `# Environment` requirement;
+    ///   explicit `routing.compatibility` toggles can still disable individual sections).
     /// - Config 2 (`official_full`): `core_prompt=true, behavior_guidance=true, environment.enabled=true`
     /// - `zero` / `custom` / `passthrough`: all `false`.
     pub fn default_for_preset(preset: &str) -> Self {
         match normalize_cc_preset_name(Some(preset)) {
-            "official_full" => Self {
+            "official" | "official_full" => Self {
                 core_prompt: true,
                 behavior_guidance: true,
                 environment: CcPromptEnvConfig {
@@ -330,18 +332,18 @@ impl CcPromptSectionsConfig {
                 .and_then(Value::as_bool)
         };
 
-        let is_full = key == "official_full";
+        let default_on = matches!(key, "official" | "official_full");
         let core_prompt = block_map
             .and_then(|m| m.get("harness"))
             .and_then(Value::as_bool)
             .or_else(|| map_bool("persona_harness_presets"))
-            .unwrap_or(is_full);
+            .unwrap_or(default_on);
         let behavior_guidance = block_map
             .and_then(|m| m.get("guidance"))
             .and_then(Value::as_bool)
             .or_else(|| map_bool("persona_guidance_presets"))
-            .unwrap_or(is_full);
-        let env_master = map_bool("persona_env_presets").unwrap_or(is_full);
+            .unwrap_or(default_on);
+        let env_master = map_bool("persona_env_presets").unwrap_or(default_on);
         let primary_env = env_master
             && block_map
                 .and_then(|m| m.get("env"))
@@ -747,39 +749,43 @@ impl CcNativeBuilder {
         // - `Zero` / `Custom`: emit ONLY cleaned non-official `CustomSystem` leading blocks (`None` if empty).
         // - `Official` / `OfficialFull` on `CcNativeCrag` / `CcNativeShm` (without `emit_fixed_opt` or `count_tokens`):
         //   emit `None` directly so CRAG generates the single locked template from `prompt_spec`.
-        // - `Official` (with `emit_fixed_opt` / `count_tokens`): minimal `[billing, CC_CLI_IDENTITY]`.
-        // - `OfficialFull` (with `emit_fixed_opt` / `count_tokens`): 4 fixed `2.1.337` blocks.
+        // - `Official` / `OfficialFull` (with `emit_fixed_opt` / `count_tokens`): 4 fixed `2.1.337` blocks
+        //   when `core_prompt || behavior_guidance` (default for both presets), or minimal 2 blocks when
+        //   explicitly opted out via `prompt_sections`.
         let mut system_blocks = match prompt_mode {
             CcPromptMode::Zero | CcPromptMode::Custom => {
                 build_custom_or_zero_system_blocks(draft, default_ttl)
             }
-            CcPromptMode::Official => {
+            CcPromptMode::Official | CcPromptMode::OfficialFull => {
                 if is_crag_native_channel && !emit_fixed_opt && !is_count_tokens {
                     None
                 } else {
+                    let preset_name = match prompt_mode {
+                        CcPromptMode::Official => "official",
+                        _ => "official_full",
+                    };
+                    let resolved_sections = opts
+                        .prompt_sections
+                        .clone()
+                        .unwrap_or_else(|| CcPromptSectionsConfig::default_for_preset(preset_name));
                     let fp3 =
                         compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
-                    Some(build_cc_2_1_337_minimal_official_blocks(
-                        &fp3,
-                        subagent_telemetry.is_subagent,
-                    ))
-                }
-            }
-            CcPromptMode::OfficialFull => {
-                if is_crag_native_channel && !emit_fixed_opt && !is_count_tokens {
-                    None
-                } else {
-                    let fp3 =
-                        compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
-                    Some(build_cc_2_1_337_fixed_system_blocks_with_options(
-                        &fp3,
-                        &model_lower,
-                        slot_cwd,
-                        allow_caching_scope,
-                        default_ttl,
-                        entrypoint,
-                        subagent_telemetry.is_subagent,
-                    ))
+                    if resolved_sections.core_prompt || resolved_sections.behavior_guidance {
+                        Some(build_cc_2_1_337_fixed_system_blocks_with_options(
+                            &fp3,
+                            &model_lower,
+                            slot_cwd,
+                            allow_caching_scope,
+                            default_ttl,
+                            entrypoint,
+                            subagent_telemetry.is_subagent,
+                        ))
+                    } else {
+                        Some(build_cc_2_1_337_minimal_official_blocks(
+                            &fp3,
+                            subagent_telemetry.is_subagent,
+                        ))
+                    }
                 }
             }
         };
@@ -2475,6 +2481,37 @@ fn assemble_cc_messages(
     let mut staged: Vec<StagedMessage> = Vec::new();
     for (idx, item) in draft.items().iter().enumerate() {
         let mut item_override: Option<gateway_ir::FlatItem> = None;
+        // Issue #4195 (Diff A5): In fixed-official mode (`official` / `official_full`), strip
+        // standalone `<total_tokens>... tokens left</total_tokens>` volatile noise blocks inside
+        // `role: "user"` content arrays (e.g. trailing after `tool_result`) and carry their
+        // `cache_control` (preserving `ttl`) back onto the preceding retained block.
+        if matches!(
+            prompt_mode,
+            CcPromptMode::Official | CcPromptMode::OfficialFull
+        ) && item.role == FlatRole::User
+            && !item.readonly_protected
+        {
+            if let FlatBlock::Text {
+                text,
+                signature: None,
+            } = &item.block
+            {
+                if gateway_proto::body_prep::is_standalone_total_tokens_reminder(text) {
+                    if let Some(ttl) = item.cache_ttl {
+                        if staged_has_preceding_content(&staged) {
+                            staged.push(StagedMessage::CarryBreakpoint(
+                                CacheControlMark::ephemeral(ttl),
+                            ));
+                        }
+                    }
+                    if let Some(entries) = after_item_dirs.remove(&idx) {
+                        push_staged_after_item_entries(&mut staged, entries);
+                    }
+                    continue;
+                }
+            }
+        }
+
         let is_reminder_item = is_user_system_reminder_item(item);
         if !is_official_cc_inbound && is_reminder_item && !item.readonly_protected {
             if let FlatBlock::Text {
@@ -7041,13 +7078,14 @@ mod tests {
 
     #[test]
     fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entrypoint_coherence() {
-        // 1. Config 1 (`official`) defaults: core_prompt=false, behavior_guidance=false, environment.enabled=false;
-        //    Config 2 (`official_full`) defaults: true, true, true; Web toggles override cleanly.
+        // 1. Config 1 (`official`) and Config 2 (`official_full`) both default to 4-block CC 2.1.337
+        //    sections (`core_prompt=true, behavior_guidance=true, environment.enabled=true`) so
+        //    `persona_preset=official` passes `-strict-v337`; Web toggles still override cleanly.
         let empty_routing = json!({});
         let c1_default = CcPromptSectionsConfig::from_routing_compat(&empty_routing, "official");
-        assert!(!c1_default.core_prompt);
-        assert!(!c1_default.behavior_guidance);
-        assert!(!c1_default.environment.enabled);
+        assert!(c1_default.core_prompt);
+        assert!(c1_default.behavior_guidance);
+        assert!(c1_default.environment.enabled);
 
         let c2_default =
             CcPromptSectionsConfig::from_routing_compat(&empty_routing, "official_full");
@@ -7057,17 +7095,17 @@ mod tests {
 
         let toggled_routing = json!({
             "compatibility": {
-                "persona_harness_presets": { "official": true, "official_full": false },
+                "persona_harness_presets": { "official": false, "official_full": false },
                 "persona_guidance_presets": { "official": false, "official_full": true },
-                "persona_env_presets": { "official": true, "official_full": false },
+                "persona_env_presets": { "official": false, "official_full": false },
                 "persona_timezone_presets": { "official": true }
             }
         });
         let c1_toggled = CcPromptSectionsConfig::from_routing_compat(&toggled_routing, "official");
-        assert!(c1_toggled.core_prompt);
+        assert!(!c1_toggled.core_prompt);
         assert!(!c1_toggled.behavior_guidance);
-        assert!(c1_toggled.environment.enabled);
-        assert!(c1_toggled.environment.timezone);
+        assert!(!c1_toggled.environment.enabled);
+        assert!(!c1_toggled.environment.timezone);
 
         let c2_toggled =
             CcPromptSectionsConfig::from_routing_compat(&toggled_routing, "official_full");
@@ -7075,7 +7113,8 @@ mod tests {
         assert!(c2_toggled.behavior_guidance);
         assert!(!c2_toggled.environment.enabled);
 
-        // 2. Config 1 (`official`) on `CcNativeCrag` emits CLI identity + `cc_entrypoint=cli` + `(external, cli)` UA.
+        // 2. Config 1 (`official`) on `CcNativeCrag` emits CLI identity + `cc_entrypoint=cli` + `(external, cli)` UA
+        //    and full 4-block `system[]` + 5.x `# Environment` by default (opt-out falls back to 2 blocks).
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-5-5",
@@ -7115,7 +7154,7 @@ mod tests {
             )
             .unwrap();
         let c1_sys = c1_out.payload.system.as_ref().unwrap();
-        assert_eq!(c1_sys.len(), 2);
+        assert_eq!(c1_sys.len(), 4);
         assert!(
             c1_sys[0]["text"]
                 .as_str()
@@ -7136,9 +7175,23 @@ mod tests {
         assert_eq!(c1_spec["mode"], "official");
         assert_eq!(c1_spec["passthrough"], false);
         assert_eq!(c1_spec["caller_system"]["policy"], "replace");
-        assert_eq!(c1_spec["sections"]["core_prompt"], false);
-        assert_eq!(c1_spec["sections"]["behavior_guidance"], false);
-        assert_eq!(c1_spec["sections"]["environment"]["enabled"], false);
+        assert_eq!(c1_spec["sections"]["core_prompt"], true);
+        assert_eq!(c1_spec["sections"]["behavior_guidance"], true);
+        assert_eq!(c1_spec["sections"]["environment"]["enabled"], true);
+
+        // Explicit opt-out still allows minimal 2-block mode when configured via routing toggles.
+        let c1_minimal = CcNativeBuilder
+            .fill_with_options(
+                &draft,
+                &c1_ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    prompt_sections: Some(c1_toggled),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(c1_minimal.payload.system.as_ref().unwrap().len(), 2);
 
         // 3. `TargetChannel::CcNativeShm` emits `crag_prompt_spec` AND omits `payload.system` (zero 6-block dual prompt!).
         let mut shm_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-shm-c2");
@@ -8999,6 +9052,8 @@ mod tests {
                     &ctx,
                     &CcNativeBuildOptions {
                         emit_fixed_system_on_crag,
+                        prompt_sections: (preset == "official")
+                            .then(CcPromptSectionsConfig::default),
                         ..Default::default()
                     },
                 )
@@ -10722,6 +10777,49 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("Current file: app.ts")
+        );
+
+        // 3. Issue #4195 (Diff A5): trailing `<total_tokens>` inside `role:"user"` carrying ONLY
+        //    `cache_control` (after `tool_result`) is stripped and its breakpoint (with `ttl`)
+        //    migrates losslessly back onto the preceding `tool_result` block.
+        let raw_4195_user = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [
+                { "name": "Bash", "description": "Run bash", "input_schema": { "type": "object", "properties": { "command": { "type": "string" } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "Run echo hello" }] },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_4195_u", "name": "Bash", "input": { "command": "echo hello" } }] },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "toolu_4195_u", "content": "hello\n" },
+                        { "type": "text", "text": "<total_tokens>14649768 tokens left</total_tokens>", "cache_control": { "type": "ephemeral", "ttl": "5m" } }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let mut req_4195 = AnthropicWireParser
+            .parse_normalized(&raw_4195_user, &HeaderMap::new())
+            .unwrap();
+        req_4195.after_parse();
+        let out_4195 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_4195)), &ctx)
+            .unwrap();
+        let last_user_blocks = out_4195.payload.messages[2]["content"].as_array().unwrap();
+        assert_eq!(
+            last_user_blocks.len(),
+            1,
+            "trailing <total_tokens> noise block must be stripped from role:user: {last_user_blocks:?}"
+        );
+        assert_eq!(last_user_blocks[0]["type"], "tool_result");
+        assert_eq!(
+            last_user_blocks[0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" }),
+            "cache_control (including ttl) must migrate back onto preceding tool_result"
         );
     }
 }
