@@ -3280,6 +3280,13 @@ fn is_real_gemini_thought_signature(sig: &VendorSignature) -> bool {
         && !crate::wire::gemini::is_forged_gemini_thought_signature(&sig.raw_signature)
 }
 
+fn is_anthropic_citation(value: &Value) -> bool {
+    !matches!(
+        value["type"].as_str(),
+        Some("url_citation" | "file_citation" | "container_file_citation" | "file_path")
+    )
+}
+
 #[derive(Debug, Default)]
 pub struct AnthropicStreamEncoder {
     use_noop_delta_keepalive: bool,
@@ -3886,6 +3893,9 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 );
             }
             FlatStreamEvent::TextCitation { index, citation } => {
+                if !is_anthropic_citation(&citation) {
+                    return Ok(());
+                }
                 let c_idx = self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Text);
                 write_named_sse(
                     out,
@@ -4309,10 +4319,15 @@ impl AnthropicResponseRenderer {
                             "type": "text",
                             "text": text,
                         });
-                        if let Some(citations) =
-                            response.text_citations.get(&idx).filter(|c| !c.is_empty())
-                        {
-                            text_obj["citations"] = Value::Array(citations.clone());
+                        if let Some(citations) = response.text_citations.get(&idx) {
+                            let filtered: Vec<Value> = citations
+                                .iter()
+                                .filter(|c| is_anthropic_citation(c))
+                                .cloned()
+                                .collect();
+                            if !filtered.is_empty() {
+                                text_obj["citations"] = Value::Array(filtered);
+                            }
                         }
                         content.push(text_obj);
                     }
