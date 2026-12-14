@@ -3435,7 +3435,10 @@ fn build_gemini_direct_tools_and_config(
             decl.insert("description".to_owned(), Value::String(desc.clone()));
         }
         if tool.input_schema.is_object() {
-            decl.insert("parameters".to_owned(), tool.input_schema.clone());
+            decl.insert(
+                "parameters".to_owned(),
+                crate::gemini_native::sanitize_gemini_parameters_schema(&tool.input_schema, 0),
+            );
         }
         fn_decls.push(Value::Object(decl));
     }
@@ -3573,6 +3576,7 @@ fn build_gemini_direct_thinking_config(
     let is_google_gemini = lower_model.starts_with("gemini-");
     let is_gemini_3_or_newer =
         lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4");
+    let is_gemini_4 = lower_model.starts_with("gemini-4");
     let is_gemini_2 = !is_gemini_3_or_newer;
     let is_flash = lower_model.contains("flash");
     let effort_hint = draft
@@ -3601,9 +3605,13 @@ fn build_gemini_direct_thinking_config(
         match classify_gemini_effort(raw) {
             GeminiEffortSignal::Disabled => direct_disabled(),
             GeminiEffortSignal::Auto => direct_auto(include_thoughts),
-            GeminiEffortSignal::Level(lvl) => {
-                effort_to_gemini_thinking_config(lvl, is_gemini_2, is_flash, include_thoughts)
-            }
+            GeminiEffortSignal::Level(lvl) => effort_to_gemini_thinking_config(
+                lvl,
+                is_gemini_2,
+                is_gemini_4,
+                is_flash,
+                include_thoughts,
+            ),
             GeminiEffortSignal::Budget(b) => {
                 if is_gemini_2 {
                     json!({
@@ -3615,6 +3623,8 @@ fn build_gemini_direct_thinking_config(
                         "MINIMAL"
                     } else if b <= 4_096 {
                         "LOW"
+                    } else if is_gemini_4 && b > 24_576 {
+                        "XHIGH"
                     } else if b >= 16_384 {
                         "HIGH"
                     } else {
@@ -3663,6 +3673,8 @@ fn build_gemini_direct_thinking_config(
                             "MINIMAL"
                         } else if *b <= 4_096 {
                             "LOW"
+                        } else if is_gemini_4 && *b > 24_576 {
+                            "XHIGH"
                         } else if *b >= 16_384 {
                             "HIGH"
                         } else {
@@ -3687,6 +3699,7 @@ fn build_gemini_direct_thinking_config(
 fn effort_to_gemini_thinking_config(
     eff: &str,
     is_gemini_2: bool,
+    is_gemini_4: bool,
     is_flash: bool,
     include_thoughts: bool,
 ) -> Value {
@@ -3712,6 +3725,7 @@ fn effort_to_gemini_thinking_config(
                 }
             }
             "low" => "LOW",
+            "xhigh" | "max" | "ultra" if is_gemini_4 => "XHIGH",
             "high" | "xhigh" | "max" | "ultra" => "HIGH",
             _ => "MEDIUM",
         };
@@ -4967,5 +4981,55 @@ mod tests {
             .fill(&AttemptDraft::from_shared(Arc::new(req_non_think)), &ctx)
             .unwrap();
         assert!(out_non_think.payload.generation_config.is_none());
+    }
+
+    #[test]
+    fn gemini_api_direct_preserves_gemini4_xhigh_and_sanitizes_tool_schemas() {
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Gemini),
+            "acct-gem-direct",
+        );
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gemini-4-neon",
+            false,
+        ));
+        req.params.thinking = ThinkingMode::Level {
+            level: CompactString::const_new("xhigh"),
+        };
+        req.tools.push(FlatToolDef {
+            name: "search".to_owned(),
+            description: Some("Search docs".to_owned()),
+            input_schema: json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            server_tool_type: None,
+            raw_server_spec: None,
+            strict: Some(true),
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+        });
+        req.items.push(FlatItem::user_text(0, "Hi"));
+        req.after_parse();
+
+        let out = GeminiApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out.payload.generation_config.as_ref().unwrap()["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" })
+        );
+        let params =
+            &out.payload.tools.as_ref().unwrap()[0]["functionDeclarations"][0]["parameters"];
+        assert!(params.get("$schema").is_none());
+        assert!(params.get("additionalProperties").is_none());
     }
 }

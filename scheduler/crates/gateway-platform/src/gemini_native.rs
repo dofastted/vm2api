@@ -1436,7 +1436,7 @@ fn filter_allowed_keys(val: Value, allowed: &[&str]) -> Value {
     Value::Object(out)
 }
 
-fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) -> Value {
+pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) -> Value {
     if depth > 24 {
         return json!({ "type": "object" });
     }
@@ -2034,6 +2034,9 @@ fn build_gemini_generation_config(
         let is_google_gemini = lower_model.starts_with("gemini-");
         let is_gen3_or_newer =
             lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4");
+        let is_partner_crag = is_crag && !is_google_gemini;
+        let use_thinking_level = is_gen3_or_newer || is_partner_crag;
+        let supports_xhigh = lower_model.starts_with("gemini-4") || is_partner_crag;
         let is_flash = lower_model.contains("flash");
         let effort_hint = params
             .effort
@@ -2045,7 +2048,9 @@ fn build_gemini_generation_config(
             &params.thinking,
             effort_hint,
             is_google_gemini,
-            is_gen3_or_newer,
+            use_thinking_level,
+            is_partner_crag,
+            supports_xhigh,
             is_flash,
         ) {
             cfg.insert("thinkingConfig".to_owned(), thinking_cfg);
@@ -2063,35 +2068,52 @@ fn resolve_thinking_config(
     mode: &ThinkingMode,
     effort_hint: Option<&str>,
     is_google_gemini: bool,
-    is_gen3_or_newer: bool,
+    use_thinking_level: bool,
+    allow_none_level: bool,
+    supports_xhigh: bool,
     is_flash: bool,
 ) -> Option<Value> {
-    if is_gen3_or_newer {
-        // Gemini 3.x / 4.x uses `thinkingLevel` (never `thinkingBudget`).
+    if use_thinking_level {
+        // Gemini 3.x / 4.x and non-Google partner models on CRAGGemini use `thinkingLevel`
+        // (never `thinkingBudget`, which partner models ignore).
         // Semantic `auto` (missing or invalid thinking param) defaults to `"medium"` (`DEFAULT_GEMINI_EFFORT`).
+        let disabled_level = if allow_none_level { "none" } else { "low" };
         match mode {
             ThinkingMode::Disabled => Some(json!({
-                "thinkingLevel": "low",
+                "thinkingLevel": disabled_level,
                 "includeThoughts": false
             })),
-            ThinkingMode::Level { level } => {
-                Some(gemini3_thinking_config_for_effort(level, is_flash, true))
-            }
+            ThinkingMode::Level { level } => Some(gemini3_thinking_config_for_effort(
+                level,
+                is_flash,
+                supports_xhigh,
+                allow_none_level,
+                true,
+            )),
             ThinkingMode::Enabled {
                 budget_tokens,
                 display,
             } => {
                 if budget_tokens == &Some(0) {
-                    return Some(json!({ "thinkingLevel": "low", "includeThoughts": false }));
+                    return Some(json!({
+                        "thinkingLevel": disabled_level,
+                        "includeThoughts": false
+                    }));
                 }
                 let inc = display.as_deref() != Some("omitted");
                 match budget_tokens {
                     Some(b) => Some(json!({
-                        "thinkingLevel": gemini3_level_from_budget(*b, is_flash),
+                        "thinkingLevel": gemini3_level_from_budget(*b, is_flash, supports_xhigh),
                         "includeThoughts": inc
                     })),
                     None => match effort_hint {
-                        Some(eff) => Some(gemini3_thinking_config_for_effort(eff, is_flash, inc)),
+                        Some(eff) => Some(gemini3_thinking_config_for_effort(
+                            eff,
+                            is_flash,
+                            supports_xhigh,
+                            allow_none_level,
+                            inc,
+                        )),
                         None => Some(json!({
                             "thinkingLevel": "medium",
                             "includeThoughts": inc
@@ -2102,7 +2124,13 @@ fn resolve_thinking_config(
             ThinkingMode::Adaptive { display } => {
                 let inc = display.as_deref() != Some("omitted");
                 match effort_hint {
-                    Some(eff) => Some(gemini3_thinking_config_for_effort(eff, is_flash, inc)),
+                    Some(eff) => Some(gemini3_thinking_config_for_effort(
+                        eff,
+                        is_flash,
+                        supports_xhigh,
+                        allow_none_level,
+                        inc,
+                    )),
                     None => Some(json!({
                         "thinkingLevel": "medium",
                         "includeThoughts": inc
@@ -2110,7 +2138,13 @@ fn resolve_thinking_config(
                 }
             }
             ThinkingMode::Unspecified => match effort_hint {
-                Some(eff) => Some(gemini3_thinking_config_for_effort(eff, is_flash, true)),
+                Some(eff) => Some(gemini3_thinking_config_for_effort(
+                    eff,
+                    is_flash,
+                    supports_xhigh,
+                    allow_none_level,
+                    true,
+                )),
                 None if is_google_gemini => Some(json!({
                     "thinkingLevel": "medium",
                     "includeThoughts": true
@@ -2171,22 +2205,30 @@ fn resolve_thinking_config(
     }
 }
 
-fn gemini3_level_from_budget(budget: u32, is_flash: bool) -> &'static str {
+fn gemini3_level_from_budget(budget: u32, is_flash: bool, supports_xhigh: bool) -> &'static str {
     if budget <= 1_024 {
         if is_flash { "minimal" } else { "low" }
     } else if budget <= 4_096 {
         "low"
     } else if budget <= 8_192 {
         "medium"
+    } else if supports_xhigh && budget > 24_576 {
+        "xhigh"
     } else {
         "high"
     }
 }
 
-fn gemini3_thinking_config_for_effort(raw: &str, is_flash: bool, include_thoughts: bool) -> Value {
+fn gemini3_thinking_config_for_effort(
+    raw: &str,
+    is_flash: bool,
+    supports_xhigh: bool,
+    allow_none_level: bool,
+    include_thoughts: bool,
+) -> Value {
     match classify_gemini_effort(raw) {
         GeminiEffortSignal::Disabled => json!({
-            "thinkingLevel": "low",
+            "thinkingLevel": if allow_none_level { "none" } else { "low" },
             "includeThoughts": false
         }),
         GeminiEffortSignal::Auto => json!({
@@ -2194,11 +2236,11 @@ fn gemini3_thinking_config_for_effort(raw: &str, is_flash: bool, include_thought
             "includeThoughts": include_thoughts
         }),
         GeminiEffortSignal::Level(lvl) => json!({
-            "thinkingLevel": normalize_gemini3_level(lvl, is_flash),
+            "thinkingLevel": normalize_gemini3_level(lvl, is_flash, supports_xhigh),
             "includeThoughts": include_thoughts
         }),
         GeminiEffortSignal::Budget(b) => json!({
-            "thinkingLevel": gemini3_level_from_budget(b, is_flash),
+            "thinkingLevel": gemini3_level_from_budget(b, is_flash, supports_xhigh),
             "includeThoughts": include_thoughts
         }),
     }
@@ -2228,7 +2270,7 @@ fn gemini25_thinking_config_for_effort(raw: &str, include_thoughts: bool) -> Val
     }
 }
 
-fn normalize_gemini3_level(raw: &str, is_flash: bool) -> &'static str {
+fn normalize_gemini3_level(raw: &str, is_flash: bool, supports_xhigh: bool) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "minimal" | "min" => {
             if is_flash {
@@ -2239,7 +2281,14 @@ fn normalize_gemini3_level(raw: &str, is_flash: bool) -> &'static str {
         }
         "low" => "low",
         "medium" | "med" | "auto" | "adaptive" => "medium",
-        "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" | "high" => "high",
+        "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" => {
+            if supports_xhigh {
+                "xhigh"
+            } else {
+                "high"
+            }
+        }
+        "high" => "high",
         _ => "medium",
     }
 }
@@ -6443,5 +6492,65 @@ mod tests {
                 "image_generation tool must not leak into Gemini tools[]: {tools:?}"
             );
         }
+    }
+
+    #[test]
+    fn partner_crag_models_emit_thinking_level_and_gemini4_preserves_xhigh() {
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-1");
+
+        // 1. anti-claude-* with explicit effort="high" emits thinkingLevel (never thinkingBudget)
+        let mut flat_high = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "anti-claude-sonnet-4-6",
+            false,
+        ));
+        flat_high.params.thinking = ThinkingMode::Adaptive { display: None };
+        flat_high.params.effort = Some(CompactString::const_new("high"));
+        flat_high.items.push(FlatItem::user_text(0, "hi"));
+        flat_high.after_parse();
+        let out_high = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(flat_high)), &crag_ctx)
+            .unwrap();
+        let tc_high =
+            &serde_json::to_value(&out_high.payload).unwrap()["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc_high["thinkingLevel"], "high");
+        assert!(tc_high.get("thinkingBudget").is_none());
+
+        // 2. anti-claude-* with thinking=disabled emits thinkingLevel="none", includeThoughts=false
+        let mut flat_off = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "anti-claude-opus-4-6",
+            false,
+        ));
+        flat_off.params.thinking = ThinkingMode::Disabled;
+        flat_off.items.push(FlatItem::user_text(0, "hi"));
+        flat_off.after_parse();
+        let out_off = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(flat_off)), &crag_ctx)
+            .unwrap();
+        let tc_off =
+            &serde_json::to_value(&out_off.payload).unwrap()["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc_off["thinkingLevel"], "none");
+        assert_eq!(tc_off["includeThoughts"], false);
+        assert!(tc_off.get("thinkingBudget").is_none());
+
+        // 3. gemini-4-neon preserves xhigh instead of clamping to high
+        let mut flat_g4 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gemini-4-neon",
+            false,
+        ));
+        flat_g4.params.thinking = ThinkingMode::Level {
+            level: CompactString::const_new("xhigh"),
+        };
+        flat_g4.items.push(FlatItem::user_text(0, "hi"));
+        flat_g4.after_parse();
+        let out_g4 = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(flat_g4)), &crag_ctx)
+            .unwrap();
+        let tc_g4 =
+            &serde_json::to_value(&out_g4.payload).unwrap()["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc_g4["thinkingLevel"], "xhigh");
+        assert_eq!(tc_g4["includeThoughts"], true);
     }
 }
