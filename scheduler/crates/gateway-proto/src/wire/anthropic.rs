@@ -1517,6 +1517,13 @@ fn parse_anthropic_full(
                     req.params.response_format = Some(fmt_val.clone());
                 }
             }
+            if let Some(tb_val) = oc_obj.get("task_budget") {
+                if !tb_val.is_null() {
+                    req.passthrough
+                        .extra_fields
+                        .insert("output_config_task_budget".to_owned(), tb_val.clone());
+                }
+            }
         }
     }
     if let Some(tier) = obj
@@ -4633,6 +4640,13 @@ fn build_native_message_result(
     }
 
     let mut modified = false;
+    if message
+        .as_object_mut()
+        .and_then(|o| o.remove("_kin_provider_result"))
+        .is_some()
+    {
+        modified = true;
+    }
     if let Some(rev) = tool_name_restore.filter(|m| !m.is_empty()) {
         modified |= crate::body_prep::restore_tool_names_in_response(&mut message, rev);
     }
@@ -4916,6 +4930,21 @@ pub fn assemble_native_anthropic_message_from_sse(
                                 blk.insert(
                                     "content".to_owned(),
                                     Value::String(format!("{cur}{c}")),
+                                );
+                            }
+                            if let Some(enc) = delta
+                                .get("encrypted_content")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let cur = blk
+                                    .get("encrypted_content")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                blk.insert(
+                                    "encrypted_content".to_owned(),
+                                    Value::String(format!("{cur}{enc}")),
                                 );
                             }
                         }
@@ -7571,5 +7600,61 @@ mod tests {
             std::str::from_utf8(&second_ka).unwrap(),
             "event: ping\ndata: {\"type\":\"ping\"}\n\n"
         );
+    }
+
+    #[test]
+    fn native_anthropic_sse_compaction_preserves_encrypted_content_and_json_strips_provider_result()
+    {
+        let frames: Vec<(Option<String>, String)> = vec![
+            (
+                Some("message_start".to_owned()),
+                r#"{"type":"message_start","message":{"id":"msg_cmp","type":"message","role":"assistant","model":"claude-opus-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}"#.to_owned(),
+            ),
+            (
+                Some("content_block_start".to_owned()),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":""}}"#.to_owned(),
+            ),
+            (
+                Some("content_block_delta".to_owned()),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"Summary.","encrypted_content":"enc_part_1"}}"#.to_owned(),
+            ),
+            (
+                Some("content_block_delta".to_owned()),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","encrypted_content":"_part_2"}}"#.to_owned(),
+            ),
+            (
+                Some("content_block_stop".to_owned()),
+                r#"{"type":"content_block_stop","index":0}"#.to_owned(),
+            ),
+            (
+                Some("message_delta".to_owned()),
+                r#"{"type":"message_delta","delta":{"stop_reason":"compaction","stop_sequence":null},"usage":{"output_tokens":12}}"#.to_owned(),
+            ),
+            (
+                Some("message_stop".to_owned()),
+                r#"{"type":"message_stop"}"#.to_owned(),
+            ),
+        ];
+        let assembled =
+            assemble_native_anthropic_message_from_sse(&frames, None, None, None, None).unwrap();
+        let body: Value = serde_json::from_slice(&assembled.body_bytes).unwrap();
+        assert_eq!(body["stop_reason"], "compaction");
+        assert_eq!(body["content"][0]["content"], "Summary.");
+        assert_eq!(body["content"][0]["encrypted_content"], "enc_part_1_part_2");
+
+        let raw_json = serde_json::to_vec(&json!({
+            "id": "msg_strip_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+            "_kin_provider_result": {"type": "kin_provider_result", "schema_version": 2}
+        }))
+        .unwrap();
+        let finalized = finalize_native_anthropic_json(&raw_json, None, None, None, None).unwrap();
+        let out_val: Value = serde_json::from_slice(&finalized.body_bytes).unwrap();
+        assert!(out_val.get("_kin_provider_result").is_none());
     }
 }
