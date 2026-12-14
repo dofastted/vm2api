@@ -874,10 +874,13 @@ impl CcNativeBuilder {
             None
         } else if let Some(mut existing) = draft.passthrough().anthropic_context_management.clone()
         {
-            if !allow_compact_20260112 || !allow_compact_20260904 {
+            if !thinking_active || !allow_compact_20260112 || !allow_compact_20260904 {
                 if let Some(edits) = existing.get_mut("edits").and_then(Value::as_array_mut) {
                     edits.retain(|e| {
                         let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
+                        if !thinking_active && ty.starts_with("clear_thinking_") {
+                            return false;
+                        }
                         if !allow_compact_20260112 && ty.eq_ignore_ascii_case("compact_20260112") {
                             return false;
                         }
@@ -7976,11 +7979,8 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(!rej_betas.contains(BETA_COMPACT_20260112));
-        let rej_edits = out_rej.payload.context_management.as_ref().unwrap()["edits"]
-            .as_array()
-            .unwrap();
-        assert_eq!(rej_edits.len(), 1);
-        assert_eq!(rej_edits[0]["type"], "clear_thinking_20251015");
+        assert!(out_rej.payload.thinking.is_none());
+        assert!(out_rej.payload.context_management.is_none());
 
         // Bug #3: top-level and tool_result `document` `source.type == "text"` preserved; PDF stays `"base64"`.
         let user0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
@@ -8411,6 +8411,54 @@ mod tests {
             out48.payload.context_management.is_some(),
             "opus-4-8 with adaptive thinking may include clear_thinking_20251015"
         );
+    }
+
+    #[test]
+    fn unsigned_open_tool_loop_drops_clear_thinking_but_keeps_other_edits() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-33");
+        let clear = json!({"type": "clear_thinking_20251015", "keep": "all"});
+        let compact = json!({"type": "compact_20260112"});
+        for (signed, keep_compact) in [(false, false), (false, true), (true, true)] {
+            let thinking = if signed {
+                json!({"type": "thinking", "thinking": "check", "signature": "sig_acct_12345678901234567890"})
+            } else {
+                json!({"type": "thinking", "thinking": "check"})
+            };
+            let mut edits = vec![clear.clone()];
+            if keep_compact {
+                edits.push(compact.clone());
+            }
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-opus-4-8",
+                "max_tokens": 64000,
+                "thinking": {"type": "adaptive", "display": "updates"},
+                "context_management": {"edits": edits},
+                "messages": [
+                    {"role": "user", "content": "Check the file"},
+                    {"role": "assistant", "content": [thinking,
+                        {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}
+                ]
+            }))
+            .unwrap();
+            let request = AnthropicWireParser
+                .parse_normalized(&raw, &HeaderMap::new())
+                .unwrap();
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+                .unwrap();
+
+            assert_eq!(out.payload.thinking.is_some(), signed);
+            let expected = match (signed, keep_compact) {
+                (true, _) => Some(json!({"edits": edits})),
+                (false, true) => Some(json!({"edits": [compact]})),
+                (false, false) => None,
+            };
+            assert_eq!(out.payload.context_management, expected);
+        }
     }
 
     #[test]
