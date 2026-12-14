@@ -312,7 +312,7 @@ function ClaudeGates({
         <SliderSetting
           id='claude-critical-band'
           label='临界带宽'
-          desc='闸线下这一段与超出量一起构成临近闸线区：不再优先给新会话开席位，并按单笔冷缓存风险判断。'
+          desc='闸线下这一段与超出量一起构成临近闸线区：不再优先给新会话开会话占位，并按单笔冷缓存风险判断。'
           value={Math.round(numberOf(quota.critical_band, 0.05) * 100)}
           min={0}
           max={15}
@@ -423,7 +423,7 @@ function ClaudeConcurrency({
       <TierTabs tier={tier} onTier={onTier} />
       <StepperSetting
         id={`claude-${tier}-concurrency`}
-        label='执行并发'
+        label='同时请求数'
         desc='每个账号的在飞请求数；Claude 分档至少保留 1 个。'
         value={value}
         min={1}
@@ -432,7 +432,7 @@ function ClaudeConcurrency({
         onChange={(max_concurrency) => onChange({ max_concurrency })}
       />
       <ChipGroup
-        label='Claude 执行并发常用值'
+        label='同时请求数常用值'
         value={value}
         options={withCurrent(
           CONC_STEPS.filter(([next]) => next > 0),
@@ -816,7 +816,7 @@ export function QuotaTierPane({
     dialog === 'gates'
       ? '配额闸线'
       : dialog === 'concurrency'
-        ? '执行并发'
+        ? '同时请求数'
         : dialog === 'rpm'
           ? '请求速率'
           : dialog === 'daily_sessions'
@@ -848,7 +848,7 @@ export function QuotaTierPane({
           />
           <QuotaSummary
             icon={ServerCog}
-            title='执行并发'
+            title='同时请求数'
             value={tierSummary(
               tiers,
               (policy, key) =>

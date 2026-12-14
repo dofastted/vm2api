@@ -77,7 +77,7 @@ function OpenAICapacity({
     <div className='space-y-4'>
       <StepperSetting
         id='openai-concurrency'
-        label='执行并发'
+        label='同时请求数'
         desc='每个账号的在飞请求数；OpenAI 的 0 不表示不限。'
         value={policy.max_concurrency}
         min={1}
@@ -139,7 +139,7 @@ function OpenAISessions({
     <div className='space-y-4'>
       <StepperSetting
         id='openai-sessions'
-        label='会话容量'
+        label='活跃对话窗口上限'
         desc='每个账号的活跃对话窗口；0 = 不限，空闲 5 分钟后回收。'
         value={policy.max_sessions}
         min={0}
@@ -148,7 +148,7 @@ function OpenAISessions({
         onChange={(max_sessions) => onChange({ max_sessions })}
       />
       <ChipGroup
-        label='OpenAI 会话容量常用值'
+        label='活跃对话窗口常用值'
         value={policy.max_sessions}
         options={withCurrent(OPENAI_SESSION_STEPS, policy.max_sessions)}
         onChange={(max_sessions) => onChange({ max_sessions })}
@@ -223,11 +223,11 @@ export function OpenaiQuotaSection({
     dialog === 'gates'
       ? '配额闸线'
       : dialog === 'concurrency'
-        ? '执行并发'
+        ? '同时请求数'
         : dialog === 'rpm'
           ? '请求速率'
           : dialog === 'sessions'
-            ? '会话容量'
+            ? '活跃对话窗口上限'
             : '生效账号与本槽覆盖'
 
   return (
@@ -235,7 +235,7 @@ export function OpenaiQuotaSection({
       <PaneSection
         icon={Gauge}
         title='调度与槽位'
-        desc={`${items.length} 个 GPT 账号；闸线、并发、RPM 与会话容量只作用于 OpenAI 槽。`}
+        desc={`${items.length} 个 GPT 账号；闸线、同时请求数、RPM 与活跃对话窗口只作用于 OpenAI 槽。`}
       >
         <div className='grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-4'>
           <QuotaSummary
@@ -252,7 +252,7 @@ export function OpenaiQuotaSection({
           />
           <QuotaSummary
             icon={ServerCog}
-            title='执行并发'
+            title='同时请求数'
             value={String(effective.max_concurrency)}
             desc='每个账号的在飞请求数'
             pending={pendingCards ? !!pendingCards.concurrency : pending}
@@ -276,7 +276,7 @@ export function OpenaiQuotaSection({
           />
           <QuotaSummary
             icon={MessageSquare}
-            title='会话容量'
+            title='活跃对话窗口上限'
             value={
               effective.max_sessions ? String(effective.max_sessions) : '不限'
             }

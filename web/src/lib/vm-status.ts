@@ -34,11 +34,11 @@ export function mainPoolOf(vm: Vm): MainPoolKind {
 }
 
 export const RESTRICT_REASON_LABELS: Readonly<Record<string, string>> = {
-  seats_full: '席位已满',
+  seats_full: '会话占位已满',
   concurrency_full: '同时请求数已满',
   rate_limited_429: '429 限流',
   quota_gate_reached: '额度触线',
-  new_sessions_blocked: '仅续旧会话',
+  new_sessions_blocked: '只接老会话，不开新会话',
   active_hours_rest: '休息时段',
 }
 
@@ -323,13 +323,13 @@ export function vmCooldown(
   }
 }
 
-/** Claude / Gemini 席位悬浮说明。 */
+/** Claude / Gemini 会话占位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
     return `控制面当前在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（单账号并发上限；不含直连分流请求）`
   const used = Number(vm.seats_used) || 0
   const queued = Number(vm.queue_depth) || 0
-  const parts = [`席位 ${used}/${Number(vm.seats_max) || 0}`]
+  const parts = [`会话占位 ${used}/${Number(vm.seats_max) || 0}`]
   const sessions = Array.isArray(vm.seat_sessions) ? vm.seat_sessions : []
   if (sessions.length) {
     const labels = sessions
@@ -358,7 +358,7 @@ export function seatTitle(vm: Vm): string {
 
 /**
  * 这台 VM 正在处理的请求数。
- * 有逐席 session 时只加总正在请求的席位（`active`，或 `inflight > 0`）。
+ * 有逐席 session 时只加总正在请求的会话占位（`active`，或 `inflight > 0`）。
  * 重启交接的 `held` 不算。`inflight` 为 0 但状态已是 active 时记 1。
  * 没有逐席明细（Codex）才回退 VM 级 `inflight`。
  * `session_active` 是空闲对话窗口，不能当成请求中。
@@ -568,7 +568,7 @@ function rawRestrictedSchedule(vm: Vm | undefined): boolean {
 
 /**
  * 顶层二态（可用 / 不可用）：
- * 受限（席位满 / 429 / 额度触线 / 仅续旧会话 / 休息时段 / 冷却 / 熔断）保留在「可用」内自动沉底；
+ * 受限（会话占位已满 / 429 / 额度触线 / 只接老会话 / 休息时段 / 冷却 / 熔断）保留在「可用」内自动沉底；
  * 仅停用、无凭证、死票、不可调度归「不可用」。
  */
 export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
@@ -734,7 +734,7 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     const reason = String(
       vm.restriction_reason || vm.availability?.reason || reasons[0] || ''
     )
-    // 只拦新会话（每日新会话上限 / 席位满 / 对话窗口满 / 临近闸线）：已入座会话照常在跑。
+    // 只拦新会话（每日新会话上限 / 会话占位已满 / 窗口已满 / 临近闸线）：已入座会话照常在跑。
     if (
       vm.restriction_scope === 'new_session' ||
       reasons.includes('new_sessions_blocked')
@@ -750,7 +750,7 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         key: /draining|new_sessions_blocked/.test(reason) ? 'drain' : 'seats',
         text: restrictionLabel(
           vm,
-          reasons.includes('new_sessions_blocked') ? '仅续旧会话' : '席位满'
+          reasons.includes('new_sessions_blocked') ? '只接老会话，不开新会话' : '会话占位已满'
         ),
         cls: 'caution',
       }
@@ -803,7 +803,7 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     ) {
       return {
         key: 'seats',
-        text: restrictionLabel(vm, '席位已满'),
+        text: restrictionLabel(vm, '会话占位已满'),
         cls: 'caution',
       }
     }
@@ -826,17 +826,17 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
   return null
 }
 
-/** 席位全占：新设备会排队，但这台 VM 照常在调度，不是受限。 */
+/** 会话占位全占：新设备会排队，但这台 VM 照常在调度，不是受限。 */
 function seatsFullTone(vm: Vm | undefined): StatusTone | null {
   if (!vm || vm.seats_max == null) return null
   const max = Number(vm.seats_max) || 0
   if (max <= 0 || (Number(vm.seats_used) || 0) < max) return null
-  return { key: 'seats', text: '席位满', cls: 'caution' }
+  return { key: 'seats', text: '会话占位已满', cls: 'caution' }
 }
 
 /**
  * 状态优先级：吊销/废票 → 不可调度 → 受限（额度 / 门禁 → 熔断 → 冷却 →
- * 临近闸线 → 席位满，后端 `resolveSlotState` 已排好）→ 调度关 → 其余。
+ * 临近闸线 → 会话占位已满，后端 `resolveSlotState` 已排好）→ 调度关 → 其余。
  * 受限、不可调度与调度关互斥（后端先判调度关）。
  */
 export function poolStatus(vm: Vm | undefined): StatusTone {

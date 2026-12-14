@@ -1155,7 +1155,7 @@ const COLS: Col[] = [
   },
   {
     id: 'seats',
-    label: '执行位/在途',
+    label: '会话占位',
     sort: 'seats',
     num: true,
     cell: (r) =>

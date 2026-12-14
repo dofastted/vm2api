@@ -140,7 +140,7 @@ function Tile({
 }
 
 /**
- * VM 内的「调度」块：执行位、并发、RPM、调度优先级与配额闸的生效值；
+ * VM 内的「调度」块：会话占位、同时请求数、RPM、调度优先级与配额闸的生效值；
  * 当前实例覆盖的项高亮，悬停看全局值，一个弹窗改全部。
  */
 export function VmSchedulingBlock({
@@ -237,7 +237,7 @@ export function VmSchedulingBlock({
         <div className='space-y-1' title={seatTitle(vm)}>
           <div className='flex items-baseline justify-between gap-2 text-xs'>
             <span className='text-muted-foreground'>
-              {vm.gemini ? '在途请求' : '执行位'}
+              {vm.gemini ? '在途请求' : '会话占位'}
             </span>
             <span className='tabular-nums'>
               {vm.gemini && vm.seats_used == null ? '—' : seatsUsed}/{seatsMax}
@@ -258,7 +258,7 @@ export function VmSchedulingBlock({
 
       <div className='grid grid-cols-2 gap-1.5'>
         <Tile
-          label='并发'
+          label='同时请求数'
           value={`${inf}/${concMax || '不限'}`}
           own={vm.concurrency_override}
           title={
@@ -270,7 +270,7 @@ export function VmSchedulingBlock({
           }
         />
         <Tile
-          label='RPM'
+          label='每分钟请求数'
           value={rpmMax ? `${rpmNow}/${rpmMax}` : '不限'}
           own={vm.rpm_override}
           title={
@@ -283,7 +283,7 @@ export function VmSchedulingBlock({
         />
         {codex ? null : (
           <Tile
-            label='执行位上限'
+            label='会话占位上限'
             value={vm.session_slots ?? '—'}
             own={vm.session_slots_override}
             title={
@@ -301,16 +301,16 @@ export function VmSchedulingBlock({
             title={
               vm.max_primary_sessions_override
                 ? `当前实例单独指定；全局 ${inherited?.max_primary_sessions ?? seatsMax}`
-                : '跟随全局；未设置全局时等于执行位上限'
+                : '跟随全局；未设置全局时等于会话占位上限'
             }
           />
         )}
         {codex ? null : (
           <div className='col-span-2'>
             <Tile
-              label='每会话子代理上限'
+              label='每个主会话的子代理上限'
               value={
-                vm.max_subagents_per_session ?? '关闭(子代理各占一个执行位)'
+                vm.max_subagents_per_session ?? '关闭(子代理各占一个会话占位)'
               }
               own={vm.max_subagents_per_session_override}
               title={
@@ -325,7 +325,7 @@ export function VmSchedulingBlock({
         )}
         {codex ? (
           <Tile
-            label='会话容量'
+            label='活跃对话窗口上限'
             value={vm.max_sessions ? vm.max_sessions : '不限'}
             own={vm.max_sessions_override}
             title={
@@ -588,12 +588,12 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
           <div className='space-y-4'>
             <section className='space-y-2'>
               <h4 className='text-xs font-medium text-muted-foreground'>
-                执行位与流量
+                会话占位与流量
               </h4>
               {codex ? null : (
                 <KnobRow
-                  label='执行位上限'
-                  desc='控制每台 VM 的物理执行位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲执行位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；开启家族模式时，主会话与子代理共同占用本 VM 的执行位。'
+                  label='会话占位上限'
+                  desc='控制每台 VM 的会话占位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲会话占位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；开启家族模式时，主会话与子代理共同占用本 VM 的会话占位。'
                   inheritedText={String(inherited?.session_slots ?? '—')}
                   own={draft.seats.own}
                   onOwnChange={(own) =>
@@ -602,7 +602,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   disabled={pending}
                 >
                   <ChipGroup
-                    label='执行位上限'
+                    label='会话占位上限'
                     value={draft.seats.value}
                     options={withCurrent(
                       SEAT_CAP_STEPS.map((n): [number, string] => [
@@ -625,7 +625,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? null : (
                 <KnobRow
                   label='主会话上限'
-                  desc='家族模式下每台 VM 同时占用的根会话（主会话）数。留空全局时默认跟随执行位上限。'
+                  desc='家族模式下每台 VM 同时占用的根会话（主会话）数。留空全局时默认跟随会话占位上限。'
                   inheritedText={String(
                     inherited?.max_primary_sessions ?? vm.session_slots ?? '—'
                   )}
@@ -652,11 +652,11 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               )}
               {codex ? null : (
                 <KnobRow
-                  label='每会话子代理上限'
+                  label='每个主会话的子代理上限'
                   desc='开启家族模式后限制每个主会话并发的子代理数；0 表示子代理在根 VM 排队直至超时，全局留空时默认关闭家族模式。'
                   inheritedText={
                     inherited?.max_subagents_per_session == null
-                      ? '关闭(子代理各占一个执行位)'
+                      ? '关闭(子代理各占一个会话占位)'
                       : String(inherited.max_subagents_per_session)
                   }
                   own={draft.subagents.own}
@@ -669,7 +669,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   disabled={pending}
                 >
                   <FamilyLimitSelect
-                    label='每会话子代理上限'
+                    label='每个主会话的子代理上限'
                     min={0}
                     value={draft.subagents.value}
                     onChange={(value) =>
@@ -684,7 +684,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 </KnobRow>
               )}
               <KnobRow
-                label='并发上限'
+                label='同时请求数'
                 desc={
                   codex
                     ? '同时在飞的 OpenAI 请求数；执行满时按账号池等待或借执行，保留会话绑定。'
@@ -700,7 +700,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 disabled={pending}
               >
                 <ChipGroup
-                  label='并发上限'
+                  label='同时请求数'
                   value={draft.conc.value}
                   options={withCurrent(CONC_STEPS, draft.conc.value)}
                   onChange={(value) =>
@@ -711,7 +711,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               </KnobRow>
               {codex ? (
                 <KnobRow
-                  label='会话容量'
+                  label='活跃对话窗口上限'
                   desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。'
                   inheritedText={
                     inherited ? String(inherited.max_sessions || '不限') : '—'
@@ -723,7 +723,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   disabled={pending}
                 >
                   <ChipGroup
-                    label='会话容量'
+                    label='活跃对话窗口上限'
                     value={draft.sessions.value}
                     options={withCurrent(
                       [0, 1, 2, 4, 8, 16, 32, 64, 128, 256].map(
@@ -745,7 +745,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 </KnobRow>
               ) : null}
               <KnobRow
-                label='RPM 上限'
+                label='每分钟请求数上限'
                 desc='每分钟请求数；满了排队等窗口，不切号。'
                 inheritedText={
                   inherited ? String(inherited.max_rpm || '不限') : '—'
@@ -757,7 +757,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 disabled={pending}
               >
                 <ChipGroup
-                  label='RPM 上限'
+                  label='每分钟请求数上限'
                   value={draft.rpm.value}
                   options={withCurrent(RPM_STEPS, draft.rpm.value)}
                   onChange={(value) =>

@@ -653,7 +653,7 @@ describe('fleetGroup two-state model keeps 受限 inside 可用 and collapses �
     expect(restrictionCopy(anthropicRestricted)).toBe('429 限流')
     expect(fleetGroup(openaiSeatsFull)).toBe('available')
     expect(isRestrictedSchedule(openaiSeatsFull)).toBe(true)
-    expect(restrictionCopy(openaiSeatsFull)).toBe('席位已满')
+    expect(restrictionCopy(openaiSeatsFull)).toBe('会话占位已满')
     expect(isRestrictedSchedule(recovered)).toBe(false)
     expect(fleetGroup(unavailable)).toBe('unavailable')
     expect(isRestrictedSchedule(unavailable)).toBe(false)
@@ -834,7 +834,7 @@ describe('near-gate and seats-full are not restrictions', () => {
       seats_used: 4,
       seats_max: 4,
     })
-    expect(poolStatus(full)).toMatchObject({ key: 'seats', text: '席位满' })
+    expect(poolStatus(full)).toMatchObject({ key: 'seats', text: '会话占位已满' })
     expect(fleetGroup(full)).toBe('available')
     expect(isRestrictedSchedule(full)).toBe(true)
     expect(poolStatus({ ...full, seats_used: 3 }).key).toBe('pool')
@@ -1026,14 +1026,14 @@ describe('two-state schedule projection (backend resolveSlotState)', () => {
     const vm = liveVm({
       schedule_state: 'restricted',
       restriction_reason: 'seats_full',
-      restriction_text: '席位满',
+      restriction_text: '会话占位已满',
       restriction_scope: 'new_session',
       seats_used: 4,
       seats_max: 4,
     })
     expect(poolStatus(vm)).toMatchObject({
       key: 'seats',
-      text: '席位满',
+      text: '会话占位已满',
       cls: 'caution',
     })
     expect(fleetGroup(vm)).toBe('available')

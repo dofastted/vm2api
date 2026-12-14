@@ -189,7 +189,7 @@ export function SettingsPage() {
       title={VIEW_TITLES.settings}
       description={
         tab === 'quota'
-          ? 'Claude 配额闸线、执行并发、RPM 和每日新会话闸门。GPT 配额在 OpenAI 页，请求体上限在共享配置。个人自用引导会把闸关掉并拉到上限；这里仍可再改。'
+          ? 'Claude 配额闸线、同时请求数、RPM 和每日新会话闸门。GPT 配额在 OpenAI 页，请求体上限在共享配置。个人自用引导会把闸关掉并拉到上限；这里仍可再改。'
           : tab === 'openai'
             ? 'GPT 传输、准入、配额与客户端画像。全局 WebSocket 只作用于推理，不影响终端或集群。'
             : tab === 'gemini-config'
