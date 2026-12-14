@@ -4052,6 +4052,9 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
     }
 
     fn keepalive(&mut self, out: &mut BytesMut) {
+        if !self.started_message && !self.message_id.is_empty() {
+            self.ensure_message_start(out);
+        }
         out.extend_from_slice(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
     }
 }
@@ -7140,6 +7143,63 @@ mod tests {
                 (VendorProto::Gemini, Some("gem-acct-1"), gem_sig),
                 (VendorProto::Anthropic, Some("anth-acct-1"), anth_sig),
             ]
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_encoder_keepalive_emits_message_start_before_ping_once_started() {
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut before_start = BytesMut::new();
+        enc.keepalive(&mut before_start);
+        assert_eq!(
+            std::str::from_utf8(&before_start).unwrap(),
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+        );
+
+        let mut start_buf = BytesMut::new();
+        enc.encode(
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_ka_01".to_owned(),
+                model: "claude-opus-4-6".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            &mut start_buf,
+        )
+        .unwrap();
+        enc.encode(
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(42),
+                output_tokens: Some(0),
+                ..Default::default()
+            }),
+            &mut start_buf,
+        )
+        .unwrap();
+        assert!(start_buf.is_empty(), "message_start initially deferred");
+
+        let mut first_ka = BytesMut::new();
+        enc.keepalive(&mut first_ka);
+        let first_str = std::str::from_utf8(&first_ka).unwrap();
+        let ms_pos = first_str
+            .find("event: message_start\n")
+            .expect("first keepalive after MessageStart must emit message_start");
+        let ping_pos = first_str
+            .find("event: ping\n")
+            .expect("keepalive must emit ping");
+        assert!(
+            ms_pos < ping_pos,
+            "message_start must precede ping: {first_str}"
+        );
+        assert!(
+            first_str.contains("\"input_tokens\":42"),
+            "initial usage must be preserved in message_start: {first_str}"
+        );
+
+        let mut second_ka = BytesMut::new();
+        enc.keepalive(&mut second_ka);
+        assert_eq!(
+            std::str::from_utf8(&second_ka).unwrap(),
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n"
         );
     }
 }

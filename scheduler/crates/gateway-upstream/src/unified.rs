@@ -3943,6 +3943,146 @@ fn with_no_retry_header(mut rendered: RenderedClientResponse) -> RenderedClientR
     rendered
 }
 
+const CONTINUATION_GONE_REASONS: &[&str] = &[
+    "waiting_expired",
+    "handoff_expired",
+    "receipt_expired",
+    "cancelled",
+];
+
+const PARTIAL_CONTINUATION_DETAIL_KEYS: &[&str] = &[
+    "prior_reason",
+    "interrupted_at",
+    "retry_after_sec",
+    "recovery_attempts",
+    "max_recoveries",
+    "recovery_exhausted",
+];
+
+/// Mirror Node's `terminalRelayDetails` (`src/lib/core/errors.mjs`) + `respond.mjs`
+/// `x-should-retry: false` & `Retry-After` forwarding on terminal upstream errors
+/// (CRAG 409 `partial_provider_output_nonretryable` / `refused_continuation_conflict` /
+/// `tool_continuation_account_changed`, 410 `continuation_gone`, or explicit
+/// `error.details.retryable === false` on non-capacity statuses).
+fn apply_terminal_upstream_error_relay(
+    mut rendered: RenderedClientResponse,
+    up_status: StatusCode,
+    up_headers: &HeaderMap,
+    err_text: &str,
+) -> RenderedClientResponse {
+    let status_u16 = up_status.as_u16();
+    // Capacity errors (429 / 529) are excluded on purpose: clients are meant to retry them.
+    if matches!(status_u16, 429 | 529) {
+        return rendered;
+    }
+
+    let parsed = serde_json::from_str::<Value>(err_text).ok();
+    let up_err = parsed.as_ref().and_then(|v| v.get("error"));
+    let up_type = up_err
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let up_details = up_err
+        .and_then(|e| e.get("details"))
+        .and_then(Value::as_object);
+
+    let is_partial_409 =
+        status_u16 == 409 && up_type == Some("partial_provider_output_nonretryable");
+    let is_terminal_conflict_409 = status_u16 == 409
+        && matches!(
+            up_type,
+            Some("refused_continuation_conflict" | "tool_continuation_account_changed")
+        );
+    let is_410 = status_u16 == 410;
+    let explicit_non_retryable = up_details
+        .and_then(|d| d.get("retryable"))
+        .and_then(Value::as_bool)
+        == Some(false);
+
+    if !is_partial_409 && !is_terminal_conflict_409 && !is_410 && !explicit_non_retryable {
+        return rendered;
+    }
+
+    let mut relayed_details = serde_json::Map::new();
+    if let Some(ty) = up_type {
+        relayed_details.insert("upstream_type".to_owned(), Value::String(ty.to_owned()));
+    }
+    relayed_details.insert("upstream_status".to_owned(), Value::from(status_u16));
+    relayed_details.insert("retryable".to_owned(), Value::Bool(false));
+
+    let mut body_retry_after_sec: Option<u64> = None;
+    if is_partial_409 {
+        if let Some(src) = up_details {
+            for &key in PARTIAL_CONTINUATION_DETAIL_KEYS {
+                if let Some(val) = src.get(key) {
+                    let allowed = match val {
+                        Value::String(_) | Value::Bool(_) => true,
+                        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+                        _ => false,
+                    };
+                    if allowed {
+                        if key == "retry_after_sec" {
+                            if let Some(sec) = val.as_u64() {
+                                body_retry_after_sec = Some(sec);
+                            } else if let Some(f) = val.as_f64() {
+                                if f.is_finite() && f > 0.0 {
+                                    body_retry_after_sec = Some(f.ceil() as u64);
+                                }
+                            }
+                        }
+                        relayed_details.insert(key.to_owned(), val.clone());
+                    }
+                }
+            }
+        }
+    } else if is_410 {
+        if let Some(reason) = up_details
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str)
+        {
+            if CONTINUATION_GONE_REASONS.contains(&reason) {
+                relayed_details.insert("reason".to_owned(), Value::String(reason.to_owned()));
+            }
+        }
+    }
+
+    rendered = with_no_retry_header(rendered);
+
+    if !rendered.headers.contains_key(http::header::RETRY_AFTER) {
+        if let Some(hdr_val) = up_headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hv) = HeaderValue::from_str(hdr_val) {
+                rendered.headers.insert(http::header::RETRY_AFTER, hv);
+            }
+        } else if let Some(sec) = body_retry_after_sec.filter(|&s| s > 0) {
+            if let Ok(hv) = HeaderValue::from_str(&sec.to_string()) {
+                rendered.headers.insert(http::header::RETRY_AFTER, hv);
+            }
+        }
+    }
+
+    if let Ok(mut body_val) = serde_json::from_slice::<Value>(&rendered.body) {
+        if let Some(err_obj) = body_val.get_mut("error").and_then(Value::as_object_mut) {
+            if is_partial_409 || is_terminal_conflict_409 {
+                if let Some(ty) = up_type {
+                    err_obj.insert("type".to_owned(), Value::String(ty.to_owned()));
+                }
+            }
+            err_obj.insert("details".to_owned(), Value::Object(relayed_details));
+            if let Ok(bytes) = serde_json::to_vec(&body_val) {
+                rendered.body = Bytes::from(bytes);
+            }
+        }
+    }
+
+    rendered
+}
+
 /// Extract optional subagent `parent_session_id` from inbound headers or JSON metadata/body
 /// so `AcquireRequest.parent_session_id` preserves subagent-to-parent slot affinity and
 /// `max_subagents_per_session` accounting in `scheduler-core`.
@@ -8961,7 +9101,12 @@ impl FailoverRunner {
                             if replaced_with_400_copy {
                                 with_no_retry_header(r)
                             } else {
-                                r
+                                apply_terminal_upstream_error_relay(
+                                    r,
+                                    up_status,
+                                    &up_headers,
+                                    &err_text,
+                                )
                             }
                         }
                     };
@@ -9174,9 +9319,18 @@ impl FailoverRunner {
                             let mut frames: Vec<(Option<String>, String)> = Vec::new();
                             let mut total_sse_bytes: usize = 0;
                             let mut stream_err: Option<CanonicalStreamError> = None;
+                            let stream_idle_timeout =
+                                Duration::from_millis(eff_cfg.stream_idle_timeout_ms.max(1));
+                            let mut has_substantive_progress = false;
+                            let mut last_substantive_at = tokio::time::Instant::now();
                             loop {
+                                let chunk_deadline = if has_substantive_progress {
+                                    last_substantive_at + stream_idle_timeout
+                                } else {
+                                    tokio_deadline
+                                };
                                 match tokio::time::timeout_at(
-                                    tokio_deadline,
+                                    chunk_deadline,
                                     up_stream.next_chunk(),
                                 )
                                 .await
@@ -9198,7 +9352,14 @@ impl FailoverRunner {
                                             });
                                             break;
                                         }
-                                        frames.extend(framer.push_bytes(&chunk));
+                                        let new_frames = framer.push_bytes(&chunk);
+                                        if new_frames.iter().any(|(ev, data)| {
+                                            sse_frame_is_substantive_progress(ev.as_deref(), data)
+                                        }) {
+                                            has_substantive_progress = true;
+                                            last_substantive_at = tokio::time::Instant::now();
+                                        }
+                                        frames.extend(new_frames);
                                     }
                                     Ok(Some(Err(e))) => {
                                         stream_err = Some(CanonicalStreamError {
@@ -9212,14 +9373,27 @@ impl FailoverRunner {
                                     }
                                     Ok(None) => break,
                                     Err(_) => {
-                                        stream_err = Some(CanonicalStreamError {
-                                            code: CompactString::const_new("upstream_timeout"),
-                                            message: format!(
-                                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
-                                            ),
-                                            status: 504,
-                                            retryable: true,
-                                            is_context_length_exceeded: false,
+                                        stream_err = Some(if has_substantive_progress {
+                                            CanonicalStreamError {
+                                                code: CompactString::const_new("upstream_timeout"),
+                                                message: format!(
+                                                    "upstream non-streaming SSE idle timeout ({}ms) exceeded",
+                                                    eff_cfg.stream_idle_timeout_ms.max(1)
+                                                ),
+                                                status: 504,
+                                                retryable: false,
+                                                is_context_length_exceeded: false,
+                                            }
+                                        } else {
+                                            CanonicalStreamError {
+                                                code: CompactString::const_new("upstream_timeout"),
+                                                message: format!(
+                                                    "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                                                ),
+                                                status: 504,
+                                                retryable: true,
+                                                is_context_length_exceeded: false,
+                                            }
                                         });
                                         break;
                                     }
@@ -9508,6 +9682,7 @@ impl FailoverRunner {
                         &mut client_output_limiter,
                         deadline,
                         eff_deadline_ms,
+                        eff_cfg.stream_idle_timeout_ms,
                     )
                     .await;
 
@@ -10544,12 +10719,20 @@ impl FailoverRunner {
                                             chunk_opt = up_stream.next_chunk() => {
                                                 match chunk_opt {
                                                     Some(Ok(chunk)) => {
-                                                        if let Some(iv) = keepalive_interval.as_mut() {
-                                                            iv.reset();
-                                                        }
+                                                        let sent_before =
+                                                            processor.downstream_chunks_sent();
                                                         if let Err(error) = processor.push_chunk(&chunk).await {
                                                             protocol_error = Some(error);
                                                             break;
+                                                        }
+                                                        if processor.downstream_chunks_sent()
+                                                            > sent_before
+                                                        {
+                                                            if let Some(iv) =
+                                                                keepalive_interval.as_mut()
+                                                            {
+                                                                iv.reset();
+                                                            }
                                                         }
                                                     }
                                                     Some(Err(_)) => {
@@ -11285,9 +11468,6 @@ impl FailoverRunner {
                                     } => {
                                         match chunk_opt {
                                             Some(Ok(chunk)) => {
-                                                if let Some(iv) = keepalive_interval.as_mut() {
-                                                    iv.reset();
-                                                }
                                                 let mut raw_evs = Vec::new();
                                                 if upstream_is_sse {
                                                     for (ev_name, data) in framer.push_bytes(&chunk) {
@@ -11344,6 +11524,9 @@ impl FailoverRunner {
                                                     up_stream.take();
                                                 }
                                                 if !out_bytes.is_empty() {
+                                                    if let Some(iv) = keepalive_interval.as_mut() {
+                                                        iv.reset();
+                                                    }
                                                     let frozen = out_bytes.freeze();
                                                     if let Some(tap) = debug_resp_tap.as_mut() {
                                                         tap.push_bytes(&frozen);
@@ -13792,6 +13975,40 @@ impl ExtraBillingUsage {
     }
 }
 
+/// Returns `true` when an SSE frame carries substantive provider generation progress
+/// (as opposed to stream-open stubs or keepalive pings). Used by non-streaming SSE
+/// assembly so active long responses past the 55s pre-commit deadline switch to the
+/// per-progress `stream_idle_timeout_ms`, while pre-commit ping-only stalls still fail
+/// fast at `total_retry_deadline_ms`.
+fn sse_frame_is_substantive_progress(ev_name: Option<&str>, data: &str) -> bool {
+    let ev = ev_name.map(str::trim).unwrap_or("");
+    if ev.eq_ignore_ascii_case("ping")
+        || ev.eq_ignore_ascii_case("keepalive")
+        || ev.eq_ignore_ascii_case("message_start")
+        || ev.eq_ignore_ascii_case("response.created")
+        || ev.eq_ignore_ascii_case("response.in_progress")
+    {
+        return false;
+    }
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return false;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(ty) = val.get("type").and_then(Value::as_str) {
+            if ty.eq_ignore_ascii_case("ping")
+                || ty.eq_ignore_ascii_case("keepalive")
+                || ty.eq_ignore_ascii_case("message_start")
+                || ty.eq_ignore_ascii_case("response.created")
+                || ty.eq_ignore_ascii_case("response.in_progress")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn collect_full_response_from_upstream(
     up_stream: &mut UnifiedRawStream,
@@ -13803,6 +14020,7 @@ async fn collect_full_response_from_upstream(
     limiter: &mut Option<ClientOutputLimiter>,
     deadline: Instant,
     eff_deadline_ms: u64,
+    stream_idle_timeout_ms: u64,
 ) -> Result<
     (
         CollectedFlatResponse,
@@ -13916,20 +14134,41 @@ async fn collect_full_response_from_upstream(
         let mut framer = SseEventFramer::default();
         let mut utf8_rem = Vec::new();
         let mut total_sse_bytes: usize = 0;
+        let stream_idle_timeout = Duration::from_millis(stream_idle_timeout_ms.max(1));
+        let mut has_substantive_progress = false;
+        let mut last_substantive_at = tokio::time::Instant::now();
         loop {
+            let chunk_deadline = if has_substantive_progress {
+                last_substantive_at + stream_idle_timeout
+            } else {
+                tokio_deadline
+            };
             let chunk_res =
-                match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await {
+                match tokio::time::timeout_at(chunk_deadline, up_stream.next_chunk()).await {
                     Ok(Some(res)) => res,
                     Ok(None) => break,
                     Err(_) => {
-                        return Err(CanonicalStreamError {
-                            code: CompactString::const_new("upstream_timeout"),
-                            message: format!(
-                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
-                            ),
-                            status: 504,
-                            retryable: true,
-                            is_context_length_exceeded: false,
+                        return Err(if has_substantive_progress {
+                            CanonicalStreamError {
+                                code: CompactString::const_new("upstream_timeout"),
+                                message: format!(
+                                    "upstream non-streaming SSE idle timeout ({}ms) exceeded",
+                                    stream_idle_timeout_ms.max(1)
+                                ),
+                                status: 504,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            }
+                        } else {
+                            CanonicalStreamError {
+                                code: CompactString::const_new("upstream_timeout"),
+                                message: format!(
+                                    "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                                ),
+                                status: 504,
+                                retryable: true,
+                                is_context_length_exceeded: false,
+                            }
                         });
                     }
                 };
@@ -13953,8 +14192,12 @@ async fn collect_full_response_from_upstream(
                 });
             }
             let mut evs = Vec::new();
+            let mut chunk_substantive = false;
             if upstream_is_sse {
                 for (ev_name, data) in framer.push_bytes(&chunk) {
+                    if sse_frame_is_substantive_progress(ev_name.as_deref(), &data) {
+                        chunk_substantive = true;
+                    }
                     extra_billing.maybe_merge_raw_str(&data);
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut evs)
@@ -13984,6 +14227,16 @@ async fn collect_full_response_from_upstream(
                             is_context_length_exceeded: false,
                         })?;
                 }
+                chunk_substantive = evs.iter().any(|e| {
+                    !matches!(
+                        e,
+                        FlatStreamEvent::MessageStart { .. } | FlatStreamEvent::KeepAlive
+                    )
+                });
+            }
+            if chunk_substantive {
+                has_substantive_progress = true;
+                last_substantive_at = tokio::time::Instant::now();
             }
             push_batch(
                 evs,
