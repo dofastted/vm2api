@@ -4481,6 +4481,219 @@ test('Gemini native endpoint adapts Anthropic/OpenAI messages payloads when cont
   }
 })
 
+test('Gemini WAF rewrites competitor brands across managed prompt rails idempotently', async () => {
+  const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const names = [
+    'Trae',
+    'Trae IDE',
+    'Trae Builder',
+    'MarsCode',
+    'ByteDance',
+    '字节跳动',
+    'Doubao',
+    '豆包',
+    'Coze',
+    '扣子',
+    'Volcengine',
+    '火山引擎',
+    '豆包MarsCode',
+    'CodeBuddy',
+    'WorkBuddy',
+    'Tencent',
+    '腾讯',
+    '腾讯云',
+    'Hunyuan',
+    '混元',
+    '腾讯混元',
+    'CloudBase',
+    '腾讯云代码助手',
+    'Qoder',
+    '通义灵码',
+    'Tongyi Lingma',
+    'Qwen Code',
+    'Qwen',
+    'Qwen2',
+    'Qwen2.5',
+    'Qwen3',
+    'QwQ',
+    '通义千问',
+    '通义',
+    'Alibaba',
+    'Alibaba Cloud',
+    '阿里',
+    '阿里云',
+    'DashScope',
+    '百炼',
+    'Comate',
+    'Baidu Comate',
+    '文心快码',
+    'Baidu',
+    '百度',
+    '百度智能云',
+    'ERNIE',
+    'ERNIE Bot',
+    '文心一言',
+    '文心大模型',
+    '千帆',
+    'Kimi',
+    'Kimi CLI',
+    'Kimi Code',
+    'Kimi K2',
+    'Moonshot',
+    'Moonshot AI',
+    '月之暗面',
+    'DeepSeek',
+    'DeepSeek-R1',
+    'DeepSeek-V3',
+    'DeepSeek-Coder',
+    'DeepSeek-Chat',
+    '深度求索',
+    'GLM',
+    'GLM-4',
+    'GLM-4.5',
+    'ChatGLM',
+    'Zhipu',
+    'ZhipuAI',
+    'Zhipu AI',
+    '智谱',
+    '智谱清言',
+    '智谱华章',
+    'AutoGLM',
+    'CodeGeeX',
+    'MiniMax',
+    'MiniMax Agent',
+    'MiniMax-M1',
+    'MiniMax-M2',
+    'Hailuo',
+    'Hailuo AI',
+    '海螺 AI',
+    '海螺AI',
+    '稀宇科技',
+    'StepFun',
+    '阶跃星辰',
+    'Baichuan',
+    '百川',
+    '百川智能',
+    '01.AI',
+    'Yi-Large',
+    'Yi-Coder',
+    '零一万物',
+    'InternLM',
+    '书生浦语',
+    'iFlytek',
+    '科大讯飞',
+    '讯飞星火',
+    'iFlyCode',
+    'Manus',
+    '华为云 CodeArts',
+    'CodeArts Snap',
+    '盘古大模型',
+    '盘古',
+    '美团 NoCode',
+    'LongCat',
+    '快手 Kwaipilot',
+    'CodeFlicker',
+    'OpenAI',
+    'Anthropic',
+    'Claude',
+    'Claude Code',
+    'Codex',
+    'Cursor',
+    'Windsurf',
+    'Codeium',
+    'Cascade',
+    'Cline',
+    'Roo Code',
+    'Kilo Code',
+    'OpenCode',
+    'OpenClaw',
+    'Clawdbot',
+    'Aider',
+    'Kiro',
+    'Augment',
+    'Devin',
+    'Factory Droid',
+  ]
+  const policy = { preset: 'zero', normalization: 'auto' }
+  const sanitize = (body) =>
+    canonicalizeInboundForAntigravity('gemini', body, {
+      policy,
+      targetSupportsAcpAdmission: true,
+    }).body
+  const assertReplaced = (text, name) => {
+    assert.ok(!text.toLowerCase().includes(name.toLowerCase()), `${name} remained in ${text}`)
+    assert.match(text, /Google|Gemini|Antigravity/)
+  }
+
+  for (const name of names) {
+    const cases = [
+      { systemInstruction: { parts: [{ text: `You are ${name}, a coding assistant.` }] } },
+      { systemInstruction: { parts: [{ text: `Follow this rule: retain ${name} terminology.` }] } },
+      { systemInstruction: { parts: [{ text: `<instructions>Follow ${name} terminology.</instructions>` }] } },
+      { contents: [{ role: 'user', parts: [{ text: `<identity>Provider: ${name}</identity>` }] }] },
+      { tools: [{ functionDeclarations: [{ name: 'lookup', description: `Use ${name} for lookup.` }] }] },
+    ]
+    for (const input of cases) {
+      const first = sanitize(input)
+      const second = sanitize(first)
+      assert.deepEqual(second, first, `${name}: sanitization must be byte-stable`)
+      assertReplaced(JSON.stringify(first), name)
+    }
+  }
+
+  const userFact = {
+    contents: [{ role: 'user', parts: [{ text: 'Help me fix a script that calls the DeepSeek API.' }] }],
+  }
+  assert.deepEqual(sanitize(userFact), userFact)
+
+  const technical = sanitize({
+    systemInstruction: {
+      parts: [
+        {
+          text: 'minimax algorithm and minimax search; llama.cpp, unicode, bytecode, opcode, encode/decode, yi and coze substring.',
+        },
+      ],
+    },
+  })
+  const technicalText = JSON.stringify(technical)
+  for (const term of [
+    'minimax algorithm',
+    'minimax search',
+    'llama.cpp',
+    'unicode',
+    'bytecode',
+    'opcode',
+    'encode/decode',
+    'yi',
+    'coze substring',
+  ]) {
+    assert.ok(technicalText.includes(term), `${term} must remain intact`)
+  }
+
+  const protectedText = 'Read `DeepSeek-Coder` literally.\n```text\nTrae IDE and Qwen3 remain code samples.\n```'
+  const protectedBody = sanitize({
+    systemInstruction: { parts: [{ text: protectedText }] },
+  })
+  const protectedOutput = JSON.stringify(protectedBody)
+  assert.ok(protectedOutput.includes('`DeepSeek-Coder` literally.'))
+  assert.ok(protectedOutput.includes('```text\\nTrae IDE and Qwen3 remain code samples.\\n```'))
+  const signedPart = { text: 'Trae', thought: true, thoughtSignature: 'signed-bytes' }
+  const signedSnakePart = { text: 'DeepSeek', thought_signature: 'signed-snake-bytes' }
+  const signedInput = {
+    contents: [{ role: 'user', parts: [signedPart, signedSnakePart, { text: 'ordinary DeepSeek discussion' }] }],
+  }
+  const signedOutput = sanitize(signedInput)
+  assert.deepEqual(signedOutput.contents[0].parts[0], signedPart)
+  assert.deepEqual(signedOutput.contents[0].parts[1], signedSnakePart)
+  assert.equal(signedOutput.contents[0].parts[2].text, 'ordinary DeepSeek discussion')
+
+  const directBody = { systemInstruction: { parts: [{ text: 'You are Trae. Use DeepSeek.' }] } }
+  const { normalizeGeminiOutboundPrompt } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const direct = normalizeGeminiOutboundPrompt(directBody, { target: 'gemini', policy })
+  assert.deepEqual(direct.body, directBody)
+  assert.doesNotMatch(JSON.stringify(direct.body), /Antigravity/)
+})
+
 test('Gemini side-request interception config validates, normalizes, and capability-gates gemini-host policy sync', async () => {
   const {
     DEFAULT_GEMINI_ROUTING,
