@@ -4236,6 +4236,46 @@ mod tests {
                 && gem_sse.contains("\"thoughtsTokenCount\":15"),
             "GeminiStreamEncoder must encode trailing Gemini usageMetadata: {gem_sse}"
         );
+
+        // 4. Zero-thought pure-text Gemini response carrying `thoughtSignature` decoded through
+        //    `GeminiUpstreamEventDecoder` -> `AnthropicStreamEncoder` must end with `text` and NOT
+        //    append a trailing empty `thinking` block (#4159).
+        let mut zt_dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-2")),
+            "gemini-3-pro",
+        );
+        let mut zt_events = Vec::new();
+        zt_dec
+            .decode_chunk(
+                None,
+                r#"{"responseId":"resp_zt_4159","modelVersion":"gemini-3-pro","candidates":[{"content":{"role":"model","parts":[{"text":"44","thoughtSignature":"CiQBIx_real_gemini_zero_thought_sig_4159"}]},"finishReason":"STOP"}]}"#,
+                &mut zt_events,
+            )
+            .unwrap();
+        zt_dec.finish(&mut zt_events).unwrap();
+        assert!(
+            zt_events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::TextSignature { .. })),
+            "GeminiUpstreamEventDecoder must emit TextSignature for zero-thought signed text part"
+        );
+        let mut zt_anth_enc = AnthropicStreamEncoder::new();
+        let mut zt_anth_out = BytesMut::new();
+        for ev in zt_events {
+            zt_anth_enc.encode(ev, &mut zt_anth_out).unwrap();
+        }
+        zt_anth_enc.finish(&mut zt_anth_out).unwrap();
+        let zt_anth_sse = std::str::from_utf8(&zt_anth_out).unwrap();
+        assert!(
+            zt_anth_sse.contains("\"type\":\"text_delta\",\"text\":\"44\"")
+                || zt_anth_sse.contains("\"text\":\"44\",\"type\":\"text_delta\""),
+            "Anthropic SSE must contain text_delta 44: {zt_anth_sse}"
+        );
+        assert!(
+            !zt_anth_sse.contains("\"type\":\"thinking\"")
+                && !zt_anth_sse.contains("\"type\":\"signature_delta\""),
+            "Zero-thought pure-text Gemini->Anthropic SSE must not append a trailing empty thinking block: {zt_anth_sse}"
+        );
     }
 
     #[test]
