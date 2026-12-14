@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, it } from 'node:test'
-import { verifyOfficialClaudeCode } from '../../src/lib/identity/official-cc-verifier.mjs'
+import { fileURLToPath } from 'node:url'
+import { sealClaudeCodeCch } from '../../src/lib/identity/cch.mjs'
+import { claudeCodeOnlyError, isClaudeCodeFamilyRequest } from '../../src/lib/identity/claude-code-only.mjs'
+import {
+  computeFingerprintFromTextUtf16,
+  verifyOfficialClaudeCode,
+} from '../../src/lib/identity/official-cc-verifier.mjs'
+
+const COMPAT_FIXTURE = JSON.parse(
+  fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../fixtures/official-cc-compatibility.json'),
+    'utf8',
+  ),
+)
 
 const SESSION_ID = '4b15791f-0ce3-4dd8-a856-33c395d0fa10'
 const DEVICE_ID = 'a6861d9133d3eeba52cc75a838d0897dbb11f4636ab58f4e24954c0c85794738'
@@ -145,5 +160,53 @@ describe('Claude Desktop 2.1.345 local-agent verification', () => {
     assert.equal(verdict.tier, 'spoofed_cc')
     assert.equal(verdict.official, false)
     assert.ok(verdict.failReasons.includes('clone:omp_local_agent'))
+  })
+})
+
+describe('Agent SDK web_search side-query verification (#4038, #4113)', () => {
+  it('verifies shared golden fixture cases via verifyOfficialClaudeCode and claude_code_only gate', () => {
+    const spec = COMPAT_FIXTURE.agentSdkWebSearch
+    const version = spec.version
+    const routing = { compatibility: { claude_code_only: true, detect_proxied_official_cc: true } }
+    const userId = JSON.stringify({
+      device_id: DEVICE_ID,
+      account_uuid: '',
+      session_id: SESSION_ID,
+    })
+
+    for (const c of spec.cases) {
+      const headers = makeDesktop21345Headers({
+        'user-agent': spec.userAgent,
+        ...(c.headers || {}),
+      })
+      const body = structuredClone(spec.body)
+      body.metadata = { user_id: userId }
+      if (c.model) body.model = c.model
+      if (c.tools) body.tools = c.tools
+      if (c.prompt) body.messages = [{ role: 'user', content: [{ type: 'text', text: c.prompt }] }]
+      const promptText = body.messages[0].content[0].text
+      const fp3 = computeFingerprintFromTextUtf16(promptText, version)
+      const entrypoint = c.entrypoint || spec.entrypoint
+      body.system[0].text = `x-anthropic-billing-header: cc_version=${version}.${fp3}; cc_entrypoint=${entrypoint}; cch=00000;`
+      const rawBodyBytes = sealClaudeCodeCch(JSON.stringify(body))
+      const sealedBody = JSON.parse(rawBodyBytes)
+
+      const verdict = verifyOfficialClaudeCode(headers, sealedBody, {
+        rawBodyBytes,
+        detectProxiedOfficialCc: true,
+      })
+      const allowed = isClaudeCodeFamilyRequest(headers, sealedBody, { routing, rawBodyBytes })
+      const expectedTier = c.tier || 'spoofed_cc'
+      assert.equal(verdict.tier, expectedTier, c.name)
+      assert.equal(verdict.official, !c.failure, c.name)
+      assert.equal(verdict.auxiliary, expectedTier === 'official_auxiliary', c.name)
+      assert.equal(allowed, !c.failure, c.name)
+      if (c.failure) {
+        assert.deepEqual(verdict.failReasons, [c.failure], c.name)
+        assert.equal(claudeCodeOnlyError().status, 403, c.name)
+      } else {
+        assert.deepEqual(verdict.failReasons, [], c.name)
+      }
+    }
   })
 })

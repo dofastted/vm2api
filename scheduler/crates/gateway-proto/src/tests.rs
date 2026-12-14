@@ -4688,3 +4688,88 @@ fn near_cc_prompt_and_identity_section_stripper_removes_edited_cc_while_preservi
         json!({ "type": "ephemeral" })
     );
 }
+
+#[test]
+fn agent_sdk_web_search_side_query_shared_golden() {
+    let fixture = official_cc_compatibility_fixture();
+    let spec = &fixture["agentSdkWebSearch"];
+    let version = spec["version"].as_str().unwrap();
+    let default_entrypoint = spec["entrypoint"].as_str().unwrap();
+    let default_ua = spec["userAgent"].as_str().unwrap();
+    let session = "11111111-2222-4333-8444-555555555555";
+    let device_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90".repeat(2);
+    let user_id = json!({
+        "device_id": device_id,
+        "account_uuid": "",
+        "session_id": session
+    })
+    .to_string();
+    let routing = json!({
+        "compatibility": { "claude_code_only": true, "detect_proxied_official_cc": true }
+    });
+
+    for case in spec["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut headers = build_headers_with_ua(default_ua, session, true);
+        if let Some(overrides) = case["headers"].as_object() {
+            for (key, value) in overrides {
+                headers.insert(
+                    http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value.as_str().unwrap()).unwrap(),
+                );
+            }
+        }
+        let mut body = spec["body"].clone();
+        body["metadata"] = json!({ "user_id": user_id });
+        if let Some(model) = case["model"].as_str() {
+            body["model"] = json!(model);
+        }
+        if let Some(tools) = case.get("tools") {
+            body["tools"] = tools.clone();
+        }
+        if let Some(prompt) = case["prompt"].as_str() {
+            body["messages"] = json!([
+                {"role": "user", "content": [{"type": "text", "text": prompt}]}
+            ]);
+        }
+        let prompt_text = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+        let fp3 = compute_fingerprint_from_text_utf16(prompt_text, version);
+        let entrypoint = case["entrypoint"].as_str().unwrap_or(default_entrypoint);
+        body["system"][0]["text"] = json!(format!(
+            "x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint}; cch=00000;"
+        ));
+
+        let sealed = seal_cch_in_raw_json(&body.to_string());
+        let req = parse_anthropic_inbound(sealed).unwrap();
+        let failure = case["failure"].as_str();
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (_, actual) => panic!("{name}: expected failure={failure:?}, got {actual:?}"),
+        };
+        let expected_tier = match case["tier"].as_str() {
+            Some("official_auxiliary") => OfficialCcTier::OfficialAuxiliary,
+            Some("third_party") => OfficialCcTier::ThirdParty,
+            None => OfficialCcTier::SpoofedCc,
+            other => panic!("unexpected tier {other:?}"),
+        };
+        assert_eq!(verdict.tier, expected_tier, "{name}");
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(
+            verdict.auxiliary,
+            expected_tier == OfficialCcTier::OfficialAuxiliary,
+            "{name}"
+        );
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{name}"
+        );
+        assert_eq!(
+            is_official_auxiliary_request(&req.body_json, Some(&verdict)),
+            expected_tier == OfficialCcTier::OfficialAuxiliary,
+            "{name}"
+        );
+    }
+}
