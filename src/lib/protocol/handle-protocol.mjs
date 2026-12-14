@@ -893,18 +893,23 @@ export function createHandleProtocol(deps) {
       ? logBag.risk_upstream_reason || logBag.risk_upstream_400_reason || ''
       : ''
     const policyRefusal = Boolean(effectiveRiskReason)
+    const provider = logBag.protocol?.startsWith('openai.')
+      ? 'OpenAI'
+      : logBag.protocol === 'google.gemini'
+        ? ''
+        : 'Anthropic'
     const mapped = policyRefusal
       ? upstreamRiskClientError(
           effectiveRiskReason,
           logBag.risk_request_id,
           logBag._riskPolicy || null,
           logBag._riskPunishment,
-          { expiresAt: logBag._riskExpiresAt || '' },
+          { expiresAt: logBag._riskExpiresAt || '', provider },
         )
       : strictPassthrough
-        ? passthroughUpstreamError(result?.status || 503, result?.body, result?.headers || {})
+        ? passthroughUpstreamError(result?.status || 503, result?.body, result?.headers || {}, { provider })
         : rewritePoolErrorForClient(
-            mapUpstreamError(result?.status || 503, result?.body, result?.headers || {}),
+            mapUpstreamError(result?.status || 503, result?.body, result?.headers || {}, { provider }),
             result?.body,
           )
     if (mapped.body.error.code === ErrorCode.POOL_OVERLOADED && result?.poolReason === 'subagent_limit') {

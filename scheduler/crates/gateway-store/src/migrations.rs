@@ -4,6 +4,20 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+/// Canonical LF SHA-256 for additive PG18 migration `037_client_policy_and_device_cooldowns.sql`
+/// (matches `src/lib/db/pg/migrations-runner.mjs`; preserves `jev_usage_totals(period)` PK).
+pub const MIGRATION_037_VERSION: &str = "037";
+pub const MIGRATION_037_FILE: &str = "037_client_policy_and_device_cooldowns.sql";
+pub const MIGRATION_037_SHA256: &str =
+    "a73c0ff8055cd590a2841cf4e26c8876a22c3a22780abec37515ccd9b13197a1";
+
+/// Registered PG18 migration checksums (`(version, filename, lf_canonical_sha256)`).
+pub const KNOWN_PG_MIGRATION_CHECKSUMS: &[(&str, &str, &str)] = &[(
+    MIGRATION_037_VERSION,
+    MIGRATION_037_FILE,
+    MIGRATION_037_SHA256,
+)];
+
 #[derive(Clone, Debug)]
 pub struct MigrationChecksums {
     pub canonical: String,
@@ -98,6 +112,17 @@ pub async fn verify_pg_schema_migrations(
     for (version, file) in files {
         let sql = fs::read_to_string(migrations_dir.join(&file))?;
         let checksums = migration_checksums(&sql);
+        if let Some((_, _, expected)) = KNOWN_PG_MIGRATION_CHECKSUMS
+            .iter()
+            .find(|(ver, name, _)| *ver == version.as_str() && *name == file.as_str())
+        {
+            if checksums.canonical != *expected {
+                return Err(StoreError::Database(format!(
+                    "pg migration {file} does not match registered checksum: expected={expected} current={}",
+                    checksums.canonical
+                )));
+            }
+        }
         let Some(stored) = applied.get(&version) else {
             report.pending_files.push(file);
             continue;

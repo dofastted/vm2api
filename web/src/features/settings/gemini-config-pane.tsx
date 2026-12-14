@@ -223,6 +223,7 @@ export function removeSideRequestPath(
 }
 
 export const GEMINI_DEFAULTS = {
+  attach_native_side_requests: true,
   intercept_side_requests: true,
   side_request_block_list: [...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST],
   pool: {
@@ -608,6 +609,7 @@ export function GeminiConfigPane({
 
   const root = asBlock(value)
   const routeOn = root.enabled !== false
+  const attachNativeSideRequests = root.attach_native_side_requests !== false
   const interceptSideRequests = root.intercept_side_requests !== false
   const sideRequestBlockList = Object.prototype.hasOwnProperty.call(
     root,
@@ -921,15 +923,55 @@ export function GeminiConfigPane({
       <PaneSection
         icon={ShieldBan}
         title='旁路请求拦截'
-        desc={
-          interceptSideRequests
-            ? '开启后，CRAGGemini 会在本地直接返回 200（{"status":"ok"}）拦截列表中的非推理旁路请求，避免无意义上游请求或报错；保存后热更新至在线分片。'
-            : '已关闭：CRAGGemini 不拦截旁路请求，所有路径按原样处理。'
-        }
-        aside={
+        desc='保存后热更新至支持相应功能的在线分片。旧内核沿用原有拦截策略。'
+      >
+        <div className='space-y-2'>
+          <SettingRow
+            label='附加完整原生旁路请求'
+            desc='默认开启。执行完整的 Google / Antigravity 会话激活流程，启用云端工具 search_web、generate_image、原生标题和 Clearcut 遥测。宿主本地工具仍禁用。关闭后重新抑制原生标题和遥测，按每次请求的权限开放工具。'
+          >
+            <Switch
+              data-testid='gemini-attach-native-side-requests-switch'
+              checked={attachNativeSideRequests}
+              disabled={saving}
+              onCheckedChange={(attach_native_side_requests) =>
+                update({ attach_native_side_requests })
+              }
+              aria-label='附加完整原生旁路请求'
+            />
+          </SettingRow>
+          <details className='text-xs leading-5 text-muted-foreground'>
+            <summary className='cursor-pointer'>查看原生会话激活顺序</summary>
+            <p className='mt-1 font-mono wrap-anywhere'>
+              userinfo → avatar（头像） → loadCodeAssist → fetchAdminControls →
+              fetchUserInfo → fetchAvailableModels → retrieveUserQuotaSummary →
+              listExperiments → fetchConfig
+            </p>
+          </details>
+        </div>
+        <SettingRow
+          label='拦截旁路请求'
+          desc={
+            !interceptSideRequests
+              ? '已关闭：CRAGGemini 不拦截旁路请求，所有路径按原样处理。'
+              : attachNativeSideRequests
+                ? '原生模式下暂停本地拦截，仍可编辑列表。关闭上方开关后，命中列表的请求将由本地直接返回 200 OK。'
+                : 'CRAGGemini 对命中列表的非推理旁路请求在本地直接返回 200 OK（{"status":"ok"}），不再转发给上游。'
+          }
+        >
           <div className='flex items-center gap-2'>
-            <Badge variant={interceptSideRequests ? 'default' : 'secondary'}>
-              {interceptSideRequests ? '已开启' : '已关闭'}
+            <Badge
+              variant={
+                interceptSideRequests && !attachNativeSideRequests
+                  ? 'default'
+                  : 'secondary'
+              }
+            >
+              {!interceptSideRequests
+                ? '已关闭'
+                : attachNativeSideRequests
+                  ? '已暂停'
+                  : '已开启'}
             </Badge>
             <Switch
               id='gemini-intercept-side-requests'
@@ -941,8 +983,7 @@ export function GeminiConfigPane({
               aria-label='拦截旁路请求'
             />
           </div>
-        }
-      >
+        </SettingRow>
         <div
           className={cn(
             'space-y-3 transition-opacity duration-200',

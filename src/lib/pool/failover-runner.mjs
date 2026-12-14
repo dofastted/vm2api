@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { maxAccountsPerRequest } from '../core/config.mjs'
 import { isLocalCragEmptyReplaceUnsupportedError } from '../protocol/crag-print-prompt.mjs'
 import {
@@ -1989,14 +1990,17 @@ export class FailoverRunner {
               }
               throw repairError
             }
-            repaired = true
-            repairPolicy = { action: policy.action, reason: policy.reason }
-            repairPending = true
-            if (policy.reason === 'search_repairable' && repairKey && fingerprint()) {
-              searchRepair = { key: repairKey }
+            // Some other repairs change outbound assembly through repairPolicy rather than the canonical body.
+            if (policy.reason !== 'tool_pair_repairable' || !isDeepStrictEqual(nextBody, requestBody)) {
+              repaired = true
+              repairPolicy = { action: policy.action, reason: policy.reason }
+              repairPending = true
+              if (policy.reason === 'search_repairable' && repairKey && fingerprint()) {
+                searchRepair = { key: repairKey }
+              }
+              requestBody = nextBody
+              continue
             }
-            requestBody = nextBody
-            continue
           }
 
           if (

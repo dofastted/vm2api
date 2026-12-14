@@ -35,18 +35,18 @@ use parking_lot::Mutex;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BackendNodeConfig, BootstrapRequest,
     BootstrapResponse, CommitRequest, CommitResponse, ConfigSnapshot, ConfigSyncRequest,
-    ConfigSyncResponse, CredentialHealthMode, DecisionExplain, DrainRequest, DrainResponse,
-    ErrorClass, ExcludeReason, ExcludedEntry, ExplainResponse, FailureReport,
-    HealthBreakerResetRequest, HealthBreakerResetResponse, HealthCredentialReplacedRequest,
-    HealthCredentialReplacedResponse, HealthObserveRequest, HealthObserveResponse, HealthResponse,
-    HealthShadowReportResponse, HeartbeatRequest, HeartbeatResponse, IntraTierStrategy, LeaseId,
-    LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
-    LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary, MemberRole,
-    ModelFamily, NodeKey, NodePenaltyDto, NodeType, PersistedCredentialHealthDto,
-    PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig, Provider, QueueKind,
-    ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
-    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
-    SessionOverflowPolicy, SlotSwitchCause, SlotSwitchExplain, StickyBindingDto,
+    ConfigSyncResponse, CredentialHealthMode, CredentialHealthPolicy, DecisionExplain,
+    DrainRequest, DrainResponse, ErrorClass, ExcludeReason, ExcludedEntry, ExplainResponse,
+    FailureReport, HealthBreakerResetRequest, HealthBreakerResetResponse,
+    HealthCredentialReplacedRequest, HealthCredentialReplacedResponse, HealthObserveRequest,
+    HealthObserveResponse, HealthResponse, HealthShadowReportResponse, HeartbeatRequest,
+    HeartbeatResponse, IntraTierStrategy, LeaseId, LiveModelCooldownEntry, LiveNodeSnapshot,
+    LivePoolRankEntry, LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, MainPoolKind,
+    MainPoolLiveSummary, MemberRole, ModelFamily, NodeKey, NodePenaltyDto, NodeType,
+    PersistedCredentialHealthDto, PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig,
+    Provider, QueueKind, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role,
+    ScheduleError, SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey,
+    SelectedNodeInfo, SessionOverflowPolicy, SlotSwitchCause, SlotSwitchExplain, StickyBindingDto,
     StickyDeleteKeyDto, StickyDeleteResponse, StickyEscapeExplain, StickyEscapeReason,
     StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
     TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
@@ -573,6 +573,25 @@ impl SchedulerEngine {
         };
         self.apply_credential_lock(node_key, reason);
         Some(reason)
+    }
+
+    /// Replay an active `Enforce`-mode credential-health quarantine lock (`NeedsUserAction`,
+    /// `Revoked`, `Banned`) from `health_tracker` onto `self.nodes[node_key]`.
+    ///
+    /// Preserves the lock-order invariant (never holds `NodeMutable::inner` while reading
+    /// `health_tracker`) and leaves `Off` / `Shadow` / `SuspectedBan` untouched.
+    fn replay_enforced_health_verdict(
+        &self,
+        node_key: &str,
+        node_type: NodeType,
+        policy: &CredentialHealthPolicy,
+        now_ms: u64,
+    ) -> Option<&'static str> {
+        if policy.mode_for_node_type(node_type) != CredentialHealthMode::Enforce {
+            return None;
+        }
+        let verdict = self.health_tracker.verdict_for(node_key, now_ms)?;
+        self.apply_health_verdict_to_node(node_key, &verdict)
     }
 
     pub fn hydrate_credential_health_states(
@@ -1769,8 +1788,17 @@ impl SchedulerEngine {
             .hydrate_creations(&req.daily_session_creations, &daily_tz, now);
 
         // 6b. Hydrate long-lived credential health states (no delta emit, no breaker incident)
+        //     and replay active Enforce verdicts onto every active node before Step 7 eviction.
         self.health_tracker
             .hydrate(&req.credential_health_states, now);
+        for node in &snap_ref.raw.nodes {
+            let _ = self.replay_enforced_health_verdict(
+                &node.node_key,
+                node.node_type,
+                &snap_ref.raw.credential_health,
+                now,
+            );
+        }
 
         // 7. Evict hydrated sticky bindings targeting nodes/members that are already
         //    explicitly disabled or hard-unavailable in config / penalties / initial telemetry.
@@ -2034,7 +2062,13 @@ impl SchedulerEngine {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let (merged_nodes, evict_nodes, evict_pool_nodes, bypass_crag_license_nodes) = {
+        let (
+            merged_nodes,
+            evict_nodes,
+            evict_pool_nodes,
+            bypass_crag_license_nodes,
+            cred_health_policy,
+        ) = {
             let mut topo = self.topology_overlay.lock();
             let cur = self.config.load();
             let cur_ver = cur.config_version();
@@ -2049,11 +2083,18 @@ impl SchedulerEngine {
             req.config_snapshot.config_version = req.config_version;
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
-            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+            let node_meta: Vec<(NodeKey, NodeType, u32, Provider)> = merged
                 .snapshot
                 .nodes
                 .iter()
-                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .map(|n| {
+                    (
+                        n.node_key.clone(),
+                        n.node_type,
+                        n.capacity.max_concurrency,
+                        n.provider,
+                    )
+                })
                 .collect();
             let bypass_set = merged.bypass_crag_license_nodes;
             let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
@@ -2063,17 +2104,34 @@ impl SchedulerEngine {
                 merged.overlay_added_models,
                 bypass_set.clone(),
             );
+            let cred_health_policy = indexed.raw.credential_health;
             let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
             self.config.store(Arc::new(indexed));
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
-            (node_meta, evict_nodes, evict_pool_nodes, bypass_set)
+            (
+                node_meta,
+                evict_nodes,
+                evict_pool_nodes,
+                bypass_set,
+                cred_health_policy,
+            )
         };
 
-        for (nk, max_conc, provider) in merged_nodes {
+        let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
+        for (nk, node_type, max_conc, provider) in merged_nodes {
             let rt = self.get_or_ensure_node_state(&nk);
+            let was_locked = rt.inner.lock().dataplane_locked_unschedulable;
             rt.apply_config_sync(max_conc);
+            if self
+                .replay_enforced_health_verdict(&nk, node_type, &cred_health_policy, now)
+                .is_some()
+                && !was_locked
+                && !evict_nodes.contains(&nk)
+            {
+                health_locked_evict_nodes.push(nk.clone());
+            }
             self.provider_last_healthy
                 .entry(provider)
                 .or_insert_with(|| AtomicU64::new(now));
@@ -2090,6 +2148,11 @@ impl SchedulerEngine {
         }
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {
+                self.unbind_sticks_for_unavailable_node(None, nk);
+            }
+        }
+        for nk in &health_locked_evict_nodes {
+            if !bypass_evict_nodes.contains(nk) {
                 self.unbind_sticks_for_unavailable_node(None, nk);
             }
         }
@@ -2215,8 +2278,20 @@ impl SchedulerEngine {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
-            let became_freer =
+            let mut became_freer =
                 rt.apply_telemetry_scoped_synced(effective_upd, control_plane_only, source);
+            if health_mode == CredentialHealthMode::Enforce
+                && (source == TelemetrySource::ControlPlane || gemini_full)
+            {
+                if let Some(v) = self.health_tracker.verdict_for(&upd.node_key, now) {
+                    if self
+                        .apply_health_verdict_to_node(&upd.node_key, &v)
+                        .is_some()
+                    {
+                        became_freer = false;
+                    }
+                }
+            }
             let now_hard_unavail = {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
@@ -2377,7 +2452,7 @@ impl SchedulerEngine {
 
     async fn acquire_inner(
         &self,
-        mut req: AcquireRequest,
+        req: AcquireRequest,
         dry_run: bool,
         explicit_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
@@ -2419,20 +2494,21 @@ impl SchedulerEngine {
         //    guards) so sessionless requests never serialize an entire `(pool, model_family)`.
         let has_session_id = !req.session_id.trim().is_empty();
         let gate_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
+        let t_gate = tokio::time::Instant::now();
+        let gate_timeout_ms = if start_pool.session_queue_timeout_ms == 0 {
+            scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
+        } else {
+            start_pool.session_queue_timeout_ms
+        };
+        let gate_deadline = combine_req_deadline(req_deadline, Some(gate_timeout_ms));
         let mut gate_wait_ms = 0u64;
         let mut session_gate_overflow_node: Option<NodeKey> = None;
-        let gate_guard: Option<GateHoldGuard> = if !dry_run
+        let mut gate_guard: Option<GateHoldGuard> = if !dry_run
             && !req.is_ephemeral_probe
             && !req.skip_session_gate
             && has_session_id
         {
             const SESSION_GATE_OVERFLOW_WAIT_CAP_MS: u64 = 15_000;
-            let t_gate = Instant::now();
-            let timeout_ms = if start_pool.session_queue_timeout_ms == 0 {
-                scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
-            } else {
-                start_pool.session_queue_timeout_ms
-            };
             let gate_rem = remaining_deadline_ms(req_deadline);
             let g = if gate_rem == Some(0) {
                 match self.session_gates.try_acquire(&gate_key) {
@@ -2450,8 +2526,8 @@ impl SchedulerEngine {
                 }
             } else {
                 let timeout_ms = match gate_rem {
-                    Some(rem) => timeout_ms.min(rem),
-                    None => timeout_ms,
+                    Some(rem) => gate_timeout_ms.min(rem),
+                    None => gate_timeout_ms,
                 };
                 let allow_gate_overflow =
                     start_pool.session_overflow_policy != SessionOverflowPolicy::Strict;
@@ -2493,9 +2569,6 @@ impl SchedulerEngine {
                                 wait_ms,
                                 "session FIFO queue waited on committed long turn; overflowing to stand-in slot"
                             );
-                            if !req.exclude_nodes.contains(&holder_nk) {
-                                req.exclude_nodes.push(holder_nk.clone());
-                            }
                             session_gate_overflow_node = Some(holder_nk);
                             None
                         } else if remaining_ms > 0 {
@@ -2528,9 +2601,6 @@ impl SchedulerEngine {
                                             wait_ms,
                                             "session FIFO queue timed out on committed holder; overflowing to stand-in slot"
                                         );
-                                        if !req.exclude_nodes.contains(&holder_nk) {
-                                            req.exclude_nodes.push(holder_nk.clone());
-                                        }
                                         session_gate_overflow_node = Some(holder_nk);
                                         None
                                     } else {
@@ -2564,10 +2634,9 @@ impl SchedulerEngine {
             None
         };
 
-        let is_gate_overflow = session_gate_overflow_node.is_some();
         // R5: a SessionGate overflow moves the turn onto a stand-in slot, so it is a slot switch
         // and waits out the enqueue buffer before it may be dispatched.
-        let slot_switch = if is_gate_overflow {
+        if let Some(holder_node) = session_gate_overflow_node {
             let Some(sw) = self
                 .enter_slot_switch(
                     start_pool,
@@ -2578,33 +2647,59 @@ impl SchedulerEngine {
             else {
                 return Err(ScheduleError::SessionQueueTimeout);
             };
-            Some(sw)
-        } else {
-            None
-        };
-        match self
-            .plan_and_reserve_holding_gate(
-                &snap,
-                start_pool,
-                is_downgraded,
-                &req,
-                gate_guard,
-                gate_wait_ms,
-                session_gate_overflow_node,
-                dry_run,
-                t_total,
-                SchedulerEventKind::LeaseAcquired,
-                slot_switch,
-                req_deadline,
-            )
-            .await
-        {
-            Ok(resp) => Ok(resp),
-            Err(ScheduleError::PoolExhausted { .. }) if is_gate_overflow => {
-                Err(ScheduleError::SessionQueueTimeout)
+            let mut overflow_req = req.clone();
+            if !overflow_req.exclude_nodes.contains(&holder_node) {
+                overflow_req.exclude_nodes.push(holder_node.clone());
             }
-            Err(err) => Err(err),
+            let overflow = self
+                .plan_and_reserve_holding_gate(
+                    &snap,
+                    start_pool,
+                    is_downgraded,
+                    &overflow_req,
+                    None,
+                    gate_wait_ms,
+                    Some(holder_node),
+                    dry_run,
+                    t_total,
+                    SchedulerEventKind::LeaseAcquired,
+                    Some(sw),
+                    req_deadline,
+                )
+                .await;
+            if !matches!(overflow, Err(ScheduleError::PoolExhausted { .. })) {
+                return overflow;
+            }
+
+            // A statically eligible stand-in can still be rejected at runtime. Resume the
+            // original session's FIFO wait with its remaining budget and exclusions.
+            let remaining_ms = remaining_deadline_ms(gate_deadline).unwrap_or(0);
+            if remaining_ms == 0 {
+                return Err(ScheduleError::SessionQueueTimeout);
+            }
+            gate_guard = Some(
+                self.session_gates
+                    .acquire(&gate_key, false, start_pool.session_queue_max, remaining_ms)
+                    .await?,
+            );
+            gate_wait_ms = t_gate.elapsed().as_millis() as u64;
         }
+
+        self.plan_and_reserve_holding_gate(
+            &snap,
+            start_pool,
+            is_downgraded,
+            &req,
+            gate_guard,
+            gate_wait_ms,
+            None,
+            dry_run,
+            t_total,
+            SchedulerEventKind::LeaseAcquired,
+            None,
+            req_deadline,
+        )
+        .await
     }
 
     /// `/internal/v1/schedule/switch`: Single-RTT atomic slot switch during Try Loop.
@@ -3133,10 +3228,10 @@ impl SchedulerEngine {
         loop {
             visited.push(cur_pool.id.clone());
             let has_other_member = cur_pool.members.iter().any(|m| {
-                m.enabled
-                    && m.node_key != holder_node_key
-                    && !req.exclude_nodes.contains(&m.node_key)
-                    && snap.get_node(&m.node_key).is_some_and(|n| n.enabled)
+                m.node_key != holder_node_key
+                    && snap.get_node(&m.node_key).is_some_and(|node| {
+                        admission::request_matches_static_node(cur_pool, m, node, req)
+                    })
             });
             if has_other_member {
                 return Some(holder_node_key);

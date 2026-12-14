@@ -315,12 +315,16 @@ export function makeThirdPartyClientError({ requestId, upstreamMessage, upstream
 export const REFUSAL_GUARD_MESSAGE =
   "Request blocked by the refusal guard. Anthropic's API previously refused this pattern."
 
-const REFUSAL_GUARD_MESSAGES = Object.freeze({
-  exact: REFUSAL_GUARD_MESSAGE,
-  similar: `${REFUSAL_GUARD_MESSAGE} 当前提示词与曾被拒答的内容相似。`,
-  device: `${REFUSAL_GUARD_MESSAGE} 该设备此前已被封禁。`,
-  session: `${REFUSAL_GUARD_MESSAGE} 这个会话此前被上游拒答。`,
-  upstream: 'Anthropic refused this request under its usage policy. Do not retry this request.',
+export function refusalGuardMessage(provider = 'Anthropic') {
+  if (provider === 'Anthropic') return REFUSAL_GUARD_MESSAGE
+  return `Request blocked by the refusal guard. ${provider ? `${provider}'s API` : 'The upstream API'} previously refused this pattern.`
+}
+
+const REFUSAL_GUARD_SUFFIXES = Object.freeze({
+  exact: '',
+  similar: ' 当前提示词与曾被拒答的内容相似。',
+  device: ' 该设备此前已被封禁。',
+  session: ' 这个会话此前被上游拒答。',
 })
 
 /** Policy blocks are non-retryable 400 rejections, not 403 auth/login failures. */
@@ -374,8 +378,9 @@ export function makeRefusalGuardError({
   sourceRequestId,
   details = {},
   message,
+  provider = 'Anthropic',
 } = {}) {
-  const kind = Object.hasOwn(REFUSAL_GUARD_MESSAGES, blockedBy) ? blockedBy : 'upstream'
+  const kind = Object.hasOwn(REFUSAL_GUARD_SUFFIXES, blockedBy) ? blockedBy : 'upstream'
   const safeDetails = { ...details, blocked_by: kind, retryable: false }
   const internalDetails = {}
   const internalKeys = ['copy_preset', 'session_block_scenario']
@@ -393,7 +398,11 @@ export function makeRefusalGuardError({
     // Claude Code treats 403 as login failure; use a non-retryable policy contract instead.
     type: ErrorType.POLICY,
     code: ErrorCode.REFUSAL_GUARD,
-    message: message || REFUSAL_GUARD_MESSAGES[kind],
+    message:
+      message ||
+      (kind === 'upstream'
+        ? `${provider || 'The upstream API'} refused this request under its usage policy. Do not retry this request.`
+        : refusalGuardMessage(provider) + REFUSAL_GUARD_SUFFIXES[kind]),
     status: POLICY_BLOCK_STATUS,
     request_id: requestId,
     details: safeDetails,
@@ -1325,7 +1334,7 @@ export function sanitizeUpstreamTransportErrorMessage(message) {
   return message
 }
 
-export function mapUpstreamError(status, body, headers = {}) {
+export function mapUpstreamError(status, body, headers = {}, { provider } = {}) {
   const upType = upstreamErrorType(body)
   const inboundCode = body?.error?.code || null
   if (
@@ -1463,6 +1472,7 @@ export function mapUpstreamError(status, body, headers = {}) {
     return makeRefusalGuardError({
       requestId: request_id,
       blockedBy: prior.blocked_by,
+      provider,
       sourceRequestId: prior.source_request_id,
       details: Object.fromEntries(
         ['reason', 'score', 'ban_reason'].filter((key) => Object.hasOwn(prior, key)).map((key) => [key, prior[key]]),
@@ -1496,6 +1506,7 @@ export function mapUpstreamError(status, body, headers = {}) {
   if (isUsagePolicyErrorMessage(msg)) {
     return makeRefusalGuardError({
       requestId: request_id,
+      provider,
       details: {
         upstream_type: upType,
         upstream_status: status,
@@ -1787,7 +1798,7 @@ const SEMANTIC_TYPE_STATUS = Object.freeze({
  *   full untruncated message (no Chinese localization / no `upstream_error` rewrite),
  *   and upstream response headers for forwarding.
  */
-export function passthroughUpstreamError(status, body, headers = {}) {
+export function passthroughUpstreamError(status, body, headers = {}, options) {
   const inboundCode = String(body?.error?.code || '')
   const rawMsg =
     body?.error?.message ??
@@ -1805,7 +1816,7 @@ export function passthroughUpstreamError(status, body, headers = {}) {
     isClientCancelledCode(inboundCode, rawMsg) ||
     (inboundCode === ErrorCode.REFUSAL_GUARD && body?.error?.details?.blocked_by !== 'upstream')
   ) {
-    return { ...mapUpstreamError(status, body, headers), headers }
+    return { ...mapUpstreamError(status, body, headers, options), headers }
   }
   const rawErr = body?.error && typeof body.error === 'object' && !Array.isArray(body.error) ? { ...body.error } : {}
   const upType =

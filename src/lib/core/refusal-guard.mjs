@@ -12,6 +12,7 @@ import {
   isUsagePolicyErrorMessage,
   makeRefusalGuardError,
   REFUSAL_GUARD_MESSAGE,
+  refusalGuardMessage,
 } from './errors.mjs'
 import { extractPrompt, normalizeText } from './distill-detect.mjs'
 import { claudeCodeAgentRootSession, extractCallerSession, parseUserId } from '../identity/identity-rewrite.mjs'
@@ -512,9 +513,10 @@ function geminiItemIsForgedPrefill(item, index, total) {
 
 function geminiPromptParts(source) {
   const target = geminiTargetOf(source)
-  if (!target) return { systems: [], users: [] }
+  if (!target) return { systems: [], users: [], hasUserText: false }
   const systems = []
   const users = []
+  let hasUserText = false
   for (const sys of [target.systemInstruction, target.system_instruction]) {
     const text = geminiPartsText(sys)
     if (text) systems.push(text)
@@ -522,11 +524,13 @@ function geminiPromptParts(source) {
   const rawContents = target.contents
   if (typeof rawContents === 'string') {
     if (rawContents) users.push(rawContents)
+    hasUserText = !!rawContents.trim()
   } else if (Array.isArray(rawContents)) {
     for (let i = 0; i < rawContents.length; i += 1) {
       const item = rawContents[i]
       if (typeof item === 'string') {
         if (item) users.push(item)
+        hasUserText ||= !!item.trim()
         continue
       }
       if (!item || typeof item !== 'object') continue
@@ -541,21 +545,24 @@ function geminiPromptParts(source) {
       }
       const text = geminiPartsText(item)
       if (text) users.push(text)
+      if (!role || role === 'user') hasUserText ||= !!text.trim()
     }
   }
-  return { systems, users }
+  return { systems, users, hasUserText }
 }
 
 function geminiPromptText(inbound, body) {
   const sources = body && body !== inbound ? [inbound, body] : [inbound]
   const systems = []
   const users = []
+  let hasUserText = false
   for (const source of sources) {
     const part = geminiPromptParts(source)
     systems.push(...part.systems)
     users.push(...part.users)
+    hasUserText ||= part.hasUserText
   }
-  return [...systems, ...users].join('\n')
+  return { text: [...systems, ...users].join('\n'), hasUserText }
 }
 
 function* refusalAttachments(body) {
@@ -590,18 +597,18 @@ function* refusalAttachments(body) {
   }
 }
 
-export function refusalFingerprint(body = {}, inbound = body) {
+export function refusalFingerprint(body = {}, inbound = body, { requireUserText = false } = {}) {
   const prompt = extractPrompt(inbound, body)
   const geminiPrompt = geminiPromptText(inbound, body)
+  const legacyPrompt = typeof inbound?.prompt === 'string' ? inbound.prompt : ''
+  if (requireUserText && !prompt.hasUserText && !geminiPrompt.hasUserText && !legacyPrompt.trim()) return null
   const model = String(body?.model || inbound?.model || '')
     .trim()
     .toLowerCase()
   const bodyTools = toolNamesOf(body)
   const payload = {
     model,
-    prompt: normalizeText(
-      [prompt.joined, typeof inbound?.prompt === 'string' ? inbound.prompt : '', geminiPrompt].join('\n'),
-    ),
+    prompt: normalizeText([prompt.joined, legacyPrompt, geminiPrompt.text].join('\n')),
     tools: bodyTools.length ? bodyTools : toolNamesOf(inbound),
   }
   const attachments = [...refusalAttachments(inbound ?? body)].map((item) =>
@@ -1594,6 +1601,7 @@ export function resolveSessionBlockCopy({
   expiresAt = '',
   policy = null,
   punishment = { sessionBlocked: true },
+  provider = 'Anthropic',
 } = {}) {
   const ban = String(reason || '')
     .replace(/\s+/g, ' ')
@@ -1622,7 +1630,7 @@ export function resolveSessionBlockCopy({
     const preset = SESSION_BLOCK_COPY_PRESET_MAP.get(presetId) || SESSION_BLOCK_COPY_TEMPLATES[0]
     const template = preset.messages[scenario] || preset.messages.jev_session
     return {
-      message: renderSessionBlockTemplate(template, {
+      message: renderSessionBlockTemplate(template.replaceAll('Anthropic', provider || '上游'), {
         u400Label: u400Label || geminiLabel,
         expiresAt,
         punishment,
@@ -1644,7 +1652,7 @@ export function resolveSessionBlockCopy({
 
   if (ban === 'upstream:flagged_session') {
     return {
-      message: '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
+      message: `此会话已被 ${provider || '上游'} 标记，请勿继续使用，请开启新会话。`,
       scenario,
       presetId: '',
       u400Category,
@@ -1707,7 +1715,7 @@ export function resolveSessionBlockCopy({
   return { message, scenario, presetId: '', u400Category }
 }
 
-function refusalBlockSuffix(match, policy = null) {
+function refusalBlockSuffix(match, policy, provider) {
   if (!match || typeof match !== 'object') return null
   if (match.kind === 'device') {
     const ban = String(match.row?.reason || '')
@@ -1718,7 +1726,7 @@ function refusalBlockSuffix(match, policy = null) {
     const session = match.row?.subject_kind === 'session'
     if (session || expiresAt || (match.row?.identity_value && match.row.identity_value !== match.row.device_id)) {
       if (session) {
-        const resolved = resolveSessionBlockCopy({ reason: ban, expiresAt, policy })
+        const resolved = resolveSessionBlockCopy({ reason: ban, expiresAt, policy, provider })
         return {
           message: resolved.message,
           standalone: true,
@@ -1763,7 +1771,7 @@ function refusalBlockSuffix(match, policy = null) {
         details: { reason: 'session', ban_reason: ban },
       }
     }
-    const resolved = resolveSessionBlockCopy({ reason: ban || 'upstream_refusal', policy })
+    const resolved = resolveSessionBlockCopy({ reason: ban || 'upstream_refusal', policy, provider })
     return {
       message: resolved.message,
       standalone: true,
@@ -1795,15 +1803,15 @@ function refusalBlockSuffix(match, policy = null) {
 }
 
 /** Original sentence stays; a match only appends why this call was blocked. */
-export function refusalGuardError(requestId, match, policy = null) {
-  const extra = refusalBlockSuffix(match, policy)
+export function refusalGuardError(requestId, match, policy = null, provider = 'Anthropic') {
+  const extra = refusalBlockSuffix(match, policy, provider)
   const blockedBy =
     match?.kind === 'device' && match?.row?.subject_kind === 'session' ? 'session' : match?.kind || 'exact'
   return makeRefusalGuardError({
     requestId,
     blockedBy,
     sourceRequestId: match?.row?.source_request_id,
-    message: extra?.standalone ? extra.message : REFUSAL_GUARD_MESSAGE + (extra?.message || ''),
+    message: extra?.standalone ? extra.message : refusalGuardMessage(provider) + (extra?.message || ''),
     details: extra?.details,
   })
 }
@@ -2354,6 +2362,7 @@ export function matchStoredRefusal({
   deviceBlockEnabled = true,
   // false for a relay key (`device_id_trust = 'untrusted'`): never match device rows.
   deviceTrusted = true,
+  requireUserText = false,
 } = {}) {
   const deviceId = deviceTrusted === false ? '' : inboundRefusalDeviceId({ inbound, body, headers })
   if (deviceBlockEnabled && deviceId && typeof devices?.get === 'function') {
@@ -2361,7 +2370,8 @@ export function matchStoredRefusal({
     if (banned) return { kind: 'device', deviceId, row: banned }
   }
   if (!repo || typeof repo.get !== 'function') return null
-  const fingerprint = refusalFingerprint(body, inbound)
+  const fingerprint = refusalFingerprint(body, inbound, { requireUserText })
+  if (!fingerprint) return null
   const exact = repo.get(fingerprint)
   if (exact) return { kind: 'exact', deviceId, fingerprint, row: exact }
   if (!similarityEnabled || typeof repo.nearest !== 'function') return null

@@ -1,7 +1,7 @@
 # Control plane. Only source is in git: the console, kin-api-kernel, kin-redact,
 # and kin-scheduler build here; the slot payloads come from deploy/payload.json.
 # Multi-arch OCI index digest (linux/amd64 + linux/arm64), verified against Docker Hub.
-ARG RUST_IMAGE=rust:1.86-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081
+ARG RUST_IMAGE=rust:1.98-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
 
 FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web
 RUN npm install -g pnpm@10

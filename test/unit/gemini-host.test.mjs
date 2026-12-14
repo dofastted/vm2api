@@ -4714,12 +4714,14 @@ test('Gemini side-request interception config validates, normalizes, and capabil
   } = await import('../../src/lib/gemini/routing-config.mjs')
   const { execFileSync } = await import('node:child_process')
 
+  assert.equal(DEFAULT_GEMINI_ROUTING.attach_native_side_requests, true)
   assert.equal(DEFAULT_GEMINI_ROUTING.intercept_side_requests, true)
   assert.deepEqual(DEFAULT_GEMINI_ROUTING.side_request_block_list, ['/v1internal:writeTrajectoryAcls'])
   assert.equal(DEFAULT_GEMINI_ROUTING.pool.max_concurrency_per_account, 10)
   assert.equal(DEFAULT_GEMINI_ROUTING.pool.max_sessions_per_account, 10)
 
   const normalizedDefault = normalizeGeminiRouting({})
+  assert.equal(normalizedDefault.attach_native_side_requests, true)
   assert.equal(normalizedDefault.intercept_side_requests, true)
   assert.equal(normalizedDefault.pool.max_concurrency_per_account, 10)
   assert.equal(normalizedDefault.pool.max_sessions_per_account, 10)
@@ -4727,22 +4729,33 @@ test('Gemini side-request interception config validates, normalizes, and capabil
 
   validateGeminiRoutingPatch({
     gemini: {
+      attach_native_side_requests: false,
       intercept_side_requests: false,
       side_request_block_list: ['/v1internal:writeTrajectoryAcls', '/v1internal:customSide'],
     },
   })
   const merged = mergeGeminiRouting(normalizedDefault, {
+    attach_native_side_requests: false,
     intercept_side_requests: false,
     side_request_block_list: [' /v1internal:customSide ', '/v1internal:customSide'],
   })
   assert.equal(merged.intercept_side_requests, false)
+  assert.equal(merged.attach_native_side_requests, false)
   assert.deepEqual(merged.side_request_block_list, ['/v1internal:customSide'])
 
   // Empty array stays empty (does not snap back to defaults).
   const cleared = mergeGeminiRouting(merged, { side_request_block_list: [] })
+  assert.equal(cleared.attach_native_side_requests, false)
   assert.deepEqual(cleared.side_request_block_list, [])
 
   // Fail-closed validation on invalid types, missing leading slash, whitespace, and /internal/* paths.
+  for (const invalid of ['false', 0, null]) {
+    assert.throws(
+      () => validateGeminiRoutingPatch({ gemini: { attach_native_side_requests: invalid } }),
+      (err) => err.code === 'invalid_gemini_routing',
+    )
+    assert.equal(normalizeGeminiRouting({ attach_native_side_requests: invalid }).attach_native_side_requests, true)
+  }
   assert.throws(
     () => validateGeminiRoutingPatch({ gemini: { intercept_side_requests: 'yes' } }),
     (err) => err.code === 'invalid_gemini_routing',
@@ -4803,6 +4816,46 @@ print(json.dumps({
   assert.equal(pyOut.cfg_old_has, false)
   assert.equal(pyOut.cfg_new_enabled, false)
   assert.deepEqual(pyOut.cfg_new_list, ['/v1internal:custom'])
+})
+
+test('Gemini native side requests follow kernel capabilities independently at startup and on policy PUT', async () => {
+  const { execFileSync } = await import('node:child_process')
+  execFileSync('python3', [
+    '-c',
+    `
+import importlib.util
+from types import SimpleNamespace
+from unittest.mock import Mock
+spec = importlib.util.spec_from_file_location('gemini_host', 'scripts/gemini-host.py')
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+key = 'attach_native_side_requests'
+native = 'native_side_requests_v1'
+intercept = 'side_request_intercept_v1'
+assert mod.normalize_runtime_policy({})[key] is True
+assert mod.normalize_runtime_policy({key: 'true'}, base={key: False})[key] is False
+request = Mock(return_value=(200, {}))
+mod.native_module = lambda: SimpleNamespace(worker_json_request=request)
+worker = SimpleNamespace(is_alive=lambda: True, socket_path='test', native_token='test',
+                         host=SimpleNamespace(capabilities=[native, intercept]))
+for caps in ([], [intercept], [native], [native, intercept]):
+    worker._last_health = {'capabilities': caps}
+    for policy in ({}, {key: False}, {key: True}):
+        cfg = mod.normalize_runtime_policy(policy)
+        mod.strip_unsupported_kernel_policy(cfg, '0.6.32', capabilities=caps)
+        request.reset_mock()
+        assert mod.NativeSession.apply_policy(worker, policy)
+        request.assert_called_once()
+        assert request.call_args.args[2:4] == ('PUT', '/internal/v1/policy')
+        for payload in (cfg, request.call_args.args[4]):
+            if native in caps:
+                assert payload[key] is policy.get(key, True)
+            else:
+                assert key not in payload
+            assert ('intercept_side_requests' in payload) == (intercept in caps)
+            assert ('side_request_block_list' in payload) == (intercept in caps)
+`,
+  ])
 })
 
 test('gemini-nano-banana-3 default image model, policy, and OpenAI Responses SSE image_generation_call spec', async () => {

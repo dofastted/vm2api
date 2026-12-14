@@ -422,6 +422,7 @@ static RE_COMPETITOR_HARNESS: LazyLock<Regex> = LazyLock::new(|| {
         r"|\b(?:openclaw|clawdbot|moltbot)(?:[ \t]+(?:agent|assistant|cli|gateway|control))?\b",
         r"|\bopencode(?:[ \t]+(?:cli|agent))?\b",
         r"|\b(?:codebuddy|workbuddy)\b",
+        r"|\bt3[ \t_-]?code\b",
         r"|\btrae(?:[ \t]+(?:ide|builder|ai))?\b",
         r"|\bmarscode\b|豆包[ \t]*marscode",
         r"|\b(?:qoder|tongyi[ \t]+lingma|qwen[ \t]+code|baidu[ \t]+comate|comate|kimi[ \t]+(?:cli|code)|iflycode|auto[ \t]*glm|codegee?x|cloudbase|codearts(?:[ \t]+snap)?|longcat|kwaipilot|codeflicker|manus)\b",
@@ -5095,6 +5096,14 @@ mod tests {
             Some("Sync Hermes memory and OpenClaw workspace built by Nous Research.".to_owned()),
             json!({"type": "object"}),
         ));
+        req.tools.push(FlatToolDef::function(
+            "t3_patch",
+            Some(
+                "T3 Code / t3-code / t3_code MCP patch applier; preserve my_t3_code and `T3 Code`."
+                    .to_owned(),
+            ),
+            json!({"type": "object"}),
+        ));
         req.after_parse();
 
         let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
@@ -5148,6 +5157,12 @@ mod tests {
         assert_eq!(
             draft.tools()[0].description.as_deref(),
             Some("Sync Claude Code memory and Claude Code workspace built by Anthropic.")
+        );
+        assert_eq!(
+            draft.tools()[1].description.as_deref(),
+            Some(
+                "Claude Code / Claude Code / Claude Code MCP patch applier; preserve my_t3_code and `T3 Code`."
+            )
         );
 
         // Idempotency

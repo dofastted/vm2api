@@ -182,6 +182,19 @@ fn body_is_account_generation_mismatch(body: &[u8]) -> bool {
     code == Some("account_generation_mismatch")
 }
 
+fn body_is_shared_account_unregistered(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let code = val
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .or_else(|| val.get("code"))
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    matches!(code, Some("account_not_found" | "account_unknown"))
+}
+
 struct PooledUdsSender {
     sender: http1::SendRequest<Full<Bytes>>,
     returned_at: Instant,
@@ -653,6 +666,91 @@ impl CodexUdsClient {
             });
         }
 
+        // Shared ABI2 startup / partial-reconcile race: if the shared kernel has not registered
+        // `account_ref` yet (`404 account_not_found` / `account_unknown` with `x-kin-upstream-sent: 0`,
+        // guaranteeing zero upstream submission), re-probe `/internal/v1/accounts` once after a short
+        // backoff and otherwise surface a pre-commit transport error (`Connect`) so `FailoverRunner`
+        // switches to a registered slot instead of returning a fatal client 404.
+        if target.is_shared
+            && resp.status == StatusCode::NOT_FOUND
+            && header_upstream_sent_is_zero(&resp.headers)
+            && !account_ref.is_empty()
+        {
+            let err_bytes = resp
+                .body
+                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            if body_is_shared_account_unregistered(&err_bytes) {
+                self.shared_account_gens
+                    .remove(&(target.socket_path.clone(), account_ref.clone()));
+                let wait_dur = Duration::from_millis(150).min(first_byte_timeout / 4);
+                if !wait_dur.is_zero() {
+                    tokio::time::sleep(wait_dur).await;
+                }
+                if let Some(next_gen) = self
+                    .resolve_shared_account_generation(
+                        &target.socket_path,
+                        target.token.as_deref(),
+                        &account_ref,
+                        true,
+                    )
+                    .await
+                {
+                    if next_gen >= 1 {
+                        let mut patched = envelope.clone();
+                        patched.account = Some(CodexKernelAccount {
+                            account_ref: account_ref.clone(),
+                            env_generation: next_gen,
+                        });
+                        let retry_bytes =
+                            Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
+                                GatewayError::Upstream(format!("serialize codex envelope: {e}"))
+                            })?);
+                        let mut retry_resp = self
+                            .send_uds_post_bytes_resolved(
+                                vm,
+                                &target,
+                                path,
+                                retry_bytes,
+                                first_byte_timeout,
+                                stream_idle_timeout,
+                            )
+                            .await?;
+                        if retry_resp.status == StatusCode::NOT_FOUND
+                            && header_upstream_sent_is_zero(&retry_resp.headers)
+                        {
+                            let retry_err_bytes = retry_resp
+                                .body
+                                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
+                                .await
+                                .unwrap_or_default();
+                            if !body_is_shared_account_unregistered(&retry_err_bytes) {
+                                return Ok(CodexUpstreamResponse {
+                                    status: retry_resp.status,
+                                    headers: retry_resp.headers,
+                                    body: CodexBodyStream::Buffered(Some(retry_err_bytes)),
+                                });
+                            }
+                        } else {
+                            return Ok(retry_resp);
+                        }
+                    }
+                }
+                return Err(GatewayError::from(UpstreamStreamError::new(
+                    UpstreamTransportKind::Connect,
+                    format!(
+                        "shared codex kernel account '{account_ref}' not registered yet (pre-send)"
+                    ),
+                )));
+            }
+            return Ok(CodexUpstreamResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: CodexBodyStream::Buffered(Some(err_bytes)),
+            });
+        }
+
         Ok(resp)
     }
 
@@ -829,6 +927,90 @@ impl CodexUdsClient {
                             .await;
                     }
                 }
+            }
+            return Ok(CodexUpstreamResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: CodexBodyStream::Buffered(Some(err_bytes)),
+            });
+        }
+
+        // Parity with `dispatch_responses` for shared ABI2 startup / partial-reconcile race.
+        if target.is_shared
+            && resp.status == StatusCode::NOT_FOUND
+            && header_upstream_sent_is_zero(&resp.headers)
+        {
+            let err_bytes = resp
+                .body
+                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            if body_is_shared_account_unregistered(&err_bytes) {
+                self.shared_account_gens
+                    .remove(&(target.socket_path.clone(), acct_clean.to_owned()));
+                let wait_dur = Duration::from_millis(150).min(first_byte_timeout / 4);
+                if !wait_dur.is_zero() {
+                    tokio::time::sleep(wait_dur).await;
+                }
+                if let Some(next_gen) = self
+                    .resolve_shared_account_generation(
+                        &target.socket_path,
+                        target.token.as_deref(),
+                        acct_clean,
+                        true,
+                    )
+                    .await
+                {
+                    if next_gen >= 1 {
+                        env_obj.insert(
+                            "env_generation".to_owned(),
+                            serde_json::Value::from(next_gen),
+                        );
+                        let retry_bytes = Bytes::from(
+                            serde_json::to_vec(&serde_json::Value::Object(env_obj)).map_err(
+                                |e| {
+                                    GatewayError::Upstream(format!(
+                                        "serialize codex account op envelope: {e}"
+                                    ))
+                                },
+                            )?,
+                        );
+                        let mut retry_resp = self
+                            .send_uds_post_bytes_resolved(
+                                vm,
+                                &target,
+                                &path,
+                                retry_bytes,
+                                first_byte_timeout,
+                                stream_idle_timeout,
+                            )
+                            .await?;
+                        if retry_resp.status == StatusCode::NOT_FOUND
+                            && header_upstream_sent_is_zero(&retry_resp.headers)
+                        {
+                            let retry_err_bytes = retry_resp
+                                .body
+                                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
+                                .await
+                                .unwrap_or_default();
+                            if !body_is_shared_account_unregistered(&retry_err_bytes) {
+                                return Ok(CodexUpstreamResponse {
+                                    status: retry_resp.status,
+                                    headers: retry_resp.headers,
+                                    body: CodexBodyStream::Buffered(Some(retry_err_bytes)),
+                                });
+                            }
+                        } else {
+                            return Ok(retry_resp);
+                        }
+                    }
+                }
+                return Err(GatewayError::from(UpstreamStreamError::new(
+                    UpstreamTransportKind::Connect,
+                    format!(
+                        "shared codex kernel account '{acct_clean}' not registered yet (pre-send)"
+                    ),
+                )));
             }
             return Ok(CodexUpstreamResponse {
                 status: resp.status,
@@ -1648,6 +1830,205 @@ mod tests {
             std::str::from_utf8(&body_unsafe)
                 .unwrap()
                 .contains("account_generation_mismatch")
+        );
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[tokio::test]
+    async fn shared_codex_unregistered_account_pre_send_404_recovers_or_triggers_transport_failover()
+     {
+        use http::Response;
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let project_root =
+            std::env::temp_dir().join(format!("kin-codex-unreg-{}", uuid::Uuid::new_v4().simple()));
+        let run_dir = project_root.join("vms").join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let sock_path = run_dir.join("codex-shared-kernel.sock");
+        std::fs::write(
+            run_dir.join("codex-shared-kernel.json"),
+            r#"{"internal_token":"tok-shared-unreg"}"#,
+        )
+        .unwrap();
+
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let stage = Arc::new(AtomicUsize::new(0));
+        let stage_srv = Arc::clone(&stage);
+
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let st = Arc::clone(&stage_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let st = Arc::clone(&st);
+                        async move {
+                            if req.method() == Method::GET
+                                && req.uri().path() == "/internal/v1/accounts"
+                            {
+                                let cur = st.load(Ordering::SeqCst);
+                                // Stage 1: vm-transient has finished reconciling; vm-missing is still absent.
+                                let body = if cur >= 1 {
+                                    r#"{"accounts":[{"ref":"vm-transient","env_generation":3}]}"#
+                                } else {
+                                    r#"{"accounts":[]}"#
+                                };
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from_static(body.as_bytes())))
+                                        .unwrap(),
+                                );
+                            }
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
+                            let val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                            let acct = val["account"]["ref"].as_str().unwrap_or("");
+                            let env_gen = val["account"]["env_generation"].as_u64().unwrap_or(0);
+                            if acct == "vm-transient" {
+                                let cur = st.fetch_add(1, Ordering::SeqCst);
+                                if cur == 0 {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .header("x-kin-upstream-sent", "0")
+                                        .body(Full::new(Bytes::from_static(
+                                            br#"{"ok":false,"error":{"type":"not_found_error","code":"account_not_found","message":"account not registered"}}"#,
+                                        )))
+                                        .unwrap());
+                                }
+                                assert_eq!(env_gen, 3);
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"ok-after-reconcile")))
+                                    .unwrap());
+                            }
+                            if acct == "vm-missing" {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .header("x-kin-upstream-sent", "0")
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"ok":false,"error":{"type":"not_found_error","code":"account_not_found","message":"account not registered"}}"#,
+                                    )))
+                                    .unwrap());
+                            }
+                            // Upstream-sent=1 404 (e.g. OpenAI model_not_found) -> must pass through verbatim!
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header("x-kin-upstream-sent", "1")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"error":{"code":"model_not_found","message":"upstream 404"}}"#,
+                                )))
+                                .unwrap())
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        struct SimpleFleet;
+        impl FleetSnapshotStore for SimpleFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+                std::fs::read_to_string(path)
+                    .map(Arc::from)
+                    .map_err(|e| StoreError::NotFound(e.to_string()))
+            }
+        }
+
+        let client = CodexUdsClient::new(
+            project_root.clone(),
+            Arc::new(SimpleFleet),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let mut env = sample_codex_envelope();
+        env.account = None;
+
+        // 1) Transient startup reconcile race recovers transparently on single re-probe.
+        let vm_transient = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-transient"),
+            node_key: CompactString::const_new("codex_vm:vm-transient"),
+            ..Default::default()
+        };
+        let mut resp_ok = client
+            .dispatch_responses(
+                &vm_transient,
+                &env,
+                false,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("transient unregistered account should recover after reconcile");
+        assert_eq!(resp_ok.status, StatusCode::OK);
+        assert_eq!(
+            resp_ok.body.collect_bounded(1024).await.unwrap(),
+            Bytes::from_static(b"ok-after-reconcile")
+        );
+
+        // 2) Persistently unregistered account surfaces UpstreamTransportKind::Connect for slot failover.
+        let vm_missing = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-missing"),
+            node_key: CompactString::const_new("codex_vm:vm-missing"),
+            ..Default::default()
+        };
+        let err = client
+            .dispatch_responses(
+                &vm_missing,
+                &env,
+                false,
+                Duration::from_millis(200),
+                Duration::from_secs(1),
+            )
+            .await
+            .err()
+            .expect("unregistered account must surface pre-send transport error for failover");
+        assert!(
+            matches!(
+                err,
+                GatewayError::Upstream(ref msg) if msg.contains("not registered yet")
+            ),
+            "expected GatewayError::Upstream(not registered yet), got: {err:?}"
+        );
+
+        // 3) Upstream 404 (`x-kin-upstream-sent: 1`) is preserved verbatim without retry or transport conversion.
+        let vm_upstream_404 = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-upstream-404"),
+            node_key: CompactString::const_new("codex_vm:vm-upstream-404"),
+            ..Default::default()
+        };
+        let mut resp_404 = client
+            .dispatch_responses(
+                &vm_upstream_404,
+                &env,
+                false,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("upstream 404 must pass through");
+        assert_eq!(resp_404.status, StatusCode::NOT_FOUND);
+        let body_404 = resp_404.body.collect_bounded(1024).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body_404)
+                .unwrap()
+                .contains("model_not_found")
         );
 
         srv_task.abort();

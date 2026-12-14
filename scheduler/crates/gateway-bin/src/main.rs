@@ -6,7 +6,7 @@ use gateway_bin::{
     SpecReloadCoordinator, WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
-use scheduler_core::{EngineOptions, SchedulerEngine};
+use scheduler_core::SchedulerEngine;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -40,7 +40,7 @@ async fn run_gateway(
     cfg: GatewayConfig,
     route_ownership: Arc<RouteOwnership>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let engine = Arc::new(SchedulerEngine::new(cfg.engine_options()));
     if cfg.standby_start {
         engine.set_role(scheduler_proto::Role::Standby);
     }
@@ -124,7 +124,7 @@ async fn run_gateway(
         Some(stats_collector.clone()),
         Some(spec_reload.clone()),
         Some(Arc::clone(&restoring_flag)),
-        5_000,
+        cfg.scheduler_reap_interval_ms,
     )
     .await
     .map_err(std::io::Error::other)?;
@@ -184,6 +184,10 @@ async fn run_gateway(
         listen = %addr,
         node_port = cfg.node_port,
         dataplane_mode = cfg.dataplane_mode.as_str(),
+        topology_owner = cfg.topology_owner.as_str(),
+        lease_ttl_ms = cfg.scheduler_lease_ttl_ms,
+        config_barrier_timeout_ms = cfg.scheduler_config_barrier_timeout_ms,
+        reap_interval_ms = cfg.scheduler_reap_interval_ms,
         role = ?initial_role,
         worker_threads = cfg.worker_threads,
         db_driver = ?cfg.db_driver,
@@ -243,13 +247,23 @@ async fn run_gateway(
                         .await;
                 }
                 _ = sigusr2.recv() => {
-                    handover
+                    if handover.role() == GatewayRole::Standby {
+                        if let Some(w) = wired.as_ref() {
+                            w.sync_topology_now("sigusr2_pre_hydrate").await;
+                        }
+                    }
+                    let promoted = handover
                         .handle_sigusr2_with_persistence(
                             node_supervisor.as_ref(),
                             Some(&engine),
                             scheduler_store.as_ref(),
                         )
                         .await;
+                    if promoted {
+                        if let Some(w) = wired.as_ref() {
+                            w.notify_topology_resync();
+                        }
+                    }
                 }
                 _ = sighup.recv() => {
                     handover.handle_sighup(node_supervisor.as_ref()).await;

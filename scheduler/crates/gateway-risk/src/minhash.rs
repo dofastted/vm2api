@@ -114,6 +114,73 @@ pub fn clean_refusal_ask(text: &str) -> String {
     stripped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Extract a complete, bounded user document from an already parsed conversation.
+/// A clipped document could look exactly like a different, shorter request.
+pub fn refusal_user_text(body: &serde_json::Value) -> Option<String> {
+    const MAX_BYTES: usize = 8 * 1024;
+    let mut text = String::new();
+    let mut append = |value: &str| {
+        if value.trim().is_empty() {
+            return Some(());
+        }
+        if text.len() + usize::from(!text.is_empty()) + value.len() > MAX_BYTES {
+            return None;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(value);
+        Some(())
+    };
+
+    let gemini = body
+        .get("contents")
+        .or_else(|| body.get("request")?.get("contents"));
+    let (turns, content_key, allow_roleless) = if let Some(messages) = body.get("messages") {
+        (messages, "content", false)
+    } else if let Some(input) = body.get("input") {
+        (input, "content", true)
+    } else if let Some(contents) = gemini {
+        (contents, "parts", true)
+    } else {
+        (body.get("prompt")?, "content", true)
+    };
+    if let Some(value) = turns.as_str().filter(|_| allow_roleless) {
+        append(value)?;
+    } else if let Some(items) = turns.as_array() {
+        for item in items {
+            match item.get("role").and_then(serde_json::Value::as_str) {
+                Some("user") => {}
+                None if allow_roleless => {}
+                _ => continue,
+            }
+            let content = item.get(content_key).unwrap_or(item);
+            for part in content
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(content))
+            {
+                if !matches!(
+                    part.get("type").and_then(serde_json::Value::as_str),
+                    None | Some("text" | "input_text")
+                ) || part.get("functionResponse").is_some()
+                    || part.get("function_response").is_some()
+                    || part.get("thought").and_then(serde_json::Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
+                if let Some(value) = part
+                    .as_str()
+                    .or_else(|| part.get("text").and_then(serde_json::Value::as_str))
+                {
+                    append(value)?;
+                }
+            }
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
 /// Exact SHA-256 prompt fingerprint matching `refusalFingerprint` for simple text + model payloads.
 pub fn prompt_fingerprint(model: &str, prompt_text: &str) -> String {
     let payload = serde_json::json!({

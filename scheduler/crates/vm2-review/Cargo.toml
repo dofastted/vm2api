@@ -1,0 +1,25 @@
+[package]
+name = "vm2-review"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-computation port of the vm2 request review: policy documents, JEV text preparation, hard regex rules, distill detection, refusal fingerprints, and sensitive-data scanners."
+
+[lints]
+workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+bytes.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+vm2-jscompat.workspace = true

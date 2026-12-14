@@ -457,6 +457,14 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 
 - **`POST /api/panel/anthropic/brand-sanitizer/preview`**（仅 `admin` / master，只读 Dry-Run，不修改已保存配置、不触发调度重载）：请求体 `{ channel?: "managed_third_party" | "official_cc_passthrough" | "anthropic_direct", system?, user_message?, tool_description?, tool_name?, config? }`（省略 `config` 时使用当前已保存配置）；响应 `{ read_only: true, channel, exempt, effective_config, before, after, changed, system_changed, user_message_changed, tool_description_changed, rules_applied, scopes_touched, custom_matches, invariants }`。当 `channel` 为 `"official_cc_passthrough"` 或 `"anthropic_direct"` 时返回 `exempt: true`、`changed: false`、`after === before`、`rules_applied: []`、`scopes_touched: []`、`custom_matches: []`。
 
+### Gemini 旁路请求（`GET/PUT /api/panel/routing`）
+
+`gemini.attach_native_side_requests` 为布尔值，默认 `true`，非布尔值返回 400 `invalid_gemini_routing`。开启时执行完整的 Google / Antigravity 会话激活流程，开放 `search_web`、`generate_image`、原生标题和 Clearcut 遥测，宿主本地工具仍禁用。本地拦截暂停，但保留拦截开关和路径列表。
+
+关闭后重新抑制原生标题和遥测，按请求控制工具。若 `gemini.intercept_side_requests` 为 `true`（默认），命中 `gemini.side_request_block_list`（默认 `["/v1internal:writeTrajectoryAcls"]`）的旁路请求由本地直接返回 200 OK。
+
+宿主按内核能力独立下发配置：`native_side_requests_v1` 控制原生开关，`side_request_intercept_v1` 控制拦截开关及列表。启动和 `PUT /internal/v1/policy` 热更新均省略不支持的字段，旧内核保留原有行为。
+
 ### Gemini WAF 429 前置净化（`gemini.waf_sanitizer`）
 
 系统提示词页「Google」栏通过 `GET/PUT /api/panel/routing` 读写 `gemini.waf_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `gemini_waf_catalog`（SSOT 源自 `src/lib/gemini/waf-prompt-sanitizer.mjs`，不写入 `routing.json`、不在 `gemini` 对象内回传）：

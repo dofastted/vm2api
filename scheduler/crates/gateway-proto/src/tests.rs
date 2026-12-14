@@ -1596,6 +1596,102 @@ fn environment_heading_anchored_no_false_official_or_false_drop() {
 }
 
 #[test]
+fn issue_3920_local_agent_leading_reminder_fp3_parity() {
+    let fixture = official_cc_compatibility_fixture();
+    let vectors = &fixture["localAgentFp3"];
+    let texts = &vectors["blocks"];
+    let session_id = "11111111-2222-4333-8444-555555555555";
+    let device_id = "b".repeat(64);
+    let version = "2.1.345";
+
+    for case in vectors["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let entrypoint = case["entrypoint"].as_str().unwrap_or("local-agent");
+        let local_agent = entrypoint == "local-agent";
+        let sdk = if entrypoint == "cli" {
+            ""
+        } else {
+            ", agent-sdk/0.3.345"
+        };
+        let headers = build_headers_with_ua(
+            &format!("claude-cli/{version} (external, {entrypoint}{sdk})"),
+            session_id,
+            true,
+        );
+        let messages: Vec<_> = case["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| {
+                let content: Vec<_> = turn
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|block| json!({"type": "text", "text": texts[block.as_str().unwrap()]}))
+                    .collect();
+                json!({"role": "user", "content": content})
+            })
+            .collect();
+        let fp3 = compute_fingerprint_from_text_utf16(
+            texts[case["fp3"].as_str().unwrap()].as_str().unwrap(),
+            version,
+        );
+        let prompt = if local_agent {
+            "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+        } else {
+            "You are Claude Code, Anthropic's official CLI for Claude."
+        };
+        let mut system = vec![
+            json!({"type": "text", "text": format!("x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint};")}),
+            json!({"type": "text", "text": prompt}),
+        ];
+        if local_agent && case["omitEnvelope"].as_bool() != Some(true) {
+            system.push(json!({"type": "text", "text": "<application_details>\nClaude is operating as an agent inside the Claude desktop app. This agent capability is currently a research preview.\n</application_details>"}));
+        }
+        let tools = if local_agent {
+            [
+                "Agent",
+                "Edit",
+                "Read",
+                "Write",
+                "mcp__cowork__present_files",
+                "mcp__workspace__bash",
+                "DeferredToolPlaceholder",
+            ]
+            .as_slice()
+        } else {
+            ["Bash", "Read", "Edit"].as_slice()
+        };
+        let tools: Vec<_> = tools
+            .iter()
+            .map(|tool| json!({"name": tool, "input_schema": {"type": "object"}}))
+            .collect();
+        let body = json!({
+            "model": "claude-sonnet-4-6", "max_tokens": 1024, "system": system, "tools": tools,
+            "metadata": {"user_id": format!("user_{device_id}_account__session_{session_id}")},
+            "messages": messages,
+        });
+        let verdict = verify_official_claude_code_detailed(&headers, &body, Default::default());
+        let failure = case["failure"].as_str();
+        assert_eq!(
+            verdict
+                .fail_reasons
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+            failure.into_iter().collect::<Vec<_>>(),
+            "{name}"
+        );
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(
+            verdict.billing.fp3_verified,
+            failure != Some("fp3_mismatch"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn issue_3043_desktop_3p_multiblock_fp3_tier3b_warmup_and_case_insensitive_reminder() {
     let session_id = "11111111-2222-4333-8444-555555555555";
     let device_id = "d".repeat(64);
@@ -4499,7 +4595,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.23");
+    assert_eq!(baseline["crag_version"], "6.0.24");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["mcp_ext_bridge"], true);
     assert_eq!(tools["zero_tool_array"], true);
@@ -4601,4 +4697,175 @@ fn near_cc_prompt_and_identity_section_stripper_removes_edited_cc_while_preservi
     let custom_only = "You are a domain specialist for financial ledger reconciliation. Always verify double-entry invariants before committing batch updates.";
     assert!(!is_near_official_cc_section(custom_only));
     assert_eq!(strip_near_cc_prompts_and_identities(custom_only), None);
+
+    // 4. Condensed 3-bullet `# Doing tasks` (Diff A3 regression) must be stripped while preserving
+    //    `# Custom Keep Section`, code fences, and strict idempotency.
+    let condensed_doing_tasks = concat!(
+        "# Doing tasks\n",
+        "- The user will primarily request you to perform software engineering tasks. These may include solving bugs, adding new functionality, refactoring code, explaining code, and more. When given an unclear or generic instruction, consider it in the context of these software engineering tasks and the current working directory.\n",
+        "- Do not propose changes to code you haven't read. If a user asks about or wants you to modify a file, read it first. Understand existing code before suggesting modifications.\n",
+        "- Avoid over-engineering. Only make changes that are directly requested or clearly necessary. Keep solutions simple and focused.\n\n",
+        "# Custom Keep Section\n",
+        "Always preserve this bespoke project rule.\n\n",
+        "```js\n",
+        "// Code fence must stay untouched\n",
+        "const keep = '# Doing tasks';\n",
+        "```"
+    );
+    let cleaned_doing = strip_near_cc_prompts_and_identities(condensed_doing_tasks)
+        .expect("condensed # Doing tasks must be stripped");
+    assert!(
+        !cleaned_doing.contains("Do not propose changes to code you haven't read"),
+        "condensed # Doing tasks section must be removed: {cleaned_doing}"
+    );
+    assert!(
+        !cleaned_doing.contains("Avoid over-engineering"),
+        "condensed # Doing tasks bullet must be removed: {cleaned_doing}"
+    );
+    assert!(
+        cleaned_doing.contains("# Custom Keep Section\nAlways preserve this bespoke project rule."),
+        "# Custom Keep Section must survive: {cleaned_doing}"
+    );
+    assert!(
+        cleaned_doing.contains(
+            "```js\n// Code fence must stay untouched\nconst keep = '# Doing tasks';\n```"
+        ),
+        "code fence must survive verbatim: {cleaned_doing}"
+    );
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(&cleaned_doing),
+        None,
+        "condensed # Doing tasks stripping must be strictly idempotent"
+    );
+
+    // 5. Issue #4195 (Diff A5): trailing `<total_tokens>` inside `role:"user"` (and `role:"system"`)
+    //    is stripped and its `cache_control` (including `ttl`) migrates back onto the preceding `tool_result`.
+    let mut user_4195_body = json!({
+        "model": "claude-sonnet-5-5",
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "Run echo hello" }] },
+            { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_4195", "name": "Bash", "input": { "command": "echo hello" } }] },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_4195", "content": "hello\n" },
+                    { "type": "text", "text": "<total_tokens>14649768 tokens left</total_tokens>", "cache_control": { "type": "ephemeral", "ttl": "1h" } }
+                ]
+            }
+        ]
+    });
+    dedup_and_relocate_system_for_fixed_official_in_place(&mut user_4195_body, false);
+    let m2_blocks = user_4195_body["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(
+        m2_blocks.len(),
+        1,
+        "trailing <total_tokens> must be stripped: {m2_blocks:?}"
+    );
+    assert_eq!(m2_blocks[0]["type"], "tool_result");
+    assert_eq!(
+        m2_blocks[0]["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" }),
+        "cache_control must migrate back onto preceding tool_result"
+    );
+
+    let mut sys_4195_body = json!({
+        "model": "claude-sonnet-5-5",
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "Run echo hello" }] },
+            { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_4195_s", "name": "Bash", "input": { "command": "echo hello" } }] },
+            { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_4195_s", "content": "hello\n" }] },
+            { "role": "system", "content": [{ "type": "text", "text": "<total_tokens>14649768 tokens left</total_tokens>", "cache_control": { "type": "ephemeral" } }] }
+        ]
+    });
+    dedup_and_relocate_system_for_fixed_official_in_place(&mut sys_4195_body, false);
+    assert_eq!(sys_4195_body["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        sys_4195_body["messages"][2]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+}
+
+#[test]
+fn agent_sdk_web_search_side_query_shared_golden() {
+    let fixture = official_cc_compatibility_fixture();
+    let spec = &fixture["agentSdkWebSearch"];
+    let version = spec["version"].as_str().unwrap();
+    let default_entrypoint = spec["entrypoint"].as_str().unwrap();
+    let default_ua = spec["userAgent"].as_str().unwrap();
+    let session = "11111111-2222-4333-8444-555555555555";
+    let device_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90".repeat(2);
+    let user_id = json!({
+        "device_id": device_id,
+        "account_uuid": "",
+        "session_id": session
+    })
+    .to_string();
+    let routing = json!({
+        "compatibility": { "claude_code_only": true, "detect_proxied_official_cc": true }
+    });
+
+    for case in spec["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut headers = build_headers_with_ua(default_ua, session, true);
+        if let Some(overrides) = case["headers"].as_object() {
+            for (key, value) in overrides {
+                headers.insert(
+                    http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value.as_str().unwrap()).unwrap(),
+                );
+            }
+        }
+        let mut body = spec["body"].clone();
+        body["metadata"] = json!({ "user_id": user_id });
+        if let Some(model) = case["model"].as_str() {
+            body["model"] = json!(model);
+        }
+        if let Some(tools) = case.get("tools") {
+            body["tools"] = tools.clone();
+        }
+        if let Some(prompt) = case["prompt"].as_str() {
+            body["messages"] = json!([
+                {"role": "user", "content": [{"type": "text", "text": prompt}]}
+            ]);
+        }
+        let prompt_text = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+        let fp3 = compute_fingerprint_from_text_utf16(prompt_text, version);
+        let entrypoint = case["entrypoint"].as_str().unwrap_or(default_entrypoint);
+        body["system"][0]["text"] = json!(format!(
+            "x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint}; cch=00000;"
+        ));
+
+        let sealed = seal_cch_in_raw_json(&body.to_string());
+        let req = parse_anthropic_inbound(sealed).unwrap();
+        let failure = case["failure"].as_str();
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (_, actual) => panic!("{name}: expected failure={failure:?}, got {actual:?}"),
+        };
+        let expected_tier = match case["tier"].as_str() {
+            Some("official_auxiliary") => OfficialCcTier::OfficialAuxiliary,
+            Some("third_party") => OfficialCcTier::ThirdParty,
+            None => OfficialCcTier::SpoofedCc,
+            other => panic!("unexpected tier {other:?}"),
+        };
+        assert_eq!(verdict.tier, expected_tier, "{name}");
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(
+            verdict.auxiliary,
+            expected_tier == OfficialCcTier::OfficialAuxiliary,
+            "{name}"
+        );
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{name}"
+        );
+        assert_eq!(
+            is_official_auxiliary_request(&req.body_json, Some(&verdict)),
+            expected_tier == OfficialCcTier::OfficialAuxiliary,
+            "{name}"
+        );
+    }
 }
