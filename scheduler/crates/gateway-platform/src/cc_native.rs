@@ -109,6 +109,7 @@ const BETA_CONTEXT_1M: &str = "context-1m-2025-08-07";
 const BETA_COMPACT_20260904: &str = "compact-2026-09-04";
 const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15";
 const BETA_INLINE_TOOLS: &str = "inline-tools-2026-09-15";
+const BETA_TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 
 const DEFAULT_15_BETAS: &[&str] = &[
     BETA_CLAUDE_CODE,
@@ -604,7 +605,7 @@ impl CcNativeBuilder {
             &draft.params().thinking,
         );
         let has_unsigned_open_loop_assistant =
-            has_assistant_without_signed_thinking_in_open_loop(draft);
+            has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
         let thinking_val = build_cc_thinking_value(
             &model_lower,
             &draft.params().thinking,
@@ -623,6 +624,11 @@ impl CcNativeBuilder {
         let compact_beta = detect_required_compact_beta(draft);
         let wants_structured_outputs = draft.params().response_format.is_some()
             || draft.tools().iter().any(|t| t.strict == Some(true));
+        let top_level_task_budget = draft
+            .passthrough()
+            .extra_fields
+            .get("output_config_task_budget")
+            .filter(|v| !v.is_null());
 
         // 5. Build ordered `anthropic-beta` token list (16 interactive `cli` default / 16 haiku-5 /
         //    11 haiku-4-5 / 15 auto with `thinking-display-updates-2026-08-18`) plus conditional
@@ -640,6 +646,12 @@ impl CcNativeBuilder {
             wants_1m_context,
             &rejected_betas,
         );
+        if top_level_task_budget.is_some()
+            && !rejected_betas.contains(BETA_TASK_BUDGETS)
+            && !active_betas.iter().any(|b| b == BETA_TASK_BUDGETS)
+        {
+            active_betas.push(BETA_TASK_BUDGETS.to_owned());
+        }
         if has_unsigned_open_loop_assistant && thinking_val.is_none() {
             active_betas.retain(|b| {
                 let lower = b.to_ascii_lowercase();
@@ -915,9 +927,13 @@ impl CcNativeBuilder {
             None
         };
 
+        let allow_task_budgets = active_beta_lower.contains(BETA_TASK_BUDGETS);
         let output_config_val = build_top_level_output_config(
             resolved_effort.as_deref(),
             draft.params().response_format.as_ref(),
+            allow_task_budgets
+                .then_some(top_level_task_budget)
+                .flatten(),
             is_count_tokens,
         );
 
@@ -3617,6 +3633,15 @@ fn build_cc_tools_array(
                 obj.insert("strict".to_owned(), Value::Bool(strict));
             }
         }
+        if let Some(Value::Object(raw_spec)) = &tool.raw_server_spec {
+            for field in ["allowed_callers", "input_examples"] {
+                if !rejected_tool_fields.contains(field) {
+                    if let Some(val) = raw_spec.get(field).filter(|v| !v.is_null()) {
+                        obj.insert(field.to_owned(), val.clone());
+                    }
+                }
+            }
+        }
         // Deferred tools must never carry `cache_control`.
         if !tool.defer_loading {
             if let Some(t_ttl) = tool.cache_ttl {
@@ -4332,7 +4357,10 @@ fn resolve_cc_max_tokens(
     chosen.max(1)
 }
 
-fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> bool {
+pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+) -> bool {
     let items = draft.items();
     if items.is_empty() {
         return false;
@@ -4369,7 +4397,8 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
         return false;
     }
 
-    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking.
+    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking
+    // (or a native Anthropic opaque server block such as `compaction`, `server_tool_use`, `mcp_tool_use`).
     let mut pos = open_start;
     while pos < items.len() {
         let role = items[pos].role;
@@ -4378,7 +4407,7 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
             pos += 1;
         }
         if role == FlatRole::Assistant {
-            let first_has_signed_thinking = matches!(
+            let first_ok = matches!(
                 &items[start].block,
                 FlatBlock::Thinking {
                     signature: Some(sig),
@@ -4390,8 +4419,26 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
                     sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
                     ..
                 }
+            ) || matches!(
+                &items[start].block,
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload,
+                    }),
+                    ..
+                } if match payload.get("type").and_then(Value::as_str) {
+                    Some("compaction") => ctx.sticky_rejected_betas.is_empty()
+                        || detect_required_compact_beta(draft).is_some_and(|beta| {
+                            !ctx.sticky_rejected_betas.iter().any(|rejected| {
+                                rejected.trim().eq_ignore_ascii_case(beta)
+                            })
+                        }),
+                    Some("server_tool_use" | "mcp_tool_use") => true,
+                    _ => false,
+                }
             );
-            if !first_has_signed_thinking {
+            if !first_ok {
                 return true;
             }
         }
@@ -4522,6 +4569,7 @@ fn sanitize_turn_output_config(raw: &Value, allow_effort: bool) -> Option<Value>
 fn build_top_level_output_config(
     effort: Option<&str>,
     response_format: Option<&Value>,
+    task_budget: Option<&Value>,
     is_count_tokens: bool,
 ) -> Option<Value> {
     if is_count_tokens {
@@ -4535,6 +4583,9 @@ fn build_top_level_output_config(
         if let Some(schema_fmt) = convert_response_format_to_anthropic(fmt) {
             out.insert("format".to_owned(), schema_fmt);
         }
+    }
+    if let Some(tb) = task_budget {
+        out.insert("task_budget".to_owned(), tb.clone());
     }
     (!out.is_empty()).then_some(Value::Object(out))
 }
@@ -4557,7 +4608,7 @@ fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value> {
     None
 }
 
-fn ensure_additional_properties_false(node: &mut Value, depth: usize) {
+pub(crate) fn ensure_additional_properties_false(node: &mut Value, depth: usize) {
     if depth > 12 {
         return;
     }
@@ -11216,5 +11267,114 @@ mod tests {
             json!({ "type": "ephemeral", "ttl": "5m" }),
             "cache_control (including ttl) must migrate back onto preceding tool_result"
         );
+    }
+
+    #[test]
+    fn cc_native_preserves_custom_tool_metadata_task_budget_and_compaction_open_loop_thinking() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.params.thinking = ThinkingMode::Adaptive { display: None };
+        req.passthrough.extra_fields.insert(
+            "output_config_task_budget".to_owned(),
+            json!({ "total": 50000 }),
+        );
+        req.tools.push(FlatToolDef {
+            name: "run_sql".to_owned(),
+            description: Some("Query SQL".to_owned()),
+            input_schema: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+            server_tool_type: None,
+            raw_server_spec: Some(json!({
+                "name": "run_sql",
+                "allowed_callers": ["code_execution_20250825"],
+                "input_examples": [{ "q": "SELECT 1" }]
+            })),
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+        });
+        req.items = vec![
+            FlatItem::user_text(0, "continue after compaction"),
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::Thinking {
+                    text: None,
+                    signature: None,
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload: json!({ "type": "compaction", "content": "summary" }),
+                    }),
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "toolu_1".to_owned(),
+                    name: "run_sql".to_owned(),
+                    args_json: "{\"q\":\"SELECT 1\"}".to_owned(),
+                    signature: None,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 2,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id: "toolu_1".to_owned(),
+                    tool_name: Some("run_sql".to_owned()),
+                    output_text: "1".to_owned(),
+                    attachments: Vec::new(),
+                    loaded_tools: Vec::new(),
+                    is_error: false,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+        ];
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-1");
+        let out = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &CcNativeBuildOptions::default())
+            .unwrap();
+
+        assert!(
+            out.payload.thinking.is_some(),
+            "leading compaction opaque block in open loop must not disable thinking"
+        );
+        let tools = out.payload.tools.as_ref().unwrap();
+        assert_eq!(
+            tools[0]["allowed_callers"],
+            json!(["code_execution_20250825"])
+        );
+        assert_eq!(tools[0]["input_examples"], json!([{ "q": "SELECT 1" }]));
+        assert_eq!(
+            out.payload.output_config.as_ref().unwrap()["task_budget"],
+            json!({ "total": 50000 })
+        );
+        let beta_hdr = out
+            .headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(beta_hdr.contains(BETA_TASK_BUDGETS));
     }
 }

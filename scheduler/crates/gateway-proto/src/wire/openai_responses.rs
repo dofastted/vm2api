@@ -3005,6 +3005,13 @@ fn responses_terminal_status(reason: &FlatStopReason) -> (&'static str, Option<&
         FlatStopReason::ContentFilter | FlatStopReason::Refusal => {
             ("incomplete", Some("content_filter"))
         }
+        FlatStopReason::PauseTurn => ("incomplete", Some("pause_turn")),
+        FlatStopReason::Other(s) if s.eq_ignore_ascii_case("model_context_window_exceeded") => {
+            ("incomplete", Some("max_output_tokens"))
+        }
+        FlatStopReason::Other(s) if s.eq_ignore_ascii_case("compaction") => {
+            ("incomplete", Some("compaction"))
+        }
         _ => ("completed", None),
     }
 }
@@ -4524,5 +4531,29 @@ mod tests {
                 "unexpected compact detection for: {normal}"
             );
         }
+    }
+
+    #[test]
+    fn responses_terminal_status_preserves_incomplete_for_pause_compaction_and_context_window() {
+        assert_eq!(
+            responses_terminal_status(&FlatStopReason::PauseTurn),
+            ("incomplete", Some("pause_turn"))
+        );
+        assert_eq!(
+            responses_terminal_status(&FlatStopReason::Other(CompactString::const_new(
+                "model_context_window_exceeded"
+            ))),
+            ("incomplete", Some("max_output_tokens"))
+        );
+        assert_eq!(
+            responses_terminal_status(&FlatStopReason::Other(CompactString::const_new(
+                "compaction"
+            ))),
+            ("incomplete", Some("compaction"))
+        );
+        assert_eq!(
+            responses_terminal_status(&FlatStopReason::EndTurn),
+            ("completed", None)
+        );
     }
 }

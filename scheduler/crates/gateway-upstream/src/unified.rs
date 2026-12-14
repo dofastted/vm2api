@@ -12484,7 +12484,12 @@ impl FailoverRunner {
                                     &mut full_items,
                                     &collected.blocks,
                                 );
-                                prev_store.record(collected.message_id, base_dirs, full_items);
+                                prev_store.record_with_session(
+                                    collected.message_id,
+                                    base_dirs,
+                                    full_items,
+                                    scheduler_session_clone.as_deref().map(CompactString::from),
+                                );
                             }
                         }
 

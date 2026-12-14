@@ -2208,7 +2208,7 @@ impl AnthropicPreSanitizer {
             } => {
                 signature.as_ref().is_some_and(|s| !is_sig_compatible(s))
                     || sealed.as_ref().is_some_and(|b| !is_sealed_compatible(b))
-                    || (!is_api_direct && signature.is_none() && sealed.is_none())
+                    || (signature.is_none() && sealed.is_none())
             }
             FlatBlock::Text {
                 signature: Some(s), ..
