@@ -2863,17 +2863,7 @@ export class SchedulerRuntime {
   }
 
   #geminiTurnBinding(env) {
-    if (env.auth_method === 'api_key') return { api_key: true }
-    if (!env.proxy_id) return { resources: [] }
-    const digest = (value) => crypto.createHash('sha256').update(value).digest('hex')
-    const resources = [digest(`proxy:${env.proxy_id}`)]
-    const egress = env.computer_profile?.egress
-    const ip = this.#resolveGeminiScheduler()?.boundProxyIp?.(env) || egress?.request_ip_address || egress?.bound_ip
-    if (ip) resources.push(digest(`ip:${ip}`))
-    else if (env.turn_egress_digest) resources.push(env.turn_egress_digest)
-    const principal = typeof env.email === 'string' ? env.email.trim().toLowerCase() : ''
-    if (principal) resources.push(digest(`principal:${digest(principal)}`))
-    return { resources }
+    return env.auth_method === 'api_key' ? { api_key: true, resources: [] } : { resources: [] }
   }
 
   #collectGeminiMembersById(envs = null) {
@@ -3396,10 +3386,7 @@ export class SchedulerRuntime {
       geminiTurnBindings[node_key] = this.#geminiTurnBinding(env)
       const pref = geminiPrefs?.[node_id] || null
       const owner = normalizeOwnerId(env?.owner_user_id ?? geminiOwnerMap?.get?.(node_id)) || PLATFORM_OWNER_SENTINEL
-      const maxConc =
-        env?.auth_method === 'api_key'
-          ? clampInt(env?.max_concurrency ?? pref?.max_concurrency, 1, 256, defaultGeminiConc)
-          : 1
+      const maxConc = clampInt(env?.max_concurrency ?? pref?.max_concurrency, 1, 256, defaultGeminiConc)
       const maxSessions = clampInt(env?.max_sessions ?? pref?.max_sessions, 1, 256, defaultGeminiSessions)
       const schedInfo = resolveGeminiNodeScheduleLevel({ env, pref, now: nowMs, resetPriority })
       if (schedInfo.mode === 'auto') {

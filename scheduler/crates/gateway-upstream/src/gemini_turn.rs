@@ -231,10 +231,6 @@ impl TurnPool {
                 let _ = session_done_tx.send(());
                 return;
             }
-            if let Some(ref sk) = session_key {
-                lease.release(std::slice::from_ref(sk), ttl, true).await;
-            }
-            let _ = session_done_tx.send(());
             let confirmed = match cancel {
                 Some(cancel) => matches!(timeout(CANCEL_LIMIT, cancel).await, Ok(true)),
                 None => true,
@@ -242,7 +238,8 @@ impl TurnPool {
             if !confirmed {
                 tracing::warn!("Gemini cancellation unconfirmed; waiting for turn expiry");
             }
-            lease.release(&account_keys, ttl, confirmed).await;
+            let _ = session_done_tx.send(());
+            lease.release(&all_keys, ttl, confirmed).await;
         });
         Ok(TurnGuard {
             target,
@@ -505,7 +502,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abort_for_failover_releases_session_while_quarantining_account_keys() {
+    async fn abort_for_failover_retains_session_and_account_keys_until_ttl_when_cancel_is_unconfirmed()
+     {
         let pool = TurnPool::default();
         let account_a = keys(&["env:slot-a", "proxy:p-a"]);
         let account_b = keys(&["env:slot-b", "proxy:p-b"]);
@@ -524,19 +522,17 @@ mod tests {
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
         ));
 
-        // Abort account A for failover: session is released immediately so account B can serve,
-        // while account A stays quarantined until TTL expires because cancellation was unconfirmed.
+        // An unconfirmed cancellation retains both the session and account lease until expiry.
         let aborted_at = Instant::now();
         guard_a.abort_for_failover().await;
         assert!(matches!(
             pool.claim_scoped(account_a.clone(), None).await,
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
         ));
-        let guard_b = pool
-            .claim_scoped(account_b.clone(), Some(session.clone()))
-            .await
-            .expect("failover to distinct account B must claim the released session immediately");
-        guard_b.complete().await;
+        assert!(matches!(
+            pool.claim_scoped(account_b.clone(), Some(session.clone())).await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
 
         // Account A remains quarantined until TTL elapses, then recovers.
         assert!(aborted_at.elapsed() < ttl);
@@ -550,5 +546,24 @@ mod tests {
             .unwrap()
             .complete()
             .await;
+    }
+
+    #[tokio::test]
+    async fn session_only_claims_serialize_the_same_session_but_allow_other_sessions() {
+        let pool = TurnPool::default();
+        let first = pool
+            .claim_scoped(Vec::new(), Some(digest("session-a")))
+            .await
+            .unwrap();
+        let other_session = pool
+            .claim_scoped(Vec::new(), Some(digest("session-b")))
+            .await
+            .unwrap();
+        assert!(matches!(
+            pool.claim_scoped(Vec::new(), Some(digest("session-a"))).await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+        other_session.complete().await;
+        first.complete().await;
     }
 }

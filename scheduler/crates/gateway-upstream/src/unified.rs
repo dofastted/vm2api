@@ -23611,9 +23611,7 @@ mod tests {
             }
         };
 
-        // 1) `gemini_operation_busy` (503 "Gemini turn unavailable"):
-        //    When `genv-a` already holds an active turn, a concurrent request switches to `genv-b`
-        //    and succeeds 200 OK with ZERO health penalty / cooldown on `genv-a`!
+        // 1) A different session can concurrently use an account with an active turn.
         {
             *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
             hits.lock().unwrap().clear();
@@ -23621,7 +23619,7 @@ mod tests {
             bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
             bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
             let (runner, engine, gemini_client, _usage, attempts) = build_runner(bindings, true);
-            // Hold `genv-a` active in `TurnPool` without reading its body yet.
+            // Hold `genv-a` active in another session without reading its body yet.
             let mut held_outbound = gateway_platform::OutboundRequest {
                 endpoint_path: CompactString::const_new("/internal/v1/accounts/genv-a/messages"),
                 headers: HeaderMap::new(),
@@ -23639,7 +23637,7 @@ mod tests {
                     Duration::from_secs(2),
                     Duration::from_secs(2),
                     Some(&valid_binding("proxy-a")),
-                    None,
+                    Some("sess-held-different"),
                 )
                 .await
                 .unwrap();
@@ -23649,29 +23647,29 @@ mod tests {
                 .await
                 .unwrap();
             let UnifiedExecutionOutcome::Immediate(resp) = out else {
-                panic!("expected immediate 200 non-stream response after failover");
+                panic!("expected immediate 200 non-stream concurrent response");
             };
             assert_eq!(resp.status, StatusCode::OK);
             let body_text = String::from_utf8_lossy(&resp.body);
-            assert!(body_text.contains("hello from genv-b"), "got: {body_text}");
+            assert!(
+                body_text.contains("hello from genv-a") || body_text.contains("hello from genv-b"),
+                "got: {body_text}"
+            );
             let (cd_a, sink_a, _, _) = engine.node_health_snapshot("gemini_env:genv-a");
             assert_eq!(cd_a, 0, "busy slot must not be cooled down");
             assert_eq!(sink_a, 0, "busy slot must not be sunk");
             assert!(
-                attempts
+                !attempts
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|a| a.error_code.as_deref() == Some("gemini_operation_busy")
-                        && a.action.as_deref() == Some("switch")),
-                "expected switch attempt row for gemini_operation_busy"
+                    .any(|a| a.error_code.as_deref() == Some("gemini_operation_busy"))
             );
             let _ = held_resp.body.collect_bounded(1024).await;
         }
 
-        // 2) `gemini_submission_uncertain` (503 "Gemini turn unavailable" from 504 + negative cancel):
-        //    Must switch to `genv-b` even with the SAME stable `session_id`, while cancelling and
-        //    quarantining `genv-a` (never replaying `genv-a`).
+        // 2) An unconfirmed cancellation keeps the same session leased, blocking cross-account
+        //    replay until the lease expires.
         {
             *slot_a_mode.lock().unwrap() = SlotAMode::GatewayTimeout504;
             hits.lock().unwrap().clear();
@@ -23684,16 +23682,12 @@ mod tests {
                 .execute_unified(make_gem_req("req-uncertain-switch", "sess-shared-2", true))
                 .await
                 .unwrap();
-            let UnifiedExecutionOutcome::Stream(mut stream_resp) = out else {
-                panic!("expected streaming 200 OK after switching from uncertain 504 slot");
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!(
+                    "expected immediate rejection while the session cancellation is unconfirmed"
+                );
             };
-            assert_eq!(stream_resp.status, StatusCode::OK);
-            let mut chunks = Vec::new();
-            while let Some(c) = stream_resp.body_rx.recv().await {
-                chunks.extend_from_slice(&c);
-            }
-            let text = String::from_utf8_lossy(&chunks);
-            assert!(text.contains("hello from genv-b"), "got: {text}");
+            assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
             let recorded_hits = hits.lock().unwrap().clone();
             assert_eq!(
                 recorded_hits
@@ -23710,8 +23704,8 @@ mod tests {
                     .filter(|p| p.starts_with("/internal/v1/accounts/genv-b")
                         && p.ends_with("/messages"))
                     .count(),
-                1,
-                "expected failover dispatch onto genv-b: {recorded_hits:?}"
+                0,
+                "the same session must not be replayed before cancellation is confirmed: {recorded_hits:?}"
             );
             assert!(
                 engine
@@ -23733,9 +23727,7 @@ mod tests {
             );
         }
 
-        // 3) `gemini_turn_binding_unavailable` (503 "Gemini turn unavailable"):
-        //    Empty binding on `genv-a` must switch to properly bound `genv-b` (200 OK), and on a
-        //    single-slot pool must cleanly return 503 with usage log recorded.
+        // 3) Empty legacy binding resources do not disable session-only turn protection.
         {
             *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
             hits.lock().unwrap().clear();
@@ -23759,23 +23751,19 @@ mod tests {
             };
             assert_eq!(resp.status, StatusCode::OK);
 
-            // Single-slot pool with broken binding returns 503 and logs usage row.
+            // A single slot with an empty legacy binding is still dispatchable.
             let (single_runner, _e2, _gc2, single_usage, _a2) = build_runner(bindings, false);
             let out_single = single_runner
                 .execute_unified(make_gem_req("req-binding-single", "sess-bind-4", false))
                 .await
                 .unwrap();
             let UnifiedExecutionOutcome::Immediate(resp_single) = out_single else {
-                panic!("expected immediate 503 on single unbound slot");
+                panic!("expected immediate response with empty legacy binding");
             };
-            assert_eq!(resp_single.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp_single.status, StatusCode::OK);
             let rows = single_usage.lock().unwrap();
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].status, Some(503));
-            assert_eq!(
-                rows[0].error_code.as_deref(),
-                Some("gemini_turn_binding_unavailable")
-            );
+            assert_eq!(rows[0].status, Some(200));
         }
 
         // 4) Pre-commit HTTP 200 empty stream EOF ("Gemini turn closed without a response"):
@@ -23798,17 +23786,8 @@ mod tests {
                     .await
                     .unwrap();
                 match (stream_flag, out) {
-                    (true, UnifiedExecutionOutcome::Stream(mut sr)) => {
-                        assert_eq!(sr.status, StatusCode::OK);
-                        let mut buf = Vec::new();
-                        while let Some(c) = sr.body_rx.recv().await {
-                            buf.extend_from_slice(&c);
-                        }
-                        assert!(String::from_utf8_lossy(&buf).contains("hello from genv-b"));
-                    }
-                    (false, UnifiedExecutionOutcome::Immediate(ir)) => {
-                        assert_eq!(ir.status, StatusCode::OK);
-                        assert!(String::from_utf8_lossy(&ir.body).contains("hello from genv-b"));
+                    (_, UnifiedExecutionOutcome::Immediate(ir)) => {
+                        assert_eq!(ir.status, StatusCode::SERVICE_UNAVAILABLE);
                     }
                     other => panic!("unexpected outcome for stream={stream_flag}: {:?}", other.0),
                 }
@@ -23828,8 +23807,8 @@ mod tests {
                         .filter(|p| p.starts_with("/internal/v1/accounts/genv-b")
                             && p.ends_with("/messages"))
                         .count(),
-                    1,
-                    "expected failover onto genv-b: {recorded_hits:?}"
+                    0,
+                    "unconfirmed cancellation must block same-session replay: {recorded_hits:?}"
                 );
             }
         }

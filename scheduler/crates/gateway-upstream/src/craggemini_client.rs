@@ -278,42 +278,13 @@ impl CragGeminiClient {
         let mut turn = if binding.is_some_and(|entry| entry.api_key) {
             None
         } else {
-            let env = extract_target_env_id(vm, &outbound.endpoint_path, &outbound.headers)
+            extract_target_env_id(vm, &outbound.endpoint_path, &outbound.headers)
                 .ok_or_else(|| blocked("gemini_environment_required"))?;
-            let mut keys = vec![digest(&format!("env:{env}"))];
-            if let Some(record) = vm {
-                if record.vm_id != env && !record.vm_id.is_empty() {
-                    keys.push(digest(&format!("env:{}", record.vm_id)));
-                }
-                if let Some(proxy) = record.proxy_id.as_deref().filter(|id| !id.is_empty()) {
-                    keys.push(digest(&format!("proxy:{proxy}")));
-                }
-                if let Some(email) = record.account_id.as_deref().filter(|id| id.contains('@')) {
-                    keys.push(digest(&format!(
-                        "principal:{}",
-                        digest(&email.trim().to_lowercase())
-                    )));
-                }
-            }
-            if let Some(entry) = binding {
-                if entry.resources.is_empty()
-                    || entry.resources.len() > 3
-                    || entry.resources.iter().any(|key| {
-                        key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-                {
-                    return Err(blocked("gemini_turn_binding_unavailable"));
-                }
-                keys.extend(entry.resources.iter().cloned());
-            } else if self.turns.cache.is_some()
-                && vm
-                    .and_then(|record| record.proxy_id.as_deref())
-                    .is_none_or(str::is_empty)
-            {
-                return Err(blocked("gemini_turn_binding_unavailable"));
-            }
-            let session_key = session.map(digest);
-            Some(self.turns.claim_scoped(keys, session_key).await?)
+            Some(
+                self.turns
+                    .claim_scoped(Vec::new(), session.map(digest))
+                    .await?,
+            )
         };
         let request_id = format!("gem_{}", uuid::Uuid::new_v4().simple());
         if let Some(envelope) = outbound
@@ -2115,14 +2086,46 @@ mod tests {
         .with_craggemini_socket(socket);
         let outbound = sample_gemini_outbound("/internal/v1/accounts/slot-a/messages");
         let limit = Duration::from_secs(2);
-        let send = || client.dispatch_gemini(None, &outbound, limit, limit);
-        let mut first = send().await.unwrap();
-        assert!(
-            matches!(send().await, Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy")
-        );
+        let mut first_outbound = outbound.clone();
+        let mut first = client
+            .dispatch_turn(
+                None,
+                &mut first_outbound,
+                limit,
+                limit,
+                None,
+                Some("same-session"),
+            )
+            .await
+            .unwrap();
+        let mut overlapping_outbound = outbound.clone();
+        assert!(matches!(
+            client
+                .dispatch_turn(
+                    None,
+                    &mut overlapping_outbound,
+                    limit,
+                    limit,
+                    None,
+                    Some("same-session"),
+                )
+                .await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
         assert_eq!(hits.lock().len(), 1);
         assert_eq!(first.body.collect_bounded(32).await.unwrap(), "ok");
-        let mut next = send().await.unwrap();
+        let mut next_outbound = outbound.clone();
+        let mut next = client
+            .dispatch_turn(
+                None,
+                &mut next_outbound,
+                limit,
+                limit,
+                None,
+                Some("same-session"),
+            )
+            .await
+            .unwrap();
         assert_eq!(next.body.collect_bounded(32).await.unwrap(), "ok");
         assert_eq!(hits.lock().len(), 2);
         server.abort();
@@ -2146,10 +2149,20 @@ mod tests {
         .with_craggemini_socket(socket);
         let outbound = sample_gemini_outbound("/internal/v1/accounts/slot-c/messages");
         let limit = Duration::from_secs(2);
-        let send = || client.dispatch_gemini(None, &outbound, limit, limit);
-        assert!(
-            matches!(send().await, Err(GatewayError::Blocked { code, .. }) if code == "gemini_submission_uncertain")
-        );
+        let mut outbound = outbound.clone();
+        assert!(matches!(
+            client
+                .dispatch_turn(
+                    None,
+                    &mut outbound,
+                    limit,
+                    limit,
+                    None,
+                    Some("same-session"),
+                )
+                .await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_submission_uncertain"
+        ));
         tokio::time::timeout(limit, async {
             while hits.lock().len() < 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2157,9 +2170,20 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(
-            matches!(send().await, Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy")
-        );
+        let mut retry_outbound = sample_gemini_outbound("/internal/v1/accounts/slot-c/messages");
+        assert!(matches!(
+            client
+                .dispatch_turn(
+                    None,
+                    &mut retry_outbound,
+                    limit,
+                    limit,
+                    None,
+                    Some("same-session"),
+                )
+                .await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
         let requests = hits.lock();
         assert_eq!(requests.len(), 2);
         assert!(requests[0].path.ends_with("/messages"));
@@ -2183,7 +2207,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gemini_distinct_environments_still_exclude_shared_session_or_egress() {
+    async fn gemini_turns_only_exclude_the_same_session() {
         let tmp = TestTempDir::new("cg-session");
         let socket = tmp.path.join("mock.sock");
         let (hits, server) = spawn_mock_craggemini_uds(&socket, StatusCode::OK, b"ok").await;
@@ -2200,20 +2224,18 @@ mod tests {
             api_key: false,
         };
         let left = binding("proxy:left");
-        let right = binding("proxy:right");
+        let right = binding("proxy:left");
         let limit = Duration::from_secs(2);
         let mut active = client
             .dispatch_turn(None, &mut first, limit, limit, Some(&left), Some("cs_a"))
             .await
             .unwrap();
-        for (scope, resource) in [("cs_a", &right), ("cs_b", &left)] {
-            let attempt = client
-                .dispatch_turn(None, &mut other, limit, limit, Some(resource), Some(scope))
-                .await;
-            assert!(
-                matches!(attempt, Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy")
-            );
-        }
+        assert!(matches!(
+            client
+                .dispatch_turn(None, &mut other, limit, limit, Some(&right), Some("cs_a"))
+                .await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
         let mut independent = client
             .dispatch_turn(None, &mut other, limit, limit, Some(&right), Some("cs_b"))
             .await

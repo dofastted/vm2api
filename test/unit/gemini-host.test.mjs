@@ -2218,7 +2218,9 @@ test('Gemini environment concurrency config and strict OAuth proxy calibration d
   assert.equal(startPayloads[0]?.login, true)
 })
 
-test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', { timeout: 5000 }, async () => {
+test('Gemini scheduler permits OAuth account concurrency while serializing one session', {
+  timeout: 5000,
+}, async () => {
   const environments = [
     {
       id: 'gemini-acc1',
@@ -2245,13 +2247,16 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
   }
   const pool = new PoolScheduler()
   const runtime = createMockSchedulerRuntime({ poolScheduler: pool, maxConcurrency: 10 })
+  let routingConfig = null
   const inflightPayloads = []
-  const started = Promise.withResolvers()
+  let startedCount = 0
+  const started = [Promise.withResolvers(), Promise.withResolvers()]
   const release = Promise.withResolvers()
 
   const scheduler = createGeminiScheduler({
     poolScheduler: pool,
     schedulerRuntime: runtime,
+    getRoutingConfig: () => routingConfig,
     resolveProxy: (pid) => proxyMap[pid],
     callHost: async (op, input) => {
       if (op === 'list') return { payload_state: 'installed', environments: [environments[0]] }
@@ -2264,7 +2269,7 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
       assert.equal(payload.proxy_id, 'px-1')
       assert.equal(payload.proxy_sha256, createHash('sha256').update(proxyMap['px-1']).digest('hex'))
       inflightPayloads.push(payload)
-      started.resolve()
+      started[startedCount++].resolve()
       return {
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream' },
@@ -2279,26 +2284,31 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
     },
   })
 
-  const run = (index) =>
+  const run = (index, sessionId) =>
     scheduler.stream({
       model,
       requestId: `req-${index}`,
+      inboundIdentity: { sessionId },
       geminiBody: { model, contents: [{ role: 'user', parts: [{ text: `hi ${index}` }] }] },
     })
-  const first = run(0)
-  await started.promise
+  const first = run(0, 'session-a')
+  await started[0].promise
+  const second = run(1, 'session-b')
+  await started[1].promise
   try {
-    await Promise.all(
-      Array.from({ length: 9 }, (_, index) => assert.rejects(run(index + 1), { code: 'gemini_operation_busy' })),
-    )
-    assert.equal(inflightPayloads.length, 1)
-    assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 1)
+    await assert.rejects(run(2, 'session-a'), { code: 'gemini_operation_busy' })
+    assert.equal(inflightPayloads.length, 2)
+    assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 2)
   } finally {
     release.resolve()
     assert.equal((await first).text, `slot-${inflightPayloads[0].request_id}`)
+    assert.equal((await second).text, `slot-${inflightPayloads[1].request_id}`)
   }
   assert.equal(runtime.inflightCount(), 0)
   assert.equal(pool.inflight.size, 0)
+  routingConfig = { gemini: { waf_sanitizer: { enabled: false } } }
+  await assert.rejects(run(3, 'session-waf'), { code: 'gemini_waf_required', status: 503, failoverable: false })
+  assert.equal(inflightPayloads.length, 2)
 })
 
 test('warmGeminiEnvironments proactively warms authorized licensed OAuth envs and skips ineligible ones', async () => {
