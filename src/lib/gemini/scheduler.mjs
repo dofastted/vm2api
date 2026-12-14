@@ -198,6 +198,34 @@ function isThinkingDisabledInput(rawBody, parsedIr = null, explicitThinkingDisab
   return false
 }
 
+export function shouldUseGeminiWireForImageOutput({
+  target,
+  supportsGeminiWire,
+  inboundProtocol,
+  passthroughInput,
+  resolved,
+  parsedIr,
+}) {
+  if (target !== 'antigravity' || !supportsGeminiWire) return false
+  if (inboundProtocol !== 'openai-responses' && inboundProtocol !== 'openai-chat') return false
+  if (isGeminiDedicatedImageModel(resolved?.upstreamModel) || isGeminiDedicatedImageModel(resolved?.publicId)) {
+    return true
+  }
+  if (
+    Array.isArray(passthroughInput?.tools) &&
+    passthroughInput.tools.some((t) => t && typeof t === 'object' && t.type === 'image_generation')
+  ) {
+    return true
+  }
+  if (
+    Array.isArray(parsedIr?.generationConfig?.responseModalities) &&
+    parsedIr.generationConfig.responseModalities.some((m) => String(m || '').toUpperCase() === 'IMAGE')
+  ) {
+    return true
+  }
+  return false
+}
+
 function hasBodyExplicitThinkingOrEffort(outboundBody, wireProtocol, parsedIr = null) {
   const body = outboundBody && typeof outboundBody === 'object' ? outboundBody : null
   if (!body) return false
@@ -6329,6 +6357,14 @@ export function createGeminiScheduler({
             let outboundBody = null
             let outboundBodyMeta = null
             const passthroughInput = canonicalized?.body || effectiveRawInboundBody
+            const requiresGeminiWireForImageOutput = shouldUseGeminiWireForImageOutput({
+              target,
+              supportsGeminiWire,
+              inboundProtocol,
+              passthroughInput,
+              resolved,
+              parsedIr,
+            })
 
             if (
               target === 'antigravity' &&
@@ -6362,6 +6398,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-responses' &&
               supportsOpenAIResponsesWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
@@ -6391,6 +6428,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-chat' &&
               supportsOpenAIChatWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
