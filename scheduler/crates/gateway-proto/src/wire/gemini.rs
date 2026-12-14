@@ -2268,9 +2268,6 @@ fn parse_gemini_tool_config(tc_val: &Value) -> Option<ToolChoice> {
         },
         "AUTO" | "VALIDATED" => match allowed.len() {
             0 => Some(ToolChoice::Auto),
-            1 => Some(ToolChoice::Tool {
-                name: allowed.into_iter().next().unwrap(),
-            }),
             _ => Some(ToolChoice::Allowed {
                 submode: CompactString::const_new("auto"),
                 tools: allowed,
@@ -4315,5 +4312,53 @@ mod tests {
         assert!(facts_native.tail_text_8kb.contains("NATIVE-WRAPPED"));
         let norm_native = parser.parse_normalized(&native_wrapped, &headers).unwrap();
         assert_eq!(norm_native.items.len(), 1);
+    }
+
+    #[test]
+    fn gemini_wire_parser_keeps_auto_single_allowed_tool_as_optional_allowed() {
+        let parser = GeminiWireParser::new(Some("gemini-4-neon".to_owned()), false);
+        let body = serde_json::to_vec(&json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "tools": [{
+                "functionDeclarations": [
+                    { "name": "lookup", "parameters": { "type": "object", "properties": {} } }
+                ]
+            }],
+            "toolConfig": {
+                "functionCallingConfig": {
+                    "mode": "AUTO",
+                    "allowedFunctionNames": ["lookup"]
+                }
+            }
+        }))
+        .unwrap();
+        let norm = parser.parse_normalized(&body, &HeaderMap::new()).unwrap();
+        assert_eq!(
+            norm.tool_choice,
+            ToolChoice::Allowed {
+                submode: CompactString::const_new("auto"),
+                tools: vec!["lookup".to_owned()],
+            }
+        );
+
+        let body_any = serde_json::to_vec(&json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "toolConfig": {
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": ["lookup"]
+                }
+            }
+        }))
+        .unwrap();
+        let norm_any = parser
+            .parse_normalized(&body_any, &HeaderMap::new())
+            .unwrap();
+        assert_eq!(
+            norm_any.tool_choice,
+            ToolChoice::Tool {
+                name: "lookup".to_owned()
+            }
+        );
     }
 }
