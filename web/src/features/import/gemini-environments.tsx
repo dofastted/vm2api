@@ -754,7 +754,7 @@ function GeminiBasicPrefs({
       if (isApiKeyEnv && concurrency.trim() !== '') {
         const parsed = Number(concurrency.trim())
         if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 64) {
-          throw new Error('并发上限必须为 1 到 64 的整数')
+          throw new Error('同时请求数上限必须为 1 到 64 的整数')
         }
         if (parsed !== environment.max_concurrency) {
           payload.max_concurrency = parsed
@@ -820,7 +820,7 @@ function GeminiBasicPrefs({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              {isApiKeyEnv ? '并发上限（1–64）' : '会话占位上限（OAuth 固定）'}
+              {isApiKeyEnv ? '同时请求数上限（1–64）' : '同时请求数上限（OAuth 固定）'}
             </Label>
             <Input
               id={`gemini-pref-conc-${environment.id}`}
