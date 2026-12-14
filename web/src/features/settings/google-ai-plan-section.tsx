@@ -1303,6 +1303,15 @@ export function GoogleAiPlanConfigSection() {
                 已有 CRAGGemini
                 账号可在各自「账号详情」页直接绑定并切换链路；也可在此创建独立账号专供官方转发接入点。
               </p>
+              <p className='rounded-md border bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground'>
+                调度范围提示：独立 Google AI Plan
+                账号目前仅参与内置虚拟池调度，暂不支持加入自建分组池；与{' '}
+                <code className='font-mono'>strict_pool</code> 密钥配合使用{' '}
+                <code className='font-mono'>/v1/google-ai-plan</code>{' '}
+                时，请为目标分组池内的 CRAGGemini 账号绑定 Google AI Plan
+                授权，或将密钥切回{' '}
+                <code className='font-mono'>legacy_scope</code>。
+              </p>
             </div>
             <div className='flex flex-wrap gap-2'>
               <Input

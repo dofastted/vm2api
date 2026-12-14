@@ -2424,6 +2424,8 @@ async fn handle_unified_http_inner(
     };
 
     let api_key_id = api_key.id.clone();
+    let (pool_binding_mode, _, _) =
+        api_key.resolve_scheduler_pool_scope(&CompactString::const_new("__virtual_gemini__"));
     let client_ip = extract_client_ip(&parts.headers);
     let u_ctx = UnifiedRequestContext {
         request_id: req_id.clone(),
@@ -2522,9 +2524,19 @@ async fn handle_unified_http_inner(
                 let st = sched_err.http_status_code();
                 (st, sched_err.code().as_str(), st == 429 || st >= 500)
             };
+            let message = if !is_model_unsupported && !is_queue_full && is_explicit_gap {
+                crate::google_ai_plan_routes::strict_pool_google_ai_plan_exhausted_hint(
+                    dp,
+                    pool_binding_mode,
+                    &sched_err,
+                )
+                .unwrap_or_else(|| sched_err.to_string())
+            } else {
+                sched_err.to_string()
+            };
             let canonical = CanonicalStreamError {
                 code: CompactString::from(code_str),
-                message: sched_err.to_string(),
+                message,
                 status,
                 retryable,
                 is_context_length_exceeded: false,
