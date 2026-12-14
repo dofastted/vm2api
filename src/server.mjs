@@ -3722,6 +3722,14 @@ server.listen(cfg.port, cfg.host, () => {
               console.log(
                 `[codex-shared] startup reconcile ok: accounts=${res.accounts}/${codexVms.length} state=${res.registryState || 'ready'} (verified)`,
               )
+              const skippedBusy = (res.skipped || []).map((row) => `${row.ref}(${row.reason})`)
+              if (skippedBusy.length > 0) {
+                // Busy draining slots stayed unregistered (or kept their previous
+                // registration); on-demand upsert re-registers them once drained.
+                console.warn(
+                  `[codex-shared] startup reconcile left busy slots unregistered: ${skippedBusy.join(',')} — on-demand upsert re-registers them once they drain`,
+                )
+              }
             } else if (res?.ok) {
               // The registry dropped refs the ack claimed: without this warning
               // the boot log overstates the pool and every dropped slot 404s
