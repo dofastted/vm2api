@@ -322,7 +322,10 @@ pub fn parse_body_retry_and_reset_ms(
 
     let mut retry_ms: Option<u64> = None;
     let mut resets_at_ms: Option<u64> = None;
-    let mut failoverable: Option<bool> = err_obj.get("failoverable").and_then(|v| v.as_bool());
+    let mut failoverable: Option<bool> = err_obj
+        .get("failoverable")
+        .and_then(|v| v.as_bool())
+        .or_else(|| val.get("failoverable").and_then(|v| v.as_bool()));
 
     let mut consider_retry_ms = |ms: u64| {
         if ms > 0 {
