@@ -926,8 +926,16 @@ impl FailoverRunner {
         let account_cap = eff_cfg.effective_account_cap();
         let max_total_attempts = eff_cfg.max_total_attempts.max(1);
 
-        let base_acquire =
-            self.build_acquire_request(&ctx, &req, jev_downgrade_pool_id.clone(), 1, vec![]);
+        let base_acquire = self.build_acquire_request_with_context(
+            &ctx,
+            &req,
+            jev_downgrade_pool_id.clone(),
+            1,
+            vec![],
+            &[],
+            &self.fleet_store.routing().raw,
+            deadline,
+        );
         let keep_home_eligible = eff_cfg.keep_session_home
             && !base_acquire.is_admin_diagnostic
             && !base_acquire.is_ephemeral_probe
@@ -2267,6 +2275,9 @@ impl FailoverRunner {
         exclude_nodes: Vec<NodeKey>,
     ) -> AcquireRequest {
         let routing_snap = self.fleet_store.routing();
+        let eff_cfg = self.config.resolve_with_routing(&routing_snap.raw);
+        let deadline =
+            Instant::now() + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
         self.build_acquire_request_with_context(
             ctx,
             req,
@@ -2275,6 +2286,7 @@ impl FailoverRunner {
             exclude_nodes,
             &[],
             &routing_snap.raw,
+            deadline,
         )
     }
 
@@ -2288,6 +2300,7 @@ impl FailoverRunner {
         mut exclude_nodes: Vec<NodeKey>,
         attempt_model_gated: &[NodeKey],
         routing_raw: &serde_json::Value,
+        deadline: Instant,
     ) -> AcquireRequest {
         let (pool_binding_mode, default_pool_id, allowed_pool_ids) = ctx
             .api_key
@@ -2405,7 +2418,24 @@ impl FailoverRunner {
             is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
             model_group: None,
             bypass_model_group_quota: false,
-            ..Default::default()
+            // This legacy entry hard-excludes every failed node through `exclude_nodes` (a strict
+            // superset of `execute_unified`'s transient set), so no node is left to re-try only
+            // after a recovery wait: the transient set is empty by construction.
+            transient_tried_nodes: Vec::new(),
+            // Same rule as `execute_unified` for the Claude family: trailing tool results are only
+            // extracted for Gemini there, so a turn is a tool continuation only when it carries a
+            // stateful `previous_response_id`.
+            is_tool_continuation: req
+                .body_json
+                .get("previous_response_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()),
+            max_wait_ms: Some(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            ),
         }
     }
 
@@ -3015,6 +3045,7 @@ impl FailoverRunner {
             next_exclude.clone(),
             attempt_model_gated,
             &routing_raw,
+            deadline,
         );
 
         match guard.switch_to(failure, next_acquire).await {
@@ -3051,6 +3082,7 @@ impl FailoverRunner {
                         excluded_nodes.clone(),
                         attempt_model_gated,
                         &routing_raw,
+                        deadline,
                     );
                     if let Ok(reacquired) = self.engine.acquire(reacquire_req).await {
                         let new_guard = LeaseGuard::with_node(

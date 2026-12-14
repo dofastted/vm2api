@@ -249,6 +249,15 @@ export function googleAiPlanStatusQueryOptions() {
   }
 }
 
+/** Node-only installs (kin-gateway disabled) answer `{ supported: false }`. */
+export function isGoogleAiPlanUnsupported(raw: unknown): boolean {
+  return (
+    !!raw &&
+    typeof raw === 'object' &&
+    (raw as { supported?: unknown }).supported === false
+  )
+}
+
 export function normalizeGoogleAiPlanStatus(
   raw: unknown
 ): GoogleAiPlanStatusResponse | null {
@@ -372,17 +381,25 @@ function CopyableEndpoint({ label, value }: { label: string; value: string }) {
  * Per-account Google AI Plan transport selector + OAuth PKCE/DPoP binding + proxy probe + test chat.
  * Works identically for BOTH shared CRAGGemini accounts and standalone Google AI Plan accounts.
  */
-export function GoogleAiPlanAccountCard({
-  envId,
-  standalone = false,
-  title,
-  onDeleteStandalone,
-}: {
+type GoogleAiPlanAccountCardProps = {
   envId: string
   standalone?: boolean
   title?: string
   onDeleteStandalone?: (id: string) => void
-}) {
+}
+
+export function GoogleAiPlanAccountCard(props: GoogleAiPlanAccountCardProps) {
+  const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
+  if (isGoogleAiPlanUnsupported(statusQuery.data)) return null
+  return <GoogleAiPlanAccountCardBody {...props} />
+}
+
+function GoogleAiPlanAccountCardBody({
+  envId,
+  standalone = false,
+  title,
+  onDeleteStandalone,
+}: GoogleAiPlanAccountCardProps) {
   const queryClient = useQueryClient()
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
   const status = normalizeGoogleAiPlanStatus(statusQuery.data)
@@ -897,6 +914,12 @@ export function GoogleAiPlanAccountCard({
  * - Manages standalone Google AI Plan accounts (usable with zero CRAGGemini host dependency)
  */
 export function GoogleAiPlanConfigSection() {
+  const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
+  if (isGoogleAiPlanUnsupported(statusQuery.data)) return null
+  return <GoogleAiPlanConfigSectionBody />
+}
+
+function GoogleAiPlanConfigSectionBody() {
   const queryClient = useQueryClient()
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
   const status = normalizeGoogleAiPlanStatus(statusQuery.data)

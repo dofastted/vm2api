@@ -1356,13 +1356,30 @@ impl CragUdsClient {
         request_id: &str,
         session_id: Option<&str>,
     ) -> Result<StatusCode, GatewayError> {
+        self.cancel_request_with_reason(vm, request_id, session_id, None)
+            .await
+    }
+
+    /// Best-effort cancellation signal (`POST /internal/v1/cancel`) with an optional `reason`
+    /// tag (e.g. `"output_limit"` when `ClientOutputLimiter` intentionally stops an upstream
+    /// stream after satisfying `stop_sequences` or `max_tokens`).
+    pub async fn cancel_request_with_reason(
+        &self,
+        vm: &VmRuntimeRecord,
+        request_id: &str,
+        session_id: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<StatusCode, GatewayError> {
         let socket_path = self.resolve_socket_path(vm);
         let token = self.read_internal_token(vm, &socket_path)?;
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "request_id": request_id,
-            "session_id": session_id,
-        }))
-        .map_err(|e| GatewayError::Upstream(format!("serialize cancel body: {e}")))?;
+        let mut body_obj = serde_json::Map::new();
+        body_obj.insert("request_id".to_owned(), serde_json::json!(request_id));
+        body_obj.insert("session_id".to_owned(), serde_json::json!(session_id));
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            body_obj.insert("reason".to_owned(), serde_json::json!(r));
+        }
+        let payload = serde_json::to_vec(&serde_json::Value::Object(body_obj))
+            .map_err(|e| GatewayError::Upstream(format!("serialize cancel body: {e}")))?;
 
         let mut builder = Request::builder()
             .method(Method::POST)
@@ -1388,7 +1405,12 @@ impl CragUdsClient {
         let http_req = builder
             .body(Full::new(Bytes::from(payload)))
             .map_err(|e| GatewayError::Upstream(format!("build crag cancel request: {e}")))?;
-        let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(http_req))
+        let cancel_timeout = if reason == Some("output_limit") {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(3)
+        };
+        let resp = tokio::time::timeout(cancel_timeout, sender.send_request(http_req))
             .await
             .map_err(|_| {
                 UpstreamStreamError::new(UpstreamTransportKind::Timeout, "crag cancel timeout")

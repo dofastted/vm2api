@@ -1,0 +1,1071 @@
+//! The judge client: jev-intercept.mjs:1357 `classifyJev` with its targets and key rotation
+//! (:1280-1314 `jevKeyId`, `splitKeyLine`, `jevTargets`, `rearmJevKeys`, `keyCursor` /
+//! `shadowKeyCursor`), retirement on 401/429/529 until the keys change (no automatic recovery),
+//! host-level errors (`skipUrl`, key kept), the unavailable verdict, usage records per attempt
+//! (jev-usage.mjs) and the failure watch (jev-failure-alert.mjs).
+//!
+//! Built on [`super::cache`] (single flight + pass/block TTLs, DIFFERENCES D2) and
+//! [`super::health`] (per-key statistics, D3). The retired-key set is Node's: process-wide, shared
+//! by both lanes, written only by the authoritative lane, kept across config changes, and cleared
+//! for the configured targets only by a save that touches `api_keys` / `api_key`
+//! ([`JevClient::configure`] with `api_keys_changed`).
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+use tokio::time::Instant;
+use vm2_jscompat::json::{self, Object, Value};
+use vm2_jscompat::number::number_to_string;
+use vm2_jscompat::regexp::Re;
+use vm2_jscompat::string::{JsString, lossy, trim, utf8, w};
+
+use super::alert::FailureWatch;
+use super::builtins::JevBuiltins;
+use super::cache::{CacheConfig, KeyDigest, LaneCaches, Source, Storage, VerdictCache};
+use super::config::{JevConfig, POLICY_NOUL_BAND, decision_url, questions_for, questions_value};
+use super::health::{ErrorClass, JudgeHealth, JudgeTarget};
+use super::usage::{
+    AttemptUsage, JevUsageSink, UsageRecorder, is_official_typesafe_url, jev_key_fingerprint,
+};
+use super::verdict::{Verdict, hits_of, policy_scores, scores_value};
+use super::verdict_cache_key;
+use crate::document::{
+    ACTIVE_REVIEW_MAX_CHARS, ToolIndex, bounded_active_review, bounded_policy_document,
+    read_policy_document,
+};
+use crate::js::is_true;
+use crate::prepare::{PrepareOptions, PreparedText, prepare_intercept_text};
+use crate::sensitive::population::{ScanSource, population_egress_scan};
+
+// ------------------------------------------------------------------------------------- abort
+
+/// A parent `AbortSignal` (`cfg.policy_signal`): once aborted, the call stops at the next check
+/// and an in-flight request is dropped.
+#[derive(Clone, Default)]
+pub struct AbortSignal(Arc<(AtomicBool, Notify)>);
+
+impl AbortSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn abort(&self) {
+        self.0.0.store(true, Ordering::SeqCst);
+        self.0.1.notify_waiters();
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.0.0.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once aborted.
+    pub async fn aborted(&self) {
+        loop {
+            let wait = self.0.1.notified();
+            if self.is_aborted() {
+                return;
+            }
+            wait.await;
+        }
+    }
+}
+
+impl std::fmt::Debug for AbortSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AbortSignal({})", self.is_aborted())
+    }
+}
+
+// ----------------------------------------------------------------------------------- options
+
+/// `cfg.policy_required_tool_indices`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RequiredTools {
+    /// Absent or falsy.
+    #[default]
+    Absent,
+    List(Vec<ToolIndex>),
+    /// A truthy non-array (never sent by the gate; treated as one invalid index).
+    Other,
+}
+
+/// The `policy_*` fields the gate adds to the config for one call.
+#[derive(Clone, Debug, Default)]
+pub struct PolicyOptions {
+    pub require_tool_evidence: bool,
+    pub observation_only: bool,
+    pub shadow_fragment: bool,
+    pub bounded_review: bool,
+    pub require_complete_document: bool,
+    pub audit_enabled: bool,
+    /// `policy_cache_namespace` (≤ 40 units).
+    pub namespace: JsString,
+    pub required_tool_indices: RequiredTools,
+    /// `policy_full_source_hash` (`None` = undefined).
+    pub full_source_hash: Option<Value>,
+    /// `policy_max_attempts === 1`.
+    pub max_attempts_one: bool,
+    pub observation_cache_only: bool,
+    pub keep_document: bool,
+    /// `policy_request_id` (any value; the usage row keeps it only when label-shaped).
+    pub request_id: Option<Value>,
+    pub signal: Option<AbortSignal>,
+}
+
+impl PolicyOptions {
+    /// Read the options from the call's config object exactly like `classifyJev` (:1363-1379).
+    pub fn from_cfg(cfg: Option<&Value>) -> Self {
+        let get = |k: &str| cfg.and_then(|c| c.get(k));
+        let require_tool_evidence = is_true(get("policy_require_tool_evidence"));
+        let namespace = match get("policy_cache_namespace") {
+            Some(Value::String(s)) => vm2_jscompat::string::slice_head(s, 40).to_vec(),
+            _ => Vec::new(),
+        };
+        let observation_only = match get("policy_observation_only") {
+            None | Some(Value::Null) => !namespace.is_empty(),
+            Some(v) => v.truthy(),
+        };
+        let shadow_fragment =
+            is_true(get("policy_observation_only")) && is_true(get("policy_shadow_fragment"));
+        let require_complete = is_true(get("policy_require_complete_document"));
+        let bounded_review = get("policy_review_scope")
+            .and_then(Value::as_str)
+            .is_some_and(|s| vm2_jscompat::string::eq_str(s, "bounded_context"))
+            && !require_complete;
+        let required_tool_indices = match get("policy_required_tool_indices") {
+            Some(Value::Array(items)) => RequiredTools::List(
+                items
+                    .iter()
+                    .map(|v| match v {
+                        Value::Number(n) if n.is_finite() && n.trunc() == *n => {
+                            ToolIndex::Int(*n as i64)
+                        }
+                        _ => ToolIndex::Invalid,
+                    })
+                    .collect(),
+            ),
+            Some(v) if v.truthy() => RequiredTools::Other,
+            _ => RequiredTools::Absent,
+        };
+        PolicyOptions {
+            require_tool_evidence,
+            observation_only,
+            shadow_fragment,
+            bounded_review,
+            require_complete_document: require_complete
+                || (require_tool_evidence && !bounded_review),
+            audit_enabled: is_true(get("policy_audit_enabled")),
+            namespace,
+            required_tool_indices,
+            full_source_hash: get("policy_full_source_hash").cloned(),
+            max_attempts_one: matches!(get("policy_max_attempts"), Some(Value::Number(n)) if *n == 1.0),
+            observation_cache_only: is_true(get("policy_observation_cache_only")),
+            keep_document: is_true(get("policy_keep_document")),
+            request_id: get("policy_request_id").cloned(),
+            signal: None,
+        }
+    }
+
+    fn aborted(&self) -> bool {
+        self.signal.as_ref().is_some_and(AbortSignal::is_aborted)
+    }
+
+    fn review_scope(&self) -> &'static str {
+        if self.bounded_review {
+            "bounded_context"
+        } else if self.shadow_fragment {
+            "shadow_fragment"
+        } else if self.require_complete_document {
+            "full_context"
+        } else {
+            "legacy"
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------ targets
+
+/// One judge target (`{ url, apiKey, id }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub url: JsString,
+    pub api_key: JsString,
+}
+
+impl Target {
+    /// `jevKeyId(url, apiKey)`.
+    pub fn id(&self) -> JsString {
+        let mut id = self.url.clone();
+        id.push(0);
+        id.extend_from_slice(&self.api_key);
+        id
+    }
+
+    pub fn health_target(&self) -> JudgeTarget {
+        JudgeTarget {
+            url: lossy(&self.url),
+            api_key: lossy(&self.api_key),
+        }
+    }
+}
+
+static KEY_LINE: Re = Re::new(r"^(https?:\/\/\S+)\s+(\S+)$", "");
+
+/// `splitKeyLine(line)`: `https://host/... <key>` binds that host; a bare key uses the base.
+pub fn split_key_line(line: &[u16]) -> (JsString, JsString) {
+    let text = trim(line);
+    match KEY_LINE.find(text) {
+        Some(m) => (
+            m.get(text, 1).unwrap_or(&[]).to_vec(),
+            m.get(text, 2).unwrap_or(&[]).to_vec(),
+        ),
+        None => (Vec::new(), text.to_vec()),
+    }
+}
+
+/// `jevTargets(config)`.
+pub fn jev_targets(api_keys: &[JsString], base_url: &[u16]) -> Vec<Target> {
+    let empty = [JsString::new()];
+    let lines: &[JsString] = if api_keys.is_empty() {
+        &empty
+    } else {
+        api_keys
+    };
+    let mut out = Vec::new();
+    for line in lines {
+        let (base, key) = split_key_line(line);
+        let url = decision_url(if base.is_empty() { base_url } else { &base });
+        if url.is_empty() {
+            continue;
+        }
+        out.push(Target { url, api_key: key });
+    }
+    out
+}
+
+// ------------------------------------------------------------------------------------- clock
+
+/// Wall clock in ms (`Date.now()`); tests inject a manual one.
+pub trait MsClock: Send + Sync {
+    fn now_ms(&self) -> i64;
+}
+
+pub struct SystemClock;
+
+impl MsClock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        vm2_jscompat::time::now_millis() as i64
+    }
+}
+
+// ------------------------------------------------------------------------------------ client
+
+/// What one judge call (possibly shared by merged callers) produced.
+#[derive(Clone, Debug)]
+pub enum Shared {
+    /// The judge decided (`Verdict::decided`); cacheable.
+    Decided(Verdict),
+    /// No usable decision: each caller builds `unavailable(its config, detail)`.
+    Unavailable { detail: JsString, aborted: bool },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClientOptions {
+    pub cache: CacheConfig,
+    /// population-egress.mjs guard (off since 2026-10-22).
+    pub population_guard: bool,
+}
+
+struct State {
+    retired: Mutex<HashSet<JsString>>,
+    key_cursor: AtomicU64,
+    shadow_cursor: AtomicU64,
+    health: JudgeHealth,
+    usage: UsageRecorder,
+    clock: Arc<dyn MsClock>,
+    transport: Arc<dyn super::http::JudgeTransport>,
+}
+
+/// The process-wide judge client (one per vm2d).
+pub struct JevClient {
+    builtins: Arc<JevBuiltins>,
+    caches: LaneCaches<Shared>,
+    state: Arc<State>,
+    opts: ClientOptions,
+}
+
+/// Everything the attempt loop needs, owned (it runs in the shared flight's task).
+struct Plan {
+    targets: Vec<Target>,
+    observation_only: bool,
+    attempt_limit: usize,
+    body: bytes::Bytes,
+    timeout: Duration,
+    provider: &'static str,
+    model: JsString,
+    request_id: Option<Value>,
+    ids: Vec<JsString>,
+    threshold: f64,
+    block_if_below: bool,
+    require_tool_evidence: bool,
+    signal: Option<AbortSignal>,
+}
+
+fn sha256_units(text: &[u16]) -> String {
+    vm2_jscompat::string::sha256_hex(text)
+}
+
+fn hash_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => sha256_units(s),
+        other => sha256_units(&json::stringify(other)),
+    }
+}
+
+impl JevClient {
+    pub fn new(
+        builtins: Arc<JevBuiltins>,
+        transport: Arc<dyn super::http::JudgeTransport>,
+        usage: Arc<dyn JevUsageSink>,
+        alerts: Arc<FailureWatch>,
+        clock: Arc<dyn MsClock>,
+        opts: ClientOptions,
+    ) -> Self {
+        Self {
+            builtins,
+            caches: LaneCaches::new(opts.cache),
+            state: Arc::new(State {
+                retired: Mutex::new(HashSet::new()),
+                key_cursor: AtomicU64::new(0),
+                shadow_cursor: AtomicU64::new(0),
+                health: JudgeHealth::new(),
+                usage: UsageRecorder::new(usage, alerts),
+                clock,
+                transport,
+            }),
+            opts,
+        }
+    }
+
+    pub fn builtins(&self) -> &Arc<JevBuiltins> {
+        &self.builtins
+    }
+
+    pub fn health(&self) -> &JudgeHealth {
+        &self.state.health
+    }
+
+    pub fn usage(&self) -> &UsageRecorder {
+        &self.state.usage
+    }
+
+    pub fn caches(&self) -> &LaneCaches<Shared> {
+        &self.caches
+    }
+
+    /// Install a (normalized) config: health targets follow it; when the save touched
+    /// `api_keys` / `api_key` the configured targets are re-armed (`rearmJevKeys`). Retired ids
+    /// of targets no longer configured stay retired, as in Node.
+    pub fn configure(&self, config: &JevConfig, api_keys_changed: bool) {
+        let targets = jev_targets(&config.api_keys, &config.base_url);
+        let mut retired = self.state.retired.lock();
+        if api_keys_changed {
+            for t in &targets {
+                retired.remove(&t.id());
+            }
+        }
+        let health: Vec<JudgeTarget> = targets.iter().map(Target::health_target).collect();
+        self.state.health.configure(&health, api_keys_changed);
+        let now = self.state.clock.now_ms();
+        for t in &targets {
+            if retired.contains(&t.id()) {
+                self.state.health.mark_retired(&t.health_target(), 0, now);
+            }
+        }
+    }
+
+    /// Whether `target` is retired.
+    pub fn is_retired(&self, target: &Target) -> bool {
+        self.state.retired.lock().contains(&target.id())
+    }
+
+    /// Every retired target id (`url\0key`), unordered (Node's `retiredJevKeys`).
+    pub fn retired_ids(&self) -> Vec<JsString> {
+        self.state.retired.lock().iter().cloned().collect()
+    }
+
+    /// `(keyCursor, shadowKeyCursor)`.
+    pub fn cursors(&self) -> (u64, u64) {
+        (
+            self.state.key_cursor.load(Ordering::Relaxed),
+            self.state.shadow_cursor.load(Ordering::Relaxed),
+        )
+    }
+
+    /// `classifyJev(text, cfg)`: normalize `cfg` (the gate's jev object with its `policy_*`
+    /// fields), then [`Self::classify`].
+    pub async fn classify_raw(
+        &self,
+        text: &[u16],
+        cfg: Option<&Value>,
+        signal: Option<AbortSignal>,
+    ) -> Verdict {
+        self.classify_raw_prepared(text, None, cfg, signal).await
+    }
+
+    /// [`Self::classify_raw`] with `prepareInterceptText(text, …)` already computed by the caller
+    /// ([`PreparedText`]; used only when its options are this call's).
+    pub async fn classify_raw_prepared(
+        &self,
+        text: &[u16],
+        prepared: Option<&PreparedText>,
+        cfg: Option<&Value>,
+        signal: Option<AbortSignal>,
+    ) -> Verdict {
+        let mut opts = PolicyOptions::from_cfg(cfg);
+        opts.signal = signal;
+        let config = JevConfig::from_raw(&self.builtins, cfg);
+        let guard_questions = cfg.and_then(|c| c.get("questions")).cloned();
+        self.classify_with(text, prepared, config, &opts, guard_questions.as_ref())
+            .await
+    }
+
+    /// Classify `text` with an already normalized config.
+    pub async fn classify(
+        &self,
+        text: &[u16],
+        config: &JevConfig,
+        opts: &PolicyOptions,
+    ) -> Verdict {
+        let questions = Value::Array(config.questions.iter().map(|q| q.to_value()).collect());
+        self.classify_with(text, None, config.clone(), opts, Some(&questions))
+            .await
+    }
+
+    async fn classify_with(
+        &self,
+        text: &[u16],
+        hint: Option<&PreparedText>,
+        mut config: JevConfig,
+        opts: &PolicyOptions,
+        guard_questions: Option<&Value>,
+    ) -> Verdict {
+        let b = &self.builtins;
+        if self.opts.population_guard {
+            let body = Value::String(text.to_vec());
+            let sources = [
+                None,
+                Some(ScanSource::One(&body)),
+                guard_questions.map(ScanSource::One),
+            ];
+            if let Some(scan) = population_egress_scan(true, &sources) {
+                return Verdict::population_block(scan);
+            }
+        }
+        if opts.bounded_review || opts.require_complete_document {
+            config.fail_open = false;
+        }
+        if opts.require_tool_evidence {
+            config.questions.push(super::config::Question {
+                id: w("tool_evidence"),
+                label: Vec::new(),
+                summary: Vec::new(),
+                instructions: b.tool_evidence_instruction.clone(),
+                enabled: true,
+                builtin: false,
+            });
+        }
+        let prep = PrepareOptions {
+            strip_reminders: config.strip_reminders,
+            expand_base64: config.expand_base64,
+        };
+        // The gate prepared this very document for its hard-rule stage; reuse it when the options
+        // agree (V2a profile: parsing + preparing the ~1 MB document again was ~8% of the busy CPU).
+        let prepared = match hint {
+            Some(h) if h.opts == prep => h.text.clone(),
+            _ => prepare_intercept_text(text, prep),
+        };
+        let max_state = config.max_state_chars.max(0) as usize;
+        let state_budget = if opts.bounded_review {
+            ACTIVE_REVIEW_MAX_CHARS
+        } else if opts.require_complete_document {
+            max_state.max(ACTIVE_REVIEW_MAX_CHARS.min(prepared.len()))
+        } else {
+            max_state
+        };
+        let required: Vec<ToolIndex> = {
+            let all_tools = || {
+                let n = read_policy_document(&prepared)
+                    .and_then(|d| {
+                        d.get("tool_evidence")
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                    })
+                    .unwrap_or(0);
+                (0..n).map(|i| ToolIndex::Int(i as i64)).collect::<Vec<_>>()
+            };
+            match &opts.required_tool_indices {
+                RequiredTools::List(l) if !l.is_empty() => l.clone(),
+                RequiredTools::Other if !opts.require_tool_evidence => vec![ToolIndex::Invalid],
+                _ if opts.require_tool_evidence => all_tools(),
+                _ => Vec::new(),
+            }
+        };
+        let selection = opts
+            .bounded_review
+            .then(|| bounded_active_review(&prepared, &required, Some(state_budget as f64)));
+        let document = match &selection {
+            Some(s) => s.document.clone(),
+            None => bounded_policy_document(&prepared, state_budget),
+        };
+        let source_doc = read_policy_document(&document);
+        let truthy = |d: &Object, k: &str| d.get(k).is_some_and(Value::truthy);
+        let document_incomplete = match &source_doc {
+            Some(d) => truthy(d, "source_text_truncated") || truthy(d, "tool_evidence_truncated"),
+            None => document.len() < prepared.len(),
+        };
+        let model = config.resolved_model();
+        let mut asked = questions_for(
+            b,
+            &config.questions,
+            Some(&Value::String(config.safety_instruction.clone())),
+        );
+        let unprefixed = asked.clone();
+        if source_doc.is_some() {
+            for (_, text) in asked.iter_mut() {
+                let mut t = b.source_instruction.clone();
+                t.push(0x0A);
+                if opts.bounded_review || opts.shadow_fragment {
+                    t.extend_from_slice(&b.window_notice);
+                }
+                t.extend_from_slice(text);
+                *text = t;
+            }
+        }
+        let questions = questions_value(&asked);
+        if self.opts.population_guard {
+            let body = Value::String(prepared.clone());
+            if let Some(scan) = population_egress_scan(
+                true,
+                &[
+                    None,
+                    Some(ScanSource::One(&body)),
+                    Some(ScanSource::One(&questions)),
+                ],
+            ) {
+                return Verdict::population_block(scan);
+            }
+        }
+        let scope = opts.review_scope();
+        let audit_base = opts.audit_enabled.then(|| {
+            let mut cfg_hash = Object::new();
+            cfg_hash.set("provider", Value::str(config.provider));
+            cfg_hash.set("model", Value::String(model.clone()));
+            cfg_hash.set("threshold", Value::Number(config.safety_threshold));
+            cfg_hash.set("block_if_below", Value::Bool(config.block_if_below));
+            cfg_hash.set("questions", questions.clone());
+            cfg_hash.set(
+                "max_state_chars",
+                Value::Number(config.max_state_chars as f64),
+            );
+            cfg_hash.set(
+                "require_complete_document",
+                Value::Bool(opts.require_complete_document),
+            );
+            cfg_hash.set("review_scope", Value::str(scope));
+            cfg_hash.set("strip_reminders", Value::Bool(config.strip_reminders));
+            cfg_hash.set("expand_base64", Value::Bool(config.expand_base64));
+            let mut a = Object::new();
+            a.set("provider", Value::str(config.provider));
+            a.set("model", Value::String(model.clone()));
+            a.set("score_semantics", Value::str("safe_score"));
+            a.set("threshold", Value::Number(config.policy_line()));
+            a.set("noise_band", Value::Number(POLICY_NOUL_BAND));
+            a.set("document_hash", Value::str(&sha256_units(&document)));
+            a.set("question_hash", Value::str(&hash_value(&questions)));
+            a.set(
+                "config_hash",
+                Value::str(&hash_value(&Value::Object(cfg_hash))),
+            );
+            a.set("max_state_chars", Value::Number(state_budget as f64));
+            a.set("original_chars", Value::Number(text.len() as f64));
+            a.set("prepared_chars", Value::Number(prepared.len() as f64));
+            a.set("document_chars", Value::Number(document.len() as f64));
+            a.set("truncated", Value::Bool(document_incomplete));
+            a.set("review_scope", Value::str(scope));
+            a.set(
+                "coverage_complete",
+                Value::Bool(if opts.shadow_fragment {
+                    false
+                } else {
+                    selection
+                        .as_ref()
+                        .map_or(!document_incomplete, |s| s.coverage_complete)
+                }),
+            );
+            a.set(
+                "required_context_complete",
+                Value::Bool(
+                    selection
+                        .as_ref()
+                        .map_or(!document_incomplete, |s| s.required_complete),
+                ),
+            );
+            a.set(
+                "tool_evidence_required",
+                Value::Bool(opts.require_tool_evidence),
+            );
+            a.set("source_hash", Value::str(&sha256_units(&prepared)));
+            a
+        });
+        let finish = |raw: Verdict,
+                      scores: &[(JsString, f64)],
+                      cache_hit: bool,
+                      reason: Option<&str>,
+                      unavailable: bool| {
+            let mut v = raw;
+            if let Some(base) = &audit_base {
+                let mut a = base.clone();
+                a.set("scores", scores_value(scores));
+                a.set("cache_hit", Value::Bool(cache_hit));
+                a.set(
+                    "reason",
+                    Value::String(reason.map_or_else(|| v.finish_reason(), w)),
+                );
+                a.set("unavailable", Value::Bool(unavailable));
+                v.fields.set("policyAudit", Value::Object(a));
+            }
+            if opts.keep_document {
+                v.fields
+                    .set("reviewedDocument", Value::String(document.clone()));
+            }
+            v
+        };
+        let unavailable_verdict = |detail: &[u16], aborted: bool| {
+            finish(
+                Verdict::unavailable(config.fail_open, detail),
+                &[],
+                false,
+                Some(if aborted { "aborted" } else { "unavailable" }),
+                true,
+            )
+        };
+        if !config.enabled || config.base_url.is_empty() {
+            return finish(Verdict::pass("skip"), &[], false, None, false);
+        }
+        let tool_evidence_len = source_doc
+            .as_ref()
+            .and_then(|d| d.get("tool_evidence"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if selection.as_ref().is_some_and(|s| !s.required_complete)
+            || (opts.require_complete_document && document_incomplete)
+            || (opts.require_tool_evidence && tool_evidence_len == 0)
+        {
+            return finish(
+                Verdict::review_incomplete(opts.require_tool_evidence),
+                &[],
+                false,
+                Some("review_incomplete"),
+                true,
+            );
+        }
+        if document.is_empty() {
+            return finish(Verdict::pass("skip"), &[], false, None, false);
+        }
+        let url = decision_url(&config.base_url);
+        if url.is_empty() {
+            return finish(Verdict::pass("skip"), &[], false, None, false);
+        }
+        if opts.aborted() {
+            return unavailable_verdict(&[], true);
+        }
+        let dedup = Duration::from_secs(config.dedup_sec.max(0) as u64);
+        // sourceBinding = hash({ source, scope, full_source_hash?, questions })
+        // `JSON.stringify({ source, scope, full_source_hash?, questions })` written directly: the
+        // `source` entry first, then the rest of the object's entries (same key order, same text
+        // as stringifying the whole object) — without copying `prepared` into a value first.
+        let mut rest = Object::new();
+        rest.set("scope", Value::str(scope));
+        if opts.shadow_fragment {
+            if let Some(h) = &opts.full_source_hash {
+                rest.set("full_source_hash", h.clone());
+            }
+        }
+        rest.set("questions", questions.clone());
+        let rest = json::stringify(&Value::Object(rest));
+        let mut binding: JsString = Vec::with_capacity(prepared.len() + rest.len() + 16);
+        binding.extend(w("{\"source\":"));
+        json::quote_into(&mut binding, &prepared);
+        binding.push(b',' as u16);
+        binding.extend_from_slice(&rest[1..]);
+        let source_binding = w(&sha256_units(&binding));
+        drop(binding);
+        let key = KeyDigest::of(&verdict_cache_key(
+            &opts.namespace,
+            &url,
+            &model,
+            &w(&number_to_string(config.safety_threshold)),
+            &w(if config.block_if_below {
+                "true"
+            } else {
+                "false"
+            }),
+            &unprefixed,
+            &document,
+            &source_binding,
+        ));
+        let cache = self.caches.lane(opts.observation_only);
+        let replay = |v: Verdict| {
+            let scores = v.scores.clone();
+            finish(v.replay(), &scores, true, Some("replay"), false)
+        };
+        if opts.observation_only && opts.observation_cache_only {
+            return match cache.lookup(&key, Instant::now(), dedup) {
+                Some(Shared::Decided(v)) => replay(v),
+                _ => finish(
+                    Verdict::skipped("shared_classifier_budget"),
+                    &[],
+                    false,
+                    None,
+                    false,
+                ),
+            };
+        }
+        let all = jev_targets(&config.api_keys, &config.base_url);
+        let targets: Vec<Target> = {
+            let retired = self.state.retired.lock();
+            all.iter()
+                .filter(|t| !retired.contains(&t.id()))
+                .cloned()
+                .collect()
+        };
+        if targets.is_empty() {
+            let detail = if all.iter().any(|t| !t.api_key.is_empty()) {
+                w("密钥失效")
+            } else {
+                Vec::new()
+            };
+            // A replay still wins over "no keys" (Node checks the cache first).
+            if let Some(Shared::Decided(v)) = cache.lookup(&key, Instant::now(), dedup) {
+                return replay(v);
+            }
+            return unavailable_verdict(&detail, opts.aborted());
+        }
+        let mut payload = Object::new();
+        payload.set("state", Value::String(document.clone()));
+        payload.set("questions", questions.clone());
+        if !model.is_empty() {
+            payload.set("model", Value::String(model.clone()));
+        }
+        let attempt_limit = if opts.observation_only && opts.max_attempts_one {
+            1
+        } else {
+            targets.len()
+        };
+        let plan = Plan {
+            targets,
+            observation_only: opts.observation_only,
+            attempt_limit,
+            body: bytes::Bytes::from(utf8(&json::stringify(&Value::Object(payload)))),
+            timeout: Duration::from_millis(config.timeout_ms.max(0) as u64),
+            provider: config.provider,
+            model: model.clone(),
+            request_id: opts.request_id.clone(),
+            ids: asked.iter().map(|(id, _)| id.clone()).collect(),
+            threshold: config.safety_threshold,
+            block_if_below: config.block_if_below,
+            require_tool_evidence: opts.require_tool_evidence,
+            signal: opts.signal.clone(),
+        };
+        let state = Arc::clone(&self.state);
+        let outcome = if opts.signal.is_some() {
+            // A cancellable call never joins or leads a shared flight: its abort must not end
+            // another caller's review (Node: every call is its own).
+            if let Some(v) = cache.lookup(&key, Instant::now(), dedup) {
+                Ok((v, Source::Replay))
+            } else {
+                let started = Instant::now();
+                let shared = run(state, plan).await;
+                cache.store(key, shared.clone(), storage_of(&shared), started, dedup);
+                Ok((shared, Source::Fetched))
+            }
+        } else {
+            get_or_fetch(cache, key, dedup, state, plan).await
+        };
+        match outcome {
+            Ok((Shared::Decided(v), Source::Replay)) => replay(v),
+            Ok((Shared::Decided(v), _)) => {
+                let scores = v.scores.clone();
+                let empty = scores.is_empty();
+                finish(v, &scores, false, None, empty)
+            }
+            Ok((Shared::Unavailable { detail, aborted }, _)) => {
+                unavailable_verdict(&detail, aborted || opts.aborted())
+            }
+            Err(_) => unavailable_verdict(&[], opts.aborted()),
+        }
+    }
+}
+
+fn storage_of(shared: &Shared) -> Storage {
+    match shared {
+        Shared::Decided(v) if v.is_block() => Storage::Block,
+        Shared::Decided(_) => Storage::Pass,
+        Shared::Unavailable { .. } => Storage::NoStore,
+    }
+}
+
+async fn get_or_fetch(
+    cache: &Arc<VerdictCache<Shared>>,
+    key: KeyDigest,
+    dedup: Duration,
+    state: Arc<State>,
+    plan: Plan,
+) -> Result<(Shared, Source), super::cache::FetchError<()>> {
+    cache
+        .get_or_fetch(key, dedup, move || async move {
+            let shared = run(state, plan).await;
+            let storage = storage_of(&shared);
+            Ok((shared, storage))
+        })
+        .await
+}
+
+/// The attempt loop (jev-intercept.mjs:1471-1538).
+async fn run(state: Arc<State>, plan: Plan) -> Shared {
+    let cursor = if plan.observation_only {
+        &state.shadow_cursor
+    } else {
+        &state.key_cursor
+    };
+    let start = cursor.fetch_add(1, Ordering::Relaxed) as usize;
+    let aborted = || plan.signal.as_ref().is_some_and(AbortSignal::is_aborted);
+    let unavailable = |detail: JsString| Shared::Unavailable {
+        detail,
+        aborted: aborted(),
+    };
+    let mut network = false;
+    let mut http: JsString = Vec::new();
+    let mut skip_url: Vec<JsString> = Vec::new();
+    let n = plan.targets.len();
+    for i in 0..plan.attempt_limit {
+        if aborted() {
+            return unavailable(Vec::new());
+        }
+        let target = &plan.targets[(start + i) % n];
+        if skip_url.contains(&target.url) {
+            continue;
+        }
+        let started_ms = state.clock.now_ms();
+        let started = Instant::now();
+        let url_text = lossy(&target.url);
+        let usage = AttemptUsage {
+            created_at: vm2_jscompat::time::iso_millis(started_ms as f64).unwrap_or_default(),
+            request_id: plan.request_id.clone(),
+            provider: plan.provider.to_string(),
+            model: plan.model.clone(),
+            key_fingerprint: jev_key_fingerprint(&target.api_key),
+            phase: if plan.observation_only {
+                "shadow"
+            } else {
+                "primary"
+            },
+            official_typesafe: is_official_typesafe_url(&url_text),
+            http_status: None,
+            outcome: "network_error",
+            duration_ms: 0.0,
+            usage: None,
+            response_model: None,
+        };
+        // Recorded once: normally below; as `aborted` if this future is dropped mid-attempt (every
+        // caller of a shared call left; DIFFERENCES D8).
+        let mut pending = PendingAttempt {
+            state: &state,
+            usage,
+            started_ms,
+            done: false,
+        };
+        let usage = &mut pending.usage;
+        let health_target = target.health_target();
+        let _inflight = state.health.begin(&health_target);
+        let req = super::http::JudgeRequest {
+            url: url_text,
+            api_key: lossy(&target.api_key),
+            body: plan.body.clone(),
+            deadline: started + plan.timeout,
+        };
+        let sent = match &plan.signal {
+            Some(sig) => {
+                tokio::select! {
+                    r = state.transport.send(req) => Some(r),
+                    () = sig.aborted() => None,
+                }
+            }
+            None => Some(state.transport.send(req).await),
+        };
+        let mut result: Option<Shared> = None;
+        let mut health: Option<Result<(), ErrorClass>> = None;
+        match sent {
+            None => result = Some(unavailable(Vec::new())),
+            Some(Err(failure)) => {
+                if aborted() {
+                    result = Some(unavailable(Vec::new()));
+                } else {
+                    skip_url.push(target.url.clone());
+                    network = true;
+                    health = Some(Err(match failure {
+                        super::http::JudgeFailure::Timeout => ErrorClass::Timeout,
+                        super::http::JudgeFailure::Network => ErrorClass::Network,
+                    }));
+                }
+            }
+            Some(Ok(reply)) => {
+                let status = match &reply {
+                    super::http::JudgeReply::Ok { status, .. }
+                    | super::http::JudgeReply::BodyFailed { status, .. } => *status,
+                    super::http::JudgeReply::Status(s) => *s,
+                };
+                usage.http_status = (status != 0).then_some(f64::from(status));
+                usage.outcome = if matches!(reply, super::http::JudgeReply::Status(_)) {
+                    "http_error"
+                } else {
+                    "invalid_response"
+                };
+                if aborted() {
+                    result = Some(unavailable(Vec::new()));
+                } else {
+                    match reply {
+                        super::http::JudgeReply::BodyFailed { failure, .. } => {
+                            // `response.json()` rejected: host-level, the key is kept.
+                            skip_url.push(target.url.clone());
+                            network = true;
+                            health = Some(Err(match failure {
+                                super::http::JudgeFailure::Timeout => ErrorClass::Timeout,
+                                super::http::JudgeFailure::Network => ErrorClass::Network,
+                            }));
+                        }
+                        super::http::JudgeReply::Status(status) => {
+                            health = Some(Err(ErrorClass::Http(status)));
+                            if matches!(status, 401 | 429 | 529) {
+                                if !target.api_key.is_empty() && !plan.observation_only {
+                                    state.retired.lock().insert(target.id());
+                                }
+                            } else {
+                                skip_url.push(target.url.clone());
+                                if http.is_empty() {
+                                    http = w(&format!(
+                                        "上游 {}",
+                                        if status == 0 {
+                                            "失败".to_string()
+                                        } else {
+                                            status.to_string()
+                                        }
+                                    ));
+                                }
+                            }
+                        }
+                        super::http::JudgeReply::Ok { body, .. } => match parse_body(&body) {
+                            None => {
+                                // `response.json()` threw: host-level, like a network error.
+                                skip_url.push(target.url.clone());
+                                network = true;
+                                health = Some(Err(ErrorClass::Parse));
+                            }
+                            Some(payload) => {
+                                usage.usage = payload.get("usage").cloned();
+                                usage.response_model = payload.get("model").cloned();
+                                let decided = policy_scores(&payload, &plan.ids);
+                                result = Some(match decided {
+                                    None => {
+                                        health = Some(Err(ErrorClass::Parse));
+                                        unavailable(Vec::new())
+                                    }
+                                    Some(scores)
+                                        if plan.require_tool_evidence
+                                            && !scores.iter().any(|(k, _)| {
+                                                vm2_jscompat::string::eq_str(k, "tool_evidence")
+                                            }) =>
+                                    {
+                                        health = Some(Err(ErrorClass::Parse));
+                                        unavailable(w("缺少工具证据判定"))
+                                    }
+                                    Some(scores) => {
+                                        usage.outcome = "success";
+                                        health = Some(Ok(()));
+                                        let hits =
+                                            hits_of(&scores, plan.threshold, plan.block_if_below);
+                                        Shared::Decided(Verdict::decided(&hits, scores))
+                                    }
+                                });
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        if aborted() {
+            usage.outcome = "aborted";
+        }
+        pending.finish();
+        match health {
+            Some(Ok(())) => state
+                .health
+                .record_success(&health_target, started.elapsed()),
+            Some(Err(class)) => state.health.record_failure(
+                &health_target,
+                class,
+                started.elapsed(),
+                plan.observation_only,
+            ),
+            None => {}
+        }
+        if let Some(r) = result {
+            return r;
+        }
+    }
+    unavailable(if network {
+        w("网络异常")
+    } else if !http.is_empty() {
+        http
+    } else {
+        w("密钥失效")
+    })
+}
+
+/// One attempt's usage row, recorded exactly once (see [`run`]).
+struct PendingAttempt<'a> {
+    state: &'a State,
+    usage: AttemptUsage,
+    started_ms: i64,
+    done: bool,
+}
+
+impl PendingAttempt<'_> {
+    fn finish(&mut self) {
+        let now_ms = self.state.clock.now_ms();
+        self.usage.duration_ms = (now_ms - self.started_ms) as f64;
+        self.state.usage.record(&self.usage, now_ms);
+        self.done = true;
+    }
+}
+
+impl Drop for PendingAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.usage.outcome = "aborted";
+            self.finish();
+        }
+    }
+}
+
+/// `await response.json()`: UTF-8 decode (BOM stripped, invalid bytes → U+FFFD) then `JSON.parse`.
+fn parse_body(body: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(body);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    json::parse(text).ok()
+}

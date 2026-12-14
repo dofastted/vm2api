@@ -18,6 +18,7 @@ import {
   clearVmQuotaRestriction,
 } from '../oauth/oauth-credentials.mjs'
 import { isAuthCooldownReason } from './schedule-eligibility.mjs'
+import { attributeGeminiSaturation, attributeSaturation } from './saturation.mjs'
 import {
   evaluateAccount,
   isAccountRestrictionReason,
@@ -2113,7 +2114,10 @@ export class PoolScheduler extends EventEmitter {
             main_pool: node.main_pool || 'google',
             ...(node.availability_state ? { availability_state: node.availability_state } : {}),
             ...(typeof node.restricted === 'boolean' ? { restricted: node.restricted } : {}),
-            ...(Array.isArray(node.restrict_reasons) ? { restrict_reasons: node.restrict_reasons } : {}),
+            restrict_reasons: attributeGeminiSaturation(node.restrict_reasons, {
+              inflight: inFlight,
+              maxConcurrency: liveMaxConc,
+            }),
             ...(Array.isArray(node.unavailable_reasons) ? { unavailable_reasons: node.unavailable_reasons } : {}),
             ...(Number(node.restriction_until_ms) > 0
               ? { restriction_until_ms: Number(node.restriction_until_ms) }
@@ -2154,14 +2158,19 @@ export class PoolScheduler extends EventEmitter {
             })
           : []
         const inFlight = Number(node.in_flight) || 0
-        const seatsUsed = Number(node.active_sessions ?? sessions.length ?? inFlight) || 0
+        const familyMode = limits?.subagents != null
+        const primarySessions = Number(node.active_primary_sessions)
+        const seatsUsed =
+          familyMode && Number.isFinite(primarySessions)
+            ? primarySessions
+            : Number(node.active_sessions ?? sessions.length ?? inFlight) || 0
         let fallbackReason = null
         if (node.permanent_unschedulable) fallbackReason = node.permanent_reason || 'permanent_unschedulable'
         else if (node.schedulable === false) fallbackReason = node.unschedulable_reason || 'unschedulable'
         else if ((Number(node.cooldown_left_ms) || 0) > 0) fallbackReason = node.node_cooldown_reason || 'cooldown'
         seats[vmId] = {
           seats_used: seatsUsed,
-          seats_max: liveMaxSessions > 0 ? liveMaxSessions : (limits?.seats ?? 0),
+          seats_max: familyMode ? (limits?.seats ?? 0) : liveMaxSessions > 0 ? liveMaxSessions : (limits?.seats ?? 0),
           queue_depth: rankInfo?.pool_queue_depth ?? 0,
           inflight: inFlight,
           sessions,
@@ -2170,7 +2179,9 @@ export class PoolScheduler extends EventEmitter {
           main_pool: node.main_pool || 'anthropic',
           ...(node.availability_state ? { availability_state: node.availability_state } : {}),
           ...(typeof node.restricted === 'boolean' ? { restricted: node.restricted } : {}),
-          ...(Array.isArray(node.restrict_reasons) ? { restrict_reasons: node.restrict_reasons } : {}),
+          ...(Array.isArray(node.restrict_reasons)
+            ? { restrict_reasons: attributeSaturation(node.restrict_reasons, node) }
+            : {}),
           ...(Array.isArray(node.unavailable_reasons) ? { unavailable_reasons: node.unavailable_reasons } : {}),
           ...(Number(node.restriction_until_ms) > 0 ? { restriction_until_ms: Number(node.restriction_until_ms) } : {}),
           ...(Number(node.effective_sub_weight) > 0 ? { effective_sub_weight: Number(node.effective_sub_weight) } : {}),

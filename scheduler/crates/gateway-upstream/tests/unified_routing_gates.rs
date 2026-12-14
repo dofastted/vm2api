@@ -108,6 +108,7 @@ impl LogSink for NoopLogSink {
 
 #[derive(Default)]
 struct RecordingLogSink {
+    attempts: std::sync::Mutex<Vec<RequestAttemptRow>>,
     usage: std::sync::Mutex<Vec<UsageLogRow>>,
 }
 
@@ -116,7 +117,9 @@ impl LogSink for RecordingLogSink {
     fn enqueue_usage(&self, row: UsageLogRow) {
         self.usage.lock().unwrap().push(row);
     }
-    fn enqueue_attempt(&self, _row: RequestAttemptRow) {}
+    fn enqueue_attempt(&self, row: RequestAttemptRow) {
+        self.attempts.lock().unwrap().push(row);
+    }
     fn enqueue_debug(&self, _row: RequestDebugRow) {}
     fn mark_inflight(&self, _request_id: &str, _meta: &InflightMeta) {}
     fn clear_inflight(&self, _request_id: &str) {}
@@ -153,7 +156,7 @@ fn build_runner(fleet: Arc<LiveRoutingFleetStore>) -> (Arc<SchedulerEngine>, Fai
 }
 
 fn build_runner_with_log_sink(
-    fleet: Arc<LiveRoutingFleetStore>,
+    fleet: Arc<impl FleetSnapshotStore + 'static>,
     log_sink: Arc<dyn LogSink>,
 ) -> (Arc<SchedulerEngine>, FailoverRunner) {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -1485,6 +1488,18 @@ mod pre_first_frame_failure_exits {
                 attempts[0].error_code.as_deref(),
                 Some("organization_disabled")
             );
+            let usage = log_sink.usage.lock().unwrap();
+            assert_eq!(
+                usage.len(),
+                1,
+                "terminal pre-commit 400 must enqueue a UsageLogRow (stream={stream})"
+            );
+            assert_eq!(usage[0].status, Some(400));
+            assert_eq!(usage[0].vm_id.as_deref(), Some("vm-10"));
+            assert_eq!(
+                usage[0].error_code.as_deref(),
+                Some("organization_disabled")
+            );
         }
 
         // 2. Counterexample: normal unpinned request still fails over from vm-10 (400) to vm-35 (200).
@@ -1528,6 +1543,127 @@ mod pre_first_frame_failure_exits {
 
         srv_bad.abort();
         srv_good.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_overload_tags_the_actual_http_or_stream_attempt_once() {
+        const HTTP: &[u8] = br#"{"error":{"code":"server_is_overloaded"}}"#;
+        const FAILED: &[u8] = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n";
+        const AFTER_TEXT: &[u8] = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\",\"output_index\":0,\"content_index\":0}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n"
+        ).as_bytes();
+        for (status, body, streaming, committed, logging) in [
+            (503, HTTP, false, false, true),
+            (503, HTTP, false, false, false),
+            (200, FAILED, false, false, true),
+            (200, FAILED, true, false, false),
+            (200, AFTER_TEXT, true, true, true),
+            (200, AFTER_TEXT, true, true, false),
+        ] {
+            let (addr, server) = spawn_static_upstream(
+                StatusCode::from_u16(status).unwrap(),
+                vec![
+                    (
+                        "content-type",
+                        if status == 200 {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    ),
+                    ("x-kin-upstream-sent", "1"),
+                ],
+                body,
+            )
+            .await;
+            let mut fleet = TestFleet {
+                routing_raw: json!({
+                    "logging": {"mode": if logging {"normal"} else {"off"}},
+                    "notify": {"enabled": true, "events": {"account_upstream_error_burst": true}},
+                    "failover": {"max_total_attempts": 1, "max_same_account_retries": 0}
+                }),
+                ..Default::default()
+            };
+            fleet.vms.insert(
+                "cvm-1".to_owned(),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: "cvm-1".into(),
+                    node_key: "codex_vm:cvm-1".into(),
+                    status: "active".into(),
+                    schedulable: true,
+                    proxy_ready: true,
+                    account_id: Some("acct-test".into()),
+                    owner_id: Some("tenant-a".into()),
+                    dataplane: "http_mock".into(),
+                    proxy_url: Some(format!("http://{addr}")),
+                    ..Default::default()
+                }),
+            );
+            let sink = Arc::new(RecordingLogSink::default());
+            let (_engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+            let outcome = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: "overload-test".into(),
+                    endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                    method: "POST".to_owned(),
+                    path: "/v1/responses".to_owned(),
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from(
+                        json!({"model":"gpt-5.4", "input":"hello", "stream":streaming}).to_string(),
+                    ),
+                    api_key: managed_all_key(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            match outcome {
+                UnifiedExecutionOutcome::Stream(mut response) => {
+                    assert!(committed);
+                    while response.body_rx.recv().await.is_some() {}
+                }
+                UnifiedExecutionOutcome::Immediate(response) => {
+                    assert!(!committed, "{:?}", response.body)
+                }
+                _ => panic!("expected Rust dispatch"),
+            }
+            server.abort();
+            let rows = sink.attempts.lock().unwrap();
+            assert_eq!(
+                rows.len(),
+                1,
+                "status={status}, stream={streaming}, committed={committed}, logging={logging}"
+            );
+            let row = &rows[0];
+            assert_eq!(
+                row.error_scope.as_deref(),
+                Some("codex_upstream_overload"),
+                "{row:?}"
+            );
+            assert_eq!(row.attempt_no, 1);
+            assert_eq!(row.upstream_status, Some(i32::from(status)));
+            assert_eq!(row.downstream_committed, Some(i32::from(committed)));
+            let details: Value =
+                serde_json::from_str(row.error_details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["upstream_code"], "server_is_overloaded");
+            // JSON.stringify(['openai', 'tenant-a', 'openai:acct-test']) in the Node PG fixture.
+            assert_eq!(
+                details["overload_account"],
+                "8f6b8815dd3ba0cc7affa4296913a539bd43ac7a6ef4e230c7a5d907931e5044"
+            );
+            if logging {
+                assert_eq!(row.account_id.as_deref(), Some("acct-test"));
+            } else {
+                assert!(sink.usage.lock().unwrap().is_empty());
+                assert_eq!(
+                    row.account_id.as_deref(),
+                    details["overload_account"].as_str()
+                );
+                assert!(details.get("upstream_body").is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -2231,6 +2367,18 @@ mod pre_first_frame_failure_exits {
             "slot switch slept past pre-commit deadline: {elapsed:?}"
         );
         assert_eq!(engine.health().active_leases, 0);
+        let usage = log_sink.usage.lock().unwrap();
+        assert_eq!(
+            usage.len(),
+            1,
+            "terminal pre-commit 502 must enqueue a UsageLogRow instead of dropping from usage_logs"
+        );
+        assert_eq!(usage[0].request_id, "req_switch_deadline_abort");
+        assert_eq!(usage[0].status, Some(502));
+        assert!(matches!(
+            usage[0].vm_id.as_deref(),
+            Some("vm-sw-1" | "vm-sw-2")
+        ));
 
         srv.abort();
     }
@@ -3154,5 +3302,238 @@ mod pre_first_frame_failure_exits {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_individual_quota_429_cools_only_matching_quota_group_on_gemini_env() {
+        use http_body_util::Full;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        for sse_mode in [false, true] {
+            let claude_hits = Arc::new(AtomicUsize::new(0));
+            let gemini_hits = Arc::new(AtomicUsize::new(0));
+            let claude_hits_srv = Arc::clone(&claude_hits);
+            let gemini_hits_srv = Arc::clone(&gemini_hits);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let ch = Arc::clone(&claude_hits_srv);
+                    let gh = Arc::clone(&gemini_hits_srv);
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let ch = Arc::clone(&ch);
+                            let gh = Arc::clone(&gh);
+                            async move {
+                                let uri_path = req.uri().path().to_owned();
+                                let body_bytes =
+                                    req.into_body().collect().await.unwrap().to_bytes();
+                                let body_str = String::from_utf8_lossy(&body_bytes);
+                                if uri_path.contains("claude") || body_str.contains("claude") {
+                                    ch.fetch_add(1, AtomicOrdering::SeqCst);
+                                    if sse_mode {
+                                        Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header("content-type", "text/event-stream")
+                                                .body(Full::new(Bytes::from_static(
+                                                    b"event: error\ndata: {\"code\":\"gemini_quota_exhausted\",\"status\":429,\"upstream_status\":429,\"message\":\"Individual quota reached. Resets in 2h.\"}\n\n",
+                                                )))
+                                                .unwrap(),
+                                        )
+                                    } else {
+                                        Ok(Response::builder()
+                                            .status(StatusCode::TOO_MANY_REQUESTS)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from_static(
+                                                br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Resets in 2h."}}"#,
+                                            )))
+                                            .unwrap())
+                                    }
+                                } else {
+                                    gh.fetch_add(1, AtomicOrdering::SeqCst);
+                                    Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from_static(
+                                            br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"GEMINI_BUCKET_OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}"#,
+                                        )))
+                                        .unwrap())
+                                }
+                            }
+                        });
+                        let _ = hyper_http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+
+            let id = if sse_mode {
+                "genv_qg_sse"
+            } else {
+                "genv_qg_http"
+            };
+            let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::from(format!("ep-{id}")),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: ConfigSnapshot {
+                    config_version: 1,
+                    nodes: vec![make_gemini_env_node(id, 10)],
+                    pools: vec![PoolConfig {
+                        id: CompactString::const_new("pool_qg"),
+                        provider_scope: scheduler_proto::ProviderScope::Google,
+                        queue_wait_ms: 0,
+                        members: vec![make_gemini_member(id, 1)],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let mut fleet = TestFleet {
+                routing_raw: json!({
+                    "failover": {
+                        "max_account_switches": 0,
+                        "max_same_account_retries": 0,
+                    }
+                }),
+                ..Default::default()
+            };
+            fleet.vms.insert(
+                id.to_owned(),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: CompactString::from(id),
+                    node_key: CompactString::from(format!("gemini_env:{id}")),
+                    dataplane: CompactString::const_new("http_mock"),
+                    account_id: Some(CompactString::from(id)),
+                    proxy_url: Some(format!("http://{addr}")),
+                    schedulable: true,
+                    ..Default::default()
+                }),
+            );
+            let runner = make_runner(Arc::clone(&engine), fleet);
+            let key = ApiKeyAuthRecord {
+                id: CompactString::const_new("ak_qg"),
+                allowed_pool_ids: vec![CompactString::const_new("pool_qg")],
+                tier_policy: Some(json!({
+                    "pool_binding_mode": "strict_pool",
+                    "default_pool_id": "pool_qg",
+                })),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            };
+
+            // 1) 3P request (`anti-claude-sonnet-4-6` -> `group:3p`) hits "Individual quota reached".
+            let body_3p = Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "anti-claude-sonnet-4-6",
+                    "max_tokens": 32,
+                    "stream": sse_mode,
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }))
+                .unwrap(),
+            );
+            let out_3p = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req_3p_1_{id}")),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    headers: HeaderMap::new(),
+                    raw_body: body_3p.clone(),
+                    api_key: key.clone(),
+                    client_ip: Some(CompactString::const_new("127.0.0.1")),
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp_3p) = out_3p else {
+                panic!("expected pre-commit Immediate 429 for 3p individual quota");
+            };
+            assert_eq!(resp_3p.status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(claude_hits.load(AtomicOrdering::SeqCst), 1);
+
+            // Node-wide cooldown MUST stay 0; only `group:3p` is cooled.
+            let (node_cd, _, _, _) = engine.node_health_snapshot(&format!("gemini_env:{id}"));
+            assert_eq!(
+                node_cd, 0,
+                "sse={sse_mode}: Gemini individual quota must not apply node-wide '*' cooldown"
+            );
+            let live_node = &engine.live_snapshot().nodes[0];
+            assert_eq!(live_node.active_model_cooldowns, 1);
+            assert!(
+                live_node
+                    .model_cooldowns
+                    .iter()
+                    .any(|c| c.model_scope == "group:3p"),
+                "sse={sse_mode}: expected group:3p cooldown, got {:?}",
+                live_node.model_cooldowns
+            );
+
+            // 2) Second 3P request is rejected at scheduler admission (`scope=group:3p`) without hitting upstream.
+            let out_3p_second = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req_3p_2_{id}")),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    headers: HeaderMap::new(),
+                    raw_body: body_3p,
+                    api_key: key.clone(),
+                    client_ip: Some(CompactString::const_new("127.0.0.1")),
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await;
+            assert!(
+                matches!(
+                    out_3p_second,
+                    Err(gateway_upstream::GatewayError::Schedule(_))
+                ),
+                "sse={sse_mode}: expected Schedule(PoolExhausted) while group:3p is cooled"
+            );
+            assert_eq!(
+                claude_hits.load(AtomicOrdering::SeqCst),
+                1,
+                "sse={sse_mode}: cooled group:3p must not dispatch upstream"
+            );
+
+            // 3) Gemini-family request (`gemini-2.5-pro` -> `group:gemini`) on the SAME node succeeds!
+            let out_gem = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req_gem_{id}")),
+                    endpoint_kind: InboundEndpointKind::Gemini {
+                        path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                    },
+                    method: "POST".to_owned(),
+                    path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from_static(
+                        br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
+                    ),
+                    api_key: key,
+                    client_ip: Some(CompactString::const_new("127.0.0.1")),
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp_gem) = out_gem else {
+                panic!("expected Immediate 200 for group:gemini on same GeminiEnv node");
+            };
+            assert_eq!(resp_gem.status, StatusCode::OK, "sse={sse_mode}");
+            assert!(
+                String::from_utf8_lossy(&resp_gem.body).contains("GEMINI_BUCKET_OK"),
+                "sse={sse_mode}"
+            );
+            assert_eq!(gemini_hits.load(AtomicOrdering::SeqCst), 1);
+
+            srv.abort();
+        }
     }
 }

@@ -1,0 +1,699 @@
+//! What counts as an upstream refusal, and how a real upstream HTTP 400 is classified.
+//!
+//! Ports (src/lib/core/refusal-guard.mjs unless noted):
+//! - `isUpstreamRefusal` :389, `classifyUpstreamRefusalSubtype` :430, `upstreamRiskReason` :458,
+//!   `classifyUpstream400` :616, `classifyUpstreamError` :731, the category table
+//!   `UPSTREAM_400_CATEGORIES` :47 and its reason helpers :94-116.
+//! - core/errors.mjs: `isUsagePolicyErrorMessage` :271, `isContentPolicyErrorCode` :295,
+//!   `isThirdPartyClientMessage` :304, `isUpstreamAuthenticationError` :649.
+//!
+//! The `result` argument is the Node hop result as a JSON value (`status`, `body`, `finalState`,
+//! `stopReason`, `upstreamError`, `providerResult.http_status`, `upstreamStatus`, `ok`,
+//! `upstreamExecutions`, `transportError`, `via`, `credential_ensure_failed`, `code`, `error_code`).
+//! Every regex runs on the JS (UTF-16) text with V8 semantics.
+
+use crate::js::{
+    self, Obj, coalesce, get, is_str, is_true, join_truthy, number, path, string_or_empty, truthy,
+};
+use vm2_jscompat::json::Value;
+use vm2_jscompat::regexp::Re;
+use vm2_jscompat::string::{JsString, eq_str, to_lower, trim, w};
+
+// ------------------------------------------------------------------------------ errors.mjs
+
+static USAGE_POLICY_MESSAGE: Re = Re::new(
+    r"usage policy|legal\/aup|unable to respond to this request|violate our usage|content_filter_refusal",
+    "i",
+);
+static THIRD_PARTY_CLIENT_MESSAGE: Re = Re::new(
+    r"third[-\s]?party apps now draw from|no third[-\s]?party apps(?:\s+are)?\s+allowed",
+    "i",
+);
+
+const CONTENT_POLICY_ERROR_CODES: &[&str] = &[
+    "content_policy",
+    "content_filter",
+    "content_filter_refusal",
+    "cyber_policy",
+    "moderation_blocked",
+    "safety_violation",
+    "usage_policy",
+];
+
+/// `ErrorCode.UPSTREAM_AUTH`.
+const UPSTREAM_AUTH_CODE: &str = "upstream_auth_error";
+
+/// errors.mjs:271 `isUsagePolicyErrorMessage(message)` on `String(message || '')`.
+pub fn is_usage_policy_error_message(text: &[u16]) -> bool {
+    USAGE_POLICY_MESSAGE.test(text)
+}
+
+/// errors.mjs:304 `isThirdPartyClientMessage`.
+pub fn is_third_party_client_message(text: &[u16]) -> bool {
+    THIRD_PARTY_CLIENT_MESSAGE.test(text) && !USAGE_POLICY_MESSAGE.test(text)
+}
+
+/// errors.mjs:295 `isContentPolicyErrorCode(code)`: `String(code || '').trim().toLowerCase()`.
+pub fn is_content_policy_error_code(code: Option<&Value>) -> bool {
+    let s = to_lower(trim(&string_or_empty(code)));
+    CONTENT_POLICY_ERROR_CODES.iter().any(|c| eq_str(&s, c))
+}
+
+/// errors.mjs:649 `isUpstreamAuthenticationError(status, body)`.
+pub fn is_upstream_authentication_error(status: Option<&Value>, body: Option<&Value>) -> bool {
+    if number(status) == 401.0 {
+        return true;
+    }
+    // upstreamErrorType(body): body.error.type when truthy, 'error' for `{type:'error'}`, else null.
+    let err_type = path(body, &["error", "type"]);
+    let upstream_type_is_auth = if truthy(err_type) {
+        is_str(err_type, "authentication_error")
+    } else {
+        false
+    };
+    upstream_type_is_auth
+        || is_str(get(body, "type"), "authentication_error")
+        || [
+            path(body, &["error", "code"]),
+            path(body, &["error", "upstream_code"]),
+            get(body, "upstream_code"),
+        ]
+        .iter()
+        .any(|v| is_str(*v, UPSTREAM_AUTH_CODE))
+}
+
+// ------------------------------------------------------------------------------ refusals
+
+/// refusal-guard.mjs:389 `isUpstreamRefusal(result, extra = {})`.
+pub fn is_upstream_refusal(result: &Value, extra: Option<&Value>) -> bool {
+    let r = Some(result);
+    let body = get(r, "body");
+    if is_upstream_authentication_error(get(r, "status"), body) {
+        return false;
+    }
+    if is_str(get(r, "finalState"), "content_filter") {
+        return true;
+    }
+    let stop = js::string_or_empty(js::or(
+        js::or(get(r, "stopReason"), get(body, "stop_reason")),
+        get(extra, "stop_reason"),
+    ));
+    if eq_str(&stop, "refusal") {
+        return true;
+    }
+    if has_refusal_block(body) {
+        return true;
+    }
+    let error = get(body, "error");
+    let status = number(get(r, "status"));
+    let success = (200.0..300.0).contains(&status) && !truthy(error);
+    let message = join_truthy(
+        &[
+            get(error, "message"),
+            if success { None } else { get(body, "message") },
+            get(extra, "error_message"),
+            get(extra, "message"),
+        ],
+        "\n",
+    );
+    if is_usage_policy_error_message(&message) {
+        return true;
+    }
+    let codes = [
+        path(body, &["error", "code"]),
+        path(body, &["error", "upstream_code"]),
+        get(body, "upstream_code"),
+        get(error, "type"),
+        path(r, &["upstreamError", "code"]),
+        path(r, &["upstreamError", "type"]),
+        get(body, "code"),
+        get(r, "code"),
+        get(r, "error_code"),
+        get(extra, "error_code"),
+        get(extra, "code"),
+        get(extra, "upstream_code"),
+    ];
+    codes.iter().any(|c| is_content_policy_error_code(*c))
+}
+
+/// `blocks.some(b => b?.type === 'refusal' && String(b.refusal || b.text || '').trim())`.
+fn has_refusal_block(body: Option<&Value>) -> bool {
+    get(body, "content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                let b = Some(b);
+                is_str(get(b, "type"), "refusal")
+                    && !trim(&string_or_empty(js::or(get(b, "refusal"), get(b, "text")))).is_empty()
+            })
+        })
+}
+
+static API_ERROR_REFUSAL_RE: Re = Re::new(
+    r"(?:^|\n)\s*(?:api[ _-]*error\s*:\s*)?(?:refusal|content_filter_refusal)\s*[.!]?\s*(?=$|\n)",
+    "i",
+);
+static UNABLE_TO_RESPOND_RE: Re = Re::new(
+    r"\bunable\s+to\s+respond(?:\s+to\s+this\s+request)?\b|\bunable\s+to\s+responses?\b",
+    "i",
+);
+const API_REFUSAL_ERROR_CODES: &[&str] = &["content_filter_refusal", "content_filter", "refusal"];
+
+/// `[…].filter(v => typeof v === 'string' && v.trim()).map(v => v.trim().toLowerCase())`.
+fn string_codes(values: &[Option<&Value>]) -> Vec<JsString> {
+    values
+        .iter()
+        .filter_map(|v| js::as_str(*v))
+        .filter(|s| !trim(s).is_empty())
+        .map(|s| to_lower(trim(s)))
+        .collect()
+}
+
+/// refusal-guard.mjs:430 `classifyUpstreamRefusalSubtype(result, lowerText)`.
+fn classify_upstream_refusal_subtype(result: &Value, lower_text: &[u16]) -> &'static str {
+    let r = Some(result);
+    let body = get(r, "body");
+    if is_str(get(r, "finalState"), "content_filter") {
+        return "upstream:api_error_refusal";
+    }
+    let stop = to_lower(&string_or_empty(js::or(
+        get(r, "stopReason"),
+        get(body, "stop_reason"),
+    )));
+    if eq_str(&stop, "refusal") || has_refusal_block(body) {
+        return "upstream:api_error_refusal";
+    }
+    let error = get(body, "error");
+    let codes = string_codes(&[
+        get(error, "code"),
+        get(error, "upstream_code"),
+        get(error, "type"),
+        path(r, &["upstreamError", "code"]),
+        path(r, &["upstreamError", "type"]),
+        get(body, "code"),
+        get(r, "code"),
+        get(r, "error_code"),
+    ]);
+    if codes
+        .iter()
+        .any(|c| API_REFUSAL_ERROR_CODES.iter().any(|k| eq_str(c, k)))
+        || API_ERROR_REFUSAL_RE.test(lower_text)
+    {
+        return "upstream:api_error_refusal";
+    }
+    if UNABLE_TO_RESPOND_RE.test(lower_text) {
+        return "upstream:unable_to_respond";
+    }
+    "upstream:usage_policy"
+}
+
+/// The error text the classifiers read (type, codes, upstream error, messages, string body).
+fn error_text(result: &Value) -> JsString {
+    let r = Some(result);
+    let body = get(r, "body");
+    let error = get(body, "error");
+    let ue = get(r, "upstreamError");
+    let string_body = body.filter(|b| matches!(b, Value::String(_)));
+    join_truthy(
+        &[
+            get(error, "type"),
+            get(error, "code"),
+            get(error, "upstream_code"),
+            get(ue, "type"),
+            get(ue, "code"),
+            get(ue, "message"),
+            get(error, "message"),
+            get(body, "message"),
+            string_body,
+        ],
+        "\n",
+    )
+}
+
+/// `Number(result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status)`.
+fn http_status(result: &Value) -> f64 {
+    let r = Some(result);
+    number(coalesce(
+        coalesce(
+            path(r, &["providerResult", "http_status"]),
+            get(r, "upstreamStatus"),
+        ),
+        get(r, "status"),
+    ))
+}
+
+static FLAGGED_SESSION_RE: Re = Re::new(
+    r"\b(?:flag(?:ged)?[\s_-]+(?:this\s+|the\s+)?session|session[\s_-]+(?:was\s+|has\s+been\s+)?flagged)\b",
+    "",
+);
+
+/// refusal-guard.mjs:458 `upstreamRiskReason(result, phrases)`; `""` when not a refusal.
+pub fn upstream_risk_reason(result: &Value, phrases: &[JsString]) -> &'static str {
+    let r = Some(result);
+    let status = number(get(r, "status"));
+    let http = http_status(result);
+    if status == 401.0
+        || status == 429.0
+        || http == 401.0
+        || http == 429.0
+        || is_str(path(r, &["body", "error", "type"]), "authentication_error")
+        || is_str(path(r, &["upstreamError", "type"]), "authentication_error")
+    {
+        return "";
+    }
+    let error = path(r, &["body", "error"]);
+    let text = to_lower(&error_text(result));
+    if is_third_party_client_message(&text) {
+        return "";
+    }
+    let rejection = |n: f64| n == 400.0 || n == 403.0 || n == 422.0;
+    let is_rejection = rejection(status) || rejection(http);
+    let failed = is_rejection || js::is_false(get(r, "ok")) || truthy(error);
+    if is_rejection && FLAGGED_SESSION_RE.test(&text) {
+        return "upstream:flagged_session";
+    }
+    if is_upstream_refusal(result, None) || (failed && is_usage_policy_error_message(&text)) {
+        return classify_upstream_refusal_subtype(result, &text);
+    }
+    if !is_rejection {
+        return "";
+    }
+    if phrases
+        .iter()
+        .any(|p| vm2_jscompat::string::contains(&text, &to_lower(trim(p))))
+    {
+        "upstream:configured_policy"
+    } else {
+        ""
+    }
+}
+
+// ------------------------------------------------------------------------------ HTTP 400
+
+/// `UPSTREAM_400_SESSION_REASON`.
+pub const UPSTREAM_400_SESSION_REASON: &str = "upstream_400";
+/// `UPSTREAM_400_SESSION_BLOCK_MS` (upstream's session ban; the fork uses it as the replay TTL).
+pub const UPSTREAM_400_SESSION_BLOCK_MS: i64 = 10 * 60_000;
+
+/// One row of `UPSTREAM_400_CATEGORIES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Upstream400Category {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub block_session: bool,
+    pub group: &'static str,
+}
+
+const fn cat(key: &'static str, label: &'static str, block_session: bool) -> Upstream400Category {
+    Upstream400Category {
+        key,
+        label,
+        block_session,
+        group: if block_session {
+            "session_block"
+        } else {
+            "skip"
+        },
+    }
+}
+
+/// refusal-guard.mjs:47 `UPSTREAM_400_CATEGORIES`, in declaration order.
+pub const UPSTREAM_400_CATEGORIES: &[Upstream400Category] = &[
+    cat("auto_mode_classifier", "自动模式分类器侧请求", false),
+    cat("gateway_local", "网关/内核本地前置拒绝", false),
+    cat("account_disabled", "上游账号/组织被禁用或受限", false),
+    cat("auth_credential", "上游凭据或鉴权失效", false),
+    cat("billing_credit", "上游账号余额或额度不足", false),
+    cat("model_unavailable", "上游模型不可用或无权限", false),
+    cat("policy_refusal", "上游内容/使用政策拒答", true),
+    cat("third_party_client", "第三方客户端计费拒绝", true),
+    cat("context_too_long", "上下文或 Token 超限", true),
+    cat("tool_pair_broken", "工具调用历史配对损坏", true),
+    cat(
+        "thinking_history_broken",
+        "Thinking/推理签名或配置损坏",
+        true,
+    ),
+    cat("search_or_cache_invalid", "搜索加密块或缓存标记非法", true),
+    cat("media_invalid", "图片/文档附件超限或损坏", true),
+    cat(
+        "message_structure_invalid",
+        "消息角色或空内容结构损坏",
+        true,
+    ),
+    cat("tool_schema_invalid", "工具 Schema 或参数校验失败", true),
+    cat("state_reference_invalid", "会话/响应引用 ID 已失效", false),
+    cat("beta_or_header_invalid", "Beta 请求头或采样参数非法", true),
+    cat("unknown", "其他上游 400 请求错误", true),
+];
+
+/// `Object.hasOwn(UPSTREAM_400_CATEGORIES, key)`.
+pub fn upstream_400_category(key: &str) -> Option<&'static Upstream400Category> {
+    UPSTREAM_400_CATEGORIES.iter().find(|c| c.key == key)
+}
+
+fn category_or_unknown(key: &str) -> &'static Upstream400Category {
+    upstream_400_category(key)
+        .unwrap_or(&UPSTREAM_400_CATEGORIES[UPSTREAM_400_CATEGORIES.len() - 1])
+}
+
+/// :94 `isUpstream400Reason(reason)`.
+pub fn is_upstream_400_reason(reason: &str) -> bool {
+    reason == UPSTREAM_400_SESSION_REASON || reason.starts_with("upstream_400:")
+}
+
+/// :101 `upstream400ReasonFor(category)`.
+pub fn upstream_400_reason_for(category: &str) -> String {
+    format!(
+        "{UPSTREAM_400_SESSION_REASON}:{}",
+        category_or_unknown(category).key
+    )
+}
+
+/// :106 `upstream400CategoryFromReason(reason)`.
+pub fn upstream_400_category_from_reason(reason: &str) -> &'static str {
+    if !is_upstream_400_reason(reason) {
+        return "";
+    }
+    if reason == UPSTREAM_400_SESSION_REASON {
+        return "unknown";
+    }
+    let suffix = crate::js::rs(trim(&w(&reason[UPSTREAM_400_SESSION_REASON.len() + 1..])));
+    category_or_unknown(&suffix).key
+}
+
+/// :113 `upstream400CategoryLabel(category)`.
+pub fn upstream_400_category_label(category: &str) -> &'static str {
+    upstream_400_category(category).map_or("", |c| c.label)
+}
+
+/// `makeUpstream400Verdict(category, status)` result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Upstream400Verdict {
+    pub status: f64,
+    pub category: &'static str,
+    pub group: &'static str,
+    pub block_session: bool,
+    pub skip_reason: &'static str,
+    pub reason: String,
+    pub label: &'static str,
+}
+
+impl Upstream400Verdict {
+    fn of(category: &str, status: f64) -> Self {
+        let meta = category_or_unknown(category);
+        Upstream400Verdict {
+            status,
+            category: meta.key,
+            group: meta.group,
+            block_session: meta.block_session,
+            skip_reason: if meta.block_session { "" } else { meta.key },
+            reason: if meta.block_session {
+                upstream_400_reason_for(meta.key)
+            } else {
+                String::new()
+            },
+            label: meta.label,
+        }
+    }
+
+    /// The Node object (`{status, category, group, blockSession, skipReason, reason, label}`).
+    pub fn to_value(&self) -> Value {
+        Obj::new()
+            .num("status", self.status)
+            .str("category", self.category)
+            .str("group", self.group)
+            .bool("blockSession", self.block_session)
+            .str("skipReason", self.skip_reason)
+            .str("reason", &self.reason)
+            .str("label", self.label)
+            .done()
+    }
+}
+
+const GATEWAY_LOCAL_CODES: &[&str] = &[
+    "invalid_kernel_request",
+    "invalid_envelope",
+    "classifier_model_incompatible",
+    "classifier_runtime_unsupported",
+    "classifier_invalid_cache",
+    "invalid_request_context",
+    "slot_oauth_unavailable",
+];
+static LICENSE_CODE_RE: Re = Re::new(
+    r"^license_(?:required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$",
+    "i",
+);
+static AUTH_ACCOUNT_BAN_RE: Re = Re::new(
+    r"\b(?:organization_disabled|account_disabled|account_suspended|account\s+has\s+been\s+(?:disabled|suspended|banned|terminated)|this\s+organization\s+has\s+been\s+disabled)\b",
+    "i",
+);
+static ACCOUNT_DISABLED_RE: Re = Re::new(
+    r"organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|account[_\s-]?(?:disabled|suspended|banned|ineligible)|account has been (?:disabled|suspended|banned|terminated)|tos_violation|verification_required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported",
+    "i",
+);
+const AUTH_CREDENTIAL_CODES: &[&str] = &[
+    "authentication_error",
+    "oauth_revoked",
+    "token_revoked",
+    "invalid_grant",
+    "invalid_api_key",
+    "gemini_oauth_required",
+];
+static AUTH_CREDENTIAL_RE: Re = Re::new(
+    r"\b(?:token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|invalid_grant|api[_\s-]?key[_\s-]+(?:not[_\s-]+valid|invalid|expired)|invalid[_\s-]+x-api-key|credential[_\s-]+(?:needs refresh|refresh failed|required)|slot has no credential)\b",
+    "i",
+);
+const BILLING_CREDIT_CODES: &[&str] = &[
+    "billing_error",
+    "insufficient_quota",
+    "usage_limit_reached",
+    "billing_hard_limit_reached",
+    "upstream:billing_refusal",
+];
+static BILLING_CREDIT_RE: Re = Re::new(
+    "credit balance is too low|extra usage required|usage credits? (?:are )?required|out of extra usage|you['\u{2019}]?ve hit your limit|insufficient[_\\s-]?(?:quota|credits?|balance|funds)|billing[_\\s-]?(?:hard[_\\s-]?limit|not[_\\s-]?active|error)|exceeded your current quota|plan does not include",
+    "i",
+);
+const MODEL_UNAVAILABLE_CODES: &[&str] = &[
+    "model_not_found",
+    "model_not_supported",
+    "model_not_allowed",
+    "unsupported_model",
+    "gemini_model_unavailable",
+];
+static MODEL_UNAVAILABLE_RE: Re = Re::new(
+    r"\bthe model\b[^.\n]{0,80}\b(?:does not exist|not found|is not supported|not supported|not available|has been (?:deprecated|decommissioned|retired)|access)\b|\b(?:unknown|invalid|unsupported)\s+model(?:\s+(?:id|name))?\b|\bmodel\b[^.\n]{0,60}\b(?:not found|does not exist|is not supported|has been deprecated|has been retired|decommissioned)\b",
+    "i",
+);
+const CONTEXT_TOO_LONG_CODES: &[&str] = &[
+    "context_length_exceeded",
+    "prompt_too_long",
+    "request_too_large",
+    "max_tokens_exceeded",
+];
+static CONTEXT_TOO_LONG_RE: Re = Re::new(
+    r"prompt is too long|input is too long|context[_\s-]?length[_\s-]?exceeded|maximum context length|exceeds? (?:the )?(?:maximum|max) (?:number of )?(?:tokens|context|input|length)|too many (?:input )?tokens|token count exceeds|request (?:payload )?size exceeds|input exceeds the context window",
+    "i",
+);
+static TOOL_PAIR_RE: Re = Re::new(
+    r"tool_use_id|tool_use[^.\n]{0,120}tool_result|tool_result[^.\n]{0,120}(?:required|missing|expected|without)|no tool (?:output|call) found for function call|function[_\s-]?(?:call|response) turn (?:must come|comes) immediately|number of function response parts|tool_call_id",
+    "i",
+);
+const THINKING_CODES: &[&str] = &["thinking_incompatible"];
+static THINKING_RE: Re = Re::new(
+    r#"invalid signature in thinking|thinking(?: or redacted_thinking)? blocks?[^.\n]{0,120}cannot be modified|expected [`'"]?thinking|must contain thinking|each thinking block|thinking\.budget_tokens|adaptive thinking|does not support adaptive|thought[_\s-]?signature|between_tools|reasoning[^.\n]{0,80}encrypted_content|encrypted_content[^.\n]{0,80}reasoning"#,
+    "i",
+);
+static SEARCH_OR_CACHE_RE: Re = Re::new(
+    r#"cache_control|maximum of \d+ blocks with [`'"]?cache_control|`?search_result`?\s+block|web_search_result|encrypted_content"#,
+    "i",
+);
+const MEDIA_CODES: &[&str] = &[
+    "image_too_large",
+    "invalid_image",
+    "invalid_image_format",
+    "invalid_image_url",
+];
+static MEDIA_RE: Re = Re::new(
+    r"image dimensions? exceed max allowed size|could not process (?:image|pdf|document|audio|video)|image exceeds \d+\s*mb|invalid (?:image|media_type|mime_type|base64)|unsupported (?:image|media|mime|file) (?:type|format)|unable to (?:download|decode|parse) (?:image|media|document)|base64[^.\n]{0,60}(?:invalid|decode|corrupt)|inline_data[^.\n]{0,60}(?:invalid|mime)",
+    "i",
+);
+const MESSAGE_STRUCTURE_CODES: &[&str] = &["invalid_messages", "invalid_content"];
+static MESSAGE_STRUCTURE_RE: Re = Re::new(
+    r"roles must alternate|conversation must (?:end|start)|final (?:assistant )?message|messages?:[^.\n]{0,80}(?:end|start)[^.\n]{0,80}(?:user|assistant)|must (?:end|start) with a user|must have non-empty content|content blocks? must be non-empty|empty (?:text|content|message|messages)|alternate between user and model|contents[^.\n]{0,60}must not be empty|at least one message|messages[^.\n]{0,40}cannot be empty",
+    "i",
+);
+const TOOL_SCHEMA_CODES: &[&str] = &[
+    "invalid_json_schema",
+    "invalid_request_schema",
+    "invalid_function_parameters",
+    "unknown_parameter",
+    "missing_required_parameter",
+];
+static TOOL_SCHEMA_RE: Re = Re::new(
+    r#"invalid_json_schema|invalid schema for [`'"]?tools|unsatisfiable schema|additionalProperties|output_config|tool_choice|input_schema|extra inputs are not permitted|input tag\b.+\bdoes not match|field required|input should be|invalid json payload received|unknown name [`'"]|invalid_type|missing required parameter|unknown parameter|\btools\.\d+"#,
+    "i",
+);
+const STATE_REF_CODES: &[&str] = &[
+    "previous_response_not_found",
+    "item_not_found",
+    "conversation_not_found",
+    "thread_not_found",
+];
+static STATE_REF_RE: Re = Re::new(
+    r#"previous_response_id[^.\n]{0,60}(?:not found|invalid|expired)|invalid [`'"]?previous_response_id\b|previous response with id [`'"]?[^\s`'"]+[`'"]? not found|item with id [^\s]+ not found|response [`'"]?resp_[^`'"]+['"`]? not found|conversation (?:id )?[^.\n]{0,60}not found|thread (?:id )?[^.\n]{0,60}not found"#,
+    "i",
+);
+static BETA_EXTRA_INPUT_RE: Re = Re::new(
+    r#"(?:^|[\s"'`:,{(])(?:body\.)?(?:safeguards|speed|thread(?:_id)?|diagnostics|fallbacks|fallback_credit_token|context_management|mcp_servers)(?:\.\d+)?[`'"]?\s*:\s*extra inputs are not permitted\b"#,
+    "i",
+);
+static BETA_OR_HEADER_RE: Re = Re::new(
+    r"anthropic-beta|unexpected value\(s\)[^.\n]{0,80}beta|invalid beta|beta header|(?:does not support|unsupported)[^.\n]{0,60}\b(?:temperature|top_p|top_k)\b|`?(?:temperature|top_p|top_k)`?\s+(?:is|are|may only be)\s+(?:deprecated|not supported|set to)",
+    "i",
+);
+
+fn any_code(codes: &[JsString], set: &[&str]) -> bool {
+    codes.iter().any(|c| set.iter().any(|s| eq_str(c, s)))
+}
+
+/// refusal-guard.mjs:616 `classifyUpstream400(result, { phrases, classifier })`: `None` when
+/// `result` is not a real upstream HTTP 400.
+pub fn classify_upstream_400(
+    result: &Value,
+    phrases: &[JsString],
+    classifier: Option<&Value>,
+) -> Option<Upstream400Verdict> {
+    let r = Some(result);
+    if !result.truthy()
+        || is_true(get(r, "ok"))
+        || matches!(get(r, "upstreamExecutions"), Some(Value::Number(n)) if *n == 0.0)
+        || is_true(get(r, "transportError"))
+        || is_str(get(r, "via"), "kernel-preflight")
+    {
+        return None;
+    }
+    let status = {
+        let n = http_status(result);
+        if n.is_nan() { 0.0 } else { n }
+    };
+    if status != 400.0 {
+        return None;
+    }
+    let verdict = |c: &str| Some(Upstream400Verdict::of(c, status));
+    if is_str(get(classifier, "purpose"), "auto_mode_classifier") {
+        return verdict("auto_mode_classifier");
+    }
+    if is_true(get(r, "credential_ensure_failed")) {
+        return verdict("auth_credential");
+    }
+    let error = path(r, &["body", "error"]);
+    let codes = string_codes(&[
+        get(error, "code"),
+        get(error, "upstream_code"),
+        get(error, "type"),
+        path(r, &["upstreamError", "code"]),
+        path(r, &["upstreamError", "type"]),
+        get(r, "code"),
+        get(r, "error_code"),
+    ]);
+    let text = error_text(result);
+
+    if codes
+        .iter()
+        .any(|c| GATEWAY_LOCAL_CODES.iter().any(|g| eq_str(c, g)) || LICENSE_CODE_RE.test(c))
+    {
+        return verdict("gateway_local");
+    }
+    if AUTH_ACCOUNT_BAN_RE.test(&text) || ACCOUNT_DISABLED_RE.test(&text) {
+        return verdict("account_disabled");
+    }
+    if any_code(&codes, AUTH_CREDENTIAL_CODES) || AUTH_CREDENTIAL_RE.test(&text) {
+        return verdict("auth_credential");
+    }
+    if is_third_party_client_message(&text) {
+        return verdict("third_party_client");
+    }
+    if any_code(&codes, BILLING_CREDIT_CODES) || BILLING_CREDIT_RE.test(&text) {
+        return verdict("billing_credit");
+    }
+    if any_code(&codes, MODEL_UNAVAILABLE_CODES) || MODEL_UNAVAILABLE_RE.test(&text) {
+        return verdict("model_unavailable");
+    }
+    if !upstream_risk_reason(result, phrases).is_empty() {
+        return verdict("policy_refusal");
+    }
+    if any_code(&codes, CONTEXT_TOO_LONG_CODES) || CONTEXT_TOO_LONG_RE.test(&text) {
+        return verdict("context_too_long");
+    }
+    if TOOL_PAIR_RE.test(&text) {
+        return verdict("tool_pair_broken");
+    }
+    if any_code(&codes, THINKING_CODES) || THINKING_RE.test(&text) {
+        return verdict("thinking_history_broken");
+    }
+    if SEARCH_OR_CACHE_RE.test(&text) {
+        return verdict("search_or_cache_invalid");
+    }
+    if any_code(&codes, MEDIA_CODES) || MEDIA_RE.test(&text) {
+        return verdict("media_invalid");
+    }
+    if any_code(&codes, MESSAGE_STRUCTURE_CODES) || MESSAGE_STRUCTURE_RE.test(&text) {
+        return verdict("message_structure_invalid");
+    }
+    if BETA_EXTRA_INPUT_RE.test(&text) {
+        return verdict("beta_or_header_invalid");
+    }
+    if any_code(&codes, TOOL_SCHEMA_CODES) || TOOL_SCHEMA_RE.test(&text) {
+        return verdict("tool_schema_invalid");
+    }
+    if any_code(&codes, STATE_REF_CODES) || STATE_REF_RE.test(&text) {
+        return verdict("state_reference_invalid");
+    }
+    if BETA_OR_HEADER_RE.test(&text) {
+        return verdict("beta_or_header_invalid");
+    }
+    verdict("unknown")
+}
+
+/// refusal-guard.mjs:731 `classifyUpstreamError(result, phrases)` → `{ bucket, reason, status }`.
+pub fn classify_upstream_error(result: &Value, phrases: &[JsString]) -> Value {
+    let status = {
+        let n = http_status(result);
+        if n.is_nan() { 0.0 } else { n }
+    };
+    let text = error_text(result);
+    let out = |bucket: &str, reason: &str| {
+        Obj::new()
+            .str("bucket", bucket)
+            .str("reason", reason)
+            .num("status", status)
+            .done()
+    };
+    if is_third_party_client_message(&text) {
+        return out("third_party", "");
+    }
+    let reason = upstream_risk_reason(result, phrases);
+    if !reason.is_empty() {
+        return out("policy", reason);
+    }
+    if (status == 401.0 || status == 403.0) && AUTH_ACCOUNT_BAN_RE.test(&text) {
+        return out("auth_suspect", "upstream:auth_ban_suspect");
+    }
+    if status == 400.0 || status == 409.0 || status == 410.0 {
+        return out("protocol", "");
+    }
+    out("other", "")
+}
+
+/// handle-protocol.mjs:346 `isUpstreamSessionBlockReason` (refusal-guard.mjs:264).
+pub fn is_upstream_session_block_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "upstream:usage_policy"
+            | "upstream:flagged_session"
+            | "upstream:api_error_refusal"
+            | "upstream:unable_to_respond"
+    )
+}

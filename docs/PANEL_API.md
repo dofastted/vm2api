@@ -207,6 +207,8 @@
 - `restriction_scope: "new_session"`：只拦新会话，已入座会话照常（`seats_full` 席位满、`sessions_full` GPT 对话窗口满、`gate_5h_draining` / `gate_7d_draining` 临近闸线、`daily_session_limit` 今日新会话上限）。
 - `restriction_soft: true`：全池没有 `on` 的槽时新会话仍可落上来（只有临近闸线）。
 
+`restrict_reasons` 取值：`seats_full`、`concurrency_full`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。`concurrency_full`（同时请求数已满，slot 级）表示在跑请求数已达同时请求数上限、席位簿本身未满；此前这类饱和与席位满共用 `seats_full`，按 `seats_full` 判断「席位用完」的调用方需要一并识别 `concurrency_full`。
+
 优先级：`off` > `unschedulable` > `restricted`（额度 → 熔断 → 冷却 → 临近闸线 → 席位满）> `on`。调度关的槽若同时有不可调度原因，仍显示调度关，原因保留在 `unschedulable_*`。
 
 风险审计拦截（`distill_blocked`、`policy_blocked` / `refusal_guard`、硬正则 400 与 JEV 决策模型 429/400/503）发生在选槽之前，上游请求级错误（内容拒答、`invalid_request`、`*_repairable` 等）只影响本次请求：都不改变槽位状态。
@@ -456,6 +458,14 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 硬不变量与通道边界：**仅对托管账号池的非官方/第三方请求生效**（含 OpenAI Chat/Responses/Gemini 转换后的请求与非官方 Anthropic Messages）；**官方 Claude Code 透传（保 1h 缓存前缀）与 Anthropic API Key 直连 100% 豁免（字节原样透传）**。绝不触碰 `Anthropic`、`Claude`、`Claude Code`、`x-anthropic-billing-header`、`cch=`、`cc_version`、CTF 或 `codemode`；三轨安全范围限定在 `system`、首个 `assistant` 轮次之前的前导注入/锚定标签（`<system*>`/`<identity*>`/`<system-reminder>`）与工具 `description`，永不改写 `thinking`/`redacted_thinking`/`tool_use`/`tool_result`/`image`/`document` 分片。仅修改 `anthropic.brand_sanitizer` 保存时在 Node 侧热生效，不触发内核同步。校验失败返回 HTTP `400`（`code: "invalid_anthropic_brand_sanitizer"`）。
 
 - **`POST /api/panel/anthropic/brand-sanitizer/preview`**（仅 `admin` / master，只读 Dry-Run，不修改已保存配置、不触发调度重载）：请求体 `{ channel?: "managed_third_party" | "official_cc_passthrough" | "anthropic_direct", system?, user_message?, tool_description?, tool_name?, config? }`（省略 `config` 时使用当前已保存配置）；响应 `{ read_only: true, channel, exempt, effective_config, before, after, changed, system_changed, user_message_changed, tool_description_changed, rules_applied, scopes_touched, custom_matches, invariants }`。当 `channel` 为 `"official_cc_passthrough"` 或 `"anthropic_direct"` 时返回 `exempt: true`、`changed: false`、`after === before`、`rules_applied: []`、`scopes_touched: []`、`custom_matches: []`。
+
+### Gemini 旁路请求（`GET/PUT /api/panel/routing`）
+
+`gemini.attach_native_side_requests` 为布尔值，默认 `true`，非布尔值返回 400 `invalid_gemini_routing`。开启时执行完整的 Google / Antigravity 会话激活流程，开放 `search_web`、`generate_image`、原生标题和 Clearcut 遥测，宿主本地工具仍禁用。本地拦截暂停，但保留拦截开关和路径列表。
+
+关闭后重新抑制原生标题和遥测，按请求控制工具。若 `gemini.intercept_side_requests` 为 `true`（默认），命中 `gemini.side_request_block_list`（默认 `["/v1internal:writeTrajectoryAcls"]`）的旁路请求由本地直接返回 200 OK。
+
+宿主按内核能力独立下发配置：`native_side_requests_v1` 控制原生开关，`side_request_intercept_v1` 控制拦截开关及列表。启动和 `PUT /internal/v1/policy` 热更新均省略不支持的字段，旧内核保留原有行为。
 
 ### Gemini WAF 429 前置净化（`gemini.waf_sanitizer`）
 

@@ -5,7 +5,6 @@ import { VIEW_TITLES } from '@/config/nav'
 import type { NotifyConfig } from '@/types/panel-routing'
 import type { QuotaTierPolicy } from '@/types/panel-vm'
 import { toast } from 'sonner'
-import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
@@ -30,6 +29,7 @@ import {
   notifyQueryOptions,
   outboundProfileQueryOptions,
   routingQueryOptions,
+  updatePanelRouting,
 } from '@/features/settings/queries'
 import {
   QuotaTierPane,
@@ -42,7 +42,6 @@ import {
   computeSettingsBlockedReason,
   dirtySettingsTabLabels,
   settingsSaveToast,
-  type RoutingSaveResult,
 } from '@/features/settings/routing-draft'
 import { SaveBar } from '@/features/settings/save-bar'
 import { SettingsNav } from '@/features/settings/settings-nav'
@@ -89,10 +88,7 @@ export function SettingsPage() {
         draft,
         routing.data
       )
-      const saved = await api<RoutingSaveResult>('/api/panel/routing', {
-        method: 'PUT',
-        body: JSON.stringify(body),
-      })
+      const saved = await updatePanelRouting(body)
       return { saved, changedSections, telemetryOptIn }
     },
     onSuccess: async ({ saved, changedSections, telemetryOptIn }) => {

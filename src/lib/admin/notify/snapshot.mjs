@@ -11,6 +11,7 @@
  * - Local + cluster node CPU / MEM / DISK status (zero extra SSH)
  * - Threshold & platform anomaly signal generation for the 7-stage noise engine
  */
+import { safeSlotAlias } from '../../core/errors.mjs'
 import { getDb, getPgPool, isDbOpen } from '../../db/database.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../../db/pg/sql-compat.mjs'
 import { ERROR_PRED, SLA_ERROR_PRED } from '../../db/repos/usage-log-preds.mjs'
@@ -506,6 +507,29 @@ async function probeSchemaCapsAsync(dbArg) {
   return caps
 }
 
+// Only confirmed Codex overloads are written with this scope. Query by completion
+// time: a long stream may have started before the notification window.
+export async function queryAccountOverloadBursts({ db = null, sinceIso, untilIso, threshold }) {
+  // Node writes a dedicated receipt with a hashed account_id. Rust tags an existing
+  // attempt and keeps its original account_id for diagnostics. Never group by that raw ID.
+  const rows = await readRowsOffThread(
+    db,
+    `SELECT COALESCE(error_details_json::json->>'overload_account', account_id) AS account_id,
+         MIN(error_details_json::json->>'slot_label') AS label, MIN(vm_id) AS slot_id,
+         COUNT(DISTINCT vm_id) AS slots, COUNT(*) AS attempts,
+         COUNT(DISTINCT request_id) AS requests, MAX(completed_at) AS last_at
+    FROM request_attempts
+    WHERE error_scope = 'codex_upstream_overload' AND completed_at > ? AND completed_at <= ?
+    GROUP BY 1 HAVING COUNT(*) >= ?
+    ORDER BY COUNT(*) DESC, 1`,
+    [sinceIso, untilIso, threshold],
+  )
+  return rows.map(({ label, slot_id, ...row }) => ({
+    ...row,
+    slot_label: safeSlotAlias(label) || safeSlotAlias(slot_id),
+  }))
+}
+
 const TODAY_REVOKED_SQL = `SELECT provider, COUNT(DISTINCT credential_key) AS revoked_cnt
   FROM credential_lifecycles
   WHERE status IN ('revoked', 'banned') AND ended_at >= ?
@@ -907,6 +931,29 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
         rpm: snapshot?.rpm?.by_platform?.anthropic ?? 0,
       },
     })
+  }
+
+  if (eventsCfg.account_upstream_error_burst === true) {
+    for (const row of snapshot?.account_overload_bursts || []) {
+      if (!/^[a-f0-9]{64}$/.test(row.account_id)) continue
+      const short = row.account_id.slice(0, 8)
+      const label = row.slot_label || `账号 #${short}`
+      signals.push({
+        fingerprint: `account_upstream_error_burst:openai:${row.account_id}`,
+        event_type: 'account_upstream_error_burst',
+        platform: 'openai',
+        severity: 'p1',
+        title: `GPT 账号上游过载 · ${label}`,
+        debounce_sec: 0,
+        repeat_on_cooldown: false,
+        supports_recovery: false,
+        // Report the count in details, not as an escalation value: one card per incident.
+        details: [
+          `近 ${th.account_error_window_min ?? 5} 分钟：${row.attempts} 次上游过载，涉及 ${row.requests} 个请求（阈值 ${th.account_error_threshold ?? 5} 次）。`,
+          `账号 #${short} · 涉及 ${row.slots} 个槽位 · 最近一次 ${row.last_at}`,
+        ],
+      })
+    }
   }
 
   // 3. Platform 5m error rate spike
@@ -1409,21 +1456,30 @@ export async function collectOperationalSnapshot({
     } catch {}
   }
 
-  const [todayRevokedByPlatform, daily, recent5m, recentA400Override, weekly, monthly, rpm] = await Promise.all([
-    queryTodayRevokedByPlatformAsync({ db, dayStartIso }),
-    queryPeriodStatsAsync({ db, sinceIso: dayStartIso, label: '今日' }),
-    queryPeriodStatsAsync({ db, sinceIso: recent5mSinceIso, label: '近 5m' }),
-    a400WindowMin === 5
-      ? Promise.resolve(null)
-      : queryPeriodStatsAsync({ db, sinceIso: a400SinceIso, label: `近 ${a400WindowMin}m` }),
-    includeLongPeriods
-      ? queryPeriodStatsAsync({ db, sinceIso: new Date(now - 7 * 86_400_000).toISOString(), label: '近 7 天' })
-      : Promise.resolve(null),
-    includeLongPeriods
-      ? queryPeriodStatsAsync({ db, sinceIso: new Date(now - 30 * 86_400_000).toISOString(), label: '近 30 天' })
-      : Promise.resolve(null),
-    collectLiveRpm({ concurrency, db, now }),
-  ])
+  const [todayRevokedByPlatform, daily, recent5m, recentA400Override, weekly, monthly, rpm, accountOverloadBursts] =
+    await Promise.all([
+      queryTodayRevokedByPlatformAsync({ db, dayStartIso }),
+      queryPeriodStatsAsync({ db, sinceIso: dayStartIso, label: '今日' }),
+      queryPeriodStatsAsync({ db, sinceIso: recent5mSinceIso, label: '近 5m' }),
+      a400WindowMin === 5
+        ? Promise.resolve(null)
+        : queryPeriodStatsAsync({ db, sinceIso: a400SinceIso, label: `近 ${a400WindowMin}m` }),
+      includeLongPeriods
+        ? queryPeriodStatsAsync({ db, sinceIso: new Date(now - 7 * 86_400_000).toISOString(), label: '近 7 天' })
+        : Promise.resolve(null),
+      includeLongPeriods
+        ? queryPeriodStatsAsync({ db, sinceIso: new Date(now - 30 * 86_400_000).toISOString(), label: '近 30 天' })
+        : Promise.resolve(null),
+      collectLiveRpm({ concurrency, db, now }),
+      cfg.enabled === true && cfg.events?.account_upstream_error_burst === true
+        ? queryAccountOverloadBursts({
+            db,
+            sinceIso: new Date(now - (cfg.thresholds?.account_error_window_min ?? 5) * 60000).toISOString(),
+            untilIso: new Date(now).toISOString(),
+            threshold: cfg.thresholds?.account_error_threshold ?? 5,
+          }).catch(() => null) // Missing observations must not resolve a firing incident.
+        : undefined,
+    ])
   const recentA400Stats = recentA400Override || recent5m
 
   const vmList = Array.isArray(vms)
@@ -1569,6 +1625,7 @@ export async function collectOperationalSnapshot({
     periods,
     rpm,
     recent_5m: recent5m,
+    ...(accountOverloadBursts !== undefined && { account_overload_bursts: accountOverloadBursts }),
     anthropic_400_recent: recentA400Stats.anthropic_400,
     servers,
     expiry,

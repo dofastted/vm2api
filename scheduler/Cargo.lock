@@ -421,6 +421,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -613,6 +632,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -800,6 +825,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vm2-core",
+ "vm2-sched-helpers",
+ "vm2-schedcfg",
  "zstd",
 ]
 
@@ -860,15 +888,20 @@ name = "gateway-risk"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "arc-swap",
  "async-trait",
  "base64 0.22.1",
  "chrono",
  "compact_str",
  "ed25519-dalek",
+ "gateway-ir",
  "gateway-store",
  "hex",
  "hkdf",
  "hmac 0.12.1",
+ "http",
+ "parking_lot",
+ "rayon",
  "regex",
  "scheduler-proto",
  "serde",
@@ -877,6 +910,11 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "vm2-admission",
+ "vm2-gate",
+ "vm2-jscompat",
+ "vm2-review",
+ "vm2-risk",
  "x25519-dalek",
  "zeroize",
 ]
@@ -1968,6 +2006,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "redis"
 version = "0.29.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2032,6 +2090,15 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "regress"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "reqwest"
@@ -2162,6 +2229,12 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "ryu-js"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
 
 [[package]]
 name = "same-file"
@@ -2872,6 +2945,122 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vm2-admission"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmac 0.12.1",
+ "http",
+ "parking_lot",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
+name = "vm2-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "arc-swap",
+ "base64 0.22.1",
+ "parking_lot",
+ "regex",
+ "regress",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "vm2-gate"
+version = "0.1.0"
+dependencies = [
+ "gateway-store",
+ "getrandom 0.2.17",
+ "hex",
+ "parking_lot",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "vm2-jscompat",
+ "vm2-review",
+ "vm2-risk",
+]
+
+[[package]]
+name = "vm2-jscompat"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "regex-syntax",
+ "ryu-js",
+ "sha2 0.10.9",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "vm2-review"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "bytes",
+ "hex",
+ "parking_lot",
+ "reqwest",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "url",
+ "uuid",
+ "vm2-jscompat",
+]
+
+[[package]]
+name = "vm2-risk"
+version = "0.1.0"
+dependencies = [
+ "gateway-store",
+ "hex",
+ "parking_lot",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "vm2-jscompat",
+ "vm2-review",
+]
+
+[[package]]
+name = "vm2-sched-helpers"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "url",
+ "vm2-core",
+]
+
+[[package]]
+name = "vm2-schedcfg"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "scheduler-proto",
+ "serde_json",
+ "vm2-core",
+ "vm2-sched-helpers",
+]
 
 [[package]]
 name = "walkdir"

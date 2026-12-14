@@ -41,6 +41,7 @@ const MAX_KERNEL_JSON_BYTES: u64 = 512 * 1024;
 const MAX_INFER_TARGET_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_MAINTENANCE_BODY_SNIFF_BYTES: usize = 8 * 1024;
 const DEFAULT_MAINTENANCE_RETRY_WINDOW: Duration = Duration::from_secs(18);
+const SINGLE_ENV_COLD_RETRY_WINDOW: Duration = Duration::from_secs(3);
 const MAX_MAINTENANCE_RETRY_WINDOW_MS: u64 = 30_000;
 const DEFAULT_MAINTENANCE_RETRY_DELAYS_MS: &[u64] = &[300, 500, 800, 1200, 1500];
 const MAX_MAINTENANCE_RETRY_ATTEMPTS: usize = 30;
@@ -70,6 +71,7 @@ struct UdsDispatchPlan {
     from_cache: bool,
     from_host_daemon: bool,
     maintenance_draining: bool,
+    single_env_cold: bool,
 }
 
 #[derive(Debug)]
@@ -611,12 +613,17 @@ impl CragGeminiClient {
 
             if plan.maintenance_draining {
                 saw_maintenance = true;
-                self.note_maintenance_observed(maintenance_window);
+                let effective_window = if plan.single_env_cold {
+                    maintenance_window.min(SINGLE_ENV_COLD_RETRY_WINDOW)
+                } else {
+                    self.note_maintenance_observed(maintenance_window);
+                    maintenance_window
+                };
                 if let Some((submission, _)) = target {
                     submission.rejected();
                 }
                 if let Some(wait) = self.next_maintenance_wait(
-                    maintenance_window,
+                    effective_window,
                     first_byte_timeout,
                     &mut maintenance_deadline,
                     &mut maintenance_attempts,
@@ -667,9 +674,14 @@ impl CragGeminiClient {
                     .await;
                 if refreshed.maintenance_draining {
                     saw_maintenance = true;
-                    self.note_maintenance_observed(maintenance_window);
+                    let effective_window = if refreshed.single_env_cold {
+                        maintenance_window.min(SINGLE_ENV_COLD_RETRY_WINDOW)
+                    } else {
+                        self.note_maintenance_observed(maintenance_window);
+                        maintenance_window
+                    };
                     if let Some(wait) = self.next_maintenance_wait(
-                        maintenance_window,
+                        effective_window,
                         first_byte_timeout,
                         &mut maintenance_deadline,
                         &mut maintenance_attempts,
@@ -1026,6 +1038,7 @@ impl CragGeminiClient {
                     from_cache: false,
                     from_host_daemon: false,
                     maintenance_draining: false,
+                    single_env_cold: false,
                 };
             }
         }
@@ -1048,6 +1061,7 @@ impl CragGeminiClient {
                 from_cache: false,
                 from_host_daemon: false,
                 maintenance_draining: false,
+                single_env_cold: false,
             };
         }
 
@@ -1100,6 +1114,7 @@ impl CragGeminiClient {
                         from_cache: true,
                         from_host_daemon: true,
                         maintenance_draining: false,
+                        single_env_cold: false,
                     };
                 }
             }
@@ -1119,6 +1134,7 @@ impl CragGeminiClient {
             }
 
             let mut host_draining = false;
+            let mut single_env_cold = false;
             let mut attempted_infer_target = false;
             if resolved.is_none() {
                 if let (Some(eid), Some(proxy_id), Some(proxy_url)) = (
@@ -1157,7 +1173,13 @@ impl CragGeminiClient {
                     // when `vm2api-gemini` restarts and `d/*/kernel.sock` is still warming while
                     // `data/run/craggemini.sock` does not exist, enter bounded maintenance wait
                     // instead of dialing a non-existent legacy socket and poisoning `error_rate`.
+                    // If sibling workers are ALREADY live under `d/`, cap this single cold env's
+                    // wait to `SINGLE_ENV_COLD_RETRY_WINDOW` so failover to a healthy sibling
+                    // happens quickly instead of blocking the full 18s daemon restart window.
                     host_draining = true;
+                    single_env_cold = has_any_direct_worker_socket(root)
+                        || (!is_explicit_host
+                            && has_any_direct_worker_socket(Path::new(NATIVE_RUNTIME_ROOT)));
                 } else if self.in_observed_maintenance_window()
                     && !is_existing_uds_socket(&host_socket)
                 {
@@ -1176,6 +1198,7 @@ impl CragGeminiClient {
                     from_cache: false,
                     from_host_daemon: true,
                     maintenance_draining: true,
+                    single_env_cold,
                 };
             }
 
@@ -1208,6 +1231,7 @@ impl CragGeminiClient {
                     from_cache: false,
                     from_host_daemon: true,
                     maintenance_draining: false,
+                    single_env_cold: false,
                 };
             }
         }
@@ -1223,6 +1247,7 @@ impl CragGeminiClient {
                 from_cache: false,
                 from_host_daemon: false,
                 maintenance_draining: false,
+                single_env_cold: false,
             };
         }
 
@@ -1237,6 +1262,7 @@ impl CragGeminiClient {
                     from_cache: false,
                     from_host_daemon: false,
                     maintenance_draining: false,
+                    single_env_cold: false,
                 };
             }
         }
@@ -1260,6 +1286,7 @@ impl CragGeminiClient {
             from_cache: false,
             from_host_daemon: false,
             maintenance_draining: false,
+            single_env_cold: false,
         }
     }
 
@@ -1680,6 +1707,23 @@ fn file_mtime_or_epoch(path: &Path) -> SystemTime {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .unwrap_or(UNIX_EPOCH)
+}
+
+fn has_any_direct_worker_socket(direct_root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(direct_root) else {
+        return false;
+    };
+    for entry in entries.take(MAX_DIRECT_SCAN_ENTRIES).flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let sock = dir.join("kernel.sock");
+        if is_existing_uds_socket(&sock) {
+            return true;
+        }
+    }
+    false
 }
 
 fn scan_direct_runtime_root(
@@ -3105,5 +3149,45 @@ mod tests {
 
         host_srv.abort();
         worker_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn single_cold_env_marks_single_env_cold_when_sibling_worker_exists() {
+        let tmp = TestTempDir::new("craggemini-single-cold");
+        let host_sock = tmp.path.join("control.sock");
+        let _host_listener = tokio::net::UnixListener::bind(&host_sock).unwrap();
+
+        let d_root = tmp.path.join("d");
+        let sibling_dir = d_root.join("s0-sibling");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let sibling_sock = sibling_dir.join("kernel.sock");
+        let _sibling_listener = tokio::net::UnixListener::bind(&sibling_sock).unwrap();
+        std::fs::write(
+            sibling_dir.join("kernel.json"),
+            r#"{"internal_token":"tok_sib","accounts":[{"account_id":"env-sibling"}]}"#,
+        )
+        .unwrap();
+
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(host_sock);
+
+        let plan = client
+            .resolve_uds_dispatch_plan(
+                None,
+                "/internal/v1/accounts/env-cold-other/messages",
+                "gemini-4-neon",
+                &HeaderMap::new(),
+                true,
+            )
+            .await;
+        assert!(plan.maintenance_draining);
+        assert!(
+            plan.single_env_cold,
+            "cold env with live sibling workers under d/ must use short single-env cold retry window"
+        );
     }
 }

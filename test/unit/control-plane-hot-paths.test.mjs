@@ -472,6 +472,6 @@ test('PoolScheduler.seatSnapshot emits live gemini_seats from Rust scheduler liv
     main_pool: 'google',
     availability_state: 'available',
     restricted: true,
-    restrict_reasons: ['seats_full'],
+    restrict_reasons: ['concurrency_full'],
   })
 })

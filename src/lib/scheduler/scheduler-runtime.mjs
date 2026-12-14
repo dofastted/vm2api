@@ -252,6 +252,26 @@ function isEmbeddedRustGateway(env = process.env) {
   return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
 }
 
+/**
+ * `KIN_SCHEDULER_TOPOLOGY_OWNER=rust` (set by `kin-gateway` on the hosted Node child): the gateway
+ * compiles and pushes the authoritative `ConfigSnapshot`, the 2s/45s control-plane telemetry and
+ * owns every `scheduler_*` table write. Node then never bootstraps, syncs config, pushes its own
+ * telemetry batches or drains persistence; read/admin UDS calls (`live`, `explain`, `sticky`,
+ * `admin/unrest`, `health/*`, `events`) keep working. Default `node` keeps the legacy owner.
+ */
+export function isRustSchedulerTopologyOwner(env = process.env) {
+  return (
+    String(env?.KIN_SCHEDULER_TOPOLOGY_OWNER || '')
+      .trim()
+      .toLowerCase() === 'rust'
+  )
+}
+
+/** Scheduler state (`scheduler_*` tables, drain) is owned by the Rust gateway process. */
+function rustOwnsSchedulerState(env = process.env) {
+  return isEmbeddedRustGateway(env) || isRustSchedulerTopologyOwner(env)
+}
+
 const CREDENTIAL_HEALTH_PLATFORMS = Object.freeze(['claude', 'codex', 'gemini'])
 const CREDENTIAL_HEALTH_MODES = new Set(['off', 'shadow', 'enforce'])
 
@@ -2150,8 +2170,8 @@ export class SchedulerRuntime {
         ...(options.clientOptions || {}),
         isStandby,
         drainIntervalMs: this.#drainIntervalMs,
-        onBootstrap: (ctx) => this.#buildBootstrapPayload(ctx),
-        onDrain: isEmbeddedRustGateway() ? null : (batch) => this.#persistDrainBatch(batch),
+        onBootstrap: isRustSchedulerTopologyOwner() ? null : (ctx) => this.#buildBootstrapPayload(ctx),
+        onDrain: rustOwnsSchedulerState() ? null : (batch) => this.#persistDrainBatch(batch),
         onError: (err, info) => {
           this.#onError?.(err, info)
         },
@@ -4324,6 +4344,7 @@ export class SchedulerRuntime {
   #startTelemetryLoop() {
     this.#stopTelemetryLoop()
     if (this.#telemetryIntervalMs <= 0) return
+    if (isRustSchedulerTopologyOwner()) return
     this.#telemetryTimer = setInterval(() => {
       if (this.#client.stopped || this.#telemetryInFlight) return
       this.#telemetryInFlight = true
@@ -4356,7 +4377,10 @@ export class SchedulerRuntime {
   }
 
   async promoteToLeader({ rebootstrap = true, startDrain = true } = {}) {
-    await this.#client.promoteToLeader({ rebootstrap, startDrain: startDrain && !isEmbeddedRustGateway() })
+    await this.#client.promoteToLeader({
+      rebootstrap: rebootstrap && !isRustSchedulerTopologyOwner(),
+      startDrain: startDrain && !rustOwnsSchedulerState(),
+    })
     this.#resetTelemetryTracking()
     if (this.#started) {
       this.#startTelemetryLoop()
@@ -4384,12 +4408,12 @@ export class SchedulerRuntime {
     this.#unsubLocalClearer = null
     if (this.#ownsClient) {
       return this.#client.shutdown({
-        drain: drain && !this.isStandby && !isEmbeddedRustGateway(),
+        drain: drain && !this.isStandby && !rustOwnsSchedulerState(),
         stopProcess,
         timeoutMs,
       })
     }
-    if (drain && !this.isStandby && !isEmbeddedRustGateway()) {
+    if (drain && !this.isStandby && !rustOwnsSchedulerState()) {
       await this.drainPersistenceNow().catch((err) => {
         this.#onError?.(err, { phase: 'shutdown_drain' })
       })
@@ -4399,6 +4423,9 @@ export class SchedulerRuntime {
 
   async syncConfigNow(reason = 'manual') {
     if (this.#client.stopped) return { ok: false, skipped: 'stopped', config_version: this.#configVersion }
+    if (isRustSchedulerTopologyOwner()) {
+      return { ok: true, applied: false, skipped: 'rust_topology_owner', config_version: this.#configVersion }
+    }
     if (this.#syncInFlight) {
       this.#syncPending = true
       return this.#syncInFlight
@@ -4616,6 +4643,11 @@ export class SchedulerRuntime {
     if (this.#client.stopped) return { ok: false, updated: 0 }
     const now = Date.now()
     const isExplicitArray = Array.isArray(updates)
+    // Rust topology owner builds and pushes the full/diff batches itself; only targeted updates
+    // from Node-side events still flow through.
+    if (!isExplicitArray && isRustSchedulerTopologyOwner()) {
+      return { ok: true, updated: 0, skipped: 'rust_topology_owner' }
+    }
     let batch = updates
     let snapshot = null
     if (!isExplicitArray) {
@@ -4741,6 +4773,7 @@ export class SchedulerRuntime {
   async drainPersistenceNow() {
     if (this.isStandby) return { skipped: 'standby', batches: 0, remaining: 0 }
     if (isEmbeddedRustGateway()) return { skipped: 'embedded_rust_gateway', batches: 0, remaining: 0 }
+    if (isRustSchedulerTopologyOwner()) return { skipped: 'rust_topology_owner', batches: 0, remaining: 0 }
     return this.#client.drainAll({ onDrain: (batch) => this.#persistDrainBatch(batch) })
   }
 
@@ -5996,7 +6029,7 @@ export class SchedulerRuntime {
     this.invalidateLiveSnapshot()
     this.#activePenaltiesCache = null
     let dbCleared = 0
-    if (opts.clearDbPenalties !== false && !this.isStandby && !isEmbeddedRustGateway()) {
+    if (opts.clearDbPenalties !== false && !this.isStandby && !rustOwnsSchedulerState()) {
       const parsed = parseNodeKey(key)
       const db = this.#resolveDb()
       const pgPool = this.#resolvePgPool(db)
@@ -6189,7 +6222,7 @@ export class SchedulerRuntime {
     this.invalidateLiveSnapshot()
 
     let dbDeleted = 0
-    if (opts.clearDb !== false && !this.isStandby && !isEmbeddedRustGateway()) {
+    if (opts.clearDb !== false && !this.isStandby && !rustOwnsSchedulerState()) {
       const db = this.#resolveDb()
       const pgPool = this.#resolvePgPool(db)
       const parsedNode = nodeKey ? parseNodeKey(nodeKey) : null
