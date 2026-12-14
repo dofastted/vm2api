@@ -1138,6 +1138,7 @@ export function createRoutingRuntime(ctx) {
       doc.pool = normalizePoolRouting(doc.pool)
       doc.vm = normalizeVmConfig(doc.vm)
       doc.dead_slot_reap = normalizeDeadSlotReapConfig(doc.dead_slot_reap)
+      doc.quota_cooldown_revalidation = normalizeQuotaCooldownRevalidationConfig(doc.quota_cooldown_revalidation)
       doc.credential_health = normalizeCredentialHealthPolicy(doc)
       doc.quota = {
         ...(doc.quota && typeof doc.quota === 'object' && !Array.isArray(doc.quota) ? doc.quota : {}),
