@@ -192,8 +192,9 @@ const callerBody = () => ({
 
 unixTest('API kernel gets translated current prompt or no request on translation failure', async () => {
   let output = 'Continue'
+  let policy = 'reject'
   const claudeTranslation = createTranslation(
-    { get: () => ({ enabled: true }) },
+    { get: () => ({ enabled: true, on_failure: policy }) },
     {
       envKey: 'fixture',
       fetchImpl: async (_, opts) => {
@@ -225,6 +226,19 @@ unixTest('API kernel gets translated current prompt or no request on translation
   const { received, response } = await apiBackendHop({ claudeTranslation, body })
   assert.equal(response.status, 503)
   assert.equal(received, null)
+  // forward policy: the original prompt reaches the kernel instead of a 503.
+  policy = 'forward'
+  const forwarded = createTranslation(
+    { get: () => ({ enabled: true, on_failure: policy }) },
+    {
+      envKey: 'fixture',
+      fetchImpl: async () => Response.json({ choices: [{ message: { content: '继续' }, finish_reason: 'stop' }] }),
+    },
+  )
+  const degraded = await apiBackendHop({ claudeTranslation: forwarded, body: structuredClone(body) })
+  assert.equal(degraded.response.status, 200, JSON.stringify(degraded.response.body))
+  assert.match(JSON.stringify(degraded.outbound.messages.at(-1)), /继续/)
+  assert.equal(forwarded.publicConfig().stats.degraded, 1)
 })
 
 unixTest('non-Anthropic API endpoints do not run Claude translation even with a Messages caller', async () => {

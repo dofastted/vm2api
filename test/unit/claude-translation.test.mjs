@@ -8,9 +8,19 @@ const msg = (content) => ({
   system: '系统不动',
   messages: [user('历史需求'), { role: 'assistant', content: '历史回复' }, user(content)],
 })
+// AbortSignal.timeout timers are unref'd; keep the loop alive while a fetch stalls.
+function stall(opts) {
+  return new Promise((_, reject) => {
+    const keep = setTimeout(reject, 5000)
+    opts.signal.addEventListener('abort', () => {
+      clearTimeout(keep)
+      reject(opts.signal.reason)
+    })
+  })
+}
 function fixture(reply, config = {}, options = {}) {
   const calls = []
-  let saved = { enabled: true, ...config }
+  let saved = { enabled: true, on_failure: 'reject', ...config }
   const service = createTranslation(
     {
       get: () => saved,
@@ -151,18 +161,20 @@ test('only typed answers to an explicitly paired AskUserQuestion are eligible', 
   await f.service.translate(input, { inbound: input, protocol: 'anthropic.messages' })
   assert.equal(f.calls.length, 1)
 })
-test('cancelled requests stop before calling DeepSeek; deadlines do not trigger extra attempts', async () => {
+test('cancelled requests stop before calling DeepSeek; a stalled attempt is retried once before timing out', async () => {
   const f = fixture(() => assert.fail())
   await assert.rejects(f.service.translate(msg('继续'), { signal: AbortSignal.abort() }), {
     code: 'translation_cancelled',
   })
   assert.equal(f.calls.length, 0)
+  let stalls = 0
   const timeout = createTranslation(
-    { get: () => ({ enabled: true, timeout_ms: 10 }) },
+    { get: () => ({ enabled: true, timeout_ms: 10, on_failure: 'reject' }) },
     {
       envKey: 'mock',
       fetchImpl: (_, opts) =>
         new Promise((_, reject) => {
+          stalls++
           const timer = setTimeout(reject, 200)
           opts.signal.addEventListener('abort', () => {
             clearTimeout(timer)
@@ -172,6 +184,68 @@ test('cancelled requests stop before calling DeepSeek; deadlines do not trigger 
     },
   )
   await assert.rejects(timeout.translate(msg('继续')), { code: 'translation_timeout' })
+  assert.equal(stalls, 2)
+})
+
+test('a stall on the first attempt recovers on the retry with a fresh deadline', async () => {
+  let n = 0
+  const service = createTranslation(
+    { get: () => ({ enabled: true, timeout_ms: 500 }) },
+    {
+      envKey: 'mock',
+      fetchImpl: (_, opts) => {
+        if (++n === 1) return stall(opts)
+        return Response.json({ choices: [{ message: { content: 'Continue' }, finish_reason: 'stop' }], usage: {} })
+      },
+    },
+  )
+  const { body, meta } = await service.translate(msg('继续'))
+  assert.equal(body.messages.at(-1).content, 'Continue')
+  assert.equal(meta.status, 'translated')
+  assert.equal(meta.retry_count, 1)
+})
+
+test('forward policy sends the original prompt on degradation; operator faults stay closed', async () => {
+  const cases = [
+    ['timeout', { timeout_ms: 500, max_retries: 0 }, (_, opts) => stall(opts)],
+    ['unavailable', {}, () => new Response(null, { status: 503 })],
+    ['invalid', {}, () => Response.json({ choices: [{ message: { content: '继续' }, finish_reason: 'stop' }] })],
+  ]
+  for (const [name, config, fetchImpl] of cases) {
+    const service = createTranslation({ get: () => ({ enabled: true, ...config }) }, { envKey: 'mock', fetchImpl })
+    const input = msg('继续')
+    const copy = structuredClone(input)
+    const out = await service.translate(input)
+    assert.deepEqual(out.body, copy, name)
+    assert.equal(out.meta.status, 'degraded', name)
+    assert.match(out.meta.code, /^translation_/, name)
+    assert.equal(out.reply, undefined, name)
+    assert.equal(service.publicConfig().stats.degraded, 1, name)
+    assert.equal(service.publicConfig().stats.failed, 0, name)
+  }
+  const auth = createTranslation(
+    { get: () => ({ enabled: true }) },
+    { envKey: 'mock', fetchImpl: () => new Response(null, { status: 401 }) },
+  )
+  await assert.rejects(auth.translate(msg('继续')), { code: 'translation_auth' })
+  const missing = createTranslation({ get: () => ({ enabled: true }) }, { envKey: '', fetchImpl: () => assert.fail() })
+  await assert.rejects(missing.translate(msg('继续')), { code: 'translation_key_missing' })
+  const cancelled = createTranslation(
+    { get: () => ({ enabled: true }) },
+    { envKey: 'mock', fetchImpl: () => assert.fail() },
+  )
+  await assert.rejects(cancelled.translate(msg('继续'), { signal: AbortSignal.abort() }), {
+    code: 'translation_cancelled',
+  })
+})
+
+test('on_failure defaults to forward, validates, and survives reload', async () => {
+  const service = createTranslation({ get: () => ({}), set() {} }, { envKey: 'mock' })
+  assert.equal(service.publicConfig().on_failure, 'forward')
+  assert.throws(() => service.save({ on_failure: 'drop' }), { code: 'translation_bad_config' })
+  assert.equal(service.save({ on_failure: 'reject' }).on_failure, 'reject')
+  const legacy = createTranslation({ get: () => ({ enabled: true, on_failure: 'bogus' }) }, { envKey: 'mock' })
+  assert.equal(legacy.publicConfig().on_failure, 'forward')
 })
 test('encrypted settings survive reload, cannot leak the key, can be turned off', async (t) => {
   const before = process.env.VM2API_DB_SECRET
@@ -254,7 +328,7 @@ test('5xx remains closed after configured retries and cancellation aborts a pend
   assert.equal(f.calls.length, 2)
   const ac = new AbortController()
   const service = createTranslation(
-    { get: () => ({ enabled: true }) },
+    { get: () => ({ enabled: true, on_failure: 'reject' }) },
     {
       envKey: 'fixture',
       fetchImpl: (_, opts) =>

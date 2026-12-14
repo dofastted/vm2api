@@ -6,14 +6,28 @@ import { convertScript } from './chinese.mjs'
 const reverse = { 'zh-en': 'en-zh', 'en-zh': 'zh-en', s2t: 't2s', t2s: 's2t' }
 const local = (mode) => mode === 's2t' || mode === 't2s'
 const setting = 'claude_translation'
+const failurePolicies = ['forward', 'reject']
+// Operator or client faults stay closed; translation quality and availability
+// faults degrade to the original prompt under the forward policy.
+const closedCodes = new Set([
+  'translation_bad_config',
+  'translation_bad_key',
+  'translation_key_missing',
+  'translation_key_locked',
+  'translation_encryption_required',
+  'translation_auth',
+  'translation_cancelled',
+])
 const defaults = {
   enabled: false,
   mode: 'zh-en',
   translate_replies: false,
   english_fallback: false,
   model: 'deepseek-flash',
-  timeout_ms: 5000,
+  timeout_ms: 8000,
   max_retries: 1,
+  // forward: send the original prompt when translation degrades; reject: 503.
+  on_failure: 'forward',
   input_price: 0,
   output_price: 0,
 }
@@ -26,6 +40,7 @@ function patchConfig(previous, patch, save) {
     !Object.hasOwn(reverse, config.mode) ||
     typeof config.translate_replies !== 'boolean' ||
     typeof config.english_fallback !== 'boolean' ||
+    !failurePolicies.includes(config.on_failure) ||
     typeof config.enabled !== 'boolean' ||
     typeof config.model !== 'string' ||
     !/^deepseek-[a-z0-9._-]{1,80}$/i.test(config.model) ||
@@ -65,6 +80,7 @@ export function createTranslation(
   if (typeof config.mode !== 'string' || !Object.hasOwn(reverse, config.mode)) config.enabled = false
   config.translate_replies = config.translate_replies === true
   config.english_fallback = config.english_fallback === true
+  if (!failurePolicies.includes(config.on_failure)) config.on_failure = defaults.on_failure
   const stats = {
     replies: 0,
     reply_fallbacks: 0,
@@ -74,6 +90,7 @@ export function createTranslation(
     english: 0,
     unchanged: 0,
     failed: 0,
+    degraded: 0,
     retries: 0,
     input_tokens: 0,
     output_tokens: 0,
@@ -264,15 +281,22 @@ export function createTranslation(
       return { body: translated, meta, reply }
     } catch (error) {
       const e = error instanceof TranslationError ? error : new TranslationError()
-      meta.status = 'failed'
       meta.code = e.code
       meta.reason = e.reason
+      stats.errors[e.code] = (stats.errors[e.code] || 0) + 1
+      if (c.on_failure === 'forward' && !closedCodes.has(e.code)) {
+        // Claude reads the original language; skip reply translation so a
+        // degraded provider cannot also stall the response stream.
+        meta.status = 'degraded'
+        stats.degraded++
+        return { body, meta }
+      }
+      meta.status = 'failed'
       e.meta = meta
       stats.failed++
-      stats.errors[e.code] = (stats.errors[e.code] || 0) + 1
       throw e
     } finally {
-      if (['translated', 'failed'].includes(meta.status)) account(c, meta, start)
+      if (['translated', 'failed', 'degraded'].includes(meta.status)) account(c, meta, start)
       else meta.duration_ms = Date.now() - start
     }
   }

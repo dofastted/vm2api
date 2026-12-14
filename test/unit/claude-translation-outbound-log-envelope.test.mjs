@@ -306,7 +306,7 @@ async function protocolKernelFixture(
 unixTest('slot receives only the translated current text across protocols', async (t) => {
   let output = 'Continue'
   const claudeTranslation = createTranslation(
-    { get: () => ({ enabled: true }) },
+    { get: () => ({ enabled: true, on_failure: 'reject' }) },
     {
       envKey: 'fixture',
       fetchImpl: async (_, opts) => {
