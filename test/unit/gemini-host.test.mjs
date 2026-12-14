@@ -4804,3 +4804,97 @@ print(json.dumps({
   assert.equal(pyOut.cfg_new_enabled, false)
   assert.deepEqual(pyOut.cfg_new_list, ['/v1internal:custom'])
 })
+
+test('gemini-nano-banana-3 default image model, policy, and OpenAI Responses SSE image_generation_call spec', async () => {
+  const {
+    DEFAULT_GEMINI_IMAGE_MODEL,
+    canonicalizeGeminiImageModel,
+    isGeminiDedicatedImageModel,
+    isGeminiRoutedImageModel,
+  } = await import('../../src/lib/gemini/handle-images.mjs')
+  const { resolveGeminiModelAlias, isAntigravityRoutedModel } = await import('../../src/lib/gemini/model-catalog.mjs')
+  const {
+    GEMINI_SEED_VERSION,
+    canonicalGeminiPolicyId,
+    isDefaultSupportedGeminiModel,
+    resolveGeminiModelFormatProfile,
+    seedGeminiPolicy,
+  } = await import('../../src/lib/protocol/gemini-model-policy.mjs')
+  const { createGeminiProtocolStreamEncoder, createGeminiEventDecoder } = await import('../../src/lib/protocol/gemini-convert.mjs')
+
+  assert.equal(DEFAULT_GEMINI_IMAGE_MODEL, 'gemini-nano-banana-3')
+  assert.equal(GEMINI_SEED_VERSION, 7)
+  assert.equal(canonicalizeGeminiImageModel(''), 'gemini-nano-banana-3')
+  assert.equal(canonicalizeGeminiImageModel('nano-banana-3'), 'gemini-nano-banana-3')
+  assert.equal(canonicalizeGeminiImageModel('nano-banana-2'), 'gemini-3.1-flash-image')
+  assert.equal(resolveGeminiModelAlias('nano-banana-3'), 'gemini-nano-banana-3')
+  assert.equal(resolveGeminiModelAlias('nano-banana-2'), 'gemini-3.1-flash-image')
+  assert.equal(isGeminiDedicatedImageModel('gemini-nano-banana-3'), true)
+  assert.equal(isGeminiDedicatedImageModel('nano-banana-3'), true)
+  assert.equal(isGeminiRoutedImageModel('gemini-nano-banana-3'), true)
+  assert.equal(isAntigravityRoutedModel('nano-banana-3'), true)
+
+  assert.equal(canonicalGeminiPolicyId('nano-banana-3'), 'gemini-nano-banana-3')
+  assert.equal(canonicalGeminiPolicyId('gemini-nano-banana-3'), 'gemini-nano-banana-3')
+  assert.equal(canonicalGeminiPolicyId('nano-banana-2'), 'gemini-3.1-flash-image')
+  assert.equal(isDefaultSupportedGeminiModel('gemini-nano-banana-3'), true)
+  assert.equal(isDefaultSupportedGeminiModel('nano-banana-3'), true)
+
+  const seed = seedGeminiPolicy()
+  assert.equal(seed.models['gemini-nano-banana-3']?.display_name, 'Nano Banana 3')
+  assert.deepEqual(seed.models['gemini-nano-banana-3']?.aliases, ['nano-banana-3'])
+  assert.equal(seed.models['gemini-nano-banana-3']?.capabilities?.supports_thinking, false)
+
+  const profile = resolveGeminiModelFormatProfile('gemini-nano-banana-3', { target: 'antigravity', policy: seed })
+  assert.equal(profile.media.supports_image_output, true)
+  assert.deepEqual(profile.media.allowed_response_modalities, ['TEXT', 'IMAGE'])
+  assert.equal(profile.thinking.supported, false)
+
+  // Verify OpenAI Responses SSE encoder emits image_generation_call spec events cleanly
+  // without duplicating base64 `result` in `response.output_item.added`.
+  const enc = createGeminiProtocolStreamEncoder('openai-responses', { model: 'gemini-nano-banana-3' })
+  const imgFrame = JSON.stringify({
+    candidates: [
+      {
+        content: {
+          role: 'model',
+          parts: [{ inlineData: { mimeType: 'image/jpeg', data: 'QUJDREVGRw==' } }],
+        },
+        finishReason: 'STOP',
+      },
+    ],
+  })
+  const dec = createGeminiEventDecoder()
+  const parsedEvents = []
+  dec.decodeSseFrame(`data: ${imgFrame}\n\n`, (ev) => parsedEvents.push(ev))
+  let sseOut = ''
+  for (const ev of parsedEvents) sseOut += enc.push(ev)
+  sseOut += enc.push({ kind: 'done', finishReason: 'STOP' })
+  const events = []
+  for (const block of sseOut.split('\n\n')) {
+    const evLine = block.split('\n').find((l) => l.startsWith('event: '))
+    const dataLine = block.split('\n').find((l) => l.startsWith('data: '))
+    if (evLine && dataLine) {
+      events.push({ event: evLine.slice(7).trim(), data: JSON.parse(dataLine.slice(6)) })
+    }
+  }
+  const added = events.find((e) => e.event === 'response.output_item.added')
+  const completed = events.find((e) => e.event === 'response.image_generation_call.completed')
+  const done = events.find((e) => e.event === 'response.output_item.done')
+  assert.ok(added, 'must emit response.output_item.added')
+  assert.equal(added.data.item.type, 'image_generation_call')
+  assert.equal(added.data.item.status, 'in_progress')
+  assert.equal(added.data.item.result, undefined, 'added event must not duplicate base64 result')
+  assert.ok(completed, 'must emit response.image_generation_call.completed')
+  assert.equal(completed.data.item_id, added.data.item.id)
+  assert.ok(done, 'must emit response.output_item.done')
+  assert.equal(done.data.item.status, 'completed')
+  assert.equal(done.data.item.result, 'QUJDREVGRw==')
+
+  // Also verify OpenAI Chat Completions SSE encoder emits Markdown data URL cleanly
+  const chatEnc = createGeminiProtocolStreamEncoder('openai-chat', { model: 'gemini-nano-banana-3' })
+  let chatSse = ''
+  for (const ev of parsedEvents) chatSse += chatEnc.push(ev)
+  chatSse += chatEnc.push({ kind: 'done', finishReason: 'STOP' })
+  assert.ok(chatSse.includes('data:image/jpeg;base64,QUJDREVGRw=='), 'openai-chat SSE must carry inline data URL')
+})

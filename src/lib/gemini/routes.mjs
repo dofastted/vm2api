@@ -2231,7 +2231,7 @@ async function recoverGeminiEligibility(env, check, observation, runtime, slotPr
   const { id, proxyId, proxyUrl, egressOptions, callHost, checkStartedAtMs, pool, ownerUserId } = check
   const proof = confirmedGeminiEligibility(env, checkStartedAtMs)
   if (!proof || !env.inference_binding || !Array.isArray(env.models)) return false
-  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image'))
+  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image') && !m.includes('nano-banana'))
   if (!model) return false
   const report = await observation
   const verdict = report?.verdict
