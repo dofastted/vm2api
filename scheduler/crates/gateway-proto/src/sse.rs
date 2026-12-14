@@ -366,6 +366,7 @@ pub struct SseStreamProcessor {
     persona_maskers: BTreeMap<usize, PersonaTextStreamMasker>,
     persona_block_types: BTreeMap<usize, CompactString>,
     json_parse_count: usize,
+    downstream_chunks_sent: u64,
     captured_response_buf: Vec<u8>,
     captured_response_total_bytes: usize,
     captured_response_truncated: bool,
@@ -410,6 +411,7 @@ impl SseStreamProcessor {
             persona_maskers: BTreeMap::new(),
             persona_block_types: BTreeMap::new(),
             json_parse_count: 0,
+            downstream_chunks_sent: 0,
             captured_response_buf: Vec::new(),
             captured_response_total_bytes: 0,
             captured_response_truncated: false,
@@ -437,7 +439,9 @@ impl SseStreamProcessor {
         self.tx
             .send(chunk)
             .await
-            .map_err(|_| ProtoError::DownstreamClosed)
+            .map_err(|_| ProtoError::DownstreamClosed)?;
+        self.downstream_chunks_sent = self.downstream_chunks_sent.saturating_add(1);
+        Ok(())
     }
 
     pub fn take_captured_response(&mut self) -> Option<CapturedSseResponse> {
@@ -499,6 +503,11 @@ impl SseStreamProcessor {
     /// Number of JSON parses performed across the entire stream (0 for RawFastPath deltas!).
     pub fn json_parse_count(&self) -> usize {
         self.json_parse_count
+    }
+
+    /// Number of downstream SSE chunks actually delivered through `tx`.
+    pub fn downstream_chunks_sent(&self) -> u64 {
+        self.downstream_chunks_sent
     }
 
     /// Mark that the upstream stream timed out before finishing (disables `max_tokens` closure).

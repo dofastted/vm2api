@@ -1291,6 +1291,16 @@ pub fn classify_upstream_http_response(
             retry_after_sec: None,
             ..Default::default()
         },
+        409 | 410 => UpstreamHttpClassification {
+            error_class: ErrorClass::Client4xx,
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("upstream_error"),
+            retry_after_sec: signals.retry_after_sec,
+            ..Default::default()
+        },
         404 | 405 | 413 | 415 | 422 => UpstreamHttpClassification {
             error_class: ErrorClass::Client4xx,
             retryable: false,
