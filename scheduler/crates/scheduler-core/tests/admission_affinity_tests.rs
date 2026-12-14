@@ -8743,3 +8743,153 @@ async fn ensure_fresh_snapshot_respects_request_max_wait_ms() {
         t0.elapsed()
     );
 }
+
+#[tokio::test]
+async fn mixed_pool_full_queue_wake_never_dispatches_across_native_model_families() {
+    let codex_member = member_cfg("codex_vm:gpt1", NodeType::CodexVm, "gpt1", 0);
+    let gemini_member = member_cfg("gemini_env:gem1", NodeType::GeminiEnv, "gem1", 1);
+    let codex_node = node_cfg(
+        "codex_vm:gpt1",
+        NodeType::CodexVm,
+        "gpt1",
+        Provider::Openai,
+        8,
+        1,
+        1,
+    );
+    let gemini_node = node_cfg(
+        "gemini_env:gem1",
+        NodeType::GeminiEnv,
+        "gem1",
+        Provider::Google,
+        8,
+        1,
+        1,
+    );
+    let pool = PoolConfig {
+        id: PoolId::from("pool_mixed_handoff"),
+        slug: CompactString::const_new("mixed-handoff"),
+        name: CompactString::const_new("Mixed Handoff"),
+        provider_scope: ProviderScope::Mixed,
+        queue_wait_ms: 1_500,
+        queue_max: 16,
+        members: vec![codex_member.clone(), gemini_member.clone()],
+        ..Default::default()
+    };
+
+    let req_gem_probe = base_req(
+        "req_static_gem",
+        "pool_mixed_handoff",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "s_gem_static",
+        None,
+    );
+    let req_gpt_probe = base_req(
+        "req_static_gpt",
+        "pool_mixed_handoff",
+        "gpt-5.4",
+        ModelFamily::Openai,
+        "s_gpt_static",
+        None,
+    );
+    assert!(!scheduler_core::admission::request_matches_static_node(
+        &pool,
+        &codex_member,
+        &codex_node,
+        &req_gem_probe,
+    ));
+    assert!(!scheduler_core::admission::request_matches_static_node(
+        &pool,
+        &gemini_member,
+        &gemini_node,
+        &req_gpt_probe,
+    ));
+    assert!(scheduler_core::admission::request_matches_static_node(
+        &pool,
+        &gemini_member,
+        &gemini_node,
+        &req_gem_probe,
+    ));
+    assert!(scheduler_core::admission::request_matches_static_node(
+        &pool,
+        &codex_member,
+        &codex_node,
+        &req_gpt_probe,
+    ));
+
+    let eng = Arc::new(boot_escape_engine(
+        vec![pool],
+        vec![codex_node, gemini_node],
+    ));
+
+    // Fill both 1-concurrency native slots in the mixed pool.
+    let gpt_hold = eng
+        .acquire(base_req(
+            "gpt-hold",
+            "pool_mixed_handoff",
+            "gpt-5.4",
+            ModelFamily::Openai,
+            "s-gpt-1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(gpt_hold.selected_node.node_key, "codex_vm:gpt1");
+
+    let gem_hold = eng
+        .acquire(base_req(
+            "gem-hold",
+            "pool_mixed_handoff",
+            "gemini-2.5-pro",
+            ModelFamily::Gemini,
+            "s-gem-1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(gem_hold.selected_node.node_key, "gemini_env:gem1");
+
+    // Enqueue a second Gemini request while `gemini_env:gem1` is saturated.
+    let eng_waiter = Arc::clone(&eng);
+    let waiter = tokio::spawn(async move {
+        eng_waiter
+            .acquire(base_req(
+                "gem-queued",
+                "pool_mixed_handoff",
+                "gemini-2.5-pro",
+                ModelFamily::Gemini,
+                "s-gem-2",
+                None,
+            ))
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !waiter.is_finished(),
+        "Gemini request must wait in pool queue"
+    );
+
+    // Releasing the Codex slot MUST NOT wake the queued Gemini request onto `codex_vm:gpt1`.
+    release_ok_with_ttft(&eng, &gpt_hold.lease_id, 20);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !waiter.is_finished(),
+        "releasing CodexVm in mixed pool must not hand off to queued Gemini request"
+    );
+
+    // Releasing the Gemini slot now wakes the queued Gemini request onto `gemini_env:gem1`.
+    release_ok_with_ttft(&eng, &gem_hold.lease_id, 20);
+    let woken = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("queued Gemini request must wake after Gemini slot releases")
+        .unwrap()
+        .unwrap();
+    assert_eq!(woken.selected_node.node_key, "gemini_env:gem1");
+    assert_eq!(
+        woken.explain.affinity.why,
+        Some(AffinityWhy::PoolFullQueueWake)
+    );
+    release_ok_with_ttft(&eng, &woken.lease_id, 20);
+}

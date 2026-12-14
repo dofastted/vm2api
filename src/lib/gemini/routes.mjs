@@ -1225,7 +1225,6 @@ function resolveEffectiveMaxConcurrency(value, liveNode) {
   const liveRaw = Number(liveNode?.max_concurrency)
   const liveMax = Number.isSafeInteger(liveRaw) && liveRaw > 0 ? liveRaw : null
   if (configured == null && liveMax == null) return null
-  if (value?.auth_method !== 'api_key') return 1
   return liveMax ?? configured
 }
 
@@ -2232,7 +2231,7 @@ async function recoverGeminiEligibility(env, check, observation, runtime, slotPr
   const { id, proxyId, proxyUrl, egressOptions, callHost, checkStartedAtMs, pool, ownerUserId } = check
   const proof = confirmedGeminiEligibility(env, checkStartedAtMs)
   if (!proof || !env.inference_binding || !Array.isArray(env.models)) return false
-  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image'))
+  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image') && !m.includes('nano-banana'))
   if (!model) return false
   const report = await observation
   const verdict = report?.verdict
@@ -9392,7 +9391,7 @@ export function createGeminiPublicHandler({
       headers: req.headers,
       poolId: poolAccess.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
-      requestedModel: requested?.model || '',
+      requestedModel: targetModel || requested?.model || '',
     })
     // Requests rejected before dispatch keep the inbound identity; dispatch replaces it
     // when a tool continuation resumes another scheduler session.
@@ -9680,19 +9679,28 @@ export function createGeminiPublicHandler({
       }
     }
     const codexStyleKey = stickyRouter?.extractPoolKey?.(req, body, { platform: 'gemini' }) || null
+    const isExplicitCodexStyleKey = Boolean(codexStyleKey && !/:ch:/.test(codexStyleKey))
     const previousResponseId =
       !isCompactTurn && typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()
         ? body.previous_response_id.trim()
         : null
     const passthroughHeaders = extractCodexPassthroughHeaders(req.headers)
-    const stickySeed = stickyHeader || previousResponseId || deriveFirstUserFingerprint() || ''
+    const derivedIdentitySeed =
+      inboundIdentity?.sessionId &&
+      typeof inboundIdentity?.sessionSource === 'string' &&
+      inboundIdentity.sessionSource !== 'generated_random' &&
+      !inboundIdentity.isEphemeralProbe
+        ? `sid:${inboundIdentity.sessionId}`
+        : ''
+    const stickySeed = stickyHeader || previousResponseId || derivedIdentitySeed || deriveFirstUserFingerprint() || ''
     const stickyKey =
-      codexStyleKey || (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
+      (isExplicitCodexStyleKey ? codexStyleKey : null) ||
+      (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
     const hasExplicitSessionSeed = Boolean(
       stickyHeader ||
         previousResponseId ||
         parsed?.conversationId ||
-        codexStyleKey ||
+        isExplicitCodexStyleKey ||
         (typeof body?.prompt_cache_key === 'string' && body.prompt_cache_key.trim()),
     )
     const hasClientTools = Boolean(

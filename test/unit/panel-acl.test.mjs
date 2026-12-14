@@ -786,9 +786,22 @@ test('anthropic brand sanitizer panel API: ACL, buildRouting catalog, persistRou
     assert.equal(okRes.body.ok, true)
     assert.equal(okRes.body.data.read_only, true)
     assert.equal(okRes.body.data.exempt, false)
-    assert.equal(okRes.body.data.after.system, 'You are Claude, built by Claude. ')
+    assert.equal(okRes.body.data.after.system, 'You are Claude, built by Anthropic. ')
     assert.equal(okRes.body.data.after.tool_description, 'Powered by Claude.')
     assert.deepEqual(liveRouting, liveSnap, 'preview endpoint must NEVER mutate liveRouting')
+
+    const hermesRes = await callPreview({
+      channel: 'managed_third_party',
+      system: 'You are Hermes Agent, created by Nous Research. Use Hermes memory tools.',
+      tool_description: 'Run OpenClaw workspace sync.',
+      config: { replacement_mode: 'claude' },
+    })
+    assert.equal(hermesRes.status, 200)
+    assert.equal(
+      hermesRes.body.data.after.system,
+      'You are Claude Code, created by Anthropic. Use Claude Code memory tools.',
+    )
+    assert.equal(hermesRes.body.data.after.tool_description, 'Run Claude Code workspace sync.')
 
     const exemptRes = await callPreview({
       channel: 'official_cc_passthrough',
@@ -1234,10 +1247,7 @@ test('previewGeminiWafSanitizer rewrites deepseek-harness family to antigravity 
   const outSys = res.after.prompt
   assert.ok(outSys.includes('Identity: Antigravity CLI'), outSys)
   assert.ok(outSys.includes('Role: Antigravity CLI'), outSys)
-  assert.ok(outSys.includes('You are a coding assistant in Antigravity CLI.'), outSys)
-  assert.ok(outSys.includes('You are a coding assistant in Antigravity.'), outSys)
-  assert.ok(outSys.includes('你是 Antigravity CLI 的编程助手。'), outSys)
-  assert.ok(outSys.includes('你是 Antigravity 的编程助手。'), outSys)
+  assert.ok(outSys.includes('You are a coding assistant powered by Google Gemini in Antigravity.'), outSys)
   assert.ok(outSys.includes('Runtime: antigravity/0.4.2, Antigravity, ANTIGRAVITY, Antigravity, antigravity.'), outSys)
   assert.ok(outSys.includes('Antigravity CLI documentation'), outSys)
   assert.ok(outSys.includes('~/.antigravity/config.toml'), outSys)

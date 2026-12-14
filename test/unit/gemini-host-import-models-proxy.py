@@ -818,6 +818,13 @@ def test_e_default_session_model_prefers_supported_gemini_and_skips_blocked_3p()
         pick({"call_models": ["gemini-3.1-flash-image"]}, requested_model="gemini-4-neon-disabled")
         == "gemini-3.1-flash-image"
     )
+    assert host_mod._is_image_output_model("gemini-nano-banana-3")
+    assert host_mod._is_image_output_model("gemini-3.1-flash-image")
+    assert not host_mod._is_image_output_model("gemini-nano-banana-3-disabled")
+    assert (
+        pick({"call_models": ["gemini-nano-banana-3"]}, requested_model="gemini-4-neon-disabled")
+        == "gemini-nano-banana-3"
+    )
     # Empty call_models falls back to NATIVE_DEFAULT_MODEL
     assert pick({"call_models": []}) == "gemini-3.8-flash-medium"
 

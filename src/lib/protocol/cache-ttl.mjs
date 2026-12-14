@@ -935,12 +935,88 @@ function penultimateUserIndex(messages) {
   return -1
 }
 
+/** Empty control turns and thinking-only turns have no cacheable block. */
+function isStampableMessage(message) {
+  if (!message || typeof message !== 'object') return false
+  const content = message.content
+  if (typeof content === 'string') return content.trim().length > 0
+  if (!Array.isArray(content) || content.length === 0) return false
+  return content.some((block) => {
+    if (typeof block === 'string') return block.trim().length > 0
+    return block != null && typeof block === 'object' && !isThinkingNode(block)
+  })
+}
+
+function stampableMessageIndices(messages) {
+  if (!Array.isArray(messages)) return []
+  const indices = []
+  for (let i = 0; i < messages.length; i++) {
+    if (isStampableMessage(messages[i])) indices.push(i)
+  }
+  return indices
+}
+
+function messageHasCacheControl(message) {
+  if (!message || typeof message !== 'object') return false
+  if (message.cache_control != null) return true
+  return (
+    Array.isArray(message.content) &&
+    message.content.some(
+      (block) => block != null && typeof block === 'object' && !isThinkingNode(block) && block.cache_control != null,
+    )
+  )
+}
+
+/**
+ * True when the conversation's tail window (last `tailWindow` stampable messages)
+ * carries an active cache breakpoint, or when top-level automatic caching is set.
+ * A static marker stuck on `messages[0]` does NOT cover a growing multi-turn tail.
+ */
+export function hasTailMessageBreakpoint(body, { tailWindow = 2 } = {}) {
+  if (!body || typeof body !== 'object') return true
+  if (body.cache_control != null) return true
+  const indices = stampableMessageIndices(body.messages)
+  if (indices.length === 0) return true
+  const windowSize = Math.max(1, Number(tailWindow) || 2)
+  const tailSlice = indices.slice(-Math.min(windowSize, indices.length))
+  return tailSlice.some((idx) => messageHasCacheControl(body.messages[idx]))
+}
+
+/**
+ * Final-boundary rolling tail-breakpoint guard (#4195):
+ * On rewritten/fixed-official multi-turn conversations whose tail has no active
+ * breakpoint (e.g. only a stale head marker survived, or every message marker
+ * disappeared), stamp the last cacheable non-thinking block with a monotonic-safe
+ * TTL and re-enforce the `<= limit - reservedSystemBreakpoints` budget so stale
+ * anchors yield to the active tail.
+ */
+export function ensureRollingMessageTailBreakpoint(
+  body,
+  { ttl = DEFAULT_CACHE_TTL, limit = 4, reservedSystemBreakpoints = 0, tailWindow = 2, requireMultiTurn = true } = {},
+) {
+  if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || body.messages.length === 0) return body
+  if (body.cache_control != null) return body
+  const indices = stampableMessageIndices(body.messages)
+  if (indices.length === 0) return body
+  if (requireMultiTurn && indices.length < 2) return body
+  if (hasTailMessageBreakpoint(body, { tailWindow })) return body
+  const maxTotal = Number.isInteger(limit) && limit >= 0 ? limit : 4
+  const reserved =
+    Number.isInteger(reservedSystemBreakpoints) && reservedSystemBreakpoints > 0 ? reservedSystemBreakpoints : 0
+  const maxAllowed = Math.max(0, maxTotal - reserved)
+  if (maxAllowed <= 0) return body
+  const priorShort = listCacheMarkers(body).some((marker) => marker.ttl !== '1h')
+  const effectiveTtl = priorShort ? '5m' : normalizeCacheTtl(ttl)
+  const tailIdx = indices[indices.length - 1]
+  const messages = stampMessageTail(body.messages, tailIdx, effectiveTtl)
+  if (messages === body.messages) return body
+  return repairCacheBreakpoints({ ...body, messages }, { limit: maxAllowed, fallbackTtl: ttl, fillMissing: false })
+}
+
 /** Empty control turns have no block to hang cache_control on. */
 function lastStampableMessageIndex(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
-    const content = messages[i]?.content
-    if (typeof content === 'string' && content) return i
-    if (Array.isArray(content) && content.length > 0) return i
+    if (isStampableMessage(messages[i])) return i
   }
   return -1
 }
@@ -1029,6 +1105,9 @@ export function applyCacheBreakpoints(body, { ttl = DEFAULT_CACHE_TTL, config, i
   }
   const mode = cfg.preserve_client && hasMessageBreakpoint(out.messages) ? 'fill' : cfg.messages
   out = applyMessageBreakpoints(out, target, mode)
+  if (cfg.preserve_client && mode === 'fill' && !hasTailMessageBreakpoint(out)) {
+    out = ensureRollingMessageTailBreakpoint(out, { ttl: target, limit: 4, requireMultiTurn: true })
+  }
   return enforceCacheTtlOrder(out, target)
 }
 

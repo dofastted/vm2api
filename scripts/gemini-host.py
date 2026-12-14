@@ -115,8 +115,8 @@ MAX_ENVIRONMENTS = 256
 MAX_CONCURRENCY = 64
 MAX_LIVE_ACP_SESSIONS = 256
 MAX_QUEUE = 64
-DEFAULT_ENV_CONCURRENCY = 20
-DEFAULT_MAX_SESSIONS = 20
+DEFAULT_ENV_CONCURRENCY = 10
+DEFAULT_MAX_SESSIONS = 10
 ELIGIBILITY_PROBE_INTERVAL = 180.0
 MAX_ACCOUNTS_PER_DAEMON = 256
 DEFAULT_ACCOUNTS_PER_DAEMON = 50
@@ -529,7 +529,7 @@ DEFAULT_RUNTIME_POLICY = {
 
 # `agy models` lists text/agent models only; image-output models such as
 # gemini-3.1-flash-image are known from the upstream model catalog.
-_IMAGE_OUTPUT_MODEL_RE = re.compile(r"^gemini-[a-z0-9._-]*-image(?:-[a-z0-9._-]+)?\Z", re.I)
+_IMAGE_OUTPUT_MODEL_RE = re.compile(r"^(?:gemini-[a-z0-9._-]*-image(?:-[a-z0-9._-]+)?|gemini-nano-banana-[a-z0-9._-]+)\Z", re.I)
 
 
 def _is_image_output_model(model):

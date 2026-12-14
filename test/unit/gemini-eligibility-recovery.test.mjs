@@ -117,6 +117,27 @@ async function recoveryFixture(t, now = Date.parse('2026-11-26T12:00:00Z')) {
   }
 }
 
+test('SchedulerRuntime uses concurrency defaults while preserving per-account overrides', () => {
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({ gemini: { pool: { max_concurrency_per_account: 10 } } }),
+    geminiScheduler: {
+      listEnvironments: () => [
+        { id: 'oauth-default', auth_method: 'oauth', max_concurrency: 20 },
+        { id: 'oauth-override', auth_method: 'oauth', max_concurrency: 7 },
+        { id: 'oauth-fallback', auth_method: 'oauth' },
+      ],
+    },
+  })
+
+  const snapshot = runtime.buildConfigSnapshot()
+  assert.equal(snapshot.nodes.find((node) => node.node_id === 'oauth-default').capacity.max_concurrency, 20)
+  assert.equal(snapshot.nodes.find((node) => node.node_id === 'oauth-override').capacity.max_concurrency, 7)
+  assert.equal(snapshot.nodes.find((node) => node.node_id === 'oauth-fallback').capacity.max_concurrency, 10)
+  assert.deepEqual(snapshot.gemini_turn_bindings['gemini_env:oauth-default'].resources, [])
+})
+
 test('Gemini eligibility recovery requires a fresh, clean full account check, not a cached or partial 200', async (t) => {
   const { now, env, slotPrefs, check, calls } = await recoveryFixture(t)
   const good = env.account

@@ -346,6 +346,56 @@ function sanitizeMovedCacheControl(cacheControl) {
   return Object.keys(rest).length > 0 ? rest : null
 }
 
+function isThinkingBlock(block) {
+  return block?.type === 'thinking' || block?.type === 'redacted_thinking'
+}
+
+/**
+ * Carry a dropped block's `cache_control` backward onto the nearest preceding
+ * cacheable (non-thinking) block in `messages[0..upToCount)`. Preserves any
+ * existing breakpoint already sitting on that block without duplicating it.
+ *
+ * @param {object[]} messages mutable array of messages
+ * @param {number} upToCount exclusive upper index bound
+ * @param {object | null | undefined} cacheControl raw or sanitized cache_control
+ * @returns {boolean} true when attached or already anchored on the predecessor
+ */
+export function attachCarriedCacheControl(messages, upToCount, cacheControl) {
+  const cc = sanitizeMovedCacheControl(cacheControl)
+  if (!cc || cc.type !== 'ephemeral' || !Array.isArray(messages)) return false
+  const limit = Math.min(Math.max(0, Number(upToCount) || 0), messages.length)
+  for (let i = limit - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (!msg || typeof msg !== 'object') continue
+    if (typeof msg.content === 'string') {
+      if (!msg.content.trim()) continue
+      messages[i] = {
+        ...msg,
+        content: [{ type: 'text', text: msg.content, cache_control: { ...cc } }],
+      }
+      return true
+    }
+    if (!Array.isArray(msg.content) || msg.content.length === 0) continue
+    for (let j = msg.content.length - 1; j >= 0; j--) {
+      const block = msg.content[j]
+      if (typeof block === 'string') {
+        if (!block.trim()) continue
+        const nextContent = msg.content.slice()
+        nextContent[j] = { type: 'text', text: block, cache_control: { ...cc } }
+        messages[i] = { ...msg, content: nextContent }
+        return true
+      }
+      if (!block || typeof block !== 'object' || isThinkingBlock(block)) continue
+      if (block.cache_control != null) return true
+      const nextContent = msg.content.slice()
+      nextContent[j] = { ...block, cache_control: { ...cc } }
+      messages[i] = { ...msg, content: nextContent }
+      return true
+    }
+  }
+  return false
+}
+
 function makeMovedTextBlock(text, cacheControl) {
   const wrapped = wrapSystemReminderText(text)
   if (!wrapped) return null
@@ -408,8 +458,17 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true,
   const moved = []
   // movedAt[i] = how many kept messages precede the system turn that block moved[i] came from.
   const movedAt = []
+  // Breakpoints dropped when a boilerplate/blank system block is stripped; carried backward
+  // onto the nearest preceding cacheable block so rolling prefix caching never breaks (#4195).
+  const droppedBreakpoints = []
   const kept = []
   let changed = false
+  const recordDroppedBreakpoint = (cacheControl) => {
+    const cc = sanitizeMovedCacheControl(cacheControl)
+    if (cc && cc.type === 'ephemeral') {
+      droppedBreakpoints.push({ at: kept.length, cacheControl: cc })
+    }
+  }
   const pushMovedText = (rawText, cacheControl = null) => {
     const stripped = stripBillingLinesFromText(rawText)
     const effective = dropBoilerplate
@@ -417,9 +476,15 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true,
       : stripped !== rawText
         ? stripped.trim()
         : rawText
-    if (!effective.trim()) return false
+    if (!effective.trim()) {
+      recordDroppedBreakpoint(cacheControl)
+      return false
+    }
     const text = wrapReminder ? wrapSystemReminderText(effective) : effective
-    if (!text) return false
+    if (!text) {
+      recordDroppedBreakpoint(cacheControl)
+      return false
+    }
     const cc = sanitizeMovedCacheControl(cacheControl)
     moved.push(cc == null ? { type: 'text', text } : { type: 'text', text, cache_control: cc })
     movedAt.push(kept.length)
@@ -430,17 +495,30 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true,
       kept.push(msg)
       continue
     }
-    const hasTurnControl = msg.output_config != null || msg.clear_at != null || msg.cache_control != null
+    const hasStructuralControl = msg.output_config != null || msg.clear_at != null
     const roleChanged = msg.role !== 'system'
+    const stripEmptyTurnCacheControl = (source) => {
+      if (source.cache_control == null) return source
+      recordDroppedBreakpoint(source.cache_control)
+      const { cache_control: _dropped, ...rest } = source
+      return rest
+    }
     if (typeof msg.content === 'string') {
       if (msg.content.trim()) {
         pushMovedText(msg.content)
         changed = true
-        if (hasTurnControl) kept.push({ ...msg, role: 'system', content: [] })
-      } else if (hasTurnControl) {
-        if (roleChanged) changed = true
-        kept.push(roleChanged ? { ...msg, role: 'system', content: [] } : msg)
+        if (hasStructuralControl) {
+          const base = stripEmptyTurnCacheControl(msg)
+          kept.push({ ...base, role: 'system', content: [] })
+        } else if (msg.cache_control != null) {
+          recordDroppedBreakpoint(msg.cache_control)
+        }
+      } else if (hasStructuralControl) {
+        const base = stripEmptyTurnCacheControl(msg)
+        if (roleChanged || base !== msg) changed = true
+        kept.push(roleChanged || base !== msg ? { ...base, role: 'system', content: [] } : msg)
       } else {
+        if (msg.cache_control != null) recordDroppedBreakpoint(msg.cache_control)
         changed = true
       }
       continue
@@ -462,6 +540,7 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true,
             pushMovedText(block.text, block.cache_control ?? null)
             extractedAny = true
           } else {
+            recordDroppedBreakpoint(block.cache_control ?? null)
             droppedBlank = true
           }
         } else if (block != null) {
@@ -471,21 +550,28 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true,
       if (extractedAny || droppedBlank || roleChanged) changed = true
       if (remaining.length > 0) {
         kept.push(extractedAny || droppedBlank || roleChanged ? { ...msg, role: 'system', content: remaining } : msg)
-      } else if (hasTurnControl) {
-        kept.push(extractedAny || droppedBlank || roleChanged ? { ...msg, role: 'system', content: [] } : msg)
+      } else if (hasStructuralControl) {
+        const base = stripEmptyTurnCacheControl(msg)
+        if (base !== msg) changed = true
+        kept.push(
+          extractedAny || droppedBlank || roleChanged || base !== msg ? { ...base, role: 'system', content: [] } : msg,
+        )
       } else {
+        if (msg.cache_control != null) recordDroppedBreakpoint(msg.cache_control)
         changed = true
       }
       continue
     }
-    if (hasTurnControl) {
-      if (roleChanged) changed = true
-      kept.push(roleChanged ? { ...msg, role: 'system' } : msg)
+    if (hasStructuralControl) {
+      const base = stripEmptyTurnCacheControl(msg)
+      if (roleChanged || base !== msg) changed = true
+      kept.push(roleChanged || base !== msg ? { ...base, role: 'system' } : msg)
     } else {
+      if (msg.cache_control != null) recordDroppedBreakpoint(msg.cache_control)
       changed = true
     }
   }
-  return { moved, movedAt, messages: kept, changed }
+  return { moved, movedAt, droppedBreakpoints, messages: kept, changed }
 }
 
 /**
@@ -502,7 +588,7 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true,
  * @param {number[]} origins origins[i] = number of kept messages preceding blocks[i]'s system turn
  * @returns {{ messages: object[], lead: object[] }} `lead` goes in front of the first user turn
  */
-export function placeSystemTextInHistory(messages, blocks, origins) {
+export function placeSystemTextInHistory(messages, blocks, origins, droppedBreakpoints = []) {
   const out = messages.slice()
   const lead = []
   const tails = new Map()
@@ -530,6 +616,12 @@ export function placeSystemTextInHistory(messages, blocks, origins) {
           ? [...user.content, ...extra]
           : extra
     out[at] = { ...user, content }
+  }
+  if (Array.isArray(droppedBreakpoints) && droppedBreakpoints.length > 0) {
+    for (const entry of droppedBreakpoints) {
+      if (!entry || entry.cacheControl == null) continue
+      attachCarriedCacheControl(out, entry.at, entry.cacheControl)
+    }
   }
   return { messages: out, lead }
 }
@@ -586,12 +678,17 @@ export function dedupAndRelocateSystemForFixedOfficial(body, { officialTraffic =
       effectiveText = thirdPartyRelocatableText(block.text)
       if (!effectiveText) continue
     }
-    const movedBlock = makeMovedTextBlock(effectiveText, block.cache_control)
+    // Scheme A (#4195): in fixed-official mode, gateway/CRAG owns the `system[]`
+    // cache prefix and `resolveCacheTtl` has already captured the caller's TTL
+    // intent. Never migrate a `system[]` breakpoint into `messages[0]`, where it
+    // becomes a static head marker that consumes message budget, can invert TTLs,
+    // and blinds downstream rolling tail-breakpoint guards.
+    const movedBlock = makeMovedTextBlock(effectiveText, null)
     if (movedBlock) movedFromSystem.push(movedBlock)
   }
 
   const fromMessages = officialTraffic
-    ? { moved: [], movedAt: [], messages: body.messages.slice(), changed: false }
+    ? { moved: [], movedAt: [], droppedBreakpoints: [], messages: body.messages.slice(), changed: false }
     : extractThirdPartySystemMessages(body.messages, { wrapReminder: true, dropBoilerplate: true })
 
   const hadSystem = Object.hasOwn(body, 'system') && body.system !== undefined
@@ -600,7 +697,12 @@ export function dedupAndRelocateSystemForFixedOfficial(body, { officialTraffic =
 
   const placed = officialTraffic
     ? { messages: fromMessages.messages, lead: [] }
-    : placeSystemTextInHistory(fromMessages.messages, fromMessages.moved, fromMessages.movedAt)
+    : placeSystemTextInHistory(
+        fromMessages.messages,
+        fromMessages.moved,
+        fromMessages.movedAt,
+        fromMessages.droppedBreakpoints,
+      )
   const leading = [...movedFromSystem, ...placed.lead]
   const messages = prependLeadingBlocks(placed.messages, leading)
 
@@ -635,13 +737,18 @@ export function relocateThirdPartySystem(
   if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return none
   const { move: movedFromSystem, keep: keptSystem } = partitionSystem(body.system, { onlyForeign })
   const fromMessages = onlyForeign
-    ? { moved: [], movedAt: [], messages: body.messages.slice(), changed: false }
+    ? { moved: [], movedAt: [], droppedBreakpoints: [], messages: body.messages.slice(), changed: false }
     : extractThirdPartySystemMessages(body.messages, { wrapReminder: true })
   const moved = [...movedFromSystem, ...fromMessages.moved]
-  if (!moved.length) return none
+  if (!moved.length && !fromMessages.droppedBreakpoints.length) return none
   const placed = onlyForeign
     ? { messages: fromMessages.messages, lead: [] }
-    : placeSystemTextInHistory(fromMessages.messages, fromMessages.moved, fromMessages.movedAt)
+    : placeSystemTextInHistory(
+        fromMessages.messages,
+        fromMessages.moved,
+        fromMessages.movedAt,
+        fromMessages.droppedBreakpoints,
+      )
   // Caller `system` text and system turns with no earlier user turn lead the first user turn.
   const leading = [...movedFromSystem, ...placed.lead]
   const messages = prependLeadingBlocks(placed.messages, leading)

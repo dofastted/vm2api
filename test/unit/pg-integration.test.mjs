@@ -2334,3 +2334,27 @@ test('non-primary PG repositories isolate async reads and writes across two live
     await primary.close()
   }
 })
+
+test('PgSyncDb exec: a statement failing mid-script rolls back and does not pin the connection in 25P02', {
+  skip: !PG_URL,
+}, async () => {
+  const store = await openTestDatabase({ prefix: 'vm2api_t_syncexec' })
+  try {
+    const { db } = store
+    db.exec('CREATE TABLE sync_exec_probe (id INTEGER PRIMARY KEY)')
+    assert.throws(
+      () =>
+        db.exec(
+          'BEGIN; INSERT INTO sync_exec_probe (id) VALUES (1); INSERT INTO sync_exec_probe (id) VALUES (1); COMMIT;',
+        ),
+      (err) => err?.code === '23505',
+    )
+    assert.equal(db.isTransaction, false)
+    // Before the fix the worker kept the aborted client pinned, so every later call failed with 25P02.
+    assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM sync_exec_probe').get().n), 0)
+    db.exec('INSERT INTO sync_exec_probe (id) VALUES (2)')
+    assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM sync_exec_probe').get().n), 1)
+  } finally {
+    await store.close()
+  }
+})

@@ -1,5 +1,100 @@
 # Changelog
 
+## 2.0.203 — 2026-12-14 · 修复第三方 system 提示词与提醒块前置触发上游拦截（#4225，Fixes #4184）：第三方 system/提醒块移至用户正文下方、4-gram 整段移除近似 CC 提示词与身份，并扩充 Rust/Node Anthropic WAF 厂牌词表与分类自然替换
+
+本版按 `dev → main` 正式发版，打包 `v2.0.202` 之后合入 `origin/dev`（`0e5a63544`）的修复 PR `#4225`（解决 issue `#4184` 根因）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本，未改动 `refusal_guard` 既有封禁策略；直接升级控制面镜像至 `v2.0.203` 即可生效。
+
+- **第三方 `system` 与提醒块移至用户正文下方并保持 KV-Cache 前缀一致**（#4225，Fixes #4184）：
+  - `scheduler/crates/gateway-platform/src/cc_native.rs` 将 `StagedMessage::Conversation` 拆分为 `blocks` 与 `reminder_blocks`，所有 `user` 轮次（含跨轮合并与 OpenAI Chat/Responses/Gemini 单字符串前置 `<system-reminder>` 拼接）统一按 `[tool_result..., 用户正文..., 搬迁 system 提醒块..., 入站用户提醒块...]` 排布，保持 Turn 1 → Turn 2 `messages[0]` KV-Cache 前缀一致；`scheduler/crates/gateway-proto/src/body_prep.rs` 同步改为置于用户正文下方。
+- **基于 4-gram 近似度整段移除近似 CC 提示词与身份声明**（#4225）：
+  - 在 `scheduler/crates/gateway-proto/src/body_prep.rs` 新增代码围栏保护的 `strip_near_cc_prompts_and_identities` 与基于 4-gram Jaccard/containment 的 `is_near_official_cc_section`（内置 CC 2.1.241/2.1.337 权威语料），按 `# Heading`/空行段落级移除官方/近似 CC 段落、行首与内联 CC/SDK 身份句及 Cowork `<application_details>`，同时完整保留非官方自定义规则、`# Environment Variables`、代码围栏内容与 Explore/Compact 提示词，并接入 `wire/anthropic.rs`。
+- **Rust 主线与 Node 面板预览 Anthropic WAF 厂牌词表扩充与类别自然替换**（#4225）：
+  - 在 Rust `scheduler/crates/gateway-sanitize/src/anthropic.rs` 与 Node `src/lib/protocol/anthropic-brand-sanitizer.mjs` 扩充国内外主流编程 Harness/Agent 与厂商词表（覆盖 Hermes/Nous Research/OpenClaw/OpenCode/CodeBuddy/Trae/Cline/Roo Code/Windsurf 等），`claude` 模式下按类别自然替换为 Anthropic 厂牌三元组（Harness/CLI/IDE → `Claude Code`、模型名 → `Claude`、厂商 → `Anthropic`），并在受管轨道对明确 Harness 与 `Nous Research` 覆盖非疑问句规则；保留普通用户正文、Turn 2+ 历史、代码块、疑问句、`React Native Hermes engine`/`database cursor`/`Raspberry Pi`/`llama.cpp`/`百度 BD-09` 防误伤及官方 CC 透传/API 直连 100% 豁免。
+- **验证与未验证项**：PR `#4225`（commit `0e5a63544`，PR CI run `49282097280` 与 `dev` CI run `49283228814` 全绿；含 Rust `cargo fmt`/`clippy`/`cargo test --workspace` 1145 passed、Node `test:contracts` 12/12、`test:ci` 6/6、`panel-route-coverage` 4/4 及 4/4 手破验收：`system_below_user`、`near_cc_shingle`、`anthropic_waf_rust`、`anthropic_waf_node` 全部精准触发 FAIL 并在恢复后 PASS）已合入 `origin/dev`（`0e5a63544`）；`deploy/payload.json` 与 `v2.0.202` 逐字节一致，无新增 PostgreSQL 迁移。**未验证**：发版切版提交尚未在生产机 `ph24`/`dididi` 实槽回放；多架构控制面镜像与全套发布资产由 `release.yml` 流水线构建并校验。
+
+## 2.0.202 — 2026-12-14 · 恢复 Anthropic & Gemini 非官方工具三段式 `mcp__ext__*` 桥接（#4220、#4223），修复 Gemini `stickyKey` 绕过模型感知 `inboundIdentity` 导致跨模型工具批次 400 冲突（#4226）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.201` 之后合入 `origin/dev`（`1ec4b421e`）的 3 个修复 PR（`#4220`、`#4223`、`#4226`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本；直接升级控制面镜像至 `v2.0.202` 即可默认生效（`routing.compatibility.tool_name_rewrite` 默认 `true`，同时彻底消除原生 Gemini 路由跨模型同 prompt 下的 `stickyKey` / `outboundConversationId` 碰撞）。
+
+- **非官方 Anthropic 工具三段式 `mcp__ext__*` 桥接与双端对齐**（#4220）：
+  - **对齐 CC 2.1.337 真实抓包口径**：在 `scheduler/crates/gateway-proto/src/body_prep.rs` 恢复 `sanitize_mcp_ext_tool_name` 与 `wire_tool_name_with_spec`，除官方 Claude Code 内置工具（`official_builtin_names` 69 项）、Anthropic 原生 server tool 及合规三段式 `mcp__<server>__<tool>` 外，其余所有非官方工具统一桥接为 `mcp__ext__<sanitized_name>` 并在响应中无损还原为调用方原名。
+  - **收口直通绕过与配置接入**：`scheduler/crates/gateway-sanitize/src/anthropic.rs` 接入 `routing.compatibility.tool_name_rewrite`（默认 `true`），移除直通绕过，同步更新 Node `anthropic-policy.mjs` 与 8 组 golden 向量。
+- **Gemini 通道非 MCP 与第三方 Harness 工具三段式 `mcp__ext__*` 桥接**（#4223）：
+  - 在 `scheduler/crates/gateway-sanitize/src/gemini_waf.rs`、`gateway-proto/src/body_prep.rs`、`wire/gemini.rs` 与 `gateway-upstream/src/unified.rs` 为 `GeminiCrag` 与 `GoogleAiPlan` 双通道补齐非 MCP / 第三方 Harness 工具的出站 `mcp__ext__*` 桥接与流式/非流式回包无损还原。
+- **Gemini `stickyKey` 跨模型会话隔离修复**（#4226）：
+  - 修复 `src/lib/gemini/routes.mjs` 在无显式会话头时绕过已含 `canonicalModel`/`systemFp`/`toolsFp` 的 SSOT `inboundIdentity.sessionId`，改用不含模型的 `:ch:` 内容指纹生成 `stickyKey`，导致 `scheduler.mjs:getConversationMemory` 在不同模型发送相同首轮 prompt 时复用前一个模型的 `outboundConversationId` 并覆盖同账号上另一模型的 parked `tool_use`（引发 `400 a tool batch requires exactly one result for each tool_use id`）。
+  - 仅保留非 `:ch:` 显式会话键作为显式 `stickyKey`，其余优先采用 `sid:<inboundIdentity.sessionId>`，并在 `test/unit/gemini-host.test.mjs` 补充跨模型 `stickyKey` 隔离回归测试。
+- **验证与未验证项**：PR `#4220`（head `226dca35d`）、PR `#4223`（`0c7656d95`）与 PR `#4226`（head `173b0fc53`，`changes`/`backend`/`ci` 全绿 + 手破复现通过）均已合入 `origin/dev`（`1ec4b421e`）；`deploy/payload.json` 与 `v2.0.201` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与发布资产由 `release.yml` 流水线构建并校验。
+
+## 2.0.201 — 2026-12-14 · 修复原生 Gemini 路由跨模型共享 `scheduler_session_id` 导致工具批次 400 冲突（#4212）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.200` 之后合入 `origin/dev`（`658183250`）的修复 PR `#4212`。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本；升级控制面镜像至 `v2.0.201` 即可消除原生 Gemini 路由不同模型共用同一 `scheduler_session_id` 引发的工具调用批次碰撞，配合 CF R2 已发布的 `CRAGGemini 0.6.35`（`payload-2026.12.14-gemini-0.6.35`）可完整修复 `400 a tool batch requires exactly one result for each tool_use id`。
+
+- **原生 Gemini 路由跨模型会话隔离修复**（#4212）：
+  - 修复 `src/lib/gemini/routes.mjs` 在 `supportsStream === true` 路径下 `requested` 为 `null`，向 `resolveSchedulerIdentity` 传入 `requestedModel: ""` 导致不同模型（如 `gemini-4-carbon`、`gemini-4-neon`、`gemini-4-hydrogen`）在相同首轮 prompt 下哈希为同一 `scheduler_session_id` 并相互覆盖 parked tool call 的问题。
+  - 改为传入 `requestedModel: targetModel || requested?.model || ""`，并补充跨模型会话隔离回归单测（`test/unit/gemini-host.test.mjs`）。
+- **验证与未验证项**：PR `#4212`（head `b1cdd8aa0`，CI run `49263974110`：`changes`、`backend`、`ci` 全绿，含本地 `test:ci` 6/6、`test:contracts` 3/3、Gemini 回归 66/66 及手破复现）已合入 `origin/dev`（`658183250`）；配套内核 `CRAGGemini 0.6.35`（`dofastted/antigravity-cli-proxy#72`/`#73`，`payload-2026.12.14-gemini-0.6.35`）已在 `rust:1.98-bookworm` 完成编译签名（`<= GLIBC_2.34`，零密钥轮换，已 `shred -u` 明文核心）并全量上传 CF R2。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构镜像与全套发布资产由 `release.yml` 流水线构建并校验。
+
+## 2.0.200 — 2026-12-14 · 修复 Rust 网关 OpenAI Chat/Responses 流式与非流式 `MediaOutput` 生图编码并对齐 Gemini 图像输出路由与 `image_generation` 工具映射（#4210），新增集群槽镜像构建 dangling 层清理防磁盘耗尽（#4209）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.199` 之后合入 `origin/dev`（`632b544ef`）的 2 个修复 PR（`#4209`、`#4210`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本 `scripts/gemini-host.py`；直接升级控制面镜像至 `v2.0.200` 即可生效（如需配合 OpenAI raw wire 原生生图 SSE 编码，宿主机 CRAGGemini 可同步升级至 `0.6.34`）。
+
+- **Rust 网关 `MediaOutput` 编码与 Gemini 图像输出路由修复**（#4210）：
+  - **OpenAI Chat Completions 图像编码**：`scheduler/crates/gateway-proto/src/wire/openai_chat.rs` 中 `OpenAiChatStreamEncoder` 与 `OpenAiChatResponseRenderer` 不再静默丢弃 `FlatStreamEvent::MediaOutput` / `FlatBlock::Media`，统一编码为 Markdown data URI（`![image](data:<mime>;base64,...)`）并与 Node SSOT 对齐。
+  - **OpenAI Responses `image_generation_call` 规范对齐**：`scheduler/crates/gateway-proto/src/wire/openai_responses.rs` 中 `OpenAiResponsesStreamEncoder` 按 OpenAI Responses 规范依次发射 `response.output_item.added`（`status: "in_progress"`，不重复塞入 base64 `result`）→ `response.image_generation_call.completed` → `response.output_item.done`（携带完整 `result`）并写入 `response.completed.output`；`OpenAiResponsesResponseRenderer` 同步输出标准 `image_generation_call` 项。
+  - **Gemini `image_generation` 工具映射与默认生图模型对齐**：`scheduler/crates/gateway-platform/src/gemini_native.rs` 与 `scheduler/crates/gateway-bin/src/p2_routes.rs` 将 OpenAI Responses `tools: [{"type": "image_generation"}]` 映射为 `generationConfig.responseModalities: ["TEXT", "IMAGE"]` 与 `imageConfig`（不泄漏至 Gemini `tools[]`），将 `nano-banana` 纳入非思考模型判定，并将默认图像模型与别名对齐为 `gemini-nano-banana-3`。
+  - **Node 侧 Gemini 图像输出协议路由**：`src/lib/gemini/scheduler.mjs` 新增 `shouldUseGeminiWireForImageOutput`，对 OpenAI Chat/Responses 生图请求统一经 `gemini` wire 与 `gemini-convert.mjs` 编码标准输出。
+- **集群槽镜像构建 dangling 层自动清理**（#4209）：
+  - 在 `src/lib/cluster/docker-remote.mjs` 与 `src/lib/cluster/placement.mjs` 中，每个成功预热的 kernel 镜像即清理自身旧标签并执行 dangling-only prune；磁盘空间不足清理后至多重试一次，构建失败轮次结束时再次清理 dangling 层（不动其他仓库镜像、无 force 删除），防止失败构建持续占满节点磁盘。
+- **验证与未验证项**：PR `#4209`（head `4ad2b3abe`：`node --check`、`cluster-slot-image-warm` 12/12、关联集群单测 10/10、`test:ci` 6/6、`test:contracts` 3/3 与手破验证均通过）与 PR `#4210`（head `4dab45ded`：`cargo fmt --check`、`gateway-proto` 142/142、`gateway-platform` 93/93、`p2_routes::tests::gemini_image_routing`、`cargo check --workspace`、`gemini-host.test.mjs` 与 `test:contracts` 均通过）均已验收合入 `origin/dev`（`632b544ef`）；`deploy/payload.json` 与 `v2.0.199` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与发布资产由 `release.yml` 流水线构建并校验。
+
+## 2.0.199 — 2026-12-14 · 修复固定官方模式剥离 `<total_tokens>` 样板块丢失尾部 `cache_control` 断点并建立 Node/Rust 双端断点守恒与尾部滚动守卫（#4202，Fixes #4195），补齐 Rust 网关 SSE 保活饿死与非流式 55s 超时保护（#4201）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.198` 之后合入 `origin/dev`（`89f665887`）的 3 个合并 PR（`#4201`、`#4202`、`#4204`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本，直接升级控制面镜像至 `v2.0.199` 即可生效。
+
+- **Prompt Cache 断点守恒与尾部滚动覆盖双端加固**（#4202，Fixes #4195）：
+  - **消除 `system[]` 迁入 `messages[0]` 静态假断点（对齐原生 CC 2.1.337 / CRAG 布局）**：固定官方模式（`official` / `official_full`）下，Node `dedupAndRelocateSystemForFixedOfficial()` 与 Rust `assemble_cc_messages()` 将调用方 `system[]` 文本包入 `<system-reminder>` 迁入 `messages[0]` 时不再复制其 `cache_control`（TTL 意图已由入站解析保留），释放消息区断点槽给滚动断点并避免 `m0` 僵尸断点欺骗下游兜底或引发 TTL 倒挂。
+  - **块剥离断点守恒（Backward Carry-Over）**：Node 在 `third-party-system.mjs` 新增 `attachCarriedCacheControl()`，统一收口 `extractThirdPartySystemMessages()` → `placeSystemTextInHistory()` / `foldThirdPartyRoleSystemMessages()` / `relocateThirdPartySystem()`，剥离 `<total_tokens>N tokens left</total_tokens>`、空白块、billing/boilerplate 等样板块时将附着的 `cache_control`（剥离 `scope: "global"`）向前顺延至紧邻的最近可缓存非 `thinking` 块；Rust 在 `body_prep.rs` 对齐 standalone `<total_tokens>` 识别，并在 `cc_native.rs`（`StagedMessage::CarryBreakpoint`、`attach_carried_breakpoint_to_out_messages`）与 `crag_uds.rs`（`carry_system_cache_control_backward`）实现同等向前顺延转移。
+  - **出站尾部覆盖终态守卫与预留预算对齐**：Node 在 `cache-ttl.mjs` 新增 `hasTailMessageBreakpoint()` 与 `ensureRollingMessageTailBreakpoint()`，接入 `crag-print-prompt.mjs`（`budgetCragV4TemplateCache`）、`outbound-attempt.mjs`（`fixedDirectSpec` / `shapedFallback`）、`cache-ttl.mjs`（`applyCacheBreakpoints`）与 `handle-protocol.mjs`（`renderApiAttemptBody`）；Rust 在 `apply_cc_2_1_337_rolling_cache_and_repair()` 中确保多轮对话尾部无断点时强制补打并按 `4 - reserved_gateway_system_breakpoints` 优先淘汰陈旧/注入断点，保障长对话跨轮前缀稳定与单调 TTL。
+- **Rust 网关 SSE 保活饿死与非流式 55s 504 修复**（#4201）：
+  - 在 `scheduler/crates/gateway-proto/src/{sse.rs,wire/anthropic.rs}` 与 `scheduler/crates/gateway-upstream/src/{unified.rs,failover.rs}` 细化下游有效输出计数与保活策略，仅在成功向下游发送非空数据后重置保活计时；Raw 与转换流按块状态为 Claude CLI 发送 `ping` 或 noop delta 并补齐 failover 保活；整合 `#4198` 的 `message_start` 顺序、实质进展超时与 `409`/`410` 处理，避免长思考期间约 127s 静默断连及非流式 55s 504。
+- **合并历史基线同步**（#4204）：对齐 `main`/`dev` 合并基线（零文件变更），消除双 merge base 误报冲突。
+- **验证与未验证项**：PR `#4201`（head `16286e733`：`changes`、`rust`、`ci` 全绿）、PR `#4202`（head `5bc738e82`：`changes`、`backend`、`rust`、`ci` 全绿，含本地 Node CLI replay 9/9 基线对照与 Rust `+1.86.0 check-gate` 1,125/1,125 通过及手破验证）与 PR `#4204`（head `83e68856e`，零文件变更基线对齐）均已验收合入 `origin/dev`（`89f665887`）；`deploy/payload.json` 与 `v2.0.198` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与发布资产由 `release.yml` 流水线构建并校验。
+
+## 2.0.198 — 2026-12-14 · P0 热修：修复非流式长响应 55s 误杀触发 409 冷却死循环、补齐 CRAG 终态 409/410 透传与流式保活饿死（#4198），支持 `gemini-nano-banana-3` 默认图像模型与 Responses SSE 规范（#4196）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.197` 之后合入 `origin/dev`（`916d25c81`）的 2 个修复 PR（`#4196`、`#4198`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json` 与 `docker/`；本版更新了宿主机脚本 `scripts/gemini-host.py`（#4196，将 `gemini-nano-banana-*` 纳入图像输出模型识别），启用宿主机 `vm2api-gemini` 的实例升级控制面后建议按需同步更新宿主机脚本；升级控制面镜像至 `v2.0.198` 即可修复非流式长对话 55s 中断与 `409 partial_provider_output_nonretryable` 连续重试风暴。
+
+- **Rust 网关历史对话恢复 / 非流式 55s 误杀 / 409 透传 / 保活饿死热修**（#4198）：
+  - **解除非流式长响应 55s 硬超时误杀**：在 `native_anthropic_nonstream_eligible` 与 `collect_full_response_from_upstream` 中增加 `sse_frame_is_substantive_progress` 判定——上游仅发 `message_start`/`ping` 时继续受 55s pre-commit deadline 约束，一旦收到实质内容帧后切换为按实质进展刷新的 `stream_idle_timeout_ms`（180s），并在进展后停滞超时返回 504 且 `retryable: false`，彻底消除长输出非流式请求被 55s 切断后触发 CRAG `409 partial_provider_output_nonretryable` 30s 冷却死循环的问题。
+  - **CRAG 终态 `409` / `410` 透传对齐 Node SSOT**：在 `quota_headers.rs` 将 HTTP `409`/`410` 归类为 `ErrorClass::Client4xx`（0 重试、0 切号），并在 `unified.rs` 补齐 `x-should-retry: false`、`Retry-After`（优先上游头或 `details.retry_after_sec > 0`）、保留终态 409 `error.type` 与白名单 `error.details`，阻止客户端 SDK 5–7 次连续重试风暴。
+  - **修复流式保活饿死与 `message_start` 乱序**：`SseStreamProcessor` 记录真实下发分片计数 `downstream_chunks_sent`，raw-SSE 与非 raw-SSE 两条流式泵均改为仅在真实向下游发送字节时才重置 `keepalive_interval`（避免缓冲 `compaction_delta` / 空 thinking 帧期间下游静默断连）；`AnthropicStreamEncoder::keepalive` 在已收到 `MessageStart` 且未发出 `message_start` 时先发 `message_start` 再发 `event: ping`。
+- **Gemini `gemini-nano-banana-3` 默认图像模型与模型策略对齐**（#4196）：
+  - 将 `DEFAULT_GEMINI_IMAGE_MODEL` 切换为 `gemini-nano-banana-3`（映射别名 `nano-banana-3`、`nano-banana-2 -> gemini-3.1-flash-image`），补齐 `gemini-model-policy.mjs` 种子与迁移（`storedSeedVersion < 7`）、`scripts/gemini-host.py` 图像输出模型正则、eligibility 恢复模型筛选排除 `nano-banana` 以及 Responses SSE 转换规范对齐。
+- **验证与未验证项**：PR `#4198`（head `f05b8f89c`，CI run `49247384628`：`changes`、`rust`、`ci` 全绿，含 5 组手破验证）与 PR `#4196`（head `df6acc7b0`，CI run `49244451878`：`changes`、`backend`、`ci` 全绿）均已验收合入 `origin/dev`（`916d25c81`）；`deploy/payload.json` 与 `v2.0.197` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；待 `release.yml` 构建完成后上线验证。
+
+## 2.0.197 — 2026-12-14 · P0 热修：修复 Rust 网关启用 state Redis 时无 session Gemini 请求误报 `503 gemini_turn_state_unavailable`（#4191）
+
+本版为 `v2.0.196` 的紧急 P0 修复版，按 `dev → main` 正式发版，包含 PR `#4191`。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本，升级控制面镜像至 `v2.0.197` 即可恢复无 session Gemini 调用。
+
+- **Rust 网关 Gemini 无 session 租约热修**（#4191）：
+  - 修复 `v2.0.196`（#4172）放开 OAuth 账号级互斥后，无 `session` 请求向 `TurnPool::claim_scoped(Vec::new(), None)` 传入空 keys 列表，在启用 state Redis 的环境中被 `cache.gemini_turn_lease` 拒为 `None` 并返回 `503 Gemini turn unavailable`（`gemini_turn_state_unavailable`）的问题。
+  - 在 `scheduler/crates/gateway-upstream/src/gemini_turn.rs` 新增无锁变体 `Lease::None` 对空 keys 短路跳过 Redis 租约与本地锁，完整保留无 session 请求的取消确认生命周期；带 `session` 请求继续严格走 Redis 共享租约与 fail-closed 保护。
+- **验证与未验证项**：PR `#4191`（head `121285761`，CI run `49233970802`：`changes`、`rust`、`ci` 全绿）及手破验证（修复前新单测真实复现 503 `gemini_turn_state_unavailable`，修复后通过）均已验收；`deploy/payload.json` 与 `v2.0.196` 一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放，待 `release.yml` 构建完成后推送升级并实测恢复。
+
+## 2.0.196 — 2026-12-14 · 恢复 Gemini / CRAGGemini OAuth 多并发与默认 10 并发（#4172）、Gemini WAF 国内外 Harness 与大厂牌全轨道清洗并统一替换为 Google/Gemini/Antigravity（#4169）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.195` 之后至 `origin/dev`（`25aac8959`）合入的两个紧急修复 PR（`#4169`、`#4172`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.195` 已核验载荷清单与 `geminiPublicKeyPin`）与 `docker/`；本版同步调整了宿主机脚本 `scripts/gemini-host.py` 的单账号默认并发上限为 `10`（仍支持面板/账号 `1–64` 自定义覆盖），启用宿主机 `vm2api-gemini` 的实例升级控制面后建议同步更新 `scripts/gemini-host.py` 并按需重启。
+
+- **Gemini / CRAGGemini OAuth 并发恢复与默认并发收敛**（#4172）：
+  - **解除单账号/同代理/同出口 IP 硬锁 1 并发**：移除调度器容量层对非 `api_key`（Antigravity OAuth）账号的硬编码 `: 1` 与面板有效并发钳制，Node 与 Rust 双端网关移除 `env`、`proxy`、`ip`、`principal` 全局 1 并发互斥锁，全面恢复单账号 `1–64` 自定义多并发及同代理/同出口 IP 跨账号并发能力。
+  - **保留核心安全边界**：Node 与 Rust 网关继续保留「同一 `session` 串行租约」、取消未确认前的租约隔离保护，以及 `waf_sanitizer` 必开门控（关闭时返回不可 failover 的 `503 gemini_waf_required`）。
+  - **统一默认并发为 `10`**：将后端路由配置、默认 `routing.json`、宿主机 `gemini-host.py`、调度器 fallback、Web 面板默认配置与文档中的默认单账号并发及会话上限统一调整为 `10`（显式自定义值继续生效）。
+- **Gemini WAF 国内外 Harness 与大厂牌彻底清洗替换**（#4169）：
+  - **全受管轨道零残留替换为 Google 厂牌**：扩充带词边界与防误伤规则的国内外主流 Coding Harness、大模型与厂商词表（覆盖字节 Trae/MarsCode/豆包/扣子/火山引擎、腾讯 CodeBuddy/WorkBuddy/混元、阿里 Qoder/通义灵码/Qwen Code/阿里云/百炼、百度 Comate/文心快码/ERNIE/千帆、月之暗面 Kimi CLI/Moonshot、DeepSeek、智谱 GLM/ChatGLM/CodeGeeX、MiniMax/海螺及主流国际 Harness），在 `system` 身份声明、`system` 普通规则、`<instructions>`/`<identity>` 锚点与 `tool description` 四个受管轨道彻底清零并统一替换为 `Antigravity` / `Gemini` / `Google`（129 厂牌 × 4 轨道 = 516 样本实测 0 残留、516/516 严格二次幂等）。
+  - **不变量守卫**：保持 fenced/inline 代码块保护、常见技术词防误伤、`thought`/`thoughtSignature` 不可变、普通 `user` 对话业务事实保留，以及 Google API Key 直连通道（`target='gemini'`）零 `Antigravity` 泄漏。
+- **验证与未验证项**：PR #4169（CI run `49211881722`）与 PR #4172（CI run `49213932656`，含 Node/Web/Python/Rust 全套门禁）均已全绿合入 `origin/dev`（`25aac8959`）；`deploy/payload.json` 与 `v2.0.195` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与全套发布资产由 `release.yml` 流水线构建并校验。
+
 ## 2.0.195 — 2026-12-14 · Agent Sessions 严格防跨槽重放（#4154）、Anthropic SSE/超时/RPM/缓存韧性加固（#4152）、`scheduler-core` 并发与时限防护（#4077）、Gemini 旁路拦截 UI 与强制更新无损恢复（#4151、#4150、#4145）、中转 Key `device_id_trust` 与 Claude Desktop 2.1.345 / Codex 并发展示（#4141、#4143、#4149）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.194` 之后至 `origin/dev`（`4fdead450`）合入的全部 9 个 PR（`#4145`、`#4150`、`#4149`、`#4141`、`#4143`、`#4077`、`#4152`、`#4151`、`#4154`）。**升级后需要做的事**：新增纯增量 PostgreSQL 迁移 `036_api_keys_device_id_trust.sql`（`ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS device_id_trust TEXT NOT NULL DEFAULT 'trusted'`，蓝绿兼容，控制面启动自动执行）；未改动 `deploy/payload.json`（沿用 `v2.0.194` 已核验载荷清单与 `geminiPublicKeyPin`）与 `docker/`；本版更新了宿主机脚本 `scripts/gemini-host.py` 与 `scripts/gemini-maintenance.py`（#4150、#4151），启用宿主机 `vm2api-gemini` 与 `vm2api-gemini-maintenance` 的实例升级控制面后请同步更新宿主机脚本并重启对应服务。

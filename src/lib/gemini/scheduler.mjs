@@ -198,6 +198,34 @@ function isThinkingDisabledInput(rawBody, parsedIr = null, explicitThinkingDisab
   return false
 }
 
+export function shouldUseGeminiWireForImageOutput({
+  target,
+  supportsGeminiWire,
+  inboundProtocol,
+  passthroughInput,
+  resolved,
+  parsedIr,
+}) {
+  if (target !== 'antigravity' || !supportsGeminiWire) return false
+  if (inboundProtocol !== 'openai-responses' && inboundProtocol !== 'openai-chat') return false
+  if (isGeminiDedicatedImageModel(resolved?.upstreamModel) || isGeminiDedicatedImageModel(resolved?.publicId)) {
+    return true
+  }
+  if (
+    Array.isArray(passthroughInput?.tools) &&
+    passthroughInput.tools.some((t) => t && typeof t === 'object' && t.type === 'image_generation')
+  ) {
+    return true
+  }
+  if (
+    Array.isArray(parsedIr?.generationConfig?.responseModalities) &&
+    parsedIr.generationConfig.responseModalities.some((m) => String(m || '').toUpperCase() === 'IMAGE')
+  ) {
+    return true
+  }
+  return false
+}
+
 function hasBodyExplicitThinkingOrEffort(outboundBody, wireProtocol, parsedIr = null) {
   const body = outboundBody && typeof outboundBody === 'object' ? outboundBody : null
   if (!body) return false
@@ -6038,29 +6066,29 @@ export function createGeminiScheduler({
             lastAuthMethod = authMethod
             const target = authMethod === 'api_key' ? 'gemini' : 'antigravity'
             if (target === 'antigravity') {
-              const keys = [`env:${id}`, `proxy:${proxyId}`]
-              if (turnSessionKey) keys.push(turnSessionKey)
-              if (boundRequestIp) keys.push(`ip:${boundRequestIp}`)
-              const principal = typeof account.email === 'string' ? account.email.trim().toLowerCase() : ''
-              if (principal) keys.push(`principal:${crypto.createHash('sha256').update(principal).digest('hex')}`)
               const wafDisabled =
                 policy.waf_sanitizer.enabled === false ||
                 (promptPolicy?.wafSanitizer ?? promptPolicy?.waf_sanitizer)?.enabled === false
-              if (!wafDisabled) turnLease = await acquireTurn(keys)
-              if (!turnLease) {
+              if (wafDisabled) {
                 admissionDenied = true
-                const code = wafDisabled
-                  ? 'gemini_waf_required'
-                  : turnLease === false
-                    ? 'gemini_operation_busy'
-                    : 'gemini_turn_state_unavailable'
-                const denied = fail(503, code)
+                const denied = fail(503, 'gemini_waf_required')
                 denied.localError = true
-                denied.retryable = !wafDisabled
                 denied.failoverable = false
                 throw denied
               }
-              if (turnLease.signal) {
+              if (turnSessionKey) {
+                turnLease = await acquireTurn([turnSessionKey])
+                if (!turnLease) {
+                  admissionDenied = true
+                  const code = turnLease === false ? 'gemini_operation_busy' : 'gemini_turn_state_unavailable'
+                  const denied = fail(503, code)
+                  denied.localError = true
+                  denied.retryable = true
+                  denied.failoverable = false
+                  throw denied
+                }
+              }
+              if (turnLease?.signal) {
                 turnSignal = signal ? AbortSignal.any([signal, turnLease.signal]) : turnLease.signal
               }
               turnSignal?.throwIfAborted()
@@ -6329,6 +6357,14 @@ export function createGeminiScheduler({
             let outboundBody = null
             let outboundBodyMeta = null
             const passthroughInput = canonicalized?.body || effectiveRawInboundBody
+            const requiresGeminiWireForImageOutput = shouldUseGeminiWireForImageOutput({
+              target,
+              supportsGeminiWire,
+              inboundProtocol,
+              passthroughInput,
+              resolved,
+              parsedIr,
+            })
 
             if (
               target === 'antigravity' &&
@@ -6362,6 +6398,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-responses' &&
               supportsOpenAIResponsesWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
@@ -6391,6 +6428,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-chat' &&
               supportsOpenAIChatWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
@@ -7838,7 +7876,7 @@ export function createGeminiScheduler({
     async images({
       kind = 'generations',
       body,
-      model = 'gemini-3.1-flash-image',
+      model = DEFAULT_GEMINI_IMAGE_MODEL,
       requestId = `gem_img_${crypto.randomBytes(12).toString('hex')}`,
       ownerScope = PLATFORM_SCOPE,
       allowedEnvIds = null,
@@ -7903,7 +7941,9 @@ export function createGeminiScheduler({
         const dedicatedImageModel = isGeminiDedicatedImageModel(canonicalImageModel)
         const policyAllowsImageModel =
           isGeminiModelEnabled(activeModelPolicy, effectiveModel) ||
-          (dedicatedImageModel && isGeminiModelEnabled(activeModelPolicy, DEFAULT_GEMINI_IMAGE_MODEL))
+          (dedicatedImageModel &&
+            (isGeminiModelEnabled(activeModelPolicy, DEFAULT_GEMINI_IMAGE_MODEL) ||
+              isGeminiModelEnabled(activeModelPolicy, 'gemini-3.1-flash-image')))
         if (isBlockedUpstreamGeminiModel(effectiveModel) || !policyAllowsImageModel) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${effectiveModel}' is disabled by model policy.`)
         }
@@ -7983,11 +8023,17 @@ export function createGeminiScheduler({
             aliasMap: policyAliasMap,
           })
           if (!resolved && dedicatedImageModel && enabledModels.length > 0) {
-            const baseImgResolved = resolveUpstreamModel(DEFAULT_GEMINI_IMAGE_MODEL, enabledModels, {
-              allowUnprefixedNonGemini: true,
-              catalogIndex: account.catalogIndex,
-              aliasMap: policyAliasMap,
-            })
+            const baseImgResolved =
+              resolveUpstreamModel(DEFAULT_GEMINI_IMAGE_MODEL, enabledModels, {
+                allowUnprefixedNonGemini: true,
+                catalogIndex: account.catalogIndex,
+                aliasMap: policyAliasMap,
+              }) ||
+              resolveUpstreamModel('gemini-3.1-flash-image', enabledModels, {
+                allowUnprefixedNonGemini: true,
+                catalogIndex: account.catalogIndex,
+                aliasMap: policyAliasMap,
+              })
             if (baseImgResolved) {
               resolved = {
                 ...baseImgResolved,
@@ -8146,17 +8192,19 @@ export function createGeminiScheduler({
           } catch (err) {
             lastError = err
             const aborted = Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+            let attemptStatus = null
+            let classifiedPolicy = null
             if (aborted) {
               await releaseLeaseSafe({ outcome: 'aborted' })
             } else {
-              const attemptStatus = Number.isInteger(err?.upstreamStatus)
+              attemptStatus = Number.isInteger(err?.upstreamStatus)
                 ? err.upstreamStatus
                 : Number.isInteger(lastUpstreamStatus)
                   ? lastUpstreamStatus
                   : Number.isInteger(err?.status)
                     ? err.status
                     : null
-              const classifiedPolicy = classifyGeminiFailure(err, {
+              classifiedPolicy = classifyGeminiFailure(err, {
                 attemptUpstreamStatus: attemptStatus,
                 committed: false,
                 model: resolved.publicId,
@@ -8179,12 +8227,28 @@ export function createGeminiScheduler({
                 ...(failureReport.cooldown_scope ? { cooldown_scope: failureReport.cooldown_scope } : {}),
               })
             }
+            const failureCode = String(err?.code || 'gemini_inference_failed')
+            const isIndividualQuota429 = isIndividualQuotaReachedFailure(err)
+            const isUpstream429FailoverBlocked =
+              !err?.localError &&
+              !isIndividualQuota429 &&
+              (attemptStatus === 429 || failureCode === 'gemini_quota_exhausted')
+            const explicitFailoverAllowed =
+              !isUpstream429FailoverBlocked && (err?.failoverable === true || isIndividualQuota429)
+            const explicitFailoverBlocked =
+              isUpstream429FailoverBlocked ||
+              err?.failoverable === false ||
+              classifiedPolicy?.failoverable === false ||
+              isGeminiContextOverflowFailure(err) ||
+              err?.workerCode === 'acp_builtin_tool_denied' ||
+              err?.workerCode === 'partial_output_nonretryable' ||
+              (!explicitFailoverAllowed && (attemptStatus === 400 || attemptStatus === 413 || attemptStatus === 422))
             const canFailover =
-              !signal?.aborted &&
-              err?.failoverable !== false &&
-              err?.localError !== true &&
-              !NON_RETRYABLE_GEMINI_CODES.has(err?.code) &&
-              (err?.status >= 500 || err?.failoverable === true)
+              !aborted &&
+              !explicitFailoverBlocked &&
+              err?.contentRejected !== true &&
+              (explicitFailoverAllowed || shouldContinue(classifiedPolicy) || FAILOVER_ERRORS.has(failureCode)) &&
+              (explicitFailoverAllowed || !NON_RETRYABLE_GEMINI_CODES.has(failureCode))
             if (canFailover && attempts < maxTries) {
               excludedNodeKeys.add(formatNodeKey('gemini_env', id))
               continue

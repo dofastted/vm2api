@@ -1687,7 +1687,7 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
             lower.starts_with("gemini-")
                 || lower.starts_with("anti-claude-")
                 || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
-                || lower == "nano-banana-2"
+                || lower.starts_with("nano-banana-")
         }
         NodeType::ApiEndpoint => {
             let proto = node.protocol.as_deref().unwrap_or("anthropic");
@@ -1699,7 +1699,7 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
                 lower.starts_with("gemini-")
                     || lower.starts_with("anti-claude-")
                     || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
-                    || lower == "nano-banana-2"
+                    || lower.starts_with("nano-banana-")
             } else {
                 true
             }
@@ -2967,7 +2967,7 @@ pub fn normalize_image_edit_body(
 // ============================================================================
 
 static P2_SEQ: AtomicU64 = AtomicU64::new(1);
-const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-3.1-flash-image";
+const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-3";
 const CODEX_SEARCH_DROP_FIELDS: &[&str] = &["prompt_cache_key", "prompt_cache_retention", "store"];
 const MAX_ACTION_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -3678,8 +3678,11 @@ fn canonicalize_gemini_image_model(raw: &str) -> String {
         return DEFAULT_GEMINI_IMAGE_MODEL.to_owned();
     }
     let bare = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
-    if bare.eq_ignore_ascii_case("nano-banana-2") {
+    if bare.eq_ignore_ascii_case("nano-banana-3") {
         return DEFAULT_GEMINI_IMAGE_MODEL.to_owned();
+    }
+    if bare.eq_ignore_ascii_case("nano-banana-2") {
+        return "gemini-3.1-flash-image".to_owned();
     }
     bare.to_owned()
 }
@@ -6650,6 +6653,8 @@ mod tests {
     #[test]
     fn gemini_image_routing_and_agy1527_param_normalization_aligns_with_craggemini() {
         for model in [
+            "gemini-nano-banana-3",
+            "nano-banana-3",
             "gemini-3.1-flash-image",
             "gemini-3.1-flash-lite-image",
             "gemini-2.5-flash-image",
@@ -6672,9 +6677,13 @@ mod tests {
             "n": 7
         });
         normalize_gemini_image_outbound_body(&mut gen_body, "").unwrap();
-        assert_eq!(gen_body["model"], "gemini-3.1-flash-image");
+        assert_eq!(gen_body["model"], "gemini-nano-banana-3");
         assert_eq!(gen_body["aspect_ratio"], "16:9");
         assert_eq!(gen_body["n"], 4);
+
+        let mut nb3_body = json!({ "prompt": "circle" });
+        normalize_gemini_image_outbound_body(&mut nb3_body, "nano-banana-3").unwrap();
+        assert_eq!(nb3_body["model"], "gemini-nano-banana-3");
 
         for (raw, expected) in [
             ("1024x1024", "1:1"),

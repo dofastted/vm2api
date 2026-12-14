@@ -782,6 +782,29 @@ export async function removeImageTag(connect, ref) {
   throw new ClusterError(502, 'docker_api_error', dockerMessage(res))
 }
 
+/** Prune only untagged images that are not referenced by any container. */
+export async function pruneDanglingImages(connect) {
+  const filters = encodeURIComponent(JSON.stringify({ dangling: ['true'] }))
+  try {
+    const res = await dockerRequest(connect, {
+      method: 'POST',
+      path: `/images/prune?filters=${filters}`,
+      timeoutMs: 60_000,
+    })
+    if (res.status !== 200) {
+      return { deleted: 0, spaceReclaimed: 0, error: `HTTP ${res.status}: ${dockerMessage(res)}` }
+    }
+    const result = JSON.parse(res.body.toString('utf8') || '{}')
+    return {
+      deleted: Array.isArray(result.ImagesDeleted) ? result.ImagesDeleted.length : 0,
+      spaceReclaimed: Number.isFinite(result.SpaceReclaimed) ? result.SpaceReclaimed : 0,
+      error: null,
+    }
+  } catch (err) {
+    return { deleted: 0, spaceReclaimed: 0, error: err.message || String(err) }
+  }
+}
+
 /** Remove a named volume; a missing volume is not an error. */
 export async function removeVolume(connect, name) {
   const res = await dockerRequest(connect, {
