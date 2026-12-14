@@ -3547,6 +3547,30 @@ fn is_failoverable_action_status(status: StatusCode) -> bool {
     matches!(code, 401 | 402 | 403 | 429 | 500..=599)
 }
 
+/// Failover gate for Gemini `/v1/images/generations` and `/v1/images/edits`.
+/// Mirrors `scheduler.mjs` (`scheduler.images`): honors explicit `failoverable: true`
+/// on HTTP 404 (e.g. `craggemini` `model_not_found` / `gemini_model_unavailable` when
+/// one account lacks entitlement for a dedicated image model) while still failing closed
+/// on non-failoverable 404s, 400s, or explicit `failoverable: false`.
+fn is_failoverable_gemini_image_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    raw_text: &str,
+) -> bool {
+    if status.is_success() {
+        return false;
+    }
+    let explicit =
+        gateway_upstream::quota_headers::should_failover_header_or_body(headers, Some(raw_text));
+    if explicit == Some(false) {
+        return false;
+    }
+    if is_failoverable_action_status(status) {
+        return true;
+    }
+    status == StatusCode::NOT_FOUND && explicit == Some(true)
+}
+
 fn parse_retry_after_header(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(header::RETRY_AFTER)
@@ -5422,10 +5446,12 @@ async fn handle_images_inner(
                             val.get("error")
                                 .and_then(|e| e.get("code"))
                                 .and_then(Value::as_str)
+                                .or_else(|| val.get("code").and_then(Value::as_str))
                                 .map(str::to_owned),
                             val.get("error")
                                 .and_then(|e| e.get("message"))
                                 .and_then(Value::as_str)
+                                .or_else(|| val.get("error").and_then(Value::as_str))
                                 .map(str::to_owned),
                             parse_retry_after_header(hdrs),
                             qh.clone(),
@@ -5660,11 +5686,11 @@ async fn handle_images_inner(
                             }
                         })
                     });
-                    let can_failover = is_failoverable_action_status(resp.status)
-                        && gateway_upstream::quota_headers::should_failover_header_or_body(
-                            &resp.headers,
-                            Some(&raw_text),
-                        ) != Some(false);
+                    let can_failover = is_failoverable_gemini_image_response(
+                        resp.status,
+                        &resp.headers,
+                        &raw_text,
+                    );
                     if !can_failover || attempt_idx == max_attempts {
                         if let Some(guard) = active_lease.take() {
                             if resp.status.is_success()
@@ -6807,5 +6833,65 @@ mod tests {
             .min(eff.effective_account_cap())
             .clamp(1, 16);
         assert_eq!(max_attempts, 1);
+    }
+
+    #[test]
+    fn gemini_image_failover_allows_explicit_failoverable_404_and_blocks_non_failoverable_404() {
+        let empty = HeaderMap::new();
+        // Flat craggemini 404 model_not_found with failoverable: true -> failover
+        let flat_404 = r#"{"code":"model_not_found","error":"Unknown model ID: gemini-nano-banana-3","failoverable":true,"retryable":false,"source":"acp"}"#;
+        assert!(is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &empty,
+            flat_404,
+        ));
+        // Nested error object + top-level failoverable: true -> failover
+        let top_404 = r#"{"error":{"code":"gemini_model_unavailable","message":"Unknown model ID"},"failoverable":true}"#;
+        assert!(is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &empty,
+            top_404,
+        ));
+        // Header x-should-failover: true on 404 -> failover
+        let mut hdr_true = HeaderMap::new();
+        hdr_true.insert("x-should-failover", HeaderValue::from_static("true"));
+        assert!(is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &hdr_true,
+            r#"{"error":{"code":"gemini_model_unavailable"}}"#,
+        ));
+        // 404 without failoverable or with failoverable: false -> stop
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &empty,
+            r#"{"error":{"code":"not_found","message":"route not found"}}"#,
+        ));
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &empty,
+            r#"{"code":"model_not_found","error":"Unknown model ID","failoverable":false}"#,
+        ));
+        // 400 Bad Request stays non-failoverable even if body claims failoverable: true
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::BAD_REQUEST,
+            &empty,
+            r#"{"error":{"code":"invalid_request","failoverable":true}}"#,
+        ));
+        // 403 / 503 obey existing failoverable-action semantics + explicit false override
+        assert!(is_failoverable_gemini_image_response(
+            StatusCode::FORBIDDEN,
+            &empty,
+            r#"{"error":{"code":"gemini_account_ineligible"}}"#,
+        ));
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::FORBIDDEN,
+            &empty,
+            r#"{"error":{"code":"gemini_account_ineligible","failoverable":false}}"#,
+        ));
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::OK,
+            &hdr_true,
+            r#"{"data":[{"b64_json":"abc"}]}"#,
+        ));
     }
 }

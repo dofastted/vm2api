@@ -2208,7 +2208,7 @@ impl AnthropicPreSanitizer {
             } => {
                 signature.as_ref().is_some_and(|s| !is_sig_compatible(s))
                     || sealed.as_ref().is_some_and(|b| !is_sealed_compatible(b))
-                    || (!is_api_direct && signature.is_none() && sealed.is_none())
+                    || (signature.is_none() && sealed.is_none())
             }
             FlatBlock::Text {
                 signature: Some(s), ..
@@ -3023,11 +3023,44 @@ impl AnthropicPreSanitizer {
 
         let mut declared: HashSet<String> = HashSet::new();
         let mut declared_server_tools: HashSet<String> = HashSet::new();
+        let mut custom_declared: HashSet<String> = HashSet::new();
         for tool in draft.tools() {
             if !tool.name.is_empty() {
                 declared.insert(tool.name.clone());
                 if tool.server_tool_type.is_some() {
                     declared_server_tools.insert(tool.name.clone());
+                } else {
+                    custom_declared.insert(tool.name.clone());
+                }
+            }
+        }
+        for item in draft.items() {
+            if let FlatBlock::InlineToolOp(InlineToolOp::ToolAddition { definition }) = &item.block
+            {
+                let def = if definition.get("type").and_then(Value::as_str)
+                    == Some("tool_definition")
+                {
+                    definition.get("definition")
+                } else if definition.get("type").and_then(Value::as_str) != Some("tool_reference") {
+                    Some(definition)
+                } else {
+                    None
+                };
+                if let Some(def_val) = def {
+                    if let Some(name) = def_val
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        declared.insert(name.to_owned());
+                        if gateway_proto::body_prep::is_anthropic_server_tool_with_spec(
+                            def_val, spec,
+                        ) {
+                            declared_server_tools.insert(name.to_owned());
+                        } else {
+                            custom_declared.insert(name.to_owned());
+                        }
+                    }
                 }
             }
         }
@@ -3038,7 +3071,10 @@ impl AnthropicPreSanitizer {
             if orig.is_empty() {
                 return String::new();
             }
-            if server_tool_type.is_some() || declared_server_tools.contains(orig) {
+            if server_tool_type.is_some()
+                || declared_server_tools.contains(orig)
+                || (!custom_declared.contains(orig) && spec.is_provider_tool_name(orig))
+            {
                 return orig.to_owned();
             }
             if let Some(existing) = assigned.get(orig) {
@@ -3155,7 +3191,7 @@ impl AnthropicPreSanitizer {
                         }
                         InlineToolOp::ToolAddition { definition } => {
                             if let Some((orig, wire)) =
-                                rewrite_inline_addition_name(definition, &mut compute_wire)
+                                rewrite_inline_addition_name(definition, spec, &mut compute_wire)
                             {
                                 draft.id_map.record_tool_name(orig, wire);
                                 any_item_changed = true;
@@ -3377,19 +3413,26 @@ fn sanitize_inline_tool_def_desc(
 
 fn rewrite_inline_addition_name<F>(
     definition: &mut Value,
+    spec: &ClaudeCodeSpec,
     compute_wire: &mut F,
 ) -> Option<(String, String)>
 where
     F: FnMut(&str, Option<&str>) -> String,
 {
+    let is_ref = definition.get("type").and_then(Value::as_str) == Some("tool_reference");
     let obj = definition.as_object_mut()?;
-    if let Some(nested) = obj.get_mut("definition").and_then(Value::as_object_mut) {
+    if let Some(nested_val) = obj.get_mut("definition") {
+        let is_server =
+            gateway_proto::body_prep::is_anthropic_server_tool_with_spec(nested_val, spec);
+        let nested = nested_val.as_object_mut()?;
         if let Some(orig) = nested
             .get("name")
             .and_then(Value::as_str)
             .map(str::to_owned)
         {
-            let server_ty = nested.get("type").and_then(Value::as_str);
+            let server_ty = is_server
+                .then(|| nested.get("type").and_then(Value::as_str))
+                .flatten();
             let wire = compute_wire(&orig, server_ty);
             if wire != orig {
                 nested.insert("name".to_owned(), Value::String(wire.clone()));
@@ -3398,8 +3441,27 @@ where
         }
         return None;
     }
+    if is_ref {
+        for key in ["name", "tool_name"] {
+            if let Some(orig) = obj.get(key).and_then(Value::as_str).map(str::to_owned) {
+                let wire = compute_wire(&orig, None);
+                if wire != orig {
+                    obj.insert(key.to_owned(), Value::String(wire.clone()));
+                    return Some((orig, wire));
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+    let is_server = gateway_proto::body_prep::is_anthropic_server_tool_with_spec(
+        &Value::Object(obj.clone()),
+        spec,
+    );
     if let Some(orig) = obj.get("name").and_then(Value::as_str).map(str::to_owned) {
-        let server_ty = obj.get("type").and_then(Value::as_str);
+        let server_ty = is_server
+            .then(|| obj.get("type").and_then(Value::as_str))
+            .flatten();
         let wire = compute_wire(&orig, server_ty);
         if wire != orig {
             obj.insert("name".to_owned(), Value::String(wire.clone()));
@@ -5184,5 +5246,91 @@ mod tests {
                 .text
                 .contains("You are Hermes Agent, created by Nous Research.")
         );
+    }
+
+    #[test]
+    fn mcp_tool_rewrite_preserves_provider_advisor_and_rewrites_custom_inline_tool_ops() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.tools.push(FlatToolDef {
+            name: "lookup_docs".to_owned(),
+            description: Some("Lookup project docs".to_owned()),
+            input_schema: json!({"type": "object"}),
+            server_tool_type: None,
+            raw_server_spec: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            strict: None,
+            cache_ttl: None,
+            cache_scope: None,
+        });
+        req.items.push(FlatItem::user_text(0, "Check docs"));
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::InlineToolOp(InlineToolOp::ToolAddition {
+                definition: json!({"type": "tool_reference", "name": "lookup_docs"}),
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: true,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval {
+                tool_name: "lookup_docs".to_owned(),
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: true,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval {
+                tool_name: "advisor".to_owned(),
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: true,
+            readonly_protected: true,
+        });
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-inline-tool-rewrite");
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+        assert_eq!(draft.tools()[0].name, "mcp__ext__lookup_docs");
+        match &draft.items()[1].block {
+            FlatBlock::InlineToolOp(InlineToolOp::ToolAddition { definition }) => {
+                assert_eq!(definition["type"], "tool_reference");
+                assert_eq!(definition["name"], "mcp__ext__lookup_docs");
+            }
+            other => panic!("expected ToolAddition, got {other:?}"),
+        }
+        match &draft.items()[2].block {
+            FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval { tool_name }) => {
+                assert_eq!(tool_name, "mcp__ext__lookup_docs");
+            }
+            other => panic!("expected custom ToolRemoval, got {other:?}"),
+        }
+        match &draft.items()[3].block {
+            FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval { tool_name }) => {
+                assert_eq!(
+                    tool_name, "advisor",
+                    "provider server tool `advisor` must never be rewritten"
+                );
+            }
+            other => panic!("expected advisor ToolRemoval, got {other:?}"),
+        }
     }
 }

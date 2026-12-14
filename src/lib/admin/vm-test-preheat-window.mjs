@@ -3,6 +3,7 @@ import { buildCodexUsageView, extraToCodexSnapshot, normalizeCodexLimits } from 
 import { isCodexSlotParked, codexQuotaWindowReason } from '../pool/codex-slot-pool.mjs'
 import {
   OPENAI_QUOTA_DEFAULTS,
+  codexWindowOverride,
   evaluateOpenAIQuotaGate,
   normalizeOpenAIQuotaPolicy,
 } from '../pool/openai-quota-policy.mjs'
@@ -93,9 +94,12 @@ export function resolvePreheatFiveHourWindow(vm, { projectRoot, accountQuota, no
   return unified5hFromAccount(acc)
 }
 
-/** Codex preheat gates use global routing only (Codex slots do not honor vm.policy.quota). */
-export function preheatOpenAIQuotaPolicy(_vm, routingConfig = null) {
-  return normalizeOpenAIQuotaPolicy(normalizeCodexRouting(routingConfig?.codex)?.quota || {})
+/** Apply the same two window limits as scheduler admission. */
+export function preheatOpenAIQuotaPolicy(vm, routingConfig = null) {
+  return {
+    ...normalizeOpenAIQuotaPolicy(normalizeCodexRouting(routingConfig?.codex)?.quota || {}),
+    ...codexWindowOverride(vm),
+  }
 }
 
 export function preheatWindowStateForVm(

@@ -44,6 +44,7 @@ import {
   vmsListQueryOptions,
 } from '@/features/vm/queries'
 import { ArtifactDownload } from './artifact-download'
+import { CodexKernelRow } from './codex-row'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { createInstallBatch } from './install-batch'
 import { KernelLicenseDialog } from './license-dialog'
@@ -863,6 +864,7 @@ export function WrapSamplePage() {
                 </div>
               </div>
             ))}
+            {canEdit && <CodexKernelRow parentBusy={busy} />}
             <CragGeminiKernelRow
               canEdit={canEdit}
               parentBusy={busy}

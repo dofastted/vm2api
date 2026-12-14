@@ -1,6 +1,7 @@
 import { GEMINI_HOST_MAX_RESPONSE_BYTES, TRANSIENT_HOST_CONNECT_CODES, withHostConnectRetry } from './host-client.mjs'
 import { summarizeGeminiQuota } from './quota-admission.mjs'
 import { resolveThinkingCommitGraceMs } from './scheduler.mjs'
+import { attributeGeminiSaturation } from '../pool/saturation.mjs'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -1594,10 +1595,11 @@ function environmentView(
     null
   const restrictReasons = new Set()
   if (availabilityState === 'available') {
-    if (Array.isArray(liveNode?.restrict_reasons)) {
-      for (const r of liveNode.restrict_reasons) {
-        if (r) restrictReasons.add(String(r))
-      }
+    for (const r of attributeGeminiSaturation(liveNode?.restrict_reasons, {
+      inflight: resolvedInflight,
+      maxConcurrency: effectiveMaxConc,
+    })) {
+      if (r) restrictReasons.add(String(r))
     }
     if (quotaStatus.state === 'exhausted') {
       restrictReasons.add('quota_gate_reached')
@@ -1605,9 +1607,6 @@ function environmentView(
     if (restriction && !restriction.permanent) {
       const r = String(restriction.reason || '').toLowerCase()
       restrictReasons.add(r.includes('quota') ? 'quota_gate_reached' : 'rate_limited_429')
-    }
-    if (effectiveMaxConc != null && resolvedInflight != null && resolvedInflight >= effectiveMaxConc) {
-      restrictReasons.add('seats_full')
     }
   }
   const restricted = availabilityState === 'available' && (Boolean(liveNode?.restricted) || restrictReasons.size > 0)
@@ -4511,6 +4510,11 @@ export function createGeminiPanelHandler({
     const fail = (status, code, message = code, extra = null) =>
       json(res, status, { ok: false, error: { code, message, ...(extra || {}) } })
     res.setHeader('Cache-Control', 'no-store')
+    // kin-gateway serves Google AI Plan panel routes before they reach Node. Without the gateway
+    // (default install), report the transport as unsupported so the panel hides it instead of 404ing.
+    if (req.method === 'GET' && pathname === `${PANEL_PATH}/google-ai-plan/status`) {
+      return ok({ runtime: 'node', supported: false })
+    }
     if (pathname === `${PANEL_PATH}/maintenance` || pathname.startsWith(`${PANEL_PATH}/maintenance/`)) {
       return maintenance(req, res, pathname)
     }

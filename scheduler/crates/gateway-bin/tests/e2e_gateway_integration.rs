@@ -13958,3 +13958,397 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
         srv2.abort();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_gemini_images_failoverable_404_switches_account_and_non_failoverable_404_stops() {
+    use async_trait::async_trait;
+    use axum::routing::post;
+    use gateway_bin::GatewayDataPlane;
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+    use gateway_store::{
+        ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+        InflightMeta, MASTER_API_KEY_ID, RequestAttemptRow, RequestDebugRow, RoutingSnapshot,
+        StoreError, UsageLogRow, VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragGeminiClient, CragUdsClient,
+        FailoverRunner, PriceCatalog,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use tokio::net::UnixListener;
+
+    struct AllowAll;
+    impl CragLicenseVerifier for AllowAll {
+        fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct SimpleAuth {
+        key: ApiKeyAuthRecord,
+    }
+    #[async_trait]
+    impl AuthStore for SimpleAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            Ok((raw_key == "sk-gem-404-fo").then(|| self.key.clone()))
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(key_id, "slot-1", None))
+        }
+        async fn record_billing_delta(&self, _: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct DummySink;
+    #[async_trait]
+    impl LogSink for DummySink {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    struct StaticFleet {
+        vms: HashMap<String, Arc<VmRuntimeRecord>>,
+        routing: Arc<RoutingSnapshot>,
+    }
+    impl FleetSnapshotStore for StaticFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::clone(&self.routing)
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.get(vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.values().cloned().collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            vec![]
+        }
+        fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+            Ok(Arc::from("tok"))
+        }
+    }
+
+    let tmp = TempDir::new("gem-img-404-fo");
+    let gem_sock = tmp.path.join("craggemini-404-fo.sock");
+    let gem_listener = UnixListener::bind(&gem_sock).unwrap();
+
+    let failoverable_404 = Arc::new(AtomicBool::new(true));
+    let visited = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let fo_flag = Arc::clone(&failoverable_404);
+    let visited_srv = Arc::clone(&visited);
+    let gem_srv = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(post(move |req: axum::extract::Request| {
+            let fo_flag = Arc::clone(&fo_flag);
+            let visited_srv = Arc::clone(&visited_srv);
+            async move {
+                let path = req.uri().path().to_owned();
+                let acct = req
+                    .headers()
+                    .get("x-account-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.clone());
+                visited_srv.lock().unwrap().push(acct.clone());
+                if acct.contains("gacct_1") || path.contains("gacct_1") {
+                    let body = json!({
+                        "code": "model_not_found",
+                        "error": "Unknown model ID: gemini-nano-banana-3",
+                        "failoverable": fo_flag.load(Ordering::SeqCst),
+                        "retryable": false,
+                        "source": "acp",
+                    });
+                    return axum::response::Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap();
+                }
+                let ok_body = json!({
+                    "created": 1700000000,
+                    "data": [{ "b64_json": "RkFLRV9KUEVH" }],
+                });
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ok_body.to_string()))
+                    .unwrap()
+            }
+        }));
+        while let Ok((stream, _)) = gem_listener.accept().await {
+            let svc = app.clone();
+            tokio::spawn(async move {
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(
+                    TokioIo::new(stream),
+                    hyper_util::service::TowerToHyperService::new(svc),
+                )
+                .await;
+            });
+        }
+    });
+
+    let mut vms = HashMap::new();
+    for (id, acct) in [("genv-1", "gacct_1"), ("genv-2", "gacct_2")] {
+        vms.insert(
+            id.to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::new(id),
+                node_key: CompactString::new(format!("gemini_env:{id}")),
+                status: CompactString::const_new("running"),
+                dataplane: CompactString::const_new("gemini"),
+                kernel_socket: Some(gem_sock.clone()),
+                account_id: Some(CompactString::new(acct)),
+                schedulable: true,
+                proxy_ready: true,
+                model_denied_until: BTreeMap::new(),
+                model_states: BTreeMap::new(),
+                ..Default::default()
+            }),
+        );
+    }
+
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StaticFleet {
+        vms,
+        routing: Arc::new(RoutingSnapshot {
+            version: 1,
+            loaded_at_ms: 1,
+            raw: json!({
+                "failover": {
+                    "max_account_switches": 2,
+                    "max_accounts_per_request": 2,
+                    "first_byte_timeout_ms": 5000,
+                    "stream_idle_timeout_ms": 5000,
+                    "total_retry_deadline_ms": 5000
+                },
+                "gemini": {
+                    "failover": {
+                        "max_account_switches": 2,
+                        "first_byte_timeout_ms": 5000,
+                        "stream_idle_timeout_ms": 5000
+                    }
+                }
+            }),
+        }),
+    });
+
+    let auth: Arc<dyn AuthStore> = Arc::new(SimpleAuth {
+        key: ApiKeyAuthRecord {
+            id: CompactString::const_new(MASTER_API_KEY_ID),
+            role: CompactString::const_new("master"),
+            status: CompactString::const_new("active"),
+            ..Default::default()
+        },
+    });
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-gem-img-404"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-1"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-1"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 100,
+                    auto_weight_tier: None,
+                    sub_weight: 100,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-2"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-2"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+            ],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:genv-1"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("genv-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    },
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:genv-2"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("genv-2"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 2,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let crag = Arc::new(CragUdsClient::new(
+        tmp.path.clone(),
+        Arc::clone(&fleet),
+        Arc::new(AllowAll),
+    ));
+    let gemini_client = Arc::new(
+        CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::clone(&fleet),
+            Arc::clone(&api_direct),
+        )
+        .with_craggemini_socket(gem_sock),
+    );
+    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let failover = Arc::new(
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth),
+            Arc::clone(&fleet),
+            Arc::clone(&log_sink),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag),
+            api_direct,
+        )
+        .with_gemini_client(gemini_client),
+    );
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store: auth,
+        fleet_store: fleet,
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover,
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            DataplaneMode::All,
+            "127.0.0.1:1".to_owned(),
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all()),
+    );
+
+    // 1. Failoverable 404 on genv-1 must switch to genv-2 and return 200 OK
+    let (st_ok, _, body_ok) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/images/generations")
+                    .header("x-api-key", "sk-gem-404-fo")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gemini-nano-banana-3","prompt":"yellow star","response_format":"b64_json"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "body_ok={body_ok}");
+    assert_eq!(body_ok["data"][0]["b64_json"], "RkFLRV9KUEVH");
+    assert_eq!(
+        visited.lock().unwrap().as_slice(),
+        &["gacct_1".to_owned(), "gacct_2".to_owned()]
+    );
+    assert_eq!(engine.health().active_leases, 0);
+
+    // 2. Non-failoverable 404 on genv-1 must stop immediately on attempt 1
+    visited.lock().unwrap().clear();
+    failoverable_404.store(false, Ordering::SeqCst);
+    let (st_stop, _, body_stop) = resp_json_and_status(
+        app.oneshot(
+            Request::post("/v1/images/generations")
+                .header("x-api-key", "sk-gem-404-fo")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"gemini-nano-banana-3","prompt":"yellow star","response_format":"b64_json"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_stop, StatusCode::NOT_FOUND, "body_stop={body_stop}");
+    assert_eq!(visited.lock().unwrap().as_slice(), &["gacct_1".to_owned()]);
+    assert_eq!(engine.health().active_leases, 0);
+
+    gem_srv.abort();
+}

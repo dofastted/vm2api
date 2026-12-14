@@ -117,9 +117,22 @@ function resetIsLive(value, now) {
 
 const OPEN_GATE = Object.freeze({ limited: false, reason: null, window: null, used: null, limit: null, until: null })
 
+// Codex shares window ratios, never Claude tier switches or session gates.
+export function codexWindowOverride(vm) {
+  const raw = vm?.policy?.quota ?? vm?.quota_override
+  if (!raw) return null
+  const out = {}
+  for (const key of ['limit_5h', 'limit_7d']) {
+    const value = finite(raw[key])
+    if (value != null && value >= OPENAI_QUOTA_LIMITS[key].min && value <= OPENAI_QUOTA_LIMITS[key].max)
+      out[key] = value
+  }
+  return Object.keys(out).length ? out : null
+}
+
 export function evaluateOpenAIQuotaGate(vm, policy = OPENAI_QUOTA_DEFAULTS, now = Date.now()) {
   if (hasSpendableCodexCredits(vm, now)) return OPEN_GATE
-  const effective = normalizeOpenAIQuotaPolicy(policy)
+  const effective = { ...normalizeOpenAIQuotaPolicy(policy), ...codexWindowOverride(vm) }
   const extra = vm?.codex?.extra || vm?.codex_extra || {}
   const hasExtra = Object.keys(extra).length > 0
   const view = hasExtra ? buildCodexUsageView(extra) : vm?.codex_usage || vm?.codex?.usage || null
@@ -148,6 +161,7 @@ export function evaluateOpenAIQuotaGate(vm, policy = OPENAI_QUOTA_DEFAULTS, now 
 export function effectiveOpenAIPolicy(vm, globalPolicy = OPENAI_QUOTA_DEFAULTS) {
   const policy = normalizeOpenAIQuotaPolicy(globalPolicy)
   return {
+    ...codexWindowOverride(vm),
     max_concurrency: openAIConcurrencyOf(vm, policy),
     max_rpm: openAIRpmOf(vm, policy),
     max_sessions: openAISessionsOf(vm, policy),

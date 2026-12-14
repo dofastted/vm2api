@@ -74,7 +74,15 @@ LOG=$BG_STATE_DIR/deploy.log
 
 log() { echo "[bg $(date -u +%FT%TZ)] $*" | tee -a "$LOG" >&2; }
 hap() { echo "$1" | socat - "UNIX-CONNECT:$BG_HAPROXY_SOCK"; }
-hap_set() { hap "set server $BG_HAPROXY_BACKEND/$1 state $2" >/dev/null; }
+hap_set() {
+  # socat can exit 0 even when HAProxy rejects the command. Success is silent.
+  local reply
+  reply=$(hap "set server $BG_HAPROXY_BACKEND/$1 state $2") || return 1
+  if [[ $reply =~ [^[:space:]] ]]; then
+    log "HAProxy rejected $BG_HAPROXY_BACKEND/$1 state $2: $reply"
+    return 1
+  fi
+}
 hap_has_colors() { # admin socket answers and the backend has servers blue and green
   local s
   s=$(hap "show servers state $BG_HAPROXY_BACKEND" 2>/dev/null) || return 1
