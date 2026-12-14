@@ -35,7 +35,7 @@ export function mainPoolOf(vm: Vm): MainPoolKind {
 
 export const RESTRICT_REASON_LABELS: Readonly<Record<string, string>> = {
   seats_full: '席位已满',
-  concurrency_full: '并发已满',
+  concurrency_full: '同时请求数已满',
   rate_limited_429: '429 限流',
   quota_gate_reached: '额度触线',
   new_sessions_blocked: '仅续旧会话',
@@ -810,7 +810,7 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     if (reasons.includes('concurrency_full')) {
       return {
         key: 'concurrency',
-        text: restrictionLabel(vm, '并发已满'),
+        text: restrictionLabel(vm, '同时请求数已满'),
         cls: 'caution',
       }
     }

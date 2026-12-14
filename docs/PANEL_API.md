@@ -207,7 +207,7 @@
 - `restriction_scope: "new_session"`：只拦新会话，已入座会话照常（`seats_full` 席位满、`sessions_full` GPT 对话窗口满、`gate_5h_draining` / `gate_7d_draining` 临近闸线、`daily_session_limit` 今日新会话上限）。
 - `restriction_soft: true`：全池没有 `on` 的槽时新会话仍可落上来（只有临近闸线）。
 
-`restrict_reasons` 取值：`seats_full`、`concurrency_full`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。`concurrency_full`（并发满，slot 级）表示在跑请求数已达并发上限、席位簿本身未满；此前这类饱和与席位满共用 `seats_full`，按 `seats_full` 判断「席位用完」的调用方需要一并识别 `concurrency_full`。
+`restrict_reasons` 取值：`seats_full`、`concurrency_full`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。`concurrency_full`（同时请求数已满，slot 级）表示在跑请求数已达同时请求数上限、席位簿本身未满；此前这类饱和与席位满共用 `seats_full`，按 `seats_full` 判断「席位用完」的调用方需要一并识别 `concurrency_full`。
 
 优先级：`off` > `unschedulable` > `restricted`（额度 → 熔断 → 冷却 → 临近闸线 → 席位满）> `on`。调度关的槽若同时有不可调度原因，仍显示调度关，原因保留在 `unschedulable_*`。
 

@@ -18,7 +18,7 @@ test('concurrency_full survives reason mapping', () => {
 test('concurrency_full has its own panel text and is not a seat-book state', () => {
   const row = stateOfReason('concurrency_full')
   assert.equal(row?.state, 'restricted')
-  assert.equal(row?.text, '并发满')
+  assert.equal(row?.text, '同时请求数已满')
   // Saturated concurrency blocks any new request, not only new sessions.
   assert.equal(row?.scope, 'slot')
   assert.equal(stateOfReason('seats_full')?.scope, 'new_session')

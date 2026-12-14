@@ -77,7 +77,7 @@ const RESTRICTED_SLOT = [
   { match: /^rest_period$/, text: '休息时段' },
   // Saturated concurrency blocks any new request, not just new sessions, so it
   // is not a new-session-only state.
-  { match: /^concurrency_full$/, text: '并发满', soft: false },
+  { match: /^concurrency_full$/, text: '同时请求数已满', soft: false },
   { match: /^(cooldown|account_cooldown|restricted)$/, text: '冷却中' },
 ]
 
