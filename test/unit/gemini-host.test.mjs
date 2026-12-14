@@ -4820,7 +4820,9 @@ test('gemini-nano-banana-3 default image model, policy, and OpenAI Responses SSE
     resolveGeminiModelFormatProfile,
     seedGeminiPolicy,
   } = await import('../../src/lib/protocol/gemini-model-policy.mjs')
-  const { createGeminiProtocolStreamEncoder, createGeminiEventDecoder } = await import('../../src/lib/protocol/gemini-convert.mjs')
+  const { createGeminiProtocolStreamEncoder, createGeminiEventDecoder } = await import(
+    '../../src/lib/protocol/gemini-convert.mjs'
+  )
 
   assert.equal(DEFAULT_GEMINI_IMAGE_MODEL, 'gemini-nano-banana-3')
   assert.equal(GEMINI_SEED_VERSION, 7)
@@ -4938,4 +4940,73 @@ test('gemini-nano-banana-3 default image model, policy, and OpenAI Responses SSE
     }),
     false,
   )
+})
+
+test('Gemini native routes pass targetModel into resolveSchedulerIdentity so different models never collide on session_id', async () => {
+  const seenSessions = new Map()
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    scheduler: {
+      async catalog() {
+        return {
+          models: [
+            { id: 'gemini-4-carbon', object: 'model', owned_by: 'google' },
+            { id: 'gemini-4-neon', object: 'model', owned_by: 'google' },
+            { id: 'gemini-4-hydrogen', object: 'model', owned_by: 'google' },
+          ],
+        }
+      },
+      async stream(opts) {
+        seenSessions.set(opts.model, opts.inboundIdentity?.sessionId || null)
+        return {
+          text: 'ok',
+          parts: [{ kind: 'text', text: 'ok' }],
+          finishReason: 'stop',
+          sawFinish: true,
+          usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+          account_id: 'gemini-a',
+          model: opts.model,
+        }
+      },
+    },
+  })
+  const makeRes = () => ({ setHeader() {}, once() {} })
+  // Headerless native Gemini body omitting body.model (identical across models, as sent by Go SDK / proxies)
+  const sharedBody = {
+    contents: [{ role: 'user', parts: [{ text: "What's the weather in Paris?" }] }],
+    tools: [
+      {
+        functionDeclarations: [
+          {
+            name: 'get_weather',
+            description: 'Get the current weather for a city.',
+            parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+          },
+        ],
+      },
+    ],
+  }
+  for (const model of ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen']) {
+    const res = await handle(
+      {
+        method: 'POST',
+        url: `/v1beta/models/${model}:generateContent`,
+        headers: {},
+        body: structuredClone(sharedBody),
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key_model_iso', group_type: 'gemini' },
+        once() {},
+      },
+      makeRes(),
+    )
+    assert.equal(res.status, 200)
+  }
+  const sCarbon = seenSessions.get('gemini-4-carbon')
+  const sNeon = seenSessions.get('gemini-4-neon')
+  const sHydrogen = seenSessions.get('gemini-4-hydrogen')
+  assert.ok(sCarbon && sNeon && sHydrogen, 'every model must resolve a scheduler session_id')
+  assert.notEqual(sCarbon, sNeon, 'gemini-4-carbon and gemini-4-neon must not collide on session_id')
+  assert.notEqual(sNeon, sHydrogen, 'gemini-4-neon and gemini-4-hydrogen must not collide on session_id')
+  assert.notEqual(sCarbon, sHydrogen, 'gemini-4-carbon and gemini-4-hydrogen must not collide on session_id')
 })
