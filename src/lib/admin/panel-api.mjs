@@ -127,6 +127,7 @@ import { collectLivePanelCredentials } from './panel-live-credentials.mjs'
 import { officialCcHome, readOfficialCcStatus, normalizeOfficialCcConfig } from '../oauth/official-cc-bootstrap.mjs'
 import { normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
+import { normalizeQuotaCooldownRevalidationConfig } from '../scheduler/quota-cooldown-revalidation.mjs'
 import { normalizeWarmupConfig } from '../pool/account-warmup.mjs'
 import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { publicNotifyConfig, summarizePoolAvailability } from './notify.mjs'
@@ -2349,6 +2350,7 @@ export async function buildRouting({ routingConfig, schedulerRuntime = null, poo
     oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),
     usage_probe: normalizeUsageProbeConfig(routingConfig?.usage_probe),
+    quota_cooldown_revalidation: normalizeQuotaCooldownRevalidationConfig(routingConfig?.quota_cooldown_revalidation),
     warmup: normalizeWarmupConfig(routingConfig?.warmup),
     dead_slot_reap: normalizeDeadSlotReapConfig(routingConfig?.dead_slot_reap),
     credential_health: normalizeCredentialHealthPolicy(routingConfig),

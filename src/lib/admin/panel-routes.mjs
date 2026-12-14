@@ -2347,6 +2347,7 @@ export function createPanelHandler(ctx) {
     ctx.routingConfig = previous
     ctx.healthMonitor?.setConfig(ctx.routingConfig.health_probe)
     ctx.usageProbeMonitor?.setConfig(ctx.routingConfig.usage_probe)
+    ctx.quotaCooldownRevalidationMonitor?.setConfig(ctx.routingConfig.quota_cooldown_revalidation)
     ctx.warmupMonitor?.setConfig(ctx.routingConfig.warmup)
     ctx.cragZombieGuard?.setConfig(ctx.routingConfig.crag_zombie_guard)
     ctx.deadSlotReaper?.setConfig?.(ctx.routingConfig.dead_slot_reap)
