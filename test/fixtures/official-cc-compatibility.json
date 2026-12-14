@@ -18,6 +18,32 @@
     {"entrypoint":"lobehub"},
     {"entrypoint":"orca","omitUserId":true,"failure":"invalid_user_id"}
   ],
+  "localAgentFp3": {
+    "blocks": {
+      "firstReminder": "<system-reminder>First workspace context.</system-reminder>",
+      "secondReminder": "<system-reminder>Desktop project context for this request.</system-reminder>",
+      "prompt": "Please compare the two workspace configurations.",
+      "lateReminder": "<system-reminder>Additional context after the first instruction.</system-reminder>",
+      "latePrompt": "Compare cache lookup behavior for the follow-up.",
+      "laterTurn": "Summarize what changed in another message.",
+      "wrappedPrompt": "<system-reminder>Desktop project context for this request.</system-reminder>\nThis block includes user text.",
+      "unmatched": "This sentence never appears in the request."
+    },
+    "cases": [
+      {"name":"three_blocks","turns":[["firstReminder","secondReminder","prompt"]],"fp3":"secondReminder"},
+      {"name":"nine_blocks","turns":[["firstReminder","secondReminder","prompt","lateReminder","firstReminder","latePrompt","firstReminder","lateReminder","prompt"]],"fp3":"secondReminder"},
+      {"name":"unmatched","turns":[["firstReminder","secondReminder","prompt"]],"fp3":"unmatched","failure":"fp3_mismatch"},
+      {"name":"cli_second_reminder","entrypoint":"cli","turns":[["firstReminder","secondReminder","prompt"]],"fp3":"secondReminder","failure":"fp3_mismatch"},
+      {"name":"vscode_second_reminder","entrypoint":"claude-vscode","turns":[["firstReminder","secondReminder","prompt"]],"fp3":"secondReminder","failure":"fp3_mismatch"},
+      {"name":"second_message","turns":[["firstReminder","secondReminder","prompt"],["laterTurn"]],"fp3":"laterTurn","failure":"fp3_mismatch"},
+      {"name":"late_reminder","turns":[["firstReminder","secondReminder","prompt","lateReminder"]],"fp3":"lateReminder","failure":"fp3_mismatch"},
+      {"name":"late_prompt","turns":[["firstReminder","secondReminder","prompt","latePrompt"]],"fp3":"latePrompt","failure":"fp3_mismatch"},
+      {"name":"mixed_block_is_not_a_reminder","turns":[["firstReminder","prompt","wrappedPrompt"]],"fp3":"wrappedPrompt","failure":"fp3_mismatch"},
+      {"name":"missing_desktop_context","omitEnvelope":true,"turns":[["firstReminder","secondReminder","prompt"]],"fp3":"prompt","failure":"clone:omp_local_agent"},
+      {"name":"desktop_3p_regression","entrypoint":"claude-desktop-3p","turns":[["firstReminder","secondReminder","prompt","latePrompt"]],"fp3":"latePrompt"},
+      {"name":"cli_regression","entrypoint":"cli","turns":[["firstReminder","secondReminder","prompt"]],"fp3":"prompt"}
+    ]
+  },
   "cliNaming": {
     "userAgent": "claude-cli/2.1.346 (external, cli)",
     "body": {

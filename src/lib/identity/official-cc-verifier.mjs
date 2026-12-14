@@ -876,7 +876,10 @@ function scanLeadingLocalCommandRun(messages) {
   return { afterText: null, caveatCommands }
 }
 
-function candidateFirstUserTexts(messages, { allowAllFirstUserTextBlocks = false } = {}) {
+function candidateFirstUserTexts(
+  messages,
+  { allowAllFirstUserTextBlocks = false, allowLeadingDesktopReminders = false } = {},
+) {
   if (!Array.isArray(messages)) return ['']
   const out = []
   const add = (val) => {
@@ -898,6 +901,16 @@ function candidateFirstUserTexts(messages, { allowAllFirstUserTextBlocks = false
       sawFirstUser = true
       const rawFirst = firstTextFromMessage(msg)
       addCand(rawFirst)
+      if (allowLeadingDesktopReminders && Array.isArray(content)) {
+        // Desktop local-agent can hash a whole reminder before the first user text (#3920).
+        for (const block of content) {
+          const text = textFromContentBlock(block)
+          if (!trimLeftAscii(text).startsWith('<system-reminder>')) break
+          const parsed = consumeLeadingMetaWrappers(text)
+          if (!parsed.valid || parsed.count !== 1 || parsed.stripped !== '') break
+          add(text)
+        }
+      }
       if (allowAllFirstUserTextBlocks && Array.isArray(content)) {
         for (const block of content) {
           const text = textFromContentBlock(block)
@@ -1080,6 +1093,7 @@ export function verifyBillingHeader(
   if (base.version && base.fp3 && messages != null) {
     const candidates = candidateFirstUserTexts(messages, {
       allowAllFirstUserTextBlocks: base.entrypoint === 'claude-desktop-3p',
+      allowLeadingDesktopReminders: base.entrypoint === 'local-agent',
     })
     const matched = candidates.some((txt) => computeFingerprintFromTextUtf16(txt, base.version) === base.fp3)
     if (matched) {
