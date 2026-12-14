@@ -1048,6 +1048,7 @@ struct RustTopologyInner {
     auto_tier_checked_at: AtomicU64,
     retry: Mutex<Option<(u64, u64)>>,
     pushed: Mutex<PushedTelemetryState>,
+    sync_lock: tokio::sync::Mutex<()>,
 }
 
 impl RustTopologyController {
@@ -1081,6 +1082,7 @@ impl RustTopologyController {
                 auto_tier_checked_at: AtomicU64::new(0),
                 retry: Mutex::new(None),
                 pushed: Mutex::new(PushedTelemetryState::default()),
+                sync_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -1446,6 +1448,11 @@ impl RustTopologyController {
     }
 
     async fn sync_topology(&self, reason: &str) -> bool {
+        let _guard = self.inner.sync_lock.lock().await;
+        self.sync_topology_locked(reason).await
+    }
+
+    async fn sync_topology_locked(&self, reason: &str) -> bool {
         let cur_engine_ver = self.inner.engine.config_snapshot().config_version();
         let next_ver = self
             .inner
@@ -1514,10 +1521,11 @@ impl RustTopologyController {
     }
 
     async fn tick(&self) {
+        let _guard = self.inner.sync_lock.lock().await;
         let now_u64 = current_epoch_ms();
         let retry_due = self.inner.retry.lock().is_some_and(|(at, _)| now_u64 >= at);
         if retry_due {
-            let _ = self.sync_topology("config_sync_retry").await;
+            let _ = self.sync_topology_locked("config_sync_retry").await;
             return;
         }
         let last = self.inner.last.lock().clone();
@@ -1525,7 +1533,7 @@ impl RustTopologyController {
             if self.inner.retry.lock().is_some() {
                 return;
             }
-            let _ = self.sync_topology("initial").await;
+            let _ = self.sync_topology_locked("initial").await;
             return;
         };
         let last_ver = last
@@ -1552,7 +1560,7 @@ impl RustTopologyController {
             None => None,
         };
         if let Some(reason) = drift_reason {
-            let _ = self.sync_topology(reason).await;
+            let _ = self.sync_topology_locked(reason).await;
         } else {
             let _ = self.push_telemetry(&gathered, true);
         }
@@ -1572,6 +1580,7 @@ pub struct WiredGatewayRuntime {
     pub agent_sessions: Arc<AgentSessionClient>,
     engine: Arc<SchedulerEngine>,
     vm2_risk_engine: Arc<Vm2RiskEngine>,
+    rust_topology_controller: Option<RustTopologyController>,
     topology_resync_wake: Option<Arc<Notify>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
@@ -1600,17 +1609,56 @@ impl WiredGatewayRuntime {
 
         let rust_topology_owner = cfg.topology_owner == TopologyOwner::Rust;
 
-        // Best-effort startup hydration (1.2 direct links, 1.3 pricing layers, 2D PG18 topology, 1.4 5-table state).
+        let google_ai_plan_store = match GoogleAiPlanStore::new(
+            cfg.data_dir.clone(),
+            Some(Arc::clone(&store.scheduler_store)),
+        ) {
+            Ok(s) => {
+                s.set_fleet_store(store.runtime_view.clone());
+                if let Err(e) = s.hydrate_from_storage().await {
+                    warn!(error = %e, "initial GoogleAiPlanStore hydration degraded");
+                }
+                Some(s)
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to initialize GoogleAiPlanStore");
+                None
+            }
+        };
+
+        // Best-effort startup hydration: always establish authoritative topology & `self.nodes`
+        // BEFORE hydrating the 5 persisted scheduler tables (including `credential_health_states`)
+        // so credential locks, held seats, and daily reset timezones apply immediately on restart.
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
-        if !rust_topology_owner {
+        let rust_topology_controller: Option<RustTopologyController> = if rust_topology_owner {
+            let controller = RustTopologyController::new(
+                cfg.project_root.clone(),
+                cfg.data_dir.clone(),
+                cfg.dataplane_platforms,
+                Arc::clone(&engine),
+                Arc::clone(&store),
+                Arc::clone(&direct_dialer),
+                google_ai_plan_store.clone(),
+            );
+            if !controller.sync_topology("startup").await {
+                if let Some(ref gs) = google_ai_plan_store {
+                    gs.sync_standalone_envs_to_scheduler(&engine);
+                }
+            }
+            Some(controller)
+        } else {
             let _ = refresh_topology_from_db(
                 &store.scheduler_store,
                 store.runtime_view.as_ref(),
                 &engine,
             )
             .await;
-        }
+            if let Some(ref gs) = google_ai_plan_store {
+                gs.sync_standalone_envs_to_scheduler(&engine);
+            }
+            None
+        };
         if let Err(e) =
             hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await
         {
@@ -1665,23 +1713,6 @@ impl WiredGatewayRuntime {
             .with_turn_cache(Arc::clone(&store.cache))
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
-        let google_ai_plan_store = match GoogleAiPlanStore::new(
-            cfg.data_dir.clone(),
-            Some(Arc::clone(&store.scheduler_store)),
-        ) {
-            Ok(s) => {
-                s.set_fleet_store(store.runtime_view.clone());
-                if let Err(e) = s.hydrate_from_storage().await {
-                    warn!(error = %e, "initial GoogleAiPlanStore hydration degraded");
-                }
-                s.sync_standalone_envs_to_scheduler(&engine);
-                Some(s)
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to initialize GoogleAiPlanStore");
-                None
-            }
-        };
         let google_ai_plan_client = google_ai_plan_store
             .as_ref()
             .map(|s| GoogleAiPlanClient::new(Arc::clone(s), store.runtime_view.clone()));
@@ -1733,57 +1764,48 @@ impl WiredGatewayRuntime {
             "runtime_view_watcher",
         ];
 
-        // 0. When `KIN_SCHEDULER_TOPOLOGY_OWNER=rust`, build & push the authoritative
-        //    `vm2-schedcfg` ConfigSnapshot at startup and supervise the 2s diff telemetry +
-        //    45s heartbeat + drift::detect loop (never yielding to Node bootstrap).
-        let topology_resync_wake: Option<Arc<Notify>> = if rust_topology_owner {
-            let controller = RustTopologyController::new(
-                cfg.project_root.clone(),
-                cfg.data_dir.clone(),
-                cfg.dataplane_platforms,
-                Arc::clone(&engine),
-                Arc::clone(&store),
-                Arc::clone(&direct_dialer),
-                google_ai_plan_store.clone(),
-            );
-            let _ = controller.sync_topology("startup").await;
-            let wake = Arc::new(Notify::new());
-            let task_wake = Arc::clone(&wake);
-            let mut rx = shutdown_tx.subscribe();
-            let handle = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval_at(
-                    tokio::time::Instant::now() + RUST_TOPOLOGY_TICK_INTERVAL,
-                    RUST_TOPOLOGY_TICK_INTERVAL,
-                );
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
-                                break;
+        // 0. When `KIN_SCHEDULER_TOPOLOGY_OWNER=rust`, supervise the 2s diff telemetry +
+        //    45s heartbeat + drift::detect loop (initial startup snapshot already synced before
+        //    5-table hydration; never yields to Node bootstrap).
+        let topology_resync_wake: Option<Arc<Notify>> =
+            if let Some(controller) = rust_topology_controller.clone() {
+                let wake = Arc::new(Notify::new());
+                let task_wake = Arc::clone(&wake);
+                let mut rx = shutdown_tx.subscribe();
+                let handle = tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval_at(
+                        tokio::time::Instant::now() + RUST_TOPOLOGY_TICK_INTERVAL,
+                        RUST_TOPOLOGY_TICK_INTERVAL,
+                    );
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            _ = rx.changed() => {
+                                if *rx.borrow() {
+                                    break;
+                                }
                             }
-                        }
-                        _ = task_wake.notified() => {
-                            if *rx.borrow() {
-                                break;
+                            _ = task_wake.notified() => {
+                                if *rx.borrow() {
+                                    break;
+                                }
+                                let _ = controller.sync_topology("resync_wake").await;
                             }
-                            let _ = controller.sync_topology("resync_wake").await;
-                        }
-                        _ = ticker.tick() => {
-                            if *rx.borrow() {
-                                break;
+                            _ = ticker.tick() => {
+                                if *rx.borrow() {
+                                    break;
+                                }
+                                controller.tick().await;
                             }
-                            controller.tick().await;
                         }
                     }
-                }
-            });
-            bg_tasks.push(("rust_topology_syncer", handle));
-            task_names.push("rust_topology_syncer");
-            Some(wake)
-        } else {
-            None
-        };
+                });
+                bg_tasks.push(("rust_topology_syncer", handle));
+                task_names.push("rust_topology_syncer");
+                Some(wake)
+            } else {
+                None
+            };
 
         // 1. Billing write-behind batch flusher (always active).
         let billing_handle = store.auth.spawn_billing_flusher_with_shutdown(
@@ -2036,11 +2058,27 @@ impl WiredGatewayRuntime {
             agent_sessions,
             engine,
             vm2_risk_engine,
+            rust_topology_controller,
             topology_resync_wake,
             shutdown_tx,
             bg_tasks,
             task_names,
         })
+    }
+
+    /// Synchronously ensure topology & `self.nodes` are populated before hydration
+    /// (used prior to blue-green `SIGUSR2` standby promotion).
+    pub async fn sync_topology_now(&self, reason: &str) {
+        if let Some(ref controller) = self.rust_topology_controller {
+            let _ = controller.sync_topology(reason).await;
+        } else if !self.engine.is_control_plane_bootstrapped() {
+            let _ = refresh_topology_from_db(
+                &self.store.scheduler_store,
+                self.store.runtime_view.as_ref(),
+                &self.engine,
+            )
+            .await;
+        }
     }
 
     /// Trigger an immediate `vm2-schedcfg` topology + full telemetry resync (no-op in `node` mode).

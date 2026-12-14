@@ -35,18 +35,18 @@ use parking_lot::Mutex;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BackendNodeConfig, BootstrapRequest,
     BootstrapResponse, CommitRequest, CommitResponse, ConfigSnapshot, ConfigSyncRequest,
-    ConfigSyncResponse, CredentialHealthMode, DecisionExplain, DrainRequest, DrainResponse,
-    ErrorClass, ExcludeReason, ExcludedEntry, ExplainResponse, FailureReport,
-    HealthBreakerResetRequest, HealthBreakerResetResponse, HealthCredentialReplacedRequest,
-    HealthCredentialReplacedResponse, HealthObserveRequest, HealthObserveResponse, HealthResponse,
-    HealthShadowReportResponse, HeartbeatRequest, HeartbeatResponse, IntraTierStrategy, LeaseId,
-    LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
-    LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary, MemberRole,
-    ModelFamily, NodeKey, NodePenaltyDto, NodeType, PersistedCredentialHealthDto,
-    PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig, Provider, QueueKind,
-    ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
-    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
-    SessionOverflowPolicy, SlotSwitchCause, SlotSwitchExplain, StickyBindingDto,
+    ConfigSyncResponse, CredentialHealthMode, CredentialHealthPolicy, DecisionExplain,
+    DrainRequest, DrainResponse, ErrorClass, ExcludeReason, ExcludedEntry, ExplainResponse,
+    FailureReport, HealthBreakerResetRequest, HealthBreakerResetResponse,
+    HealthCredentialReplacedRequest, HealthCredentialReplacedResponse, HealthObserveRequest,
+    HealthObserveResponse, HealthResponse, HealthShadowReportResponse, HeartbeatRequest,
+    HeartbeatResponse, IntraTierStrategy, LeaseId, LiveModelCooldownEntry, LiveNodeSnapshot,
+    LivePoolRankEntry, LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, MainPoolKind,
+    MainPoolLiveSummary, MemberRole, ModelFamily, NodeKey, NodePenaltyDto, NodeType,
+    PersistedCredentialHealthDto, PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig,
+    Provider, QueueKind, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role,
+    ScheduleError, SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey,
+    SelectedNodeInfo, SessionOverflowPolicy, SlotSwitchCause, SlotSwitchExplain, StickyBindingDto,
     StickyDeleteKeyDto, StickyDeleteResponse, StickyEscapeExplain, StickyEscapeReason,
     StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
     TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
@@ -573,6 +573,25 @@ impl SchedulerEngine {
         };
         self.apply_credential_lock(node_key, reason);
         Some(reason)
+    }
+
+    /// Replay an active `Enforce`-mode credential-health quarantine lock (`NeedsUserAction`,
+    /// `Revoked`, `Banned`) from `health_tracker` onto `self.nodes[node_key]`.
+    ///
+    /// Preserves the lock-order invariant (never holds `NodeMutable::inner` while reading
+    /// `health_tracker`) and leaves `Off` / `Shadow` / `SuspectedBan` untouched.
+    fn replay_enforced_health_verdict(
+        &self,
+        node_key: &str,
+        node_type: NodeType,
+        policy: &CredentialHealthPolicy,
+        now_ms: u64,
+    ) -> Option<&'static str> {
+        if policy.mode_for_node_type(node_type) != CredentialHealthMode::Enforce {
+            return None;
+        }
+        let verdict = self.health_tracker.verdict_for(node_key, now_ms)?;
+        self.apply_health_verdict_to_node(node_key, &verdict)
     }
 
     pub fn hydrate_credential_health_states(
@@ -1769,8 +1788,17 @@ impl SchedulerEngine {
             .hydrate_creations(&req.daily_session_creations, &daily_tz, now);
 
         // 6b. Hydrate long-lived credential health states (no delta emit, no breaker incident)
+        //     and replay active Enforce verdicts onto every active node before Step 7 eviction.
         self.health_tracker
             .hydrate(&req.credential_health_states, now);
+        for node in &snap_ref.raw.nodes {
+            let _ = self.replay_enforced_health_verdict(
+                &node.node_key,
+                node.node_type,
+                &snap_ref.raw.credential_health,
+                now,
+            );
+        }
 
         // 7. Evict hydrated sticky bindings targeting nodes/members that are already
         //    explicitly disabled or hard-unavailable in config / penalties / initial telemetry.
@@ -2034,7 +2062,13 @@ impl SchedulerEngine {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let (merged_nodes, evict_nodes, evict_pool_nodes, bypass_crag_license_nodes) = {
+        let (
+            merged_nodes,
+            evict_nodes,
+            evict_pool_nodes,
+            bypass_crag_license_nodes,
+            cred_health_policy,
+        ) = {
             let mut topo = self.topology_overlay.lock();
             let cur = self.config.load();
             let cur_ver = cur.config_version();
@@ -2049,11 +2083,18 @@ impl SchedulerEngine {
             req.config_snapshot.config_version = req.config_version;
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
-            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+            let node_meta: Vec<(NodeKey, NodeType, u32, Provider)> = merged
                 .snapshot
                 .nodes
                 .iter()
-                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .map(|n| {
+                    (
+                        n.node_key.clone(),
+                        n.node_type,
+                        n.capacity.max_concurrency,
+                        n.provider,
+                    )
+                })
                 .collect();
             let bypass_set = merged.bypass_crag_license_nodes;
             let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
@@ -2063,17 +2104,34 @@ impl SchedulerEngine {
                 merged.overlay_added_models,
                 bypass_set.clone(),
             );
+            let cred_health_policy = indexed.raw.credential_health;
             let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
             self.config.store(Arc::new(indexed));
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
-            (node_meta, evict_nodes, evict_pool_nodes, bypass_set)
+            (
+                node_meta,
+                evict_nodes,
+                evict_pool_nodes,
+                bypass_set,
+                cred_health_policy,
+            )
         };
 
-        for (nk, max_conc, provider) in merged_nodes {
+        let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
+        for (nk, node_type, max_conc, provider) in merged_nodes {
             let rt = self.get_or_ensure_node_state(&nk);
+            let was_locked = rt.inner.lock().dataplane_locked_unschedulable;
             rt.apply_config_sync(max_conc);
+            if self
+                .replay_enforced_health_verdict(&nk, node_type, &cred_health_policy, now)
+                .is_some()
+                && !was_locked
+                && !evict_nodes.contains(&nk)
+            {
+                health_locked_evict_nodes.push(nk.clone());
+            }
             self.provider_last_healthy
                 .entry(provider)
                 .or_insert_with(|| AtomicU64::new(now));
@@ -2090,6 +2148,11 @@ impl SchedulerEngine {
         }
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {
+                self.unbind_sticks_for_unavailable_node(None, nk);
+            }
+        }
+        for nk in &health_locked_evict_nodes {
+            if !bypass_evict_nodes.contains(nk) {
                 self.unbind_sticks_for_unavailable_node(None, nk);
             }
         }
@@ -2215,8 +2278,20 @@ impl SchedulerEngine {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
-            let became_freer =
+            let mut became_freer =
                 rt.apply_telemetry_scoped_synced(effective_upd, control_plane_only, source);
+            if health_mode == CredentialHealthMode::Enforce
+                && (source == TelemetrySource::ControlPlane || gemini_full)
+            {
+                if let Some(v) = self.health_tracker.verdict_for(&upd.node_key, now) {
+                    if self
+                        .apply_health_verdict_to_node(&upd.node_key, &v)
+                        .is_some()
+                    {
+                        became_freer = false;
+                    }
+                }
+            }
             let now_hard_unavail = {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)

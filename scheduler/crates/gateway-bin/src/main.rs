@@ -247,6 +247,11 @@ async fn run_gateway(
                         .await;
                 }
                 _ = sigusr2.recv() => {
+                    if handover.role() == GatewayRole::Standby {
+                        if let Some(w) = wired.as_ref() {
+                            w.sync_topology_now("sigusr2_pre_hydrate").await;
+                        }
+                    }
                     let promoted = handover
                         .handle_sigusr2_with_persistence(
                             node_supervisor.as_ref(),
