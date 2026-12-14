@@ -803,7 +803,7 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     ) {
       return {
         key: 'seats',
-        text: restrictionLabel(vm, '会话占位已满'),
+        text: restrictionLabel(vm, isCodexVm(vm) ? '窗口已满' : '会话占位已满'),
         cls: 'caution',
       }
     }

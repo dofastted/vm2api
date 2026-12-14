@@ -46,7 +46,7 @@ const RANK_REASON_LABELS: Record<string, string> = {
   node_cooldown: '冷却中',
   cooldown: '冷却中',
   concurrency_full: '并发已满',
-  sessions_full: '并发位已满',
+  sessions_full: '窗口已满',
   busy: '已满',
   proxy_not_ready: '代理未就绪',
   off_hours: '休眠时段',
@@ -84,7 +84,7 @@ function rankReasonText(
     return RANK_REASON_LABELS[raw] || raw
   }
   if (rank != null) return null
-  if (max > 0 && used >= max) return '受限 · 并发位已满'
+  if (max > 0 && used >= max) return '受限 · 会话占位已满'
   return null
 }
 
@@ -190,7 +190,7 @@ function Kpi({
   )
 }
 
-/** 实时态势：并发位、排队与 Rust 调度器排序落点。数据来自实例列表 + 并发位 SSE。 */
+/** 实时态势：会话占位、排队与 Rust 调度器排序落点。数据来自实例列表 + 会话占位 SSE。 */
 export function PoolLivePanel({
   strategy,
   queueMax,
@@ -260,7 +260,7 @@ export function PoolLivePanel({
     <PaneSection
       icon={Activity}
       title='实时态势'
-      desc='Anthropic / Claude 实时调度：每个活跃会话在请求处理期间占用 1 个并发位，请求结束后立即释放；同一会话的并发请求复用该并发位，粘性只记录偏好账号而不占并发位，并发位占满后按到达顺序排队。'
+      desc='Anthropic / Claude 实时调度：每个活跃会话在请求处理期间占用 1 个会话占位，已成功对话在空闲窗口内保持粘性占座；同一会话的并发请求复用该会话占位，粘性只记录偏好账号而不额外占位，会话占位占满后按到达顺序排队。'
       aside={
         <span className='inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] text-muted-foreground'>
           <Radio
@@ -274,7 +274,7 @@ export function PoolLivePanel({
       <div className='flex flex-wrap items-center justify-between gap-3'>
         <div className='flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs'>
           <span className='font-medium'>
-            并发位 {totals.used}/{totals.max}
+            会话占位 {totals.used}/{totals.max}
           </span>
           <span
             className={cn(queuedAll > 0 && 'text-[color:var(--status-warn)]')}
@@ -302,7 +302,7 @@ export function PoolLivePanel({
           </DialogTrigger>
           <DialogContent className='flex max-h-[90dvh] max-w-5xl flex-col overflow-hidden'>
             <DialogHeader>
-              <DialogTitle>实时并发位与排队</DialogTitle>
+              <DialogTitle>实时会话占位与排队</DialogTitle>
               <DialogDescription>
                 这是当前运行态势；页面中的设置草稿只会在全局保存后生效。
               </DialogDescription>
@@ -310,7 +310,7 @@ export function PoolLivePanel({
             <div className='min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'>
               <div className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
                 <Kpi
-                  label='并发位占用'
+                  label='会话占位占用'
                   value={
                     <>
                       {totals.used}
@@ -332,13 +332,13 @@ export function PoolLivePanel({
                   label='分组池排队'
                   value={namedPoolDepth}
                   tone={namedPoolDepth ? 'warn' : undefined}
-                  hint='绑定了分组池的 Key 在各自池里等待并发位'
+                  hint='绑定了分组池的 Key 在各自池里等待会话占位'
                 />
                 <Kpi
                   label='默认池排队'
                   value={defaultPoolDepth}
                   tone={defaultPoolDepth ? 'warn' : undefined}
-                  hint='未绑定分组池的请求在默认 Claude 池里等待并发位'
+                  hint='未绑定分组池的请求在默认 Claude 池里等待会话占位'
                 />
                 <Kpi
                   label='排队总量 / 上限'
@@ -380,7 +380,7 @@ export function PoolLivePanel({
               </div>
               <div className='space-y-2'>
                 <div className='flex flex-wrap items-center justify-between gap-2'>
-                  <div className='text-xs font-medium'>各实例并发位</div>
+                  <div className='text-xs font-medium'>各实例会话占位</div>
                   <SeatLegend />
                 </div>
                 {list.isError ? (

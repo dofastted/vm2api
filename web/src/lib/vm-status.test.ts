@@ -653,7 +653,7 @@ describe('fleetGroup two-state model keeps 受限 inside 可用 and collapses �
     expect(restrictionCopy(anthropicRestricted)).toBe('429 限流')
     expect(fleetGroup(openaiSeatsFull)).toBe('available')
     expect(isRestrictedSchedule(openaiSeatsFull)).toBe(true)
-    expect(restrictionCopy(openaiSeatsFull)).toBe('会话占位已满')
+    expect(restrictionCopy(openaiSeatsFull)).toBe('窗口已满')
     expect(isRestrictedSchedule(recovered)).toBe(false)
     expect(fleetGroup(unavailable)).toBe('unavailable')
     expect(isRestrictedSchedule(unavailable)).toBe(false)
