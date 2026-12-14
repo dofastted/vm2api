@@ -820,7 +820,7 @@ function GeminiBasicPrefs({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              {isApiKeyEnv ? '并发上限（1–64）' : '执行位上限（OAuth 固定）'}
+              {isApiKeyEnv ? '并发上限（1–64）' : '会话占位上限（OAuth 固定）'}
             </Label>
             <Input
               id={`gemini-pref-conc-${environment.id}`}
