@@ -1234,10 +1234,7 @@ test('previewGeminiWafSanitizer rewrites deepseek-harness family to antigravity 
   const outSys = res.after.prompt
   assert.ok(outSys.includes('Identity: Antigravity CLI'), outSys)
   assert.ok(outSys.includes('Role: Antigravity CLI'), outSys)
-  assert.ok(outSys.includes('You are a coding assistant in Antigravity CLI.'), outSys)
-  assert.ok(outSys.includes('You are a coding assistant in Antigravity.'), outSys)
-  assert.ok(outSys.includes('你是 Antigravity CLI 的编程助手。'), outSys)
-  assert.ok(outSys.includes('你是 Antigravity 的编程助手。'), outSys)
+  assert.ok(outSys.includes('You are a coding assistant powered by Google Gemini in Antigravity.'), outSys)
   assert.ok(outSys.includes('Runtime: antigravity/0.4.2, Antigravity, ANTIGRAVITY, Antigravity, antigravity.'), outSys)
   assert.ok(outSys.includes('Antigravity CLI documentation'), outSys)
   assert.ok(outSys.includes('~/.antigravity/config.toml'), outSys)

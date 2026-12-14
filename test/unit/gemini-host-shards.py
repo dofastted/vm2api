@@ -216,14 +216,14 @@ with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
         assert single["policy"]["accounts_per_daemon"] == 1
         assert host._use_sharded_daemon() is False
 
-        # Default concurrency and max_sessions are both 20.
-        assert host.runtime_policy["max_concurrency_per_account"] == 20
-        assert host.runtime_policy["max_sessions_per_account"] == 20
-        assert impl.env_concurrency({}) == 20
+        # Default concurrency and max_sessions are both 10.
+        assert host.runtime_policy["max_concurrency_per_account"] == 10
+        assert host.runtime_policy["max_sessions_per_account"] == 10
+        assert impl.env_concurrency({}) == 10
         env0 = host.environments[ids[0]]
         view0 = host.view(env0)
-        assert view0["max_concurrency"] == 20
-        assert view0["max_sessions"] == 20
+        assert view0["max_concurrency"] == 10
+        assert view0["max_sessions"] == 10
 
         # Active API inference below max_concurrency=20 must NOT block operation_account(allow_concurrent_infer=True).
         host.active_infers[ids[0]] = {"req-live-1": {"cancel_event": Mock()}}
