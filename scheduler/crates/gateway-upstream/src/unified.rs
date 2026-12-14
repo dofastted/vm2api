@@ -277,6 +277,93 @@ pub(crate) fn stream_lease_heartbeat_interval(lease_ttl_ms: u64) -> Duration {
     Duration::from_millis((lease_ttl_ms / 4).clamp(25, 30_000))
 }
 
+pub(crate) struct StreamKeepalive(Option<tokio::time::Interval>);
+
+pub(crate) enum KeepaliveTarget<'a> {
+    Raw(&'a mut SseStreamProcessor, &'a str, &'a str),
+    Converted(
+        &'a mut dyn ClientStreamEncoder,
+        Option<&'a mut DebugResponseCapture>,
+    ),
+}
+
+impl StreamKeepalive {
+    pub(crate) fn new(ms: u64) -> Self {
+        Self((ms > 0).then(|| {
+            let period = Duration::from_millis(ms);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval
+        }))
+    }
+
+    async fn tick(&mut self) {
+        match &mut self.0 {
+            Some(interval) => {
+                interval.tick().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) async fn wait_for_chunk<T>(
+        &mut self,
+        read: impl Future<Output = T>,
+        tx: &mpsc::Sender<Bytes>,
+        lease_heartbeat: &mut tokio::time::Interval,
+        mut renew: impl FnMut(),
+        mut target: KeepaliveTarget<'_>,
+    ) -> Result<T, ()> {
+        tokio::pin!(read);
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return Err(()),
+                _ = lease_heartbeat.tick() => renew(),
+                _ = self.tick() => {
+                    match &mut target {
+                        KeepaliveTarget::Raw(processor, protocol, ua) => {
+                            processor.emit_keepalive(protocol, ua).await.map_err(|_| ())?;
+                        }
+                        KeepaliveTarget::Converted(encoder, tap) => {
+                            let mut hb = BytesMut::new();
+                            encoder.keepalive(&mut hb);
+                            if !hb.is_empty() {
+                                let frozen = hb.freeze();
+                                if let Some(tap) = tap {
+                                    tap.push_bytes(&frozen);
+                                }
+                                tx.send(frozen).await.map_err(|_| ())?;
+                            }
+                        }
+                    }
+                }
+                chunk = &mut read => return Ok(chunk),
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(interval) = &mut self.0 {
+            interval.reset();
+        }
+    }
+
+    pub(crate) async fn push_raw(
+        &mut self,
+        processor: &mut SseStreamProcessor,
+        chunk: &[u8],
+    ) -> Result<(), gateway_proto::ProtoError> {
+        let before = processor.downstream_bytes_sent();
+        processor.push_chunk(chunk).await?;
+        if processor.downstream_bytes_sent() > before {
+            self.reset();
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct UnifiedSchedulerIdentityResolution {
     effective_pre_session_id: Option<CompactString>,
@@ -3045,6 +3132,75 @@ async fn resolve_unified_pre_commit_failure(
 
 const PRE_COMMIT_SILENT_DEADLINE_CAP_MS: u64 = 55_000;
 
+struct SseCollectionDeadline {
+    at: tokio::time::Instant,
+    pre_commit_ms: u64,
+    idle: Option<Duration>,
+    started: bool,
+}
+
+impl SseCollectionDeadline {
+    fn progress(&mut self) {
+        if let Some(idle) = self.idle {
+            self.started = true;
+            self.at = tokio::time::Instant::now() + idle;
+        }
+    }
+
+    fn observe_native(&mut self, frames: &[(Option<String>, String)]) {
+        if self.idle.is_none() {
+            return;
+        }
+        for (name, data) in frames {
+            let event = match name.as_deref() {
+                None | Some("message_start") => serde_json::from_str::<Value>(data).ok(),
+                _ => None,
+            };
+            match name
+                .as_deref()
+                .or_else(|| event.as_ref()?.get("type")?.as_str())
+            {
+                Some("message_start")
+                    if event
+                        .as_ref()
+                        .is_some_and(|value| value["message"].is_object()) =>
+                {
+                    self.progress()
+                }
+                Some(
+                    "content_block_start"
+                    | "content_block_delta"
+                    | "content_block_stop"
+                    | "message_delta"
+                    | "message_stop",
+                ) if self.started => self.progress(),
+                _ => continue,
+            }
+            return;
+        }
+    }
+
+    fn timeout(&self) -> CanonicalStreamError {
+        let message = match self.idle.filter(|_| self.started) {
+            Some(idle) => format!(
+                "upstream SSE collection idle timeout ({}ms) exceeded",
+                idle.as_millis()
+            ),
+            None => format!(
+                "upstream pre-commit deadline ({}ms) exceeded",
+                self.pre_commit_ms
+            ),
+        };
+        CanonicalStreamError {
+            code: CompactString::const_new("upstream_timeout"),
+            message,
+            status: 504,
+            retryable: !self.started,
+            is_context_length_exceeded: false,
+        }
+    }
+}
+
 pub fn effective_pre_commit_deadline_ms(configured_ms: u64, panel_diagnostics: bool) -> u64 {
     if !panel_diagnostics && configured_ms >= 60_000 {
         PRE_COMMIT_SILENT_DEADLINE_CAP_MS
@@ -3463,7 +3619,7 @@ fn make_client_stream_encoder(
 ) -> Box<dyn ClientStreamEncoder> {
     match kind {
         InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
-            Box::new(AnthropicStreamEncoder::default())
+            Box::new(AnthropicStreamEncoder::default().with_user_agent(user_agent))
         }
         InboundEndpointKind::OpenAiChatCompletions => Box::new(OpenAiChatStreamEncoder::default()),
         InboundEndpointKind::OpenAiResponsesHttp
@@ -9067,6 +9223,15 @@ impl FailoverRunner {
 
                 // Step 5: Symmetric Response Anti-Rectification (`holdWriter` + Shared Event Chain).
                 if !facts.stream {
+                    let mut collection = SseCollectionDeadline {
+                        at: tokio::time::Instant::from_std(deadline),
+                        pre_commit_ms: eff_deadline_ms,
+                        idle: (upstream_is_sse
+                            && deadline == local_deadline
+                            && eff_deadline_ms < eff_cfg.total_retry_deadline_ms)
+                            .then(|| Duration::from_millis(eff_cfg.stream_idle_timeout_ms)),
+                        started: false,
+                    };
                     // --- Non-Streaming Client (`stream = false`) ---
                     // Same-protocol Anthropic non-streaming passthrough/native SSE assembly:
                     // preserves ALL official Anthropic response fields (`container`, `stop_details`,
@@ -9093,10 +9258,9 @@ impl FailoverRunner {
                             .tool_id_seed()
                             .map(str::to_owned)
                             .or_else(|| slot_ctx.tool_id_seed.as_deref().map(str::to_owned));
-                        let tokio_deadline = tokio::time::Instant::from_std(deadline);
                         let native_res = if !upstream_is_sse {
                             match tokio::time::timeout_at(
-                                tokio_deadline,
+                                collection.at,
                                 up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES),
                             )
                             .await
@@ -9115,15 +9279,7 @@ impl FailoverRunner {
                                     retryable: true,
                                     is_context_length_exceeded: false,
                                 }),
-                                Err(_) => Err(CanonicalStreamError {
-                                    code: CompactString::const_new("upstream_timeout"),
-                                    message: format!(
-                                        "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
-                                    ),
-                                    status: 504,
-                                    retryable: true,
-                                    is_context_length_exceeded: false,
-                                }),
+                                Err(_) => Err(collection.timeout()),
                             }
                         } else {
                             let mut framer = SseEventFramer::default();
@@ -9131,11 +9287,8 @@ impl FailoverRunner {
                             let mut total_sse_bytes: usize = 0;
                             let mut stream_err: Option<CanonicalStreamError> = None;
                             loop {
-                                match tokio::time::timeout_at(
-                                    tokio_deadline,
-                                    up_stream.next_chunk(),
-                                )
-                                .await
+                                match tokio::time::timeout_at(collection.at, up_stream.next_chunk())
+                                    .await
                                 {
                                     Ok(Some(Ok(chunk))) => {
                                         total_sse_bytes =
@@ -9154,7 +9307,9 @@ impl FailoverRunner {
                                             });
                                             break;
                                         }
-                                        frames.extend(framer.push_bytes(&chunk));
+                                        let batch = framer.push_bytes(&chunk);
+                                        collection.observe_native(&batch);
+                                        frames.extend(batch);
                                     }
                                     Ok(Some(Err(e))) => {
                                         stream_err = Some(CanonicalStreamError {
@@ -9168,15 +9323,7 @@ impl FailoverRunner {
                                     }
                                     Ok(None) => break,
                                     Err(_) => {
-                                        stream_err = Some(CanonicalStreamError {
-                                            code: CompactString::const_new("upstream_timeout"),
-                                            message: format!(
-                                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
-                                            ),
-                                            status: 504,
-                                            retryable: true,
-                                            is_context_length_exceeded: false,
-                                        });
+                                        stream_err = Some(collection.timeout());
                                         break;
                                     }
                                 }
@@ -9462,8 +9609,7 @@ impl FailoverRunner {
                         &upstream_model,
                         &draft.id_map,
                         &mut client_output_limiter,
-                        deadline,
-                        eff_deadline_ms,
+                        collection,
                     )
                     .await;
 
@@ -10415,17 +10561,18 @@ impl FailoverRunner {
                             Some(&routing_snap.raw),
                             Some(15_000),
                         );
-                        let keepalive_chunk = gateway_proto::resolve_raw_stream_keepalive(
-                            match inbound_proto {
-                                WireProtocol::OpenAiResponses => "openai.responses",
-                                WireProtocol::Gemini => "google.gemini",
-                                _ => "",
-                            },
-                            ctx.headers
-                                .get("user-agent")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or(""),
-                        );
+                        let keepalive_protocol = match inbound_proto {
+                            WireProtocol::Anthropic => "anthropic.messages",
+                            WireProtocol::OpenAiResponses => "openai.responses",
+                            WireProtocol::Gemini => "google.gemini",
+                            _ => "openai.chat.completions",
+                        };
+                        let keepalive_ua = ctx
+                            .headers
+                            .get("user-agent")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
                         let hb_engine = Arc::clone(self.engine());
                         let stream_inflight = inflight_token.clone();
                         tokio::spawn(async move {
@@ -10445,20 +10592,8 @@ impl FailoverRunner {
                                     None => None,
                                 };
                                 if committed_first_byte && protocol_error.is_none() {
-                                    let mut keepalive_interval = (raw_keepalive_interval_ms > 0
-                                        && !keepalive_chunk.is_empty())
-                                    .then(|| {
-                                        let mut iv = tokio::time::interval(Duration::from_millis(
-                                            raw_keepalive_interval_ms,
-                                        ));
-                                        iv.set_missed_tick_behavior(
-                                            tokio::time::MissedTickBehavior::Delay,
-                                        );
-                                        iv
-                                    });
-                                    if let Some(iv) = keepalive_interval.as_mut() {
-                                        let _ = iv.tick().await;
-                                    }
+                                    let mut keepalive =
+                                        StreamKeepalive::new(raw_keepalive_interval_ms);
                                     let mut lease_heartbeat = tokio::time::interval(
                                         stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()),
                                     );
@@ -10468,53 +10603,47 @@ impl FailoverRunner {
                                     let _ = lease_heartbeat.tick().await;
 
                                     loop {
-                                        tokio::select! {
-                                            biased;
-                                            _ = tx_watch.closed() => {
+                                        let chunk = keepalive
+                                            .wait_for_chunk(
+                                                up_stream.next_chunk(),
+                                                &tx_watch,
+                                                &mut lease_heartbeat,
+                                                || {
+                                                    let _ = hb_engine.heartbeat(HeartbeatRequest {
+                                                        controller_epoch: CompactString::default(),
+                                                        lease_ids: vec![
+                                                            lease_guard.lease_id().clone(),
+                                                        ],
+                                                    });
+                                                },
+                                                KeepaliveTarget::Raw(
+                                                    &mut processor,
+                                                    keepalive_protocol,
+                                                    &keepalive_ua,
+                                                ),
+                                            )
+                                            .await;
+                                        match chunk {
+                                            Err(()) => {
                                                 drop(up_stream);
-                                                let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                                                let _ = lease_guard.release_aborted(Some(
+                                                    "client_disconnected".into(),
+                                                ));
                                                 return;
                                             }
-                                            _ = lease_heartbeat.tick() => {
-                                                let _ = hb_engine.heartbeat(HeartbeatRequest {
-                                                    controller_epoch: CompactString::default(),
-                                                    lease_ids: vec![lease_guard.lease_id().clone()],
-                                                });
-                                            }
-                                            _ = async {
-                                                match keepalive_interval.as_mut() {
-                                                    Some(iv) => {
-                                                        iv.tick().await;
-                                                    }
-                                                    None => std::future::pending::<()>().await,
-                                                }
-                                            } => {
-                                                if !keepalive_chunk.is_empty()
-                                                    && tx_watch.send(keepalive_chunk.clone()).await.is_err()
+                                            Ok(Some(Ok(chunk))) => {
+                                                if let Err(error) =
+                                                    keepalive.push_raw(&mut processor, &chunk).await
                                                 {
-                                                    drop(up_stream);
-                                                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
-                                                    return;
+                                                    protocol_error = Some(error);
+                                                    break;
                                                 }
                                             }
-                                            chunk_opt = up_stream.next_chunk() => {
-                                                match chunk_opt {
-                                                    Some(Ok(chunk)) => {
-                                                        if let Some(iv) = keepalive_interval.as_mut() {
-                                                            iv.reset();
-                                                        }
-                                                        if let Err(error) = processor.push_chunk(&chunk).await {
-                                                            protocol_error = Some(error);
-                                                            break;
-                                                        }
-                                                    }
-                                                    Some(Err(_)) => {
-                                                        truncated = true;
-                                                        break;
-                                                    }
-                                                    None => break,
-                                                }
+                                            Ok(Some(Err(_))) => {
+                                                truncated = true;
+                                                break;
                                             }
+                                            Ok(None) => break,
                                         }
                                     }
                                 }
@@ -11167,19 +11296,7 @@ impl FailoverRunner {
                         }
 
                         if !stream_already_eof && !limiter_triggered {
-                            let mut keepalive_interval =
-                                (conv_keepalive_interval_ms > 0).then(|| {
-                                    let mut iv = tokio::time::interval(Duration::from_millis(
-                                        conv_keepalive_interval_ms,
-                                    ));
-                                    iv.set_missed_tick_behavior(
-                                        tokio::time::MissedTickBehavior::Delay,
-                                    );
-                                    iv
-                                });
-                            if let Some(iv) = keepalive_interval.as_mut() {
-                                let _ = iv.tick().await;
-                            }
+                            let mut keepalive = StreamKeepalive::new(conv_keepalive_interval_ms);
                             let mut lease_heartbeat = tokio::time::interval(
                                 stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()),
                             );
@@ -11188,140 +11305,139 @@ impl FailoverRunner {
                             let _ = lease_heartbeat.tick().await;
 
                             loop {
-                                tokio::select! {
-                                    biased;
-                                    _ = tx.closed() => {
-                                        up_stream.take();
-                                        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
-                                            clear_gemini_continuation_ids(
-                                                &gemini_cont_store,
-                                                decoder
-                                                    .gemini_provider_result_meta()
-                                                    .and_then(|m| m.conversation_id.as_deref()),
-                                                outbound_session_clone.as_deref(),
-                                                &stream_continuation_call_ids,
-                                            );
-                                        }
-                                        let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
-                                        return;
-                                    }
-                                    _ = lease_heartbeat.tick() => {
-                                        let _ = hb_engine.heartbeat(HeartbeatRequest {
-                                            controller_epoch: CompactString::default(),
-                                            lease_ids: vec![lease_guard.lease_id().clone()],
-                                        });
-                                    }
-                                    _ = async {
-                                        match keepalive_interval.as_mut() {
-                                            Some(iv) => {
-                                                iv.tick().await;
+                                let chunk = keepalive
+                                    .wait_for_chunk(
+                                        async {
+                                            match up_stream.as_mut() {
+                                                Some(s) => s.next_chunk().await,
+                                                None => None,
                                             }
-                                            None => std::future::pending::<()>().await,
+                                        },
+                                        &tx,
+                                        &mut lease_heartbeat,
+                                        || {
+                                            let _ = hb_engine.heartbeat(HeartbeatRequest {
+                                                controller_epoch: CompactString::default(),
+                                                lease_ids: vec![lease_guard.lease_id().clone()],
+                                            });
+                                        },
+                                        KeepaliveTarget::Converted(
+                                            encoder.as_mut(),
+                                            debug_resp_tap.as_mut(),
+                                        ),
+                                    )
+                                    .await;
+                                let Ok(chunk_opt) = chunk else {
+                                    up_stream.take();
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                    {
+                                        clear_gemini_continuation_ids(
+                                            &gemini_cont_store,
+                                            decoder
+                                                .gemini_provider_result_meta()
+                                                .and_then(|m| m.conversation_id.as_deref()),
+                                            outbound_session_clone.as_deref(),
+                                            &stream_continuation_call_ids,
+                                        );
+                                    }
+                                    let _ = lease_guard
+                                        .release_aborted(Some("client_disconnected".into()));
+                                    return;
+                                };
+                                match chunk_opt {
+                                    Some(Ok(chunk)) => {
+                                        let mut raw_evs = Vec::new();
+                                        if upstream_is_sse {
+                                            for (ev_name, data) in framer.push_bytes(&chunk) {
+                                                extra_billing.maybe_merge_raw_str(&data);
+                                                if decoder
+                                                    .decode_chunk(
+                                                        ev_name.as_deref(),
+                                                        &data,
+                                                        &mut raw_evs,
+                                                    )
+                                                    .is_err()
+                                                {
+                                                    truncated = true;
+                                                    break;
+                                                }
+                                            }
+                                        } else if decoder.is_gemini() {
+                                            utf8_rem.extend_from_slice(&chunk);
+                                            let valid_len = valid_utf8_prefix_len(&utf8_rem);
+                                            if valid_len > 0 {
+                                                let s = std::str::from_utf8(&utf8_rem[..valid_len])
+                                                    .unwrap()
+                                                    .to_owned();
+                                                utf8_rem.drain(..valid_len);
+                                                if decoder
+                                                    .decode_chunk(None, &s, &mut raw_evs)
+                                                    .is_err()
+                                                {
+                                                    truncated = true;
+                                                }
+                                            }
                                         }
-                                    } => {
-                                        let mut hb = BytesMut::new();
-                                        encoder.keepalive(&mut hb);
-                                        if !hb.is_empty() {
-                                            let frozen = hb.freeze();
+                                        if let Some(st) = decoder.upstream_service_tier() {
+                                            encoder.set_service_tier(Some(st));
+                                        }
+                                        if let Some(iters) = decoder.usage_iterations() {
+                                            let owned = iters.to_vec();
+                                            encoder.set_usage_iterations(Some(owned.clone()));
+                                            if let Some(col) = collector.as_mut() {
+                                                col.set_usage_iterations(Some(owned));
+                                            }
+                                        }
+                                        observe_stream_events_for_log(
+                                            &raw_evs,
+                                            started_at,
+                                            &mut first_token_ms,
+                                            &mut observed_stop_reason,
+                                        );
+                                        let out_bytes = encode_stream_events(
+                                            raw_evs,
+                                            &mut restorer,
+                                            &mut client_output_limiter,
+                                            encoder.as_mut(),
+                                            &mut usage,
+                                            &mut collector,
+                                            &mut saw_error_event,
+                                            &mut saw_refusal,
+                                            &mut observed_stop_reason,
+                                            &id_map,
+                                            &mut mask_state,
+                                        );
+                                        limiter_triggered = client_output_limiter
+                                            .as_ref()
+                                            .is_some_and(ClientOutputLimiter::is_triggered);
+                                        if limiter_triggered {
+                                            up_stream.take();
+                                        }
+                                        if !out_bytes.is_empty() {
+                                            let frozen = out_bytes.freeze();
                                             if let Some(tap) = debug_resp_tap.as_mut() {
                                                 tap.push_bytes(&frozen);
                                             }
                                             if tx.send(frozen).await.is_err() {
-                                                up_stream.take();
-                                                let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                                                let _ = lease_guard.release_aborted(Some(
+                                                    "client_disconnected".into(),
+                                                ));
                                                 return;
                                             }
+                                            keepalive.reset();
+                                        }
+                                        if truncated || limiter_triggered {
+                                            break;
                                         }
                                     }
-                                    chunk_opt = async {
-                                        match up_stream.as_mut() {
-                                            Some(s) => s.next_chunk().await,
-                                            None => None,
-                                        }
-                                    } => {
-                                        match chunk_opt {
-                                            Some(Ok(chunk)) => {
-                                                if let Some(iv) = keepalive_interval.as_mut() {
-                                                    iv.reset();
-                                                }
-                                                let mut raw_evs = Vec::new();
-                                                if upstream_is_sse {
-                                                    for (ev_name, data) in framer.push_bytes(&chunk) {
-                                                        extra_billing.maybe_merge_raw_str(&data);
-                                                        if decoder.decode_chunk(ev_name.as_deref(), &data, &mut raw_evs).is_err() {
-                                                            truncated = true;
-                                                            break;
-                                                        }
-                                                    }
-                                                } else if decoder.is_gemini() {
-                                                    utf8_rem.extend_from_slice(&chunk);
-                                                    let valid_len = valid_utf8_prefix_len(&utf8_rem);
-                                                    if valid_len > 0 {
-                                                        let s = std::str::from_utf8(&utf8_rem[..valid_len]).unwrap().to_owned();
-                                                        utf8_rem.drain(..valid_len);
-                                                        if decoder.decode_chunk(None, &s, &mut raw_evs).is_err() {
-                                                            truncated = true;
-                                                        }
-                                                    }
-                                                }
-                                                if let Some(st) = decoder.upstream_service_tier() {
-                                                    encoder.set_service_tier(Some(st));
-                                                }
-                                                if let Some(iters) = decoder.usage_iterations() {
-                                                    let owned = iters.to_vec();
-                                                    encoder.set_usage_iterations(Some(owned.clone()));
-                                                    if let Some(col) = collector.as_mut() {
-                                                        col.set_usage_iterations(Some(owned));
-                                                    }
-                                                }
-                                                observe_stream_events_for_log(
-                                                    &raw_evs,
-                                                    started_at,
-                                                    &mut first_token_ms,
-                                                    &mut observed_stop_reason,
-                                                );
-                                                let out_bytes = encode_stream_events(
-                                                    raw_evs,
-                                                    &mut restorer,
-                                                    &mut client_output_limiter,
-                                                    encoder.as_mut(),
-                                                    &mut usage,
-                                                    &mut collector,
-                                                    &mut saw_error_event,
-                                                    &mut saw_refusal,
-                                                    &mut observed_stop_reason,
-                                                    &id_map,
-                                                    &mut mask_state,
-                                                );
-                                                limiter_triggered = client_output_limiter
-                                                    .as_ref()
-                                                    .is_some_and(ClientOutputLimiter::is_triggered);
-                                                if limiter_triggered {
-                                                    up_stream.take();
-                                                }
-                                                if !out_bytes.is_empty() {
-                                                    let frozen = out_bytes.freeze();
-                                                    if let Some(tap) = debug_resp_tap.as_mut() {
-                                                        tap.push_bytes(&frozen);
-                                                    }
-                                                    if tx.send(frozen).await.is_err() {
-                                                        let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
-                                                        return;
-                                                    }
-                                                }
-                                                if truncated || limiter_triggered {
-                                                    break;
-                                                }
-                                            }
-                                            Some(Err(_)) => {
-                                                // Upstream TCP/UDS truncated mid-stream (#22 Rule 6):
-                                                // NEVER fabricate terminal frame!
-                                                truncated = true;
-                                                break;
-                                            }
-                                            None => break,
-                                        }
+                                    Some(Err(_)) => {
+                                        // Upstream TCP/UDS truncated mid-stream (#22 Rule 6):
+                                        // NEVER fabricate terminal frame!
+                                        truncated = true;
+                                        break;
                                     }
+                                    None => break,
                                 }
                             }
                         }
@@ -13757,8 +13873,7 @@ async fn collect_full_response_from_upstream(
     upstream_model: &str,
     id_map: &AttemptIdMap,
     limiter: &mut Option<ClientOutputLimiter>,
-    deadline: Instant,
-    eff_deadline_ms: u64,
+    mut collection: SseCollectionDeadline,
 ) -> Result<
     (
         CollectedFlatResponse,
@@ -13767,7 +13882,6 @@ async fn collect_full_response_from_upstream(
     ),
     CanonicalStreamError,
 > {
-    let tokio_deadline = tokio::time::Instant::from_std(deadline);
     let mut extra_billing = ExtraBillingUsage::default();
     let mut json_usage_iterations: Option<Vec<Value>> = None;
     let mut restorer = SseRedactionRestorer::new();
@@ -13817,17 +13931,11 @@ async fn collect_full_response_from_upstream(
 
     let json_service_tier = if !upstream_is_sse && !decoder.is_gemini() {
         let bytes = tokio::time::timeout_at(
-            tokio_deadline,
+            collection.at,
             up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES),
         )
         .await
-        .map_err(|_| CanonicalStreamError {
-            code: CompactString::const_new("upstream_timeout"),
-            message: format!("upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
-            status: 504,
-            retryable: true,
-            is_context_length_exceeded: false,
-        })?
+        .map_err(|_| collection.timeout())?
         .map_err(|e| CanonicalStreamError {
             code: CompactString::const_new("upstream_stream_error"),
             message: e.to_string(),
@@ -13874,20 +13982,10 @@ async fn collect_full_response_from_upstream(
         let mut total_sse_bytes: usize = 0;
         loop {
             let chunk_res =
-                match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await {
+                match tokio::time::timeout_at(collection.at, up_stream.next_chunk()).await {
                     Ok(Some(res)) => res,
                     Ok(None) => break,
-                    Err(_) => {
-                        return Err(CanonicalStreamError {
-                            code: CompactString::const_new("upstream_timeout"),
-                            message: format!(
-                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
-                            ),
-                            status: 504,
-                            retryable: true,
-                            is_context_length_exceeded: false,
-                        });
-                    }
+                    Err(_) => return Err(collection.timeout()),
                 };
             let chunk = chunk_res.map_err(|e| CanonicalStreamError {
                 code: CompactString::const_new("upstream_truncated"),
@@ -13940,6 +14038,16 @@ async fn collect_full_response_from_upstream(
                             is_context_length_exceeded: false,
                         })?;
                 }
+            }
+            if evs.iter().any(|event| {
+                !matches!(
+                    event,
+                    FlatStreamEvent::KeepAlive
+                        | FlatStreamEvent::Error(_)
+                        | FlatStreamEvent::Usage(_)
+                )
+            }) {
+                collection.progress();
             }
             push_batch(
                 evs,
@@ -14846,6 +14954,35 @@ mod tests {
     /// The conversion encoder is the path a Responses stream actually takes today (the raw
     /// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both
     /// the HTTP SSE and the WebSocket flavour.
+    #[test]
+    fn non_stream_collection_ignores_ping_and_malformed_starts() {
+        let first = tokio::time::Instant::now() + Duration::from_millis(10);
+        let mut deadline = SseCollectionDeadline {
+            at: first,
+            pre_commit_ms: 55_000,
+            idle: Some(Duration::from_secs(180)),
+            started: false,
+        };
+        let ping = [(Some("ping".into()), r#"{"type":"ping"}"#.into())];
+        deadline.observe_native(&ping);
+        deadline.observe_native(&[(Some("message_start".into()), "{}".into())]);
+        assert_eq!(deadline.at, first);
+        assert!(deadline.timeout().retryable);
+        deadline.observe_native(&[(
+            None,
+            r#"{"type":"message_start","message":{"id":"msg_test"}}"#.into(),
+        )]);
+        let idle = deadline.at;
+        assert!(idle > first);
+        deadline.observe_native(&ping);
+        assert_eq!(deadline.at, idle);
+        assert!(!deadline.timeout().retryable);
+        assert!(deadline.timeout().message.contains("idle timeout"));
+        assert_eq!(effective_pre_commit_deadline_ms(120_000, false), 55_000);
+        assert_eq!(effective_pre_commit_deadline_ms(120_000, true), 120_000);
+        assert_eq!(effective_pre_commit_deadline_ms(150, false), 150);
+    }
+
     #[test]
     fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
         let keepalive = |kind: &InboundEndpointKind, user_agent: &str| {
