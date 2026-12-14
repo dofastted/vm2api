@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.198 — 2026-12-14 · P0 热修：修复非流式长响应 55s 误杀触发 409 冷却死循环、补齐 CRAG 终态 409/410 透传与流式保活饿死（#4198），支持 `gemini-nano-banana-3` 默认图像模型与 Responses SSE 规范（#4196）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.197` 之后合入 `origin/dev`（`916d25c81`）的 2 个修复 PR（`#4196`、`#4198`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json` 与 `docker/`；本版更新了宿主机脚本 `scripts/gemini-host.py`（#4196，将 `gemini-nano-banana-*` 纳入图像输出模型识别），启用宿主机 `vm2api-gemini` 的实例升级控制面后建议按需同步更新宿主机脚本；升级控制面镜像至 `v2.0.198` 即可修复非流式长对话 55s 中断与 `409 partial_provider_output_nonretryable` 连续重试风暴。
+
+- **Rust 网关历史对话恢复 / 非流式 55s 误杀 / 409 透传 / 保活饿死热修**（#4198）：
+  - **解除非流式长响应 55s 硬超时误杀**：在 `native_anthropic_nonstream_eligible` 与 `collect_full_response_from_upstream` 中增加 `sse_frame_is_substantive_progress` 判定——上游仅发 `message_start`/`ping` 时继续受 55s pre-commit deadline 约束，一旦收到实质内容帧后切换为按实质进展刷新的 `stream_idle_timeout_ms`（180s），并在进展后停滞超时返回 504 且 `retryable: false`，彻底消除长输出非流式请求被 55s 切断后触发 CRAG `409 partial_provider_output_nonretryable` 30s 冷却死循环的问题。
+  - **CRAG 终态 `409` / `410` 透传对齐 Node SSOT**：在 `quota_headers.rs` 将 HTTP `409`/`410` 归类为 `ErrorClass::Client4xx`（0 重试、0 切号），并在 `unified.rs` 补齐 `x-should-retry: false`、`Retry-After`（优先上游头或 `details.retry_after_sec > 0`）、保留终态 409 `error.type` 与白名单 `error.details`，阻止客户端 SDK 5–7 次连续重试风暴。
+  - **修复流式保活饿死与 `message_start` 乱序**：`SseStreamProcessor` 记录真实下发分片计数 `downstream_chunks_sent`，raw-SSE 与非 raw-SSE 两条流式泵均改为仅在真实向下游发送字节时才重置 `keepalive_interval`（避免缓冲 `compaction_delta` / 空 thinking 帧期间下游静默断连）；`AnthropicStreamEncoder::keepalive` 在已收到 `MessageStart` 且未发出 `message_start` 时先发 `message_start` 再发 `event: ping`。
+- **Gemini `gemini-nano-banana-3` 默认图像模型与模型策略对齐**（#4196）：
+  - 将 `DEFAULT_GEMINI_IMAGE_MODEL` 切换为 `gemini-nano-banana-3`（映射别名 `nano-banana-3`、`nano-banana-2 -> gemini-3.1-flash-image`），补齐 `gemini-model-policy.mjs` 种子与迁移（`storedSeedVersion < 7`）、`scripts/gemini-host.py` 图像输出模型正则、eligibility 恢复模型筛选排除 `nano-banana` 以及 Responses SSE 转换规范对齐。
+- **验证与未验证项**：PR `#4198`（head `f05b8f89c`，CI run `49247384628`：`changes`、`rust`、`ci` 全绿，含 5 组手破验证）与 PR `#4196`（head `df6acc7b0`，CI run `49244451878`：`changes`、`backend`、`ci` 全绿）均已验收合入 `origin/dev`（`916d25c81`）；`deploy/payload.json` 与 `v2.0.197` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；待 `release.yml` 构建完成后上线验证。
+
 ## 2.0.197 — 2026-12-14 · P0 热修：修复 Rust 网关启用 state Redis 时无 session Gemini 请求误报 `503 gemini_turn_state_unavailable`（#4191）
 
 本版为 `v2.0.196` 的紧急 P0 修复版，按 `dev → main` 正式发版，包含 PR `#4191`。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本，升级控制面镜像至 `v2.0.197` 即可恢复无 session Gemini 调用。
