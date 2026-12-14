@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.205 — 2026-12-14 · 钉选 CRAG 6.0.24 根治 `#3924` `messages.1` 400 与 `crag#103` `cc_prev_req`（#4243）、6 项 `cli-replay` 出站 0 Diff 修复（#4235）及 Gemini 生图空结果 fail-closed / MIME 保真 / Responses SSE 纯图追踪（#4242）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.204` 之后合入 `origin/dev`（`d6a25a836`）的全部 3 个修复 PR（`#4235`、`#4242`、`#4243`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `docker/` 与宿主机脚本 `scripts/gemini*.py`；`deploy/payload.json` 将 `crag_release` 升级为已双渠道上线（GitHub Prerelease & CF R2）的 `payload-2026.12.14-crag-6.0.24`（零密钥轮换），升级控制面镜像至 `v2.0.205` 后按需将 CRAG 槽位内核更新至 `6.0.24` 以根治生产 `#3924` `messages.1` 400 与 `crag#103` `cc_prev_req`。
+
+- **CRAG 内核钉选（P0）**：
+  - **钉选 CRAG `6.0.24`，根治 `#3924` `messages.1` 400 与 `crag#103` `cc_prev_req`**（#4243，Closes #3924）：同步 `deploy/payload.json`、`src/lib/admin/kernel-catalog.mjs`、`scripts/protocol-baseline/golden/cc-2.1.337-crag-6.0.17-baseline.json` 与 `scheduler/crates/gateway-proto/src/tests.rs` 至 `payload-2026.12.14-crag-6.0.24`（`crag-v2`、`crag-v2.payload.enc`、`manifest.json` 与 `crag-v2-licensed-amd64.tar.gz` 均按权威 Size/SHA-256 锁定），保留 `6.0.23` 作为可选回滚条目；`crag_authorization` 公钥、Payload 密钥与 Claude Code `2.1.337` 基线均零轮换。
+- **网关出站保真与 WAF 净化（Rust + Node，#4235，6 项 `cli-replay` 出站 0 Diff 修复）**：
+  - **Diff A1（Anthropic `official` 预设默认 4 块 `system[]`）**：`scheduler/crates/gateway-platform/src/cc_native.rs` 为 `persona_preset=official` 默认启用完整 4 块 CC 2.1.337 `system[]` 与 5.x `# Environment`（与 `-strict-v337` 对齐，同时尊重显式 `routing.compatibility` 关闭项）。
+  - **Diff A3（近似 CC `# Doing tasks` 段落语料扩充）**：`scheduler/crates/gateway-proto/src/body_prep.rs` 扩充经典 `# Doing tasks` 标准语料，使改写浓缩后的近似 `# Doing tasks` 段落稳定超过 4-gram 阈值并被整段剥离，同时保留自定义段落、代码围栏与幂等性。
+  - **Diff A4（Anthropic WAF 补齐 `T3 Code`）**：`scheduler/crates/gateway-sanitize/src/anthropic.rs` 与 `src/lib/protocol/anthropic-brand-sanitizer.mjs` 同步新增 `t3[ \t_-]?code`（`T3 Code`/`t3-code`/`t3_code`）词边界规则，统一自然替换为 `Claude Code`（保留标识符如 `my_t3_code` 与行内代码）。
+  - **Diff A5（`role:"user"` 尾随 `<total_tokens>` 剥离与缓存断点无损回挂，#4195）**：`scheduler/crates/gateway-proto/src/body_prep.rs` 与 `cc_native.rs` 在 fixed-official 模式下剥离 `role:"user"` 内容数组中的独立尾随 `<total_tokens>... tokens left</total_tokens>` 块，并将其 `cache_control`（含 `ttl`）无损回挂至前一个可缓存块（如 `tool_result`），与既有 `role:"system"` 覆盖齐平。
+  - **Diff G1（Gemini WAF 词表补齐）**：`scheduler/crates/gateway-sanitize/src/gemini_waf.rs` 在 `system` 与 `tools[].description` 净化中补齐 `CodeBuddy`、`T3 Code`（`t3[ \t_-]?code`）、非身份段 `Trae` 与中文编程 Harness（`通义灵码` 等），保持代码围栏保护与幂等性。
+  - **Diff G2（`GoogleAiPlan` 接入 Gemini WAF 与工具桥接）**：`scheduler/crates/gateway-upstream/src/unified.rs` 与 `gemini_waf.rs` 将 `TargetChannel::GoogleAiPlan` 纳入 `GeminiWafPreSanitizer`（Interactions 安全配置：保留首段 `system_instruction`、`thought.signature` 与 64B 工具名桥接），同时维持 `TargetChannel::ApiDirect(WireProtocol::Gemini)` 100% 硬豁免。
+- **Gemini 生图与 Responses SSE（Node 控制面，#4242）**：
+  - **空图像响应 fail-closed 并可故障转移**：`src/lib/gemini/direct-client.mjs` 与 `src/lib/gemini/scheduler.mjs` 将缺少有效 `b64_json`/`url` 的 HTTP 200 生图响应拒绝为可转移的 `502 gemini_inference_invalid_output`。
+  - **逐行 MIME 与 `output_format` 保真**：`src/lib/protocol/image-model-bridge.mjs` 与 `src/lib/protocol/gemini-convert.mjs` 保留上游 `row.mime_type`（如 `gemini-nano-banana-3` 的 `image/jpeg`）于 Chat Markdown data URI 与 OpenAI Responses `image_generation_call` 的 `output_format`（`jpeg`/`webp`/`png`），并避免 `response.output_item.added` 携带冗余 `result`。
+  - **Responses SSE 透传纯图追踪与路由补齐**：`scheduler.mjs` 在 `consumePassthroughStreamResponse` 中识别 `image_generation_call`（避免纯图流误报 `empty_upstream_stream`）；`src/lib/gemini/handle-images.mjs` 直接匹配 `gemini-nano-banana-*` 路由；回归测试合并入 `test/unit/gemini-images-failover.test.mjs`。
+- **验证与未验证项**：上述 3 个 PR 均已各自验收并通过 GitHub Actions CI 后合入 `origin/dev`（`d6a25a836`）。`#4243` 完成 GitHub Prerelease 14 项资产核验、WSL 实拉 `fetch-payload.mjs --check` 29/29、`kernel-catalog` + `install-payload` 56/56、`test:contracts` 3/3、`test:ci`（PG18+Redis8）6/6、`gateway-proto` 145/145 及三项手破验证（payload tarball sha256、`crag-v2` sha256、黄金基线 `crag_version` 均真 FAIL 并恢复 PASS），PR CI 全绿；`#4235` 通过 WSL Rust 全工作区 1152/1152、Node `panel-acl` / `test:contracts` / `test:ci`、6/6 手破验证与 `cli-replay` 实机回放（`verify-crag-v6.mjs --strict-v337` 及 Anthropic/Gemini 审计套件全项 0 Diff）；`#4242` 通过 Biome、生图单测、`test:contracts` 3/3 与 `test:ci` 6/6。无新增 PostgreSQL 迁移。**未验证**：发版切版提交尚未在生产机实槽部署回放；多架构控制面镜像与全套发布资产由 `release.yml` 流水线构建并校验。
+
 ## 2.0.204 — 2026-12-14 · 修复 Gemini 生图忽略 SSOT 故障转移策略（#4231）、PgSyncDb 多语句 exec 失败后事务状态失步（#4232）、混合池排队唤醒跨原生模型族派单（#4185）、Gemini 预热期 infer-target 与死 legacy_sock 回退（#4187）、共享 Codex 发送前未注册账号 404 不转移（#4188）、Gemini 协议保真（#4218）、Claude Desktop 3P local-agent 子代理误拦截（#4178）与共享 Codex reconcile 残留 socket/忙槽整批放弃（#4197）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.203` 之后合入 `origin/dev`（`64599a39a`）的 8 个修复 PR（`#4231`、`#4232`、`#4185`、`#4187`、`#4188`、`#4218`、`#4178`、`#4197`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本 `scripts/gemini*.py`；直接升级控制面镜像至 `v2.0.204` 即可生效，无需改配置。
