@@ -132,8 +132,9 @@ use gateway_proto::{
     resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
-    GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON, PreDispatchDecision, PreDispatchInput,
-    classify_upstream_400_error, derive_gemini_prefix_seed_from_json,
+    ClaudeAdmissionCheck, ClaudeAdmissionOutcome, ClientClass, GEMINI_429_REFUSAL_REASON,
+    GEMINI_429_SESSION_REASON, PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput,
+    UpstreamRefusalRememberInput, classify_upstream_400_error, derive_gemini_prefix_seed_from_json,
     derive_gemini_stateless_session_id, is_gemini_ban_eligible_429,
     is_gemini_ban_eligible_429_message, is_gemini_individual_quota_text,
     is_gemini_resource_exhausted_429, is_gemini_scope_model, is_session_block_refusal_message,
@@ -3561,6 +3562,16 @@ fn extract_facts_for_endpoint(
     }
 }
 
+fn flatten_headers_lowercase(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let mut flat = BTreeMap::new();
+    for (k, v) in headers {
+        if let Ok(s) = v.to_str() {
+            flat.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
+        }
+    }
+    flat
+}
+
 fn parse_normalized_for_endpoint(
     kind: &InboundEndpointKind,
     raw: &[u8],
@@ -6148,9 +6159,13 @@ impl FailoverRunner {
             }
         }
 
-        // Step 1c2: Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`)
+        // Step 1c2: Inbound dual-gates (`vm2-admission`: Sub2 HMAC+nonce relay, per-pool
+        // `claude_client_policy`, `ClaudeDesktopProbe`, `BlockedClient`, `claude_code_only`)
         // across BOTH `/v1/messages` AND `/v1/messages/count_tokens` (+ cross-protocol checks),
         // honoring `#3141` `panelDiagnostics` master-pin bypass and Gemini-scoped key delegation!
+        let is_master_admission_key = ctx.api_key.is_master_session()
+            || ctx.api_key.role.eq_ignore_ascii_case("master")
+            || ctx.api_key.id == "__master__";
         if matches!(
             ctx.endpoint_kind,
             InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens
@@ -6158,57 +6173,28 @@ impl FailoverRunner {
         {
             let is_count = ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
             if let Ok(inbound) = parse_anthropic_inbound(ctx.raw_body.clone()) {
-                match evaluate_inbound_gates(&ctx.headers, &inbound, &routing_snap.raw, is_count) {
-                    InboundGateOutcome::BlockedClient(blocked) => {
-                        let body = Bytes::from(
-                            serde_json::to_vec(&json!({
-                                "type": "error",
-                                "error": {
-                                    "type": "permission_error",
-                                    "code": "blocked_client",
-                                    "message": format!("Client {} is not allowed", blocked.label),
-                                }
-                            }))
-                            .unwrap_or_default(),
+                let vm2_admission =
+                    self.pre_dispatch()
+                        .evaluate_claude_admission(&ClaudeAdmissionCheck {
+                            headers: &ctx.headers,
+                            body: &inbound.body_json,
+                            raw_body: ctx.raw_body.as_ref(),
+                            method: ctx.method.as_str(),
+                            path: ctx.path.as_str(),
+                            routing_raw: &routing_snap.raw,
+                            is_master_key: is_master_admission_key,
+                            resolved_pool_id: Some(origin_pool_id.as_str()),
+                            is_anthropic_model: model_family == ModelFamily::Claude,
+                            is_count_tokens: is_count,
+                            panel_diagnostics,
+                            request_id: ctx.request_id.as_str(),
+                        });
+                match vm2_admission {
+                    ClaudeAdmissionOutcome::DesktopProbeAck { body } => {
+                        let rendered = RenderedClientResponse::json(
+                            StatusCode::OK,
+                            Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
                         );
-                        let rendered = RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
-                        self.record_inbound_gate_log(
-                            &ctx,
-                            &facts,
-                            log_cfg,
-                            effective_device_id.as_deref(),
-                            started_at,
-                            &inbound.body_json,
-                            &rendered,
-                            UsageLogRow {
-                                final_state: Some("client_blocked".to_owned()),
-                                error_code: Some("client_blocked".to_owned()),
-                                error_message: Some(format!(
-                                    "当前不支持 {} 客户端调用 Claude 模型。",
-                                    blocked.label
-                                )),
-                                ..UsageLogRow::default()
-                            },
-                        );
-                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
-                    }
-                    InboundGateOutcome::ClaudeDesktopProbe
-                        if model_family == ModelFamily::Claude =>
-                    {
-                        let body = Bytes::from(
-                            serde_json::to_vec(&json!({
-                                "id": format!("msg_probe_{}", ctx.request_id),
-                                "type": "message",
-                                "role": "assistant",
-                                "model": inbound.model.as_str(),
-                                "content": [{ "type": "text", "text": "OK" }],
-                                "stop_reason": "end_turn",
-                                "stop_sequence": null,
-                                "usage": { "input_tokens": 0, "output_tokens": 0 }
-                            }))
-                            .unwrap_or_default(),
-                        );
-                        let rendered = RenderedClientResponse::json(StatusCode::OK, body);
                         self.record_inbound_gate_log(
                             &ctx,
                             &facts,
@@ -6227,21 +6213,20 @@ impl FailoverRunner {
                         );
                         return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
-                    InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }
-                        if model_family == ModelFamily::Claude =>
-                    {
-                        let body = Bytes::from(
-                            serde_json::to_vec(&json!({
-                                "type": "error",
-                                "error": {
-                                    "type": "permission_error",
-                                    "code": "claude_code_only",
-                                    "message": "Only official Claude Code clients are allowed",
-                                }
-                            }))
-                            .unwrap_or_default(),
+                    ClaudeAdmissionOutcome::Rejected {
+                        http_status,
+                        code,
+                        message,
+                        body,
+                        final_state,
+                        relay_reject,
+                    } => {
+                        let status =
+                            StatusCode::from_u16(http_status).unwrap_or(StatusCode::FORBIDDEN);
+                        let rendered = RenderedClientResponse::json(
+                            status,
+                            Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
                         );
-                        let rendered = RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
                         self.record_inbound_gate_log(
                             &ctx,
                             &facts,
@@ -6251,55 +6236,274 @@ impl FailoverRunner {
                             &inbound.body_json,
                             &rendered,
                             UsageLogRow {
-                                final_state: Some("claude_code_only".to_owned()),
-                                error_code: Some("claude_code_only".to_owned()),
-                                error_message: Some(
-                                    "当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。"
-                                        .to_owned(),
-                                ),
-                                error_details: Some(
-                                    json!({ "fail_reasons": verdict.fail_reasons }).to_string(),
-                                ),
+                                final_state: Some(final_state.to_owned()),
+                                error_code: Some(code.to_string()),
+                                error_message: Some(message),
+                                error_details: relay_reject
+                                    .map(|r| json!({ "relay_reject": r }).to_string()),
                                 ..UsageLogRow::default()
                             },
                         );
                         return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
-                    InboundGateOutcome::Allowed { verdict, .. } => {
-                        if effective_device_id.is_none() {
-                            if let Some(ref uid) = verdict.user_id {
-                                if !uid.device_id.is_empty() {
-                                    effective_device_id =
-                                        Some(CompactString::from(uid.device_id.as_str()));
-                                }
-                            }
-                        }
-                        if verdict.official {
-                            let ir_tier = match verdict.tier {
-                                OfficialCcTier::OfficialAuxiliary => {
-                                    OfficialCcOriginTier::OfficialAuxiliary
-                                }
-                                OfficialCcTier::OfficialProxied => {
-                                    OfficialCcOriginTier::OfficialProxied
-                                }
-                                _ => OfficialCcOriginTier::OfficialDirect,
-                            };
+                    ClaudeAdmissionOutcome::Allowed { client_class, .. } => {
+                        if matches!(
+                            client_class,
+                            Some(ClientClass::ClaudeCode | ClientClass::ClaudeDesktop)
+                        ) {
                             facts.client_origin = ClientOrigin::OfficialClaudeCode {
-                                tier: ir_tier,
+                                tier: OfficialCcOriginTier::OfficialDirect,
                                 version: None,
                             };
                         }
+                        // Authoritative admission already passed (including per-pool overrides,
+                        // Sub2 HMAC relay, and OMP). Inspect legacy classifier only for Desktop
+                        // probe ack (when policy is off) and OfficialCC tier / device metadata.
+                        match evaluate_inbound_gates(
+                            &ctx.headers,
+                            &inbound,
+                            &routing_snap.raw,
+                            is_count,
+                        ) {
+                            InboundGateOutcome::ClaudeDesktopProbe
+                                if model_family == ModelFamily::Claude =>
+                            {
+                                let body = Bytes::from(
+                                    serde_json::to_vec(&json!({
+                                        "id": format!("msg_probe_{}", ctx.request_id),
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "model": inbound.model.as_str(),
+                                        "content": [{ "type": "text", "text": "OK" }],
+                                        "stop_reason": "end_turn",
+                                        "stop_sequence": null,
+                                        "usage": { "input_tokens": 0, "output_tokens": 0 }
+                                    }))
+                                    .unwrap_or_default(),
+                                );
+                                let rendered = RenderedClientResponse::json(StatusCode::OK, body);
+                                self.record_inbound_gate_log(
+                                    &ctx,
+                                    &facts,
+                                    log_cfg,
+                                    effective_device_id.as_deref(),
+                                    started_at,
+                                    &inbound.body_json,
+                                    &rendered,
+                                    UsageLogRow {
+                                        final_state: Some("desktop-connection-probe".to_owned()),
+                                        via: Some("desktop-connection-probe".to_owned()),
+                                        attempt_count: Some(0),
+                                        stop_reason: Some("end_turn".to_owned()),
+                                        ..UsageLogRow::default()
+                                    },
+                                );
+                                return Ok(UnifiedExecutionOutcome::Immediate(rendered));
+                            }
+                            InboundGateOutcome::Allowed { verdict, .. }
+                            | InboundGateOutcome::ClaudeCodeOnlyRejected { verdict } => {
+                                if effective_device_id.is_none() {
+                                    if let Some(ref uid) = verdict.user_id {
+                                        if !uid.device_id.is_empty() {
+                                            effective_device_id =
+                                                Some(CompactString::from(uid.device_id.as_str()));
+                                        }
+                                    }
+                                }
+                                if verdict.official {
+                                    let ir_tier = match verdict.tier {
+                                        OfficialCcTier::OfficialAuxiliary => {
+                                            OfficialCcOriginTier::OfficialAuxiliary
+                                        }
+                                        OfficialCcTier::OfficialProxied => {
+                                            OfficialCcOriginTier::OfficialProxied
+                                        }
+                                        _ => OfficialCcOriginTier::OfficialDirect,
+                                    };
+                                    facts.client_origin = ClientOrigin::OfficialClaudeCode {
+                                        tier: ir_tier,
+                                        version: None,
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => {}
+                    ClaudeAdmissionOutcome::NotApplicable => {
+                        match evaluate_inbound_gates(
+                            &ctx.headers,
+                            &inbound,
+                            &routing_snap.raw,
+                            is_count,
+                        ) {
+                            InboundGateOutcome::BlockedClient(blocked) => {
+                                let body = Bytes::from(
+                                    serde_json::to_vec(&json!({
+                                        "type": "error",
+                                        "error": {
+                                            "type": "permission_error",
+                                            "code": "blocked_client",
+                                            "message": format!("Client {} is not allowed", blocked.label),
+                                        }
+                                    }))
+                                    .unwrap_or_default(),
+                                );
+                                let rendered =
+                                    RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
+                                self.record_inbound_gate_log(
+                                    &ctx,
+                                    &facts,
+                                    log_cfg,
+                                    effective_device_id.as_deref(),
+                                    started_at,
+                                    &inbound.body_json,
+                                    &rendered,
+                                    UsageLogRow {
+                                        final_state: Some("client_blocked".to_owned()),
+                                        error_code: Some("client_blocked".to_owned()),
+                                        error_message: Some(format!(
+                                            "当前不支持 {} 客户端调用 Claude 模型。",
+                                            blocked.label
+                                        )),
+                                        ..UsageLogRow::default()
+                                    },
+                                );
+                                return Ok(UnifiedExecutionOutcome::Immediate(rendered));
+                            }
+                            InboundGateOutcome::ClaudeDesktopProbe
+                                if model_family == ModelFamily::Claude =>
+                            {
+                                let body = Bytes::from(
+                                    serde_json::to_vec(&json!({
+                                        "id": format!("msg_probe_{}", ctx.request_id),
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "model": inbound.model.as_str(),
+                                        "content": [{ "type": "text", "text": "OK" }],
+                                        "stop_reason": "end_turn",
+                                        "stop_sequence": null,
+                                        "usage": { "input_tokens": 0, "output_tokens": 0 }
+                                    }))
+                                    .unwrap_or_default(),
+                                );
+                                let rendered = RenderedClientResponse::json(StatusCode::OK, body);
+                                self.record_inbound_gate_log(
+                                    &ctx,
+                                    &facts,
+                                    log_cfg,
+                                    effective_device_id.as_deref(),
+                                    started_at,
+                                    &inbound.body_json,
+                                    &rendered,
+                                    UsageLogRow {
+                                        final_state: Some("desktop-connection-probe".to_owned()),
+                                        via: Some("desktop-connection-probe".to_owned()),
+                                        attempt_count: Some(0),
+                                        stop_reason: Some("end_turn".to_owned()),
+                                        ..UsageLogRow::default()
+                                    },
+                                );
+                                return Ok(UnifiedExecutionOutcome::Immediate(rendered));
+                            }
+                            InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }
+                                if model_family == ModelFamily::Claude =>
+                            {
+                                let body = Bytes::from(
+                                    serde_json::to_vec(&json!({
+                                        "type": "error",
+                                        "error": {
+                                            "type": "permission_error",
+                                            "code": "claude_code_only",
+                                            "message": "Only official Claude Code clients are allowed",
+                                        }
+                                    }))
+                                    .unwrap_or_default(),
+                                );
+                                let rendered =
+                                    RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
+                                self.record_inbound_gate_log(
+                                    &ctx,
+                                    &facts,
+                                    log_cfg,
+                                    effective_device_id.as_deref(),
+                                    started_at,
+                                    &inbound.body_json,
+                                    &rendered,
+                                    UsageLogRow {
+                                        final_state: Some("claude_code_only".to_owned()),
+                                        error_code: Some("claude_code_only".to_owned()),
+                                        error_message: Some(
+                                            "当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。"
+                                                .to_owned(),
+                                        ),
+                                        error_details: Some(
+                                            json!({ "fail_reasons": verdict.fail_reasons })
+                                                .to_string(),
+                                        ),
+                                        ..UsageLogRow::default()
+                                    },
+                                );
+                                return Ok(UnifiedExecutionOutcome::Immediate(rendered));
+                            }
+                            InboundGateOutcome::Allowed { verdict, .. } => {
+                                if effective_device_id.is_none() {
+                                    if let Some(ref uid) = verdict.user_id {
+                                        if !uid.device_id.is_empty() {
+                                            effective_device_id =
+                                                Some(CompactString::from(uid.device_id.as_str()));
+                                        }
+                                    }
+                                }
+                                if verdict.official {
+                                    let ir_tier = match verdict.tier {
+                                        OfficialCcTier::OfficialAuxiliary => {
+                                            OfficialCcOriginTier::OfficialAuxiliary
+                                        }
+                                        OfficialCcTier::OfficialProxied => {
+                                            OfficialCcOriginTier::OfficialProxied
+                                        }
+                                        _ => OfficialCcOriginTier::OfficialDirect,
+                                    };
+                                    facts.client_origin = ClientOrigin::OfficialClaudeCode {
+                                        tier: ir_tier,
+                                        version: None,
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         } else if !panel_diagnostics {
-            if let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) {
-                if let Some(blocked) = blocked_client_for(&raw_json, &routing_snap.raw) {
+            let raw_json_opt = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+            let vm2_cross = self
+                .pre_dispatch()
+                .evaluate_claude_admission(&ClaudeAdmissionCheck {
+                    headers: &ctx.headers,
+                    body: raw_json_opt.as_ref().unwrap_or(&Value::Null),
+                    raw_body: ctx.raw_body.as_ref(),
+                    method: ctx.method.as_str(),
+                    path: ctx.path.as_str(),
+                    routing_raw: &routing_snap.raw,
+                    is_master_key: is_master_admission_key,
+                    resolved_pool_id: Some(origin_pool_id.as_str()),
+                    is_anthropic_model: model_family == ModelFamily::Claude,
+                    is_count_tokens: false,
+                    panel_diagnostics,
+                    request_id: ctx.request_id.as_str(),
+                });
+            match vm2_cross {
+                ClaudeAdmissionOutcome::Rejected {
+                    http_status,
+                    code,
+                    message,
+                    ..
+                } => {
                     let err = CanonicalStreamError {
-                        code: CompactString::const_new("blocked_client"),
-                        message: format!("Client {} is not allowed", blocked.label),
-                        status: 403,
+                        code,
+                        message,
+                        status: http_status,
                         retryable: false,
                         is_context_length_exceeded: false,
                     };
@@ -6308,21 +6512,40 @@ impl FailoverRunner {
                         &err,
                     )));
                 }
-            }
-            if model_family == ModelFamily::Claude
-                && claude_code_only_from_routing(&routing_snap.raw)
-            {
-                let err = CanonicalStreamError {
-                    code: CompactString::const_new("claude_code_only"),
-                    message: "Only official Claude Code clients are allowed".to_owned(),
-                    status: 403,
-                    retryable: false,
-                    is_context_length_exceeded: false,
-                };
-                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                    inbound_proto,
-                    &err,
-                )));
+                ClaudeAdmissionOutcome::Allowed { .. }
+                | ClaudeAdmissionOutcome::DesktopProbeAck { .. } => {}
+                ClaudeAdmissionOutcome::NotApplicable => {
+                    if let Some(ref raw_json) = raw_json_opt {
+                        if let Some(blocked) = blocked_client_for(raw_json, &routing_snap.raw) {
+                            let err = CanonicalStreamError {
+                                code: CompactString::const_new("blocked_client"),
+                                message: format!("Client {} is not allowed", blocked.label),
+                                status: 403,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            };
+                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &err,
+                            )));
+                        }
+                    }
+                    if model_family == ModelFamily::Claude
+                        && claude_code_only_from_routing(&routing_snap.raw)
+                    {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new("claude_code_only"),
+                            message: "Only official Claude Code clients are allowed".to_owned(),
+                            status: 403,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            inbound_proto,
+                            &err,
+                        )));
+                    }
+                }
             }
         }
 
@@ -6559,12 +6782,7 @@ impl FailoverRunner {
             },
         );
 
-        let mut flat_hdrs = BTreeMap::new();
-        for (k, v) in &ctx.headers {
-            if let Ok(s) = v.to_str() {
-                flat_hdrs.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
-            }
-        }
+        let flat_hdrs = flatten_headers_lowercase(&ctx.headers);
         let pool_jev_profile = self
             .engine()
             .config_snapshot()
@@ -6591,6 +6809,36 @@ impl FailoverRunner {
                 facts.client_origin.is_verified_official_cc(),
             ),
         };
+        let zero_inject = routing_snap
+            .raw
+            .pointer("/gemini/prompt_policy/preset")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
+            || routing_snap
+                .raw
+                .pointer("/crag_gemini/prompt_policy/preset")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("zero"));
+        let openai_flat_ir = if self.pre_dispatch().has_vm2_engine()
+            && matches!(
+                inbound_proto,
+                WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
+            ) {
+            parse_normalized_for_endpoint(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers).ok()
+        } else {
+            None
+        };
+        let pre_body_ctx = PreDispatchBodyContext {
+            inbound_json: Some(&inbound_body_json),
+            raw_body: Some(ctx.raw_body.as_ref()),
+            method: ctx.method.as_str(),
+            path: ctx.path.as_str(),
+            official_client: facts.client_origin.is_verified_official_cc(),
+            zero_inject,
+            panel_diagnostics,
+            routing_raw: Some(&routing_snap.raw),
+            normalized_flat: openai_flat_ir.as_ref(),
+        };
 
         let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
         let account_cap = eff_cfg.effective_account_cap();
@@ -6612,7 +6860,8 @@ impl FailoverRunner {
         } else {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                self.pre_dispatch().evaluate(&pre_input),
+                self.pre_dispatch()
+                    .evaluate_with_context(&pre_input, Some(&pre_body_ctx)),
             )
             .await
             .ok()
@@ -9078,6 +9327,17 @@ impl FailoverRunner {
                             effective_device_id.clone(),
                             ctx.client_ip.clone(),
                         );
+                        self.pre_dispatch().remember_upstream_400_replay(
+                            Some(ctx.api_key.id.as_str()),
+                            inbound_proto.as_str(),
+                            ctx.path.as_str(),
+                            ctx.raw_body.as_ref(),
+                            up_status.as_u16(),
+                            Some(canonical.code.as_str()),
+                            &err_text,
+                            None,
+                            ctx.request_id.as_str(),
+                        );
                         let recorded_ban = self
                             .record_upstream_refusal_bounded(
                                 risk_principal,
@@ -9096,6 +9356,21 @@ impl FailoverRunner {
                             &err_text,
                             None,
                         ) {
+                            if verdict.is_policy_refusal && self.pre_dispatch().has_vm2_engine() {
+                                self.remember_vm2_upstream_refusal_bounded(
+                                    inbound_body_json.clone(),
+                                    flatten_headers_lowercase(&ctx.headers),
+                                    ctx.request_id.to_string(),
+                                    up_status.as_u16(),
+                                    Some(canonical.code.to_string()),
+                                    err_text.clone(),
+                                    None,
+                                    ctx.api_key.trusts_inbound_device_id(),
+                                    deadline,
+                                    inflight_token.clone(),
+                                )
+                                .await;
+                            }
                             if verdict.block_session {
                                 let client_msg =
                                     self.pre_dispatch().resolve_upstream_400_client_message(
@@ -9535,6 +9810,21 @@ impl FailoverRunner {
                                             inflight_token.clone(),
                                         )
                                         .await;
+                                    if self.pre_dispatch().has_vm2_engine() {
+                                        self.remember_vm2_upstream_refusal_bounded(
+                                            inbound_body_json.clone(),
+                                            flatten_headers_lowercase(&ctx.headers),
+                                            ctx.request_id.to_string(),
+                                            200,
+                                            None,
+                                            String::new(),
+                                            Some(refusal_marker),
+                                            ctx.api_key.trusts_inbound_device_id(),
+                                            deadline,
+                                            inflight_token.clone(),
+                                        )
+                                        .await;
+                                    }
                                 }
                                 let mut extra_billing = ExtraBillingUsage::default();
                                 if native.web_search_requests > 0 {
@@ -9823,6 +10113,21 @@ impl FailoverRunner {
                                         inflight_token.clone(),
                                     )
                                     .await;
+                                if self.pre_dispatch().has_vm2_engine() {
+                                    self.remember_vm2_upstream_refusal_bounded(
+                                        inbound_body_json.clone(),
+                                        flatten_headers_lowercase(&ctx.headers),
+                                        ctx.request_id.to_string(),
+                                        200,
+                                        None,
+                                        String::new(),
+                                        Some(refusal_marker),
+                                        ctx.api_key.trusts_inbound_device_id(),
+                                        deadline,
+                                        inflight_token.clone(),
+                                    )
+                                    .await;
+                                }
                             }
 
                             let req_service_tier = serde_json::from_slice::<Value>(&ctx.raw_body)
@@ -10892,6 +11197,29 @@ impl FailoverRunner {
                                         Some(refusal_marker),
                                     )
                                     .await;
+                                if pre_dispatch.has_vm2_engine() {
+                                    let refusal_body =
+                                        serde_json::from_slice::<Value>(&ctx_clone.raw_body)
+                                            .unwrap_or(Value::Null);
+                                    let refusal_hdrs =
+                                        flatten_headers_lowercase(&ctx_clone.headers);
+                                    let _ = pre_dispatch
+                                        .remember_upstream_refusal_body(
+                                            &UpstreamRefusalRememberInput {
+                                                inbound_json: &refusal_body,
+                                                headers: &refusal_hdrs,
+                                                request_id: ctx_clone.request_id.as_str(),
+                                                http_status: 200,
+                                                error_code: None,
+                                                error_message: "",
+                                                stop_reason: Some(refusal_marker),
+                                                device_trusted: ctx_clone
+                                                    .api_key
+                                                    .trusts_inbound_device_id(),
+                                            },
+                                        )
+                                        .await;
+                                }
                             }
 
                             if truncated || stream_err_class.is_some() {
@@ -11694,6 +12022,26 @@ impl FailoverRunner {
                                     Some(refusal_marker),
                                 )
                                 .await;
+                            if pre_dispatch.has_vm2_engine() {
+                                let refusal_body =
+                                    serde_json::from_slice::<Value>(&ctx_clone.raw_body)
+                                        .unwrap_or(Value::Null);
+                                let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
+                                let _ = pre_dispatch
+                                    .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+                                        inbound_json: &refusal_body,
+                                        headers: &refusal_hdrs,
+                                        request_id: ctx_clone.request_id.as_str(),
+                                        http_status: 200,
+                                        error_code: None,
+                                        error_message: "",
+                                        stop_reason: Some(refusal_marker),
+                                        device_trusted: ctx_clone
+                                            .api_key
+                                            .trusts_inbound_device_id(),
+                                    })
+                                    .await;
+                            }
                         }
 
                         if truncated || saw_error_event {
@@ -13451,6 +13799,46 @@ impl FailoverRunner {
                 "pre-commit deadline already reached before upstream refusal risk record; continuing in background"
             );
             None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn remember_vm2_upstream_refusal_bounded(
+        &self,
+        inbound_json: Value,
+        headers: BTreeMap<String, String>,
+        request_id: String,
+        http_status: u16,
+        error_code: Option<String>,
+        error_message: String,
+        stop_reason: Option<&'static str>,
+        device_trusted: bool,
+        deadline: Instant,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) {
+        let pre_dispatch = Arc::clone(self.pre_dispatch());
+        let mut task = tokio::spawn(async move {
+            let _inflight = inflight_token;
+            let _ = pre_dispatch
+                .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+                    inbound_json: &inbound_json,
+                    headers: &headers,
+                    request_id: request_id.as_str(),
+                    http_status,
+                    error_code: error_code.as_deref(),
+                    error_message: error_message.as_str(),
+                    stop_reason,
+                    device_trusted,
+                })
+                .await;
+        });
+        const MAX_VM2_REFUSAL_WAIT_MS: u64 = 500;
+        let wait_until = std::cmp::min(
+            tokio::time::Instant::from_std(deadline),
+            tokio::time::Instant::now() + Duration::from_millis(MAX_VM2_REFUSAL_WAIT_MS),
+        );
+        if tokio::time::Instant::now() < wait_until {
+            let _ = tokio::time::timeout_at(wait_until, &mut task).await;
         }
     }
 

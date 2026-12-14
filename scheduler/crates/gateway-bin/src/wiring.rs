@@ -12,6 +12,7 @@ use gateway_proto::{
 use gateway_risk::{
     CragLicenseVerifier, JevHttpRequest, JevHttpResponse, JevHttpTransport, JevTransportError,
     LocalCragLicenseVerifier, PreDispatchGate, RemoteHttpJevClassifier, UnifiedPreDispatchGate,
+    Vm2RiskEngine,
 };
 use gateway_store::{
     DbBackend, FleetSnapshotStore, GatewayCache, GatewayStore, SchedulerPersistenceStore,
@@ -1570,6 +1571,7 @@ pub struct WiredGatewayRuntime {
     pub direct_dialer: Arc<ClusterDirectDialer>,
     pub agent_sessions: Arc<AgentSessionClient>,
     engine: Arc<SchedulerEngine>,
+    vm2_risk_engine: Arc<Vm2RiskEngine>,
     topology_resync_wake: Option<Arc<Notify>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
@@ -1621,8 +1623,15 @@ impl WiredGatewayRuntime {
         let cache_sink: Arc<dyn CacheInvalidationSink> =
             Arc::new(StoreCacheInvalidationSink::new(store.cache.clone()));
         let jev_classifier = Arc::new(RemoteHttpJevClassifier::new(ReqwestJevTransport::new()));
+        let vm2_risk_engine = Vm2RiskEngine::start(
+            store.vm2_risk.clone(),
+            store.risk.clone(),
+            &cfg.project_root,
+            &cfg.data_dir,
+        );
         let pre_dispatch: Arc<dyn PreDispatchGate> = Arc::new(
-            UnifiedPreDispatchGate::with_classifier(store.risk.clone(), jev_classifier),
+            UnifiedPreDispatchGate::with_classifier(store.risk.clone(), jev_classifier)
+                .with_vm2_engine(Arc::clone(&vm2_risk_engine)),
         );
         let license_verifier: Arc<dyn CragLicenseVerifier> =
             Arc::new(LocalCragLicenseVerifier::new());
@@ -2026,6 +2035,7 @@ impl WiredGatewayRuntime {
             direct_dialer,
             agent_sessions,
             engine,
+            vm2_risk_engine,
             topology_resync_wake,
             shutdown_tx,
             bg_tasks,
@@ -2058,6 +2068,7 @@ impl WiredGatewayRuntime {
     /// Immediately signal cancellation, close store watchers, and abort supervised background tasks.
     pub fn stop_background_jobs(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        self.vm2_risk_engine.shutdown();
         self.store.close_background_watchers();
         for (_, handle) in std::mem::take(&mut self.bg_tasks) {
             handle.abort();
@@ -2068,6 +2079,7 @@ impl WiredGatewayRuntime {
     /// awaiting clean task exit up to `timeout` before aborting any stragglers.
     pub async fn stop_background_jobs_graceful(&mut self, timeout: Duration) {
         let _ = self.shutdown_tx.send(true);
+        self.vm2_risk_engine.shutdown();
         self.store.close_background_watchers();
 
         let tasks = std::mem::take(&mut self.bg_tasks);

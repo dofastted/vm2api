@@ -19,6 +19,10 @@ members = [
     "crates/vm2-core",
     "crates/vm2-sched-helpers",
     "crates/vm2-schedcfg",
+    "crates/vm2-admission",
+    "crates/vm2-review",
+    "crates/vm2-risk",
+    "crates/vm2-gate",
 ]
 
 [workspace.package]
@@ -46,6 +50,10 @@ vm2-jscompat = { path = "crates/vm2-jscompat" }
 vm2-core = { path = "crates/vm2-core" }
 vm2-sched-helpers = { path = "crates/vm2-sched-helpers" }
 vm2-schedcfg = { path = "crates/vm2-schedcfg" }
+vm2-admission = { path = "crates/vm2-admission" }
+vm2-review = { path = "crates/vm2-review" }
+vm2-risk = { path = "crates/vm2-risk" }
+vm2-gate = { path = "crates/vm2-gate" }
 
 # Existing shared dependencies
 arc-swap = "1.7"
@@ -101,7 +109,10 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1.8"
 zstd = "0.14"
 
-# vm2 scheduler-topology crates (M1): JS-semantics engine and the routing/regex checks of vm2-core.
+# vm2 scheduler-topology & risk/review crates (M1-M2)
+aho-corasick = "1.1"
+getrandom = "0.2"
+rayon = "1.10"
 regress = "0.12"
 regex-syntax = "0.8"
 ryu-js = "1"

@@ -164,7 +164,11 @@
     "gateway-platform",
     "gateway-risk",
     "gateway-upstream",
-    "gateway-bin"
+    "gateway-bin",
+    "vm2-admission",
+    "vm2-review",
+    "vm2-risk",
+    "vm2-gate"
    ],
    "web_features": []
   },
@@ -254,6 +258,7 @@
     "evidence_files",
     "jev_usage_events",
     "jev_usage_totals",
+    "policy_device_cooldowns",
     "refusal_device_blocks",
     "refusal_evidence_logs",
     "refusal_guards",
