@@ -755,7 +755,11 @@ function resolveMemberTwoState({ liveNode, schedulable, penalty, unschedReason, 
     restrictReasons.push(pr.includes('quota') ? 'quota_gate_reached' : 'rate_limited_429')
   }
   if (maxConcurrency > 0 && inflight >= maxConcurrency) {
-    restrictReasons.push('seats_full')
+    // In-flight requests saturating the concurrency cap is not a seat-book
+    // condition: a slot can sit at 1 session and still report this. Keep it
+    // distinct from the kernel's seats_full so the panel does not show
+    // "seats full" next to an almost empty seat book.
+    restrictReasons.push('concurrency_full')
   }
   return {
     availability_state: 'available',

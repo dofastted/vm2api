@@ -1542,7 +1542,9 @@ export function geminiAccountStatus(
             ? '429 限流'
             : environment.restrict_reasons?.includes('seats_full')
               ? '席位已满'
-              : '受限')
+              : environment.restrict_reasons?.includes('concurrency_full')
+                ? '并发已满'
+                : '受限')
     }
     if (tone.cls === 'ok' || tone.cls === 'none') {
       tone = { key: 'cool', cls: 'caution', text: restrictReason }

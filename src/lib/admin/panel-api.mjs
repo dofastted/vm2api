@@ -2894,11 +2894,18 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         ...extras.routingConfig?.pool,
         default_session_slots: extras.routingConfig?.inference?.session_slots,
       })
+  // Numerator (seats_used) comes from the live seat book, so the denominator
+  // has to come from the same place: the kernel's own seat cap. Falling back to
+  // the static slot sizing made a slot read "1/20" while the seat book allowed
+  // 8 — the two halves of one ratio came from different sources.
+  const liveSeatsMax = Number(seatRow?.seats_max) || 0
   const seatsMax = isCodex
     ? null
-    : limits.subagents == null
-      ? resolveSessionSlots(v, extras.routingConfig || {})
-      : limits.seats
+    : liveSeatsMax > 0
+      ? liveSeatsMax
+      : limits.subagents == null
+        ? resolveSessionSlots(v, extras.routingConfig || {})
+        : limits.seats
   const now = Date.now()
   const isAnthropicVm = !isCodex && isAnthropicSessionVm(v)
   const dailyVm =
