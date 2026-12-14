@@ -350,6 +350,7 @@ pub struct SseStreamProcessor {
     handoff: NativeHandoffState,
     tracker: AnthropicStreamTracker,
     keepalive: KeepaliveState,
+    downstream_bytes_sent: u64,
     pending_verified: Vec<Bytes>,
     pending_verified_bytes: usize,
     pre_commit_staging: Vec<StagedPreCommitFrame>,
@@ -395,6 +396,7 @@ impl SseStreamProcessor {
             handoff,
             tracker: AnthropicStreamTracker::default(),
             keepalive: KeepaliveState::default(),
+            downstream_bytes_sent: 0,
             pending_verified: Vec::new(),
             pending_verified_bytes: 0,
             pre_commit_staging: Vec::new(),
@@ -436,12 +438,18 @@ impl SseStreamProcessor {
                 }
             }
         }
+        let len = chunk.len() as u64;
         self.tx
             .send(chunk)
             .await
             .map_err(|_| ProtoError::DownstreamClosed)?;
+        self.downstream_bytes_sent = self.downstream_bytes_sent.saturating_add(len);
         self.downstream_chunks_sent = self.downstream_chunks_sent.saturating_add(1);
         Ok(())
+    }
+
+    pub fn downstream_bytes_sent(&self) -> u64 {
+        self.downstream_bytes_sent
     }
 
     pub fn take_captured_response(&mut self) -> Option<CapturedSseResponse> {
@@ -1579,6 +1587,39 @@ mod tests {
         assert_eq!(outcome.cache_creation_5m_tokens, Some(100));
         assert_eq!(outcome.cache_creation_1h_tokens, Some(400));
         assert_eq!(outcome.service_tier.as_deref(), Some("standard"));
+    }
+
+    #[tokio::test]
+    async fn raw_keepalive_counts_only_delivered_bytes_and_respects_boundaries() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut processor =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx);
+        let protocol = "anthropic.messages";
+        let ua = "claude-cli/2.1.346";
+        processor.keepalive.in_frame = true;
+        assert!(!processor.emit_keepalive(protocol, ua).await.unwrap());
+        processor.keepalive.in_frame = false;
+        processor
+            .push_chunk(b"event: message_stop\n")
+            .await
+            .unwrap();
+        assert_eq!(processor.downstream_bytes_sent(), 0);
+        processor
+            .push_chunk(b"data: {\"type\":\"message_stop\"}\n\n")
+            .await
+            .unwrap();
+        let delivered = rx.recv().await.unwrap().len() as u64;
+        assert_eq!(processor.downstream_bytes_sent(), delivered);
+        assert_eq!(processor.downstream_chunks_sent(), 1);
+        assert!(!processor.emit_keepalive(protocol, ua).await.unwrap());
+        drop(rx);
+        assert!(
+            processor
+                .send_downstream(crate::build_ping_keepalive())
+                .await
+                .is_err()
+        );
+        assert_eq!(processor.downstream_bytes_sent(), delivered);
     }
 
     #[tokio::test]
