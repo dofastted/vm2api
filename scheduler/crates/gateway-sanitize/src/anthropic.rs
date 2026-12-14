@@ -414,29 +414,73 @@ static RE_CJK_IDENTITY_OR_PROVENANCE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+static RE_COMPETITOR_HARNESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:",
+        r"\b(?:deepseek|openai|gpt|codex|qwen|glm|kimi|minimax|llama|mistral|gemini|grok|doubao|hunyuan|ernie|baidu|alibaba|tencent|bytedance|zhipu|moonshot|hermes|openclaw|opencode)-harness\b",
+        r"|\bhermes(?:[ \t_-]+(?:agent|cli|runtime|gateway|assistant|bot))?\b",
+        r"|\b(?:openclaw|clawdbot|moltbot)(?:[ \t]+(?:agent|assistant|cli|gateway|control))?\b",
+        r"|\bopencode(?:[ \t]+(?:cli|agent))?\b",
+        r"|\b(?:codebuddy|workbuddy)\b",
+        r"|\btrae(?:[ \t]+(?:ide|builder|ai))?\b",
+        r"|\bmarscode\b|豆包[ \t]*marscode",
+        r"|\b(?:qoder|tongyi[ \t]+lingma|qwen[ \t]+code|baidu[ \t]+comate|comate|kimi[ \t]+(?:cli|code)|iflycode|auto[ \t]*glm|codegee?x|cloudbase|codearts(?:[ \t]+snap)?|longcat|kwaipilot|codeflicker|manus)\b",
+        r"|\b(?:windsurf|codeium|cline|roo[ \t]+code|kilo[ \t]+code|aider|kiro|augment[ \t]+code|devin|factory[ \t]+droid|github[ \t]+copilot)\b",
+        r"|\bopenai(?:'s|’s)?[ \t]+codex(?:[ \t]+cli)?\b",
+        r"|\bcodex(?:[ \t]+cli)?\b",
+        r"|\bcursor(?:[ \t]+(?:ai|ide|editor|agent))?\b",
+        r"|\bgoogle(?:'s|’s)?[ \t]+(?:deepmind[ \t]+)?antigravity(?:[ \t]+cli)?\b",
+        r"|\bantigravity(?:[ \t]+cli)?\b",
+        r"|\bgemini[ \t]+(?:cli|code[ \t]+assist)\b",
+        r"|\boh-my-pi(?:[ \t]*\([ \t]*omp[ \t]*\))?(?:[ \t]*/[ \t]*pi-coding-agent)?\b",
+        r"|\bpi-coding-agent\b",
+        r"|\bpi(?:[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant|cli))\b",
+        r"|通义灵码|文心快码|华为云[ \t]*codearts|美团[ \t]*nocode|快手[ \t]*kwaipilot",
+        r")",
+    ))
+    .unwrap()
+});
+
+static RE_EXPLICIT_HARNESS_VENDOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bnous[ \t]+research\b").unwrap());
+
 static RE_COMPOUND_VENDOR_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\bopenai(?:'s|’s)?[ \t]+(?:chatgpt(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}|gpt(?:-[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,20})?|[ \t]+[0-9]+(?:\.[0-9]+)?(?:[ \t]+(?:mini|nano|turbo|pro|preview))?)|codex(?:[ \t]+cli)?|o[134](?:-(?:mini|pro|preview))?)\b|\bgoogle(?:'s|’s)?[ \t]+(?:deepmind[ \t]+)?(?:antigravity|gemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?|gemma(?:[ \t-]?[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+){0,2})?|cloud[ \t]+vertex[ \t]+ai|vertex[ \t]+ai|deepmind|ai)\b|\boh-my-pi(?:[ \t]*\([ \t]*omp[ \t]*\))?(?:[ \t]*/[ \t]*pi-coding-agent)?\b|\bmeta(?:'s|’s)?[ \t]+(?:ai[ \t]+)?(?:code[ \t]?)?llama(?:[ \t]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t]+[0-9]+b)?|-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bmoonshot(?:[ \t]+ai)?[ \t]+kimi(?:[ \t]+k[0-9]+(?:\.[0-9]+)?|-(?:k[0-9]+(?:\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bzhipu(?:[ \t]*ai)?[ \t]+(?:chat)?glm(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\balibaba(?:[ \t]+cloud)?[ \t]+(?:qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}|qwq(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,2})\b|\bbytedance[ \t]+(?:doubao(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}|seed(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,3})\b|\btencent[ \t]+hunyuan(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bxiaomi[ \t]+mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bhuawei[ \t]+pangu(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bbaidu[ \t]+(?:ernie(?:[ \t]+bot|[ \t-][0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?)?|wenxin(?:-[a-z0-9]+)?)\b|\bcohere[ \t]+command(?:[ \t-](?:r\+|r-plus|r|a)(?:-[a-z0-9]+){0,2})|\bxai[ \t]+grok(?:[ \t-][0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\b01\.ai[ \t]+yi(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bstepfun[ \t]+step-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?\b|\bnvidia[ \t]+nemotron(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bmistral[ \t]+ai[ \t]+(?:mistral|mixtral|codestral|devstral)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|深度求索[ \t]*deepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|reasoner)(?:\.[0-9]+)?)?|月之暗面[ \t]*kimi(?:[ \t-]*k[0-9]+(?:\.[0-9]+)?)?|智谱(?:清言|华章|[ \t]*ai)?[ \t]*(?:chat)?glm(?:-[0-9]+(?:\.[0-9]+)?)?|稀宇科技[ \t]*minimax(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|阿里(?:云|巴巴)?[ \t]*(?:通义千问|通义灵码|通义)(?:[ \t]*qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+){0,2})?|字节跳动[ \t]*豆包(?:大模型)?|腾讯[ \t]*混元(?:大模型)?|小米[ \t]*mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|华为[ \t]*盘古(?:大模型)?|百度[ \t]*(?:文心一言|文心快码|文心大模型|文心))",
+        r"(?i)(?:\bopenai(?:'s|’s)?[ \t]+(?:chatgpt(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}|gpt(?:-[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,20})?|[ \t]+[0-9]+(?:\.[0-9]+)?(?:[ \t]+(?:mini|nano|turbo|pro|preview))?)|o[134](?:-(?:mini|pro|preview))?)\b|\bgoogle(?:'s|’s)?[ \t]+(?:deepmind[ \t]+)?(?:gemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?|gemma(?:[ \t-]?[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+){0,2})?)\b|\bmeta(?:'s|’s)?[ \t]+(?:ai[ \t]+)?(?:code[ \t]?)?llama(?:[ \t]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t]+[0-9]+b)?|-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bmoonshot(?:[ \t]+ai)?[ \t]+kimi(?:[ \t]+k[0-9]+(?:\.[0-9]+)?|-(?:k[0-9]+(?:\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bzhipu(?:[ \t]*ai)?[ \t]+(?:chat)?glm(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\balibaba(?:[ \t]+cloud)?[ \t]+(?:qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}|qwq(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,2})\b|\bbytedance[ \t]+(?:doubao(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}|seed(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,3})\b|\btencent[ \t]+hunyuan(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bxiaomi[ \t]+mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bhuawei[ \t]+pangu(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bbaidu[ \t]+(?:ernie(?:[ \t]+bot|[ \t-][0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?)?|wenxin(?:-[a-z0-9]+)?)\b|\bcohere[ \t]+command(?:[ \t-](?:r\+|r-plus|r|a)(?:-[a-z0-9]+){0,2})|\bxai[ \t]+grok(?:[ \t-][0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\b01\.ai[ \t]+yi(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bstepfun[ \t]+step-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?\b|\bnvidia[ \t]+nemotron(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bmistral[ \t]+ai[ \t]+(?:mistral|mixtral|codestral|devstral)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|深度求索[ \t]*deepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|reasoner)(?:\.[0-9]+)?)?|月之暗面[ \t]*kimi(?:[ \t-]*k[0-9]+(?:\.[0-9]+)?)?|智谱(?:清言|华章|[ \t]*ai)?[ \t]*(?:chat)?glm(?:-[0-9]+(?:\.[0-9]+)?)?|稀宇科技[ \t]*minimax(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|阿里(?:云|巴巴)?[ \t]*(?:通义千问|通义)(?:[ \t]*qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+){0,2})?|字节跳动[ \t]*豆包(?:大模型)?|腾讯[ \t]*混元(?:大模型)?|小米[ \t]*mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|华为[ \t]*盘古(?:大模型)?|百度[ \t]*(?:文心一言|文心大模型|文心))",
     )
     .unwrap()
 });
 
-static RE_COMPETITOR_VENDOR: LazyLock<Regex> = LazyLock::new(|| {
+static RE_PROPRIETARY_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\bopenai(?:'s|’s)?(?:[ \t]+codex(?:[ \t]+cli)?)?\b|\bcodex(?:[ \t]+cli)?\b|\bcursor(?:[ \t]+(?:ai|ide|editor))?\b|\bantigravity\b|\boh-my-pi(?:[ \t]*\([ \t]*omp[ \t]*\))?(?:[ \t]*/[ \t]*pi-coding-agent)?\b|\bpi-coding-agent\b|\bpi(?:[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant|cli))?\b|\bchatgpt(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\bgpt-(?:[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,20})?)\b|\bgpt[ \t]+[0-9]+(?:\.[0-9]+)?(?:[ \t]+(?:mini|nano|turbo|pro|preview))?\b|\bgpt\b|\b(?:google[ \t]+deepmind|deepmind|google[ \t]+cloud[ \t]+vertex[ \t]+ai|vertex[ \t]+ai)\b|\bgoogle(?:'s|’s)?[ \t]+(?:antigravity|gemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?)\b|\bgoogle(?:'s|’s)?\b|\bgemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?\b|\b(?:bytedance|tencent|xiaomi|huawei|alibaba(?:[ \t]+cloud)?|cohere|xai|stepfun|baichuan|moonshot(?:[ \t]+ai)?|zhipu(?:[ \t]*ai)?)\b|\bmistral[ \t]+ai\b|\bmistral\b|\bbaidu\b|\bgrok(?:[ \t-][0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\bmeta[ \t]+(?:ai|platforms)\b|\bminimax[ \t]+ai\b|\b(?:01\.ai|z\.ai)\b|字节跳动|腾讯|小米|华为|阿里云|阿里巴巴|月之暗面|智谱清言|智谱华章|智谱[ \t]*ai|智谱|稀宇科技|稀宇|海螺[ \t]*ai|零一万物|阶跃星辰|百川智能|百川大模型|百川|百度)",
+        r"(?i)(?:\bchatgpt(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\bgpt-(?:[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,20})?)\b|\bgpt[ \t]+[0-9]+(?:\.[0-9]+)?(?:[ \t]+(?:mini|nano|turbo|pro|preview))?\b|\bgpt\b|\bgemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?\b|\bgrok(?:[ \t-][0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b)",
     )
     .unwrap()
 });
+
+static RE_COMPETITOR_VENDOR_ORG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\bnous[ \t]+research\b|\bopenai(?:'s|’s)?\b|\b(?:google[ \t]+deepmind|deepmind|google[ \t]+cloud[ \t]+vertex[ \t]+ai|vertex[ \t]+ai|google[ \t]+ai)\b|\bgoogle(?:'s|’s)?\b|\b(?:bytedance|tencent|xiaomi|huawei|alibaba(?:[ \t]+cloud)?|cohere|xai|stepfun|baichuan|moonshot(?:[ \t]+ai)?|zhipu(?:[ \t]*ai)?)\b|\bmistral[ \t]+ai\b|\bmistral\b|\bbaidu\b|\bmeta[ \t]+(?:ai|platforms)\b|\bminimax[ \t]+ai\b|\b(?:01\.ai|z\.ai)\b|字节跳动|腾讯|小米|华为|阿里云|阿里巴巴|月之暗面|智谱清言|智谱华章|智谱[ \t]*ai|智谱|稀宇科技|稀宇|海螺[ \t]*ai|零一万物|阶跃星辰|百川智能|百川大模型|百川|百度)",
+    )
+    .unwrap()
+});
+
+static RE_BARE_PI_AGENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bpi\b").unwrap());
 
 static RE_OPEN_SOURCE_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\bdeepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\.[0-9]+)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bqwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-(?:coder|max|plus|turbo|long|vl|omni|audio|math|instruct|preview|next|[0-9]+b)(?:\.[0-9]+)?){0,3}\b|\bqwq(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,2}\b|\bchatglm(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bglm-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bkimi(?:[ \t]+k[0-9]+(?:\.[0-9]+)?|-(?:k[0-9]+(?:\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bminimax(?:-(?:m[0-9]+|text|abab|[0-9]+)(?:\.[0-9]+)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\babab[0-9]+(?:\.[0-9]+)?(?:s|-[a-z0-9]+)?\b|\b(?:code[ \t]?)?llama(?:[ \t]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t]+[0-9]+b)?|-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\b(?:mistral|mixtral|codestral|devstral)(?:-(?:large|medium|small|tiny|nemo|saba|embed|instruct|[0-9]+[a-z0-9]*)(?:\.[0-9]+)?){0,2}\b|\bdoubao(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bhunyuan(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bernie(?:[ \t]+bot|[ \t-][0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?)?\b|\bwenxin(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\byi-(?:large|lightning|coder|vision|medium|spark|[0-9]+(?:\.[0-9]+)?)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\binternlm(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+){0,2}\b|\b(?:code)?gemma(?:[ \t-]?[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+){0,2})?\b|\bphi[ \t-][0-9]+(?:\.[0-9]+)?(?:-(?:mini|small|medium|vision|instruct|reasoning|plus))?\b|\bcommand[ \t-]+(?:r\+|r-plus|r|a)(?:-[0-9a-z]+){0,2}|\bnemotron(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bfalcon(?:[ \t-][0-9]+(?:b|m)?(?:-[a-z0-9]+){0,2})\b|\bstarcoder(?:[0-9]+(?:-[a-z0-9]+){0,2})?\b|\bmimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bpangu(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bstep-[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,16})?\b|\bseed-(?:coder|thinking|oss|pro|flash|[0-9]+(?:\.[0-9]+)?)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|深度求索|通义千问|通义灵码|通义大模型|通义|豆包大模型|豆包|混元大模型|混元|文心一言|文心快码|文心大模型|文心|书生浦语|盘古大模型|盘古)",
+        r"(?i)(?:\bdeepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\.[0-9]+)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bqwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-(?:coder|max|plus|turbo|long|vl|omni|audio|math|instruct|preview|next|[0-9]+b)(?:\.[0-9]+)?){0,3}\b|\bqwq(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,2}\b|\bchatglm(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bglm-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bkimi(?:[ \t]+k[0-9]+(?:\.[0-9]+)?|-(?:k[0-9]+(?:\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bminimax(?:-(?:m[0-9]+|text|abab|[0-9]+)(?:\.[0-9]+)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\babab[0-9]+(?:\.[0-9]+)?(?:s|-[a-z0-9]+)?\b|\b(?:code[ \t]?)?llama(?:[ \t]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t]+[0-9]+b)?|-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\b(?:mistral|mixtral|codestral|devstral)(?:-(?:large|medium|small|tiny|nemo|saba|embed|instruct|[0-9]+[a-z0-9]*)(?:\.[0-9]+)?){0,2}\b|\bdoubao(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bhunyuan(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bernie(?:[ \t]+bot|[ \t-][0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?)?\b|\bwenxin(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\byi-(?:large|lightning|coder|vision|medium|spark|[0-9]+(?:\.[0-9]+)?)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\binternlm(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+){0,2}\b|\b(?:code)?gemma(?:[ \t-]?[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+){0,2})?\b|\bphi[ \t-][0-9]+(?:\.[0-9]+)?(?:-(?:mini|small|medium|vision|instruct|reasoning|plus))?\b|\bcommand[ \t-]+(?:r\+|r-plus|r|a)(?:-[0-9a-z]+){0,2}|\bnemotron(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bfalcon(?:[ \t-][0-9]+(?:b|m)?(?:-[a-z0-9]+){0,2})\b|\bstarcoder(?:[0-9]+(?:-[a-z0-9]+){0,2})?\b|\bmimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bpangu(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bstep-[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,16})?\b|\bseed-(?:coder|thinking|oss|pro|flash|[0-9]+(?:\.[0-9]+)?)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|深度求索|通义千问|通义大模型|通义|豆包大模型|豆包|混元大模型|混元|文心一言|文心大模型|文心|书生浦语|盘古大模型|盘古)",
     )
     .unwrap()
 });
 
+static RE_DUP_CLAUDE_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bClaude[ \t]+Code(?:'s|’s)?[ \t]+Claude[ \t]+Code\b").unwrap()
+});
 static RE_DUP_CLAUDE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bClaude(?:'s|’s)?[ \t]+Claude\b").unwrap());
+static RE_DUP_ANTHROPIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bAnthropic(?:'s|’s)?[ \t]+Anthropic\b").unwrap());
 
 static RE_MULTI_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
 static RE_SPACE_BEFORE_PUNCT: LazyLock<Regex> =
@@ -903,7 +947,33 @@ fn should_skip_competitor_match(slice: &str, start: usize, end: usize) -> bool {
         }
     }
 
-    // Guard UI / database / editor `cursor` technical terms (`mouse cursor`, `database cursor`, `cursor position`).
+    // Guard React Native's Hermes JS engine (`hermes engine`, `hermes js`, `react native hermes`).
+    if matched_lower == "hermes" {
+        let before_trimmed = slice[..start]
+            .trim_end_matches([' ', '\t'])
+            .to_ascii_lowercase();
+        if before_trimmed.ends_with("react native")
+            || before_trimmed.ends_with("react-native")
+            || [
+                "engine",
+                "js",
+                "javascript",
+                "bytecode",
+                "vm",
+                "compiler",
+                "gc",
+                "hermesc",
+            ]
+            .iter()
+            .any(|kw| starts_with_word(after_trimmed, kw))
+            || after_lower.starts_with("-engine")
+            || after_lower.starts_with("-js")
+        {
+            return true;
+        }
+    }
+
+    // Guard bare `cursor` outside identity/provenance declarations when lowercase.
     if matched_lower == "cursor" {
         let before_trimmed = slice[..start]
             .trim_end_matches([' ', '\t'])
@@ -1123,38 +1193,110 @@ fn cleanup_blank_replacement(slice: &str) -> String {
     RE_MULTI_SPACE.replace_all(&s3, " ").into_owned()
 }
 
+fn should_skip_harness_match(slice: &str, start: usize, end: usize, is_decl: bool) -> bool {
+    if has_path_or_identifier_boundary_violation(slice, start, end) {
+        return true;
+    }
+    let matched_lower = slice[start..end].to_ascii_lowercase();
+    // Explicit `<competitor>-harness` tokens are always rewritten without suffix-skipping.
+    if matched_lower.ends_with("-harness") {
+        return false;
+    }
+    // Bare lowercase `cursor` outside declaration sentences is usually UI/SQL cursor.
+    if !is_decl && matched_lower == "cursor" && !slice[start..end].starts_with('C') {
+        return true;
+    }
+    should_skip_competitor_match(slice, start, end)
+}
+
 fn sanitize_brand_sentence<'a>(sentence: &'a str, cfg: &AnthropicSanitizerConfig) -> Cow<'a, str> {
-    if !sentence_is_brand_declaration(sentence) {
+    let trimmed = sentence.trim();
+    if trimmed.is_empty()
+        || trimmed.ends_with('?')
+        || trimmed.ends_with('？')
+        || trimmed
+            .to_ascii_lowercase()
+            .starts_with("x-anthropic-billing-header:")
+    {
         return Cow::Borrowed(sentence);
     }
-    let has_comp = cfg.clean_competitor_brands && RE_COMPETITOR_VENDOR.is_match(sentence);
-    let has_oss = cfg.clean_open_source_models && RE_OPEN_SOURCE_MODEL.is_match(sentence);
+
+    let is_decl = sentence_is_brand_declaration(sentence);
+    let has_harness = cfg.clean_competitor_brands && RE_COMPETITOR_HARNESS.is_match(sentence);
+    let has_explicit_vendor =
+        cfg.clean_competitor_brands && RE_EXPLICIT_HARNESS_VENDOR.is_match(sentence);
+
+    if !is_decl && !has_harness && !has_explicit_vendor {
+        return Cow::Borrowed(sentence);
+    }
+
+    let has_comp = cfg.clean_competitor_brands
+        && (has_harness
+            || has_explicit_vendor
+            || (is_decl
+                && (RE_PROPRIETARY_MODEL.is_match(sentence)
+                    || RE_COMPETITOR_VENDOR_ORG.is_match(sentence)
+                    || RE_BARE_PI_AGENT.is_match(sentence))));
+    let has_oss =
+        is_decl && cfg.clean_open_source_models && RE_OPEN_SOURCE_MODEL.is_match(sentence);
     if !has_comp && !has_oss {
         return Cow::Borrowed(sentence);
     }
 
-    let replacement = match cfg.replacement_mode {
-        BrandReplacementMode::Claude => "Claude",
-        BrandReplacementMode::Blank => "",
+    let (harness_rep, model_rep, vendor_rep) = match cfg.replacement_mode {
+        BrandReplacementMode::Claude => ("Claude Code", "Claude", "Anthropic"),
+        BrandReplacementMode::Blank => ("", "", ""),
     };
 
     let mut cur = sentence.to_owned();
-    if cfg.clean_competitor_brands && cfg.clean_open_source_models {
-        cur = replace_filtered_matches(&cur, &RE_COMPOUND_VENDOR_MODEL, replacement, |s, a, b| {
+
+    // 1. Third-party coding harnesses / agents / IDEs / CLIs -> `Claude Code` (across all non-question
+    //    sentences in managed rails so rules like "Use Hermes memory tools" are also rewritten).
+    if cfg.clean_competitor_brands && has_harness {
+        cur = replace_filtered_matches(&cur, &RE_COMPETITOR_HARNESS, harness_rep, |s, a, b| {
+            should_skip_harness_match(s, a, b, is_decl)
+        });
+    }
+
+    // 2. Explicit third-party harness orgs (e.g. `Nous Research`) -> `Anthropic` across managed rails.
+    if cfg.clean_competitor_brands && has_explicit_vendor && !is_decl {
+        cur = replace_filtered_matches(&cur, &RE_EXPLICIT_HARNESS_VENDOR, vendor_rep, |s, a, b| {
             has_path_or_identifier_boundary_violation(s, a, b)
-                || s[b..].to_ascii_lowercase().starts_with(".cpp")
-                || s[b..].to_ascii_lowercase().starts_with("-cpp")
         });
     }
-    if cfg.clean_open_source_models {
-        cur = replace_filtered_matches(&cur, &RE_OPEN_SOURCE_MODEL, replacement, |s, a, b| {
-            should_skip_oss_match(s, a, b)
-        });
-    }
-    if cfg.clean_competitor_brands {
-        cur = replace_filtered_matches(&cur, &RE_COMPETITOR_VENDOR, replacement, |s, a, b| {
-            should_skip_competitor_match(s, a, b)
-        });
+
+    if is_decl {
+        // 3. Compound vendor+model expressions (e.g. `OpenAI GPT-4o`, `Google Gemini 2.5 Pro`,
+        //    `Meta Llama 3.3 70B`) -> `Claude`.
+        if cfg.clean_competitor_brands && cfg.clean_open_source_models {
+            cur =
+                replace_filtered_matches(&cur, &RE_COMPOUND_VENDOR_MODEL, model_rep, |s, a, b| {
+                    has_path_or_identifier_boundary_violation(s, a, b)
+                        || s[b..].to_ascii_lowercase().starts_with(".cpp")
+                        || s[b..].to_ascii_lowercase().starts_with("-cpp")
+                });
+        }
+        // 4. Open-source models -> `Claude`.
+        if cfg.clean_open_source_models {
+            cur = replace_filtered_matches(&cur, &RE_OPEN_SOURCE_MODEL, model_rep, |s, a, b| {
+                should_skip_oss_match(s, a, b)
+            });
+        }
+        // 5. Proprietary competitor models (`ChatGPT`, `GPT-*`, `Gemini`, `Grok`) -> `Claude`.
+        if cfg.clean_competitor_brands {
+            cur = replace_filtered_matches(&cur, &RE_PROPRIETARY_MODEL, model_rep, |s, a, b| {
+                should_skip_competitor_match(s, a, b)
+            });
+            // 6. Bare `Pi` coding agent inside identity declarations -> `Claude Code`.
+            cur = replace_filtered_matches(&cur, &RE_BARE_PI_AGENT, harness_rep, |s, a, b| {
+                should_skip_competitor_match(s, a, b)
+            });
+            // 7. Competitor vendor organizations (`OpenAI`, `Nous Research`, `Google`, `Tencent`, ...) -> `Anthropic`.
+            cur =
+                replace_filtered_matches(&cur, &RE_COMPETITOR_VENDOR_ORG, vendor_rep, |s, a, b| {
+                    should_skip_competitor_match(s, a, b)
+                });
+        }
     }
 
     if cur == sentence {
@@ -1163,9 +1305,21 @@ fn sanitize_brand_sentence<'a>(sentence: &'a str, cfg: &AnthropicSanitizerConfig
 
     cur = match cfg.replacement_mode {
         BrandReplacementMode::Claude => {
-            let mut collapsed = RE_DUP_CLAUDE.replace_all(&cur, "Claude").into_owned();
+            let mut collapsed = RE_DUP_CLAUDE_CODE
+                .replace_all(&cur, "Claude Code")
+                .into_owned();
+            while RE_DUP_CLAUDE_CODE.is_match(&collapsed) {
+                collapsed = RE_DUP_CLAUDE_CODE
+                    .replace_all(&collapsed, "Claude Code")
+                    .into_owned();
+            }
             while RE_DUP_CLAUDE.is_match(&collapsed) {
                 collapsed = RE_DUP_CLAUDE.replace_all(&collapsed, "Claude").into_owned();
+            }
+            while RE_DUP_ANTHROPIC.is_match(&collapsed) {
+                collapsed = RE_DUP_ANTHROPIC
+                    .replace_all(&collapsed, "Anthropic")
+                    .into_owned();
             }
             collapsed
         }
@@ -3897,7 +4051,7 @@ mod tests {
         match &draft.items()[0].block {
             FlatBlock::Text { text, .. } => {
                 assert!(text.contains(
-                    "<system-reminder>Identity: Claude / Claude / REDACTED_BRAND</system-reminder>"
+                    "<system-reminder>Identity: Claude Code / Claude Code / REDACTED_BRAND</system-reminder>"
                 ));
                 assert!(text.contains("Plain user text with ACME_USER_BRAND."));
             }
@@ -3923,7 +4077,7 @@ mod tests {
             FlatBlock::InlineToolOp(InlineToolOp::ToolAddition { definition }) => {
                 assert_eq!(
                     definition["definition"]["description"].as_str(),
-                    Some("Powered by Claude via standard runner.")
+                    Some("Powered by Claude Code via standard runner.")
                 );
             }
             other => panic!("unexpected {other:?}"),
@@ -3931,7 +4085,7 @@ mod tests {
         // Track 3 `tools[].description`: scrubbed + `tools`-scoped custom rule applied (`prompt`-scoped rule skipped)
         assert_eq!(
             draft.tools()[0].description.as_deref(),
-            Some("Powered by Claude via standard runner; ACME_TOOL_ONLY_PROMPT.")
+            Some("Powered by Claude Code via standard runner; ACME_TOOL_ONLY_PROMPT.")
         );
 
         // 2. Verify `enabled: false` (`#70 B5`) completely disables brand scrubbing & custom_rules!
@@ -4914,5 +5068,106 @@ mod tests {
             .unwrap();
         assert_eq!(draft_tp_pt.tools()[0].name, "mcp__ext__Bash");
         assert_eq!(draft_tp_pt.tools()[1].name, "mcp__ext__session_search");
+    }
+
+    #[test]
+    fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anthropic_trio() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.facts.client_origin = ClientOrigin::ThirdParty;
+        req.directives.push(SystemDirective::custom_leading(concat!(
+            "You are Hermes Agent, created by Nous Research.\n",
+            "Use Hermes memory tools and sync OpenClaw skills before editing.\n",
+            "Check CodeBuddy, Trae IDE, Cline, Roo Code, OpenCode, and deepseek-harness rules.\n",
+            "You are ChatGPT, developed by OpenAI, backed by Tencent and Alibaba.\n",
+            "React Native Hermes engine compiles JS bytecode; move the database cursor on Raspberry Pi.\n",
+            "Is Hermes Agent faster than OpenClaw?"
+        )));
+        req.items.push(FlatItem::user_text(
+            0,
+            "<system-reminder>Running inside Hermes Agent via OpenClaw.</system-reminder>\nPlain user text mentioning Hermes Agent and Nous Research.",
+        ));
+        req.tools.push(FlatToolDef::function(
+            "memory_sync",
+            Some("Sync Hermes memory and OpenClaw workspace built by Nous Research.".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-waf");
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+        let sys = &draft.directives()[0].text;
+        assert!(
+            sys.contains("You are Claude Code, created by Anthropic."),
+            "Hermes Agent + Nous Research must map to Claude Code + Anthropic: {sys}"
+        );
+        assert!(
+            sys.contains(
+                "Use Claude Code memory tools and sync Claude Code skills before editing."
+            ),
+            "Non-identity harness rules in managed system rail must rewrite: {sys}"
+        );
+        assert!(
+            sys.contains("Check Claude Code, Claude Code, Claude Code, Claude Code, Claude Code, and Claude Code rules."),
+            "Domestic/international harnesses and deepseek-harness must map to Claude Code: {sys}"
+        );
+        assert!(
+            sys.contains(
+                "You are Claude, developed by Anthropic, backed by Anthropic and Anthropic."
+            ),
+            "Model -> Claude and Vendor -> Anthropic: {sys}"
+        );
+        assert!(
+            sys.contains("React Native Hermes engine compiles JS bytecode; move the database cursor on Raspberry Pi."),
+            "Technical false-positive guards must protect React Native Hermes, database cursor, Raspberry Pi: {sys}"
+        );
+        assert!(
+            sys.contains("Is Hermes Agent faster than OpenClaw?"),
+            "Questions must remain untouched: {sys}"
+        );
+
+        match &draft.items()[0].block {
+            FlatBlock::Text { text, .. } => {
+                assert!(
+                    text.contains("<system-reminder>Running inside Claude Code via Claude Code.</system-reminder>"),
+                    "Anchored reminder must rewrite harnesses: {text}"
+                );
+                assert!(
+                    text.contains("Plain user text mentioning Hermes Agent and Nous Research."),
+                    "Plain user prose outside anchored tags must remain untouched: {text}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        assert_eq!(
+            draft.tools()[0].description.as_deref(),
+            Some("Sync Claude Code memory and Claude Code workspace built by Anthropic.")
+        );
+
+        // Idempotency
+        let snap = draft.directives()[0].text.clone();
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+        assert_eq!(draft.directives()[0].text, snap);
+
+        // API-Direct exemption
+        let mut draft_direct = AttemptDraft::from_shared(Arc::new(req));
+        let ctx_direct = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            "api-direct",
+        );
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_direct, &ctx_direct)
+            .unwrap();
+        assert!(
+            draft_direct.directives()[0]
+                .text
+                .contains("You are Hermes Agent, created by Nous Research.")
+        );
     }
 }

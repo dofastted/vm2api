@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.203 — 2026-12-14 · 修复第三方 system 提示词与提醒块前置触发上游拦截（#4225，Fixes #4184）：第三方 system/提醒块移至用户正文下方、4-gram 整段移除近似 CC 提示词与身份，并扩充 Rust/Node Anthropic WAF 厂牌词表与分类自然替换
+
+本版按 `dev → main` 正式发版，打包 `v2.0.202` 之后合入 `origin/dev`（`0e5a63544`）的修复 PR `#4225`（解决 issue `#4184` 根因）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本，未改动 `refusal_guard` 既有封禁策略；直接升级控制面镜像至 `v2.0.203` 即可生效。
+
+- **第三方 `system` 与提醒块移至用户正文下方并保持 KV-Cache 前缀一致**（#4225，Fixes #4184）：
+  - `scheduler/crates/gateway-platform/src/cc_native.rs` 将 `StagedMessage::Conversation` 拆分为 `blocks` 与 `reminder_blocks`，所有 `user` 轮次（含跨轮合并与 OpenAI Chat/Responses/Gemini 单字符串前置 `<system-reminder>` 拼接）统一按 `[tool_result..., 用户正文..., 搬迁 system 提醒块..., 入站用户提醒块...]` 排布，保持 Turn 1 → Turn 2 `messages[0]` KV-Cache 前缀一致；`scheduler/crates/gateway-proto/src/body_prep.rs` 同步改为置于用户正文下方。
+- **基于 4-gram 近似度整段移除近似 CC 提示词与身份声明**（#4225）：
+  - 在 `scheduler/crates/gateway-proto/src/body_prep.rs` 新增代码围栏保护的 `strip_near_cc_prompts_and_identities` 与基于 4-gram Jaccard/containment 的 `is_near_official_cc_section`（内置 CC 2.1.241/2.1.337 权威语料），按 `# Heading`/空行段落级移除官方/近似 CC 段落、行首与内联 CC/SDK 身份句及 Cowork `<application_details>`，同时完整保留非官方自定义规则、`# Environment Variables`、代码围栏内容与 Explore/Compact 提示词，并接入 `wire/anthropic.rs`。
+- **Rust 主线与 Node 面板预览 Anthropic WAF 厂牌词表扩充与类别自然替换**（#4225）：
+  - 在 Rust `scheduler/crates/gateway-sanitize/src/anthropic.rs` 与 Node `src/lib/protocol/anthropic-brand-sanitizer.mjs` 扩充国内外主流编程 Harness/Agent 与厂商词表（覆盖 Hermes/Nous Research/OpenClaw/OpenCode/CodeBuddy/Trae/Cline/Roo Code/Windsurf 等），`claude` 模式下按类别自然替换为 Anthropic 厂牌三元组（Harness/CLI/IDE → `Claude Code`、模型名 → `Claude`、厂商 → `Anthropic`），并在受管轨道对明确 Harness 与 `Nous Research` 覆盖非疑问句规则；保留普通用户正文、Turn 2+ 历史、代码块、疑问句、`React Native Hermes engine`/`database cursor`/`Raspberry Pi`/`llama.cpp`/`百度 BD-09` 防误伤及官方 CC 透传/API 直连 100% 豁免。
+- **验证与未验证项**：PR `#4225`（commit `0e5a63544`，PR CI run `49282097280` 与 `dev` CI run `49283228814` 全绿；含 Rust `cargo fmt`/`clippy`/`cargo test --workspace` 1145 passed、Node `test:contracts` 12/12、`test:ci` 6/6、`panel-route-coverage` 4/4 及 4/4 手破验收：`system_below_user`、`near_cc_shingle`、`anthropic_waf_rust`、`anthropic_waf_node` 全部精准触发 FAIL 并在恢复后 PASS）已合入 `origin/dev`（`0e5a63544`）；`deploy/payload.json` 与 `v2.0.202` 逐字节一致，无新增 PostgreSQL 迁移。**未验证**：发版切版提交尚未在生产机 `ph24`/`dididi` 实槽回放；多架构控制面镜像与全套发布资产由 `release.yml` 流水线构建并校验。
+
 ## 2.0.202 — 2026-12-14 · 恢复 Anthropic & Gemini 非官方工具三段式 `mcp__ext__*` 桥接（#4220、#4223），修复 Gemini `stickyKey` 绕过模型感知 `inboundIdentity` 导致跨模型工具批次 400 冲突（#4226）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.201` 之后合入 `origin/dev`（`1ec4b421e`）的 3 个修复 PR（`#4220`、`#4223`、`#4226`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本；直接升级控制面镜像至 `v2.0.202` 即可默认生效（`routing.compatibility.tool_name_rewrite` 默认 `true`，同时彻底消除原生 Gemini 路由跨模型同 prompt 下的 `stickyKey` / `outboundConversationId` 碰撞）。
