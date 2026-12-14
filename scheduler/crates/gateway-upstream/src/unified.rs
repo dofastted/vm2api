@@ -24,7 +24,8 @@
 use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text, resolve_upstream_pool};
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{
-    CragDispatchRequest, CragPromptSpec, DEFAULT_CRAG_COUNT_TOKENS_PATH, DEFAULT_CRAG_MESSAGES_PATH,
+    CragDispatchRequest, CragPromptSpec, CragUdsClient, DEFAULT_CRAG_COUNT_TOKENS_PATH,
+    DEFAULT_CRAG_MESSAGES_PATH,
 };
 use crate::debug_log::{
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ResolvedRequestLog,
@@ -146,8 +147,8 @@ use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
 use gateway_store::{
     ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore, InflightMeta, LogSink,
-    NO_ELIGIBLE_NODE_SENTINEL, RequestAttemptRow, RiskPrincipal, ToolContinuationRecord,
-    UsageLogRow,
+    NO_ELIGIBLE_NODE_SENTINEL, RequestAttemptRow, RiskPrincipal, SidebandObservabilitySink,
+    ToolContinuationRecord, UsageLogRow, VmRuntimeRecord,
 };
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
@@ -5242,6 +5243,237 @@ pub fn summarize_schedule_error(
     }
 }
 
+struct ClientCancelDropState {
+    log_cfg: ResolvedRequestLog,
+    requested_model: String,
+    stream: bool,
+    session_key: Option<String>,
+    dispatched: bool,
+    logged_vm_id: Option<String>,
+    account_id: Option<String>,
+    logged_usage_account_id: Option<String>,
+    upstream_model: Option<String>,
+    via_str: Option<&'static str>,
+    attempt_count: i32,
+    attempt_has_tools: bool,
+    outbound_session_id: Option<String>,
+    scheduler_session_id: Option<String>,
+    inbound_device_id: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
+struct ClientCancelDropGuard {
+    armed: bool,
+    engine: Arc<SchedulerEngine>,
+    log_sink: Arc<dyn LogSink>,
+    observability: Option<Arc<dyn SidebandObservabilitySink>>,
+    ctx: UnifiedRequestContext,
+    started_at: Instant,
+    state: ClientCancelDropState,
+}
+
+impl ClientCancelDropGuard {
+    fn new(
+        engine: Arc<SchedulerEngine>,
+        log_sink: Arc<dyn LogSink>,
+        observability: Option<Arc<dyn SidebandObservabilitySink>>,
+        ctx: &UnifiedRequestContext,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            armed: true,
+            engine,
+            log_sink,
+            observability,
+            ctx: ctx.clone(),
+            started_at,
+            state: ClientCancelDropState {
+                log_cfg: ResolvedRequestLog::default(),
+                requested_model: String::new(),
+                stream: false,
+                session_key: None,
+                dispatched: false,
+                logged_vm_id: None,
+                account_id: None,
+                logged_usage_account_id: None,
+                upstream_model: None,
+                via_str: None,
+                attempt_count: 0,
+                attempt_has_tools: false,
+                outbound_session_id: None,
+                scheduler_session_id: None,
+                inbound_device_id: None,
+                reasoning_effort: None,
+            },
+        }
+    }
+
+    fn state_mut(&mut self) -> &mut ClientCancelDropState {
+        &mut self.state
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClientCancelDropGuard {
+    fn drop(&mut self) {
+        if !self.armed || !self.state.dispatched {
+            return;
+        }
+        enqueue_client_cancelled_usage_log(
+            Some(self.engine.as_ref()),
+            &self.log_sink,
+            self.observability.as_ref(),
+            &self.ctx,
+            &self.state.requested_model,
+            self.state.upstream_model.as_deref(),
+            self.state.stream,
+            self.state.log_cfg,
+            self.started_at,
+            self.state.logged_vm_id.as_deref(),
+            self.state.account_id.as_deref(),
+            self.state.logged_usage_account_id.as_deref(),
+            self.state.via_str,
+            self.state.attempt_count,
+            None,
+            None,
+            None,
+            session_id_for_log(self.state.session_key.as_deref()),
+            self.state.scheduler_session_id.clone(),
+            self.state.outbound_session_id.clone(),
+            self.state.reasoning_effort.clone(),
+            self.state.inbound_device_id.clone(),
+            self.state.attempt_has_tools,
+        );
+    }
+}
+
+struct CommittedCancelAttempt<'a> {
+    attempt_no: i32,
+    started_ms: u64,
+    selection_reason: Option<&'a str>,
+    queue_wait_ms: Option<i64>,
+    scheduling_ms: Option<i64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_client_cancelled_usage_log(
+    engine: Option<&SchedulerEngine>,
+    log_sink: &Arc<dyn LogSink>,
+    observability: Option<&Arc<dyn SidebandObservabilitySink>>,
+    ctx: &UnifiedRequestContext,
+    requested_model: &str,
+    upstream_model: Option<&str>,
+    stream: bool,
+    log_cfg: ResolvedRequestLog,
+    started_at: Instant,
+    logged_vm_id: Option<&str>,
+    account_id: Option<&str>,
+    logged_usage_account_id: Option<&str>,
+    via_str: Option<&'static str>,
+    attempt_count: i32,
+    committed_hop: Option<CommittedCancelAttempt<'_>>,
+    first_byte_ms: Option<i64>,
+    first_token_ms: Option<i64>,
+    session_id: Option<String>,
+    scheduler_session_id: Option<String>,
+    outbound_session_id: Option<String>,
+    reasoning_effort: Option<String>,
+    inbound_device_id: Option<String>,
+    has_tools: bool,
+) {
+    if log_cfg.is_off() {
+        return;
+    }
+    let now_ms = engine.map(SchedulerEngine::now_ms).unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    });
+    let user_agent = ctx
+        .headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let up_model_str = upstream_model.unwrap_or_default();
+    let model_mismatch = compute_model_mismatch(requested_model, up_model_str);
+    let upstream_model_opt = (!up_model_str.is_empty()).then(|| up_model_str.to_owned());
+    let row = UsageLogRow {
+        id: uuid::Uuid::new_v4().to_string(),
+        request_id: ctx.request_id.to_string(),
+        created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+        log_mode: Some(log_cfg.as_str().to_owned()),
+        method: Some(ctx.method.clone()),
+        path: Some(ctx.path.clone()),
+        protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+        model: (!requested_model.is_empty()).then(|| requested_model.to_owned()),
+        requested_model: (!requested_model.is_empty()).then(|| requested_model.to_owned()),
+        upstream_model: upstream_model_opt,
+        model_mismatch,
+        stream: Some(i32::from(stream)),
+        has_tools: Some(i32::from(has_tools)),
+        status: Some(499),
+        duration_ms: Some(started_at.elapsed().as_millis() as i64),
+        first_byte_ms,
+        first_token_ms,
+        api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
+        api_key_id: Some(ctx.api_key.id.to_string()),
+        user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+        vm_owner_user_id: engine.and_then(|e| e.resolve_vm_owner_user_id(logged_vm_id)),
+        group_id: group_id_for_log(&ctx.api_key),
+        rate_multiplier: Some(ctx.api_key.rate_multiplier),
+        vm_id: logged_vm_id.map(str::to_owned),
+        account_id: account_id.map(str::to_owned),
+        final_account_id: account_id.map(str::to_owned),
+        usage_account_id: logged_usage_account_id.map(str::to_owned),
+        attempt_count: Some(attempt_count.max(1)),
+        via: via_str.map(str::to_owned),
+        final_state: Some("cancelled".to_owned()),
+        error_code: Some("client_cancelled".to_owned()),
+        error_message: Some("Downstream client disconnected before completion".to_owned()),
+        session_id,
+        outbound_session_id,
+        scheduler_session_id,
+        reasoning_effort,
+        inbound_device_id,
+        ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+        user_agent,
+        ..UsageLogRow::default()
+    };
+    if let Some(obs) = observability {
+        emit_sideband_observability(obs, &row, now_ms, None);
+    }
+    // Only the stream pump owns the committed hop. The pre-commit drop
+    // guard can run between attempts, so it must not synthesize a hop.
+    if let Some(committed) = committed_hop {
+        log_sink.enqueue_attempt(RequestAttemptRow {
+            request_id: row.request_id.clone(),
+            attempt_no: committed.attempt_no.max(attempt_count).max(1),
+            vm_id: row.vm_id.clone(),
+            account_id: row.account_id.clone(),
+            model: row.model.clone(),
+            selection_reason: committed.selection_reason.map(str::to_owned),
+            started_at: Some(crate::error::format_utc_rfc3339_ms(committed.started_ms)),
+            completed_at: Some(row.created_at.clone()),
+            upstream_status: Some(200),
+            error_scope: Some("client".to_owned()),
+            action: Some("stop".to_owned()),
+            downstream_committed: Some(1),
+            terminal_state: row.final_state.clone(),
+            ttft_ms: first_byte_ms,
+            latency_ms: Some(now_ms.saturating_sub(committed.started_ms) as i64),
+            queue_wait_ms: committed.queue_wait_ms,
+            scheduling_ms: committed.scheduling_ms,
+            error_code: row.error_code.clone(),
+            ..RequestAttemptRow::default()
+        });
+    }
+    log_sink.enqueue_usage(row);
+}
+
 struct Gemini429StopLossLogCtx<'a> {
     facts: &'a gateway_ir::RoutingFacts,
     log_cfg: ResolvedRequestLog,
@@ -5718,8 +5950,38 @@ impl FailoverRunner {
         ingress_deadline: Option<Instant>,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
-        let inbound_proto = ctx.endpoint_kind.wire_protocol();
         let started_at = Instant::now();
+        let mut cancel_guard = ClientCancelDropGuard::new(
+            Arc::clone(self.engine()),
+            Arc::clone(self.log_sink()),
+            self.observability().cloned(),
+            &ctx,
+            started_at,
+        );
+        let res = self
+            .execute_unified_inner(
+                ctx,
+                started_at,
+                ingress_started_at,
+                ingress_deadline,
+                inflight_token,
+                cancel_guard.state_mut(),
+            )
+            .await;
+        cancel_guard.disarm();
+        res
+    }
+
+    async fn execute_unified_inner(
+        &self,
+        ctx: UnifiedRequestContext,
+        started_at: Instant,
+        ingress_started_at: Option<Instant>,
+        ingress_deadline: Option<Instant>,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        cancel_state: &mut ClientCancelDropState,
+    ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        let inbound_proto = ctx.endpoint_kind.wire_protocol();
 
         // Step 1a: Lightweight zero-full-history `RoutingFacts` extraction.
         let mut facts =
@@ -5739,6 +6001,10 @@ impl FailoverRunner {
         let routing_snap = self.fleet_store().routing();
         let hp_cfg = HealthProbeConfig::from_routing_json(&routing_snap.raw);
         let log_cfg = resolve_request_log(&routing_snap, &ctx.headers);
+        cancel_state.log_cfg = log_cfg;
+        cancel_state.requested_model = facts.requested_model.clone();
+        cancel_state.stream = facts.stream;
+        cancel_state.session_key = facts.session_key.clone();
         let panel_diagnostics = is_panel_diagnostics_request(&ctx.api_key, &ctx.headers);
 
         // Step 1b: Resolve target model family & origin pool (Fail-Closed on unknown model without bound pool).
@@ -8774,6 +9040,20 @@ impl FailoverRunner {
                         .map(CompactString::from);
                     m.has_tools = Some(attempt_has_tools);
                 });
+                cancel_state.dispatched = true;
+                cancel_state.logged_vm_id = Some(logged_vm_id.clone());
+                cancel_state.account_id = Some(slot_ctx.account_id.to_string());
+                cancel_state.logged_usage_account_id = Some(logged_usage_account_id.clone());
+                cancel_state.upstream_model = Some(upstream_model.clone());
+                cancel_state.via_str = Some(target_channel_via(target_channel));
+                cancel_state.attempt_count = attempt_idx as i32;
+                cancel_state.attempt_has_tools = attempt_has_tools;
+                cancel_state.outbound_session_id =
+                    session_id_for_log(attempt_outbound_session_id.as_deref());
+                cancel_state.scheduler_session_id =
+                    session_id_for_log(effective_pre_session_id.as_deref());
+                cancel_state.inbound_device_id = session_id_for_log(effective_device_id.as_deref());
+                cancel_state.reasoning_effort = attempt_reasoning_effort.clone();
 
                 // Handle non-2xx upstream HTTP status.
                 if !up_status.is_success() {
@@ -10030,6 +10310,24 @@ impl FailoverRunner {
                     )
                     .await;
 
+                    if target_channel == TargetChannel::CcNativeCrag
+                        && client_output_limiter
+                            .as_ref()
+                            .is_some_and(ClientOutputLimiter::is_triggered)
+                    {
+                        if let Some(vm_ref) = vm_rec.as_ref() {
+                            let _ = self
+                                .crag_client()
+                                .cancel_request_with_reason(
+                                    vm_ref,
+                                    ctx.request_id.as_str(),
+                                    None,
+                                    Some("output_limit"),
+                                )
+                                .await;
+                        }
+                    }
+
                     match collected_res {
                         Ok((mut collected, up_service_tier, extra_billing)) => {
                             if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
@@ -10644,6 +10942,39 @@ impl FailoverRunner {
                                                         "client_disconnected".into(),
                                                     ));
                                                 }
+                                                enqueue_client_cancelled_usage_log(
+                                                    Some(self.engine().as_ref()),
+                                                    self.log_sink(),
+                                                    self.observability(),
+                                                    &ctx,
+                                                    &facts.requested_model,
+                                                    Some(upstream_model.as_str()),
+                                                    facts.stream,
+                                                    log_cfg,
+                                                    started_at,
+                                                    Some(logged_vm_id.as_str()),
+                                                    Some(slot_ctx.account_id.as_str()),
+                                                    Some(logged_usage_account_id.as_str()),
+                                                    Some(target_channel_via(target_channel)),
+                                                    attempt_idx as i32,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    session_id_for_log(
+                                                        facts.session_key.as_deref(),
+                                                    ),
+                                                    session_id_for_log(
+                                                        effective_pre_session_id.as_deref(),
+                                                    ),
+                                                    session_id_for_log(
+                                                        attempt_outbound_session_id.as_deref(),
+                                                    ),
+                                                    attempt_reasoning_effort.clone(),
+                                                    session_id_for_log(
+                                                        effective_device_id.as_deref(),
+                                                    ),
+                                                    attempt_has_tools,
+                                                );
                                                 return Err(GatewayError::Proto(proto_err));
                                             }
                                             let message = proto_err.to_string();
@@ -10729,6 +11060,31 @@ impl FailoverRunner {
                                         let _ = guard
                                             .release_aborted(Some("client_disconnected".into()));
                                     }
+                                    enqueue_client_cancelled_usage_log(
+                                        Some(self.engine().as_ref()),
+                                        self.log_sink(),
+                                        self.observability(),
+                                        &ctx,
+                                        &facts.requested_model,
+                                        Some(upstream_model.as_str()),
+                                        facts.stream,
+                                        log_cfg,
+                                        started_at,
+                                        Some(logged_vm_id.as_str()),
+                                        Some(slot_ctx.account_id.as_str()),
+                                        Some(logged_usage_account_id.as_str()),
+                                        Some(target_channel_via(target_channel)),
+                                        attempt_idx as i32,
+                                        None,
+                                        None,
+                                        None,
+                                        session_id_for_log(facts.session_key.as_deref()),
+                                        session_id_for_log(effective_pre_session_id.as_deref()),
+                                        session_id_for_log(attempt_outbound_session_id.as_deref()),
+                                        attempt_reasoning_effort.clone(),
+                                        session_id_for_log(effective_device_id.as_deref()),
+                                        attempt_has_tools,
+                                    );
                                     return Err(GatewayError::Proto(
                                         gateway_proto::ProtoError::DownstreamClosed,
                                     ));
@@ -11007,9 +11363,44 @@ impl FailoverRunner {
                             .to_owned();
                         let hb_engine = Arc::clone(self.engine());
                         let stream_inflight = inflight_token.clone();
+                        let raw_logged_vm_id = logged_vm_id.clone();
+                        let raw_logged_usage_account_id = logged_usage_account_id.clone();
                         tokio::spawn(async move {
                             let _stream_inflight = stream_inflight;
                             let mut inflight_guard = inflight_guard;
+                            let emit_raw_cancelled = || {
+                                enqueue_client_cancelled_usage_log(
+                                    Some(log_engine.as_ref()),
+                                    &log_sink,
+                                    observability.as_ref(),
+                                    &ctx_clone,
+                                    &req_model_str,
+                                    Some(up_model_str.as_str()),
+                                    true,
+                                    log_cfg,
+                                    started_at,
+                                    Some(raw_logged_vm_id.as_str()),
+                                    Some(acct_id_str.as_str()),
+                                    Some(raw_logged_usage_account_id.as_str()),
+                                    Some(target_channel_via(target_channel)),
+                                    attempt_count_val,
+                                    Some(CommittedCancelAttempt {
+                                        attempt_no: attempt_no_val,
+                                        started_ms: attempt_started_ms_val,
+                                        selection_reason: selection_reason_clone.as_deref(),
+                                        queue_wait_ms: queue_wait_ms_val,
+                                        scheduling_ms: scheduling_ms_val,
+                                    }),
+                                    Some(raw_first_byte_ms),
+                                    None,
+                                    session_id_for_log(client_session_clone.as_deref()),
+                                    session_id_for_log(scheduler_session_clone.as_deref()),
+                                    session_id_for_log(outbound_session_clone.as_deref()),
+                                    reasoning_effort_clone.clone(),
+                                    session_id_for_log(device_id_clone.as_deref()),
+                                    attempt_has_tools,
+                                );
+                            };
                             let (outcome, truncated_resp_cap) = if let Some(done_outcome) =
                                 pre_commit_verified_outcome
                             {
@@ -11061,6 +11452,7 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
+                                                emit_raw_cancelled();
                                                 return;
                                             }
                                             Ok(Some(Ok(chunk))) => {
@@ -11102,6 +11494,7 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
+                                                emit_raw_cancelled();
                                                 return;
                                             }
                                             let exit_id = lease_guard.exit_id().map(str::to_owned);
@@ -11128,6 +11521,7 @@ impl FailoverRunner {
                                             let _ = lease_guard.release_aborted(Some(
                                                 "client_disconnected".into(),
                                             ));
+                                            emit_raw_cancelled();
                                             return;
                                         }
                                         Err(error) => {
@@ -11671,10 +12065,55 @@ impl FailoverRunner {
                         gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
                     let hb_engine = Arc::clone(self.engine());
                     let stream_inflight = inflight_token.clone();
+                    let conv_logged_vm_id = logged_vm_id.clone();
+                    let conv_logged_usage_account_id = logged_usage_account_id.clone();
+                    let crag_output_limit_cancel: Option<(
+                        Arc<CragUdsClient>,
+                        Arc<VmRuntimeRecord>,
+                    )> = (target_channel == TargetChannel::CcNativeCrag)
+                        .then(|| {
+                            vm_rec
+                                .as_ref()
+                                .map(|v| (Arc::clone(self.crag_client()), Arc::clone(v)))
+                        })
+                        .flatten();
                     tokio::spawn(async move {
                         let _stream_inflight = stream_inflight;
                         let mut up_stream = Some(up_stream);
                         let mut inflight_guard = inflight_guard;
+                        let emit_conv_cancelled = |ft_ms: Option<i64>| {
+                            enqueue_client_cancelled_usage_log(
+                                Some(log_engine.as_ref()),
+                                &log_sink,
+                                observability.as_ref(),
+                                &ctx_clone,
+                                &req_model_str,
+                                Some(up_model_str.as_str()),
+                                true,
+                                log_cfg,
+                                started_at,
+                                Some(conv_logged_vm_id.as_str()),
+                                Some(acct_id_str.as_str()),
+                                Some(conv_logged_usage_account_id.as_str()),
+                                Some(target_channel_via(target_channel)),
+                                attempt_count_val,
+                                Some(CommittedCancelAttempt {
+                                    attempt_no: attempt_no_val,
+                                    started_ms: attempt_started_ms_val,
+                                    selection_reason: selection_reason_clone.as_deref(),
+                                    queue_wait_ms: queue_wait_ms_val,
+                                    scheduling_ms: scheduling_ms_val,
+                                }),
+                                Some(generic_first_byte_ms),
+                                ft_ms,
+                                session_id_for_log(client_session_clone.as_deref()),
+                                session_id_for_log(scheduler_session_clone.as_deref()),
+                                session_id_for_log(outbound_session_clone.as_deref()),
+                                reasoning_effort_clone.clone(),
+                                session_id_for_log(device_id_clone.as_deref()),
+                                attempt_has_tools,
+                            );
+                        };
                         let mut debug_resp_tap = log_cfg.is_debug().then(|| {
                             DebugResponseCapture::new(
                                 200,
@@ -11725,6 +12164,16 @@ impl FailoverRunner {
                             .as_ref()
                             .is_some_and(ClientOutputLimiter::is_triggered);
                         if limiter_triggered {
+                            if let Some((ref crag_client, ref vm_rec)) = crag_output_limit_cancel {
+                                let _ = crag_client
+                                    .cancel_request_with_reason(
+                                        vm_rec,
+                                        ctx_clone.request_id.as_str(),
+                                        None,
+                                        Some("output_limit"),
+                                    )
+                                    .await;
+                            }
                             up_stream.take();
                         }
                         if !first_bytes.is_empty() {
@@ -11746,6 +12195,7 @@ impl FailoverRunner {
                                 }
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
+                                emit_conv_cancelled(first_token_ms);
                                 return;
                             }
                         }
@@ -11798,6 +12248,7 @@ impl FailoverRunner {
                                     }
                                     let _ = lease_guard
                                         .release_aborted(Some("client_disconnected".into()));
+                                    emit_conv_cancelled(first_token_ms);
                                     return;
                                 };
                                 match chunk_opt {
@@ -11867,6 +12318,18 @@ impl FailoverRunner {
                                             .as_ref()
                                             .is_some_and(ClientOutputLimiter::is_triggered);
                                         if limiter_triggered {
+                                            if let Some((ref crag_client, ref vm_rec)) =
+                                                crag_output_limit_cancel
+                                            {
+                                                let _ = crag_client
+                                                    .cancel_request_with_reason(
+                                                        vm_rec,
+                                                        ctx_clone.request_id.as_str(),
+                                                        None,
+                                                        Some("output_limit"),
+                                                    )
+                                                    .await;
+                                            }
                                             up_stream.take();
                                         }
                                         if !out_bytes.is_empty() {
@@ -11878,6 +12341,7 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
+                                                emit_conv_cancelled(first_token_ms);
                                                 return;
                                             }
                                             keepalive.reset();
@@ -11919,6 +12383,7 @@ impl FailoverRunner {
                             {
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
+                                emit_conv_cancelled(first_token_ms);
                                 return;
                             }
                         } else if !truncated {
@@ -11977,6 +12442,7 @@ impl FailoverRunner {
                             {
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
+                                emit_conv_cancelled(first_token_ms);
                                 return;
                             }
                         }
@@ -25821,5 +26287,94 @@ mod tests {
             }
         }
         assert_eq!(restored_gap_calls, vec!["session_search", "memory"]);
+    }
+
+    #[test]
+    fn client_cancel_drop_guard_persists_499_only_when_armed_and_dispatched() {
+        #[derive(Default)]
+        struct CancelTestSink {
+            usage: Mutex<Vec<UsageLogRow>>,
+        }
+        #[async_trait::async_trait]
+        impl LogSink for CancelTestSink {
+            fn enqueue_usage(&self, row: UsageLogRow) {
+                self.usage.lock().unwrap().push(row);
+            }
+            fn enqueue_attempt(&self, _row: RequestAttemptRow) {}
+            fn enqueue_debug(&self, _row: gateway_store::RequestDebugRow) {}
+            fn mark_inflight(&self, _req_id: &str, _meta: &InflightMeta) {}
+            fn clear_inflight(&self, _req_id: &str) {}
+            async fn drain(
+                &self,
+                _timeout: Duration,
+            ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+                Ok(gateway_store::DrainStats::default())
+            }
+        }
+
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        let log_sink = Arc::new(CancelTestSink::default());
+        let log_sink_dyn: Arc<dyn LogSink> = log_sink.clone();
+        let ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cancel_drop_1"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(b"{}"),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("key_1"),
+                ..ApiKeyAuthRecord::default()
+            },
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+
+        // 1. Disarmed guard must NOT emit a 499 row.
+        {
+            let mut g = ClientCancelDropGuard::new(
+                Arc::clone(&engine),
+                Arc::clone(&log_sink_dyn),
+                None,
+                &ctx,
+                Instant::now(),
+            );
+            g.state_mut().dispatched = true;
+            g.state_mut().requested_model = "gpt-5.4".to_owned();
+            g.state_mut().logged_vm_id = Some("vm-c-01".to_owned());
+            g.state_mut().account_id = Some("acct-1".to_owned());
+            g.disarm();
+        }
+        assert!(log_sink.usage.lock().unwrap().is_empty());
+
+        // 2. Armed + dispatched guard dropped mid-flight MUST persist 499 client_cancelled.
+        {
+            let mut g = ClientCancelDropGuard::new(
+                Arc::clone(&engine),
+                Arc::clone(&log_sink_dyn),
+                None,
+                &ctx,
+                Instant::now(),
+            );
+            g.state_mut().dispatched = true;
+            g.state_mut().requested_model = "gpt-5.4".to_owned();
+            g.state_mut().upstream_model = Some("gpt-5.4".to_owned());
+            g.state_mut().stream = true;
+            g.state_mut().logged_vm_id = Some("vm-c-01".to_owned());
+            g.state_mut().account_id = Some("acct-1".to_owned());
+            g.state_mut().logged_usage_account_id = Some("acct-1".to_owned());
+            g.state_mut().via_str = Some("codex_oauth");
+            g.state_mut().attempt_count = 1;
+        }
+        let rows = log_sink.usage.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].request_id, "req_cancel_drop_1");
+        assert_eq!(rows[0].status, Some(499));
+        assert_eq!(rows[0].final_state.as_deref(), Some("cancelled"));
+        assert_eq!(rows[0].error_code.as_deref(), Some("client_cancelled"));
+        assert_eq!(rows[0].vm_id.as_deref(), Some("vm-c-01"));
     }
 }
