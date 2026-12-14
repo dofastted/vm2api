@@ -11,7 +11,7 @@ import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { canonicalSlotId } from '../vm/slot-code.mjs'
 import { isAntigravityRoutedModel, resolveGeminiModelAlias } from './model-catalog.mjs'
 import { normalizeGeminiRouting } from './routing-config.mjs'
-export const DEFAULT_GEMINI_IMAGE_MODEL = 'gemini-3.1-flash-image'
+export const DEFAULT_GEMINI_IMAGE_MODEL = 'gemini-nano-banana-3'
 
 export const AGY_IMAGE_ASPECT_RATIOS = Object.freeze(['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9'])
 const AGY_IMAGE_ASPECT_RATIO_PAIRS = Object.freeze([
@@ -39,10 +39,13 @@ export function isGeminiDedicatedImageModel(model) {
   if (typeof model !== 'string') return false
   const bare = (model.trim().split('/').filter(Boolean).pop() || '').toLowerCase()
   return (
+    bare === 'gemini-nano-banana-3' ||
+    bare.startsWith('gemini-nano-banana-') ||
     bare === 'gemini-3.1-flash-image' ||
     bare === 'gemini-3.1-flash-lite-image' ||
     bare === 'gemini-2.5-flash-image' ||
     bare === 'gemini-3-pro-image' ||
+    bare === 'nano-banana-3' ||
     bare === 'nano-banana-2' ||
     bare.startsWith('nano-banana-') ||
     bare.startsWith('imagen-')
@@ -53,7 +56,9 @@ export function canonicalizeGeminiImageModel(rawModel, { aliasMap = null } = {})
   const trimmed = String(rawModel || '').trim()
   if (!trimmed) return DEFAULT_GEMINI_IMAGE_MODEL
   const bare = trimmed.split('/').filter(Boolean).pop() || trimmed
-  if (bare.toLowerCase() === 'nano-banana-2') return DEFAULT_GEMINI_IMAGE_MODEL
+  const lower = bare.toLowerCase()
+  if (lower === 'nano-banana-3') return DEFAULT_GEMINI_IMAGE_MODEL
+  if (lower === 'nano-banana-2') return 'gemini-3.1-flash-image'
   return resolveGeminiModelAlias(bare, { aliasMap }) || DEFAULT_GEMINI_IMAGE_MODEL
 }
 

@@ -73,7 +73,10 @@ fn raw_sse_runner(
     });
 
     let mut fleet = MockFleetStore {
-        routing_raw: serde_json::json!({"compatibility": {"claude_code_only": false}}),
+        routing_raw: serde_json::json!({
+            "compatibility": {"claude_code_only": false},
+            "failover": {"stream_keepalive_ms": 120}
+        }),
         ..Default::default()
     };
     fleet.endpoints.insert(
@@ -186,6 +189,149 @@ async fn assert_raw_first_frame(response: &mut GatewayStreamResponse) {
         .unwrap()
         .unwrap();
     assert_eq!(first, MESSAGE_START, "the unknown raw marker must survive");
+}
+
+fn keepalive_request(convert: bool, stream: bool) -> UnifiedRequestContext {
+    let mut request = raw_request("keepalive-regression");
+    request
+        .headers
+        .insert("user-agent", HeaderValue::from_static("claude-cli/2.1.346"));
+    if convert {
+        request.endpoint_kind = InboundEndpointKind::OpenAiChatCompletions;
+        request.path = "/v1/chat/completions".to_owned();
+    }
+    let mut body: serde_json::Value = serde_json::from_slice(&request.raw_body).unwrap();
+    body["stream"] = stream.into();
+    request.raw_body = Bytes::from(body.to_string());
+    request
+}
+
+async fn check_stream_keepalive(convert: bool) {
+    let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+    let (runner, ..) = raw_sse_runner(url, SseMode::Realtime, false);
+    let response = tokio::time::timeout(
+        Duration::from_secs(1),
+        runner.execute_unified(keepalive_request(convert, true)),
+    )
+    .await
+    .expect("message_start must commit without waiting for content")
+    .unwrap();
+    let UnifiedExecutionOutcome::Stream(mut response) = response else {
+        panic!("expected SSE: {response:?}");
+    };
+    if !convert {
+        assert_raw_first_frame(&mut response).await;
+    }
+    let sender = chunks.clone();
+    let drip = tokio::spawn(async move {
+        while sender.send(Bytes::from_static(b"data: \n\n")).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    });
+    let expected = if convert {
+        Bytes::from_static(b": keep-alive\n\n")
+    } else {
+        gateway_proto::build_ping_keepalive()
+    };
+    tokio::time::timeout(Duration::from_millis(600), async {
+        for _ in 0..2 {
+            let mut frame = response.body_rx.recv().await.unwrap();
+            if convert && frame.starts_with(b"data: {") {
+                frame = response.body_rx.recv().await.unwrap();
+            }
+            assert_eq!(frame, expected);
+        }
+    })
+    .await
+    .expect("empty upstream events must not starve downstream heartbeats");
+    drip.abort();
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    if convert {
+        chunks.send(Bytes::from_static(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"visible\"}}\n\n")).await.unwrap();
+        let visible = tokio::time::timeout(Duration::from_millis(200), response.body_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&visible).contains("visible"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), response.body_rx.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(180), response.body_rx.recv())
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+    } else {
+        let start = Bytes::from_static(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n");
+        chunks.send(start.clone()).await.unwrap();
+        assert_eq!(response.body_rx.recv().await.unwrap(), start);
+        chunks
+            .send(Bytes::from_static(b"event: content_block_stop\n"))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), response.body_rx.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(180), response.body_rx.recv())
+                .await
+                .unwrap(),
+            gateway_proto::build_claude_code_noop_delta_keepalive(3, "thinking_delta")
+        );
+        chunks
+            .send(Bytes::from_static(
+                b"data: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.body_rx.recv().await.unwrap(),
+            b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n"[..]
+        );
+    }
+    drop(chunks);
+    server.abort();
+}
+
+#[tokio::test]
+async fn raw_stream_keepalive_survives_empty_events() {
+    check_stream_keepalive(false).await;
+}
+
+#[tokio::test]
+async fn converted_stream_keepalive_survives_empty_events() {
+    check_stream_keepalive(true).await;
+}
+
+#[tokio::test]
+async fn non_stream_keepalive_collection_outlives_silent_cap() {
+    for convert in [false, true] {
+        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+        let (runner, ..) = raw_sse_runner(url, SseMode::Realtime, false);
+        let request = keepalive_request(convert, false);
+        let started = std::time::Instant::now() - Duration::from_millis(54_700);
+        let result = runner.execute_unified_with_deadline(
+            request,
+            Some(started),
+            Some(started + Duration::from_secs(55)),
+            None,
+        );
+        let finish = async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let _ = chunks.send(Bytes::from_static(MESSAGE_END)).await;
+        };
+        let (outcome, ()) = tokio::join!(result, finish);
+        let UnifiedExecutionOutcome::Immediate(response) = outcome.unwrap() else {
+            panic!("expected full response");
+        };
+        assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+        server.abort();
+    }
 }
 
 #[tokio::test]

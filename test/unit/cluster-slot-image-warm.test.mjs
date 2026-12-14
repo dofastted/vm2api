@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
+import { pruneDanglingImages } from '../../src/lib/cluster/docker-remote.mjs'
 import {
   bindPlacement,
   pruneStaleSlotImages,
@@ -151,7 +152,7 @@ test('warm skips macOS nodes, nodes without Docker, and cluster.slot_image_warm=
   assert.deepEqual(await warmNodeSlotImages('n1', { start, logger: quiet }), [])
 })
 
-test('warm prunes old tags only after every kernel is current', async (t) => {
+test('warm prunes each successful kernel immediately and dangling layers after failure', async (t) => {
   t.after(unbindPlacement)
   bindNodes()
   const pruned = []
@@ -166,7 +167,10 @@ test('warm prunes old tags only after every kernel is current', async (t) => {
     prune,
     logger: { log: (line) => logs.push(line), warn() {} },
   })
-  assert.deepEqual(pruned, [['n1', ['vm2api/kin-slot-archlinux:abc', 'vm2api/kin-slot-debian-12:abc']]])
+  assert.deepEqual(pruned, [
+    ['n1', ['vm2api/kin-slot-archlinux:abc']],
+    ['n1', ['vm2api/kin-slot-debian-12:abc']],
+  ])
   assert.match(logs.join('\n'), /"event":"slot-image-prune".*kin-slot-archlinux:old/)
 
   pruned.length = 0
@@ -176,11 +180,110 @@ test('warm prunes old tags only after every kernel is current', async (t) => {
     prune,
     logger: quiet,
   })
-  assert.deepEqual(pruned, [], 'a node missing a current image keeps its old ones')
+  assert.deepEqual(
+    pruned,
+    [
+      ['n1', ['vm2api/kin-slot-archlinux:abc']],
+      ['n1', []],
+    ],
+    'only the successful kernel repo is pruned; failed builds only trigger dangling cleanup',
+  )
+})
+
+test('no-space failures clean dangling layers then retry a kernel once', async (t) => {
+  t.after(unbindPlacement)
+  bindNodes()
+  const calls = []
+  const order = []
+  let starts = 0
+  const result = await warmNodeSlotImages('n1', {
+    kernels: ['archlinux'],
+    start: (_node, kernel) => {
+      starts++
+      order.push(`start-${starts}`)
+      return starts === 1 ? { status: 'failed', ref: null, log: 'failed: no space left on device' } : doneJob(kernel)
+    },
+    prune: async (_node, refs) => {
+      calls.push(refs)
+      order.push('prune')
+      return []
+    },
+    logger: quiet,
+  })
+  assert.equal(starts, 2)
+  assert.deepEqual(order.slice(0, 3), ['start-1', 'prune', 'start-2'])
+  assert.deepEqual(
+    result.map(({ status }) => status),
+    ['done'],
+  )
+  assert.deepEqual(calls, [[], ['vm2api/kin-slot-archlinux:abc']])
+})
+
+test('no-space retry stops after its second failure and prunes dangling layers', async (t) => {
+  t.after(unbindPlacement)
+  bindNodes()
+  const calls = []
+  let starts = 0
+  const result = await warmNodeSlotImages('n1', {
+    kernels: ['archlinux'],
+    start: () => {
+      starts++
+      return { status: 'failed', ref: null, log: 'no space left on device' }
+    },
+    prune: async (_node, refs) => {
+      calls.push(refs)
+      return []
+    },
+    logger: quiet,
+  })
+  assert.equal(starts, 2)
+  assert.deepEqual(
+    result.map(({ status }) => status),
+    ['failed'],
+  )
+  assert.deepEqual(calls, [[], []])
+})
+
+test('all failed kernels prune dangling layers without pruning tagged slot images', async (t) => {
+  t.after(unbindPlacement)
+  bindNodes()
+  const calls = []
+  await warmNodeSlotImages('n1', {
+    kernels: ['archlinux', 'debian-12'],
+    start: () => ({ status: 'failed', ref: null, log: 'pull denied' }),
+    prune: async (_node, refs) => {
+      calls.push(refs)
+      return []
+    },
+    logger: quiet,
+  })
+  assert.deepEqual(calls, [[]])
+})
+
+test('dangling prune reports daemon errors without throwing', async (t) => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{"message":"unknown route"}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const { port } = server.address()
+  const connect = () =>
+    new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1')
+      sock.once('connect', () => resolve(sock))
+      sock.once('error', reject)
+    })
+  assert.deepEqual(await pruneDanglingImages(connect), {
+    deleted: 0,
+    spaceReclaimed: 0,
+    error: 'HTTP 404: unknown route',
+  })
 })
 
 test('pruneStaleSlotImages untags only stale tags of the warmed repos, never forced', async (t) => {
   const deleted = []
+  const pruned = []
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url.startsWith('/images/json')) {
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -195,6 +298,13 @@ test('pruneStaleSlotImages untags only stale tags of the warmed repos, never for
           { RepoTags: null },
         ]),
       )
+      return
+    }
+    if (req.method === 'POST' && req.url.startsWith('/images/prune?')) {
+      const filters = JSON.parse(new URL(req.url, 'http://docker').searchParams.get('filters'))
+      pruned.push(filters)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ImagesDeleted: [{ Deleted: 'sha256:deadbeef' }], SpaceReclaimed: 1234 }))
       return
     }
     if (req.method === 'DELETE') {
@@ -217,6 +327,7 @@ test('pruneStaleSlotImages untags only stale tags of the warmed repos, never for
       sock.once('error', reject)
     })
   const removed = await pruneStaleSlotImages('n1', ['vm2api/kin-slot-archlinux:new'], { connect })
+  const stats = await pruneDanglingImages(connect)
   assert.deepEqual(removed, ['vm2api/kin-slot-archlinux:old'])
   assert.deepEqual(
     deleted.map((d) => d.ref).sort(),
@@ -227,4 +338,6 @@ test('pruneStaleSlotImages untags only stale tags of the warmed repos, never for
     deleted.some((d) => d.force),
     false,
   )
+  assert.deepEqual(pruned, [{ dangling: ['true'] }, { dangling: ['true'] }])
+  assert.deepEqual(stats, { deleted: 1, spaceReclaimed: 1234, error: null })
 })

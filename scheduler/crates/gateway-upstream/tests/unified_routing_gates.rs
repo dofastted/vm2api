@@ -2236,6 +2236,927 @@ mod pre_first_frame_failure_exits {
     }
 
     #[tokio::test]
+    async fn unified_non_streaming_active_sse_past_pre_commit_deadline_succeeds_and_stalled_times_out()
+     {
+        use scheduler_proto::ProviderScope;
+        use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+        use std::time::Duration;
+
+        // Mode 0: active SSE stream exceeding `total_retry_deadline_ms` (150ms) -> 200 OK.
+        // Mode 1: sends 1 substantive delta then stalls on pings past `stream_idle_timeout_ms` (220ms) -> 504.
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&upstream_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mode_c = Arc::clone(&mode_srv);
+                let hits_c = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let cur_mode = mode_c.load(AtomicOrdering::SeqCst);
+                                let hits_c = Arc::clone(&hits_c);
+                                async move {
+                                    hits_c.fetch_add(1, AtomicOrdering::SeqCst);
+                                    let sse_stream =
+                                        futures_util::stream::unfold(0usize, move |step| async move {
+                                            if cur_mode == 0 {
+                                                // Total duration ~260ms (> 150ms pre-commit deadline),
+                                                // spacing 35ms (< 220ms stream_idle_timeout_ms).
+                                                let bytes = match step {
+                                                    0 => {
+                                                        tokio::time::sleep(Duration::from_millis(10))
+                                                            .await;
+                                                        Bytes::from_static(
+                                                            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_long_ns\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20251001\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+                                                        )
+                                                    }
+                                                    1 => {
+                                                        tokio::time::sleep(Duration::from_millis(20))
+                                                            .await;
+                                                        Bytes::from_static(
+                                                            b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                                        )
+                                                    }
+                                                    2..=7 => {
+                                                        tokio::time::sleep(Duration::from_millis(35))
+                                                            .await;
+                                                        Bytes::from_static(
+                                                            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                                                        )
+                                                    }
+                                                    8 => {
+                                                        tokio::time::sleep(Duration::from_millis(15))
+                                                            .await;
+                                                        Bytes::from_static(
+                                                            b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":12}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                                                        )
+                                                    }
+                                                    _ => return None,
+                                                };
+                                                Some((Ok::<_, Infallible>(Frame::data(bytes)), step + 1))
+                                            } else {
+                                                // One substantive delta, then endless pings -> must idle-timeout.
+                                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                                let bytes = match step {
+                                                    0 => Bytes::from_static(
+                                                        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stall_ns\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20251001\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                                                    ),
+                                                    1 => Bytes::from_static(
+                                                        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                                                    ),
+                                                    _ => Bytes::from_static(
+                                                        b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                                                    ),
+                                                };
+                                                Some((Ok::<_, Infallible>(Frame::data(bytes)), step + 1))
+                                            }
+                                        });
+                                    let boxed: BoxBody<Bytes, Infallible> =
+                                        BodyExt::boxed(StreamBody::new(sse_stream));
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "text/event-stream")
+                                            .body(boxed)
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-long-ns"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-long-ns"),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    provider_scope: ProviderScope::Anthropic,
+                    enabled: true,
+                    slot_switch_enqueue_buffer_ms: 1,
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm-long-ns"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-long-ns"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
+            credential_health_states: vec![],
+        });
+
+        let mut fleet = TestFleet {
+            routing_raw: json!({
+                "failover": {
+                    "max_account_switches": 1,
+                    "max_total_attempts": 2,
+                    "max_same_account_retries": 1,
+                    "first_byte_timeout_ms": 5000,
+                    "total_retry_deadline_ms": 150
+                }
+            }),
+            ..Default::default()
+        };
+        fleet.vms.insert(
+            "vm-long-ns".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-long-ns"),
+                node_key: CompactString::const_new("claude_vm:vm-long-ns"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acc-vm-long-ns")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let log_sink = Arc::new(RecordingLogSink::default());
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::new(NoopAuthStore),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/nonexistent-uds"),
+                fleet_arc,
+                Arc::new(AllowAllLicense),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            gateway_upstream::FailoverConfig {
+                stream_idle_timeout_ms: 220,
+                ..Default::default()
+            },
+        );
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+
+        // 1a. Native Anthropic non-streaming SSE active past `total_retry_deadline_ms` (150ms) -> 200 OK.
+        // Use `max_tokens: 64000` (>= CC native baseline) so `ClientOutputLimiter` is inactive and
+        // this request genuinely exercises `native_anthropic_nonstream_eligible`.
+        let native_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 64000,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        );
+        let t0 = std::time::Instant::now();
+        let out_native = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_long_ns_native"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: native_body.clone(),
+                api_key: master_key.clone(),
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("active non-streaming native SSE must complete")
+        .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_native) = out_native else {
+            panic!("expected immediate JSON response");
+        };
+        assert_eq!(
+            resp_native.status,
+            StatusCode::OK,
+            "active non-streaming SSE past 150ms deadline must succeed, got: {}",
+            String::from_utf8_lossy(&resp_native.body)
+        );
+        let native_json: Value = serde_json::from_slice(&resp_native.body).unwrap();
+        assert_eq!(native_json["content"][0]["text"], "okokokokokok");
+        assert!(
+            t0.elapsed() >= Duration::from_millis(160),
+            "test must actually span past total_retry_deadline_ms (150ms), took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(engine.health().active_leases, 0);
+
+        // 1b. Non-native (`collect_full_response_from_upstream` via `stop_sequences` limiter) active past 150ms -> 200 OK.
+        let limited_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 32,
+                "stop_sequences": ["NEVER_MATCH"],
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        );
+        let out_limited = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_long_ns_collector"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: limited_body,
+                api_key: master_key.clone(),
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("active collector non-streaming SSE must complete")
+        .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_limited) = out_limited else {
+            panic!("expected immediate JSON response");
+        };
+        assert_eq!(
+            resp_limited.status,
+            StatusCode::OK,
+            "active collector non-streaming SSE past 150ms deadline must succeed, got: {}",
+            String::from_utf8_lossy(&resp_limited.body)
+        );
+        let limited_json: Value = serde_json::from_slice(&resp_limited.body).unwrap();
+        assert_eq!(limited_json["content"][0]["text"], "okokokokokok");
+        assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(engine.health().active_leases, 0);
+
+        // 2. Paired stall test: after substantive output, endless pings MUST time out at `stream_idle_timeout_ms` (220ms) without retrying.
+        mode.store(1, AtomicOrdering::SeqCst);
+        let t_stall = std::time::Instant::now();
+        let out_stall = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_stall_ns_idle"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: native_body,
+                api_key: master_key,
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("post-progress ping stall must hit stream_idle_timeout_ms")
+        .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_stall) = out_stall else {
+            panic!("expected immediate 504 response");
+        };
+        let stall_body = String::from_utf8_lossy(&resp_stall.body);
+        assert_eq!(
+            resp_stall.status,
+            StatusCode::GATEWAY_TIMEOUT,
+            "expected 504 on post-progress idle timeout, got {} ({stall_body})",
+            resp_stall.status
+        );
+        assert!(
+            stall_body.contains("idle timeout"),
+            "expected idle timeout message, got: {stall_body}"
+        );
+        assert_eq!(
+            upstream_hits.load(AtomicOrdering::SeqCst),
+            3,
+            "post-progress idle timeout must be non-retryable (only 1 hit for this request)"
+        );
+        assert!(
+            t_stall.elapsed() >= Duration::from_millis(200)
+                && t_stall.elapsed() < Duration::from_secs(1),
+            "unexpected stall duration: {:?}",
+            t_stall.elapsed()
+        );
+        assert_eq!(engine.health().active_leases, 0);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_crag_terminal_409_and_410_relay_headers_and_allowlisted_details() {
+        use scheduler_proto::ProviderScope;
+        use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+        use std::time::Duration;
+
+        let case_no = Arc::new(AtomicU8::new(0));
+        let case_srv = Arc::clone(&case_no);
+        let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&upstream_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let case_c = Arc::clone(&case_srv);
+                let hits_c = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let cur = case_c.load(AtomicOrdering::SeqCst);
+                                let hits_c = Arc::clone(&hits_c);
+                                async move {
+                                    hits_c.fetch_add(1, AtomicOrdering::SeqCst);
+                                    let (status, payload) = match cur {
+                                        0 => (
+                                            StatusCode::CONFLICT,
+                                            json!({
+                                                "type": "error",
+                                                "error": {
+                                                    "type": "partial_provider_output_nonretryable",
+                                                    "message": "Provider output for this continuation was interrupted and cannot be replayed immediately. Wait 16s before retrying.",
+                                                    "details": {
+                                                        "retryable": false,
+                                                        "prior_reason": "client_disconnected",
+                                                        "interrupted_at": 1797234903,
+                                                        "retry_after_sec": 16,
+                                                        "recovery_attempts": 0,
+                                                        "max_recoveries": 2,
+                                                        "internal_secret": "must-not-leak"
+                                                    }
+                                                }
+                                            }),
+                                        ),
+                                        1 => (
+                                            StatusCode::CONFLICT,
+                                            json!({
+                                                "type": "error",
+                                                "error": {
+                                                    "type": "refused_continuation_conflict",
+                                                    "message": "Continuation was refused and cannot be replayed."
+                                                }
+                                            }),
+                                        ),
+                                        _ => (
+                                            StatusCode::GONE,
+                                            json!({
+                                                "type": "error",
+                                                "error": {
+                                                    "type": "continuation_gone",
+                                                    "message": "Continuation expired.",
+                                                    "details": {
+                                                        "reason": "waiting_expired",
+                                                        "internal_secret": "must-not-leak"
+                                                    }
+                                                }
+                                            }),
+                                        ),
+                                    };
+                                    let body = Bytes::from(serde_json::to_vec(&payload).unwrap());
+                                    let boxed: BoxBody<Bytes, Infallible> =
+                                        BodyExt::boxed(http_body_util::Full::new(body));
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .header("content-type", "application/json")
+                                            .body(boxed)
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-409"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-409"),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    provider_scope: ProviderScope::Anthropic,
+                    enabled: true,
+                    slot_switch_enqueue_buffer_ms: 1,
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm-409"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-409"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
+            credential_health_states: vec![],
+        });
+
+        let mut fleet = TestFleet {
+            routing_raw: json!({
+                "failover": {
+                    "max_account_switches": 2,
+                    "max_total_attempts": 3,
+                    "max_same_account_retries": 2,
+                    "first_byte_timeout_ms": 5000,
+                    "stream_idle_timeout_ms": 5000,
+                    "total_retry_deadline_ms": 5000
+                }
+            }),
+            ..Default::default()
+        };
+        fleet.vms.insert(
+            "vm-409".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-409"),
+                node_key: CompactString::const_new("claude_vm:vm-409"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acc-vm-409")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let log_sink = Arc::new(RecordingLogSink::default());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(NoopAuthStore),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/nonexistent-uds"),
+                fleet_arc,
+                Arc::new(AllowAllLicense),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+        let req_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 32,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "resume" }]
+            }))
+            .unwrap(),
+        );
+
+        // Case 0: CRAG 409 `partial_provider_output_nonretryable`.
+        let out0 = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_409_partial"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: req_body.clone(),
+                api_key: master_key.clone(),
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp0) = out0 else {
+            panic!("expected immediate 409 response");
+        };
+        assert_eq!(resp0.status, StatusCode::CONFLICT);
+        assert_eq!(
+            resp0
+                .headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false"),
+            "409 partial_provider_output_nonretryable must set x-should-retry: false"
+        );
+        assert_eq!(
+            resp0
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("16"),
+            "409 with details.retry_after_sec must forward Retry-After header"
+        );
+        let j0: Value = serde_json::from_slice(&resp0.body).unwrap();
+        assert_eq!(j0["error"]["type"], "partial_provider_output_nonretryable");
+        assert_eq!(j0["error"]["details"]["retryable"], false);
+        assert_eq!(
+            j0["error"]["details"]["prior_reason"],
+            "client_disconnected"
+        );
+        assert_eq!(j0["error"]["details"]["interrupted_at"], 1797234903);
+        assert_eq!(j0["error"]["details"]["retry_after_sec"], 16);
+        assert_eq!(j0["error"]["details"]["recovery_attempts"], 0);
+        assert_eq!(j0["error"]["details"]["max_recoveries"], 2);
+        assert!(
+            j0["error"]["details"].get("internal_secret").is_none(),
+            "non-allowlisted details must be stripped: {j0}"
+        );
+        assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // Case 1: CRAG 409 `refused_continuation_conflict`.
+        case_no.store(1, AtomicOrdering::SeqCst);
+        let out1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_409_refused"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: req_body.clone(),
+                api_key: master_key.clone(),
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp1) = out1 else {
+            panic!("expected immediate 409 response");
+        };
+        assert_eq!(resp1.status, StatusCode::CONFLICT);
+        assert_eq!(
+            resp1
+                .headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        let j1: Value = serde_json::from_slice(&resp1.body).unwrap();
+        assert_eq!(j1["error"]["type"], "refused_continuation_conflict");
+        assert_eq!(j1["error"]["details"]["retryable"], false);
+        assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 2);
+
+        // Case 2: CRAG 410 `continuation_gone`.
+        case_no.store(2, AtomicOrdering::SeqCst);
+        let out2 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_410_gone"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: req_body,
+                api_key: master_key,
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
+            panic!("expected immediate 410 response");
+        };
+        assert_eq!(resp2.status, StatusCode::GONE);
+        assert_eq!(
+            resp2
+                .headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        let j2: Value = serde_json::from_slice(&resp2.body).unwrap();
+        assert_eq!(j2["error"]["details"]["retryable"], false);
+        assert_eq!(j2["error"]["details"]["reason"], "waiting_expired");
+        assert!(j2["error"]["details"].get("internal_secret").is_none());
+        assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(engine.health().active_leases, 0);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_non_raw_sse_buffered_compaction_emits_message_start_and_keepalive_without_starving()
+     {
+        use scheduler_proto::ProviderScope;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| async move {
+                                // Emit `message_start`, then 6 `compaction_delta` chunks every 30ms
+                                // (180ms total > 60ms keepalive interval) before `content_block_stop`.
+                                // Previously, each buffered `compaction_delta` reset `keepalive_interval`
+                                // while emitting 0 bytes downstream, starving keepalives completely.
+                                let sse_stream =
+                                    futures_util::stream::unfold(0usize, move |step| async move {
+                                        let bytes = match step {
+                                            0 => Bytes::from_static(
+                                                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cmp_ka\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20251001\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":55,\"output_tokens\":0}}}\n\n",
+                                            ),
+                                            1 => {
+                                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                                Bytes::from_static(
+                                                    b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":\"\"}}\n\n",
+                                                )
+                                            }
+                                            2..=7 => {
+                                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                                Bytes::from_static(
+                                                    b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"chunk \"}}\n\n",
+                                                )
+                                            }
+                                            8 => {
+                                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                                Bytes::from_static(
+                                                    b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                                                )
+                                            }
+                                            _ => return None,
+                                        };
+                                        Some((Ok::<_, Infallible>(Frame::data(bytes)), step + 1))
+                                    });
+                                let boxed: BoxBody<Bytes, Infallible> =
+                                    BodyExt::boxed(StreamBody::new(sse_stream));
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .body(boxed)
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-ka"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-ka"),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    provider_scope: ProviderScope::Anthropic,
+                    enabled: true,
+                    slot_switch_enqueue_buffer_ms: 1,
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm-ka"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-ka"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
+            credential_health_states: vec![],
+        });
+
+        let mut fleet = TestFleet {
+            routing_raw: json!({
+                "failover": {
+                    "max_account_switches": 1,
+                    "max_total_attempts": 1,
+                    "max_same_account_retries": 0,
+                    "first_byte_timeout_ms": 5000,
+                    "stream_idle_timeout_ms": 5000,
+                    "total_retry_deadline_ms": 5000,
+                    "stream_keepalive_ms": 60
+                }
+            }),
+            ..Default::default()
+        };
+        fleet.vms.insert(
+            "vm-ka".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-ka"),
+                node_key: CompactString::const_new("claude_vm:vm-ka"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acc-vm-ka")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let log_sink = Arc::new(RecordingLogSink::default());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(NoopAuthStore),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/nonexistent-uds"),
+                fleet_arc,
+                Arc::new(AllowAllLicense),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+        // `stop_sequences` engages `ClientOutputLimiter`, routing through non-raw-SSE `AnthropicStreamEncoder`.
+        let req_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 32,
+                "stop_sequences": ["NEVER_MATCH"],
+                "stream": true,
+                "messages": [{ "role": "user", "content": "compact please" }]
+            }))
+            .unwrap(),
+        );
+
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_nonraw_compaction_ka"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: req_body,
+                api_key: master_key,
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("stream must commit promptly")
+        .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut stream_resp) = out else {
+            panic!("expected streaming outcome");
+        };
+
+        let mut all_sse = String::new();
+        while let Some(chunk) =
+            tokio::time::timeout(Duration::from_secs(2), stream_resp.body_rx.recv())
+                .await
+                .expect("stream chunk timeout")
+        {
+            all_sse.push_str(&String::from_utf8_lossy(&chunk));
+        }
+
+        let ms_pos = all_sse
+            .find("event: message_start\n")
+            .expect("must emit message_start");
+        let ping_pos = all_sse
+            .find("event: ping\n")
+            .expect("must emit keepalive ping during buffered compaction_delta window");
+        assert!(
+            ms_pos < ping_pos,
+            "message_start must precede first keepalive ping (no orphan 41-byte ping stream): {all_sse}"
+        );
+        assert!(
+            all_sse.contains("\"type\":\"compaction\"") && all_sse.contains("chunk chunk "),
+            "buffered compaction block must still flush intact: {all_sse}"
+        );
+        assert!(
+            all_sse.contains("\"text\":\"done\"") && all_sse.contains("event: message_stop\n"),
+            "stream must complete cleanly with text + message_stop: {all_sse}"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
     async fn gemini_individual_quota_429_cools_only_matching_quota_group_on_gemini_env() {
         use http_body_util::Full;
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};

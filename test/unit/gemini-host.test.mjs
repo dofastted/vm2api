@@ -4804,3 +4804,222 @@ print(json.dumps({
   assert.equal(pyOut.cfg_new_enabled, false)
   assert.deepEqual(pyOut.cfg_new_list, ['/v1internal:custom'])
 })
+
+test('gemini-nano-banana-3 default image model, policy, and OpenAI Responses SSE image_generation_call spec', async () => {
+  const {
+    DEFAULT_GEMINI_IMAGE_MODEL,
+    canonicalizeGeminiImageModel,
+    isGeminiDedicatedImageModel,
+    isGeminiRoutedImageModel,
+  } = await import('../../src/lib/gemini/handle-images.mjs')
+  const { resolveGeminiModelAlias, isAntigravityRoutedModel } = await import('../../src/lib/gemini/model-catalog.mjs')
+  const {
+    GEMINI_SEED_VERSION,
+    canonicalGeminiPolicyId,
+    isDefaultSupportedGeminiModel,
+    resolveGeminiModelFormatProfile,
+    seedGeminiPolicy,
+  } = await import('../../src/lib/protocol/gemini-model-policy.mjs')
+  const { createGeminiProtocolStreamEncoder, createGeminiEventDecoder } = await import(
+    '../../src/lib/protocol/gemini-convert.mjs'
+  )
+
+  assert.equal(DEFAULT_GEMINI_IMAGE_MODEL, 'gemini-nano-banana-3')
+  assert.equal(GEMINI_SEED_VERSION, 7)
+  assert.equal(canonicalizeGeminiImageModel(''), 'gemini-nano-banana-3')
+  assert.equal(canonicalizeGeminiImageModel('nano-banana-3'), 'gemini-nano-banana-3')
+  assert.equal(canonicalizeGeminiImageModel('nano-banana-2'), 'gemini-3.1-flash-image')
+  assert.equal(resolveGeminiModelAlias('nano-banana-3'), 'gemini-nano-banana-3')
+  assert.equal(resolveGeminiModelAlias('nano-banana-2'), 'gemini-3.1-flash-image')
+  assert.equal(isGeminiDedicatedImageModel('gemini-nano-banana-3'), true)
+  assert.equal(isGeminiDedicatedImageModel('nano-banana-3'), true)
+  assert.equal(isGeminiRoutedImageModel('gemini-nano-banana-3'), true)
+  assert.equal(isAntigravityRoutedModel('nano-banana-3'), true)
+
+  assert.equal(canonicalGeminiPolicyId('nano-banana-3'), 'gemini-nano-banana-3')
+  assert.equal(canonicalGeminiPolicyId('gemini-nano-banana-3'), 'gemini-nano-banana-3')
+  assert.equal(canonicalGeminiPolicyId('nano-banana-2'), 'gemini-3.1-flash-image')
+  assert.equal(isDefaultSupportedGeminiModel('gemini-nano-banana-3'), true)
+  assert.equal(isDefaultSupportedGeminiModel('nano-banana-3'), true)
+
+  const seed = seedGeminiPolicy()
+  assert.equal(seed.models['gemini-nano-banana-3']?.display_name, 'Nano Banana 3')
+  assert.deepEqual(seed.models['gemini-nano-banana-3']?.aliases, ['nano-banana-3'])
+  assert.equal(seed.models['gemini-nano-banana-3']?.capabilities?.supports_thinking, false)
+
+  const profile = resolveGeminiModelFormatProfile('gemini-nano-banana-3', { target: 'antigravity', policy: seed })
+  assert.equal(profile.media.supports_image_output, true)
+  assert.deepEqual(profile.media.allowed_response_modalities, ['TEXT', 'IMAGE'])
+  assert.equal(profile.thinking.supported, false)
+
+  // Verify OpenAI Responses SSE encoder emits image_generation_call spec events cleanly
+  // without duplicating base64 `result` in `response.output_item.added`.
+  const enc = createGeminiProtocolStreamEncoder('openai-responses', { model: 'gemini-nano-banana-3' })
+  const imgFrame = JSON.stringify({
+    candidates: [
+      {
+        content: {
+          role: 'model',
+          parts: [{ inlineData: { mimeType: 'image/jpeg', data: 'QUJDREVGRw==' } }],
+        },
+        finishReason: 'STOP',
+      },
+    ],
+  })
+  const dec = createGeminiEventDecoder()
+  const parsedEvents = []
+  dec.decodeSseFrame(`data: ${imgFrame}\n\n`, (ev) => parsedEvents.push(ev))
+  let sseOut = ''
+  for (const ev of parsedEvents) sseOut += enc.push(ev)
+  sseOut += enc.push({ kind: 'done', finishReason: 'STOP' })
+  const events = []
+  for (const block of sseOut.split('\n\n')) {
+    const evLine = block.split('\n').find((l) => l.startsWith('event: '))
+    const dataLine = block.split('\n').find((l) => l.startsWith('data: '))
+    if (evLine && dataLine) {
+      events.push({ event: evLine.slice(7).trim(), data: JSON.parse(dataLine.slice(6)) })
+    }
+  }
+  const added = events.find((e) => e.event === 'response.output_item.added')
+  const completed = events.find((e) => e.event === 'response.image_generation_call.completed')
+  const done = events.find((e) => e.event === 'response.output_item.done')
+  assert.ok(added, 'must emit response.output_item.added')
+  assert.equal(added.data.item.type, 'image_generation_call')
+  assert.equal(added.data.item.status, 'in_progress')
+  assert.equal(added.data.item.result, undefined, 'added event must not duplicate base64 result')
+  assert.ok(completed, 'must emit response.image_generation_call.completed')
+  assert.equal(completed.data.item_id, added.data.item.id)
+  assert.ok(done, 'must emit response.output_item.done')
+  assert.equal(done.data.item.status, 'completed')
+  assert.equal(done.data.item.result, 'QUJDREVGRw==')
+
+  // Also verify OpenAI Chat Completions SSE encoder emits Markdown data URL cleanly
+  const chatEnc = createGeminiProtocolStreamEncoder('openai-chat', { model: 'gemini-nano-banana-3' })
+  let chatSse = ''
+  for (const ev of parsedEvents) chatSse += chatEnc.push(ev)
+  chatSse += chatEnc.push({ kind: 'done', finishReason: 'STOP' })
+  assert.ok(chatSse.includes('data:image/jpeg;base64,QUJDREVGRw=='), 'openai-chat SSE must carry inline data URL')
+
+  // Verify scheduler routes OpenAI image-output requests over `gemini` wire so craggemini emits lossless inlineData
+  const { shouldUseGeminiWireForImageOutput } = await import('../../src/lib/gemini/scheduler.mjs')
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-responses',
+      resolved: { upstreamModel: 'gemini-nano-banana-3', publicId: 'gemini-nano-banana-3' },
+    }),
+    true,
+  )
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-chat',
+      resolved: { upstreamModel: 'gemini-nano-banana-3', publicId: 'gemini-nano-banana-3' },
+    }),
+    true,
+  )
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-responses',
+      resolved: { upstreamModel: 'gemini-4-hydrogen', publicId: 'gemini-4-hydrogen' },
+      passthroughInput: { tools: [{ type: 'image_generation' }] },
+    }),
+    true,
+  )
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-chat',
+      resolved: { upstreamModel: 'gemini-4-hydrogen', publicId: 'gemini-4-hydrogen' },
+      passthroughInput: { messages: [{ role: 'user', content: 'hi' }] },
+    }),
+    false,
+  )
+})
+
+test('Gemini native routes pass targetModel into resolveSchedulerIdentity and isolate stickyKey across models', async () => {
+  const seenSessions = new Map()
+  const seenStickyKeys = new Map()
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    stickyRouter: {
+      extractPoolKey: () => 'gemini:kkey_model_iso:ch:same_prompt_hash',
+    },
+    scheduler: {
+      async catalog() {
+        return {
+          models: [
+            { id: 'gemini-4-carbon', object: 'model', owned_by: 'google' },
+            { id: 'gemini-4-neon', object: 'model', owned_by: 'google' },
+            { id: 'gemini-4-hydrogen', object: 'model', owned_by: 'google' },
+          ],
+        }
+      },
+      async stream(opts) {
+        seenSessions.set(opts.model, opts.inboundIdentity?.sessionId || null)
+        seenStickyKeys.set(opts.model, opts.stickyKey || null)
+        return {
+          text: 'ok',
+          parts: [{ kind: 'text', text: 'ok' }],
+          finishReason: 'stop',
+          sawFinish: true,
+          usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+          account_id: 'gemini-a',
+          model: opts.model,
+        }
+      },
+    },
+  })
+  const makeRes = () => ({ setHeader() {}, once() {} })
+  // Headerless native Gemini body omitting body.model (identical across models, as sent by Go SDK / proxies)
+  const sharedBody = {
+    contents: [{ role: 'user', parts: [{ text: "What's the weather in Paris?" }] }],
+    tools: [
+      {
+        functionDeclarations: [
+          {
+            name: 'get_weather',
+            description: 'Get the current weather for a city.',
+            parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+          },
+        ],
+      },
+    ],
+  }
+  for (const model of ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen']) {
+    const res = await handle(
+      {
+        method: 'POST',
+        url: `/v1beta/models/${model}:generateContent`,
+        headers: {},
+        body: structuredClone(sharedBody),
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key_model_iso', group_type: 'gemini' },
+        once() {},
+      },
+      makeRes(),
+    )
+    assert.equal(res.status, 200)
+  }
+  const sCarbon = seenSessions.get('gemini-4-carbon')
+  const sNeon = seenSessions.get('gemini-4-neon')
+  const sHydrogen = seenSessions.get('gemini-4-hydrogen')
+  assert.ok(sCarbon && sNeon && sHydrogen, 'every model must resolve a scheduler session_id')
+  assert.notEqual(sCarbon, sNeon, 'gemini-4-carbon and gemini-4-neon must not collide on session_id')
+  assert.notEqual(sNeon, sHydrogen, 'gemini-4-neon and gemini-4-hydrogen must not collide on session_id')
+  assert.notEqual(sCarbon, sHydrogen, 'gemini-4-carbon and gemini-4-hydrogen must not collide on session_id')
+
+  const kCarbon = seenStickyKeys.get('gemini-4-carbon')
+  const kNeon = seenStickyKeys.get('gemini-4-neon')
+  const kHydrogen = seenStickyKeys.get('gemini-4-hydrogen')
+  assert.ok(kCarbon && kNeon && kHydrogen, 'every model must resolve a stickyKey')
+  assert.notEqual(kCarbon, kNeon, 'gemini-4-carbon and gemini-4-neon must not collide on stickyKey')
+  assert.notEqual(kNeon, kHydrogen, 'gemini-4-neon and gemini-4-hydrogen must not collide on stickyKey')
+  assert.notEqual(kCarbon, kHydrogen, 'gemini-4-carbon and gemini-4-hydrogen must not collide on stickyKey')
+})

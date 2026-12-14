@@ -39,7 +39,7 @@ export {
 
 const SETTINGS_KEY = 'gemini_model_policy'
 
-export const GEMINI_SEED_VERSION = 6
+export const GEMINI_SEED_VERSION = 7
 export const DEFAULT_GEMINI_EFFORT = 'medium'
 export const GEMINI_EFFORT_VALUES = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 const GEMINI_EFFORT_SET = new Set(GEMINI_EFFORT_VALUES)
@@ -249,6 +249,7 @@ const AG_DEFAULT_SUPPORTED_CLAUDE_RE =
 const AG_DEFAULT_SUPPORTED_GPT_OSS_RE = /^ag-gpt-oss-120b-medium$/i
 const THIRD_PARTY_SERIES_RE =
   /^(?:(?:anti-)?claude-[a-z0-9][a-z0-9._-]{0,95}|(?:ag-)?(?:gpt-|chatgpt-|codex-|o[1-9](?:-|$))[a-z0-9._-]{0,95})$/i
+const GEMINI_NANO_BANANA_3_IDS = new Set(['gemini-nano-banana-3', 'nano-banana-3'])
 const GEMINI_NANO_BANANA_2_IDS = new Set(['gemini-3.1-flash-image', 'nano-banana-2'])
 const GEMINI_VARIANT_SUFFIX_RE = /-(?:thinking|minimal|low|medium|high|xhigh|extra-high|max|ultra|latest)$/i
 const GEMINI_PREVIEW_SUFFIX_RE = /-preview(?:-\d{2}-\d{2})?$/i
@@ -357,6 +358,7 @@ export function canonicalGeminiPolicyId(rawId) {
   const bare = bareModelId(rawId)
   if (!bare || isBlockedUpstreamId(bare)) return ''
   if (isGoogleGeminiBase(bare)) return abstractGeminiModelId(bare, 'google').baseId
+  if (GEMINI_NANO_BANANA_3_IDS.has(bare.toLowerCase())) return 'gemini-nano-banana-3'
   if (GEMINI_NANO_BANANA_2_IDS.has(bare.toLowerCase())) return 'gemini-3.1-flash-image'
   if (isGeminiSeriesId(bare)) return bare
   if (isAntigravityThirdPartyId(bare)) {
@@ -372,7 +374,7 @@ export function canonicalGeminiPolicyId(rawId) {
 export function isDefaultSupportedGeminiModel(modelId) {
   const bare = bareModelId(modelId).toLowerCase()
   if (!bare || isBlockedUpstreamId(bare)) return false
-  if (GEMINI_NANO_BANANA_2_IDS.has(bare)) return true
+  if (GEMINI_NANO_BANANA_3_IDS.has(bare) || GEMINI_NANO_BANANA_2_IDS.has(bare)) return true
   return (
     GEMINI_DEFAULT_SUPPORTED_4_RE.test(bare) ||
     GEMINI_DEFAULT_SUPPORTED_3_FLASH_RE.test(bare) ||
@@ -411,7 +413,7 @@ function supportsGeminiModelThinking(modelId) {
     .toLowerCase()
   if (!lower) return false
   if (GEMINI_NON_CHAT_RE.test(lower)) return false
-  if (/-image(?:$|-)/i.test(lower)) return false
+  if (/-image(?:$|-)/i.test(lower) || lower.includes('nano-banana')) return false
   if (/gemini-1[.-]/.test(lower)) return false
   if (/gemini-2\.0(?![0-9])/.test(lower) && !lower.includes('thinking')) return false
   return true
@@ -621,6 +623,21 @@ export function seedGeminiPolicy() {
         display_name: 'Gemini 3.1 Pro',
         sort: 26,
         capabilities: { supported_efforts: ['low', 'medium', 'high'] },
+      },
+    ],
+    [
+      'gemini-nano-banana-3',
+      {
+        display_name: 'Nano Banana 3',
+        sort: 29,
+        aliases: ['nano-banana-3'],
+        capabilities: {
+          supports_thinking: false,
+          supports_effort: false,
+          thinking_mode: 'none',
+          supported_efforts: [],
+        },
+        params: { default_effort: 'off' },
       },
     ],
     [
@@ -932,7 +949,7 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
             if (!row.aliases?.length && seedRow.aliases?.length) {
               row.aliases = [...seedRow.aliases]
             }
-            if (id === 'gemini-3.1-flash-image') {
+            if (id === 'gemini-3.1-flash-image' || id === 'gemini-nano-banana-3') {
               row.display_name = row.display_name || seedRow.display_name
               normalized[id] = entry(id, {
                 ...row,
@@ -946,6 +963,9 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
           }
         }
         if (storedSeedVersion < 5) migratePreferredDefaults(normalized)
+        if (storedSeedVersion < 7 && !Object.hasOwn(normalized, 'gemini-nano-banana-3') && seed.models['gemini-nano-banana-3']) {
+          normalized['gemini-nano-banana-3'] = entry('gemini-nano-banana-3', seed.models['gemini-nano-banana-3'])
+        }
         policy = {
           ...seed,
           ...stored,
@@ -971,6 +991,9 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
           }
         }
         if (storedSeedVersion < 5) migratePreferredDefaults(normalized)
+        if (storedSeedVersion < 7 && !Object.hasOwn(normalized, 'gemini-nano-banana-3') && seed.models['gemini-nano-banana-3']) {
+          normalized['gemini-nano-banana-3'] = entry('gemini-nano-banana-3', seed.models['gemini-nano-banana-3'])
+        }
         policy = {
           ...seed,
           ...stored,
@@ -1340,11 +1363,18 @@ export function buildGeminiPublicModelEntry(
   const lowerRaw = raw.toLowerCase()
   const isGoogle =
     isGoogleGeminiBase(raw) ||
-    (!lowerRaw.startsWith('ag-') && (isGeminiSeriesId(raw) || GEMINI_NANO_BANANA_2_IDS.has(lowerRaw)))
+    (!lowerRaw.startsWith('ag-') &&
+      (isGeminiSeriesId(raw) || GEMINI_NANO_BANANA_3_IDS.has(lowerRaw) || GEMINI_NANO_BANANA_2_IDS.has(lowerRaw)))
 
   if (isGoogle) {
     const abs = isGoogleGeminiBase(raw) ? abstractGeminiModelId(raw, 'google') : null
-    const id = abs ? abs.baseId : lowerRaw === 'nano-banana-2' ? 'gemini-3.1-flash-image' : raw
+    const id = abs
+      ? abs.baseId
+      : GEMINI_NANO_BANANA_3_IDS.has(lowerRaw)
+        ? 'gemini-nano-banana-3'
+        : lowerRaw === 'nano-banana-2'
+          ? 'gemini-3.1-flash-image'
+          : raw
     const row = findPolicyRow(id, activePolicy) || seedGeminiPolicy().models[id] || null
     const supportsThinking = row
       ? row.capabilities?.supports_thinking !== false && row.capabilities?.thinking_mode !== 'none'
@@ -1828,7 +1858,7 @@ export function resolveGeminiModelFormatProfile(
   if (resolved.provider === 'google') {
     const seed = seedGeminiPolicy().models
     const row = findPolicyRow(baseId, activePolicy) || seed[baseId] || seed[lowerBase] || null
-    const isImageOutputModel = /-image(?:$|-)/i.test(lowerBase) || GEMINI_NANO_BANANA_2_IDS.has(lowerBase)
+    const isImageOutputModel = /-image(?:$|-)/i.test(lowerBase) || GEMINI_NANO_BANANA_3_IDS.has(lowerBase) || GEMINI_NANO_BANANA_2_IDS.has(lowerBase)
     const isNonChat = GEMINI_NON_CHAT_RE.test(lowerBase)
     const gen = geminiMajorGeneration(lowerBase)
     const supportsThinking = row

@@ -2143,6 +2143,9 @@ pub fn request_matches_static_node(
     {
         return false;
     }
+    if native_node_matches_request(node, req).is_err() {
+        return false;
+    }
     if api_endpoint_matches_request(node, req).is_err() {
         return false;
     }

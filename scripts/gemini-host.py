@@ -529,7 +529,7 @@ DEFAULT_RUNTIME_POLICY = {
 
 # `agy models` lists text/agent models only; image-output models such as
 # gemini-3.1-flash-image are known from the upstream model catalog.
-_IMAGE_OUTPUT_MODEL_RE = re.compile(r"^gemini-[a-z0-9._-]*-image(?:-[a-z0-9._-]+)?\Z", re.I)
+_IMAGE_OUTPUT_MODEL_RE = re.compile(r"^(?:gemini-[a-z0-9._-]*-image(?:-[a-z0-9._-]+)?|gemini-nano-banana-[a-z0-9._-]+)\Z", re.I)
 
 
 def _is_image_output_model(model):

@@ -2385,8 +2385,58 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
             }
             FlatStreamEvent::ThinkingStart { .. }
             | FlatStreamEvent::TextCitation { .. }
-            | FlatStreamEvent::SearchResult { .. }
-            | FlatStreamEvent::MediaOutput { .. } => {}
+            | FlatStreamEvent::SearchResult { .. } => {}
+            FlatStreamEvent::MediaOutput { media, .. } => {
+                if let MediaSource::Base64 { data } = media.source {
+                    let trimmed = data.trim();
+                    if !trimmed.is_empty() {
+                        self.ensure_preamble(out);
+                        self.close_active_item(out);
+
+                        let output_index = self.next_output_index;
+                        self.next_output_index += 1;
+                        let item_id = synth_prefixed_id("ig_", &self.model, output_index as u64);
+
+                        let mut added = Map::new();
+                        added.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        added.insert(
+                            "item".to_owned(),
+                            json!({
+                                "id": item_id,
+                                "type": "image_generation_call",
+                                "status": "in_progress",
+                            }),
+                        );
+                        self.emit_event(out, "response.output_item.added", added);
+
+                        let mut ig_done = Map::new();
+                        ig_done.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        ig_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                        self.emit_event(out, "response.image_generation_call.completed", ig_done);
+
+                        let done_item_val = json!({
+                            "id": item_id,
+                            "type": "image_generation_call",
+                            "status": "completed",
+                            "result": trimmed,
+                        });
+                        let mut done_item = Map::new();
+                        done_item.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        done_item.insert("item".to_owned(), done_item_val.clone());
+                        self.emit_event(out, "response.output_item.done", done_item);
+                        self.completed_output.push((output_index, done_item_val));
+                    }
+                }
+            }
             FlatStreamEvent::ThinkingSignature { index, signature } => {
                 if signature.proto != VendorProto::Gemini
                     || signature.raw_signature.is_empty()
@@ -3144,8 +3194,31 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                         "status": "completed",
                     }));
                 }
-                FlatBlock::Media(_) | FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {
+                FlatBlock::Media(media) => {
+                    if let MediaSource::Base64 { data } = &media.source {
+                        let trimmed = data.trim();
+                        if !trimmed.is_empty() {
+                            flush_text(
+                                &mut text_open,
+                                &mut pending_text,
+                                &mut output_items,
+                                &response.model,
+                            );
+                            let ig_id = synth_prefixed_id(
+                                "ig_",
+                                &response.model,
+                                output_items.len() as u64,
+                            );
+                            output_items.push(json!({
+                                "id": ig_id,
+                                "type": "image_generation_call",
+                                "status": "completed",
+                                "result": trimmed,
+                            }));
+                        }
+                    }
                 }
+                FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {}
             }
         }
         flush_text(
@@ -4259,6 +4332,102 @@ mod tests {
         let body2: Value = serde_json::from_slice(&rendered2.body).unwrap();
         assert_eq!(body2["output"][0]["type"], "reasoning");
         assert_eq!(body2["output"][0]["encrypted_content"], text_sig);
+    }
+
+    #[test]
+    fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation_call() {
+        let img_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/";
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_img_1".to_owned(),
+                model: "gemini-nano-banana-3".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::MediaOutput {
+                index: 0,
+                media: FlatMedia {
+                    kind: MediaKind::Image,
+                    media_type: CompactString::const_new("image/jpeg"),
+                    source: MediaSource::Base64 {
+                        data: img_b64.to_owned(),
+                    },
+                    detail: None,
+                    filename: None,
+                    context: None,
+                    citations: None,
+                },
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc = OpenAiResponsesStreamEncoder::new_sse();
+        let mut sse_buf = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+
+        let sse = std::str::from_utf8(&sse_buf).unwrap();
+        let frames: Vec<(String, Value)> = sse
+            .split("\n\n")
+            .filter(|blk| !blk.trim().is_empty())
+            .map(|blk| {
+                let mut ev_name = String::new();
+                let mut data_val = Value::Null;
+                for line in blk.lines() {
+                    if let Some(rest) = line.strip_prefix("event:") {
+                        ev_name = rest.trim().to_owned();
+                    } else if let Some(rest) = line.strip_prefix("data:") {
+                        data_val = serde_json::from_str(rest.trim()).unwrap();
+                    }
+                }
+                (ev_name, data_val)
+            })
+            .collect();
+
+        let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.image_generation_call.completed",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        // `output_item.added` must have `status: "in_progress"` and NO redundant base64 `result`.
+        assert_eq!(frames[2].1["item"]["type"], "image_generation_call");
+        assert_eq!(frames[2].1["item"]["status"], "in_progress");
+        assert!(frames[2].1["item"].get("result").is_none());
+        // `image_generation_call.completed` references the same item_id & output_index.
+        assert_eq!(frames[3].1["item_id"], frames[2].1["item"]["id"]);
+        assert_eq!(frames[3].1["output_index"], 0);
+        // `output_item.done` carries `status: "completed"` and the image base64 `result`.
+        assert_eq!(frames[4].1["item"]["type"], "image_generation_call");
+        assert_eq!(frames[4].1["item"]["status"], "completed");
+        assert_eq!(frames[4].1["item"]["result"], img_b64);
+        // `response.completed` includes the `image_generation_call` item.
+        assert_eq!(
+            frames[5].1["response"]["output"][0]["type"],
+            "image_generation_call"
+        );
+        assert_eq!(frames[5].1["response"]["output"][0]["result"], img_b64);
+
+        // Non-streaming renderer produces the exact same `image_generation_call` output item.
+        let rendered = OpenAiResponsesResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["output"][0]["type"], "image_generation_call");
+        assert_eq!(body["output"][0]["status"], "completed");
+        assert_eq!(body["output"][0]["result"], img_b64);
     }
 
     #[test]

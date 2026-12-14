@@ -42,6 +42,28 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn markdown_image_for_media(media: &FlatMedia) -> Option<String> {
+    match &media.source {
+        MediaSource::Base64 { data } => {
+            let trimmed = data.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mime = media.media_type.trim();
+            let effective_mime = if mime.is_empty() { "image/png" } else { mime };
+            Some(format!("![image](data:{effective_mime};base64,{trimmed})"))
+        }
+        MediaSource::Url { url } => {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(format!("![image]({trimmed})"))
+        }
+        _ => None,
+    }
+}
+
 fn extract_google_thought_signature(obj: &Map<String, Value>) -> Option<VendorSignature> {
     let raw = obj
         .get("extra_content")
@@ -1845,8 +1867,12 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
             FlatStreamEvent::ThinkingStart { .. }
             | FlatStreamEvent::SealedThinking { .. }
             | FlatStreamEvent::TextCitation { .. }
-            | FlatStreamEvent::SearchResult { .. }
-            | FlatStreamEvent::MediaOutput { .. } => {}
+            | FlatStreamEvent::SearchResult { .. } => {}
+            FlatStreamEvent::MediaOutput { media, .. } => {
+                if let Some(md) = markdown_image_for_media(&media) {
+                    self.emit_delta_chunk(out, json!({ "content": format!("{md}\n") }), None);
+                }
+            }
             FlatStreamEvent::ThinkingSignature { signature, .. } => {
                 if let Some(sig) = gemini_passthrough_sig(Some(&signature)) {
                     self.pending_gemini_thought_signature = Some(sig);
@@ -2240,8 +2266,16 @@ impl ClientResponseRenderer for OpenAiChatResponseRenderer {
                     }
                     tool_calls.push(tc_obj);
                 }
-                FlatBlock::Media(_) | FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {
+                FlatBlock::Media(media) => {
+                    if let Some(md) = markdown_image_for_media(media) {
+                        if !text_buf.is_empty() && !text_buf.ends_with('\n') {
+                            text_buf.push('\n');
+                        }
+                        text_buf.push_str(&md);
+                        text_buf.push('\n');
+                    }
                 }
+                FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {}
             }
         }
 
@@ -2893,5 +2927,61 @@ mod tests {
             _ => None,
         });
         assert_eq!(found_sig, Some(tool_sig));
+    }
+
+    #[test]
+    fn openai_chat_stream_and_nonstream_encode_media_output_as_markdown_data_uri() {
+        let img_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/";
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "chatcmpl_img_1".to_owned(),
+                model: "gemini-nano-banana-3".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::MediaOutput {
+                index: 0,
+                media: FlatMedia {
+                    kind: MediaKind::Image,
+                    media_type: CompactString::const_new("image/jpeg"),
+                    source: MediaSource::Base64 {
+                        data: img_b64.to_owned(),
+                    },
+                    detail: None,
+                    filename: None,
+                    context: None,
+                    citations: None,
+                },
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc = OpenAiChatStreamEncoder::new();
+        let mut sse_buf = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+
+        let sse = std::str::from_utf8(&sse_buf).unwrap();
+        let expected_md = format!("![image](data:image/jpeg;base64,{img_b64})\n");
+        assert!(
+            sse.contains("data:image/jpeg;base64,"),
+            "Chat SSE must emit data URI image markdown chunk, got: {sse}"
+        );
+        assert!(
+            sse.ends_with("data: [DONE]\n\n"),
+            "Chat SSE must terminate with [DONE], got: {sse}"
+        );
+
+        let rendered = OpenAiChatResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], expected_md);
     }
 }

@@ -38,15 +38,17 @@
       "display": "updates"
     },
     "tools": {
-      "flat_1to1": true,
-      "forbid_mcp_ext_prefix": true,
+      "mcp_ext_bridge": true,
       "zero_tool_array": true,
       "cases": [
-        { "raw": "get_weather", "wire": "get_weather" },
-        { "raw": "bash", "wire": "bash" },
+        { "raw": "get_weather", "wire": "mcp__ext__get_weather" },
+        { "raw": "session_search", "wire": "mcp__ext__session_search" },
+        { "raw": "memory", "wire": "mcp__ext__memory" },
+        { "raw": "bash", "wire": "mcp__ext__bash" },
         { "raw": "mcp__git__status", "wire": "mcp__git__status" },
-        { "raw": "mcp__bad", "wire": "mcp_bad" },
-        { "raw": "a.b", "wire": "a_b" }
+        { "raw": "mcp__hermes__session_search", "wire": "mcp__ext__session_search" },
+        { "raw": "mcp__bad", "wire": "mcp__ext__mcp_bad" },
+        { "raw": "a.b", "wire": "mcp__ext__a_b" }
       ]
     }
   },
