@@ -293,6 +293,7 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
         session_idle_ttl_seconds: 900,
       },
       gemini: {
+        attach_native_side_requests: true,
         pool: { accounts_per_daemon: 2 },
       },
       oauth: {

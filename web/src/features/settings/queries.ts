@@ -7,6 +7,7 @@ import type {
   NotifyStatus,
 } from '@/types/panel-routing'
 import { api } from '@/lib/api'
+import type { RoutingSaveResult } from './routing-draft'
 
 export type ChangelogEntry = {
   version: string
@@ -64,6 +65,13 @@ export function routingQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'routing'] as const,
     queryFn: () => api<Record<string, unknown>>('/api/panel/routing'),
+  })
+}
+
+export function updatePanelRouting(body: Record<string, unknown>) {
+  return api<RoutingSaveResult>('/api/panel/routing', {
+    method: 'PUT',
+    body: JSON.stringify(body),
   })
 }
 

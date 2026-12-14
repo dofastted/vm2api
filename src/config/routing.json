@@ -131,6 +131,7 @@
   },
   "gemini": {
     "enabled": true,
+    "attach_native_side_requests": true,
     "intercept_side_requests": true,
     "side_request_block_list": ["/v1internal:writeTrajectoryAcls"],
     "protocols": {

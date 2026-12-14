@@ -523,6 +523,7 @@ DEFAULT_RUNTIME_POLICY = {
     "require_shm": True,
     "shm_request_mb": 16,
     "shm_response_mb": 16,
+    "attach_native_side_requests": True,
     "intercept_side_requests": True,
     "side_request_block_list": list(DEFAULT_SIDE_REQUEST_BLOCK_LIST),
 }
@@ -754,8 +755,9 @@ def normalize_runtime_policy(raw=None, base=None):
         64,
         merged["shm_response_mb"],
     )
-    if isinstance(raw.get("intercept_side_requests"), bool):
-        merged["intercept_side_requests"] = raw["intercept_side_requests"]
+    for key in ("attach_native_side_requests", "intercept_side_requests"):
+        if isinstance(raw.get(key), bool):
+            merged[key] = raw[key]
     if "side_request_block_list" in raw:
         merged["side_request_block_list"] = _normalize_side_request_block_list(
             raw.get("side_request_block_list"), merged["side_request_block_list"]
@@ -820,8 +822,15 @@ KERNEL_BASE_CONFIG_FIELDS = frozenset(
     }
 )
 
+CAPABILITY_POLICY_KEYS = {
+    "attach_native_side_requests": "native_side_requests_v1",
+    "intercept_side_requests": "side_request_intercept_v1",
+    "side_request_block_list": "side_request_intercept_v1",
+}
+
 KERNEL_CAPABILITY_CONFIG_FIELDS = {
     "acp_process_per_session_v1": frozenset({"max_live_acp_sessions_per_account"}),
+    "native_side_requests_v1": frozenset({"attach_native_side_requests"}),
     "side_request_intercept_v1": frozenset(
         {"intercept_side_requests", "side_request_block_list"}
     ),
@@ -843,6 +852,7 @@ KERNEL_CAPABILITY_POLICY_PATCH_FIELDS = {
     "acp_process_per_session_v1": frozenset(
         {"max_live_acp_sessions_per_account", "session_idle_ttl_secs"}
     ),
+    "native_side_requests_v1": frozenset({"attach_native_side_requests"}),
     "side_request_intercept_v1": frozenset(
         {"intercept_side_requests", "side_request_block_list"}
     ),
@@ -1970,11 +1980,9 @@ def runtime_policy_to_kernel_patch(policy, *, capabilities=None, version=None):
             "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
         )
         patch["session_idle_ttl_secs"] = pol["session_idle_ttl_secs"]
-    if "side_request_intercept_v1" in caps:
-        patch["intercept_side_requests"] = bool(pol.get("intercept_side_requests", True))
-        patch["side_request_block_list"] = list(
-            pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
-        )
+    for key, required in CAPABILITY_POLICY_KEYS.items():
+        if required in caps:
+            patch[key] = pol[key]
     return strip_unsupported_policy_patch(patch, version=version, capabilities=caps)
 
 
@@ -4863,10 +4871,7 @@ class NativeAgy(Agy):
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
-            "intercept_side_requests": bool(pol.get("intercept_side_requests", True)),
-            "side_request_block_list": list(
-                pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
-            ),
+            **{key: pol[key] for key in CAPABILITY_POLICY_KEYS},
             "max_live_acp_sessions_per_account": pol.get(
                 "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
             ),
@@ -5818,10 +5823,7 @@ class CragDaemonShard:
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
-            "intercept_side_requests": bool(pol.get("intercept_side_requests", True)),
-            "side_request_block_list": list(
-                pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
-            ),
+            **{key: pol[key] for key in CAPABILITY_POLICY_KEYS},
             "max_live_acp_sessions_per_account": pol.get(
                 "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
             ),
@@ -6280,7 +6282,9 @@ class CragDaemonShard:
             "shm_enabled": bool(self.policy.get("require_shm", True)),
             "shm_ring_stats": pool.get("shm_ring_stats") or None,
             "pg_accel": _sanitize_pg_accel_telemetry(pool.get("pg_accel")),
-            "policy": pool.get("policy") or runtime_policy_to_kernel_patch(self.policy),
+            "policy": pool.get("policy") or runtime_policy_to_kernel_patch(
+                self.policy, capabilities=_worker_effective_capabilities(self)
+            ),
             "accounts": pool.get("accounts") if isinstance(pool.get("accounts"), list) else [],
             "fault_isolated": bool(fault_meta and fault_meta.get("isolated")),
             "restart_count": int(fault_meta.get("restarts", 0)) if fault_meta else 0,
@@ -7312,7 +7316,10 @@ class Host:
                     "shm_ring_stats": shm_stats,
                     "pg_accel": _sanitize_pg_accel_telemetry(pool.get("pg_accel")),
                     "policy": pool.get("policy")
-                    or runtime_policy_to_kernel_patch(self.runtime_policy),
+                    or runtime_policy_to_kernel_patch(
+                        self.runtime_policy,
+                        capabilities=_worker_effective_capabilities(session, host=self),
+                    ),
                     "accounts": pool.get("accounts")
                     if isinstance(pool.get("accounts"), list)
                     else [],

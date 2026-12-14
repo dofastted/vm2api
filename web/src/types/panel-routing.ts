@@ -842,6 +842,7 @@ export type GeminiRoutingConfig = {
   enabled?: boolean
   official_passthrough?: boolean
   default_google_search?: boolean
+  attach_native_side_requests: boolean
   intercept_side_requests?: boolean
   side_request_block_list?: string[]
   protocols?: Record<string, boolean>
