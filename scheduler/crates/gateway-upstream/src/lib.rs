@@ -6680,17 +6680,18 @@ mod tests {
         };
         assert_eq!(resp.status, StatusCode::BAD_REQUEST);
         assert!(
-            log_sink.usage.lock().unwrap().is_empty(),
-            "non-persisted terminal error must not enqueue DB usage_logs row"
+            log_sink.recent.lock().unwrap().is_empty(),
+            "terminal error must go through enqueue_usage (which bridges live:recent once) without a duplicate record_live_recent"
         );
-        let recent = log_sink.recent.lock().unwrap();
+        let usage = log_sink.usage.lock().unwrap();
         assert_eq!(
-            recent.len(),
+            usage.len(),
             1,
-            "non-retryable unified error must emit exactly one record_live_recent even without observability"
+            "non-retryable unified terminal error must enqueue one UsageLogRow even without observability"
         );
-        let (row, ts_ms) = &recent[0];
-        assert!(*ts_ms > 0);
+        let row = &usage[0];
+        let ts_ms = engine.now_ms();
+        assert!(ts_ms > 0);
         assert_eq!(row.request_id, "req_unified_400_live");
         assert_eq!(row.user_id.as_deref(), Some("user_err400"));
         assert_eq!(row.status, Some(400));
@@ -6698,7 +6699,7 @@ mod tests {
         assert_eq!(row.ip_address.as_deref(), Some("203.0.113.42"));
         assert_eq!(row.inbound_device_id.as_deref(), Some("dev-u400"));
 
-        let projected = gateway_store::format_live_recent_from_usage_log(row, *ts_ms);
+        let projected = gateway_store::format_live_recent_from_usage_log(row, ts_ms);
         let parsed: serde_json::Value = serde_json::from_str(&projected.payload_json).unwrap();
         assert_eq!(parsed["owner_user_id"], "user_err400");
         assert_eq!(parsed["ip_address"], "203.0.113.42");

@@ -1485,6 +1485,18 @@ mod pre_first_frame_failure_exits {
                 attempts[0].error_code.as_deref(),
                 Some("organization_disabled")
             );
+            let usage = log_sink.usage.lock().unwrap();
+            assert_eq!(
+                usage.len(),
+                1,
+                "terminal pre-commit 400 must enqueue a UsageLogRow (stream={stream})"
+            );
+            assert_eq!(usage[0].status, Some(400));
+            assert_eq!(usage[0].vm_id.as_deref(), Some("vm-10"));
+            assert_eq!(
+                usage[0].error_code.as_deref(),
+                Some("organization_disabled")
+            );
         }
 
         // 2. Counterexample: normal unpinned request still fails over from vm-10 (400) to vm-35 (200).
@@ -2231,6 +2243,18 @@ mod pre_first_frame_failure_exits {
             "slot switch slept past pre-commit deadline: {elapsed:?}"
         );
         assert_eq!(engine.health().active_leases, 0);
+        let usage = log_sink.usage.lock().unwrap();
+        assert_eq!(
+            usage.len(),
+            1,
+            "terminal pre-commit 502 must enqueue a UsageLogRow instead of dropping from usage_logs"
+        );
+        assert_eq!(usage[0].request_id, "req_switch_deadline_abort");
+        assert_eq!(usage[0].status, Some(502));
+        assert!(matches!(
+            usage[0].vm_id.as_deref(),
+            Some("vm-sw-1" | "vm-sw-2")
+        ));
 
         srv.abort();
     }
