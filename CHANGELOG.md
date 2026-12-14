@@ -1,14 +1,18 @@
 # Changelog
 
-## 2.0.202 — 2026-12-14 · 恢复并统一非官方 Anthropic 工具的三段式 `mcp__ext__*` 桥接（对齐 CC 2.1.337 真实抓包，修复第三方工具触发 400 计费分类拦截，#4220）
+## 2.0.202 — 2026-12-14 · 恢复 Anthropic & Gemini 非官方工具三段式 `mcp__ext__*` 桥接（#4220、#4223），修复 Gemini `stickyKey` 绕过模型感知 `inboundIdentity` 导致跨模型工具批次 400 冲突（#4226）
 
-本版按 `dev → main` 正式发版，打包 `v2.0.201` 之后合入 `origin/dev`（`b0b298cd4`）的修复 PR `#4220`。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本；直接升级控制面镜像至 `v2.0.202` 即可默认生效（`routing.compatibility.tool_name_rewrite` 默认 `true`，无需手动改配置，且兼容上游客户端自行桥接或未桥接工具名两种接入方式）。
+本版按 `dev → main` 正式发版，打包 `v2.0.201` 之后合入 `origin/dev`（`1ec4b421e`）的 3 个修复 PR（`#4220`、`#4223`、`#4226`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本；直接升级控制面镜像至 `v2.0.202` 即可默认生效（`routing.compatibility.tool_name_rewrite` 默认 `true`，同时彻底消除原生 Gemini 路由跨模型同 prompt 下的 `stickyKey` / `outboundConversationId` 碰撞）。
 
 - **非官方 Anthropic 工具三段式 `mcp__ext__*` 桥接与双端对齐**（#4220）：
-  - **对齐 CC 2.1.337 真实抓包口径**：在 `scheduler/crates/gateway-proto/src/body_prep.rs` 恢复 `sanitize_mcp_ext_tool_name` 与 `wire_tool_name_with_spec`，除官方 Claude Code 内置工具（`official_builtin_names` 69 项）、Anthropic 原生 server tool（如 `web_search_20250305` / `memory_20250818`）及合规三段式 `mcp__<server>__<tool>` 外，其余所有非官方工具统一桥接为 `mcp__ext__<sanitized_name>`（`<= 64` 字符，不截断/改动 `input_schema`，冲突时追加 `_2` 去重，并在流式与非流式响应中无损还原为调用方原名）；对畸形两段式 `mcp__<tool>`（转 `mcp__ext__mcp_<tool>`）及含第三方 harness 特征的 MCP server 前缀（`openclaw` / `clawdbot` / `moltbot` / `hermes` / `hermes-agent` / `hermes_agent` / `t3-code` / `t3_code` / `deepseek-harness` / `deepseek_harness`）同样归一化为 `mcp__ext__<tool>`。
-  - **收口直通绕过与配置接入**：`scheduler/crates/gateway-sanitize/src/anthropic.rs` 将 `AnthropicSanitizerConfig::from_routing_json` 接入 `routing.compatibility.tool_name_rewrite`（默认 `true`），移除 `apply_mcp_tool_name_rewrite` 中 `ctx.official_passthrough` 与 `wire_tool_name_with_spec` 中 `verified_official_direct` 对非官方工具的直通绕过，避免 Hermes Agent 经 LiteLLM 发送的裸 `session_search`、`memory` 等自定义工具直发上游触发 Anthropic HTTP 400（`"Third-party apps now draw from your extra usage, not your plan limits."`），同时上游 `x-claude-code-sandy-plover` 自动标记 `"mcp":true`。
-  - **Node 侧与基线同步**：同步更新 `src/lib/protocol/anthropic-policy.mjs` 的 `wireToolName` 与 `scripts/protocol-baseline/golden/cc-2.1.337-crag-6.0.17-baseline.json`（8 组 golden 向量），对齐 Rust 三段式 `mcp__ext__*` 规则，并补齐 `gateway-sanitize` 与 `gateway-upstream` UDS mock CRAG 端到端回归测试（覆盖 Anthropic Messages 流式 SSE 与 OpenAI Chat 非流式跨协议往返还原）。
-- **验证与未验证项**：PR `#4220`（head `226dca35d`，CI run `49269243968`：`changes`、`backend`、`rust`、`ci` 全绿；含 WSL Rust workspace `cargo fmt --check` + `clippy -D warnings` + `cargo test --workspace --locked` 1,140/1,140 通过、Node `test:ci` 6/6、`test:contracts` 3/3、8 组 golden 与 69 项官方工具 Node/Rust 对齐验证，以及手破恢复 1:1 直通后 2 个新增回归测试复现 FAIL、还原后 PASS）已合入 `origin/dev`（`b0b298cd4`）；`deploy/payload.json` 与 `v2.0.201` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与发布资产由 `release.yml` 流水线构建并校验。
+  - **对齐 CC 2.1.337 真实抓包口径**：在 `scheduler/crates/gateway-proto/src/body_prep.rs` 恢复 `sanitize_mcp_ext_tool_name` 与 `wire_tool_name_with_spec`，除官方 Claude Code 内置工具（`official_builtin_names` 69 项）、Anthropic 原生 server tool 及合规三段式 `mcp__<server>__<tool>` 外，其余所有非官方工具统一桥接为 `mcp__ext__<sanitized_name>` 并在响应中无损还原为调用方原名。
+  - **收口直通绕过与配置接入**：`scheduler/crates/gateway-sanitize/src/anthropic.rs` 接入 `routing.compatibility.tool_name_rewrite`（默认 `true`），移除直通绕过，同步更新 Node `anthropic-policy.mjs` 与 8 组 golden 向量。
+- **Gemini 通道非 MCP 与第三方 Harness 工具三段式 `mcp__ext__*` 桥接**（#4223）：
+  - 在 `scheduler/crates/gateway-sanitize/src/gemini_waf.rs`、`gateway-proto/src/body_prep.rs`、`wire/gemini.rs` 与 `gateway-upstream/src/unified.rs` 为 `GeminiCrag` 与 `GoogleAiPlan` 双通道补齐非 MCP / 第三方 Harness 工具的出站 `mcp__ext__*` 桥接与流式/非流式回包无损还原。
+- **Gemini `stickyKey` 跨模型会话隔离修复**（#4226）：
+  - 修复 `src/lib/gemini/routes.mjs` 在无显式会话头时绕过已含 `canonicalModel`/`systemFp`/`toolsFp` 的 SSOT `inboundIdentity.sessionId`，改用不含模型的 `:ch:` 内容指纹生成 `stickyKey`，导致 `scheduler.mjs:getConversationMemory` 在不同模型发送相同首轮 prompt 时复用前一个模型的 `outboundConversationId` 并覆盖同账号上另一模型的 parked `tool_use`（引发 `400 a tool batch requires exactly one result for each tool_use id`）。
+  - 仅保留非 `:ch:` 显式会话键作为显式 `stickyKey`，其余优先采用 `sid:<inboundIdentity.sessionId>`，并在 `test/unit/gemini-host.test.mjs` 补充跨模型 `stickyKey` 隔离回归测试。
+- **验证与未验证项**：PR `#4220`（head `226dca35d`）、PR `#4223`（`0c7656d95`）与 PR `#4226`（head `173b0fc53`，`changes`/`backend`/`ci` 全绿 + 手破复现通过）均已合入 `origin/dev`（`1ec4b421e`）；`deploy/payload.json` 与 `v2.0.201` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与发布资产由 `release.yml` 流水线构建并校验。
 
 ## 2.0.201 — 2026-12-14 · 修复原生 Gemini 路由跨模型共享 `scheduler_session_id` 导致工具批次 400 冲突（#4212）
 
