@@ -7224,7 +7224,11 @@ export function createGeminiProtocolStreamEncoder(
           status: 'completed',
           result: event.data,
         }
-        out += sse('response.output_item.added', { output_index: index, item: { ...item, status: 'in_progress' } })
+        out += sse('response.output_item.added', {
+          output_index: index,
+          item: { id: item.id, type: 'image_generation_call', status: 'in_progress' },
+        })
+        out += sse('response.image_generation_call.completed', { output_index: index, item_id: item.id })
         out += sse('response.output_item.done', { output_index: index, item })
         return out
       }
