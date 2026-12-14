@@ -30,6 +30,15 @@ members = [
     "crates/vm2-slot",
     "crates/vm2-slotjobs",
     "crates/vm2-cluster",
+    "crates/vm2-catalog",
+    "crates/vm2-panel",
+    "crates/vm2-gemini-admin",
+    "crates/vm2-kernelops",
+    "crates/vm2-hostports",
+    "crates/vm2-jobports",
+    "crates/vm2-monitors",
+    "crates/vm2-notify",
+    "crates/vm2-proxyprobe",
 ]
 
 [workspace.package]
@@ -68,6 +77,15 @@ vm2-crag = { path = "crates/vm2-crag" }
 vm2-slot = { path = "crates/vm2-slot" }
 vm2-slotjobs = { path = "crates/vm2-slotjobs" }
 vm2-cluster = { path = "crates/vm2-cluster" }
+vm2-catalog = { path = "crates/vm2-catalog" }
+vm2-panel = { path = "crates/vm2-panel" }
+vm2-gemini-admin = { path = "crates/vm2-gemini-admin" }
+vm2-kernelops = { path = "crates/vm2-kernelops" }
+vm2-hostports = { path = "crates/vm2-hostports" }
+vm2-jobports = { path = "crates/vm2-jobports" }
+vm2-monitors = { path = "crates/vm2-monitors" }
+vm2-notify = { path = "crates/vm2-notify" }
+vm2-proxyprobe = { path = "crates/vm2-proxyprobe" }
 
 # Existing shared dependencies
 arc-swap = "1.7"
@@ -141,6 +159,8 @@ sha1 = "0.10"
 # `ring` backend only (no aws-lc-rs / C toolchain); RSA kept for nodes that only offer ssh-rsa. Needs rustc >= 1.87
 # (ctutils 0.4.9), satisfied by the workspace 1.98 MSRV.
 russh = { version = "=0.63.1", default-features = false, features = ["ring", "rsa"] }
+# vm2-panel: Node panel-users.mjs scrypt password hashes.
+scrypt = { version = "0.11", default-features = false }
 
 # Rust 1.86 -> 1.98: clippy lints that are new (or newly triggered) under 1.98 on code that was
 # clean under 1.86. Allowed workspace-wide so the toolchain bump does not rewrite ~2000 lines in

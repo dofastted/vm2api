@@ -89,7 +89,7 @@ impl NodeSlotRuntime {
         })
     }
 
-    fn node_of(vm: &JsObject) -> Option<String> {
+    pub fn node_of(vm: &JsObject) -> Option<String> {
         crate::remote_slot::vm_node_id(vm)
     }
 

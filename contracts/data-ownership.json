@@ -55,7 +55,8 @@
   },
   "auth_cache_invalidation_outbox": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "backup_records": {
@@ -172,7 +173,8 @@
   },
   "refusal_evidence_logs": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "refusal_guards": {
@@ -219,7 +221,8 @@
   },
   "scheduler_outbox": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "scheduler_pool_members": {
@@ -266,37 +269,44 @@
   },
   "usage_dashboard_aggregation_watermark": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_daily": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_daily_users": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_hourly": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_hourly_accounts": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_hourly_models": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_hourly_users": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_logs": {

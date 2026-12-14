@@ -1,0 +1,751 @@
+//! Schedule-state and bookkeeping routes of a slot: they only rewrite record fields, on the slot's
+//! serial queue, through vm2-slot's schedule helpers (`schedule_state`), plus scheduler / account
+//! notifications through [`SlotSchedRuntime`].
+//!
+//! * `POST /vms/:id/schedulable` (panel-routes.mjs:7356) — `setScheduleOff`
+//! * `POST /vms/schedule/hold` / `resume` (:7332 / :7347) — maintenance hold on every schedulable slot
+//! * `POST /vms/:id/auto-stop/cancel` (:9858) — `buildAutoStopCancelled`
+//! * `PATCH /vms/:id/owner` (:6302) — `persistVmOwner`
+//! * `POST /vms/:id/activate` / `deactivate` (:7450 / :7465) — legacy active pointer
+//! * `POST /vms/:id/cooldown/clear` (:7425, panel-api.mjs:392) and `circuit/reset` (:7438, :507)
+//! * `GET /vms/fleet-status` (:5477) — vm2-slot `fleet::fleet_status`
+
+use super::js::{or, string_or_empty, trim, truthy};
+use super::lifecycle::no_lifecycle;
+use super::list::{service, unavailable};
+use super::summary::{normalize_owner, summarize_auto_stop, summarize_vm};
+use crate::acl::PanelRole;
+use crate::auth::AuthContext;
+use crate::body::read_json_body_or_empty;
+use crate::handlers::RequestMeta;
+use crate::response::json;
+use crate::state::PanelState;
+use async_trait::async_trait;
+use axum::Extension;
+use axum::body::Body;
+use axum::extract::State;
+use axum::response::Response;
+use http::StatusCode;
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_slot::json_bridge::to_serde;
+use vm2_slot::lifecycle::SlotLifecycle;
+use vm2_slot::schedule_state::{
+    apply_clear_hold, apply_hold, apply_schedule_off, migrate_schedule_record,
+};
+use vm2_slot::vm_file::Patch;
+
+/// Scheduler / account side effects of the schedule routes (vm2d glue).
+#[async_trait]
+pub trait SlotSchedRuntime: Send + Sync {
+    /// `schedulerRuntime.unrestNode(formatNodeKey('claude_vm', id))`.
+    async fn unrest_node(&self, vm_id: &str);
+    /// `schedulerRuntime.unrestNode(formatNodeKey(nodeType, id), { clearBan })`.
+    async fn unrest_node_with_options(&self, vm_id: &str, clear_ban: bool) {
+        let _ = clear_ban;
+        self.unrest_node(vm_id).await;
+    }
+    /// `poolScheduler.notifyCapacity(key)`.
+    fn notify_capacity(&self, key: &str);
+    /// `waitForSlotDrain(poolScheduler, ids)` → `(drained, inflight)`.
+    async fn wait_drained(&self, ids: &[String]) -> (bool, f64);
+    /// `clearVmCooldown`'s runtime part: clear account cooldowns / usage 429 flags / stale header
+    /// blocks for these keys, release sticky sessions → `(runtime_cleared, usage_flag_cleared, headers_refreshed)`.
+    async fn clear_account_cooldowns(&self, vm: &Value, keys: &[String]) -> (u32, u32, u32);
+    /// `panelUsers.getById(id)` exists.
+    fn user_exists(&self, id: &str) -> bool;
+    /// `afoBackendModeStore.getConfig().allow_external_owner_ids`.
+    fn allow_external_owner_ids(&self) -> bool;
+    /// `supplierTagStore.get('vm', id)`.
+    fn supplier_tag(&self, vm_id: &str) -> Option<Value>;
+    /// `accountQuota.ensure(...)` + `reloadActiveVm` after the active pointer moved.
+    fn active_changed(&self, vm_id: Option<&str>);
+    /// `lifecycleTracker.recordEvent` / `onCredentialStateChange` (camelCase Node payloads).
+    fn lifecycle_event(&self, kind: &str, event: Value);
+}
+
+fn seg4(p: &str) -> String {
+    p.split('/').nth(4).unwrap_or("").to_owned()
+}
+
+fn obj_value(o: &JsObject) -> Value {
+    to_serde(&JsValue::Object(o.clone()))
+}
+
+fn actor_of(auth: &AuthContext) -> String {
+    let i = auth.identity();
+    i.user
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| i.role.as_str().to_owned())
+}
+
+fn vm_not_found_make() -> Response {
+    json(
+        StatusCode::NOT_FOUND,
+        &json!({ "ok": false, "error": { "type": "not_found_error", "code": "vm_not_found", "message": "vm not found" } }),
+    )
+}
+
+fn ctx(
+    state: &PanelState,
+) -> Result<(Arc<super::list::SlotsService>, Arc<SlotLifecycle>), Response> {
+    let svc = service(state).ok_or_else(unavailable)?;
+    let lc = svc.lifecycle.clone().ok_or_else(no_lifecycle)?;
+    Ok((svc, lc))
+}
+
+fn now_ms(lc: &SlotLifecycle) -> i64 {
+    lc.deps.clock.now_ms()
+}
+
+static RECOVERABLE_DEAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)oauth_revoked|oauth_invalid_grant|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|credential_refresh_failed").expect("re")
+});
+
+static CREDENTIAL_FAILURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)oauth_revoked|oauth_invalid_grant|invalid_grant|refresh_token_missing|token has been revoked|token_revoked|invalidated oauth token").expect("re")
+});
+
+/// `POST /api/panel/vms/:id/schedulable`.
+pub async fn schedulable(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    body: Body,
+) -> Response {
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = seg4(&meta.path);
+    let body = read_json_body_or_empty(body, 8192).await;
+    let actor = actor_of(&auth);
+    let lc2 = lc.clone();
+    let id2 = id.clone();
+    let rt = svc.sched_runtime.clone();
+    let out = lc
+        .exec
+        .run(&id, move || async move {
+            let Some(current) = lc2.deps.store.read(&id2).ok().flatten() else {
+                return vm_not_found_make();
+            };
+            let Some(Value::Bool(on)) = body.get("schedulable").cloned() else {
+                return json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": { "message": "schedulable required" } }));
+            };
+            let cur = obj_value(&current);
+            let blob = format!(
+                "{} {}",
+                string_or_empty(super::js::path(Some(&cur), &["claude", "refresh_error"])),
+                string_or_empty(cur.get("schedule_disabled_reason"))
+            );
+            if on && CREDENTIAL_FAILURE.is_match(&blob) {
+                return json(
+                    StatusCode::CONFLICT,
+                    &json!({ "ok": false, "error": { "code": "credential_unavailable", "message": "凭证已失效或吊销，请重新导入凭证后再开启调度" } }),
+                );
+            }
+            let reason = if on {
+                None
+            } else {
+                Some(or(&[body.get("reason")]).filter(|v| truthy(Some(v))).map(|v| string_or_empty(Some(v))).unwrap_or_else(|| "disabled".into()))
+            };
+            let now = now_ms(&lc2);
+            let mut cancelled: Option<JsObject> = None;
+            let saved = lc2.deps.store.patch(&id2, |vm| {
+                migrate_schedule_record(vm);
+                let pending = vm2_slot::lifecycle::pending_auto_stop(vm);
+                apply_schedule_off(vm, !on, reason.as_deref(), now, true);
+                if on && pending.is_some() && vm2_slot::lifecycle::pending_auto_stop(vm).is_none() {
+                    cancelled = pending;
+                }
+                Patch::Mutated
+            });
+            let Some(saved) = saved.ok().flatten() else {
+                return vm_not_found_make();
+            };
+            let summary = summarize_vm(&obj_value(&saved), now as f64);
+            if let (Some(p), Some(r)) = (&cancelled, rt.as_ref()) {
+                r.lifecycle_event("record_event", auto_close_event(&saved, &id2, p, "schedule_reopened", &actor));
+            }
+            let clear_ban = body.get("clear_ban").and_then(Value::as_bool).unwrap_or(false);
+            if on && summary.get("schedulable") != Some(&Value::Bool(false)) {
+                if let Some(r) = rt.as_ref() {
+                    r.unrest_node_with_options(&id2, clear_ban).await;
+                }
+            }
+            let healthy = summary.get("schedulable") != Some(&Value::Bool(false));
+            if let Some(r) = rt.as_ref() {
+                r.lifecycle_event(
+                    "credential_state_change",
+                    json!({ "slotId": id2, "provider": "anthropic", "isHealthy": healthy, "state": if healthy { "ok" } else { "disabled" }, "actor": actor }),
+                );
+            }
+            json(
+                StatusCode::OK,
+                &json!({ "ok": true, "data": {
+                    "id": id2,
+                    "schedulable": summary.get("schedulable") != Some(&Value::Bool(false)),
+                    "schedule_manual": summary.get("schedule_manual") == Some(&Value::Bool(true)),
+                    "schedule_disabled_reason": super::js::or_null(&[summary.get("schedule_disabled_reason")]),
+                    "status": super::js::or_null(&[summary.get("status")]),
+                }}),
+            )
+        })
+        .await;
+    out.unwrap_or_else(|e| busy(&e.to_string()))
+}
+
+fn busy(msg: &str) -> Response {
+    json(
+        StatusCode::CONFLICT,
+        &json!({ "ok": false, "error": { "code": "migration_busy", "message": msg } }),
+    )
+}
+
+fn auto_close_event(
+    vm: &JsObject,
+    id: &str,
+    pending: &JsObject,
+    reason: &str,
+    actor: &str,
+) -> Value {
+    let p = obj_value(pending);
+    json!({
+        "slotId": id,
+        "provider": "anthropic",
+        "slotCode": vm.get("slot_code").filter(|v| v.truthy()).map(to_serde).unwrap_or(Value::Null),
+        "email": to_serde(&vm2_slot::lifecycle::vm_email(vm)),
+        "ownerUserId": to_serde(&vm2_slot::lifecycle::normalize_owner_id(vm.get("owner_user_id"))),
+        "eventType": "auto_close_cancelled",
+        "reason": reason,
+        "detail": p.get("reason"),
+        "actor": actor,
+        "meta": { "death_reason": p.get("reason"), "detected_at": p.get("detected_at"), "previous_due_at": p.get("due_at") },
+        "idempotencyKey": format!("auto_close_cancelled:{id}:{}:{reason}", string_or_empty(p.get("detected_at"))),
+    })
+}
+
+const KERNEL_UPDATE_HOLD: &str = "kernel_update";
+
+fn hold_reason(body: &Value) -> String {
+    let raw = or(&[body.get("reason")])
+        .filter(|v| truthy(Some(v)))
+        .map(|v| string_or_empty(Some(v)))
+        .unwrap_or_else(|| KERNEL_UPDATE_HOLD.into());
+    String::from_utf16_lossy(&raw.encode_utf16().take(64).collect::<Vec<u16>>())
+}
+
+fn is_maintenance_hold(vm: &JsObject, tag: &str) -> bool {
+    let hold = vm.get("schedule_hold");
+    if hold.and_then(|h| h.get("reason")).and_then(JsValue::as_str) == Some("maintenance") {
+        return hold
+            .and_then(|h| h.get("detail"))
+            .and_then(|d| d.get("tag"))
+            .and_then(JsValue::as_str)
+            == Some(tag);
+    }
+    vm.get("schedulable") == Some(&JsValue::Bool(false))
+        && vm.get("schedule_disabled_reason").and_then(JsValue::as_str) == Some(tag)
+}
+
+async fn hold_one(lc: &Arc<SlotLifecycle>, id: &str, tag: &str) -> bool {
+    let (lc2, id2, tag2) = (lc.clone(), id.to_owned(), tag.to_owned());
+    lc.exec
+        .run(id, move || async move {
+            let now = now_ms(&lc2);
+            lc2.deps
+                .store
+                .patch(&id2, |vm| {
+                    migrate_schedule_record(vm);
+                    let mut d = JsObject::new();
+                    d.set("tag", tag2.clone());
+                    let _ = apply_hold(vm, "maintenance", Some(JsValue::Object(d)), now);
+                    Patch::Mutated
+                })
+                .ok()
+                .flatten()
+                .is_some()
+        })
+        .await
+        .unwrap_or(false)
+}
+
+async fn resume_one(lc: &Arc<SlotLifecycle>, id: &str, tag: &str) -> bool {
+    let (lc2, id2, tag2) = (lc.clone(), id.to_owned(), tag.to_owned());
+    lc.exec
+        .run(id, move || async move {
+            let Some(vm) = lc2.deps.store.read(&id2).ok().flatten() else {
+                return false;
+            };
+            if !is_maintenance_hold(&vm, &tag2) {
+                return false;
+            }
+            let now = now_ms(&lc2);
+            let saved = lc2.deps.store.patch(&id2, |vm| {
+                migrate_schedule_record(vm);
+                if vm
+                    .get("schedule_hold")
+                    .and_then(|h| h.get("reason"))
+                    .and_then(JsValue::as_str)
+                    != Some("maintenance")
+                {
+                    return Patch::Skip;
+                }
+                apply_clear_hold(vm, "maintenance", Some(&JsValue::from(tag2.clone())), now);
+                Patch::Mutated
+            });
+            saved
+                .ok()
+                .flatten()
+                .is_some_and(|v| v.get("schedulable") != Some(&JsValue::Bool(false)))
+        })
+        .await
+        .unwrap_or(false)
+}
+
+/// `POST /api/panel/vms/schedule/hold`.
+pub async fn schedule_hold(State(state): State<PanelState>, body: Body) -> Response {
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let body = read_json_body_or_empty(body, 8192).await;
+    let tag = hold_reason(&body);
+    let mut held = Vec::new();
+    for (id, vm) in vm2_slot::vm_file::scan_vm_records(&lc.deps.store.vms_dir()).0 {
+        if vm.get("schedulable") == Some(&JsValue::Bool(false)) {
+            continue;
+        }
+        if hold_one(&lc, &id, &tag).await {
+            held.push(id);
+        }
+    }
+    let (drained, inflight) = match svc.sched_runtime.as_ref() {
+        Some(r) => r.wait_drained(&held).await,
+        None => (true, 0.0),
+    };
+    if !drained {
+        let mut restored = 0;
+        for id in &held {
+            if resume_one(&lc, id, &tag).await {
+                restored += 1;
+            }
+        }
+        return json(
+            StatusCode::CONFLICT,
+            &json!({ "ok": false, "error": { "code": "slots_busy", "message": "在途请求未结束，已恢复调度" }, "data": { "paused": held.len(), "restored": restored, "inflight": inflight, "drained": false } }),
+        );
+    }
+    json(
+        StatusCode::OK,
+        &json!({ "ok": true, "data": { "paused": held.len(), "inflight": 0, "drained": true } }),
+    )
+}
+
+/// `POST /api/panel/vms/schedule/resume`.
+pub async fn schedule_resume(State(state): State<PanelState>, body: Body) -> Response {
+    let (_svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let body = read_json_body_or_empty(body, 8192).await;
+    let tag = hold_reason(&body);
+    let mut restored = 0;
+    for (id, vm) in vm2_slot::vm_file::scan_vm_records(&lc.deps.store.vms_dir()).0 {
+        if !is_maintenance_hold(&vm, &tag) {
+            continue;
+        }
+        if resume_one(&lc, &id, &tag).await {
+            restored += 1;
+        }
+    }
+    json(
+        StatusCode::OK,
+        &json!({ "ok": true, "data": { "restored": restored } }),
+    )
+}
+
+/// `POST /api/panel/vms/:id/auto-stop/cancel`.
+pub async fn auto_stop_cancel(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = seg4(&meta.path);
+    let actor = actor_of(&auth);
+    let (lc2, id2) = (lc.clone(), id.clone());
+    let rt = svc.sched_runtime.clone();
+    let out = lc
+        .exec
+        .run(&id, move || async move {
+            let Some(cur) = lc2.deps.store.read(&id2).ok().flatten() else {
+                return json(StatusCode::NOT_FOUND, &json!({ "ok": false, "error": { "code": "vm_not_found", "message": "vm not found" } }));
+            };
+            let now = now_ms(&lc2);
+            let Some(pending) = vm2_slot::lifecycle::pending_auto_stop(&cur) else {
+                return json(
+                    StatusCode::OK,
+                    &json!({ "ok": true, "data": { "cancelled": false, "auto_stop": summarize_auto_stop(cur.get("auto_stop").map(to_serde).as_ref(), now as f64) } }),
+                );
+            };
+            // buildAutoStopCancelled: `{ ...sanitizeAutoStop(existing), state: 'cancelled', cancelled_at,
+            // cancelled_by, cancel_reason }` (dead-slot-reaper.mjs:380).
+            let cur_v = obj_value(&cur);
+            let mut rec = match super::summary::sanitize_auto_stop(cur_v.get("auto_stop")) {
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            let at = vm2_slot::util::iso_from_ms(now);
+            let by = {
+                let t = trim(&actor);
+                if t.is_empty() { "operator".to_owned() } else { String::from_utf16_lossy(&t.encode_utf16().take(64).collect::<Vec<u16>>()) }
+            };
+            rec.insert("state".into(), json!("cancelled"));
+            rec.insert("cancelled_at".into(), json!(at));
+            rec.insert("cancelled_by".into(), json!(by));
+            rec.insert("cancel_reason".into(), json!("operator_cancel"));
+            let rec = Value::Object(rec);
+            let mut next = cur.clone();
+            next.set("auto_stop", vm2_slot::json_bridge::from_serde(&rec));
+            next.set("updated_at", at.clone());
+            if lc2.deps.store.write(&id2, &next).is_err() {
+                return json(StatusCode::NOT_FOUND, &json!({ "ok": false, "error": { "code": "vm_not_found", "message": "vm not found" } }));
+            }
+            if let Some(r) = rt.as_ref() {
+                let p = obj_value(&pending);
+                r.lifecycle_event(
+                    "record_event",
+                    json!({
+                        "slotId": id2, "provider": "anthropic",
+                        "slotCode": cur.get("slot_code").filter(|v| v.truthy()).map(to_serde).unwrap_or(Value::Null),
+                        "email": to_serde(&vm2_slot::lifecycle::vm_email(&cur)),
+                        "ownerUserId": to_serde(&vm2_slot::lifecycle::normalize_owner_id(cur.get("owner_user_id"))),
+                        "eventType": "auto_close_cancelled", "reason": "operator_cancel", "detail": p.get("reason"), "actor": by,
+                        "meta": { "death_reason": p.get("reason"), "detected_at": p.get("detected_at"), "previous_due_at": p.get("due_at") },
+                        "idempotencyKey": format!("auto_close_cancelled:{id2}:{}:{at}", string_or_empty(p.get("detected_at"))),
+                        "createdAt": at,
+                    }),
+                );
+            }
+            json(
+                StatusCode::OK,
+                &json!({ "ok": true, "data": { "cancelled": true, "auto_stop": summarize_auto_stop(Some(&rec), now as f64) } }),
+            )
+        })
+        .await;
+    out.unwrap_or_else(|e| busy(&e.to_string()))
+}
+
+/// `PATCH /api/panel/vms/:id/owner`.
+pub async fn owner(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    body: Body,
+) -> Response {
+    if auth.identity().role != PanelRole::Admin {
+        return json(
+            StatusCode::FORBIDDEN,
+            &json!({ "ok": false, "error": { "code": "forbidden", "message": crate::acl::MSG_FORBIDDEN_DEFAULT } }),
+        );
+    }
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = seg4(&meta.path);
+    let body = read_json_body_or_empty(body, 8192).await;
+    let (lc2, id2) = (lc.clone(), id.clone());
+    let rt = svc.sched_runtime.clone();
+    let out = lc
+        .exec
+        .run(&id, move || async move {
+            let Some(cur) = lc2.deps.store.read(&id2).ok().flatten() else {
+                return json(StatusCode::NOT_FOUND, &json!({ "ok": false, "error": { "message": "vm not found" } }));
+            };
+            let raw = if body.get("user_id").is_some() { body.get("user_id") } else { body.get("owner_user_id") };
+            let next = match raw {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.is_empty() => None,
+                other => normalize_owner(other),
+            };
+            if let (Some(o), Some(r)) = (&next, rt.as_ref()) {
+                if !r.allow_external_owner_ids() && !r.user_exists(o) {
+                    return json(StatusCode::NOT_FOUND, &json!({ "ok": false, "error": { "message": "user not found" } }));
+                }
+            }
+            let prev = cur.get("origin").filter(|v| v.truthy()).map(JsValue::to_js_string).unwrap_or_else(|| "platform".into());
+            if next.is_none() && prev == "user_created" {
+                return json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": { "code": "cannot_unassign_user_created", "message": "自建 VM 不能收回进平台池，请删除" } }),
+                );
+            }
+            let origin = match &next {
+                None => "platform".to_owned(),
+                Some(_) if prev == "user_created" => prev.clone(),
+                Some(_) => "admin_assigned".to_owned(),
+            };
+            let n2 = next.clone();
+            let saved = lc2.deps.store.patch(&id2, move |vm| {
+                vm.set("owner_user_id", n2.map(JsValue::from).unwrap_or(JsValue::Null));
+                vm.set("origin", origin);
+                Patch::Mutated
+            });
+            let Some(saved) = saved.ok().flatten() else {
+                return json(StatusCode::NOT_FOUND, &json!({ "ok": false, "error": { "message": "vm not found" } }));
+            };
+            let summary = summarize_vm(&obj_value(&saved), now_ms(&lc2) as f64);
+            let tag = rt.as_ref().and_then(|r| r.supplier_tag(&id2));
+            json(StatusCode::OK, &json!({ "ok": true, "data": { "vm": with_supplier(summary, tag.as_ref()) } }))
+        })
+        .await;
+    out.unwrap_or_else(|e| busy(&e.to_string()))
+}
+
+fn with_supplier(v: Value, tag: Option<&Value>) -> Value {
+    let norm = super::view::sanitize_stored_tag(tag);
+    let mut m = match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    m.insert("supplier".into(), norm.clone().unwrap_or(Value::Null));
+    m.insert(
+        "supplier_id".into(),
+        norm.as_ref()
+            .and_then(|n| n.get("supplier_id").cloned())
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "supplier_name".into(),
+        norm.as_ref()
+            .and_then(|n| n.get("supplier_name").cloned())
+            .unwrap_or(Value::Null),
+    );
+    Value::Object(m)
+}
+
+fn active_path(lc: &SlotLifecycle) -> String {
+    format!("{}/active.json", lc.deps.store.vms_dir())
+}
+
+fn active_id(lc: &SlotLifecycle) -> Option<String> {
+    let text = std::fs::read_to_string(active_path(lc)).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("active_vm")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// `POST /api/panel/vms/:id/activate`.
+pub async fn activate(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = seg4(&meta.path);
+    if !lc.deps.store.exists(&id) {
+        return vm_not_found_make();
+    }
+    let at = vm2_slot::util::iso_from_ms(now_ms(&lc));
+    let text = vm2_slot::jscompat_local::json::stringify_pretty(
+        &vm2_slot::json_bridge::from_serde(&json!({ "active_vm": id, "updated_at": at })),
+    );
+    if vm2_slot::vm_file::write_atomic_text(&active_path(&lc), &text, None).is_err() {
+        return crate::response::internal_error();
+    }
+    if let Some(r) = svc.sched_runtime.as_ref() {
+        r.active_changed(Some(&id));
+    }
+    json(
+        StatusCode::OK,
+        &json!({ "ok": true, "data": { "ok": true, "active_vm": id, "runtime": "docker-container", "kernel": "mixed-os-docker" } }),
+    )
+}
+
+/// `POST /api/panel/vms/:id/deactivate`.
+pub async fn deactivate(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = seg4(&meta.path);
+    if !lc.deps.store.exists(&id) {
+        return vm_not_found_make();
+    }
+    if active_id(&lc).as_deref() == Some(id.as_str()) {
+        let _ = std::fs::remove_file(active_path(&lc));
+        if let Some(r) = svc.sched_runtime.as_ref() {
+            r.active_changed(None);
+        }
+    }
+    json(
+        StatusCode::OK,
+        &json!({ "ok": true, "data": { "ok": true, "active_vm": active_id(&lc) } }),
+    )
+}
+
+/// `POST /api/panel/vms/:id/cooldown/clear` (`clearVmCooldown`, panel-api.mjs:392).
+pub async fn cooldown_clear(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = seg4(&meta.path);
+    let body = read_json_body_or_empty(body, 8192).await;
+    let clear_ban = body
+        .get("clear_ban")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (lc2, id2) = (lc.clone(), id.clone());
+    let rt = svc.sched_runtime.clone();
+    let data = svc.data.clone();
+    let out = lc
+        .exec
+        .run(&id, move || async move {
+            let Some(vm) = lc2.deps.store.read(&id2).ok().flatten() else {
+                return json(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "ok": false, "error": { "type": "not_found_error", "code": "vm_not_found", "message": format!("VM '{id2}' not found") } }),
+                );
+            };
+            let v = obj_value(&vm);
+            let inputs = data.inputs(std::slice::from_ref(&v), false).await;
+            let accounts = inputs.account_snapshot.as_ref().and_then(|s| s.get("accounts")).and_then(Value::as_array).cloned().unwrap_or_default();
+            let acc = super::view::find_account(&accounts, &v).cloned();
+            let mut keys: Vec<String> = Vec::new();
+            for k in [v.get("account_uuid"), super::js::path(Some(&v), &["claude", "account_uuid"]), acc.as_ref().and_then(|a| a.get("account_id")), v.get("id")] {
+                if truthy(k) {
+                    let s = super::js::string(k);
+                    if !keys.contains(&s) {
+                        keys.push(s);
+                    }
+                }
+            }
+            let (rc, uf, hr) = match rt.as_ref() {
+                Some(r) => r.clear_account_cooldowns(&v, &keys).await,
+                None => (0, 0, 0),
+            };
+            // clearRecoverableVmCooldown(vmPath) (oauth-credentials.mjs:1568): a recoverable park
+            // (anything but a dead grant) is dropped and the record rewritten.
+            let (_, park_reason) = super::summary::read_vm_temp_park(&v, now_ms(&lc2) as f64);
+            let reason = string_or_empty(Some(&park_reason));
+            let dead = RECOVERABLE_DEAD.is_match(&reason);
+            let refreshed = if dead {
+                vm
+            } else {
+                lc2.deps
+                    .store
+                    .patch(&id2, |r| {
+                        if let Some(JsValue::Object(c)) = r.get_mut("claude") {
+                            c.remove("temp_unschedulable_until");
+                            c.remove("temp_unschedulable_reason");
+                        }
+                        r.remove("temp_unschedulable_until");
+                        r.remove("temp_unschedulable_reason");
+                        Patch::Mutated
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap_or(vm)
+            };
+            if let Some(r) = rt.as_ref() {
+                r.unrest_node_with_options(&id2, clear_ban).await;
+                let key = acc
+                    .as_ref()
+                    .and_then(|a| a.get("account_id"))
+                    .filter(|x| truthy(Some(x)))
+                    .map(|x| super::js::string(Some(x)))
+                    .unwrap_or_else(|| id2.clone());
+                r.notify_capacity(&key);
+            }
+            let rv = obj_value(&refreshed);
+            json(
+                StatusCode::OK,
+                &json!({ "ok": true, "data": {
+                    "id": id2, "cleared": true, "refreshed": true, "cooldown_until": null, "cooldown_reason": null,
+                    "temp_unschedulable_until": super::js::or_null(&[rv.get("temp_unschedulable_until"), super::js::path(Some(&rv), &["claude", "temp_unschedulable_until"])]),
+                    "temp_unschedulable_reason": super::js::or_null(&[rv.get("temp_unschedulable_reason"), super::js::path(Some(&rv), &["claude", "temp_unschedulable_reason"])]),
+                    "runtime_cleared": rc, "usage_flag_cleared": uf, "headers_refreshed": hr,
+                }}),
+            )
+        })
+        .await;
+    out.unwrap_or_else(|e| busy(&e.to_string()))
+}
+
+/// `POST /api/panel/vms/:id/circuit/reset` (`resetVmCircuit`, panel-api.mjs:507).
+pub async fn circuit_reset(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let raw = seg4(&meta.path);
+    let id = crate::jscompat_local::decode_uri_component(&raw).unwrap_or(raw);
+    let Some(vm) = lc.deps.store.read(&id).ok().flatten() else {
+        return json(
+            StatusCode::NOT_FOUND,
+            &json!({ "ok": false, "error": { "type": "not_found_error", "code": "vm_not_found", "message": format!("VM '{id}' not found") } }),
+        );
+    };
+    let v = obj_value(&vm);
+    let inputs = svc.data.inputs(std::slice::from_ref(&v), false).await;
+    let account_id = inputs
+        .slot_account_uuids
+        .get(&id)
+        .cloned()
+        .or_else(|| {
+            super::js::path(Some(&v), &["claude", "account_uuid"])
+                .filter(|x| truthy(Some(x)))
+                .map(|x| super::js::string(Some(x)))
+        })
+        .unwrap_or_else(|| id.clone());
+    let unrested = match svc.sched_runtime.as_ref() {
+        Some(r) => {
+            r.unrest_node(&id).await;
+            r.notify_capacity(&account_id);
+            true
+        }
+        None => false,
+    };
+    json(
+        StatusCode::OK,
+        &json!({ "ok": true, "data": { "id": id, "unrested": unrested, "circuit": {
+            "account_id": account_id, "state": "closed", "failures": 0, "threshold": 0, "open_until": null, "open_ms": 0, "source": "rust_scheduler",
+        }}}),
+    )
+}
+
+/// `GET /api/panel/vms/fleet-status`.
+pub async fn fleet_status(State(state): State<PanelState>) -> Response {
+    let (_svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let items: Vec<Value> = vm2_slot::fleet::fleet_status(&lc)
+        .iter()
+        .map(obj_value)
+        .collect();
+    json(
+        StatusCode::OK,
+        &json!({ "ok": true, "data": { "items": items } }),
+    )
+}

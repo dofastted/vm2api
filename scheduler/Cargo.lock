@@ -250,7 +250,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "144e573728da132683b9488acd528274c790e07fc06ff81ee29f9d8f8b1041e0"
 dependencies = [
  "blowfish",
- "pbkdf2",
+ "pbkdf2 0.13.0",
  "sha2 0.11.0",
 ]
 
@@ -1130,6 +1130,7 @@ dependencies = [
  "bytes",
  "compact_str",
  "dashmap",
+ "deadpool-postgres",
  "flate2",
  "futures-util",
  "gateway-ir",
@@ -1155,10 +1156,30 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
+ "vm2-catalog",
+ "vm2-cluster",
  "vm2-core",
+ "vm2-crag",
+ "vm2-gemini-admin",
+ "vm2-hostports",
+ "vm2-jobports",
+ "vm2-jobs",
+ "vm2-jscompat",
+ "vm2-kernelops",
+ "vm2-monitors",
+ "vm2-notify",
+ "vm2-oauth",
+ "vm2-panel",
+ "vm2-proxyprobe",
+ "vm2-review",
+ "vm2-risk",
  "vm2-sched-helpers",
  "vm2-schedcfg",
+ "vm2-slot",
+ "vm2-slotjobs",
+ "vm2-store",
  "zstd",
 ]
 
@@ -2239,6 +2260,16 @@ dependencies = [
 
 [[package]]
 name = "pbkdf2"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
+dependencies = [
+ "digest 0.10.7",
+ "hmac 0.12.1",
+]
+
+[[package]]
+name = "pbkdf2"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
@@ -2317,9 +2348,9 @@ dependencies = [
  "aes-gcm 0.11.1",
  "cbc",
  "der 0.8.3",
- "pbkdf2",
+ "pbkdf2 0.13.0",
  "rand_core 0.10.1",
- "scrypt",
+ "scrypt 0.12.0",
  "sha2 0.11.0",
  "spki 0.8.1",
 ]
@@ -2882,7 +2913,7 @@ dependencies = [
  "p384",
  "p521",
  "pageant",
- "pbkdf2",
+ "pbkdf2 0.13.0",
  "pkcs1",
  "pkcs5",
  "pkcs8 0.11.0",
@@ -2893,8 +2924,8 @@ dependencies = [
  "rsa",
  "russh-cryptovec",
  "russh-util",
- "salsa20",
- "scrypt",
+ "salsa20 0.11.0",
+ "scrypt 0.12.0",
  "sec1",
  "sha1 0.11.0",
  "sha2 0.11.0",
@@ -3017,6 +3048,15 @@ checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
 
 [[package]]
 name = "salsa20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97a22f5af31f73a954c10289c93e8a50cc23d971e80ee446f1f6f7137a088213"
+dependencies = [
+ "cipher 0.4.4",
+]
+
+[[package]]
+name = "salsa20"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
@@ -3102,13 +3142,24 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scrypt"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0516a385866c09368f0b5bcd1caff3366aace790fcd46e2bb032697bb172fd1f"
+dependencies = [
+ "pbkdf2 0.12.2",
+ "salsa20 0.10.2",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "scrypt"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d87af57419b594aa23fa95f09f0e06d80d84ba01c26148c43844cad6ff4485f0"
 dependencies = [
  "cfg-if",
- "pbkdf2",
- "salsa20",
+ "pbkdf2 0.13.0",
+ "salsa20 0.11.0",
  "sha2 0.11.0",
 ]
 
@@ -3914,6 +3965,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vm2-catalog"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "parking_lot",
+ "serde_json",
+ "tracing",
+ "vm2-core",
+ "vm2-jscompat",
+ "vm2-sched-helpers",
+]
+
+[[package]]
 name = "vm2-cluster"
 version = "0.1.0"
 dependencies = [
@@ -4009,6 +4073,77 @@ dependencies = [
 ]
 
 [[package]]
+name = "vm2-gemini-admin"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "ed25519-dalek 2.2.0",
+ "futures-util",
+ "getrandom 0.2.17",
+ "hex",
+ "httparse",
+ "libc",
+ "parking_lot",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "url",
+ "vm2-catalog",
+ "vm2-core",
+ "vm2-crag",
+ "vm2-jobs",
+ "vm2-jscompat",
+ "vm2-panel",
+ "vm2-slot",
+]
+
+[[package]]
+name = "vm2-hostports"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "hex",
+ "libc",
+ "parking_lot",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "url",
+ "vm2-cluster",
+ "vm2-core",
+ "vm2-crag",
+ "vm2-gemini-admin",
+ "vm2-kernelops",
+ "vm2-oauth",
+ "vm2-panel",
+ "vm2-slot",
+ "vm2-store",
+]
+
+[[package]]
+name = "vm2-jobports"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "vm2-cluster",
+ "vm2-hostports",
+ "vm2-kernelops",
+ "vm2-slot",
+ "vm2-slotjobs",
+]
+
+[[package]]
 name = "vm2-jobs"
 version = "0.1.0"
 dependencies = [
@@ -4032,6 +4167,67 @@ dependencies = [
 ]
 
 [[package]]
+name = "vm2-kernelops"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "parking_lot",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "url",
+ "vm2-cluster",
+ "vm2-crag",
+ "vm2-oauth",
+ "vm2-panel",
+ "vm2-slot",
+]
+
+[[package]]
+name = "vm2-monitors"
+version = "0.1.0"
+dependencies = [
+ "gateway-proto",
+ "http",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "vm2-core",
+ "vm2-oauth",
+ "vm2-panel",
+ "vm2-sched-helpers",
+ "vm2-slot",
+ "vm2-slotjobs",
+]
+
+[[package]]
+name = "vm2-notify"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "regex",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "vm2-core",
+ "vm2-monitors",
+ "vm2-panel",
+ "vm2-store",
+]
+
+[[package]]
 name = "vm2-oauth"
 version = "0.1.0"
 dependencies = [
@@ -4050,6 +4246,80 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "vm2-panel"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "brotli",
+ "bytes",
+ "deadpool-postgres",
+ "flate2",
+ "futures-util",
+ "gateway-ir",
+ "gateway-sanitize",
+ "getrandom 0.2.17",
+ "hex",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "indexmap",
+ "libc",
+ "parking_lot",
+ "percent-encoding",
+ "regex",
+ "scrypt 0.11.0",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tokio-postgres",
+ "tower",
+ "tracing",
+ "url",
+ "vm2-cluster",
+ "vm2-core",
+ "vm2-crag",
+ "vm2-jobs",
+ "vm2-jscompat",
+ "vm2-oauth",
+ "vm2-review",
+ "vm2-risk",
+ "vm2-sched-helpers",
+ "vm2-slot",
+ "vm2-store",
+]
+
+[[package]]
+name = "vm2-proxyprobe"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "flate2",
+ "httparse",
+ "libc",
+ "parking_lot",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "vm2-cluster",
+ "vm2-core",
+ "vm2-panel",
+ "vm2-slot",
+ "vm2-slotjobs",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

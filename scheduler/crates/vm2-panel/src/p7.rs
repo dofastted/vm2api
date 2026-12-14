@@ -1,0 +1,95 @@
+//! Package P7 (代理 / 池 / 集群) service ports.
+//!
+//! The P7 handlers (`handlers::{vm_pools, proxies, cluster}`) read and write through these ports;
+//! vm2d wires the production implementations (vm2-store, the vm2-slot exit controller, the
+//! vm2-cluster manager). `None` in [`crate::state::PanelInner::p7`] means the panel runs without
+//! them (framework tests): the P7 routes then answer Node's generic 500.
+
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::Arc;
+
+/// Slot records as the P7 routes read them (`listVms(projectRoot)` views, file order).
+#[async_trait]
+pub trait SlotViews: Send + Sync {
+    /// `listVms(cfg.paths.project)`: credential-free summaries in file-name order.
+    async fn list(&self) -> Vec<Value>;
+}
+
+/// Gemini (Gemini) accounts the host knows (`geminiEnvIdsForPools`, panel-routes.mjs:1254-1266).
+#[async_trait]
+pub trait GeminiInventory: Send + Sync {
+    /// `None` when the host cannot be asked (Node `null`).
+    async fn env_ids(&self) -> Option<Vec<String>>;
+}
+
+/// Scheduler side effects of pool writes.
+pub trait SchedulerHooks: Send + Sync {
+    /// `notifySchedulerConfigChanged(reason)` (vm-pools routes).
+    fn config_changed(&self, reason: &str);
+}
+
+/// Values that depend on the live routing config.
+pub trait RoutingView: Send + Sync {
+    /// `buildOutboundProfile(ctx.routingConfig)` (`admin/outbound-profile.mjs`): preset, CLI
+    /// version, entrypoint, user agent, default beta header. vm2d computes it with vm2-slot
+    /// `kernel_config` + vm2-dataplane (`official_claude_cli_ua`, spec default betas).
+    fn outbound_profile(&self) -> Value;
+}
+
+/// Routing not wired: the Node defaults for an empty routing config.
+pub struct DefaultRouting;
+
+impl RoutingView for DefaultRouting {
+    fn outbound_profile(&self) -> Value {
+        Value::Null
+    }
+}
+
+/// Everything the P7 routes need.
+#[derive(Clone)]
+pub struct P7Deps {
+    pub store: vm2_store::Store,
+    pub slots: Arc<dyn SlotViews>,
+    pub gemini: Arc<dyn GeminiInventory>,
+    pub scheduler: Arc<dyn SchedulerHooks>,
+    pub routing: Arc<dyn RoutingView>,
+    /// Proxy pool + exit controller (`/api/panel/proxies*`, `allocate-proxy`).
+    pub proxies: Option<Arc<crate::handlers::proxies::ProxyService>>,
+    /// Cluster manager (`/api/panel/cluster/*`, slot migration).
+    pub cluster: Option<Arc<dyn crate::handlers::cluster::ClusterApi>>,
+    /// The cluster routes' read cache (`cachedRead`, container TTY cache).
+    pub cluster_cache: Arc<crate::handlers::cluster::ClusterCache>,
+}
+
+/// No slots.
+pub struct NoSlotViews;
+
+#[async_trait]
+impl SlotViews for NoSlotViews {
+    async fn list(&self) -> Vec<Value> {
+        Vec::new()
+    }
+}
+
+/// Gemini host unreachable (`null`).
+pub struct NoGemini;
+
+#[async_trait]
+impl GeminiInventory for NoGemini {
+    async fn env_ids(&self) -> Option<Vec<String>> {
+        None
+    }
+}
+
+/// Scheduler hooks that do nothing.
+pub struct NoSchedulerHooks;
+
+impl SchedulerHooks for NoSchedulerHooks {
+    fn config_changed(&self, _reason: &str) {}
+}
+
+/// The panel was built without P7 deps: Node's generic 500.
+pub fn missing() -> axum::response::Response {
+    crate::response::internal_error()
+}

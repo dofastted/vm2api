@@ -226,7 +226,7 @@
     "src/lib/core/totp.mjs",
     "src/lib/http/web-dist.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-panel"],
    "rust_planned_crates": ["cp-common", "cp-core"],
    "web_features": ["auth", "welcome", "overview", "account"]
   },
@@ -245,7 +245,7 @@
     "src/lib/core/intercept.mjs",
     "src/lib/db/repos/settings-repo.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-catalog"],
    "rust_planned_crates": ["cp-config"],
    "web_features": ["settings", "specs", "models"]
   },
@@ -365,7 +365,7 @@
     "src/lib/db/repos/api-endpoints-repo.mjs",
     "src/lib/db/repos/proxies-repo.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-monitors", "vm2-proxyprobe"],
    "rust_planned_crates": ["cp-accounts"],
    "web_features": ["proxies", "api-endpoints", "anthropic"]
   },
@@ -393,7 +393,7 @@
     "src/lib/db/repos/backup-repo.mjs",
     "src/lib/db/repos/notify-audit-repo.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-notify"],
    "rust_planned_crates": ["cp-ops"],
    "web_features": ["database", "system", "wrap"]
   },
@@ -432,7 +432,7 @@
     "src/lib/gemini/",
     "src/lib/db/repos/gemini-owners-repo.mjs"
    ],
-   "rust_crates": ["gateway-bin"],
+   "rust_crates": ["gateway-bin", "vm2-gemini-admin"],
    "rust_planned_crates": ["cp-gemini"],
    "web_features": []
   },
@@ -494,7 +494,14 @@
     "src/lib/db/repos/vm-pools-repo.mjs",
     "src/lib/db/repos/vms-repo.mjs"
    ],
-   "rust_crates": ["vm2-slot", "vm2-slotjobs", "vm2-cluster"],
+   "rust_crates": [
+    "vm2-slot",
+    "vm2-slotjobs",
+    "vm2-cluster",
+    "vm2-kernelops",
+    "vm2-hostports",
+    "vm2-jobports"
+   ],
    "rust_planned_crates": ["cp-vm", "cp-cluster"],
    "web_features": ["vm", "fleet", "cluster", "afo"]
   }

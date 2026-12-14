@@ -1,0 +1,1080 @@
+//! Panel display shaping of usage-log rows (the part of `usage-logs-view.mjs` F5 left out).
+//!
+//! Ports `src/lib/db/repos/usage-logs-view.mjs`: `NAME_TABLE_QUERIES` + `lookupNamesAsync` (:118-187,
+//! :398-424), `expandSlotLookupIds` / `lookupSlotFromMap` / `resolveLogSlotView` (:191-305),
+//! `cacheTtlApplied` / `costBreakdown` / `effectiveModelMismatch` / `specialSettings` / `blockedBy` /
+//! `parseErrorDetails` / `parseToolContinuations` / `loadToolContinuationsAsync` (:426-574),
+//! `rawAttemptInputTokens` / `toUsageLogRow` / `attemptWithinRow` / `toProviderChainItem` (:624-798),
+//! `_hydrateWithNames` (:1959-1975), plus `gateOutcome` (protocol/intercept-stats.mjs:126),
+//! `clientSessionIdOf` (protocol/log-fields.mjs:166) and `totalTokens` (usage-log-preds.mjs:27).
+
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
+use vm2_store::Store;
+use vm2_store::jscompat_local::{
+    iso_from_ms, js_trim, number_value, parse_date_ms, to_js_string, to_number, truthy,
+};
+use vm2_store::repos::slot_identities::SlotIdentity;
+
+pub const DEFAULT_VIA: &str = "go-worker-pool";
+pub const THIRD_PARTY_CLIENT_SESSION_ID: &str = "第三方";
+const SESSION_ID_MAX: usize = 200;
+const ATTEMPT_CLOCK_SLACK_MS: f64 = 1000.0;
+const TOOL_CONTINUATIONS_LIKE: &str = "%\"tool_continuations\"%";
+
+// ------------------------------------------------------------------------------ JS helpers
+
+/// `num(v)`: `Number(v)` when finite, else 0.
+pub fn num(v: Option<&Value>) -> f64 {
+    match v {
+        None => 0.0,
+        Some(v) => {
+            let n = to_number(v);
+            if n.is_finite() { n } else { 0.0 }
+        }
+    }
+}
+
+/// `nullableNum(v)`.
+pub fn nullable_num(v: Option<&Value>) -> Value {
+    match v {
+        None | Some(Value::Null) => Value::Null,
+        Some(v) => {
+            let n = to_number(v);
+            if n.is_finite() {
+                number_value(n)
+            } else {
+                Value::Null
+            }
+        }
+    }
+}
+
+/// `row.x ?? null`.
+pub fn or_null(row: &Value, k: &str) -> Value {
+    row.get(k).cloned().unwrap_or(Value::Null)
+}
+
+/// `row.x || null`.
+pub fn truthy_or_null(row: &Value, k: &str) -> Value {
+    match row.get(k) {
+        Some(v) if truthy(v) => v.clone(),
+        _ => Value::Null,
+    }
+}
+
+/// `!!v` with `v == null ? null`.
+fn bool_or_null(row: &Value, k: &str) -> Value {
+    match row.get(k) {
+        None | Some(Value::Null) => Value::Null,
+        Some(v) => Value::Bool(truthy(v)),
+    }
+}
+
+/// `String(v)` for a present, truthy value (ids).
+fn id_str(v: Option<&Value>) -> Option<String> {
+    v.filter(|v| truthy(v)).map(to_js_string)
+}
+
+/// `uniq(values)`: drop `null`/`''`, keep first occurrence.
+pub fn uniq_ids<'a>(values: impl IntoIterator<Item = Option<&'a Value>>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in values.into_iter().flatten() {
+        if v.is_null() || v.as_str() == Some("") {
+            continue;
+        }
+        let s = to_js_string(v);
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// `isoOrNull(v)`.
+fn iso_or_null(v: Option<&Value>) -> Value {
+    match v {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) if s.is_empty() => Value::Null,
+        Some(v) => parse_date_ms(&to_js_string(v))
+            .map(|ms| Value::String(iso_from_ms(ms)))
+            .unwrap_or(Value::Null),
+    }
+}
+
+/// `sessionIdForLog` + `clientSessionIdOf`.
+pub fn client_session_id_of(v: Option<&Value>) -> Value {
+    let raw = match v {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => to_js_string(v),
+    };
+    let s = js_trim(&raw);
+    if s.is_empty() {
+        return Value::Null;
+    }
+    let cut: String = vm2_store::jscompat_local::utf16_prefix(s, SESSION_ID_MAX).into_owned();
+    if cut == THIRD_PARTY_CLIENT_SESSION_ID {
+        Value::Null
+    } else {
+        Value::String(cut)
+    }
+}
+
+/// `totalTokens(row)`.
+pub fn total_tokens(row: &Value) -> f64 {
+    let f = |k: &str| {
+        let n = row.get(k).map(to_number).unwrap_or(f64::NAN);
+        if n.is_nan() { 0.0 } else { n }
+    };
+    f("input_tokens") + f("output_tokens") + f("cache_read_tokens") + f("cache_creation_tokens")
+}
+
+// ------------------------------------------------------------------------------ gate outcome
+
+const REJECT_CODES: [&str; 7] = [
+    "policy_blocked",
+    "distill_blocked",
+    "refusal_guard",
+    "policy_judge_busy",
+    "policy_review_incomplete",
+    "sensitive_capture_blocked",
+    "sensitive_population_blocked",
+];
+const REJECT_VIAS: [&str; 4] = ["hard-regex", "jev", "distill-detect", "refusal-guard"];
+const REJECT_STATES: [&str; 6] = [
+    "policy_blocked",
+    "policy_review_incomplete",
+    "distill_blocked",
+    "refusal_guard",
+    "refusal_similar",
+    "refusal_device",
+];
+const INCOMPLETE_CODES: [&str; 2] = ["policy_judge_busy", "policy_review_incomplete"];
+const INCOMPLETE_KEYWORDS: [&str; 3] = [
+    "unavailable",
+    "tool_evidence_incomplete",
+    "context_incomplete",
+];
+
+/// `parseVerdict(raw)`.
+fn parse_verdict(raw: Option<&Value>) -> Option<Map<String, Value>> {
+    let raw = raw.filter(|v| truthy(v))?;
+    let text = to_js_string(raw);
+    let data: Value = serde_json::from_str(&text).ok()?;
+    let obj = data.as_object()?;
+    match obj.get("kind").and_then(Value::as_str) {
+        Some("block") | Some("pass") => Some(obj.clone()),
+        _ => None,
+    }
+}
+
+fn str_in(v: Option<&Value>, list: &[&str]) -> bool {
+    v.and_then(Value::as_str).is_some_and(|s| list.contains(&s))
+}
+
+/// `gateOutcome(row)`.
+pub fn gate_outcome(row: &Value) -> &'static str {
+    if let Some(o) = row.get("outcome").and_then(Value::as_str) {
+        for k in ["block", "pass", "incomplete", "unreviewed"] {
+            if o == k {
+                return k;
+            }
+        }
+    }
+    let verdict = parse_verdict(row.get("intercept"));
+    let vs = |k: &str| {
+        verdict
+            .as_ref()
+            .and_then(|v| v.get(k))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let kind = vs("kind");
+    let by = vs("by");
+    if str_in(row.get("error_code"), &INCOMPLETE_CODES)
+        || (kind.as_deref() == Some("block")
+            && by.as_deref() == Some("jev")
+            && verdict
+                .as_ref()
+                .and_then(|v| v.get("keyword"))
+                .and_then(Value::as_str)
+                .is_some_and(|k| INCOMPLETE_KEYWORDS.contains(&k)))
+    {
+        return "incomplete";
+    }
+    let blocked = row
+        .get("blocked")
+        .map(|v| {
+            let n = to_number(v);
+            n != 0.0 && !n.is_nan()
+        })
+        .unwrap_or(false);
+    if kind.as_deref() == Some("block")
+        || blocked
+        || str_in(row.get("error_code"), &REJECT_CODES)
+        || str_in(row.get("via"), &REJECT_VIAS)
+        || str_in(row.get("final_state"), &REJECT_STATES)
+    {
+        return "block";
+    }
+    if kind.as_deref() == Some("pass") && by.as_deref() != Some("scope-wait") {
+        return "pass";
+    }
+    "unreviewed"
+}
+
+// ------------------------------------------------------------------------------ names
+
+/// Batched display names (`lookupNamesAsync` result).
+#[derive(Default, Debug, Clone)]
+pub struct Names {
+    pub users: HashMap<String, String>,
+    pub keys: HashMap<String, String>,
+    pub vms: HashMap<String, String>,
+    pub accounts: HashMap<String, String>,
+    pub slots: BTreeMap<String, SlotIdentity>,
+}
+
+/// Ids to resolve for one page.
+#[derive(Default, Debug)]
+pub struct NameIds {
+    pub user_ids: Vec<String>,
+    pub key_ids: Vec<String>,
+    pub vm_ids: Vec<String>,
+    pub account_ids: Vec<String>,
+}
+
+pub fn is_gemini_raw_id(s: &str) -> bool {
+    let s = js_trim(s);
+    s.starts_with("gemini:") || s.starts_with("gemini-") || s.starts_with("gmock-")
+}
+
+/// `rawIdFromSlotId`.
+fn raw_id_from_slot_id(s: &str) -> String {
+    let s = js_trim(s);
+    s.strip_prefix("gemini:").unwrap_or(s).to_owned()
+}
+
+/// `expandSlotLookupIds(ids)`.
+pub fn expand_slot_lookup_ids(ids: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |s: String| {
+        let t = js_trim(&s).to_owned();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    };
+    for id in ids {
+        let s = js_trim(id);
+        if s.is_empty() {
+            continue;
+        }
+        add(s.to_owned());
+        if s.starts_with("gemini:") {
+            add(raw_id_from_slot_id(s));
+        } else if !s.contains(':') {
+            add(format!("gemini:{s}"));
+        }
+    }
+    out
+}
+
+async fn load_entity_names(
+    store: &Store,
+    table: &str,
+    ids: &[String],
+) -> vm2_store::Result<HashMap<String, String>> {
+    let mut map = HashMap::new();
+    if ids.is_empty() {
+        return Ok(map);
+    }
+    let (sql, cols): (&str, &[&str]) = match table {
+        "users" => (
+            "SELECT id, username, email FROM users WHERE id = ANY($1::text[])",
+            &["username", "email"],
+        ),
+        "api_keys" => (
+            "SELECT id, name FROM api_keys WHERE id = ANY($1::text[])",
+            &["name"],
+        ),
+        "vms" => (
+            "SELECT id, name FROM vms WHERE id = ANY($1::text[])",
+            &["name"],
+        ),
+        _ => (
+            "SELECT id, email, name FROM accounts WHERE id = ANY($1::text[])",
+            &["email", "name"],
+        ),
+    };
+    let c = store.db().heavy().await?;
+    let st = c.prepare_cached(sql).await?;
+    for r in c.query(&st, &[&ids]).await? {
+        let id: String = r.try_get("id").unwrap_or_default();
+        let mut name: Option<String> = None;
+        for col in cols {
+            let v: Option<String> = r.try_get(*col).ok().flatten();
+            if let Some(v) = v.filter(|v| !v.is_empty()) {
+                name = Some(v);
+                break;
+            }
+        }
+        let name = name.unwrap_or_else(|| id.clone());
+        map.insert(id, name);
+    }
+    Ok(map)
+}
+
+/// `lookupNamesAsync(db, ids)`. Errors on one entity kind propagate like Node's `Promise.all`; the
+/// slot lookup swallows errors (`loadSlotIdentitiesMapAsync`).
+pub async fn lookup_names(store: &Store, ids: &NameIds) -> vm2_store::Result<Names> {
+    let mut slot_query: Vec<String> = ids.vm_ids.clone();
+    slot_query.extend(
+        ids.account_ids
+            .iter()
+            .filter(|a| is_gemini_raw_id(a))
+            .cloned(),
+    );
+    let slot_ids = expand_slot_lookup_ids(&slot_query);
+    let (users, keys, vms, accounts, slots) = tokio::join!(
+        load_entity_names(store, "users", &ids.user_ids),
+        load_entity_names(store, "api_keys", &ids.key_ids),
+        load_entity_names(store, "vms", &ids.vm_ids),
+        load_entity_names(store, "accounts", &ids.account_ids),
+        async {
+            if slot_ids.is_empty() {
+                BTreeMap::new()
+            } else {
+                store
+                    .slot_identities()
+                    .list_by_ids(&slot_ids)
+                    .await
+                    .unwrap_or_default()
+            }
+        }
+    );
+    Ok(Names {
+        users: users?,
+        keys: keys?,
+        vms: vms?,
+        accounts: accounts?,
+        slots,
+    })
+}
+
+/// `lookupSlotFromMap(slotsMap, vmId, accountId)`.
+pub fn lookup_slot<'a>(
+    slots: &'a BTreeMap<String, SlotIdentity>,
+    vm_id: Option<&str>,
+    account_id: Option<&str>,
+) -> Option<&'a SlotIdentity> {
+    if slots.is_empty() {
+        return None;
+    }
+    let try_key = |val: Option<&str>| -> Option<&'a SlotIdentity> {
+        let s = js_trim(val?);
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(d) = slots.get(s) {
+            return Some(d);
+        }
+        if s.starts_with("gemini:") {
+            return slots.get(&raw_id_from_slot_id(s));
+        }
+        slots.get(&format!("gemini:{s}"))
+    };
+    if let Some(v) = try_key(vm_id) {
+        return Some(v);
+    }
+    if account_id.is_some_and(is_gemini_raw_id) {
+        return try_key(account_id);
+    }
+    None
+}
+
+/// `resolveLogSlotView(vmId, accountId, names)`.
+pub struct SlotView {
+    pub vm_code: Value,
+    pub vm_email: Value,
+    pub vm_display_name: Value,
+    pub vm_name: Value,
+    pub provider_name: Value,
+}
+
+fn nonempty(s: Option<&str>) -> Option<&str> {
+    s.filter(|s| !s.is_empty())
+}
+
+pub fn resolve_log_slot_view(
+    vm_id: Option<&Value>,
+    account_id: Option<&Value>,
+    names: &Names,
+) -> SlotView {
+    let vm_s = vm_id.filter(|v| !v.is_null()).map(to_js_string);
+    let acc_s = account_id.filter(|v| !v.is_null()).map(to_js_string);
+    let vm_truthy = vm_id.is_some_and(truthy);
+    let acc_truthy = account_id.is_some_and(truthy);
+    let slot = lookup_slot(&names.slots, vm_s.as_deref(), acc_s.as_deref());
+    let vm_code = slot
+        .and_then(|s| nonempty(Some(&s.slot_code)))
+        .map(str::to_owned);
+    let raw_vm_name = if vm_truthy {
+        vm_s.as_ref().and_then(|v| names.vms.get(v)).cloned()
+    } else {
+        None
+    };
+    let raw_account_name = if acc_truthy {
+        acc_s.as_ref().and_then(|a| names.accounts.get(a)).cloned()
+    } else {
+        None
+    };
+    let slot_dn = slot
+        .and_then(|s| nonempty(s.display_name.as_deref()))
+        .map(str::to_owned);
+    let slot_email = slot
+        .and_then(|s| nonempty(s.email.as_deref()))
+        .map(str::to_owned);
+    let vm_display_name = slot_dn.clone().or_else(|| {
+        raw_vm_name
+            .as_ref()
+            .filter(|n| !n.is_empty() && !is_gemini_raw_id(n))
+            .cloned()
+    });
+    let vm_email = slot_email.clone().or_else(|| {
+        raw_account_name
+            .as_ref()
+            .filter(|n| !n.is_empty() && n.contains('@'))
+            .cloned()
+    });
+    let vm_name = if vm_truthy {
+        raw_vm_name
+            .clone()
+            .or_else(|| slot_dn.clone())
+            .or_else(|| vm_code.clone())
+            .or_else(|| vm_s.clone())
+    } else {
+        slot_dn.clone().or_else(|| vm_code.clone())
+    };
+    let provider_name = if acc_truthy {
+        if let Some(n) = raw_account_name.as_ref().filter(|n| !n.is_empty()) {
+            Some(n.clone())
+        } else if let Some(e) = &slot_email {
+            Some(e.clone())
+        } else if acc_s.as_deref().is_some_and(is_gemini_raw_id)
+            && (slot_dn.is_some() || vm_code.is_some())
+        {
+            slot_dn.clone().or_else(|| vm_code.clone())
+        } else {
+            acc_s.clone()
+        }
+    } else {
+        slot_email.clone()
+    };
+    let s = |v: Option<String>| v.map(Value::String).unwrap_or(Value::Null);
+    SlotView {
+        vm_code: s(vm_code),
+        vm_email: s(vm_email),
+        vm_display_name: s(vm_display_name),
+        vm_name: s(vm_name),
+        provider_name: s(provider_name),
+    }
+}
+
+// ------------------------------------------------------------------------------ row pieces
+
+fn cache_ttl_applied(row: &Value) -> Value {
+    let short = num(row.get("cache_creation_5m_tokens"));
+    let long = num(row.get("cache_creation_1h_tokens"));
+    if short > 0.0 && long > 0.0 {
+        return json!("mixed");
+    }
+    if long > 0.0 {
+        return json!("1h");
+    }
+    if short > 0.0 {
+        return json!("5m");
+    }
+    Value::Null
+}
+
+fn cost_breakdown(row: &Value) -> Value {
+    let keys = [
+        "input_cost",
+        "output_cost",
+        "cache_read_cost",
+        "cache_creation_cost",
+        "total_cost",
+    ];
+    if keys.iter().all(|k| row.get(*k).is_none_or(Value::is_null)) {
+        return Value::Null;
+    }
+    json!({
+        "input": nullable_num(row.get("input_cost")),
+        "output": nullable_num(row.get("output_cost")),
+        "cacheRead": nullable_num(row.get("cache_read_cost")),
+        "cacheCreation": nullable_num(row.get("cache_creation_cost")),
+        "baseTotal": nullable_num(row.get("total_cost")),
+        "groupMultiplier": nullable_num(row.get("rate_multiplier")),
+        "pricingModel": or_null(row, "pricing_model"),
+    })
+}
+
+/// `effectiveModelMismatch(row)`.
+pub fn effective_model_mismatch(row: &Value) -> Value {
+    let Some(mm) = row.get("model_mismatch").filter(|v| !v.is_null()) else {
+        return Value::Null;
+    };
+    let stored = to_number(mm);
+    if stored != 1.0 {
+        return number_value(stored);
+    }
+    let requested = id_str(row.get("requested_model")).or_else(|| id_str(row.get("model")));
+    let upstream = id_str(row.get("upstream_model"));
+    if let (Some(r), Some(u)) = (requested, upstream) {
+        if vm2_store::usage_logs_view::model_mismatch(&r, &u) == Some(0) {
+            return json!(0);
+        }
+    }
+    number_value(stored)
+}
+
+fn special_settings(row: &Value) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let s = |k: &str| row.get(k).and_then(Value::as_str);
+    if row.get("stream").is_some_and(truthy) {
+        out.push(json!({ "key": "stream", "label": "流式" }));
+    }
+    if row.get("has_tools").is_some_and(truthy) {
+        out.push(json!({ "key": "tools", "label": "工具调用" }));
+    }
+    if s("log_mode") == Some("debug") {
+        out.push(json!({ "key": "debug", "label": "调试采样" }));
+    }
+    if effective_model_mismatch(row) == json!(1) {
+        let v = format!(
+            "{} → {}",
+            row.get("requested_model")
+                .map(js_template)
+                .unwrap_or_else(|| "undefined".into()),
+            row.get("upstream_model")
+                .map(js_template)
+                .unwrap_or_else(|| "undefined".into())
+        );
+        out.push(json!({ "key": "mismatch", "label": "模型重定向", "value": v }));
+    }
+    if s("speed") == Some("fast") {
+        out.push(json!({ "key": "fast", "label": "Fast 模式", "value": row["speed"] }));
+    }
+    match s("service_tier") {
+        Some("priority") => {
+            out.push(json!({ "key": "priority", "label": "Priority", "value": "priority" }))
+        }
+        Some("ultrafast") => {
+            out.push(json!({ "key": "ultrafast", "label": "Ultrafast", "value": "ultrafast" }))
+        }
+        _ => {}
+    }
+    if matches!(s("service_tier"), Some("priority" | "fast" | "ultrafast"))
+        && row.get("upstream_service_tier").is_some_and(truthy)
+    {
+        out.push(json!({ "key": "upstream_service_tier", "label": "上游档位回显", "value": row["upstream_service_tier"] }));
+    }
+    if row
+        .get("long_context")
+        .is_some_and(|v| v.as_f64() == Some(1.0))
+    {
+        out.push(json!({ "key": "context1m", "label": "1M 上下文" }));
+    }
+    if row.get("via").is_some_and(truthy) && s("via") != Some(DEFAULT_VIA) {
+        out.push(json!({ "key": "via", "label": "路由", "value": row["via"] }));
+    }
+    Value::Array(out)
+}
+
+/// `${v}` in a template literal.
+fn js_template(v: &Value) -> String {
+    to_js_string(v)
+}
+
+fn blocked_by(row: &Value) -> Value {
+    let st = row.get("final_state").and_then(Value::as_str).unwrap_or("");
+    let mapped = match st {
+        "distill_blocked" => Some("distill"),
+        "refusal_guard" | "refusal_similar" | "refusal_device" | "refusal_session" => {
+            Some("refusal_guard")
+        }
+        "policy_blocked" => Some("policy"),
+        "policy_review_incomplete" => Some("review_incomplete"),
+        _ => None,
+    };
+    if let Some(m) = mapped {
+        return json!(m);
+    }
+    if row.get("error_class").and_then(Value::as_str) == Some("distill") {
+        return json!("distill");
+    }
+    Value::Null
+}
+
+/// `parseErrorDetails(value)`.
+pub fn parse_error_details(v: Option<&Value>) -> Value {
+    match v {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) if s.is_empty() => Value::Null,
+        Some(Value::Object(o)) => Value::Object(o.clone()),
+        Some(v) => match serde_json::from_str::<Value>(&to_js_string(v)) {
+            Ok(Value::Object(o)) => Value::Object(o),
+            _ => Value::Null,
+        },
+    }
+}
+
+/// `parseToolContinuations(recordJson)`.
+pub fn parse_tool_continuations(record_json: &str) -> Vec<Value> {
+    if record_json.is_empty() {
+        return Vec::new();
+    }
+    let Ok(rec) = serde_json::from_str::<Value>(record_json) else {
+        return Vec::new();
+    };
+    let Some(raw) = rec
+        .get("hop_meta")
+        .and_then(|h| h.get("tool_continuations"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let trimmed_str = |v: Option<&Value>| -> Value {
+        match v.and_then(Value::as_str).map(js_trim) {
+            Some(t) if !t.is_empty() => json!(t),
+            _ => Value::Null,
+        }
+    };
+    let mut out = Vec::new();
+    for item in raw {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let tools: Vec<Value> = match obj.get("tools").and_then(Value::as_array) {
+            Some(list) => list
+                .iter()
+                .map(|t| t.as_str().map(js_trim).unwrap_or("").to_owned())
+                .filter(|t| !t.is_empty())
+                .map(Value::String)
+                .collect(),
+            None => Vec::new(),
+        };
+        out.push(json!({
+            "requestId": trimmed_str(obj.get("request_id")),
+            "ts": iso_or_null(obj.get("ts")),
+            "durationMs": nullable_num(obj.get("duration_ms")),
+            "conversationId": trimmed_str(obj.get("conversation_id")),
+            "tools": tools,
+        }));
+    }
+    out
+}
+
+/// `loadToolContinuationsAsync(db, rows)`: only `craggemini` rows; query errors give an empty map.
+pub async fn load_tool_continuations(store: &Store, rows: &[Value]) -> HashMap<String, Vec<Value>> {
+    let mut map = HashMap::new();
+    let ids = uniq_ids(
+        rows.iter()
+            .filter(|r| {
+                r.get("request_id").is_some_and(truthy)
+                    && r.get("via").and_then(Value::as_str) == Some("craggemini")
+            })
+            .map(|r| r.get("request_id")),
+    );
+    if ids.is_empty() {
+        return map;
+    }
+    let Ok(c) = store.db().heavy().await else {
+        return map;
+    };
+    let Ok(res) = c
+        .query(
+            "SELECT request_id, record_json FROM request_log_debug WHERE request_id = ANY($1::text[]) AND record_json LIKE $2",
+            &[&ids, &TOOL_CONTINUATIONS_LIKE],
+        )
+        .await
+    else {
+        return map;
+    };
+    for r in res {
+        let id: Option<String> = r.try_get("request_id").ok().flatten();
+        let rec: Option<String> = r.try_get("record_json").ok().flatten();
+        let list = parse_tool_continuations(rec.as_deref().unwrap_or(""));
+        if !list.is_empty() {
+            map.insert(id.unwrap_or_else(|| "null".into()), list);
+        }
+    }
+    map
+}
+
+/// The Anthropic/Gemini part of `normalizeUsage` that `rawAttemptInputTokens` reads.
+fn usage_input_total(u: &Value) -> Option<f64> {
+    let o = u.as_object()?;
+    let present = |k: &str| o.get(k).filter(|v| !v.is_null());
+    let details = present("input_tokens_details")
+        .filter(|v| truthy(v))
+        .or_else(|| present("prompt_tokens_details").filter(|v| truthy(v)));
+    let dget = |k: &str| details.and_then(|d| d.get(k)).filter(|v| !v.is_null());
+    let input = present("input_tokens")
+        .or_else(|| present("tokens_in"))
+        .or_else(|| present("prompt_tokens"));
+    let cache_read = present("cache_read_tokens")
+        .or_else(|| present("cache_read_input_tokens"))
+        .or_else(|| dget("cached_tokens"));
+    let cache_write = present("cache_creation_tokens")
+        .or_else(|| present("cache_creation_input_tokens"))
+        .or_else(|| dget("cache_creation_tokens"))
+        .or_else(|| dget("cache_write_tokens"));
+    let pos = |v: Option<&Value>| {
+        let n = v.map(to_number).unwrap_or(f64::NAN);
+        if n.is_nan() { 0.0 } else { n.max(0.0) }
+    };
+    let total = pos(input) + pos(cache_read) + pos(cache_write);
+    (total > 0.0).then_some(total)
+}
+
+/// `rawAttemptInputTokens(attempts)`.
+pub fn raw_attempt_input_tokens(attempts: &[&Value]) -> Option<f64> {
+    let mut chosen: Option<&Value> = None;
+    for a in attempts.iter().rev() {
+        if !a.get("usage_json").is_some_and(truthy) {
+            continue;
+        }
+        if a.get("downstream_committed").is_some_and(truthy) {
+            chosen = Some(a);
+            break;
+        }
+        if chosen.is_none() {
+            chosen = Some(a);
+        }
+    }
+    let raw = chosen?.get("usage_json")?;
+    let parsed: Value = match raw {
+        Value::String(s) => serde_json::from_str(s).ok()?,
+        v => v.clone(),
+    };
+    usage_input_total(&parsed)
+}
+
+/// `attemptWithinRow(attempt, row)`.
+pub fn attempt_within_row(attempt: &Value, row: &Value) -> bool {
+    let started = attempt
+        .get("started_at")
+        .map(to_js_string)
+        .and_then(|s| parse_date_ms(&s));
+    let finished = row
+        .get("created_at")
+        .map(to_js_string)
+        .and_then(|s| parse_date_ms(&s));
+    let (Some(started), Some(finished)) = (started, finished) else {
+        return false;
+    };
+    let (started, finished) = (started as f64, finished as f64);
+    if started > finished + ATTEMPT_CLOCK_SLACK_MS {
+        return false;
+    }
+    let dur = row.get("duration_ms").filter(|v| !v.is_null());
+    let Some(dur) = dur else { return true };
+    let d = to_number(dur);
+    if !d.is_finite() {
+        return true;
+    }
+    started >= finished - d - ATTEMPT_CLOCK_SLACK_MS
+}
+
+/// `toProviderChainItem(r, names)`.
+pub fn to_provider_chain_item(r: &Value, names: &Names) -> Value {
+    let error_details = parse_error_details(r.get("error_details_json"));
+    let sv = resolve_log_slot_view(r.get("vm_id"), r.get("account_id"), names);
+    let upstream_type = match r.get("upstream_type") {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => error_details
+            .get("upstream_type")
+            .cloned()
+            .unwrap_or(Value::Null),
+    };
+    json!({
+        "attemptNumber": number_value(num(r.get("attempt_no"))),
+        "vmId": or_null(r, "vm_id"),
+        "vmName": sv.vm_name,
+        "vmCode": sv.vm_code,
+        "vmEmail": sv.vm_email,
+        "vmDisplayName": sv.vm_display_name,
+        "accountId": or_null(r, "account_id"),
+        "providerName": sv.provider_name,
+        "model": or_null(r, "model"),
+        "selectionReason": or_null(r, "selection_reason"),
+        "upstreamStatus": nullable_num(r.get("upstream_status")),
+        "errorScope": or_null(r, "error_scope"),
+        "errorCode": or_null(r, "error_code"),
+        "upstreamType": upstream_type,
+        "errorDetails": error_details,
+        "terminalState": or_null(r, "terminal_state"),
+        "action": or_null(r, "action"),
+        "downstreamCommitted": r.get("downstream_committed").is_some_and(truthy),
+        "hopRequestId": or_null(r, "hop_request_id"),
+        "providerRunId": or_null(r, "provider_run_id"),
+        "providerTurnId": or_null(r, "provider_turn_id"),
+        "providerAttemptId": nullable_num(r.get("provider_attempt_id")),
+        "providerRequestId": or_null(r, "provider_request_id"),
+        "waitMs": nullable_num(r.get("wait_ms")),
+        "queueWaitMs": nullable_num(r.get("queue_wait_ms")),
+        "schedulingMs": nullable_num(r.get("scheduling_ms")),
+        "ttftMs": nullable_num(r.get("ttft_ms")),
+        "latencyMs": nullable_num(r.get("latency_ms")),
+        "startedAt": or_null(r, "started_at"),
+        "completedAt": or_null(r, "completed_at"),
+    })
+}
+
+/// `toUsageLogRow(row, names, chain, toolContinuations, rawAttempts)`.
+pub fn to_usage_log_row(
+    row: &Value,
+    names: &Names,
+    chain: Vec<Value>,
+    tool_continuations: &[Value],
+    raw_attempts: &[&Value],
+) -> Value {
+    let account_id = truthy_or_null(row, "final_account_id");
+    let account_id = if account_id.is_null() {
+        truthy_or_null(row, "account_id")
+    } else {
+        account_id
+    };
+    let input_tokens = num(row.get("input_tokens"));
+    let output_tokens = num(row.get("output_tokens"));
+    let cache_creation = nullable_num(row.get("cache_creation_tokens"));
+    let cache_read = num(row.get("cache_read_tokens"));
+    let billed = input_tokens + cache_creation.as_f64().unwrap_or(0.0) + cache_read;
+    let from_live = nullable_num(row.get("actual_input_tokens"))
+        .as_f64()
+        .unwrap_or(0.0);
+    let from_attempt = raw_attempt_input_tokens(raw_attempts).unwrap_or(0.0);
+    let actual_input = billed.max(from_live).max(from_attempt);
+    let blocked = blocked_by(row);
+    let error_details = parse_error_details(row.get("error_details"));
+    let sv = resolve_log_slot_view(row.get("vm_id"), Some(&account_id), names);
+    let name_of = |k: &str, map: &HashMap<String, String>| -> Value {
+        match row.get(k) {
+            Some(v) if truthy(v) => map
+                .get(&to_js_string(v))
+                .map(|n| Value::String(n.clone()))
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    };
+    let log_mode = match row.get("log_mode").and_then(Value::as_str) {
+        Some(m @ ("debug" | "normal")) => json!(m),
+        _ => Value::Null,
+    };
+    let upstream_type = match row.get("upstream_type") {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => error_details
+            .get("upstream_type")
+            .cloned()
+            .unwrap_or(Value::Null),
+    };
+    let blocked_reason = if blocked.is_null() {
+        Value::Null
+    } else {
+        let m = truthy_or_null(row, "error_message");
+        if m.is_null() {
+            truthy_or_null(row, "error_label")
+        } else {
+            m
+        }
+    };
+    let context_1m = match row.get("long_context") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v) => Value::Bool(v.as_f64() == Some(1.0)),
+    };
+    let mut o = Map::new();
+    o.insert("id".into(), or_null(row, "id"));
+    o.insert("requestId".into(), or_null(row, "request_id"));
+    o.insert("createdAt".into(), or_null(row, "created_at"));
+    o.insert("userId".into(), or_null(row, "user_id"));
+    o.insert("userName".into(), name_of("user_id", &names.users));
+    o.insert("keyId".into(), or_null(row, "api_key_id"));
+    o.insert("keyName".into(), name_of("api_key_id", &names.keys));
+    o.insert("sessionId".into(), or_null(row, "outbound_session_id"));
+    o.insert(
+        "clientSessionId".into(),
+        client_session_id_of(row.get("session_id")),
+    );
+    o.insert("providerName".into(), sv.provider_name);
+    o.insert("accountId".into(), account_id);
+    o.insert("vmId".into(), or_null(row, "vm_id"));
+    o.insert("vmName".into(), sv.vm_name);
+    o.insert("vmCode".into(), sv.vm_code);
+    o.insert("vmEmail".into(), sv.vm_email);
+    o.insert("vmDisplayName".into(), sv.vm_display_name);
+    o.insert("model".into(), or_null(row, "model"));
+    o.insert("originalModel".into(), or_null(row, "requested_model"));
+    o.insert("actualResponseModel".into(), or_null(row, "upstream_model"));
+    o.insert("modelMismatch".into(), effective_model_mismatch(row));
+    o.insert("endpoint".into(), or_null(row, "path"));
+    o.insert("protocol".into(), or_null(row, "protocol"));
+    o.insert("method".into(), or_null(row, "method"));
+    o.insert("statusCode".into(), nullable_num(row.get("status")));
+    o.insert("logMode".into(), log_mode);
+    o.insert("inputTokens".into(), number_value(input_tokens));
+    o.insert("actualInputTokens".into(), number_value(actual_input));
+    o.insert("outputTokens".into(), number_value(output_tokens));
+    o.insert("cacheCreationInputTokens".into(), cache_creation);
+    o.insert("cacheReadInputTokens".into(), number_value(cache_read));
+    o.insert(
+        "cacheCreation5mInputTokens".into(),
+        number_value(num(row.get("cache_creation_5m_tokens"))),
+    );
+    o.insert(
+        "cacheCreation1hInputTokens".into(),
+        number_value(num(row.get("cache_creation_1h_tokens"))),
+    );
+    o.insert("cacheTtlApplied".into(), cache_ttl_applied(row));
+    o.insert("totalTokens".into(), number_value(total_tokens(row)));
+    o.insert("costUsd".into(), nullable_num(row.get("total_cost")));
+    o.insert("actualCostUsd".into(), nullable_num(row.get("actual_cost")));
+    o.insert(
+        "groupCostMultiplier".into(),
+        nullable_num(row.get("rate_multiplier")),
+    );
+    o.insert("costBreakdown".into(), cost_breakdown(row));
+    o.insert("durationMs".into(), nullable_num(row.get("duration_ms")));
+    o.insert("ttftMs".into(), nullable_num(row.get("first_token_ms")));
+    o.insert("firstByteMs".into(), nullable_num(row.get("first_byte_ms")));
+    o.insert(
+        "generationMs".into(),
+        nullable_num(row.get("generation_ms")),
+    );
+    o.insert("stopReason".into(), or_null(row, "stop_reason"));
+    o.insert(
+        "attemptCount".into(),
+        nullable_num(row.get("attempt_count")),
+    );
+    o.insert("finalState".into(), or_null(row, "final_state"));
+    o.insert("via".into(), or_null(row, "via"));
+    o.insert("stream".into(), bool_or_null(row, "stream"));
+    o.insert("hasTools".into(), bool_or_null(row, "has_tools"));
+    o.insert("serviceTier".into(), or_null(row, "service_tier"));
+    o.insert(
+        "upstreamServiceTier".into(),
+        or_null(row, "upstream_service_tier"),
+    );
+    o.insert("speed".into(), or_null(row, "speed"));
+    o.insert("context1mApplied".into(), context_1m);
+    o.insert("reasoningEffort".into(), or_null(row, "reasoning_effort"));
+    o.insert(
+        "actualReasoningEffort".into(),
+        or_null(row, "actual_reasoning_effort"),
+    );
+    o.insert("inboundDeviceId".into(), or_null(row, "inbound_device_id"));
+    o.insert(
+        "upstreamStatus".into(),
+        nullable_num(row.get("upstream_status")),
+    );
+    o.insert(
+        "upstream400Message".into(),
+        or_null(row, "upstream_400_message"),
+    );
+    o.insert(
+        "intercept".into(),
+        parse_error_details(row.get("intercept")),
+    );
+    o.insert("jevState".into(), truthy_or_null(row, "jev_state"));
+    o.insert("errorClass".into(), or_null(row, "error_class"));
+    o.insert("errorLabel".into(), or_null(row, "error_label"));
+    o.insert("errorOwner".into(), or_null(row, "error_owner"));
+    o.insert("errorCode".into(), truthy_or_null(row, "error_code"));
+    o.insert("errorMessage".into(), truthy_or_null(row, "error_message"));
+    o.insert("upstreamType".into(), upstream_type);
+    o.insert("errorDetails".into(), error_details);
+    o.insert("blockedBy".into(), blocked);
+    o.insert("auditOutcome".into(), Value::from(gate_outcome(row)));
+    o.insert("blockedReason".into(), blocked_reason);
+    o.insert("userAgent".into(), truthy_or_null(row, "user_agent"));
+    o.insert("clientIp".into(), truthy_or_null(row, "ip_address"));
+    o.insert(
+        "apiKeyPresented".into(),
+        truthy_or_null(row, "api_key_presented"),
+    );
+    o.insert("specialSettings".into(), special_settings(row));
+    o.insert("providerChain".into(), Value::from(chain));
+    if !tool_continuations.is_empty() {
+        o.insert(
+            "toolContinuations".into(),
+            Value::Array(tool_continuations.to_vec()),
+        );
+    }
+    Value::Object(o)
+}
+
+/// `_hydrateWithNames(rows, attempts, names, continuations)`.
+pub fn hydrate_with_names(
+    rows: &[Value],
+    attempts: &[Value],
+    names: &Names,
+    continuations: &HashMap<String, Vec<Value>>,
+) -> Vec<Value> {
+    let mut chains: HashMap<String, Vec<&Value>> = HashMap::new();
+    for a in attempts {
+        let key = a
+            .get("request_id")
+            .map(to_js_string)
+            .unwrap_or_else(|| "undefined".into());
+        chains.entry(key).or_default().push(a);
+    }
+    rows.iter()
+        .map(|row| {
+            let own: Vec<&Value> = match row.get("request_id").filter(|v| truthy(v)) {
+                Some(id) => chains.get(&to_js_string(id)).cloned().unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let within: Vec<&Value> = own
+                .into_iter()
+                .filter(|a| attempt_within_row(a, row))
+                .collect();
+            let chain: Vec<Value> = within
+                .iter()
+                .map(|a| to_provider_chain_item(a, names))
+                .collect();
+            let merged: &[Value] = match row.get("request_id").filter(|v| truthy(v)) {
+                Some(id) => continuations
+                    .get(&to_js_string(id))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                None => &[],
+            };
+            to_usage_log_row(row, names, chain, merged, &within)
+        })
+        .collect()
+}
+
+/// Ids a page of raw rows (+ attempts) needs names for.
+pub fn page_name_ids(rows: &[Value], attempts: &[Value]) -> NameIds {
+    let acc = |r: &Value| -> Option<Value> {
+        match r.get("final_account_id") {
+            Some(v) if truthy(v) => Some(v.clone()),
+            _ => r.get("account_id").cloned(),
+        }
+    };
+    let accounts: Vec<Option<Value>> = rows
+        .iter()
+        .map(acc)
+        .chain(attempts.iter().map(|a| a.get("account_id").cloned()))
+        .collect();
+    NameIds {
+        user_ids: uniq_ids(rows.iter().map(|r| r.get("user_id"))),
+        key_ids: uniq_ids(rows.iter().map(|r| r.get("api_key_id"))),
+        vm_ids: uniq_ids(
+            rows.iter()
+                .map(|r| r.get("vm_id"))
+                .chain(attempts.iter().map(|a| a.get("vm_id"))),
+        ),
+        account_ids: uniq_ids(accounts.iter().map(|v| v.as_ref())),
+    }
+}

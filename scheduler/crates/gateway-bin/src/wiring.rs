@@ -2088,6 +2088,17 @@ impl WiredGatewayRuntime {
         }
     }
 
+    /// Borrow the process-wide `Vm2RiskEngine` (shared 16-lane `RiskWriter` + `RiskIndex`).
+    pub fn vm2_risk_engine(&self) -> Arc<Vm2RiskEngine> {
+        Arc::clone(&self.vm2_risk_engine)
+    }
+
+    /// Borrow the topology-resync wake channel so control-plane mutations immediately trigger
+    /// an in-process `vm2-schedcfg` reload without polling lag.
+    pub fn topology_resync_wake(&self) -> Option<Arc<Notify>> {
+        self.topology_resync_wake.clone()
+    }
+
     /// Manually flush scheduler persistence deltas and sideband observability buffers immediately.
     pub async fn flush_scheduler_and_observability(&self) -> usize {
         let _ = self.store.observability.flush().await;
