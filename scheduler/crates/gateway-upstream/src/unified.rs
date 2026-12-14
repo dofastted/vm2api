@@ -2842,7 +2842,7 @@ impl PendingAttemptFailure {
             error_class,
             retry_after_sec: None,
             quota_headers,
-            cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
+            cooldown_scope: None,
             retry_same_account,
             wording_only_ban,
             upstream_reason,
@@ -2867,9 +2867,6 @@ impl PendingAttemptFailure {
             canonical.is_context_length_exceeded = true;
         }
         canonical.retryable = class.retryable && !canonical.is_context_length_exceeded;
-        let cooldown_scope = (class.error_class == ErrorClass::QuotaExhausted
-            || is_gemini_individual_quota_text(&canonical.message))
-        .then(|| CompactString::const_new("*"));
         let msg_lower = canonical.message.to_ascii_lowercase();
         let auth_dead_reason = if class.auth_dead {
             if class.reason == "gemini_account_verification_required"
@@ -2894,7 +2891,7 @@ impl PendingAttemptFailure {
             error_class: class.error_class,
             retry_after_sec: class.retry_after_sec,
             quota_headers,
-            cooldown_scope,
+            cooldown_scope: None,
             retry_same_account: class.retry_same_account,
             wording_only_ban: class.wording_only_ban,
             upstream_reason: class.upstream_reason,
@@ -9406,8 +9403,7 @@ impl FailoverRunner {
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
                         quota_headers: non_2xx_quota_headers,
-                        cooldown_scope: gap_cooldown_scope
-                            .or_else(|| is_individual_quota.then(|| CompactString::const_new("*"))),
+                        cooldown_scope: gap_cooldown_scope,
                         retry_same_account: class.retry_same_account,
                         wording_only_ban: class.wording_only_ban,
                         upstream_reason: class.upstream_reason.clone(),
