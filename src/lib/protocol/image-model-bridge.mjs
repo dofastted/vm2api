@@ -128,11 +128,27 @@ function responsesUsage(usage) {
   }
 }
 
+function outputFormatFromRowMime(mimeType, fallbackFormat) {
+  if (typeof mimeType === 'string') {
+    const lower = mimeType.trim().toLowerCase()
+    if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpeg'
+    if (lower === 'image/webp') return 'webp'
+    if (lower === 'image/png') return 'png'
+  }
+  return fallbackFormat || undefined
+}
+
 /** Markdown image list: what chat clients render for an assistant image. */
 function chatContent(rows, format) {
-  const mime = MIME_BY_FORMAT[String(format || 'png').toLowerCase()] || 'image/png'
+  const fallbackMime = MIME_BY_FORMAT[String(format || 'png').toLowerCase()] || 'image/png'
   return rows
-    .map((row, i) => `![image ${i + 1}](${row.b64_json ? `data:${mime};base64,${row.b64_json}` : row.url})`)
+    .map((row, i) => {
+      const rowMime =
+        typeof row?.mime_type === 'string' && /^image\/[a-z0-9.+-]+$/i.test(row.mime_type.trim())
+          ? row.mime_type.trim().toLowerCase()
+          : fallbackMime
+      return `![image ${i + 1}](${row.b64_json ? `data:${rowMime};base64,${row.b64_json}` : row.url})`
+    })
     .join('\n\n')
 }
 
@@ -180,7 +196,9 @@ function responsesAnswer(payload, rows, { model, stream }) {
     status: 'completed',
     result: row.b64_json ?? row.url,
     ...(typeof row.revised_prompt === 'string' ? { revised_prompt: row.revised_prompt } : {}),
-    ...(payload.output_format ? { output_format: payload.output_format } : {}),
+    ...(outputFormatFromRowMime(row.mime_type, payload.output_format)
+      ? { output_format: outputFormatFromRowMime(row.mime_type, payload.output_format) }
+      : {}),
     ...(payload.size ? { size: payload.size } : {}),
     ...(payload.quality ? { quality: payload.quality } : {}),
     ...(payload.background ? { background: payload.background } : {}),
