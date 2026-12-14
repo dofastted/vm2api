@@ -21899,8 +21899,18 @@ mod tests {
             assert_eq!(env["body"]["crag_persona_preset"], "official_full");
             assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
             assert_eq!(env["body"]["messages"].as_array().unwrap().len(), 51);
-            let msg0_txt = env["body"]["messages"][0]["content"][0]["text"]
-                .as_str()
+            let msg0_blocks = env["body"]["messages"][0]["content"].as_array().unwrap();
+            assert!(
+                !msg0_blocks[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<system-reminder>"),
+                "user body must precede relocated system reminder"
+            );
+            let msg0_txt = msg0_blocks
+                .last()
+                .and_then(|b| b.get("text"))
+                .and_then(Value::as_str)
                 .unwrap();
             assert!(msg0_txt.contains("Project custom rule: keep functions small."));
             assert!(!msg0_txt.contains("Anthropic's official CLI"));

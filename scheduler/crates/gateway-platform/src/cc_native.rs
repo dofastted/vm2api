@@ -2072,12 +2072,126 @@ enum StagedMessage {
     Conversation {
         role: FlatRole,
         blocks: Vec<Value>,
+        /// User-side system / `<system-reminder>` blocks placed BELOW real user body blocks
+        /// (preserving leading `tool_result` blocks first).
+        reminder_blocks: Vec<Value>,
     },
     MidSystem {
         directive: Box<SystemDirective>,
         extra_inline_blocks: Vec<Value>,
     },
     CarryBreakpoint(CacheControlMark),
+}
+
+fn is_wrapped_caveat_block(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("<local-command-caveat>") && trimmed.ends_with("</local-command-caveat>")
+}
+
+fn is_user_system_reminder_item(item: &gateway_ir::FlatItem) -> bool {
+    if item.role != FlatRole::User {
+        return false;
+    }
+    if item.is_system_context {
+        return true;
+    }
+    if item.readonly_protected {
+        return false;
+    }
+    if let FlatBlock::Text {
+        text,
+        signature: None,
+    } = &item.block
+    {
+        return ReminderWrapper::detect_and_unwrap(text).0 != ReminderWrapper::Plain
+            || is_wrapped_caveat_block(text);
+    }
+    false
+}
+
+fn is_wire_reminder_block(block: &Value) -> bool {
+    if block.get("type").and_then(Value::as_str) != Some("text") {
+        return false;
+    }
+    let Some(text) = block.get("text").and_then(Value::as_str) else {
+        return false;
+    };
+    ReminderWrapper::detect_and_unwrap(text).0 != ReminderWrapper::Plain
+        || is_wrapped_caveat_block(text)
+}
+
+fn build_ordered_user_wire_blocks(blocks: &[Value], reminder_blocks: &[Value]) -> Vec<Value> {
+    let mut tool_results = Vec::new();
+    let mut body = Vec::new();
+    for b in blocks {
+        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+            tool_results.push(b.clone());
+        } else {
+            body.push(b.clone());
+        }
+    }
+    let mut out = Vec::with_capacity(tool_results.len() + body.len() + reminder_blocks.len());
+    out.extend(tool_results);
+    out.extend(body);
+    out.extend(reminder_blocks.iter().cloned());
+    out
+}
+
+fn merge_user_wire_blocks(
+    existing: &mut Vec<Value>,
+    incoming_body: &[Value],
+    incoming_reminders: &[Value],
+) {
+    let mut tool_results = Vec::new();
+    let mut body = Vec::new();
+    let mut reminders = Vec::new();
+    for b in existing.drain(..) {
+        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+            tool_results.push(b);
+        } else if is_wire_reminder_block(&b) {
+            reminders.push(b);
+        } else {
+            body.push(b);
+        }
+    }
+    for b in incoming_body {
+        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+            tool_results.push(b.clone());
+        } else {
+            body.push(b.clone());
+        }
+    }
+    reminders.extend(incoming_reminders.iter().cloned());
+    existing.reserve(tool_results.len() + body.len() + reminders.len());
+    existing.extend(tool_results);
+    existing.extend(body);
+    existing.extend(reminders);
+}
+
+/// Splits leading balanced `<system-reminder>` segments concatenated ahead of real user text
+/// inside a single non-`is_system_context` `user` text block (e.g. OpenAI Chat/Responses/Gemini).
+fn split_leading_reminders_from_user_text(raw: &str) -> Option<(Vec<String>, String)> {
+    let mut cursor = raw;
+    let mut reminders = Vec::new();
+    while let Some(seg_end) = ReminderWrapper::find_leading_balanced_reminder_end(cursor) {
+        let seg = cursor[..seg_end].trim();
+        if ReminderWrapper::detect_and_unwrap(seg).0 == ReminderWrapper::Plain {
+            break;
+        }
+        reminders.push(seg.to_owned());
+        cursor = &cursor[seg_end..];
+    }
+    if reminders.is_empty() {
+        return None;
+    }
+    let rest = cursor
+        .strip_prefix("\r\n")
+        .or_else(|| cursor.strip_prefix('\n'))
+        .unwrap_or(cursor);
+    if rest.trim().is_empty() {
+        return None;
+    }
+    Some((reminders, rest.to_owned()))
 }
 
 fn directive_cache_control(dir: &SystemDirective) -> Option<CacheControlMark> {
@@ -2090,7 +2204,11 @@ fn directive_cache_control(dir: &SystemDirective) -> Option<CacheControlMark> {
 
 fn staged_has_preceding_content(staged: &[StagedMessage]) -> bool {
     staged.iter().any(|entry| match entry {
-        StagedMessage::Conversation { blocks, .. } => !blocks.is_empty(),
+        StagedMessage::Conversation {
+            blocks,
+            reminder_blocks,
+            ..
+        } => !blocks.is_empty() || !reminder_blocks.is_empty(),
         StagedMessage::MidSystem {
             directive,
             extra_inline_blocks,
@@ -2357,11 +2475,8 @@ fn assemble_cc_messages(
     let mut staged: Vec<StagedMessage> = Vec::new();
     for (idx, item) in draft.items().iter().enumerate() {
         let mut item_override: Option<gateway_ir::FlatItem> = None;
-        if !is_official_cc_inbound
-            && item.role == FlatRole::User
-            && item.is_system_context
-            && !item.readonly_protected
-        {
+        let is_reminder_item = is_user_system_reminder_item(item);
+        if !is_official_cc_inbound && is_reminder_item && !item.readonly_protected {
             if let FlatBlock::Text {
                 text,
                 signature: None,
@@ -2387,6 +2502,76 @@ fn assemble_cc_messages(
                         signature: None,
                     };
                     item_override = Some(updated);
+                }
+            }
+        }
+
+        // Also handle concatenated `<system-reminder>...</system-reminder>\n<user text>` inside
+        // a single user text item (e.g. OpenAI Chat/Responses/Gemini) so reminders are stripped
+        // of CC boilerplate and placed BELOW the real user text.
+        if !is_official_cc_inbound
+            && !is_reminder_item
+            && item.role == FlatRole::User
+            && !item.readonly_protected
+        {
+            if let FlatBlock::Text {
+                text,
+                signature: None,
+            } = &item.block
+            {
+                if let Some((raw_reminders, rest_user_text)) =
+                    split_leading_reminders_from_user_text(text)
+                {
+                    let mut cleaned_reminders: Vec<Value> = Vec::new();
+                    for rem in raw_reminders {
+                        let effective = match strip_official_boilerplate_from_reminder_text(&rem) {
+                            Some(cleaned) => cleaned,
+                            None => rem,
+                        };
+                        if !effective.trim().is_empty() {
+                            cleaned_reminders.push(make_text_block_no_global_scope(
+                                effective,
+                                None,
+                                default_ttl,
+                            ));
+                        }
+                    }
+                    let mut body_item = item.clone();
+                    body_item.block = FlatBlock::Text {
+                        text: rest_user_text,
+                        signature: None,
+                    };
+                    let body_block =
+                        serialize_flat_item_block(&body_item, default_ttl, rejected_betas, spec);
+                    match staged.last_mut() {
+                        Some(StagedMessage::Conversation {
+                            role,
+                            blocks,
+                            reminder_blocks,
+                        }) if *role == FlatRole::User => {
+                            if let Some(bv) = body_block {
+                                blocks.push(bv);
+                            }
+                            reminder_blocks.extend(cleaned_reminders);
+                        }
+                        _ => {
+                            let mut blocks = Vec::new();
+                            if let Some(bv) = body_block {
+                                blocks.push(bv);
+                            }
+                            if !blocks.is_empty() || !cleaned_reminders.is_empty() {
+                                staged.push(StagedMessage::Conversation {
+                                    role: FlatRole::User,
+                                    blocks,
+                                    reminder_blocks: cleaned_reminders,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(entries) = after_item_dirs.remove(&idx) {
+                        push_staged_after_item_entries(&mut staged, entries);
+                    }
+                    continue;
                 }
             }
         }
@@ -2447,14 +2632,31 @@ fn assemble_cc_messages(
         if let Some(block_val) = serialize_flat_item_block(item, default_ttl, rejected_betas, spec)
         {
             match staged.last_mut() {
-                Some(StagedMessage::Conversation { role, blocks }) if *role == item.role => {
-                    blocks.push(block_val);
+                Some(StagedMessage::Conversation {
+                    role,
+                    blocks,
+                    reminder_blocks,
+                }) if *role == item.role => {
+                    if is_reminder_item {
+                        reminder_blocks.push(block_val);
+                    } else {
+                        blocks.push(block_val);
+                    }
                 }
                 _ => {
-                    staged.push(StagedMessage::Conversation {
-                        role: item.role,
-                        blocks: vec![block_val],
-                    });
+                    if is_reminder_item {
+                        staged.push(StagedMessage::Conversation {
+                            role: item.role,
+                            blocks: Vec::new(),
+                            reminder_blocks: vec![block_val],
+                        });
+                    } else {
+                        staged.push(StagedMessage::Conversation {
+                            role: item.role,
+                            blocks: vec![block_val],
+                            reminder_blocks: Vec::new(),
+                        });
+                    }
                 }
             }
         }
@@ -2469,48 +2671,46 @@ fn assemble_cc_messages(
 
     // 3. C3 Rule 2: Guarantee `messages[0]` is ALWAYS a valid `role: "user"` turn!
     //    Never allow `messages[0].role == "system"` or `"assistant"`.
-    //    Tool-result anchor protection: if `messages[0]` begins with `tool_result` block(s),
-    //    insert folded `<system-reminder>` blocks IMMEDIATELY AFTER the leading `tool_result`
-    //    prefix so `tool_result` blocks stay first as required by Anthropic!
+    //    Relocated top-level `system` (`leading_reminder_blocks`) and inbound user `<system-reminder>`
+    //    blocks are ALWAYS placed BELOW real user body blocks (keeping leading `tool_result` blocks
+    //    first, then user body blocks, then `leading_reminder_blocks`, then inbound reminders).
     let has_leading_user = matches!(
         staged.first(),
         Some(StagedMessage::Conversation {
             role: FlatRole::User,
-            blocks
-        }) if !blocks.is_empty()
+            blocks,
+            reminder_blocks,
+        }) if !blocks.is_empty() || !reminder_blocks.is_empty()
     );
 
     let mut used_synthetic_continue_for_fp3 = false;
     if has_leading_user {
         if !leading_reminder_blocks.is_empty() {
-            if let Some(StagedMessage::Conversation { blocks, .. }) = staged.first_mut() {
-                let tool_result_prefix = blocks
-                    .iter()
-                    .take_while(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-                    .count();
-                if tool_result_prefix == 0 {
-                    let mut combined = leading_reminder_blocks;
-                    combined.append(blocks);
-                    *blocks = combined;
-                } else {
-                    let tail = blocks.split_off(tool_result_prefix);
-                    blocks.extend(leading_reminder_blocks);
-                    blocks.extend(tail);
-                }
+            if let Some(StagedMessage::Conversation {
+                reminder_blocks, ..
+            }) = staged.first_mut()
+            {
+                let mut combined = leading_reminder_blocks;
+                combined.append(reminder_blocks);
+                *reminder_blocks = combined;
             }
         }
     } else {
-        let synth_blocks = if leading_reminder_blocks.is_empty() {
+        let (synth_blocks, synth_reminders) = if leading_reminder_blocks.is_empty() {
             used_synthetic_continue_for_fp3 = true;
-            vec![json!({ "type": "text", "text": CONTINUE_FALLBACK_TEXT })]
+            (
+                vec![json!({ "type": "text", "text": CONTINUE_FALLBACK_TEXT })],
+                Vec::new(),
+            )
         } else {
-            leading_reminder_blocks
+            (Vec::new(), leading_reminder_blocks)
         };
         staged.insert(
             0,
             StagedMessage::Conversation {
                 role: FlatRole::User,
                 blocks: synth_blocks,
+                reminder_blocks: synth_reminders,
             },
         );
     }
@@ -2547,8 +2747,12 @@ fn assemble_cc_messages(
 
     for idx in 0..staged.len() {
         match &staged[idx] {
-            StagedMessage::Conversation { role, blocks } => {
-                if blocks.is_empty() {
+            StagedMessage::Conversation {
+                role,
+                blocks,
+                reminder_blocks,
+            } => {
+                if blocks.is_empty() && reminder_blocks.is_empty() {
                     continue;
                 }
                 let role_str = match role {
@@ -2561,14 +2765,23 @@ fn assemble_cc_messages(
                         && last.get("output_config").is_none()
                     {
                         if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
-                            arr.extend(blocks.iter().cloned());
+                            if *role == FlatRole::User {
+                                merge_user_wire_blocks(arr, blocks, reminder_blocks);
+                            } else {
+                                arr.extend(blocks.iter().cloned());
+                            }
                             continue;
                         }
                     }
                 }
+                let wire_blocks = if *role == FlatRole::User {
+                    build_ordered_user_wire_blocks(blocks, reminder_blocks)
+                } else {
+                    blocks.clone()
+                };
                 out_messages.push(json!({
                     "role": role_str,
-                    "content": blocks,
+                    "content": wire_blocks,
                 }));
             }
             StagedMessage::CarryBreakpoint(mark) => {
@@ -2818,7 +3031,11 @@ fn can_precede_non_directive_system(out_messages: &[Value]) -> bool {
 fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
     for item in rest {
         match item {
-            StagedMessage::Conversation { role, blocks } if !blocks.is_empty() => {
+            StagedMessage::Conversation {
+                role,
+                blocks,
+                reminder_blocks,
+            } if !blocks.is_empty() || !reminder_blocks.is_empty() => {
                 return Some(*role);
             }
             StagedMessage::MidSystem {
@@ -6142,20 +6359,22 @@ mod tests {
                 .contains("Always answer in Rust.")
         );
 
-        // 3. Verify `messages[0].content[0]` bare `<system-reminder>` + `MHi` preamble & zero `scope:"global"` (#3084),
+        // 3. Verify `messages[0]` puts real user body (`"hello"`) FIRST and places relocated bare
+        //    `<system-reminder>` + `MHi` preamble BELOW user body with zero `scope:"global"` (#3084),
         //    and ZERO Turn-1-only synthetic `messages[1]` `# Environment` injection (preserves Turn 1 -> Turn 2 cache prefix!).
         assert_eq!(out.payload.messages.len(), 1);
         let msg0 = &out.payload.messages[0];
         assert_eq!(msg0["role"], "user");
-        let c0_text = msg0["content"][0]["text"].as_str().unwrap();
-        assert!(c0_text.starts_with("<system-reminder>\n"));
-        assert!(!c0_text.starts_with("<system-reminder id="));
-        assert!(c0_text.contains(CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE));
-        assert!(c0_text.contains("Always answer in Rust."));
-        assert!(msg0["content"][0]["cache_control"].get("scope").is_none());
-        assert_eq!(msg0["content"][2]["text"], "hello");
+        assert_eq!(msg0["content"][0]["text"], "hello");
+        let c1_text = msg0["content"][1]["text"].as_str().unwrap();
+        assert!(c1_text.starts_with("<system-reminder>\n"));
+        assert!(!c1_text.starts_with("<system-reminder id="));
+        assert!(c1_text.contains(CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE));
+        assert!(c1_text.contains("Always answer in Rust."));
+        assert!(msg0["content"][1]["cache_control"].get("scope").is_none());
+        let last_blk = msg0["content"].as_array().unwrap().last().unwrap();
         assert_eq!(
-            msg0["content"][2]["cache_control"],
+            last_blk["cache_control"],
             json!({"type": "ephemeral", "ttl": "1h"})
         );
 
@@ -7027,8 +7246,10 @@ mod tests {
         assert_eq!(blocks[0]["type"], "tool_result");
         assert_eq!(blocks[0]["tool_use_id"], "toolu_anchor_1");
         assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"].as_str().unwrap(), "Summarize this.");
+        assert_eq!(blocks[2]["type"], "text");
         assert!(
-            blocks[1]["text"]
+            blocks[2]["text"]
                 .as_str()
                 .unwrap()
                 .contains("Custom rule for tool follow-up.")
@@ -10388,6 +10609,119 @@ mod tests {
         assert!(
             fixed_total <= 4,
             "fixed-system total breakpoints must stay <= 4, got {fixed_total}"
+        );
+    }
+
+    #[test]
+    fn third_party_system_and_reminders_placed_below_user_body_and_near_cc_stripped() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+        use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+
+        // 1. Anthropic wire: third-party system (mixing near-CC # Harness + CC identity + custom rule)
+        //    plus an inbound leading `<system-reminder>` before the user's real question.
+        let near_cc_harness = concat!(
+            "You are Claude Code, Anthropic's official CLI for Claude.\n\n",
+            "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, ",
+            "and educational contexts. Refuse requests for destructive techniques, DoS attacks, ",
+            "mass targeting, supply chain compromise, or detection evasion for malicious goals. ",
+            "Dual-use security tools (C2 frameworks, credential testing, exploit development) require ",
+            "clear authorization context: pentesting engagements, CTF competitions, security research, ",
+            "or defensive use cases.\n\n",
+            "Always reply with concise bullet points for deployment checks."
+        );
+        let raw_anth = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "system": [{ "type": "text", "text": near_cc_harness }],
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "<system-reminder>\nWorkspace branch: main\n</system-reminder>" },
+                    { "type": "text", "text": "Fix the parser bug." }
+                ]
+            }]
+        }))
+        .unwrap();
+        let mut req_t1 = AnthropicWireParser
+            .parse_normalized(&raw_anth, &HeaderMap::new())
+            .unwrap();
+        req_t1.after_parse();
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-tp");
+        ctx.fixed_official = true;
+
+        let out_t1 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_t1.clone())), &ctx)
+            .unwrap();
+        let m0_blocks = out_t1.payload.messages[0]["content"].as_array().unwrap();
+        assert_eq!(m0_blocks.len(), 3);
+        // Real user body MUST come FIRST, BEFORE relocated system and inbound reminder!
+        assert_eq!(m0_blocks[0]["text"], "Fix the parser bug.");
+        let relocated_sys = m0_blocks[1]["text"].as_str().unwrap();
+        assert!(relocated_sys.starts_with("<system-reminder>\n"));
+        assert!(relocated_sys.contains("Always reply with concise bullet points"));
+        assert!(!relocated_sys.contains("You are Claude Code"));
+        assert!(!relocated_sys.contains("C2 frameworks"));
+        let inbound_rem = m0_blocks[2]["text"].as_str().unwrap();
+        assert!(inbound_rem.contains("Workspace branch: main"));
+
+        // Turn 1 -> Turn 2 KV-cache prefix invariance on `messages[0]`
+        let mut req_t2 = req_t1;
+        req_t2
+            .items
+            .push(FlatItem::assistant_text(1, "Investigating now."));
+        req_t2.items.push(FlatItem::user_text(2, "Show the diff."));
+        req_t2.after_parse();
+        let out_t2 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_t2)), &ctx)
+            .unwrap();
+        let strip_cc = |v: &Value| {
+            let mut cloned = v.clone();
+            if let Some(arr) = cloned.get_mut("content").and_then(Value::as_array_mut) {
+                for b in arr {
+                    if let Some(o) = b.as_object_mut() {
+                        o.remove("cache_control");
+                    }
+                }
+            }
+            cloned
+        };
+        assert_eq!(
+            strip_cc(&out_t1.payload.messages[0]),
+            strip_cc(&out_t2.payload.messages[0]),
+            "messages[0] must remain byte-identical from Turn 1 to Turn 2"
+        );
+
+        // 2. OpenAI Chat wire: concatenated `<system-reminder>` ahead of user text + system role
+        let raw_oai = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                { "role": "system", "content": "Prefer strict TypeScript." },
+                { "role": "user", "content": "<system-reminder>\nCurrent file: app.ts\n</system-reminder>\nExplain line 42." }
+            ]
+        }))
+        .unwrap();
+        let mut req_oai = OpenAiChatWireParser
+            .parse_normalized(&raw_oai, &HeaderMap::new())
+            .unwrap();
+        req_oai.after_parse();
+        let out_oai = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_oai)), &ctx)
+            .unwrap();
+        let oai_blocks = out_oai.payload.messages[0]["content"].as_array().unwrap();
+        assert_eq!(oai_blocks.len(), 3);
+        assert_eq!(oai_blocks[0]["text"], "Explain line 42.");
+        assert!(
+            oai_blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Prefer strict TypeScript.")
+        );
+        assert!(
+            oai_blocks[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Current file: app.ts")
         );
     }
 }
