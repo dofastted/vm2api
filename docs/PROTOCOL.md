@@ -57,6 +57,8 @@
 
 四闸不全 → 非官方，走人设。虚拟机测试入站会先铺 4 块官方 system + 官方 UA，因此分类为 `claude_code_official`。
 
+在 `claude_code_only` 下，直连的 Agent SDK 主 CLI 会话即使未声明 `Edit`，也可判为 `official_direct`：必须通过常规直连校验，UA 为 `claude-cli/<ver> (external, <entrypoint>, agent-sdk/<ver>)`，计费头入口与 UA 一致且 `fp3` 验证通过，使用官方主 CLI 系统提示前缀，且工具全部为官方名称并包含 `Bash`（或 `PowerShell`）和 `Read`；中转判定不变。
+
 ## 非官方人设
 
 每次请求热读 `routing.compatibility`（改盘无需重启 Node）。仓库配置为：
@@ -124,7 +126,7 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 
 `routing.compatibility.preserve_pruned_tool_results: true` 可为槽位推理开启 DSH 工具结果裁剪保护；缺省关闭，API 直连端点不启用。`routing.compatibility.tool_result_prune_cache_mib` 配置进程内缓存总上限（支持 `16` / `32` / `64` / `128` MiB，缺省 `32`），保存后热生效；面板在「设置 → 协议 → 工具调用历史」里可配。它不会修改客户端配置或路由粘性。
 
-`routing.compatibility.crag_drop_foreign_thinking` 让 CRAG print 在发出前丢掉不是本账号签发的 thinking 块，三态：
+旧版 Node 链路的 `routing.compatibility.crag_drop_foreign_thinking` 让 CRAG print 在发出前丢掉不是本账号签发的 thinking 块，三态（不控制 Rust 网关的「思考签名」）：
 
 - `false`（缺省）：不丢，原样重放调用方历史，等上游回 thinking 签名 400 再修。
 - `'foreign_only'`：只丢 `thinking_signature_owners` 里**记在别账号**上的块；没有记录的保留。换槽后不必先撞一次签名 400，也不会因签名记录不完整（清库、记录开始前的老会话）误丢本账号的 thinking。
@@ -208,7 +210,7 @@ CRAG 声明 `provider_managed_tools_v1` 且支持对应工具时使用独立的 
 
 ## thinking 历史与签名
 
-出站前 `stripInvalidThinkingBlocks` 保留可回放的历史思维块：
+旧版 Node 链路在出站前用 `stripInvalidThinkingBlocks` 保留可回放的历史思维块（Rust 网关的独立开关见下文）：
 
 1. `thinking` 即使文本为空，只要有完整签名也保留；这是 `display: omitted` 的正常响应形态。
 2. Opus / Sonnet / Haiku 5.5：非空且非 dummy 的签名都算有效，不看长度；`redacted_thinking` 有 `data` 就留，没有 `data` 时再看签名。历史里只要有一块无效，整段 thinking / `redacted_thinking` 都拆掉，只留正文；拆完没有内容的轮删掉。全部有效时不拆。
@@ -227,7 +229,14 @@ native CLI 对已有缓存 marker 的 wire system 直接保留块边界、显式
 
 长度够的签名原样转发，由 Anthropic 验。5.5 的非 dummy 签名在非保留路径原样转发，不按 24 字符预过滤；保留路径仍要求不少于 24。签名是 opaque 加密内容，当前模型 / 账户 / 会话前缀不匹配时可能被丢弃或返回 400 `Invalid \`signature\` in \`thinking\` block`。网关不伪造真实签名，也不给缺签名的块补空字段。切换账号时不改写已有签名；`cli-node` 仍按现有登录 / fallback 逻辑清理签名块。
 
-`routing.failover.signature_repair=true`（设置页「探测 → 签名修复」）才走 `signature_repairable` 的 `repair-and-retry`（剥 thinking 历史 + 删 `body.thinking` 后重试一次），客户端只看到 200。关闭时包括 cli-hop 在内都原样透传 400；`cli-node` 自身行为不受该面板开关改变。
+### Rust 网关：思考签名设置
+
+「设置 → 思考签名」分别控制 Rust 网关的 Anthropic 和 Google 历史签名，两项默认关闭。保存后从下一次请求生效，既有会话的前缀缓存也按保留策略隔离。开关不改变模型新返回的签名。
+
+- `routing.compatibility.preserve_thinking_signatures`：Anthropic 账号与 API 直连。关闭时剥离历史 `thinking.signature` 和 `redacted_thinking`，包括同账号签发的内容；不发送无签名的思考块。开启时保留 Anthropic 原签名和 `redacted_thinking`，切槽及后续轮次也不按账号归属过滤。不同厂商的签名不能混用。
+- `routing.compatibility.craggemini_preserve_thought_signatures`：Google 账号清洗链路，详见下文「Google 思考签名」。
+
+`routing.failover.signature_repair`（设置 → 账号池 → 重试与切号）是独立的错误恢复开关，默认关闭。开启后，保留签名的 Anthropic 请求遇到上游 `400 Invalid signature in thinking` 时，在同一槽位剥离历史签名重试一次，最终结果取决于重试。已剥离的请求不会重复修复。`cli-node` 自身行为不受该面板开关改变。
 
 `routing.compatibility.thinking_display` 默认 `summarized`（设置 → 协议 → thinking 显示；缺省即开，显式 `passthrough` 关闭）。只改已经打开的 thinking（`adaptive` / `enabled`）：`omitted`、`updates`，以及 Opus 4.7+、5 系列、Haiku 5.5、Fable、Mythos 上没写 display 的请求，出站改成 `summarized`。其它值、`disabled`、没开 thinking 不动。改写在 beta 计算之前，所以被改掉的 `updates` 不再带 `thinking-display-updates-2026-08-18`。`passthrough` 时 `updates` 仍只在出站 beta 声明该 token 时保留，否则降成 `omitted`。分类器请求不经过这条出站改写。
 
@@ -235,11 +244,13 @@ native CLI 对已有缓存 marker 的 wire system 直接保留块边界、显式
 
 `routing.codex.skip_session_gate` 为布尔开关，缺省 `false`，可通过 `PUT /api/panel/routing` 局部保存（例如 `{"codex":{"skip_session_gate":true}}`），热生效；非布尔保存值返回 400，旧配置文件的非法值归一为 `false`。启用后，Codex Responses 及转换到 Responses 的兼容入口（Chat、Completions，以及已允许的跨协议入口）仅在请求 body 与内部会话均未携带 `previous_response_id` 时跳过 Rust SessionGate 的单会话 FIFO；任一处携带该字段仍串行。会话粘性选槽、出站 `outbound_session_id` 与缓存复用保持原样，席位计数、节点并发及子代理上限仍生效。独立搜索和图片入口不受此开关影响。
 
-Codex 目录客户端 `auto` 跟随官方 npm 发布；网络不可用且没有缓存时使用已核实的 `0.170.0`。推理 UA 单独配置：手动填写优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录高版本），已部署机既有的自定义 UA 保持不变。内核保留所选画像的 originator/version，忽略下游伪造的身份与设备证明头。
+Codex 目录客户端 `auto` 跟随官方 npm 发布；网络不可用且没有缓存时使用已核实的 `0.177.3`。面板手动测试的入站 UA 使用解析后的目录客户端版本。推理 UA 单独配置：手动填写优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录高版本），已部署机既有的自定义 UA 保持不变。内核保留所选画像的 originator/version，忽略下游伪造的身份与设备证明头。
 
-GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不在网关改名，也不按型号猜测能力、可用性或价格。静态回退目录补齐官方参考目录中的 `gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.1-sol`、`gpt-6.1-terra` 与 `gpt-5.6-sol/terra/luna`，这些 ID 默认启用，账号目录确认后立即可调度；回退目录之外、同步新发现的陌生 ID 仍默认关闭，管理员启用后才调度。回退目录的新增代次由 `gpt_model_policy.seed_version` 守护，对已同步过的实例一次性补齐，不整体合并回退目录，以免复活上游已下线的旧型号。6.2 两款尚无官方公布价目，内置价表不臆造，其用量按未计价处理。Responses、Chat 和 Completions 的 `ultra` 推理档位原样保留；Completions 也保留显式 `reasoning` / `reasoning_effort`。槽位测试、定时计划和日志支持该档位，具体模型是否接受由上游判断。
+GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不在网关改名，也不按型号猜测能力、可用性或价格。静态回退目录补齐官方参考目录中的 `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.1-sol`、`gpt-6.1-terra` 与 `gpt-5.6-sol/terra/luna`，这些 ID 默认启用，账号目录确认后立即可调度；回退目录之外、同步新发现的陌生 ID 仍默认关闭，管理员启用后才调度。回退目录的新增代次由 `gpt_model_policy.seed_version` 守护，对已同步过的实例一次性补齐，不整体合并回退目录，以免复活上游已下线的旧型号。`gpt-6.3-astra` 尚无官方公布价目，内置价表不臆造，其用量按未计价处理。Responses、Chat 和 Completions 的 `ultra` 推理档位原样保留；Completions 也保留显式 `reasoning` / `reasoning_effort`。槽位测试、定时计划和日志支持该档位，具体模型是否接受由上游判断。
 
 `codex.analytics.enabled` 仍默认关闭。启用后的 `codex_thread_initialized` 使用当前槽内采集的系统、系统版本和架构，不读取内核所在控制面宿主。先执行槽位 `collect-identity`；数据不完整时不发送，不伪造环境或 CLI 工具事件。字段、队列和隐私边界见 [面板 API · OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
+
+原生 Codex Responses 的持续模式使用 `reasoning.effort: "disabled"`。网关保留该线值和同级 `reasoning` 参数，不将它转为 `medium`，也不等同于省略 `reasoning` 的 `none` / `off`。`persistent` 是客户端选项名，不是请求档位；实际能力由模型和上游决定。
 
 ## 健康探测缓存
 
@@ -281,12 +292,20 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 
 ## Antigravity / Gemini 路由统一预准入与会话边界（V2）
 
+Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要求每个调用 ID 唯一且恰有一个结果。允许结果乱序并保留原始 ID；缺失、重复或未知 ID 返回 HTTP 400 `unmatched_tool_result`。仅有名称的旧格式仍走原有配对逻辑。一次响应能否下发整批调用取决于所用 Gemini 内核，入口校验不会把历史的多轮响应拼接成一轮。
+
 面向 `target = 'antigravity'` 的四协议入口（Anthropic `/v1/messages`、OpenAI `/v1/chat/completions`、OpenAI `/v1/responses`、Gemini `/v1beta/models/*:(stream)generateContent`）在进入直连透传或 `/infer` 回退前统一经过幂等预准入（SSOT：`src/lib/gemini/prompt-normalizer.mjs::canonicalizeInboundForAntigravity` 与 `src/lib/protocol/gemini-convert.mjs::validateAntigravityTargetAdmission`）：
 
 - **统一清洗与前缀稳定**：剥离上游计费头（`cch=`）、CLI 自报身份与双用途工作区标签、C0/ANSI 控制符与全层级 `cache_control`；8 类保留宿主标签（含孤立开/闭标签）无条件改名避让，TypeScript 泛型不受影响；对话中段 `system`/`developer` 就地折叠为相邻 `user` 轮的 `<system-reminder>`，不改动 `system_sha256` 与历史前缀摘要；内联 `text/*` 文档块就地展开为纯文本；工具 `toolSummary` 参数自动改写为 `_client_toolSummary` 并在回包还原。
 - **Fail-Closed 400 准入**：单轮合并 `user` 文本上限 `190,000` UTF-8 字节（超限返回 `400 gemini_invalid_request`，`reason: "prompt_part_too_long"`）；仅允许内联 base64 图片（`image/png`、`image/jpeg`、`image/webp`、`image/gif`），PDF、音视频、BMP、外链 URL、`fileData`/`file_id`、`resource_link`、`item_reference`、孤立工具结果、非图片生成模型的 `candidateCount > 1` / `n > 1`、`logprobs`、`logit_bias`、`prediction`、`background: true`、顶层 `prompt` 与不支持的服务端工具均在选号前返回 `400`，不产生上游 hop 或账号熔断。未知顶层扩展字段按 7 天观测窗口剥离并记入 `hop_meta.acp_calibration.unknown_top_fields_observed`。
   仅 `/v1/responses` 的流式请求在尚未输出时，若 `400 gemini_invalid_request` 的 `details.reason = "prompt_part_too_long"` 且 `limit`、`actual` 均为安全整数、`actual > limit`，（本地预准入与 CRAGGemini 的 `prompt_part_too_long` 信封里的顶层 `limit` / `actual` 都映射成这组 `details`；缺少或非整数则保持原 HTTP 400）改以 HTTP 200 SSE 返回唯一的 `response.failed`（`response.error.code = "context_length_exceeded"`），供客户端压缩历史后重试；不返回 `response.completed` 或 `[DONE]`，仍记失败且不生成用量、不计费。
 - **会话与回包一致性**：无显式会话种子、无客户端工具且非状态化 `/v1/responses`（`store: false` 或非 Responses 协议）的单轮请求附带 `X-Craggemini-Session-Ephemeral: 1`，不污染常驻会话池；`/v1/responses` 携带 `previous_response_id` 且仅提交增量输入时，若映射缺失/过期或跨账号无完整历史，立即返回 `404 conversation_not_found`（`retryable: false`），不静默丢失前序上下文。直连透传与回退双路径统一强制 `stopSequences`、`maxOutputTokens`、`thinking.display = "omitted"`、`disableParallelTools` 与 `stream_options.include_usage` 口径，绝不向客户端暴露底层原生会话 ID。
+
+### Google 思考签名
+
+「设置 → 思考签名 → 保留 Google 思考签名」和「系统提示词 → Google → 保留思考签名（thoughtSignature）」共用 `routing.compatibility.craggemini_preserve_thought_signatures`，默认关闭。Rust 网关的 Google 账号清洗链路在入站、切槽重试和切槽后续轮次使用同一策略：关闭时移除历史思考、文本和函数调用上的 Gemini 签名；开启时保留真实签名，不按槽位归属过滤。兼容 `thought_signature`，不生成占位签名，不改工具参数中的同名业务字段。
+
+该开关独立于 WAF，不影响切槽时的会话重置、Google API Key 直连、Google AI Plan、Anthropic 签名或返回给客户端的新签名。
 
 ### Gemini 流终态验证
 

@@ -22,9 +22,9 @@ use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
-    authenticate_and_gate_quota, authenticate_and_peek_quota, current_time_ms, extract_client_ip,
-    extract_device_id, is_internal_token_authorized, is_model_allowed_by_key,
-    localized_error_response, resolve_request_id,
+    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, current_time_ms,
+    extract_client_ip, extract_device_id, is_internal_token_authorized, is_model_allowed_by_key,
+    localized_error_response, resolve_request_id, rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::body::Body;
@@ -499,22 +499,38 @@ pub async fn handle_native_interactions(
         );
     };
 
+    let routing_snap = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
+    let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let req_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(eff_deadline_ms);
     let body_limit = crate::config::resolve_inbound_body_limit_bytes(
-        &dp.fleet_store.routing().raw,
+        &routing_snap.raw,
         state.max_body_bytes.max(100 * 1024 * 1024),
     );
     let (mut parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
-        Ok(b) => b,
-        Err(e) => {
-            return localized_error_response(
-                WireProtocol::Gemini,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
-            );
-        }
-    };
+    let raw_bytes =
+        match tokio::time::timeout_at(req_deadline, axum::body::to_bytes(body, body_limit)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    413,
+                    "payload_too_large",
+                    format!("request body error: {e}"),
+                );
+            }
+            Err(_) => {
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    504,
+                    "gateway_timeout",
+                    format!(
+                        "Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                    ),
+                );
+            }
+        };
     let plain_bytes =
         match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
             Ok(b) => b,
@@ -544,17 +560,20 @@ pub async fn handle_native_interactions(
             }
         };
 
-    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota(
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
+        &state.handover,
         state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         WireProtocol::Gemini,
         true,
+        req_deadline,
+        format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
     )
     .await
     {
-        Ok(res) => res,
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
@@ -562,10 +581,15 @@ pub async fn handle_native_interactions(
     let access = match authorize_google_ai_plan_key(&api_key, &parts.headers, &snap) {
         Ok(a) => a,
         Err((status, code, msg)) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
-                dp.auth_store
-                    .rollback_rpm(api_key.id.as_str(), reset_ms)
-                    .await;
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    reservation,
+                    req_deadline,
+                )
+                .await;
             }
             return localized_error_response(WireProtocol::Gemini, status, code, msg);
         }
@@ -576,10 +600,15 @@ pub async fn handle_native_interactions(
         match rewrite_native_interactions_request(&plain_bytes, &cfg) {
             Ok(v) => v,
             Err(msg) => {
-                if let Some(reset_ms) = rpm_reset_at_ms {
-                    dp.auth_store
-                        .rollback_rpm(api_key.id.as_str(), reset_ms)
-                        .await;
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reservation,
+                        req_deadline,
+                    )
+                    .await;
                 }
                 return localized_error_response(WireProtocol::Gemini, 400, "invalid_request", msg);
             }
@@ -587,10 +616,15 @@ pub async fn handle_native_interactions(
     let rewritten_body = Bytes::from(rewritten_bytes);
 
     if !api_key.allows_model(spec.id) {
-        if let Some(reset_ms) = rpm_reset_at_ms {
-            dp.auth_store
-                .rollback_rpm(api_key.id.as_str(), reset_ms)
-                .await;
+        if let Some(reservation) = rpm_reservation {
+            rollback_rpm_bounded(
+                dp,
+                &state.handover,
+                api_key.id.as_str(),
+                reservation,
+                req_deadline,
+            )
+            .await;
         }
         return localized_error_response(
             WireProtocol::Gemini,
@@ -600,18 +634,45 @@ pub async fn handle_native_interactions(
         );
     }
 
-    let conc_permit =
-        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::Gemini).await {
-            Ok(p) => p,
-            Err(resp) => {
-                if let Some(reset_ms) = rpm_reset_at_ms {
-                    dp.auth_store
-                        .rollback_rpm(api_key.id.as_str(), reset_ms)
-                        .await;
-                }
-                return resp;
+    let conc_permit = match tokio::time::timeout_at(
+        req_deadline,
+        acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::Gemini),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(resp)) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    reservation,
+                    req_deadline,
+                )
+                .await;
             }
-        };
+            return resp;
+        }
+        Err(_) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    reservation,
+                    req_deadline,
+                )
+                .await;
+            }
+            return localized_error_response(
+                WireProtocol::Gemini,
+                504,
+                "gateway_timeout",
+                format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+            );
+        }
+    };
 
     // Build excluded node list: keep ONLY GeminiEnv nodes with ready Google AI Plan OAuth credentials.
     let mut exclude_nodes: Vec<NodeKey> = Vec::new();
@@ -636,13 +697,42 @@ pub async fn handle_native_interactions(
     let allowed_node_keys = access.allowed_node_keys;
     let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
 
+    let max_attempts = eff_cfg
+        .resolve_gemini_max_switches(&routing_snap.raw)
+        .saturating_add(1)
+        .min(eff_cfg.max_total_attempts.max(1))
+        .min(eff_cfg.effective_account_cap())
+        .clamp(1, 3) as u32;
+
     let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
     let mut last_err_status = StatusCode::SERVICE_UNAVAILABLE;
     let mut last_err_msg = "No eligible Google AI Plan account available".to_owned();
     let mut last_raw_err: Option<(StatusCode, HeaderMap, Vec<u8>)> = None;
     let mut last_failure_report = FailureReport::default();
 
-    for attempt_no in 1..=3u32 {
+    for attempt_no in 1..=max_attempts {
+        let acq_rem = req_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if acq_rem.is_zero() {
+            if let Some((guard, _)) = active_lease.take() {
+                if attempt_no > 1 {
+                    let _ = guard.release_failure(
+                        ReleaseOutcome::Error,
+                        std::mem::take(&mut last_failure_report),
+                        None,
+                    );
+                } else {
+                    let _ = guard.release_aborted(Some("pre_commit_deadline_exceeded".into()));
+                }
+            }
+            if last_raw_err.is_none() {
+                last_err_status = StatusCode::GATEWAY_TIMEOUT;
+                last_err_msg = format!(
+                    "Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                );
+            }
+            break;
+        }
+        let max_wait_ms = Some(acq_rem.as_millis().min(u64::MAX as u128) as u64);
         let acq_req = AcquireRequest {
             request_id: req_id.clone(),
             attempt_no,
@@ -688,11 +778,17 @@ pub async fn handle_native_interactions(
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            transient_tried_nodes: Vec::new(),
+            is_tool_continuation: false,
+            max_wait_ms,
         };
 
         let acquired = if let Some((prev_guard, _)) = active_lease.take() {
             let fail_rep = std::mem::take(&mut last_failure_report);
-            match prev_guard.switch_to(fail_rep, acq_req).await {
+            match prev_guard
+                .switch_to_before(fail_rep, acq_req, req_deadline)
+                .await
+            {
                 Ok((next, guard)) => {
                     active_lease = Some((guard, next.clone()));
                     next
@@ -700,7 +796,11 @@ pub async fn handle_native_interactions(
                 Err(_) => break,
             }
         } else {
-            match dp.engine.acquire(acq_req).await {
+            match dp
+                .engine
+                .acquire_with_deadline(acq_req, Some(req_deadline))
+                .await
+            {
                 Ok(acq) => {
                     let guard = LeaseGuard::with_node(
                         Arc::clone(&dp.engine),
@@ -712,10 +812,15 @@ pub async fn handle_native_interactions(
                 }
                 Err(sched_err) => {
                     if attempt_no == 1 {
-                        if let Some(reset_ms) = rpm_reset_at_ms {
-                            dp.auth_store
-                                .rollback_rpm(api_key.id.as_str(), reset_ms)
-                                .await;
+                        if let Some(reservation) = rpm_reservation {
+                            rollback_rpm_bounded(
+                                dp,
+                                &state.handover,
+                                api_key.id.as_str(),
+                                reservation,
+                                req_deadline,
+                            )
+                            .await;
                         }
                     }
                     let (msg, _) = summarize_schedule_error(&sched_err);
@@ -734,20 +839,49 @@ pub async fn handle_native_interactions(
             exclude_nodes.push(acquired.selected_node.node_key.clone());
         }
 
-        match gap_client
-            .dispatch_prewritten_native_interactions(
+        let dispatch_rem = req_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if dispatch_rem.is_zero() {
+            if let Some((guard, _)) = active_lease.take() {
+                let _ = guard.release_aborted(Some("pre_commit_deadline_exceeded".into()));
+            }
+            if last_raw_err.is_none() {
+                last_err_status = StatusCode::GATEWAY_TIMEOUT;
+                last_err_msg = format!(
+                    "Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                );
+            }
+            break;
+        }
+        let eff_fb_timeout =
+            std::time::Duration::from_millis(cfg.header_timeout_ms).min(dispatch_rem);
+        let eff_idle_timeout = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
+        let dispatched = match tokio::time::timeout_at(
+            req_deadline,
+            gap_client.dispatch_prewritten_native_interactions_with_timeouts(
                 &env_id,
                 spec.id,
                 rewritten_body.clone(),
                 Some(&cfg),
                 None,
-            )
-            .await
+                Some(eff_fb_timeout),
+                Some(eff_idle_timeout),
+            ),
+        )
+        .await
         {
+            Ok(res) => res,
+            Err(_) => Err(gateway_upstream::GatewayError::UpstreamTimeout(format!(
+                "Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+            ))),
+        };
+
+        match dispatched {
             Ok(mut up_resp) => {
                 if !up_resp.status.is_success() {
                     let mut err_buf = Vec::new();
-                    while let Some(Ok(chunk)) = up_resp.body.next_chunk().await {
+                    while let Ok(Some(Ok(chunk))) =
+                        tokio::time::timeout_at(req_deadline, up_resp.body.next_chunk()).await
+                    {
                         err_buf.extend_from_slice(&chunk);
                         if err_buf.len() > 64 * 1024 {
                             break;
@@ -802,7 +936,10 @@ pub async fn handle_native_interactions(
                         ..FailureReport::default()
                     };
 
-                    if retry_next_account && attempt_no < 3 {
+                    if retry_next_account
+                        && attempt_no < max_attempts
+                        && tokio::time::Instant::now() < req_deadline
+                    {
                         last_failure_report = fail_report;
                         continue;
                     }
@@ -828,8 +965,8 @@ pub async fn handle_native_interactions(
                 }
 
                 // Success! If caller asked for non-streaming JSON (`stream: false`), aggregate cleanly
-                // and fail closed on stream errors or truncation; otherwise stream SSE frames verbatim
-                // while tapping `interaction.completed` / `error` status + usage.
+                // under the request-level pre-commit deadline and 32 MiB size limit; otherwise stream
+                // SSE frames verbatim while preserving independent `stream_idle_timeout_ms`.
                 let lease_guard = active_lease.take().map(|(g, _)| g);
                 let dp_clone = dp.clone();
                 let api_key_clone = api_key.clone();
@@ -841,10 +978,12 @@ pub async fn handle_native_interactions(
                 let device_id_clone = device_id.clone();
 
                 if !client_stream {
+                    const MAX_NATIVE_GAP_NON_STREAM_BYTES: usize = 32 * 1024 * 1024;
                     let mut line_buf = String::new();
                     let mut usage_tuple = (0u64, 0u64, 0u64);
                     let mut final_interaction: Option<Value> = None;
                     let mut stream_err: Option<(u16, String)> = None;
+                    let mut total_bytes: usize = 0;
 
                     let process_line =
                         |line: &str,
@@ -890,9 +1029,20 @@ pub async fn handle_native_interactions(
                             }
                         };
 
-                    while let Some(chunk_res) = up_resp.body.next_chunk().await {
-                        match chunk_res {
-                            Ok(chunk) => {
+                    loop {
+                        match tokio::time::timeout_at(req_deadline, up_resp.body.next_chunk()).await
+                        {
+                            Ok(Some(Ok(chunk))) => {
+                                total_bytes = total_bytes.saturating_add(chunk.len());
+                                if total_bytes > MAX_NATIVE_GAP_NON_STREAM_BYTES {
+                                    stream_err = Some((
+                                        502,
+                                        format!(
+                                            "Google Interactions response exceeded {MAX_NATIVE_GAP_NON_STREAM_BYTES} bytes"
+                                        ),
+                                    ));
+                                    break;
+                                }
                                 line_buf.push_str(&String::from_utf8_lossy(&chunk));
                                 while let Some(nl) = line_buf.find('\n') {
                                     let line = line_buf[..nl].trim_end_matches('\r').to_owned();
@@ -905,13 +1055,32 @@ pub async fn handle_native_interactions(
                                     );
                                 }
                             }
-                            Err(e) => {
-                                stream_err = Some((502, e.to_string()));
+                            Ok(Some(Err(e))) => {
+                                let st = if matches!(
+                                    e.kind,
+                                    gateway_upstream::UpstreamTransportKind::Timeout
+                                        | gateway_upstream::UpstreamTransportKind::IdleTimeout
+                                ) {
+                                    504
+                                } else {
+                                    502
+                                };
+                                stream_err = Some((st, e.to_string()));
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                stream_err = Some((
+                                    504,
+                                    format!(
+                                        "Google Interactions non-streaming deadline ({eff_deadline_ms}ms) exceeded"
+                                    ),
+                                ));
                                 break;
                             }
                         }
                     }
-                    if !line_buf.trim().is_empty() {
+                    if stream_err.is_none() && !line_buf.trim().is_empty() {
                         process_line(
                             line_buf.trim_end_matches('\r'),
                             &mut usage_tuple,
@@ -929,7 +1098,7 @@ pub async fn handle_native_interactions(
                     if stream_err.is_some() || !interaction_ok {
                         let (err_status, err_msg, final_state) = if let Some((st, msg)) = stream_err
                         {
-                            (st, msg, "error")
+                            (st, msg, if st == 504 { "timeout" } else { "error" })
                         } else if let Some(ref inter) = final_interaction {
                             let st_str = inter
                                 .get("status")
@@ -948,9 +1117,22 @@ pub async fn handle_native_interactions(
                             )
                         };
                         if let Some(guard) = lease_guard {
-                            let _ = guard.release_aborted(Some(final_state.to_owned()));
+                            if err_status == 504 {
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status: 504,
+                                        error_class: ErrorClass::Timeout,
+                                        error_message: Some(err_msg.clone()),
+                                        ..FailureReport::default()
+                                    },
+                                    None,
+                                );
+                            } else {
+                                let _ = guard.release_aborted(Some(final_state.to_owned()));
+                            }
                         }
-                        record_native_interactions_usage(
+                        let billing_handoff = enqueue_and_stage_native_interactions_usage(
                             &dp_clone,
                             &api_key_clone,
                             &req_id_clone,
@@ -964,14 +1146,28 @@ pub async fn handle_native_interactions(
                             usage_tuple,
                             client_ip_clone.as_deref(),
                             device_id_clone.as_deref(),
-                        )
-                        .await;
+                        );
                         drop(conc_permit);
-                        drop(inflight);
+                        if let Some((delta, staged)) = billing_handoff {
+                            persist_native_interactions_billing_bounded(
+                                &dp_clone,
+                                delta,
+                                staged,
+                                inflight,
+                                req_deadline,
+                            )
+                            .await;
+                        } else {
+                            drop(inflight);
+                        }
                         return localized_error_response(
                             WireProtocol::Gemini,
                             err_status,
-                            "google_interactions_stream_error",
+                            if err_status == 504 {
+                                "upstream_timeout"
+                            } else {
+                                "google_interactions_stream_error"
+                            },
                             err_msg,
                         );
                     }
@@ -979,7 +1175,7 @@ pub async fn handle_native_interactions(
                     if let Some(guard) = lease_guard {
                         let _ = guard.release_ok(None, None, None);
                     }
-                    record_native_interactions_usage(
+                    let billing_handoff = enqueue_and_stage_native_interactions_usage(
                         &dp_clone,
                         &api_key_clone,
                         &req_id_clone,
@@ -993,10 +1189,20 @@ pub async fn handle_native_interactions(
                         usage_tuple,
                         client_ip_clone.as_deref(),
                         device_id_clone.as_deref(),
-                    )
-                    .await;
+                    );
                     drop(conc_permit);
-                    drop(inflight);
+                    if let Some((delta, staged)) = billing_handoff {
+                        persist_native_interactions_billing_bounded(
+                            &dp_clone,
+                            delta,
+                            staged,
+                            inflight,
+                            req_deadline,
+                        )
+                        .await;
+                    } else {
+                        drop(inflight);
+                    }
                     let mut resp = (
                         StatusCode::OK,
                         [
@@ -1122,7 +1328,7 @@ pub async fn handle_native_interactions(
                             let _ = guard.release_aborted(Some(final_state.to_owned()));
                         }
                     }
-                    record_native_interactions_usage(
+                    let billing_handoff = enqueue_and_stage_native_interactions_usage(
                         &dp_clone,
                         &api_key_clone,
                         &req_id_clone,
@@ -1136,8 +1342,16 @@ pub async fn handle_native_interactions(
                         usage_tuple,
                         client_ip_clone.as_deref(),
                         device_id_clone.as_deref(),
-                    )
-                    .await;
+                    );
+                    drop(tx);
+                    drop(_conc_permit);
+                    if let Some((delta, staged)) = billing_handoff {
+                        let _ = dp_clone
+                            .auth_store
+                            .record_billing_delta_with_stage(delta, staged)
+                            .await;
+                    }
+                    drop(_inflight);
                 });
 
                 let body_stream = stream::unfold(rx, |mut rx| async move {
@@ -1162,7 +1376,9 @@ pub async fn handle_native_interactions(
                 last_err_msg = err.to_string();
                 last_failure_report = FailureReport {
                     http_status: last_err_status.as_u16(),
-                    error_class: if last_err_status == StatusCode::UNAUTHORIZED
+                    error_class: if err.is_timeout() {
+                        ErrorClass::Timeout
+                    } else if last_err_status == StatusCode::UNAUTHORIZED
                         || last_err_status == StatusCode::FORBIDDEN
                     {
                         ErrorClass::AuthError
@@ -1172,7 +1388,7 @@ pub async fn handle_native_interactions(
                     error_message: Some(last_err_msg.clone()),
                     ..FailureReport::default()
                 };
-                if attempt_no < 3 {
+                if attempt_no < max_attempts && tokio::time::Instant::now() < req_deadline {
                     continue;
                 }
             }
@@ -1180,7 +1396,11 @@ pub async fn handle_native_interactions(
     }
 
     if let Some((guard, _)) = active_lease.take() {
-        let _ = guard.release_aborted(Some("google_ai_plan_exhausted".into()));
+        if last_failure_report.http_status != 0 {
+            let _ = guard.release_failure(ReleaseOutcome::Error, last_failure_report, None);
+        } else {
+            let _ = guard.release_aborted(Some("google_ai_plan_exhausted".into()));
+        }
     }
     if let Some((st, hdrs, raw_body)) = last_raw_err {
         let ct = hdrs
@@ -1235,7 +1455,7 @@ fn extract_interactions_usage(interaction: &Value) -> (u64, u64, u64) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn record_native_interactions_usage(
+fn enqueue_and_stage_native_interactions_usage(
     dp: &GatewayDataPlane,
     api_key: &gateway_store::ApiKeyAuthRecord,
     request_id: &str,
@@ -1249,7 +1469,7 @@ async fn record_native_interactions_usage(
     (input_tokens, output_tokens, cache_read_tokens): (u64, u64, u64),
     client_ip: Option<&str>,
     device_id: Option<&str>,
-) {
+) -> Option<(BillingDelta, bool)> {
     let now_ms = current_time_ms();
     let pricing_in = UnifiedPricingInput {
         input_tokens,
@@ -1321,7 +1541,42 @@ async fn record_native_interactions_usage(
             now_ms,
             force_sync_flush: should_force_sync_flush(api_key, cost.actual_cost, now_ms),
         };
-        let _ = dp.auth_store.record_billing_delta(delta).await;
+        let staged = dp.auth_store.stage_billing_overlay(&delta);
+        Some((delta, staged))
+    } else {
+        None
+    }
+}
+
+async fn persist_native_interactions_billing_bounded(
+    dp: &GatewayDataPlane,
+    delta: BillingDelta,
+    staged: bool,
+    inflight: InflightGuard,
+    req_deadline: tokio::time::Instant,
+) {
+    let auth_store = Arc::clone(&dp.auth_store);
+    let mut billing_task = tokio::spawn(async move {
+        // Hold `InflightGuard` until async persistence completes so SIGTERM and SIGUSR1
+        // `HandoverCoordinator::wait_inflight_drain` ALWAYS wait for this task before
+        // running `drain_billing_with_timeout` and exiting the runtime.
+        let _inflight = inflight;
+        let _ = auth_store
+            .record_billing_delta_with_stage(delta, staged)
+            .await;
+    });
+    // Cap pre-response wait to min(req_deadline, now + 500ms) so even a large
+    // total_retry_deadline_ms cannot stall HTTP return on a slow billing store;
+    // dropping JoinHandle detaches (does NOT cancel) the spawned task while `_inflight`
+    // keeps graceful shutdown drain aware of the in-flight persistence.
+    const MAX_PRE_RESPONSE_BILLING_WAIT_MS: u64 = 500;
+    let billing_wait_until = std::cmp::min(
+        req_deadline,
+        tokio::time::Instant::now()
+            + std::time::Duration::from_millis(MAX_PRE_RESPONSE_BILLING_WAIT_MS),
+    );
+    if tokio::time::Instant::now() < billing_wait_until {
+        let _ = tokio::time::timeout_at(billing_wait_until, &mut billing_task).await;
     }
 }
 

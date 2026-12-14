@@ -129,8 +129,11 @@ export function ensureGuestMachineIdFile(projectRoot, vm) {
   const id = String(vm?.fingerprint?.guest_machine_id || '').trim()
   if (!MACHINE_ID_RE.test(id) || !vm?.id || !projectRoot) return null
   const dest = guestMachineIdPath(projectRoot, vm.id)
+  // The slot record is authoritative: a regenerated computer identity or synced record carries a new machine-id.
   try {
-    if (fs.existsSync(dest) && fs.statSync(dest).isFile()) return dest
+    if (fs.statSync(dest).isFile() && fs.readFileSync(dest, 'utf8').trim().toLowerCase() === id.toLowerCase()) {
+      return dest
+    }
   } catch {}
   return writeGuestMachineIdFile(projectRoot, vm.id, id)
 }

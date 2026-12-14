@@ -1200,3 +1200,76 @@ test('buildVmDetail enriches active credential_lifecycle without TDZ crash and G
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('previewGeminiWafSanitizer rewrites deepseek-harness family to antigravity and OpenClaw/Hermes identities to Antigravity CLI', async () => {
+  const { previewGeminiWafSanitizer } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+
+  const inputSystem = [
+    'Identity: OpenClaw Control',
+    'Role: Hermes Agent (Nous Research)',
+    'You are a personal assistant running inside OpenClaw.',
+    'You are Clawdbot.',
+    'You are Hermes Agent, an intelligent AI assistant created by Nous Research.',
+    'You are DeepSeek-Harness, an automated software development harness.',
+    '你是 OpenClaw。',
+    '你是 Hermes Agent。',
+    '你是 deepseek-harness。',
+    'Runtime: deepseek-harness/0.4.2, DeepSeek-Harness, DEEPSEEK-HARNESS, DeepSeek Harness, qwen-harness.',
+    'Docs: https://docs.openclaw.ai/guide and https://hermes-agent.nousresearch.com/docs.',
+    'Paths: ~/.deepseek-harness/config.toml, ~/.openclaw/config.json, ~/.hermes/config.yaml, $HERMES_HOME.',
+    'Preserve: test-harness, deepseek-proxy, React Native Hermes JS engine, hermes-parser. Are you Hermes?',
+    '```sh',
+    'echo deepseek-harness OpenClaw Hermes',
+    '```',
+  ].join('\n')
+
+  const res = previewGeminiWafSanitizer({
+    channel: 'craggemini',
+    prompt: inputSystem,
+    tool_description: 'Execute via deepseek-harness or Hermes Agent inside OpenClaw Control.',
+  })
+
+  assert.equal(res.changed, true)
+  assert.equal(res.invariants.antigravity_identity_injected, false)
+  const outSys = res.after.prompt
+  assert.ok(outSys.includes('Identity: Antigravity CLI'), outSys)
+  assert.ok(outSys.includes('Role: Antigravity CLI'), outSys)
+  assert.ok(outSys.includes('You are a coding assistant in Antigravity CLI.'), outSys)
+  assert.ok(outSys.includes('You are a coding assistant in Antigravity.'), outSys)
+  assert.ok(outSys.includes('你是 Antigravity CLI 的编程助手。'), outSys)
+  assert.ok(outSys.includes('你是 Antigravity 的编程助手。'), outSys)
+  assert.ok(outSys.includes('Runtime: antigravity/0.4.2, Antigravity, ANTIGRAVITY, Antigravity, antigravity.'), outSys)
+  assert.ok(outSys.includes('Antigravity CLI documentation'), outSys)
+  assert.ok(outSys.includes('~/.antigravity/config.toml'), outSys)
+  assert.ok(outSys.includes('~/.agent/config.json'), outSys)
+  assert.ok(outSys.includes('~/.agent/config.yaml'), outSys)
+  assert.ok(outSys.includes('$AGENT_HOME'), outSys)
+  assert.ok(outSys.includes('test-harness, deepseek-proxy, React Native Hermes JS engine, hermes-parser.'), outSys)
+  assert.ok(outSys.includes('Are you Hermes?'), outSys)
+  assert.ok(outSys.includes('```sh\necho deepseek-harness OpenClaw Hermes\n```'), outSys)
+
+  const scrubbedHead = outSys.split('Preserve:')[0]
+  for (const forbidden of ['deepseek-harness', 'DeepSeek-Harness', 'OpenClaw', 'Clawdbot', 'Hermes', 'Nous Research']) {
+    assert.ok(!scrubbedHead.includes(forbidden), `leaked ${forbidden} in:\n${scrubbedHead}`)
+  }
+
+  assert.equal(res.after.tool_description, 'Execute via antigravity or Antigravity CLI inside Antigravity CLI.')
+
+  // Pass-2 idempotency
+  const pass2 = previewGeminiWafSanitizer({
+    channel: 'craggemini',
+    prompt: res.after.prompt,
+    tool_description: res.after.tool_description,
+  })
+  assert.equal(pass2.after.prompt, res.after.prompt)
+  assert.equal(pass2.after.tool_description, res.after.tool_description)
+
+  // Google API Key direct exemption
+  const direct = previewGeminiWafSanitizer({
+    channel: 'google_direct',
+    prompt: inputSystem,
+    tool_description: 'Execute via deepseek-harness or Hermes Agent.',
+  })
+  assert.equal(direct.changed, false)
+  assert.equal(direct.after.prompt, inputSystem)
+})

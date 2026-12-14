@@ -21,7 +21,12 @@ import {
   formatNodeKey,
   formatSchedulerError,
 } from '../scheduler/scheduler-runtime.mjs'
-import { refusalAuditIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
+import {
+  classifyUpstream400,
+  refusalAuditIdentity,
+  requestTrustsInboundDevice,
+  riskPrincipal,
+} from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
 import { findAccount } from '../admin/panel-api.mjs'
 import { scopeAccountFromVm } from './jev-intercept.mjs'
@@ -336,11 +341,13 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
     inbound,
     body: inbound,
     headers: req?.headers,
+    apiKeyId: req?.apiKeyRecord?.id || '',
     identity: refusalAuditIdentity({
       inbound: deps.rawInbound || inbound,
       body: inbound,
       headers: req?.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     }),
     channel: countTokensChannel,
     ...distillContext(req, inbound, {
@@ -381,6 +388,22 @@ function slotCapabilitiesForCountTokens(peeked, deps) {
     if (Array.isArray(caps)) return caps
   }
   return []
+}
+
+function rejectedCountTokensBetas(hop) {
+  if (hop?.ok || hop?.status !== 400) return []
+  const message = hop.body?.error?.message ?? hop.body?.message ?? hop.body?.error ?? hop.body
+  if (typeof message !== 'string') return []
+  const text = message
+    .trim()
+    .toLowerCase()
+    .replace(/\. please consult our documentation at \S+ or try again without the header\.?$/, '')
+  const values =
+    /^unexpected value\(s\) (.+) for the ['"`]?anthropic-beta['"`]? header\.?$/.exec(text)?.[1] ??
+    /^(?:invalid|unsupported|unknown) (?:anthropic-)?beta(?: header)?:? (.+?)\.?$/.exec(text)?.[1]
+  if (!values) return []
+  const tokens = values.split(',').map((value) => value.trim().replace(/^['"`]|['"`]$/g, ''))
+  return tokens.every((token) => /^[a-z0-9-]+-20\d\d(?:-\d\d-\d\d|\d{4})$/.test(token)) ? tokens : []
 }
 
 function sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors = false, panelDiagnostics = false } = {}) {
@@ -860,6 +883,9 @@ export async function handleUserCountTokens(req, res, deps) {
   }
   const observeCountTokens400 = (hop) => {
     if (!hop || hop.ok === true) return
+    const policy = readRuntimeRefusalPolicy(deps.settings || null)
+    const verdict = classifyUpstream400(hop, { phrases: policy?.risk_audit?.upstream_policy_phrases })
+    if (verdict?.category === 'beta_or_header_invalid') return
     recordUpstream400SessionBlock({
       inbound,
       body: parsed.body,
@@ -869,11 +895,39 @@ export async function handleUserCountTokens(req, res, deps) {
         body: parsed.body,
         headers: req?.headers,
         principal: riskPrincipal(req),
+        trustDevice: requestTrustsInboundDevice(req),
       }),
       result: hop,
-      policy: readRuntimeRefusalPolicy(deps.settings || null),
+      policy,
       devices: deps.refusalDevices || getCachedRefusalDeviceBlocksRepo(),
     })
+  }
+  const finishCountTokens = async (hop, headers, retry, sentBody, preserveOfficialErrors = false) => {
+    let rejected = rejectedCountTokensBetas(hop)
+    if (rejected.length && !res?.destroyed && !res?.writableEnded) {
+      const retryHeaders = { ...headers }
+      const kept = (headers['anthropic-beta'] || '')
+        .split(',')
+        .map((token) => token.trim())
+        .filter((token) => token && !rejected.includes(token.toLowerCase()))
+      if (kept.length) retryHeaders['anthropic-beta'] = kept.join(',')
+      else delete retryHeaders['anthropic-beta']
+      hop = await retry(retryHeaders)
+      rejected = rejectedCountTokensBetas(hop)
+    }
+    if (!rejected.length) observeCountTokens400(hop)
+    if (!hop?.ok && ([404, 405, 501].includes(hop?.status) || (ctMode === 'calibrated' && rejected.length))) {
+      return json(res, 200, {
+        input_tokens: estimateCountTokensLocally(parsed.body, { isGemini: targetPlatform === 'gemini' }),
+      })
+    }
+    if (hop?.ok && ctMode === 'calibrated' && hop.body && typeof hop.body === 'object') {
+      hop = {
+        ...hop,
+        body: { ...hop.body, input_tokens: calibrateUpstreamCountTokens(hop.body.input_tokens, parsed.body, sentBody) },
+      }
+    }
+    return sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors, panelDiagnostics })
   }
   const countTokensInternalCall = Boolean(req?.apiKeyKind === 'master' && isHealthRealBypass(req?.headers))
   const countTokensPromptPolicy = resolvePoolSystemPromptPolicy(effectivePool, routing || {}, {
@@ -966,10 +1020,10 @@ export async function handleUserCountTokens(req, res, deps) {
       fixedOfficial: countTokensFixedOfficial && !preserveCountTokensSystem,
       countTokens: true,
     })
-    const callCountTokens = () =>
+    const callCountTokens = (headers = kernelHeaders) =>
       (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
         body: rectifiedBody,
-        headers: kernelHeaders,
+        headers,
         timeoutMs: 45000,
       })
     let hop = await callCountTokens()
@@ -1003,23 +1057,7 @@ export async function handleUserCountTokens(req, res, deps) {
         hop = await callCountTokens()
       }
     }
-    observeCountTokens400(hop)
-    if (!hop?.ok && (hop?.status === 404 || hop?.status === 405 || hop?.status === 501)) {
-      return json(res, 200, {
-        input_tokens: estimateCountTokensLocally(parsed.body, { isGemini: targetPlatform === 'gemini' }),
-      })
-    }
-    const calibratedHop =
-      hop?.ok && ctMode === 'calibrated' && hop?.body && typeof hop.body === 'object'
-        ? {
-            ...hop,
-            body: {
-              ...hop.body,
-              input_tokens: calibrateUpstreamCountTokens(hop.body.input_tokens, parsed.body, rectifiedBody),
-            },
-          }
-        : hop
-    return sendCountTokensHopResult(res, json, calibratedHop, { preserveOfficialErrors: true, panelDiagnostics })
+    return finishCountTokens(hop, kernelHeaders, callCountTokens, rectifiedBody, true)
   }
   const mode = credentialModeOfVm(peeked.vm)
   if (!canCountTokens(mode)) {
@@ -1034,32 +1072,14 @@ export async function handleUserCountTokens(req, res, deps) {
     })
     return json(res, 200, buildUsageView(listed, source))
   }
-  const hop = await (deps.countTokensViaWorker || countTokensViaWorker)(peeked.exec, {
-    body: outboundBody,
-    headers: {
-      'user-agent': 'kin-inference/1.0',
-      'anthropic-version': '2023-06-01',
-      'anthropic-beta': isApiKeyMode(mode) ? apiKeyBetaHeader('') : setupTokenBetaHeader(outboundBody.model),
-    },
-    timeoutMs: 45000,
-  })
-  observeCountTokens400(hop)
-  if (!hop?.ok && (hop?.status === 404 || hop?.status === 405 || hop?.status === 501)) {
-    return json(res, 200, {
-      input_tokens: estimateCountTokensLocally(parsed.body, { isGemini: targetPlatform === 'gemini' }),
-    })
+  const workerHeaders = {
+    'user-agent': 'kin-inference/1.0',
+    'anthropic-version': '2023-06-01',
+    'anthropic-beta': isApiKeyMode(mode) ? apiKeyBetaHeader('') : setupTokenBetaHeader(outboundBody.model),
   }
-  const calibratedHop =
-    hop?.ok && ctMode === 'calibrated' && hop?.body && typeof hop.body === 'object'
-      ? {
-          ...hop,
-          body: {
-            ...hop.body,
-            input_tokens: calibrateUpstreamCountTokens(hop.body.input_tokens, parsed.body, outboundBody),
-          },
-        }
-      : hop
-  return sendCountTokensHopResult(res, json, calibratedHop, { panelDiagnostics })
+  const callWorker = (headers) =>
+    (deps.countTokensViaWorker || countTokensViaWorker)(peeked.exec, { body: outboundBody, headers, timeoutMs: 45000 })
+  return finishCountTokens(await callWorker(workerHeaders), workerHeaders, callWorker, outboundBody)
 }
 
 export async function resolveUsageWindows({

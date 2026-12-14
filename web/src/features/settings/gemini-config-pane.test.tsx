@@ -6,13 +6,18 @@ import type {
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  addSideRequestPath,
+  DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
   GEMINI_DEFAULTS,
   GeminiConfigPane,
+  normalizeSideRequestBlockList,
   normalizeUsageProbeAccountIds,
   normalizeUsageProbeIntervalSecs,
+  removeSideRequestPath,
   resolveGeminiPerformanceTier,
   resolveGeminiProtocolPatch,
   toggleUsageProbeAccountId,
+  validateSideRequestPath,
 } from './gemini-config-pane'
 import {
   formatTransportLabel,
@@ -158,15 +163,35 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
 }))
 
 describe('settings Gemini entry & scheduling config pane', () => {
-  it('registers Gemini scheduling tab under 调度 while keeping Gemini 维护 under 运维', () => {
+  it('keeps every deep link in one scope and groups both Gemini pages under Google', () => {
     expect(settingsTabId('gemini-config')).toBe('gemini-config')
     expect(settingsTabId('gemini')).toBe('gemini')
-    const scheduling = SETTINGS_NAV_GROUPS.find((g) => g.label === '调度')
-    const ops = SETTINGS_NAV_GROUPS.find((g) => g.label === '运维')
-    expect(scheduling?.items.some((item) => item.id === 'gemini-config')).toBe(
-      true
+    expect(settingsTabId('unknown')).toBe('sticky')
+    const scopes = Object.fromEntries(
+      SETTINGS_NAV_GROUPS.map(({ label, items }) => [
+        label,
+        items.map(({ id }) => id),
+      ])
     )
-    expect(ops?.items.some((item) => item.id === 'gemini')).toBe(true)
+    expect(Object.keys(scopes)).toEqual([
+      '共享配置',
+      'Anthropic',
+      'Google',
+      'OpenAI',
+    ])
+    expect(scopes.Google).toEqual(
+      expect.arrayContaining(['gemini-config', 'gemini'])
+    )
+    expect(scopes.Anthropic).toEqual(
+      expect.arrayContaining(['protocol', 'quota', 'init'])
+    )
+    expect(scopes.OpenAI).toContain('openai')
+    expect(scopes.共享配置).toEqual(
+      expect.arrayContaining(['sticky', 'pool', 'request-size'])
+    )
+    expect(Object.values(scopes).flat().sort()).toEqual(
+      SETTINGS_TABS.map(([id]) => id).sort()
+    )
     expect(SETTINGS_TABS.find(([id]) => id === 'gemini-config')?.[1]).toBe(
       'Gemini'
     )
@@ -565,5 +590,90 @@ it('renders Rust Google AI Plan standalone section, endpoints, and per-account t
   expect(resolveOAuthPollOutcome({ state: 'expired' })).toEqual({
     kind: 'expired',
     message: 'Google AI Plan 授权会话已超时，请重新发起',
+  })
+})
+
+describe('GeminiConfigPane side-request interception controls', () => {
+  it('renders default side-request toggle and blocklist, reflects disabled & custom lists', () => {
+    const defaultHtml = renderToStaticMarkup(
+      <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
+    )
+    expect(defaultHtml).toContain('旁路请求拦截')
+    expect(defaultHtml).toContain('拦截路径列表')
+    expect(defaultHtml).toContain('/v1internal:writeTrajectoryAcls')
+    expect(defaultHtml).toContain('1 条')
+    expect(defaultHtml).toContain('添加路径')
+    expect(defaultHtml).not.toContain('恢复默认')
+
+    const customDisabledHtml = renderToStaticMarkup(
+      <GeminiConfigPane
+        value={{
+          enabled: true,
+          intercept_side_requests: false,
+          side_request_block_list: ['/v1internal:customSide'],
+        }}
+        onChange={vi.fn()}
+      />
+    )
+    expect(customDisabledHtml).toContain('已关闭：CRAGGemini 不拦截旁路请求')
+    expect(customDisabledHtml).toContain('/v1internal:customSide')
+    expect(customDisabledHtml).toContain('恢复默认')
+
+    const emptyListHtml = renderToStaticMarkup(
+      <GeminiConfigPane
+        value={{
+          enabled: true,
+          intercept_side_requests: true,
+          side_request_block_list: [],
+        }}
+        onChange={vi.fn()}
+      />
+    )
+    expect(emptyListHtml).toContain('当前拦截列表为空')
+    expect(emptyListHtml).toContain('0 条')
+    expect(emptyListHtml).toContain('恢复默认')
+  })
+
+  it('validates, deduplicates, adds, and removes side-request blocklist paths safely', () => {
+    expect(GEMINI_DEFAULTS.intercept_side_requests).toBe(true)
+    expect(GEMINI_DEFAULTS.side_request_block_list).toEqual([
+      ...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
+    ])
+    expect(normalizeSideRequestBlockList(undefined)).toEqual([
+      '/v1internal:writeTrajectoryAcls',
+    ])
+    expect(
+      normalizeSideRequestBlockList([
+        ' /v1internal:a ',
+        '/v1internal:a',
+        'no-leading-slash',
+        '/internal/v1/policy',
+        '/v1internal:has space',
+      ])
+    ).toEqual(['/v1internal:a'])
+
+    expect(validateSideRequestPath('')).toContain('请输入')
+    expect(validateSideRequestPath('v1internal:foo')).toContain('必须以 / 开头')
+    expect(validateSideRequestPath('/internal/v1/policy')).toContain(
+      '/internal/*'
+    )
+    expect(validateSideRequestPath('/v1internal:foo bar')).toContain('空白')
+    expect(
+      validateSideRequestPath('/v1internal:writeTrajectoryAcls')
+    ).toBeNull()
+
+    const added = addSideRequestPath(
+      ['/v1internal:writeTrajectoryAcls'],
+      ' /v1internal:telemetryPing '
+    )
+    expect(added).toEqual({
+      next: ['/v1internal:writeTrajectoryAcls', '/v1internal:telemetryPing'],
+      error: null,
+    })
+    const dup = addSideRequestPath(added.next, '/v1internal:telemetryPing')
+    expect(dup.error).toContain('已在拦截列表中')
+    expect(
+      removeSideRequestPath(added.next, '/v1internal:writeTrajectoryAcls')
+    ).toEqual(['/v1internal:telemetryPing'])
   })
 })

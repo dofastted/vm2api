@@ -45,6 +45,10 @@ export const NON_CIRCUIT_FAILURES = new Set([
   'gemini_proxy_unavailable',
   'gemini_proxy_calibration_mismatch',
   'gemini_operation_busy',
+  'gemini_maintenance_draining',
+  'gemini_host_unavailable',
+  'gemini_host_socket_missing',
+  'gemini_host_socket_refused',
   'gemini_native_worker_unavailable',
   'gemini_native_bridge_timeout',
   'gemini_inference_start_failed',
@@ -320,10 +324,13 @@ const LOCAL_GEMINI_ERROR_CODES = new Set([
   'gemini_unsupported_turn',
   'gemini_subscription_sync_pending',
   'gemini_operation_busy',
+  'gemini_maintenance_draining',
   'gemini_proxy_error',
   'gemini_proxy_unavailable',
   'gemini_host_protocol_error',
   'gemini_host_unavailable',
+  'gemini_host_socket_missing',
+  'gemini_host_socket_refused',
   'gemini_native_worker_unavailable',
   'gemini_native_bridge_timeout',
   'gemini_inference_start_failed',
@@ -332,6 +339,52 @@ const LOCAL_GEMINI_ERROR_CODES = new Set([
   'gemini_session_conflict',
   'conversation_not_found',
 ])
+
+export const MAINTENANCE_DRAIN_CODES = new Set([
+  'gemini_maintenance_draining',
+])
+
+const MAINTENANCE_RESTART_HOST_CODES = new Set([
+  'gemini_host_unavailable',
+  'gemini_host_socket_missing',
+  'gemini_host_socket_refused',
+  'gemini_native_worker_unavailable',
+  'gemini_inference_start_failed',
+])
+
+const MAINTENANCE_DRAIN_WORKER_CODES = new Set([
+  'gemini_maintenance_draining',
+  'acp_worker_draining',
+  'kernel_stopping',
+])
+
+/**
+ * True when a Gemini pre-TTFB failure indicates the host or native worker is
+ * draining/restarting for maintenance and should wait-and-retry without
+ * penalizing account health, circuit breakers, cooldowns, or risk state.
+ */
+export function isGeminiMaintenanceRecoveryFailure(
+  failure,
+  failureCode = failure?.code,
+  { allowRestartDisconnect = false } = {},
+) {
+  if (!failure || typeof failure !== 'object') return false
+  const code = String(failureCode || '')
+  const workerCode = String(failure.workerCode || '')
+  if (
+    MAINTENANCE_DRAIN_CODES.has(code) ||
+    failure.maintenanceDraining === true ||
+    MAINTENANCE_DRAIN_WORKER_CODES.has(workerCode)
+  ) {
+    return true
+  }
+  if (!allowRestartDisconnect) return false
+  return (
+    MAINTENANCE_RESTART_HOST_CODES.has(code) ||
+    failure.localSocketReset === true ||
+    isLocalBridgeDisconnectFailure(failure, code, failure.upstreamStatus)
+  )
+}
 
 /**
  * True when a Gemini failure originates from local gateway/worker validation,
@@ -566,6 +619,21 @@ function classifyGeminiFailureRaw(
         errorCode: code,
         reason: failure?.upstreamReason || '',
       }),
+    }
+  }
+
+  // 6b. Host maintenance drain / restart: wait-and-retry without health, cooldown, or circuit penalty
+  if (isGeminiMaintenanceRecoveryFailure(failure, code)) {
+    return {
+      scope: 'maintenance',
+      action: 'continue',
+      reason: 'gemini_maintenance_draining',
+      cooldownUntil: null,
+      retrySameAccount: true,
+      circuit: false,
+      exemptAttemptError: true,
+      exemptAccountHealth: true,
+      schedulerErrorClass: 'kernel_busy',
     }
   }
 
@@ -964,6 +1032,14 @@ export function buildGeminiFailureReport(
       errorCode: code,
       reason: effectivePolicy?.reason || failure?.upstreamReason || '',
     })
+  if (effectivePolicy?.exemptAccountHealth === true || errorClass === 'kernel_busy') {
+    return {
+      http_status: httpStatus || 503,
+      error_class: 'kernel_busy',
+      error_signature: code.slice(0, 128),
+      ...(failure?.message ? { error_message: String(failure.message).slice(0, 300) } : {}),
+    }
+  }
   const retryAfterMs = parseFailureRetryAfterMs(failure)
   const parsedRetryAfterSec = retryAfterMs != null ? Math.max(1, Math.ceil(retryAfterMs / 1000)) : null
   const defaultQuotaSec =

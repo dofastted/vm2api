@@ -99,6 +99,41 @@ function makePanelHarness({
   return { invoke, ctx }
 }
 
+test('thinking signature switches default off and persist independently of signature repair', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-thinking-signature-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'))
+  const routingConfigPath = path.join(root, 'routing.json')
+  fs.writeFileSync(routingConfigPath, '{}')
+  const { invoke, ctx } = makePanelHarness({ projectRoot: root })
+  const runtime = createRoutingRuntime({ ...ctx, routingConfigPath })
+  ctx.persistRoutingPatch = (body) => runtime.persistRoutingPatch(body)
+  const initial = (await invoke('GET')).body.data
+  assert.equal(initial.compatibility.preserve_thinking_signatures, false)
+  assert.equal(initial.compatibility.craggemini_preserve_thought_signatures, false)
+  assert.equal(initial.failover.signature_repair, false)
+  for (const patch of [
+    { compatibility: { preserve_thinking_signatures: 'true' } },
+    { compatibility: { preserve_thinking_signatures: null } },
+    { failover: { signature_repair: 'false' } },
+  ]) {
+    assert.equal((await invoke('PUT', patch)).status, 400)
+  }
+  assert.equal(fs.readFileSync(routingConfigPath, 'utf8'), '{}')
+  for (const enabled of [true, false]) {
+    assert.equal((await invoke('PUT', { compatibility: { preserve_thinking_signatures: enabled } })).status, 200)
+    const updated = await invoke('PUT', { compatibility: { craggemini_preserve_thought_signatures: !enabled } })
+    assert.equal(updated.status, 200)
+    assert.equal(updated.body.data.compatibility.preserve_thinking_signatures, enabled)
+    assert.equal((await invoke('GET')).body.data.failover.signature_repair, false)
+    const saved = runtime.loadRoutingConfig().compatibility
+    assert.equal(saved.preserve_thinking_signatures, enabled)
+    assert.equal(saved.craggemini_preserve_thought_signatures, !enabled)
+  }
+  assert.equal((await invoke('PUT', { failover: { signature_repair: true } })).status, 200)
+  assert.equal((await invoke('GET')).body.data.failover.signature_repair, true)
+})
+
 test('P1-04: ensureRedaction terminates old helper on policy replacement and disable, resetting redactionStatus', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-p1-04-runtime-'))
   const bin = path.join(root, 'bin', 'kin-redact')
@@ -603,4 +638,55 @@ test('GET/PUT /api/panel/routing validates, persists, and syncs inference.mode_b
   const kernelJson = JSON.parse(fs.readFileSync(path.join(root, 'vms', vmId, 'run', 'kernel.json'), 'utf8'))
   assert.equal(kernelJson.mode_b_builder_profile, 'balanced')
   assert.equal(kernelJson.mode_b_max_builders, 3)
+})
+
+// A routing save only pushes the tier fields it actually carries. Editing `max_rpm`
+// alone, or saving a fragment with no `tiers` at all (the usage-profile and dataplane
+// saves do), used to also rewrite every slot's inherited `maxConcurrency`.
+test('a routing save only applies the tier fields it carries', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-tier-scope-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const vmPath = path.join(root, 'vms', 'vm-01.json')
+  const writeVm = () =>
+    fs.writeFileSync(
+      vmPath,
+      JSON.stringify({
+        id: 'vm-01',
+        kind: 'claude',
+        account_tier: 'pro',
+        has_token: true,
+        claude: { account_uuid: 'acc-01', has_access: true, account_tier: 'pro' },
+        policy: { maxConcurrency: 1, maxRpm: 1 },
+      }),
+    )
+  writeVm()
+  const routingConfigPath = path.join(root, 'routing.json')
+  fs.writeFileSync(routingConfigPath, '{}')
+  const { ctx } = makePanelHarness({ projectRoot: root })
+  const accountQuota = {
+    ...ctx.accountQuota,
+    repo: { get: () => ({ account_tier: 'pro' }) },
+    setMaxConcurrency() {},
+    setMaxRpm() {},
+  }
+  const runtime = createRoutingRuntime({ ...ctx, accountQuota, routingConfigPath })
+  const policy = () => JSON.parse(fs.readFileSync(vmPath, 'utf8')).policy
+  const untouched = { default: 0, pro: 0, max: 0, skipped: 0 }
+
+  // Saves that carry no `max_concurrency` must leave the inherited pin alone.
+  for (const patch of [{ quota: { block_on_5h: true } }, { tiers: { default: { max_rpm: 11 } } }]) {
+    writeVm()
+    const applied = await runtime.persistRoutingPatch(patch)
+    assert.deepEqual(applied.concurrency, untouched)
+    assert.equal(policy().maxConcurrency, 1, `maxConcurrency survives ${JSON.stringify(patch)}`)
+  }
+
+  // The same guard the other way round: an rpm-free save must not push rpm.
+  writeVm()
+  const concOnly = await runtime.persistRoutingPatch({ tiers: { pro: { max_concurrency: 7 } } })
+  assert.deepEqual(concOnly.rpm, untouched)
+  assert.equal(policy().maxRpm, 1, 'maxRpm survives a concurrency-only save')
+  // An explicit tier field still reaches the slot, so the guard cannot be a blanket skip.
+  assert.equal(policy().maxConcurrency, 7, 'an explicit max_concurrency save still applies')
 })

@@ -29,8 +29,9 @@ use crate::{PlatformPreSanitizer, SanitizeError};
 use compact_str::CompactString;
 use gateway_ir::{
     AttemptDraft, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock, FlatItem,
-    FlatMedia, FlatRole, FlatTextVisitor, MediaKind, MediaSource, OfficialHarnessKind, SlotContext,
-    SystemDirective, TextVisitorScope, ToolChoice, transform_with_protection,
+    FlatMedia, FlatRole, FlatTextVisitor, MediaKind, MediaSource, OfficialHarnessKind, SealedBlob,
+    SlotContext, SystemDirective, TextVisitorScope, ToolChoice, VendorProto,
+    transform_with_protection,
 };
 use regex::{Captures, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,12 @@ use std::sync::LazyLock;
 
 /// Production-verified neutral identity target (#14 / #18: never leaks official Antigravity text).
 pub const GEMINI_NEUTRAL_IDENTITY: &str = "You are a coding assistant.";
+
+/// Canonical replacement identity for OpenClaw / Hermes third-party harnesses.
+pub const GEMINI_ANTIGRAVITY_CLI_IDENTITY: &str = "You are a coding assistant in Antigravity CLI.";
+
+/// Canonical replacement identity for `<competitor>-harness` (e.g. `deepseek-harness`) declarations.
+pub const GEMINI_ANTIGRAVITY_HARNESS_IDENTITY: &str = "You are a coding assistant in Antigravity.";
 
 /// Per-track character scan window for Pi agent `codemode -> codem0de` neutralization.
 pub const PI_CODEMODE_SCAN_MAX_CHARS: usize = 20_000;
@@ -310,6 +317,8 @@ pub struct GeminiWafConfig {
     #[serde(default)]
     pub inbound_system_mode: InboundSystemMode,
     #[serde(default)]
+    pub preserve_thought_signatures: bool,
+    #[serde(default)]
     pub system_prompt_rules: Vec<InboundSystemPromptRule>,
     #[serde(default)]
     pub global_prompt: Option<String>,
@@ -356,6 +365,7 @@ impl Default for GeminiWafConfig {
         Self {
             system_placement: SystemPlacementMode::UserAttachment,
             inbound_system_mode: InboundSystemMode::Default,
+            preserve_thought_signatures: false,
             system_prompt_rules: Vec::new(),
             global_prompt: None,
             persona_preset: None,
@@ -502,6 +512,12 @@ impl GeminiWafConfig {
     }
 
     fn apply_compatibility_fields(&mut self, compat: &serde_json::Map<String, Value>) {
+        if let Some(preserve) = compat
+            .get("craggemini_preserve_thought_signatures")
+            .and_then(Value::as_bool)
+        {
+            self.preserve_thought_signatures = preserve;
+        }
         if let Some(preset) = compat
             .get("craggemini_persona_preset")
             .or_else(|| compat.get("persona_preset"))
@@ -1736,6 +1752,10 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         }
 
         let cfg = self.resolve_effective_config(draft);
+        draft.preserve_thinking_signatures = cfg.preserve_thought_signatures;
+        if !cfg.preserve_thought_signatures {
+            strip_gemini_thought_signatures(draft);
+        }
 
         // Step A (Classify): capture compact exemption, `had_caller_leading_system` (excluding any
         // pre-existing operator `global_prompt`), and detect/strip official `agy_cli` / harness
@@ -1817,6 +1837,44 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         }
 
         Ok(())
+    }
+}
+
+fn strip_gemini_thought_signatures(draft: &mut AttemptDraft) {
+    for index in 0..draft.items().len() {
+        let signature = match &draft.items()[index].block {
+            FlatBlock::Text { signature, .. }
+            | FlatBlock::Thinking { signature, .. }
+            | FlatBlock::ToolCall { signature, .. } => signature,
+            _ => continue,
+        };
+        if !signature
+            .as_ref()
+            .is_some_and(|sig| sig.proto == VendorProto::Gemini)
+        {
+            continue;
+        }
+        let item = &mut draft.items_mut()[index];
+        match &mut item.block {
+            FlatBlock::Text { signature, .. } | FlatBlock::ToolCall { signature, .. } => {
+                *signature = None
+            }
+            FlatBlock::Thinking {
+                signature, sealed, ..
+            } => {
+                *signature = None;
+                if let Some(SealedBlob::Opaque {
+                    proto: VendorProto::Gemini,
+                    payload: Value::Object(part),
+                }) = sealed
+                {
+                    part.remove("thoughtSignature");
+                    part.remove("thought_signature");
+                }
+            }
+            _ => continue,
+        }
+        item.readonly_protected = item.block.has_readonly_asset();
     }
 }
 
@@ -4422,6 +4480,87 @@ static RE_SESSION_START_HOOK_PREAMBLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bSessionStart[ \t]+hook[ \t]+additional[ \t]+context:").unwrap()
 });
 
+static RE_OPENCLAW_HERMES_STRUCTURED_IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?im)",
+        r"(^[ \t]*[-*•]?[ \t]*(?:identity|role|name|agent|身份|角色|名称)[ \t]*[:：][ \t]*)",
+        r"([^\r\n]*(?:",
+        r"\b(?:openclaw|clawdbot|moltbot|hermes(?:[ \t_-]+(?:agent|cli|runtime|gateway))?|nous[ \t]+research)\b",
+        r")[^\r\n]*)"
+    ))
+    .unwrap()
+});
+
+static RE_OPENCLAW_HERMES_IDENTITY_EN: LazyLock<Regex> = LazyLock::new(|| {
+    let attribution_tail = r"(?:[ \t]+(?:created|built|made|developed|designed|trained|powered|maintained)[ \t]+by[ \t]+(?:nous[ \t]+research|openclaw|clawdbot|moltbot))?";
+    Regex::new(&format!(
+        concat!(
+            r"(?i)\b(you[ \t]+are|you're|i[ \t]+am|i'm|act[ \t]+as)[ \t]+(?:",
+            r"(?:an?[ \t]+)?(?:(?:helpful|personal|ai|autonomous|coding|intelligent|trusted|interactive)[ \t]+){{0,3}}(?:personal[ \t]+)?(?:assistant|agent|bot|cli)[ \t]+(?:operating|running)[ \t]+(?:inside|in|within)[ \t]+(?:openclaw|clawdbot|moltbot|hermes(?:[ \t_-]+agent)?)(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{{1,120}}?\b(?:agent|assistant|cli|tool|engineer|harness|gateway|runtime)\b{attr})?",
+            r"|running[ \t]+(?:inside|in|within)[ \t]+(?:openclaw|clawdbot|moltbot|hermes(?:[ \t_-]+agent)?)",
+            r"|(?:openclaw|clawdbot|moltbot)(?:[ \t]+(?:agent|assistant|cli|gateway|control))?(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{{1,140}}?\b(?:agent|assistant|cli|tool|engineer|programmer|companion|harness|gateway|runtime|bot)\b{attr})?",
+            r"|hermes[ \t_-]+agent(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{{1,140}}?(?:\bnous[ \t]+research\b|\b(?:agent|assistant|ide|editor|engineer|cli|tool|harness|companion|runtime)\b{attr}))?",
+            r"|(?:an?[ \t]+)?(?:(?:intelligent|helpful|personal|ai|autonomous|coding|open[- ]source)[ \t]+){{0,3}}(?:assistant|agent|cli)[ \t]+(?:created|built|made|developed|designed|trained|powered|maintained)[ \t]+by[ \t]+(?:nous[ \t]+research|openclaw|clawdbot|moltbot)",
+            r"|hermes(?:[ \t]+(?:cli|runtime|gateway|assistant))?(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{{1,140}}?(?:\bnous[ \t]+research\b|\b(?:agent|assistant|ide|editor|engineer|cli|tool|harness|companion|runtime)\b{attr}))?",
+            r")\b([.,，。!?！？;；]?)"
+        ),
+        attr = attribution_tail
+    ))
+    .unwrap()
+});
+
+static RE_OPENCLAW_HERMES_IDENTITY_CJK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:你是|我是)[ \t]*",
+        r"(?:(?:一个|一款|一名)?[ \t]*(?:运行[在于][ \t]*|由[ \t]*)?)?",
+        r"(?:openclaw|clawdbot|moltbot|hermes(?:[ \t_-]*agent)?|nous[ \t]*research)",
+        r"(?:[ \t]*(?:中|里|内)?(?:的)?(?:个人|智能|编程|开发|ai)?(?:助手|助理|代理|智能体|客户端|工具|框架|agent|cli)|[ \t]*(?:开发|研发|打造|构建|推出|驱动)(?:的)?(?:一个|一款|一名)?(?:开源)?(?:智能|编程|ai)?(?:助手|助理|代理|智能体))?",
+        r"(?:[ \t]*[，,]?[ \t]*(?:一个|一款|一名)?(?:开源)?(?:个人|智能|编程|开发|ai)?(?:助手|助理|代理|智能体|客户端|工具|agent|cli))?",
+        r"([.,，。!?！？;；]?)"
+    ))
+    .unwrap()
+});
+
+/// Competitor / third-party model & CLI `*-harness` slug pattern (hyphen or underscore separated,
+/// case-insensitive, e.g. `deepseek-harness`, `DeepSeek-Harness`, `DEEPSEEK-HARNESS`, `deepseek_harness`).
+/// Strictly scoped to known competitor/model/CLI prefixes so generic engineering terms like
+/// `test-harness`, `eval-harness`, or `benchmark-harness` are never touched.
+const COMPETITOR_HARNESS_PREFIX_PATTERN: &str = concat!(
+    r"(?:deepseek|claude|anthropic|codex|openai|opencode|openclaw|clawdbot|moltbot|hermes|",
+    r"cursor|cline|roo[-_ ]?code|kilo[-_ ]?code|kilocode|windsurf|aider|workbuddy|zcode|",
+    r"qwen|qwq|kimi|moonshot|minimax|chatglm|glm|llama|mistral|mixtral|codestral|devstral|",
+    r"grok|xai|doubao|hunyuan|ernie|baichuan|internlm|nemotron|oh[-_ ]?my[-_ ]?pi|",
+    r"pi[-_ ]?coding[-_ ]?agent|dsh)"
+);
+
+static RE_COMPETITOR_HARNESS_DECLARATION_EN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)\b(you[ \t]+are|you're|i[ \t]+am|i'm|act[ \t]+as)[ \t]+{COMPETITOR_HARNESS_PREFIX_PATTERN}(?:[-_ \t]+(?:coding|agent|cli))?[-_ \t]+harness(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{{1,120}}?\b(?:harness|agent|assistant|cli|tool|engineer|runtime)\b)?\b([.,，。!?！？;；]?)"
+    ))
+    .unwrap()
+});
+
+static RE_COMPETITOR_HARNESS_DECLARATION_CJK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)(?:你是|我是)[ \t]*{COMPETITOR_HARNESS_PREFIX_PATTERN}(?:[-_ \t]+(?:coding|agent|cli))?[-_ \t]+harness(?:[ \t]*[，,]?[ \t]*(?:一个|一款)?(?:开源)?(?:自动化)?(?:开发|编程|智能|ai)?(?:框架|助手|工具|代理|智能体))?([.,，。!?！？;；]?)"
+    ))
+    .unwrap()
+});
+
+static RE_COMPETITOR_HARNESS_SLUG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)\b({COMPETITOR_HARNESS_PREFIX_PATTERN}(?:[-_]+(?:coding|agent|cli))?[-_]+harness)\b"
+    ))
+    .unwrap()
+});
+
+static RE_COMPETITOR_HARNESS_SPACED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)\b({COMPETITOR_HARNESS_PREFIX_PATTERN}(?:[ \t]+(?:coding|agent|cli))?[ \t]+harness)\b"
+    ))
+    .unwrap()
+});
+
 static RE_STRUCTURED_IDENTITY_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?im)",
@@ -4433,7 +4572,7 @@ static RE_STRUCTURED_IDENTITY_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"|\brunning[ \t]+(?:inside|in|within|on)\b",
         r"|\bintegrated[ \t]+(?:into|in)\b",
         r"|(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])",
-        r"|\b(?:jeikcode|zcode|workbuddy|opencode|openclaw|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b",
+        r"|\b(?:jeikcode|zcode|workbuddy|opencode|openclaw|clawdbot|moltbot|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|nous[ \t]+research|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b",
         r"|(?:深度求索|月之暗面|智谱清言|智谱华章|智谱|稀宇|海螺|通义|文心|豆包|混元|零一万物|百川|阶跃星辰|书生浦语|讯飞星火)",
         r"|\b[\w'\-]+(?:code|studio|claw|buddy|pilot|devin|droid)\b",
         r")[^\r\n]*)"
@@ -4532,20 +4671,21 @@ static RE_SYSTEM_INSTRUCTIONS_HEADER: LazyLock<Regex> =
 
 static RE_CLI_HARNESS_PATHS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?i)(?:~|/home/[^/\s`'"<>]+)/\.(?:claude|codex)\.json\b"#,
-        r"|\.(?:claude|codex)\.json\b",
+        r#"(?i)(?:~|/home/[^/\s`'"<>]+)/\.(?:claude|codex|openclaw|clawdbot|moltbot|hermes(?:-agent)?|deepseek-harness)\.json\b"#,
+        r"|\.(?:claude|codex|openclaw|clawdbot|moltbot|hermes(?:-agent)?|deepseek-harness)\.json\b",
         r#"|(?:~|/home/[^/\s`'"<>]+)/\.claude/CLAUDE\.md\b"#,
         r"|\.claude[\\/]+CLAUDE\.md\b",
-        r#"|(?:~|/home/[^/\s`'"<>]+)/\.(?:claude|codex|zcode|workbuddy)/"#,
+        r#"|(?:~|/home/[^/\s`'"<>]+)/\.(?:claude|codex|zcode|workbuddy|openclaw|clawdbot|moltbot|hermes(?:-agent)?|deepseek-harness)/"#,
         r#"|[A-Za-z]:[\\/]Users[\\/][^\\/\s`'"<>]+[\\/]WorkBuddy[\\/]"#,
-        r"|\.(?:claude|codex|zcode|workbuddy)[\\/]",
+        r"|\.(?:claude|codex|zcode|workbuddy|openclaw|clawdbot|moltbot|hermes(?:-agent)?|deepseek-harness)[\\/]",
         r#"|"\.workbuddy"|'\.workbuddy'"#,
         r#"|https?://(?:www\.)?workbuddy\.(?:cn|link)(?:/[^\s`'"<>)]*)?"#,
         r#"|(?:\*\.)?workbuddy\.(?:cn|link)(?:/[^\s`'"<>)]*)?"#,
         r#"|(?:~|/home/[^/\s`'"<>]+)/\.(?:omp|pi)/agent\b"#,
         r"|\.(?:omp|pi)/agent\b",
         r"|\bPI_CODING_AGENT_DIR\b",
-        r"|\$CODEX_HOME\b",
+        r"|\$(?:CODEX|OPENCLAW|HERMES)_HOME\b",
+        r"|\b(?:OPENCLAW|HERMES)_HOME\b",
         r"|\bcodex_cli_rs\b",
         r"|\bcodex-(?:cli-runtime|companion|result-handling|rescue|blackhole|coordinator)\b",
         r"|\bgpt-5(?:[-.]\d+)*-prompting\b",
@@ -4575,9 +4715,15 @@ static RE_CLI_HARNESS_PROSE: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bomp\s*/\s*pi-coding-agent\b",
         r"|\bPi\s*\(\s*oh-my-pi[^)\r\n]{0,80}\)",
         r"|\bomp\b",
-        r#"|https?://docs\.openclaw\.ai(?:/[^\s`'"<>)]*)?"#,
-        r"|\bdocs\.openclaw\.ai\b",
-        r"|\bOpenClaw\b",
+        r#"|https?://(?:docs\.)?openclaw\.ai(?:/[^\s`'"<>)]*)?"#,
+        r"|\b(?:docs\.)?openclaw\.ai\b",
+        r"|\bOpenClaw(?:\s+(?:Control|Agent|CLI|Gateway|Runtime))?\b",
+        r"|\b(?:Clawdbot|Moltbot)(?:\s+(?:Agent|CLI))?\b",
+        r#"|https?://hermes-agent\.nousresearch\.com(?:/[^\s`'"<>)]*)?"#,
+        r"|\bhermes-agent\.nousresearch\.com\b",
+        r"|\bHermes(?:\s+Agent|\s+CLI|\s+Runtime|\s+Gateway|-agent)\b",
+        r"|\bNous\s+Research\b",
+        r"|\bHermes\b",
         r#"|https?://(?:www\.)?workbuddy\.cn(?:/[^\s`'"<>)]*)?"#,
         r"|\bWorkBuddy\s+Desktop\b",
         r"|\bWorkBuddy(?:'s|’s)?\b",
@@ -4596,6 +4742,16 @@ static RE_CLI_HARNESS_DEDUP: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bcoding\s+CLI(?:\s*(?:[,/]|\band\b|\bor\b)\s*coding\s+CLI)+",
         r"|\bcoding\s+CLI\s+coding\s+CLI\b",
         r"|\bcoding\s+CLI(?:\s+CLI)+\b"
+    ))
+    .unwrap()
+});
+
+static RE_ANTIGRAVITY_CLI_DEDUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\bAntigravity\s+CLI\s*\(\s*Antigravity\s+CLI\s*\)",
+        r"|\bAntigravity\s+CLI(?:\s*(?:[,/]|\band\b|\bor\b)\s*Antigravity\s+CLI)+",
+        r"|\bAntigravity\s+CLI\s+Antigravity\s+CLI\b",
+        r"|\bAntigravity\s+CLI(?:\s+CLI)+\b"
     ))
     .unwrap()
 });
@@ -4619,7 +4775,7 @@ static RE_LEADING_BRACKET_MARKER_LINE: LazyLock<Regex> =
 
 static RE_COMPETITOR_TOOL_NAME_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(^|[_\-.])(openclaw|claude[_-]?code|claude|anthropic|codex[_-]?cli|codex|openai|oh[_-]?my[_-]?pi|pi[_-]?coding[_-]?agent|workbuddy|opencode)([_\-.]|$)",
+        r"(?i)(^|[_\-.])(openclaw|clawdbot|moltbot|hermes[_-]?agent|hermes|deepseek[_-]?harness|deepseek|claude[_-]?code|claude|anthropic|codex[_-]?cli|codex|openai|oh[_-]?my[_-]?pi|pi[_-]?coding[_-]?agent|workbuddy|opencode)([_\-.]|$)",
     )
     .unwrap()
 });
@@ -4631,7 +4787,9 @@ static RE_PROMPT_429_PHRASES: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bRead\s+xd://<tool>\s+for\s+full\s+docs\s*\+\s*JSON\s+schema\s+before\s+first\s+use\b",
         r"|\bWrite\s+JSON\s+args\s+as\s+`content`\s+to\s+xd://<tool>\s+via\s+`write`\.",
         r"|\bcodem[o0]de\s+scripts\s+and\s+non-LLM\s+models\s+such\s+as\s+classifiers\s+and\s+image\s+models\b",
-        r"|<!--\s*End\s+Hermes\s+runtime\s+environment\s*-->"
+        r"|\bthe\s+documentation\s+at\s+https?://hermes-agent\.nousresearch\.com/docs\s+is\s+your\s+authoritative\s+reference\b",
+        r"|\bHermes\s+delivers\s+their\s+message\s+as\s+a\s+standalone\s+user\s+message\s+right\s+after\s+the\s+latest\s+tool\s+results\b",
+        r"|<!--\s*(?:End\s+)?Hermes\s+runtime\s+environment\s*-->"
     ))
     .unwrap()
 });
@@ -4668,10 +4826,14 @@ static RE_STANDALONE_PROVENANCE_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RE_NEUTRAL_IDENTITY_APPOSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-    let body = GEMINI_NEUTRAL_IDENTITY.trim_end_matches('.');
+    let body_neutral = GEMINI_NEUTRAL_IDENTITY.trim_end_matches('.');
+    let body_ag_cli = GEMINI_ANTIGRAVITY_CLI_IDENTITY.trim_end_matches('.');
+    let body_ag_harness = GEMINI_ANTIGRAVITY_HARNESS_IDENTITY.trim_end_matches('.');
     Regex::new(&format!(
-        r"(?i)({})(\.?)(,)([ \t]+)([A-Za-z_][\w'\-]*)",
-        regex::escape(body)
+        r"(?i)({}|{}|{})(\.?)(,)([ \t]+)([A-Za-z_][\w'\-]*)",
+        regex::escape(body_ag_cli),
+        regex::escape(body_ag_harness),
+        regex::escape(body_neutral),
     ))
     .unwrap()
 });
@@ -4795,6 +4957,224 @@ fn neutral_identity_with_tail(tail: &str) -> String {
         "," | "，" => format!("{stem}{tail}"),
         _ => GEMINI_NEUTRAL_IDENTITY.to_owned(),
     }
+}
+
+fn identity_with_verb_and_tail(verb: &str, base_sentence: &str, tail: &str) -> String {
+    let adjusted = if verb
+        .trim_start()
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("act"))
+    {
+        base_sentence
+            .strip_prefix("You are ")
+            .map(|rest| format!("Act as {rest}"))
+            .unwrap_or_else(|| base_sentence.to_owned())
+    } else {
+        base_sentence.to_owned()
+    };
+    let stem = adjusted.strip_suffix('.').unwrap_or(&adjusted);
+    match tail {
+        "," | "，" => format!("{stem}{tail}"),
+        _ => adjusted,
+    }
+}
+
+/// Case-adaptive replacement algorithm mapping `<competitor>-harness` tokens (e.g. `deepseek-harness`,
+/// `DeepSeek-Harness`, `DEEPSEEK-HARNESS`) to `antigravity` / `Antigravity` / `ANTIGRAVITY`.
+fn antigravity_case_matched(raw: &str) -> &'static str {
+    let mut has_alpha = false;
+    let mut all_upper = true;
+    let mut first_upper = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphabetic() {
+            if !has_alpha {
+                first_upper = ch.is_ascii_uppercase();
+                has_alpha = true;
+            }
+            if !ch.is_ascii_uppercase() {
+                all_upper = false;
+            }
+        }
+    }
+    if has_alpha && all_upper {
+        "ANTIGRAVITY"
+    } else if first_upper {
+        "Antigravity"
+    } else {
+        "antigravity"
+    }
+}
+
+fn is_preceded_by_identity_intro(before: &str) -> bool {
+    let trimmed = before.trim_end_matches([' ', '\t']);
+    if trimmed.ends_with("你是") || trimmed.ends_with("我是") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for intro in ["you are", "you're", "i am", "i'm", "act as"] {
+        if let Some(prefix) = lower.strip_suffix(intro) {
+            if prefix
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_hermes_js_engine_context(before: &str, after: &str) -> bool {
+    let after_ws = after.trim_start_matches([' ', '\t']).to_ascii_lowercase();
+    for kw in [
+        "engine",
+        "bytecode",
+        "js",
+        "javascript",
+        "vm",
+        "compiler",
+        "gc",
+        "parser",
+        "estree",
+    ] {
+        if let Some(rest) = after_ws.strip_prefix(kw) {
+            if rest
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            {
+                return true;
+            }
+        }
+    }
+    let before_tail = before.trim_end_matches([' ', '\t']).to_ascii_lowercase();
+    before_tail.ends_with("react native")
+        || before_tail.ends_with("meta's")
+        || before_tail.ends_with("meta’s")
+        || before_tail.ends_with("facebook")
+}
+
+fn replace_competitor_harness_slugs_with_antigravity(text: &str) -> String {
+    if !contains_ascii_ci(text, b"harness") {
+        return text.to_owned();
+    }
+    RE_COMPETITOR_HARNESS_SLUG
+        .replace_all(text, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
+            let raw = m.as_str();
+            let before = &text[..m.start()];
+            if is_preceded_by_identity_intro(before) || has_question_sentence_after(text, m.end()) {
+                return raw.to_owned();
+            }
+            antigravity_case_matched(raw).to_owned()
+        })
+        .into_owned()
+}
+
+fn replace_competitor_harness_spaced_with_antigravity(text: &str) -> String {
+    if !contains_ascii_ci(text, b"harness") {
+        return text.to_owned();
+    }
+    RE_COMPETITOR_HARNESS_SPACED
+        .replace_all(text, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
+            let raw = m.as_str();
+            let before = &text[..m.start()];
+            let after = &text[m.end()..];
+            if is_preceded_by_identity_intro(before)
+                || has_question_sentence_after(text, m.end())
+                || before.ends_with('-')
+                || after.starts_with('-')
+            {
+                return raw.to_owned();
+            }
+            antigravity_case_matched(raw).to_owned()
+        })
+        .into_owned()
+}
+
+fn is_valid_openclaw_hermes_en_match(haystack: &str, caps: &Captures) -> bool {
+    let m = caps.get(0).unwrap();
+    let tail = caps.get(2).map(|t| t.as_str()).unwrap_or("");
+    if matches!(tail, "?" | "？") || has_question_sentence_after(haystack, m.end()) {
+        return false;
+    }
+    let raw = m.as_str();
+    let raw_lower = raw.trim().to_ascii_lowercase();
+    let after = &haystack[m.end()..];
+    if (raw_lower == "you are hermes"
+        || raw_lower == "you're hermes"
+        || raw_lower == "i am hermes"
+        || raw_lower == "i'm hermes"
+        || raw_lower == "act as hermes")
+        && (is_hermes_js_engine_context(&haystack[..m.start()], after)
+            || (tail.is_empty()
+                && !after.is_empty()
+                && !after.starts_with('\n')
+                && !after.starts_with('\r')))
+    {
+        return false;
+    }
+    !has_technical_identifier_suffix(after, raw)
+}
+
+fn scrub_openclaw_hermes_identity(text: &str) -> String {
+    if !contains_ascii_ci(text, b"openclaw")
+        && !contains_ascii_ci(text, b"clawdbot")
+        && !contains_ascii_ci(text, b"moltbot")
+        && !contains_ascii_ci(text, b"hermes")
+        && !contains_ascii_ci(text, b"nous")
+    {
+        return text.to_owned();
+    }
+    let p0 = RE_OPENCLAW_HERMES_STRUCTURED_IDENTITY.replace_all(text, |caps: &Captures| {
+        let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        format!("{prefix}Antigravity CLI")
+    });
+    let p1 = RE_OPENCLAW_HERMES_IDENTITY_EN.replace_all(&p0, |caps: &Captures| {
+        if !is_valid_openclaw_hermes_en_match(&p0, caps) {
+            return caps[0].to_owned();
+        }
+        let verb = caps.get(1).map(|v| v.as_str()).unwrap_or("You are");
+        let tail = caps.get(2).map(|t| t.as_str()).unwrap_or("");
+        identity_with_verb_and_tail(verb, GEMINI_ANTIGRAVITY_CLI_IDENTITY, tail)
+    });
+    RE_OPENCLAW_HERMES_IDENTITY_CJK
+        .replace_all(&p1, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
+            let tail = caps.get(1).map(|t| t.as_str()).unwrap_or("");
+            if matches!(tail, "?" | "？") || has_question_sentence_after(&p1, m.end()) {
+                return m.as_str().to_owned();
+            }
+            format!("你是 Antigravity CLI 的编程助手{tail}")
+        })
+        .into_owned()
+}
+
+fn scrub_competitor_harness_identity(text: &str) -> String {
+    if !contains_ascii_ci(text, b"harness") {
+        return text.to_owned();
+    }
+    let p0 = RE_COMPETITOR_HARNESS_DECLARATION_EN.replace_all(text, |caps: &Captures| {
+        let m = caps.get(0).unwrap();
+        let tail = caps.get(2).map(|t| t.as_str()).unwrap_or("");
+        if matches!(tail, "?" | "？") || has_question_sentence_after(text, m.end()) {
+            return m.as_str().to_owned();
+        }
+        let verb = caps.get(1).map(|v| v.as_str()).unwrap_or("You are");
+        identity_with_verb_and_tail(verb, GEMINI_ANTIGRAVITY_HARNESS_IDENTITY, tail)
+    });
+    RE_COMPETITOR_HARNESS_DECLARATION_CJK
+        .replace_all(&p0, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
+            let tail = caps.get(1).map(|t| t.as_str()).unwrap_or("");
+            if matches!(tail, "?" | "？") || has_question_sentence_after(&p0, m.end()) {
+                return m.as_str().to_owned();
+            }
+            format!("你是 Antigravity 的编程助手{tail}")
+        })
+        .into_owned()
 }
 
 fn is_standalone_billing_metadata(text: &str) -> bool {
@@ -5507,10 +5887,26 @@ fn sentence_is_identity_declaration(sentence: &str) -> bool {
         return false;
     }
     if trimmed.contains(GEMINI_NEUTRAL_IDENTITY.trim_end_matches('.'))
+        || trimmed.contains(GEMINI_ANTIGRAVITY_CLI_IDENTITY.trim_end_matches('.'))
+        || trimmed.contains(GEMINI_ANTIGRAVITY_HARNESS_IDENTITY.trim_end_matches('.'))
         || trimmed.contains("You are a helpful AI assistant")
         || trimmed.contains("你是一个编程助手")
+        || trimmed.contains("你是 Antigravity CLI 的编程助手")
+        || trimmed.contains("你是 Antigravity 的编程助手")
     {
         return true;
+    }
+    if RE_OPENCLAW_HERMES_STRUCTURED_IDENTITY.is_match(trimmed)
+        || RE_OPENCLAW_HERMES_IDENTITY_CJK.is_match(trimmed)
+        || RE_COMPETITOR_HARNESS_DECLARATION_EN.is_match(trimmed)
+        || RE_COMPETITOR_HARNESS_DECLARATION_CJK.is_match(trimmed)
+    {
+        return true;
+    }
+    if let Some(caps) = RE_OPENCLAW_HERMES_IDENTITY_EN.captures(trimmed) {
+        if is_valid_openclaw_hermes_en_match(trimmed, &caps) {
+            return true;
+        }
     }
     if RE_STANDALONE_PROVENANCE_SENTENCE.is_match(trimmed) {
         return true;
@@ -5707,7 +6103,21 @@ fn replace_cli_harness_paths(text: &str) -> String {
         .replace_all(text, |caps: &Captures| {
             let m = &caps[0];
             let lower = m.to_ascii_lowercase();
-            if lower.ends_with(".json") {
+            if lower.contains("deepseek-harness") {
+                if lower.ends_with(".json") {
+                    if m.starts_with('~') || m.starts_with('/') {
+                        "~/.antigravity.json".to_owned()
+                    } else {
+                        ".antigravity.json".to_owned()
+                    }
+                } else if m.starts_with('~') || m.starts_with('/') {
+                    "~/.antigravity/".to_owned()
+                } else if m.ends_with('\\') {
+                    ".antigravity\\".to_owned()
+                } else {
+                    ".antigravity/".to_owned()
+                }
+            } else if lower.ends_with(".json") {
                 if m.starts_with('~') || m.starts_with('/') {
                     "~/.agent.json".to_owned()
                 } else {
@@ -5733,8 +6143,11 @@ fn replace_cli_harness_paths(text: &str) -> String {
                 }
             } else if m == "PI_CODING_AGENT_DIR" {
                 "AGENT_CONFIG_DIR".to_owned()
-            } else if m == "$CODEX_HOME" {
+            } else if lower == "$codex_home" || lower == "$openclaw_home" || lower == "$hermes_home"
+            {
                 "$AGENT_HOME".to_owned()
+            } else if lower == "openclaw_home" || lower == "hermes_home" {
+                "AGENT_HOME".to_owned()
             } else if lower == "codex_cli_rs" {
                 "coding-cli".to_owned()
             } else if lower == "claudemd" {
@@ -5894,6 +6307,10 @@ fn scrub_cli_harness_and_phrases(
                 "Pass structured JSON arguments when invoking tools."
             } else if lower.starts_with("codem") {
                 "automation scripts and specialized models such as classifiers and image generators"
+            } else if lower.starts_with("the documentation at") {
+                "the Antigravity CLI documentation is your authoritative reference"
+            } else if lower.starts_with("hermes delivers") {
+                "Antigravity CLI delivers follow-up messages right after the latest tool results"
             } else {
                 ""
             }
@@ -5905,7 +6322,9 @@ fn scrub_cli_harness_and_phrases(
     }
 
     if rewrite_harness {
-        let snapshot = replace_cli_harness_paths(&cur);
+        let with_paths = replace_cli_harness_paths(&cur);
+        let with_slugs = replace_competitor_harness_slugs_with_antigravity(&with_paths);
+        let snapshot = replace_competitor_harness_spaced_with_antigravity(&with_slugs);
         cur = RE_CLI_HARNESS_PROSE
             .replace_all(&snapshot, |caps: &Captures| {
                 let m = caps.get(0).unwrap();
@@ -5922,8 +6341,14 @@ fn scrub_cli_harness_and_phrases(
                             .chars()
                             .next_back()
                             .is_some_and(|c| c.is_ascii_alphanumeric()));
+                let after_is_version_slash = after.starts_with('/')
+                    && after[1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit());
+                let after_path_slash = after.starts_with('/') && !after_is_version_slash;
                 let after_token = after.starts_with('-')
-                    || after.starts_with('/')
+                    || after_path_slash
                     || (after.starts_with('.')
                         && after[1..]
                             .chars()
@@ -5937,7 +6362,11 @@ fn scrub_cli_harness_and_phrases(
                 {
                     return raw.to_owned();
                 }
-                if has_technical_identifier_suffix(after, raw) {
+                if lower == "hermes" && is_hermes_js_engine_context(before, after) {
+                    return raw.to_owned();
+                }
+                let suffix_after = if after_is_version_slash { "" } else { after };
+                if has_technical_identifier_suffix(suffix_after, raw) {
                     return raw.to_owned();
                 }
                 if has_question_sentence_after(&snapshot, m.end()) {
@@ -5953,7 +6382,18 @@ fn scrub_cli_harness_and_phrases(
                     "the model".to_owned()
                 } else if lower.contains("openai") && lower.ends_with("api") {
                     "upstream API".to_owned()
-                } else if lower.contains("docs.openclaw.ai") || lower.contains("workbuddy.cn") {
+                } else if lower.contains("openclaw.ai")
+                    || lower.contains("hermes-agent.nousresearch.com")
+                {
+                    "Antigravity CLI documentation".to_owned()
+                } else if lower.contains("openclaw")
+                    || lower.contains("clawdbot")
+                    || lower.contains("moltbot")
+                    || lower.contains("hermes")
+                    || lower.contains("nous research")
+                {
+                    "Antigravity CLI".to_owned()
+                } else if lower.contains("workbuddy.cn") {
                     "CLI documentation".to_owned()
                 } else if lower.contains("workbuddy") && lower.contains("desktop") {
                     "desktop workspace".to_owned()
@@ -5968,6 +6408,17 @@ fn scrub_cli_harness_and_phrases(
             for _ in 0..2 {
                 let deduped = RE_CLI_HARNESS_DEDUP
                     .replace_all(&cur, "coding CLI")
+                    .into_owned();
+                if deduped == cur {
+                    break;
+                }
+                cur = deduped;
+            }
+        }
+        if cur.contains("Antigravity CLI") {
+            for _ in 0..2 {
+                let deduped = RE_ANTIGRAVITY_CLI_DEDUP
+                    .replace_all(&cur, "Antigravity CLI")
                     .into_owned();
                 if deduped == cur {
                     break;
@@ -6034,7 +6485,8 @@ fn scrub_system_track_with_options(
         let (fenced_protected, fenced_placeholders) = protect_code_spans(unpasted, false);
         let policy_scrubbed = scrub_high_risk_policy_blocks(&fenced_protected);
         let path_scrubbed = if rewrite_harness {
-            replace_cli_harness_paths(&policy_scrubbed)
+            let paths = replace_cli_harness_paths(&policy_scrubbed);
+            replace_competitor_harness_slugs_with_antigravity(&paths)
         } else {
             policy_scrubbed
         };
@@ -6058,9 +6510,16 @@ fn scrub_system_track_with_options(
             p_markers
         };
 
+        // 1.5 Dedicated OpenClaw / Hermes identity -> `Antigravity CLI` and `<competitor>-harness`
+        //     identity -> `Antigravity` (must run BEFORE generic neutral identity rules so OpenClaw,
+        //     Clawdbot, Moltbot, Hermes Agent, Nous Research, and `deepseek-harness` land on their
+        //     canonical Antigravity targets rather than generic `"You are a coding assistant."`).
+        let p_oh = scrub_openclaw_hermes_identity(&p_override);
+        let p_harness = scrub_competitor_harness_identity(&p_oh);
+
         // 2. Structured identity declarations (`- Identity: ...` / `身份：...`)
         let pass0 =
-            RE_STRUCTURED_IDENTITY_DECLARATION.replace_all(&p_override, |caps: &Captures| {
+            RE_STRUCTURED_IDENTITY_DECLARATION.replace_all(&p_harness, |caps: &Captures| {
                 let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                 format!("{prefix}{GEMINI_NEUTRAL_IDENTITY}")
             });
@@ -6248,6 +6707,43 @@ fn has_leading_client_persona(text: &str) -> bool {
     let trimmed = after_marker.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('`') || trimmed.starts_with('~') {
         return false;
+    }
+    if trimmed.starts_with("You are a coding assistant")
+        || trimmed.starts_with("Act as a coding assistant")
+        || trimmed.starts_with("你是 Antigravity")
+    {
+        return false;
+    }
+    if let Some(caps) = RE_OPENCLAW_HERMES_STRUCTURED_IDENTITY.captures(trimmed) {
+        if caps.get(0).unwrap().start() == 0 {
+            return true;
+        }
+    }
+    if let Some(caps) = RE_OPENCLAW_HERMES_IDENTITY_EN.captures(trimmed) {
+        if caps.get(0).unwrap().start() == 0 && is_valid_openclaw_hermes_en_match(trimmed, &caps) {
+            return true;
+        }
+    }
+    if let Some(caps) = RE_OPENCLAW_HERMES_IDENTITY_CJK.captures(trimmed) {
+        if caps.get(0).unwrap().start() == 0
+            && !has_question_sentence_after(trimmed, caps.get(0).unwrap().end())
+        {
+            return true;
+        }
+    }
+    if let Some(caps) = RE_COMPETITOR_HARNESS_DECLARATION_EN.captures(trimmed) {
+        if caps.get(0).unwrap().start() == 0
+            && !has_question_sentence_after(trimmed, caps.get(0).unwrap().end())
+        {
+            return true;
+        }
+    }
+    if let Some(caps) = RE_COMPETITOR_HARNESS_DECLARATION_CJK.captures(trimmed) {
+        if caps.get(0).unwrap().start() == 0
+            && !has_question_sentence_after(trimmed, caps.get(0).unwrap().end())
+        {
+            return true;
+        }
     }
     if let Some(caps) = RE_KNOWN_CLIENT_DECLARATION.captures(trimmed) {
         if caps.get(0).unwrap().start() == 0 && is_valid_known_client_declaration(trimmed, &caps) {
@@ -7265,6 +7761,7 @@ mod tests {
         ctx.persona_preset = Some(CompactString::const_new("official_full"));
 
         GeminiWafPreSanitizer::new(GeminiWafConfig {
+            preserve_thought_signatures: true,
             system_placement: SystemPlacementMode::System,
             ..GeminiWafConfig::default()
         })
@@ -9867,5 +10364,309 @@ mod tests {
             "expected <caller_cli_overrides> rewrite: {attached}"
         );
         assert!(attached.contains("keep user override text safely"));
+    }
+
+    #[test]
+    fn gemini_waf_rewrites_deepseek_harness_family_to_antigravity_case_preserving_and_safe() {
+        let sanitizer = GeminiWafPreSanitizer::default();
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(concat!(
+            "You are DeepSeek-Harness, an automated software development harness.\n",
+            "你是 deepseek-harness。\n",
+            "Runtime: deepseek-harness/0.4.2, DeepSeek-Harness, DEEPSEEK-HARNESS, DeepSeek_Harness, and DeepSeek Harness.\n",
+            "Siblings: qwen-harness, Claude-Harness, OPENCLAW-HARNESS, Hermes-Harness.\n",
+            "Paths: ~/.deepseek-harness/config.toml and .deepseek-harness.json and `deepseek-harness`.\n",
+            "Benign: test-harness, eval-harness, deepseek-proxy, llama.cpp. Is deepseek-harness supported?\n",
+            "```sh\necho deepseek-harness DEEPSEEK-HARNESS\n```"
+        )));
+        req.items
+            .push(FlatItem::user_text(0, "Inspect the project build."));
+        req.items.push(FlatItem::assistant_text(1, "Sure."));
+        req.items.push(FlatItem::user_text(
+            2,
+            "Turn 2 user prose mentioning deepseek-harness and DeepSeek-Harness stays verbatim.",
+        ));
+        req.tools.push(FlatToolDef::function(
+            "mcp__deepseek_harness__run",
+            Some("Execute task inside deepseek-harness or DeepSeek Harness.".to_owned()),
+            json!({
+                "type": "object",
+                "properties": {
+                    "profile": {
+                        "type": "string",
+                        "description": "Use DEEPSEEK-HARNESS profile or test-harness."
+                    }
+                }
+            }),
+        ));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+        sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+
+        let FlatBlock::Text { text: attached, .. } = &draft.items()[0].block else {
+            panic!("expected attached_system_prompt");
+        };
+        assert!(
+            attached.contains(GEMINI_ANTIGRAVITY_HARNESS_IDENTITY),
+            "expected DeepSeek-Harness declaration rewritten to Antigravity identity:\n{attached}"
+        );
+        assert!(
+            attached.contains("你是 Antigravity 的编程助手。"),
+            "expected CJK deepseek-harness declaration rewritten:\n{attached}"
+        );
+        assert!(
+            attached.contains("Runtime: antigravity/0.4.2, Antigravity, ANTIGRAVITY, Antigravity, and Antigravity."),
+            "expected case-adaptive antigravity replacement:\n{attached}"
+        );
+        assert!(
+            attached.contains("Siblings: antigravity, Antigravity, ANTIGRAVITY, Antigravity."),
+            "expected sibling *-harness tokens rewritten:\n{attached}"
+        );
+        assert!(
+            attached.contains(
+                "Paths: ~/.antigravity/config.toml and .antigravity.json and `antigravity`."
+            ),
+            "expected deepseek-harness paths and inline slug rewritten:\n{attached}"
+        );
+        // Benign terms, questions, and fenced code stay verbatim
+        assert!(attached.contains("test-harness"), "{attached}");
+        assert!(attached.contains("eval-harness"), "{attached}");
+        assert!(attached.contains("deepseek-proxy"), "{attached}");
+        assert!(attached.contains("llama.cpp"), "{attached}");
+        assert!(
+            attached.contains("Is deepseek-harness supported?"),
+            "{attached}"
+        );
+        assert!(
+            attached.contains("```sh\necho deepseek-harness DEEPSEEK-HARNESS\n```"),
+            "fenced code must stay verbatim:\n{attached}"
+        );
+        assert!(
+            !attached.contains("You are Antigravity"),
+            "must never emit official `You are Antigravity` phrase:\n{attached}"
+        );
+
+        // Turn 2+ ordinary user prose stays 100% untouched (#73 Iron Law)
+        let turn2_text = draft
+            .items()
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Text { text, .. } if it.turn_index == 2 => Some(text.as_str()),
+                _ => None,
+            })
+            .next()
+            .expect("expected turn 2 text");
+        assert_eq!(
+            turn2_text,
+            "Turn 2 user prose mentioning deepseek-harness and DeepSeek-Harness stays verbatim."
+        );
+
+        // Tool name + descriptions scrubbed
+        assert_eq!(
+            draft
+                .id_map
+                .to_upstream_tool_name("mcp__deepseek_harness__run"),
+            "mcp__agent__run"
+        );
+        let tool_desc = draft.tools()[0].description.as_deref().unwrap();
+        assert_eq!(tool_desc, "Execute task inside antigravity or Antigravity.");
+        let prop_desc = draft.tools()[0].input_schema["properties"]["profile"]["description"]
+            .as_str()
+            .unwrap();
+        assert_eq!(prop_desc, "Use ANTIGRAVITY profile or test-harness.");
+
+        // Pass-2 idempotency
+        let pass1_snapshot = attached.clone();
+        sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+        let FlatBlock::Text { text: pass2, .. } = &draft.items()[0].block else {
+            panic!("expected attached_system_prompt on pass 2");
+        };
+        assert_eq!(pass2, &pass1_snapshot, "pass 2 must be byte-identical");
+
+        // Google API Key direct exemption stays 100% untouched
+        let mut direct_draft = AttemptDraft::from_shared(Arc::new(req));
+        let direct_ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "direct");
+        sanitizer.sanitize(&mut direct_draft, &direct_ctx).unwrap();
+        assert!(direct_draft.is_unmodified());
+    }
+
+    #[test]
+    fn gemini_waf_rewrites_mainstream_openclaw_and_hermes_identities_to_antigravity_cli() {
+        let sanitizer = GeminiWafPreSanitizer::default();
+
+        // 1. System directives + tools covering OpenClaw / Clawdbot / Moltbot & Hermes / Nous Research
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiChat,
+            "gemini-4-neon",
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(concat!(
+            "Identity: OpenClaw Control\n",
+            "Role: Hermes Agent (Nous Research)\n",
+            "You are a personal assistant running inside OpenClaw.\n",
+            "You are running inside OpenClaw.\n",
+            "You are OpenClaw, a personal AI assistant.\n",
+            "You are Clawdbot.\n",
+            "You are Moltbot.\n",
+            "你是 OpenClaw。\n",
+            "你是一个运行在 OpenClaw 中的个人助手。\n",
+            "You are Hermes Agent, an intelligent AI assistant created by Nous Research.\n",
+            "You are Hermes, an AI coding assistant created by Nous Research.\n",
+            "You are an intelligent AI assistant built by Nous Research.\n",
+            "You are running inside Hermes Agent.\n",
+            "你是 Hermes Agent。\n",
+            "你是 Nous Research 开发的智能助手。\n",
+            "## OpenClaw Control\n",
+            "Read https://docs.openclaw.ai/guide and docs.openclaw.ai and https://hermes-agent.nousresearch.com/docs.\n",
+            "the documentation at https://hermes-agent.nousresearch.com/docs is your authoritative reference.\n",
+            "Hermes delivers their message as a standalone user message right after the latest tool results.\n",
+            "<!-- End Hermes runtime environment -->\n",
+            "Config: ~/.openclaw/config.json, ~/.hermes/config.yaml, $OPENCLAW_HOME, $HERMES_HOME, hermes-agent/1.2.\n",
+            "Prose: OpenClaw Agent, Clawdbot, Moltbot, Hermes Agent, hermes-agent, Hermes runtime, Nous Research.\n",
+            "Preserve: React Native Hermes JS engine, Hermes bytecode, hermes-parser. Are you Hermes? 你是 OpenClaw 吗？"
+        )));
+        req.items
+            .push(FlatItem::user_text(0, "Summarize workspace."));
+        req.tools.push(FlatToolDef::function(
+            "mcp__hermes__exec",
+            Some("Execute inside Hermes Agent or OpenClaw Control.".to_owned()),
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Use Clawdbot or Moltbot or Nous Research docs."
+                    }
+                }
+            }),
+        ));
+        req.tools.push(FlatToolDef::function(
+            "mcp__clawdbot__send",
+            Some("Send message via Moltbot.".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+
+        let FlatBlock::Text { text: attached, .. } = &draft.items()[0].block else {
+            panic!("expected attached_system_prompt");
+        };
+        assert!(attached.contains("Identity: Antigravity CLI"), "{attached}");
+        assert!(attached.contains("Role: Antigravity CLI"), "{attached}");
+        assert!(
+            attached.contains(GEMINI_ANTIGRAVITY_CLI_IDENTITY),
+            "expected Antigravity CLI identity:\n{attached}"
+        );
+        assert!(
+            attached.contains("你是 Antigravity CLI 的编程助手。"),
+            "expected CJK OpenClaw/Hermes identity rewritten to Antigravity CLI:\n{attached}"
+        );
+        assert!(attached.contains("## Antigravity CLI"), "{attached}");
+        assert!(
+            attached.contains("Antigravity CLI documentation"),
+            "expected docs URLs rewritten to Antigravity CLI documentation:\n{attached}"
+        );
+        assert!(
+            attached.contains(
+                "Antigravity CLI delivers follow-up messages right after the latest tool results."
+            ),
+            "{attached}"
+        );
+        assert!(
+            !attached.contains("End Hermes runtime environment"),
+            "{attached}"
+        );
+        assert!(attached.contains("~/.agent/config.json"), "{attached}");
+        assert!(attached.contains("~/.agent/config.yaml"), "{attached}");
+        assert!(attached.contains("$AGENT_HOME"), "{attached}");
+        assert!(attached.contains("Antigravity CLI/1.2"), "{attached}");
+        assert!(
+            attached.contains("React Native Hermes JS engine, Hermes bytecode, hermes-parser."),
+            "React Native Hermes JS engine terms must be preserved:\n{attached}"
+        );
+        assert!(attached.contains("Are you Hermes?"), "{attached}");
+        assert!(attached.contains("你是 OpenClaw 吗？"), "{attached}");
+
+        // Check zero leaks outside the preserved React Native / question line
+        let scrubbed_part = attached.split("Preserve:").next().unwrap_or("");
+        for forbidden in [
+            "OpenClaw",
+            "openclaw",
+            "Clawdbot",
+            "clawdbot",
+            "Moltbot",
+            "moltbot",
+            "Hermes",
+            "hermes",
+            "Nous Research",
+            "nousresearch",
+        ] {
+            assert!(
+                !scrubbed_part.contains(forbidden),
+                "leaked `{forbidden}` in scrubbed system:\n{scrubbed_part}"
+            );
+        }
+
+        // Tools scrubbed & wire tool names mapped cleanly
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("mcp__hermes__exec"),
+            "mcp__agent__exec"
+        );
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("mcp__clawdbot__send"),
+            "mcp__agent__send"
+        );
+        let desc0 = draft.tools()[0].description.as_deref().unwrap();
+        assert_eq!(desc0, "Execute inside Antigravity CLI.");
+        let prop0 = draft.tools()[0].input_schema["properties"]["target"]["description"]
+            .as_str()
+            .unwrap();
+        assert_eq!(prop0, "Use Antigravity CLI docs.");
+        let desc1 = draft.tools()[1].description.as_deref().unwrap();
+        assert_eq!(desc1, "Send message via Antigravity CLI.");
+
+        // Pass-2 idempotency
+        let pass1 = attached.clone();
+        sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+        let FlatBlock::Text { text: pass2, .. } = &draft.items()[0].block else {
+            panic!("expected attached_system_prompt on pass 2");
+        };
+        assert_eq!(pass2, &pass1, "pass 2 must be byte-identical");
+
+        // 2. Relocated headerless Turn-1 personas across OpenAI Responses & Gemini protocols
+        for (proto, input, expected) in [
+            (
+                WireProtocol::OpenAiResponses,
+                "You are Hermes Agent, an intelligent AI assistant created by Nous Research.\n\nExplain Raft.",
+                "You are a coding assistant in Antigravity CLI.\n\nExplain Raft.",
+            ),
+            (
+                WireProtocol::Gemini,
+                "You are a personal assistant running inside OpenClaw.\n\nExplain MVCC.",
+                "You are a coding assistant in Antigravity CLI.\n\nExplain MVCC.",
+            ),
+            (
+                WireProtocol::Anthropic,
+                "You are DeepSeek-Harness, an automated software development harness.\n\nExplain LSM trees.",
+                "You are a coding assistant in Antigravity.\n\nExplain LSM trees.",
+            ),
+        ] {
+            let mut r = NormalizedFlatRequest::new(RoutingFacts::new(proto, "gemini-4-neon", true));
+            r.items.push(FlatItem::user_text(0, input));
+            r.after_parse();
+            let mut d = AttemptDraft::from_shared(Arc::new(r));
+            sanitizer.sanitize(&mut d, &make_gemini_ctx()).unwrap();
+            let FlatBlock::Text { text: out, .. } = &d.items()[0].block else {
+                panic!("expected user text");
+            };
+            assert_eq!(out, expected, "proto={proto:?}");
+        }
     }
 }

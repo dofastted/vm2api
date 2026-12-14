@@ -1,6 +1,7 @@
 use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig};
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::{GatewayRole, HandoverCoordinator, InflightGuard};
+use crate::route_manifest::RouteOwnership;
 use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
 use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator, parse_spec_reload_request_body};
 use axum::body::Body;
@@ -13,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use bytes::Bytes;
 use compact_str::CompactString;
-use futures_util::stream;
+use futures_util::{SinkExt, stream};
 use gateway_ir::{CanonicalStreamError, WireProtocol};
 use gateway_proto::wire::InboundParser;
 use gateway_proto::wire::error_localize::write_error_as;
@@ -25,8 +26,8 @@ use gateway_proto::{
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
     ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, FleetSnapshotStore, LogSink,
-    MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, SidebandObservabilitySink,
-    StoreError, UsageLogRow, check_api_key_quota,
+    MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, RpmCheckResult, RpmReservation,
+    SidebandObservabilitySink, StoreError, UsageLogRow, check_api_key_quota,
 };
 use gateway_upstream::{
     AGENT_SESSION_DEFAULT_TIMEOUT_MS, AgentSessionClient, AgentSessionDispatchRequest,
@@ -258,6 +259,8 @@ pub struct GatewayHttpState {
     pub max_body_bytes: usize,
     pub restoring: Arc<AtomicBool>,
     pub runtime_meta: Arc<GatewayRuntimeMeta>,
+    /// Route ownership manifest: classifies every request forwarded to Node (observe only).
+    pub route_ownership: Arc<RouteOwnership>,
 }
 
 impl GatewayHttpState {
@@ -290,7 +293,13 @@ impl GatewayHttpState {
             max_body_bytes: crate::config::DEFAULT_MAX_BODY_CEILING_BYTES,
             restoring: Arc::new(AtomicBool::new(restoring_env)),
             runtime_meta: Arc::new(GatewayRuntimeMeta::default()),
+            route_ownership: Arc::new(RouteOwnership::embedded_default()),
         }
+    }
+
+    pub fn with_route_ownership(mut self, route_ownership: Arc<RouteOwnership>) -> Self {
+        self.route_ownership = route_ownership;
+        self
     }
 
     pub fn with_internal_token(mut self, internal_token: impl Into<String>) -> Self {
@@ -364,6 +373,12 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     // 1b. Internal operational stats endpoint (token-protected, available in all roles)
     if method == Method::GET && path == "/internal/v1/gateway/stats" {
         return handle_internal_gateway_stats(&state, req.headers());
+    }
+
+    // 1b'. Internal route-ownership counters (token-protected): what was forwarded to Node and
+    //      whether the route manifest knows it.
+    if method == Method::GET && path == "/internal/v1/gateway/routes" {
+        return handle_internal_gateway_routes(&state, req.headers());
     }
 
     // 1c. Internal protocol spec hot-reload endpoint (token-protected, available in all roles)
@@ -455,8 +470,10 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     }
 
     // 3b. Restore-in-progress 429 guard (`src/server.mjs:2669` `backupService.isRestoring`)
+    let is_agent_sessions = is_agent_sessions_request(&method, req.uri());
     if state.restoring.load(Ordering::Acquire)
-        && (path.starts_with("/v1/")
+        && (is_agent_sessions
+            || path.starts_with("/v1/")
             || path.starts_with("/v1beta/")
             || path == "/messages"
             || path == "/chat/completions"
@@ -604,7 +621,8 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
 
     // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
     //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
-    if method == Method::POST && (path == "/v1/agent/sessions" || path == "/agent/sessions") {
+    //     Uses WHATWG URL path normalization matching Node so dot-segments cannot bypass Rust.
+    if is_agent_sessions {
         if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
             return handle_agent_sessions_http(&state, req, inflight).await;
         }
@@ -720,6 +738,22 @@ fn handle_internal_gateway_stats(state: &GatewayHttpState, headers: &http::Heade
         )
             .into_response(),
     }
+}
+
+fn handle_internal_gateway_routes(state: &GatewayHttpState, headers: &http::HeaderMap) -> Response {
+    if !is_internal_token_authorized(state, headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": {
+                    "code": "unauthorized",
+                    "message": "missing or invalid x-kin-internal-token",
+                }
+            })),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(state.route_ownership.snapshot())).into_response()
 }
 
 async fn handle_internal_spec_reload(state: &GatewayHttpState, req: Request) -> Response {
@@ -1579,6 +1613,69 @@ pub(crate) async fn authenticate_and_peek_quota(
         .map(|(rec, _)| rec)
 }
 
+pub(crate) async fn rollback_rpm_bounded(
+    dp: &GatewayDataPlane,
+    handover: &Arc<HandoverCoordinator>,
+    key_id: &str,
+    reservation: RpmReservation,
+    deadline: tokio::time::Instant,
+) {
+    let auth_store = Arc::clone(&dp.auth_store);
+    let key_id = key_id.to_owned();
+    let inflight_rb = handover.track_request();
+    let mut rb_task = tokio::spawn(async move {
+        let _inflight = inflight_rb;
+        auth_store
+            .rollback_rpm_reservation(key_id.as_str(), reservation)
+            .await;
+    });
+    let wait_until = std::cmp::min(
+        deadline,
+        tokio::time::Instant::now() + std::time::Duration::from_millis(500),
+    );
+    if tokio::time::Instant::now() < wait_until {
+        let _ = tokio::time::timeout_at(wait_until, &mut rb_task).await;
+    }
+}
+
+struct PendingRpmChargeGuard {
+    handover: Arc<HandoverCoordinator>,
+    auth_store: Arc<dyn AuthStore>,
+    key_id: CompactString,
+    task: Option<tokio::task::JoinHandle<Result<RpmCheckResult, StoreError>>>,
+}
+
+impl PendingRpmChargeGuard {
+    fn disarm(&mut self) {
+        self.task = None;
+    }
+}
+
+impl Drop for PendingRpmChargeGuard {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let inflight = self.handover.track_request();
+        let auth_store = Arc::clone(&self.auth_store);
+        let key_id = self.key_id.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _inflight = inflight;
+                if let Ok(Ok(res)) = task.await {
+                    if let Some(reservation) = res.reservation_for_rollback() {
+                        auth_store
+                            .rollback_rpm_reservation(key_id.as_str(), reservation)
+                            .await;
+                    }
+                }
+            });
+        } else {
+            drop(task);
+        }
+    }
+}
+
 pub(crate) async fn authenticate_and_gate_quota(
     dp: &GatewayDataPlane,
     rate_limiter: Option<&GatewayRateLimiter>,
@@ -1586,34 +1683,127 @@ pub(crate) async fn authenticate_and_gate_quota(
     uri: &Uri,
     proto: WireProtocol,
     consume_rpm: bool,
-) -> Result<(ApiKeyAuthRecord, Option<u64>), Response> {
-    let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
-        return Err(localized_error_response(
-            proto,
-            401,
-            "authentication_error",
-            "Missing API key",
-        ));
-    };
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        consume_rpm,
+        None,
+        None,
+    )
+    .await
+}
 
-    let api_key = match dp.auth_store.authenticate_api_key(&raw_key).await {
-        Ok(Some(rec)) => rec,
-        Ok(None) => {
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authenticate_and_gate_quota_bounded(
+    dp: &GatewayDataPlane,
+    handover: &Arc<HandoverCoordinator>,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+    deadline: tokio::time::Instant,
+    timeout_msg: String,
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        consume_rpm,
+        Some((handover, deadline, timeout_msg)),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authenticate_and_gate_quota_inner(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+    bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
+    pre_verified_api_key: Option<ApiKeyAuthRecord>,
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    if let Some((_, deadline, timeout_msg)) = &bound {
+        if tokio::time::Instant::now() >= *deadline {
+            return Err(localized_error_response(
+                proto,
+                504,
+                "gateway_timeout",
+                timeout_msg.clone(),
+            ));
+        }
+    }
+    let api_key = if let Some(rec) = pre_verified_api_key {
+        rec
+    } else {
+        let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
             return Err(localized_error_response(
                 proto,
                 401,
                 "authentication_error",
-                "Invalid API key",
+                "Missing API key",
             ));
-        }
-        Err(e) => {
-            warn!(error = %e, "AuthStore error on unified dataplane");
-            return Err(localized_error_response(
-                proto,
-                503,
-                "auth_store_unavailable",
-                "Auth store unavailable",
-            ));
+        };
+
+        let auth_res = match &bound {
+            Some((_, deadline, timeout_msg)) => {
+                if tokio::time::Instant::now() >= *deadline {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg.clone(),
+                    ));
+                }
+                match tokio::time::timeout_at(
+                    *deadline,
+                    dp.auth_store.authenticate_api_key(&raw_key),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return Err(localized_error_response(
+                            proto,
+                            504,
+                            "gateway_timeout",
+                            timeout_msg.clone(),
+                        ));
+                    }
+                }
+            }
+            None => dp.auth_store.authenticate_api_key(&raw_key).await,
+        };
+
+        match auth_res {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                return Err(localized_error_response(
+                    proto,
+                    401,
+                    "authentication_error",
+                    "Invalid API key",
+                ));
+            }
+            Err(e) => {
+                warn!(error = %e, "AuthStore error on unified dataplane");
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "auth_store_unavailable",
+                    "Auth store unavailable",
+                ));
+            }
         }
     };
 
@@ -1687,12 +1877,92 @@ pub(crate) async fn authenticate_and_gate_quota(
     }
 
     let rpm_limit = api_key.effective_rpm();
-    let mut rpm_reset_at_ms = None;
+    let mut rpm_reservation = None;
     if rpm_limit > 0 {
         let rpm_check = if consume_rpm {
-            dp.auth_store
-                .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+            if let Some((handover, deadline, timeout_msg)) = bound {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg,
+                    ));
+                }
+                let auth_store = Arc::clone(&dp.auth_store);
+                let key_id = api_key.id.clone();
+                let rpm_task = tokio::spawn(async move {
+                    auth_store
+                        .check_and_incr_rpm(key_id.as_str(), rpm_limit, now_ms)
+                        .await
+                });
+                let mut rpm_guard = PendingRpmChargeGuard {
+                    handover: Arc::clone(handover),
+                    auth_store: Arc::clone(&dp.auth_store),
+                    key_id: api_key.id.clone(),
+                    task: Some(rpm_task),
+                };
+                match tokio::time::timeout_at(
+                    deadline,
+                    rpm_guard.task.as_mut().expect("rpm_task set"),
+                )
                 .await
+                {
+                    Ok(Ok(res)) => {
+                        rpm_guard.disarm();
+                        res
+                    }
+                    Ok(Err(join_err)) => {
+                        rpm_guard.disarm();
+                        warn!(error = %join_err, "AuthStore RPM check task failed");
+                        return Err(localized_error_response(
+                            proto,
+                            503,
+                            "rate_limiter_unavailable",
+                            "Rate limiter unavailable",
+                        ));
+                    }
+                    Err(_) => {
+                        drop(rpm_guard);
+                        return Err(localized_error_response(
+                            proto,
+                            504,
+                            "gateway_timeout",
+                            timeout_msg,
+                        ));
+                    }
+                }
+            } else {
+                dp.auth_store
+                    .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+                    .await
+            }
+        } else if let Some((_, deadline, timeout_msg)) = bound {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(localized_error_response(
+                    proto,
+                    504,
+                    "gateway_timeout",
+                    timeout_msg,
+                ));
+            }
+            match tokio::time::timeout_at(
+                deadline,
+                dp.auth_store
+                    .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg,
+                    ));
+                }
+            }
         } else {
             dp.auth_store
                 .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms)
@@ -1701,7 +1971,7 @@ pub(crate) async fn authenticate_and_gate_quota(
         match rpm_check {
             Ok(res) if res.allowed => {
                 if consume_rpm {
-                    rpm_reset_at_ms = Some(res.reset_at_ms);
+                    rpm_reservation = res.reservation_for_rollback();
                 }
             }
             Ok(res) => {
@@ -1729,7 +1999,7 @@ pub(crate) async fn authenticate_and_gate_quota(
         }
     }
 
-    Ok((api_key, rpm_reset_at_ms))
+    Ok((api_key, rpm_reservation))
 }
 
 pub(crate) async fn acquire_key_and_user_conc_or_429(
@@ -1737,47 +2007,58 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
     api_key: &ApiKeyAuthRecord,
     proto: WireProtocol,
 ) -> Result<ConcurrencyPermit, Response> {
-    match dp
-        .auth_store
-        .acquire_key_and_user_concurrency(
-            api_key.id.as_str(),
-            api_key.max_concurrency.unwrap_or(0),
-            api_key.owner_id.as_deref(),
-            api_key.effective_owner_max_concurrency(),
-        )
-        .await
-    {
-        Ok(permit) => Ok(permit),
-        Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
-            let mut resp = localized_error_response(
-                proto,
-                429,
-                "concurrency_limit_exceeded",
-                format!("API key max concurrency ({max}) exceeded"),
-            );
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            Err(resp)
-        }
-        Err(StoreError::UserConcurrencyLimitExceeded { max, .. }) => {
-            let mut resp = localized_error_response(
-                proto,
-                429,
-                "user_concurrency_limit",
-                format!("User max concurrency ({max}) exceeded"),
-            );
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            Err(resp)
-        }
-        Err(e) => {
-            warn!(error = %e, "AuthStore concurrency check error");
-            Err(localized_error_response(
-                proto,
-                503,
-                "concurrency_limiter_unavailable",
-                "Concurrency limiter unavailable",
-            ))
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3_000);
+    loop {
+        match dp
+            .auth_store
+            .acquire_key_and_user_concurrency(
+                api_key.id.as_str(),
+                api_key.max_concurrency.unwrap_or(0),
+                api_key.owner_id.as_deref(),
+                api_key.effective_owner_max_concurrency(),
+            )
+            .await
+        {
+            Ok(permit) => return Ok(permit),
+            Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                let mut resp = localized_error_response(
+                    proto,
+                    429,
+                    "concurrency_limit_exceeded",
+                    format!("API key max concurrency ({max}) exceeded"),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return Err(resp);
+            }
+            Err(StoreError::UserConcurrencyLimitExceeded { max, .. }) => {
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                let mut resp = localized_error_response(
+                    proto,
+                    429,
+                    "user_concurrency_limit",
+                    format!("User max concurrency ({max}) exceeded"),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return Err(resp);
+            }
+            Err(e) => {
+                warn!(error = %e, "AuthStore concurrency check error");
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "concurrency_limiter_unavailable",
+                    "Concurrency limiter unavailable",
+                ));
+            }
         }
     }
 }
@@ -1840,6 +2121,17 @@ async fn handle_unified_http_inner(
         );
     };
 
+    let routing_snap = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
+    let ordinary_deadline_ms =
+        gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false);
+    let diag_deadline_ms =
+        gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, true);
+    let ingress_started_at = std::time::Instant::now();
+    let ingress_started_tokio = tokio::time::Instant::now();
+    let ordinary_deadline =
+        ingress_started_tokio + std::time::Duration::from_millis(ordinary_deadline_ms);
+
     let body_ceiling = if is_explicit_gap {
         state.max_body_bytes.max(100 * 1024 * 1024)
     } else {
@@ -1848,17 +2140,72 @@ async fn handle_unified_http_inner(
     let body_limit = if is_explicit_gap {
         body_ceiling
     } else {
-        crate::config::resolve_inbound_body_limit_bytes(&dp.fleet_store.routing().raw, body_ceiling)
+        crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, body_ceiling)
     };
     let (mut parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
-        Ok(b) => b,
-        Err(e) => {
+
+    // Authenticate pin-header requests before body read so verified master diagnostics requests
+    // preserve the configured diagnostics budget (>55s) across body read and quota/conc gates,
+    // while unauthenticated or non-master pin requests remain strictly capped at 55s.
+    let mut pre_auth_deadline_ms = ordinary_deadline_ms;
+    let mut pre_auth_deadline = ordinary_deadline;
+    let mut pre_verified_api_key: Option<ApiKeyAuthRecord> = None;
+    if diag_deadline_ms > ordinary_deadline_ms
+        && gateway_upstream::extract_pinned_vm_id(&parts.headers).is_some()
+    {
+        if let Some(raw_key) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri)) {
+            match tokio::time::timeout_at(
+                ordinary_deadline,
+                dp.auth_store.authenticate_api_key(&raw_key),
+            )
+            .await
+            {
+                Ok(Ok(Some(rec))) => {
+                    if gateway_upstream::is_panel_diagnostics_request(&rec, &parts.headers) {
+                        pre_auth_deadline_ms = diag_deadline_ms;
+                        pre_auth_deadline = ingress_started_tokio
+                            + std::time::Duration::from_millis(diag_deadline_ms);
+                    }
+                    pre_verified_api_key = Some(rec);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        format!(
+                            "pre-commit deadline ({ordinary_deadline_ms}ms) exceeded during authentication"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let raw_bytes = match tokio::time::timeout_at(
+        pre_auth_deadline,
+        axum::body::to_bytes(body, body_limit),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
             return localized_error_response(
                 proto,
                 413,
                 "payload_too_large",
                 format!("request body error: {e}"),
+            );
+        }
+        Err(_) => {
+            return localized_error_response(
+                proto,
+                504,
+                "gateway_timeout",
+                format!(
+                    "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded while reading request body"
+                ),
             );
         }
     };
@@ -1913,24 +2260,52 @@ async fn handle_unified_http_inner(
             if !enabled.allows_family_or_api(fam, enabled.api) {
                 let mut gemini_key_override = false;
                 if enabled.gemini {
-                    if let Some(raw_tok) =
+                    if let Some(ref rec) = pre_verified_api_key {
+                        gemini_key_override = gateway_upstream::classify_model_family_for_request(
+                            &endpoint_kind,
+                            &model_probe,
+                            rec,
+                            None,
+                            &routing_snap.raw,
+                        )
+                        .is_some_and(|(resolved_fam, _)| {
+                            enabled.allows_family_or_api(resolved_fam, enabled.api)
+                        });
+                    } else if let Some(raw_tok) =
                         extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
                     {
-                        if let Ok(Some(rec)) = dp.auth_store.authenticate_api_key(&raw_tok).await {
-                            let routing_snap = dp.fleet_store.routing();
-                            gemini_key_override =
-                                gateway_upstream::classify_model_family_for_request(
-                                    &endpoint_kind,
-                                    &model_probe,
-                                    &rec,
-                                    None,
-                                    &routing_snap.raw,
-                                )
-                                .is_some_and(
-                                    |(resolved_fam, _)| {
-                                        enabled.allows_family_or_api(resolved_fam, enabled.api)
-                                    },
+                        match tokio::time::timeout_at(
+                            pre_auth_deadline,
+                            dp.auth_store.authenticate_api_key(&raw_tok),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(rec))) => {
+                                gemini_key_override =
+                                    gateway_upstream::classify_model_family_for_request(
+                                        &endpoint_kind,
+                                        &model_probe,
+                                        &rec,
+                                        None,
+                                        &routing_snap.raw,
+                                    )
+                                    .is_some_and(
+                                        |(resolved_fam, _)| {
+                                            enabled.allows_family_or_api(resolved_fam, enabled.api)
+                                        },
+                                    );
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                return localized_error_response(
+                                    proto,
+                                    504,
+                                    "gateway_timeout",
+                                    format!(
+                                        "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded during pre-auth platform check"
+                                    ),
                                 );
+                            }
                         }
                     }
                 }
@@ -1943,19 +2318,38 @@ async fn handle_unified_http_inner(
     }
 
     let consume_rpm = !endpoint_kind.is_count_tokens();
-    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota(
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_inner(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         proto,
         consume_rpm,
+        Some((
+            &state.handover,
+            pre_auth_deadline,
+            format!(
+                "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded during authentication"
+            ),
+        )),
+        pre_verified_api_key,
     )
     .await
     {
-        Ok(res) => res,
+        Ok(v) => v,
         Err(resp) => return resp,
     };
+
+    let panel_diagnostics =
+        gateway_upstream::is_panel_diagnostics_request(&api_key, &parts.headers);
+    let ingress_deadline_ms = gateway_upstream::effective_pre_commit_deadline_ms(
+        eff_cfg.total_retry_deadline_ms,
+        panel_diagnostics,
+    );
+    let req_deadline =
+        ingress_started_tokio + std::time::Duration::from_millis(ingress_deadline_ms);
+    let req_deadline_std =
+        ingress_started_at + std::time::Duration::from_millis(ingress_deadline_ms);
 
     // `req_id` is resolved once at `handle_unified_http` entry (RFC 4122 UUID v4 fallback).
 
@@ -1965,15 +2359,67 @@ async fn handle_unified_http_inner(
     let resolved_device_id = extract_device_id(&parts.headers, None);
 
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
-    let conc_permit = match acquire_key_and_user_conc_or_429(dp, &api_key, proto).await {
-        Ok(permit) => permit,
-        Err(resp) => {
-            if let Some(reset_ms) = rpm_reset_at_ms {
-                dp.auth_store
-                    .rollback_rpm(api_key.id.as_str(), reset_ms)
+    let inflight = Arc::new(inflight);
+    let conc_permit = if tokio::time::Instant::now() >= req_deadline {
+        if let Some(reservation) = rpm_reservation {
+            rollback_rpm_bounded(
+                dp,
+                &state.handover,
+                api_key.id.as_str(),
+                reservation,
+                req_deadline,
+            )
+            .await;
+        }
+        return localized_error_response(
+            proto,
+            504,
+            "gateway_timeout",
+            format!(
+                "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
+            ),
+        );
+    } else {
+        match tokio::time::timeout_at(
+            req_deadline,
+            acquire_key_and_user_conc_or_429(dp, &api_key, proto),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(resp)) => {
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reservation,
+                        req_deadline,
+                    )
                     .await;
+                }
+                return resp;
             }
-            return resp;
+            Err(_) => {
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reservation,
+                        req_deadline,
+                    )
+                    .await;
+                }
+                return localized_error_response(
+                    proto,
+                    504,
+                    "gateway_timeout",
+                    format!(
+                        "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
+                    ),
+                );
+            }
         }
     };
 
@@ -1992,16 +2438,34 @@ async fn handle_unified_http_inner(
         enabled_platforms: to_enabled_target_platforms(state.dataplane_platforms),
     };
 
-    match dp.failover.execute_unified(u_ctx).await {
+    let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
+        Arc::clone(&inflight) as Arc<dyn std::any::Any + Send + Sync>;
+    match dp
+        .failover
+        .execute_unified_with_deadline(
+            u_ctx,
+            Some(ingress_started_at),
+            Some(req_deadline_std),
+            Some(inflight_token),
+        )
+        .await
+    {
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
-            if let Some(reset_ms) = rpm_reset_at_ms {
-                dp.auth_store
-                    .rollback_rpm(api_key_id.as_str(), reset_ms)
-                    .await;
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key_id.as_str(),
+                    reservation,
+                    req_deadline,
+                )
+                .await;
             }
+            let inflight_owned =
+                Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await)
+            mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight_owned).await)
         }
         Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
         Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {
@@ -2036,16 +2500,40 @@ async fn handle_unified_http_inner(
             rendered_to_axum_response(write_error_as(proto, &canonical))
         }
         Err(GatewayError::Schedule(sched_err)) => {
-            let status = sched_err.http_status_code();
+            let is_model_unsupported = matches!(
+                &sched_err,
+                scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
+                    if !explain.excluded.is_empty()
+                        && explain.order.is_empty()
+                        && explain
+                            .excluded
+                            .iter()
+                            .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported)
+            );
+            let is_queue_full = matches!(
+                &sched_err,
+                scheduler_proto::ScheduleError::PoolQueueFull { .. }
+            );
+            let (status, code_str, retryable) = if is_model_unsupported {
+                (404, "model_not_found", false)
+            } else if is_queue_full {
+                (503, "pool_capacity_exhausted", true)
+            } else {
+                let st = sched_err.http_status_code();
+                (st, sched_err.code().as_str(), st == 429 || st >= 500)
+            };
             let canonical = CanonicalStreamError {
-                code: CompactString::const_new(sched_err.code().as_str()),
+                code: CompactString::from(code_str),
                 message: sched_err.to_string(),
                 status,
-                retryable: status == 429 || status >= 500,
+                retryable,
                 is_context_length_exceeded: false,
             };
             let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
-            if let Some(sec) = sched_err.retry_after_sec() {
+            let retry_after = sched_err
+                .retry_after_sec()
+                .or_else(|| is_queue_full.then_some(1));
+            if let Some(sec) = retry_after {
                 if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
                     resp.headers_mut().insert(header::RETRY_AFTER, val);
                 }
@@ -2558,170 +3046,13 @@ async fn handle_agent_sessions_http_inner(
                 parent_pub,
             ))
         });
-    let acq_req = AcquireRequest {
-        request_id: req_id.clone(),
-        attempt_no: 1,
-        controller_epoch: CompactString::default(),
-        min_config_version: 0,
-        origin_pool_id: origin_pool_id.clone(),
-        jev_downgrade_pool_id: None,
-        api_key_scope: ApiKeyScope {
-            api_key_id: api_key.id.clone(),
-            pool_binding_mode,
-            default_pool_id,
-            allowed_pool_ids,
-            allowed_models,
-            owner_id: sched_owner_id,
-            strict_tenant_only,
-            allowed_node_keys: eligible_crag_nodes,
-        },
-        model: sched_model.clone(),
-        model_family: ModelFamily::Claude,
-        protocol: CompactString::const_new("anthropic.agent_sessions"),
-        machine_id: extract_device_id(&parts.headers, None),
-        session_id: CompactString::from(kernel_session_id.as_str()),
-        legacy_session_id: None,
-        session_id_source: Some(CompactString::const_new("agent_sessions")),
-        parent_session_id: parent_session_id.clone(),
-        is_ephemeral_probe: false,
-        no_queue: false,
-        is_admin_diagnostic: false,
-        pin_node_key: None,
-        exclude_nodes: vec![],
-        keep_pin_on_model_gate: false,
-        model_gated_node_keys: vec![],
-        skip_session_gate: false,
-        session_affinity_first: true,
-        continuing_node_keys: vec![],
-        quota_group: None,
-        is_large_cold: false,
-        estimated_uncached_tokens: None,
-        is_fable_model: lower_sched_model.contains("fable") || lower_sched_model.contains("mythos"),
-        model_group: None,
-        bypass_model_group_quota: false,
-    };
-
-    let acquired = match dp.engine.acquire(acq_req).await {
-        Ok(acq) => acq,
-        Err(sched_err) => {
-            let log_cfg = resolve_request_log(&routing, &parts.headers);
-            let status = sched_err.http_status_code();
-            let code_str = sched_err.code().as_str();
-            let (excluded_summary, details_json) = summarize_schedule_error(&sched_err);
-            warn!(
-                request_id = %req_id,
-                path = "/v1/agent/sessions",
-                model = %sched_model,
-                api_key_id = %api_key.id,
-                origin_pool_id = %origin_pool_id,
-                status = status,
-                error_code = code_str,
-                excluded_summary = %excluded_summary,
-                "scheduler rejected agent session request"
-            );
-            if !log_cfg.is_off() {
-                let now_ms = current_time_ms();
-                let row = UsageLogRow {
-                    id: req_id.to_string(),
-                    request_id: req_id.to_string(),
-                    created_at: format_utc_rfc3339_ms(now_ms),
-                    log_mode: Some(log_cfg.as_str().to_owned()),
-                    method: Some("POST".to_owned()),
-                    path: Some("/v1/agent/sessions".to_owned()),
-                    protocol: Some("anthropic.agent_sessions".to_owned()),
-                    model: Some(sched_model.to_string()),
-                    requested_model: (!requested_model.is_empty()).then(|| requested_model.clone()),
-                    stream: Some(i32::from(stream_flag)),
-                    status: Some(status as i32),
-                    duration_ms: Some(started_at.elapsed().as_millis() as i64),
-                    api_key_kind: Some(api_key_kind_for_log(&api_key).to_owned()),
-                    api_key_id: Some(api_key.id.to_string()),
-                    user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
-                    rate_multiplier: Some(api_key.rate_multiplier),
-                    group_id: group_id_for_log(&api_key),
-                    via: Some("rust-scheduler".to_owned()),
-                    upstream_type: None,
-                    attempt_count: Some(0),
-                    final_state: Some("rejected".to_owned()),
-                    error_code: Some(code_str.to_owned()),
-                    error_message: Some(sched_err.to_string()),
-                    error_details: details_json,
-                    session_id: Some(public_session_id.clone()),
-                    scheduler_session_id: Some(kernel_session_id.clone()),
-                    ip_address: extract_client_ip(&parts.headers).map(|s| s.to_string()),
-                    user_agent: parts
-                        .headers
-                        .get(header::USER_AGENT)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned),
-                    ..UsageLogRow::default()
-                };
-                if log_cfg.is_debug() {
-                    let rendered = write_error_as(
-                        proto,
-                        &CanonicalStreamError {
-                            code: CompactString::const_new(code_str),
-                            message: sched_err.to_string(),
-                            status,
-                            retryable: matches!(status, 429 | 502 | 503 | 504),
-                            is_context_length_exceeded: false,
-                        },
-                    );
-                    let resp_cap = DebugResponseCapture::from_bytes(
-                        rendered.status.as_u16(),
-                        &rendered.headers,
-                        &rendered.body,
-                        log_cfg.max_debug_body_chars,
-                    );
-                    dp.log_sink.enqueue_debug(build_request_debug_row(
-                        &row,
-                        DebugRecordInput {
-                            log_cfg,
-                            inbound_headers: &parts.headers,
-                            inbound_body: Some(&body_json),
-                            outbound: None,
-                            response: Some(resp_cap),
-                            hop_meta: None,
-                        },
-                    ));
-                }
-                if let Some(obs) = dp.observability.as_ref() {
-                    emit_sideband_observability(obs, &row, now_ms, None);
-                }
-                dp.log_sink.enqueue_usage(row);
-            }
-
-            let mut resp = localized_error_response(proto, status, code_str, sched_err.to_string());
-            if let Some(sec) = sched_err.retry_after_sec() {
-                if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, val);
-                }
-            }
-            return resp;
-        }
-    };
-
-    let mut guard = LeaseGuard::with_node(
-        Arc::clone(&dp.engine),
-        acquired.lease_id.clone(),
-        acquired.selected_node.node_key.clone(),
-    );
-
-    let Some(vm) = dp
-        .fleet_store
-        .get_vm(acquired.selected_node.node_id.as_str())
-    else {
-        let _ = guard.release_aborted(Some("selected VM record missing".to_owned()));
-        return localized_error_response(
-            proto,
-            503,
-            "slot_not_found",
-            "Selected CRAG slot runtime record not found",
-        );
-    };
-
-    let vm_exit_id = vm.exit_id();
-    guard.set_exit_id(vm_exit_id.clone());
+    let eff_failover_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let max_attempts = eff_failover_cfg
+        .max_account_switches
+        .saturating_add(1)
+        .min(eff_failover_cfg.max_total_attempts.max(1))
+        .min(eff_failover_cfg.effective_account_cap())
+        .clamp(1, 16);
     let client_ip = extract_client_ip(&parts.headers).map(|s| s.to_string());
     let user_agent = parts
         .headers
@@ -2739,401 +3070,1029 @@ async fn handle_agent_sessions_http_inner(
         );
     }
 
-    let billing_ctx = AgentSessionBillingCtx {
-        dp: dp.clone(),
-        request_id: req_id.clone(),
-        api_key: api_key.clone(),
-        requested_model: requested_model.clone(),
-        public_session_id: public_session_id.clone(),
-        kernel_session_id: kernel_session_id.clone(),
-        vm_id: vm.vm_id.to_string(),
-        account_id: vm.account_id.as_ref().map(|a| a.to_string()),
-        stream: stream_flag,
-        client_ip,
-        user_agent,
-        inbound_body: body_json.clone(),
-        inbound_headers: parts.headers.clone(),
-        outbound_body: log_cfg.capture_outbound.then(|| outbound_body.clone()),
-        log_cfg,
-        started_at,
-    };
+    let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
+    let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
+    let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
+        std::collections::HashMap::new();
+    let mut queue_recovered = false;
+    let mut active_lease: Option<LeaseGuard> = None;
+    let mut pending_switch_fail: Option<(
+        scheduler_proto::FailureReport,
+        Option<u64>,
+        CompactString,
+        String,
+    )> = None;
+    let mut conc_permit_opt = Some(conc_permit);
+    let mut inflight_opt = Some(inflight);
 
-    let dispatch_req = AgentSessionDispatchRequest {
-        request_id: req_id,
-        public_session_id: public_session_id.clone(),
-        kernel_session_id,
-        tenant_principal,
-        model: (!requested_model.is_empty()).then_some(requested_model),
-        stream: stream_flag,
-        accept_header,
-        body: outbound_body,
-        timeout_ms,
-        max_request_bytes: body_limit,
+    let agent_error_class_for_status = |st: u16| match st {
+        429 => ErrorClass::RateLimit429,
+        529 => ErrorClass::Overloaded529,
+        401 | 403 => ErrorClass::AuthError,
+        402 => ErrorClass::QuotaExhausted,
+        400..=499 => ErrorClass::Client4xx,
+        0 => ErrorClass::Transport,
+        _ => ErrorClass::Server5xx,
     };
-
-    match dp.agent_sessions.dispatch(&vm, dispatch_req).await {
-        Ok(AgentSessionDispatchResult::Json(non_stream)) => {
-            let ok_2xx = (200..300).contains(&non_stream.status);
-            if ok_2xx {
-                let _ = guard.commit();
+    let agent_capacity_503 = |retry_sec: Option<u64>| {
+        let sec = retry_sec.unwrap_or(5).max(1);
+        let mut resp = localized_error_response(
+            proto,
+            503,
+            "pool_capacity_exhausted",
+            "All candidate upstream capacity is currently saturated; please retry shortly.",
+        );
+        if let Ok(hv) = HeaderValue::from_str(&sec.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, hv);
+        }
+        resp
+    };
+    let record_failed_agent_node =
+        |node_key: &NodeKey,
+         err_status: u16,
+         recovered: bool,
+         counts: &std::collections::HashMap<NodeKey, usize>,
+         hard: &mut Vec<NodeKey>,
+         transient: &mut Vec<NodeKey>| {
+            let is_hard = matches!(err_status, 401 | 403 | 404);
+            let repeat_exhausted = recovered || counts.get(node_key).copied().unwrap_or(0) >= 2;
+            if is_hard || repeat_exhausted {
+                if !hard.contains(node_key) {
+                    hard.push(node_key.clone());
+                }
+            } else if !transient.contains(node_key) {
+                transient.push(node_key.clone());
             }
-            let is_err = !ok_2xx
-                || non_stream
-                    .terminal_usage
-                    .as_ref()
-                    .is_some_and(|u| u.is_error);
-            let ttft_ms = started_at.elapsed().as_millis() as u64;
-            if is_err {
-                let _ = guard.release_failure(
-                    ReleaseOutcome::Error,
-                    FailureReport {
-                        http_status: non_stream.status,
-                        error_class: if non_stream.status >= 500 {
-                            ErrorClass::Server5xx
-                        } else {
-                            ErrorClass::Client4xx
+        };
+
+    for attempt_idx in 1..=max_attempts {
+        let acq_req = AcquireRequest {
+            request_id: req_id.clone(),
+            attempt_no: attempt_idx as u32,
+            controller_epoch: CompactString::default(),
+            min_config_version: 0,
+            origin_pool_id: origin_pool_id.clone(),
+            jev_downgrade_pool_id: None,
+            api_key_scope: ApiKeyScope {
+                api_key_id: api_key.id.clone(),
+                pool_binding_mode,
+                default_pool_id: default_pool_id.clone(),
+                allowed_pool_ids: allowed_pool_ids.clone(),
+                allowed_models: allowed_models.clone(),
+                owner_id: sched_owner_id.clone(),
+                strict_tenant_only,
+                allowed_node_keys: eligible_crag_nodes.clone(),
+            },
+            model: sched_model.clone(),
+            model_family: ModelFamily::Claude,
+            protocol: CompactString::const_new("anthropic.agent_sessions"),
+            machine_id: extract_device_id(&parts.headers, None),
+            session_id: CompactString::from(kernel_session_id.as_str()),
+            legacy_session_id: None,
+            session_id_source: Some(CompactString::const_new("agent_sessions")),
+            parent_session_id: parent_session_id.clone(),
+            is_ephemeral_probe: false,
+            no_queue: queue_recovered,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes: hard_exclude_nodes.clone(),
+            transient_tried_nodes: transient_tried_nodes.clone(),
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: vec![],
+            skip_session_gate: false,
+            session_affinity_first: true,
+            continuing_node_keys: vec![],
+            quota_group: None,
+            is_large_cold: false,
+            estimated_uncached_tokens: None,
+            is_fable_model: lower_sched_model.contains("fable")
+                || lower_sched_model.contains("mythos"),
+            model_group: None,
+            bypass_model_group_quota: false,
+            ..Default::default()
+        };
+
+        let acquired = if let Some(prev_guard) = active_lease.take() {
+            let (fail_report, retry_after_opt, fail_code, fail_msg) =
+                pending_switch_fail.take().unwrap_or_else(|| {
+                    (
+                        FailureReport {
+                            http_status: 502,
+                            error_class: ErrorClass::Server5xx,
+                            ..FailureReport::default()
                         },
-                        error_signature: Some("agent_session_error".to_owned()),
-                        error_message: None,
-                        retry_after_sec: None,
-                        quota_headers: None,
-                        cooldown_scope: None,
-                        exit_id: vm_exit_id.clone(),
-                        ..Default::default()
-                    },
-                    Some(ttft_ms),
-                );
-            } else {
-                let total_tok = non_stream.terminal_usage.as_ref().map(|u| {
-                    u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_creation_tokens
+                        None,
+                        CompactString::const_new("upstream_error"),
+                        "Agent session upstream error".to_owned(),
+                    )
                 });
-                let _ = guard.release_ok(Some(ttft_ms), total_tok, None);
+            match prev_guard.switch_to(fail_report.clone(), acq_req).await {
+                Ok((next, next_guard)) => {
+                    active_lease = Some(next_guard);
+                    next
+                }
+                Err(sched_err) => {
+                    let is_cap = matches!(
+                        fail_report.error_class,
+                        ErrorClass::RateLimit429
+                            | ErrorClass::QuotaExhausted
+                            | ErrorClass::Overloaded529
+                    ) || matches!(fail_report.http_status, 429 | 529)
+                        || matches!(
+                            sched_err,
+                            scheduler_proto::ScheduleError::PoolQueueFull { .. }
+                        );
+                    if is_cap {
+                        return agent_capacity_503(
+                            retry_after_opt.or_else(|| sched_err.retry_after_sec()),
+                        );
+                    }
+                    let term_status = if fail_report.http_status >= 400 {
+                        fail_report.http_status
+                    } else {
+                        sched_err.http_status_code()
+                    };
+                    let canonical = CanonicalStreamError {
+                        code: fail_code,
+                        message: fail_msg,
+                        status: term_status,
+                        retryable: term_status == 429 || term_status >= 500,
+                        is_context_length_exceeded: false,
+                    };
+                    return rendered_to_axum_response(write_error_as(proto, &canonical));
+                }
             }
-            let body_bytes =
-                serde_json::to_vec(&non_stream.body).unwrap_or_else(|_| b"{}".to_vec());
-            let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
-                DebugResponseCapture::from_bytes(
-                    non_stream.status,
-                    &non_stream.headers,
-                    &body_bytes,
-                    billing_ctx.log_cfg.max_debug_body_chars,
-                )
-            });
-            billing_ctx
-                .record_outcome(
-                    non_stream.status,
-                    non_stream.terminal_usage.as_ref(),
-                    is_err.then_some("agent_session_error"),
-                    None,
-                    resp_cap,
-                )
-                .await;
+        } else {
+            match dp.engine.acquire(acq_req).await {
+                Ok(acq) => {
+                    active_lease = Some(LeaseGuard::with_node(
+                        Arc::clone(&dp.engine),
+                        acq.lease_id.clone(),
+                        acq.selected_node.node_key.clone(),
+                    ));
+                    acq
+                }
+                Err(sched_err) => {
+                    let is_model_unsupported = matches!(
+                        &sched_err,
+                        scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
+                            if !explain.excluded.is_empty()
+                                && explain.order.is_empty()
+                                && explain
+                                    .excluded
+                                    .iter()
+                                    .all(|e| {
+                                        e.reason == scheduler_proto::ExcludeReason::ModelUnsupported
+                                    })
+                    );
+                    let is_queue_full = matches!(
+                        &sched_err,
+                        scheduler_proto::ScheduleError::PoolQueueFull { .. }
+                    );
+                    let (status, code_str) = if is_model_unsupported {
+                        (404, "model_not_found")
+                    } else if is_queue_full {
+                        (503, "pool_capacity_exhausted")
+                    } else {
+                        (sched_err.http_status_code(), sched_err.code().as_str())
+                    };
+                    let (excluded_summary, details_json) = summarize_schedule_error(&sched_err);
+                    warn!(
+                        request_id = %req_id,
+                        path = "/v1/agent/sessions",
+                        model = %sched_model,
+                        api_key_id = %api_key.id,
+                        origin_pool_id = %origin_pool_id,
+                        status = status,
+                        error_code = code_str,
+                        excluded_summary = %excluded_summary,
+                        "scheduler rejected agent session request"
+                    );
+                    if !log_cfg.is_off() {
+                        let now_ms = current_time_ms();
+                        let row = UsageLogRow {
+                            id: req_id.to_string(),
+                            request_id: req_id.to_string(),
+                            created_at: format_utc_rfc3339_ms(now_ms),
+                            log_mode: Some(log_cfg.as_str().to_owned()),
+                            method: Some("POST".to_owned()),
+                            path: Some("/v1/agent/sessions".to_owned()),
+                            protocol: Some("anthropic.agent_sessions".to_owned()),
+                            model: Some(sched_model.to_string()),
+                            requested_model: (!requested_model.is_empty())
+                                .then(|| requested_model.clone()),
+                            stream: Some(i32::from(stream_flag)),
+                            status: Some(status as i32),
+                            duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                            api_key_kind: Some(api_key_kind_for_log(&api_key).to_owned()),
+                            api_key_id: Some(api_key.id.to_string()),
+                            user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
+                            rate_multiplier: Some(api_key.rate_multiplier),
+                            group_id: group_id_for_log(&api_key),
+                            via: Some("rust-scheduler".to_owned()),
+                            upstream_type: None,
+                            attempt_count: Some(0),
+                            final_state: Some("rejected".to_owned()),
+                            error_code: Some(code_str.to_owned()),
+                            error_message: Some(sched_err.to_string()),
+                            error_details: details_json,
+                            session_id: Some(public_session_id.clone()),
+                            scheduler_session_id: Some(kernel_session_id.clone()),
+                            ip_address: client_ip.clone(),
+                            user_agent: user_agent.clone(),
+                            ..UsageLogRow::default()
+                        };
+                        if log_cfg.is_debug() {
+                            let rendered = write_error_as(
+                                proto,
+                                &CanonicalStreamError {
+                                    code: CompactString::from(code_str),
+                                    message: sched_err.to_string(),
+                                    status,
+                                    retryable: matches!(status, 429 | 502 | 503 | 504),
+                                    is_context_length_exceeded: false,
+                                },
+                            );
+                            let resp_cap = DebugResponseCapture::from_bytes(
+                                rendered.status.as_u16(),
+                                &rendered.headers,
+                                &rendered.body,
+                                log_cfg.max_debug_body_chars,
+                            );
+                            dp.log_sink.enqueue_debug(build_request_debug_row(
+                                &row,
+                                DebugRecordInput {
+                                    log_cfg,
+                                    inbound_headers: &parts.headers,
+                                    inbound_body: Some(&body_json),
+                                    outbound: None,
+                                    response: Some(resp_cap),
+                                    hop_meta: None,
+                                },
+                            ));
+                        }
+                        if let Some(obs) = dp.observability.as_ref() {
+                            emit_sideband_observability(obs, &row, now_ms, None);
+                        }
+                        dp.log_sink.enqueue_usage(row);
+                    }
 
-            let mut builder = Response::builder()
-                .status(non_stream.status)
-                .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
-            for (k, v) in &non_stream.headers {
-                if k == header::CONTENT_LENGTH
-                    || k == header::TRANSFER_ENCODING
-                    || k == header::CONTENT_TYPE
-                {
+                    let mut resp =
+                        localized_error_response(proto, status, code_str, sched_err.to_string());
+                    let retry_after = sched_err
+                        .retry_after_sec()
+                        .or_else(|| is_queue_full.then_some(1));
+                    if let Some(sec) = retry_after {
+                        if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
+                            resp.headers_mut().insert(header::RETRY_AFTER, val);
+                        }
+                    }
+                    return resp;
+                }
+            }
+        };
+
+        let sel_node_key = acquired.selected_node.node_key.clone();
+        *node_attempt_counts.entry(sel_node_key.clone()).or_insert(0) += 1;
+        if acquired.explain.affinity.why == Some(scheduler_proto::AffinityWhy::PoolFullQueueWake) {
+            queue_recovered = true;
+        }
+        let attempt_kernel_session_id = if acquired.reset_generation > 0 {
+            format!("{kernel_session_id}:rg{}", acquired.reset_generation)
+        } else {
+            kernel_session_id.clone()
+        };
+
+        let Some(vm) = dp
+            .fleet_store
+            .get_vm(acquired.selected_node.node_id.as_str())
+        else {
+            if attempt_idx < max_attempts {
+                if !hard_exclude_nodes.contains(&sel_node_key) {
+                    hard_exclude_nodes.push(sel_node_key);
+                }
+                pending_switch_fail = Some((
+                    FailureReport {
+                        http_status: 503,
+                        error_class: ErrorClass::Server5xx,
+                        error_signature: Some("slot_not_found".to_owned()),
+                        error_message: Some(
+                            "Selected CRAG slot runtime record not found".to_owned(),
+                        ),
+                        ..FailureReport::default()
+                    },
+                    None,
+                    CompactString::const_new("slot_not_found"),
+                    "Selected CRAG slot runtime record not found".to_owned(),
+                ));
+                continue;
+            }
+            if let Some(guard) = active_lease.take() {
+                let _ = guard.release_aborted(Some("selected VM record missing".to_owned()));
+            }
+            return localized_error_response(
+                proto,
+                503,
+                "slot_not_found",
+                "Selected CRAG slot runtime record not found",
+            );
+        };
+
+        let vm_exit_id = vm.exit_id();
+        if let Some(ref mut guard) = active_lease {
+            guard.set_exit_id(vm_exit_id.clone());
+        }
+
+        let billing_ctx = AgentSessionBillingCtx {
+            dp: dp.clone(),
+            request_id: req_id.clone(),
+            api_key: api_key.clone(),
+            requested_model: requested_model.clone(),
+            public_session_id: public_session_id.clone(),
+            kernel_session_id: attempt_kernel_session_id.clone(),
+            vm_id: vm.vm_id.to_string(),
+            account_id: vm.account_id.as_ref().map(|a| a.to_string()),
+            stream: stream_flag,
+            client_ip: client_ip.clone(),
+            user_agent: user_agent.clone(),
+            inbound_body: body_json.clone(),
+            inbound_headers: parts.headers.clone(),
+            outbound_body: log_cfg.capture_outbound.then(|| outbound_body.clone()),
+            log_cfg,
+            started_at,
+        };
+
+        let dispatch_req = AgentSessionDispatchRequest {
+            request_id: req_id.clone(),
+            public_session_id: public_session_id.clone(),
+            kernel_session_id: attempt_kernel_session_id,
+            tenant_principal: tenant_principal.clone(),
+            model: (!requested_model.is_empty()).then(|| requested_model.clone()),
+            stream: stream_flag,
+            accept_header: accept_header.clone(),
+            body: outbound_body.clone(),
+            timeout_ms,
+            max_request_bytes: body_limit,
+        };
+
+        match dp
+            .agent_sessions
+            .dispatch_classified(&vm, dispatch_req)
+            .await
+        {
+            Ok(AgentSessionDispatchResult::Json(non_stream)) => {
+                let fail_status = non_stream.status;
+                let err_code_opt = non_stream
+                    .body
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                // Only responses carrying an explicit `x-crag-execution-phase: pre_execution`
+                // kernel header AND a strict pre-execution error envelope on retryable statuses may
+                // fail over across slots (or map 429/529 to 503 `pool_capacity_exhausted`);
+                // generic non-2xx errors without that marker, responses carrying terminal usage,
+                // execution artifacts, non-JSON bodies, `license_*` denials, or 500/502/504 must
+                // never be replayed.
+                let retryable_err = non_stream.pre_execution_rejection
+                    && non_stream.terminal_usage.is_none()
+                    && matches!(fail_status, 401 | 402 | 403 | 429 | 503 | 529);
+                if retryable_err && attempt_idx < max_attempts {
+                    let retry_after = non_stream
+                        .headers
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|&n| n > 0);
+                    let err_msg = non_stream
+                        .body
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Agent session upstream error")
+                        .to_owned();
+                    let err_code = err_code_opt.unwrap_or_else(|| "agent_session_error".to_owned());
+                    pending_switch_fail = Some((
+                        FailureReport {
+                            http_status: fail_status,
+                            error_class: agent_error_class_for_status(fail_status),
+                            error_signature: Some(err_code.clone()),
+                            error_message: Some(err_msg.clone()),
+                            retry_after_sec: retry_after,
+                            quota_headers: None,
+                            cooldown_scope: None,
+                            exit_id: vm_exit_id.clone(),
+                            ..Default::default()
+                        },
+                        retry_after,
+                        CompactString::from(err_code.as_str()),
+                        err_msg,
+                    ));
+                    record_failed_agent_node(
+                        &sel_node_key,
+                        fail_status,
+                        queue_recovered,
+                        &node_attempt_counts,
+                        &mut hard_exclude_nodes,
+                        &mut transient_tried_nodes,
+                    );
                     continue;
                 }
-                builder = builder.header(k, v);
-            }
-            if let Ok(hv) = HeaderValue::from_str(&public_session_id) {
-                builder = builder.header("x-claude-code-session-id", hv);
-            }
-            builder
-                .body(Body::from(body_bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        Ok(AgentSessionDispatchResult::Streaming(stream_resp)) => {
-            let status = stream_resp.status;
-            if (200..300).contains(&status) {
-                let _ = guard.commit();
-            }
-            let content_type = stream_resp.content_type.clone();
-            let resp_headers = stream_resp.headers.clone();
-
-            struct AgentStreamState {
-                rx: tokio::sync::mpsc::Receiver<AgentSessionStreamEvent>,
-                guard: Option<LeaseGuard>,
-                exit_id: Option<String>,
-                _inflight: InflightGuard,
-                _conc_permit: gateway_store::ConcurrencyPermit,
-                billing: AgentSessionBillingCtx,
-                debug_resp_tap: Option<DebugResponseCapture>,
-                status: u16,
-                billed: bool,
-                finished: bool,
-            }
-
-            let debug_resp_tap = billing_ctx.log_cfg.is_debug().then(|| {
-                DebugResponseCapture::new(
-                    status,
-                    &resp_headers,
-                    billing_ctx.log_cfg.max_debug_body_chars,
-                )
-            });
-            let init_state = AgentStreamState {
-                rx: stream_resp.rx,
-                guard: Some(guard),
-                exit_id: vm_exit_id.clone(),
-                _inflight: inflight,
-                _conc_permit: conc_permit,
-                billing: billing_ctx,
-                debug_resp_tap,
-                status,
-                billed: false,
-                finished: false,
-            };
-
-            let body_stream = stream::unfold(init_state, |mut st| async move {
-                if st.finished {
-                    return None;
+                let guard = active_lease.take().expect("agent lease present");
+                let ok_2xx = (200..300).contains(&non_stream.status);
+                if ok_2xx {
+                    let _ = guard.commit();
                 }
-                loop {
-                    match st.rx.recv().await {
-                        Some(AgentSessionStreamEvent::Chunk(bytes)) => {
-                            if let Some(tap) = st.debug_resp_tap.as_mut() {
-                                tap.push_bytes(&bytes);
+                let is_err = !ok_2xx
+                    || non_stream
+                        .terminal_usage
+                        .as_ref()
+                        .is_some_and(|u| u.is_error);
+                let ttft_ms = started_at.elapsed().as_millis() as u64;
+                if is_err {
+                    let retry_after = non_stream
+                        .headers
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|&n| n > 0);
+                    if let Some(lic_code) =
+                        gateway_upstream::extract_crag_license_code(&non_stream.body)
+                    {
+                        let _ = guard.release_aborted(Some(lic_code.to_string()));
+                    } else {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: non_stream.status,
+                                error_class: agent_error_class_for_status(non_stream.status),
+                                error_signature: Some(
+                                    err_code_opt
+                                        .clone()
+                                        .unwrap_or_else(|| "agent_session_error".to_owned()),
+                                ),
+                                error_message: None,
+                                retry_after_sec: retry_after,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                exit_id: vm_exit_id.clone(),
+                                ..Default::default()
+                            },
+                            Some(ttft_ms),
+                        );
+                    }
+                    if non_stream.pre_execution_rejection
+                        && non_stream.terminal_usage.is_none()
+                        && matches!(non_stream.status, 429 | 529)
+                    {
+                        billing_ctx
+                            .record_outcome(
+                                503,
+                                non_stream.terminal_usage.as_ref(),
+                                Some("pool_capacity_exhausted"),
+                                Some("All candidate upstream capacity is currently saturated; please retry shortly."),
+                                None,
+                            )
+                            .await;
+                        return agent_capacity_503(retry_after);
+                    }
+                } else {
+                    let total_tok = non_stream.terminal_usage.as_ref().map(|u| {
+                        u.input_tokens
+                            + u.output_tokens
+                            + u.cache_read_tokens
+                            + u.cache_creation_tokens
+                    });
+                    let _ = guard.release_ok(Some(ttft_ms), total_tok, None);
+                }
+                let body_bytes =
+                    serde_json::to_vec(&non_stream.body).unwrap_or_else(|_| b"{}".to_vec());
+                let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                    DebugResponseCapture::from_bytes(
+                        non_stream.status,
+                        &non_stream.headers,
+                        &body_bytes,
+                        billing_ctx.log_cfg.max_debug_body_chars,
+                    )
+                });
+                billing_ctx
+                    .record_outcome(
+                        non_stream.status,
+                        non_stream.terminal_usage.as_ref(),
+                        is_err.then_some("agent_session_error"),
+                        None,
+                        resp_cap,
+                    )
+                    .await;
+
+                let mut builder = Response::builder()
+                    .status(non_stream.status)
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
+                for (k, v) in &non_stream.headers {
+                    if k == header::CONTENT_LENGTH
+                        || k == header::TRANSFER_ENCODING
+                        || k == header::CONTENT_TYPE
+                    {
+                        continue;
+                    }
+                    builder = builder.header(k, v);
+                }
+                if let Ok(hv) = HeaderValue::from_str(&public_session_id) {
+                    builder = builder.header("x-claude-code-session-id", hv);
+                }
+                return builder
+                    .body(Body::from(body_bytes))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            Ok(AgentSessionDispatchResult::Streaming(mut stream_resp)) => {
+                let status = stream_resp.status;
+                if matches!(status, 401 | 402 | 403 | 429 | 500..=599) && attempt_idx < max_attempts
+                {
+                    let retry_after = stream_resp
+                        .headers
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|&n| n > 0);
+                    pending_switch_fail = Some((
+                        FailureReport {
+                            http_status: status,
+                            error_class: agent_error_class_for_status(status),
+                            error_signature: Some("agent_session_error".to_owned()),
+                            error_message: Some(format!("Agent session upstream status {status}")),
+                            retry_after_sec: retry_after,
+                            quota_headers: None,
+                            cooldown_scope: None,
+                            exit_id: vm_exit_id.clone(),
+                            ..Default::default()
+                        },
+                        retry_after,
+                        CompactString::const_new("agent_session_error"),
+                        format!("Agent session upstream status {status}"),
+                    ));
+                    record_failed_agent_node(
+                        &sel_node_key,
+                        status,
+                        queue_recovered,
+                        &node_attempt_counts,
+                        &mut hard_exclude_nodes,
+                        &mut transient_tried_nodes,
+                    );
+                    continue;
+                }
+                let first_event = if (200..300).contains(&status) {
+                    stream_resp.rx.recv().await
+                } else {
+                    None
+                };
+                if let Some(AgentSessionStreamEvent::Error {
+                    status: err_status,
+                    code,
+                    message,
+                }) = &first_event
+                {
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: *err_status,
+                                error_class: agent_error_class_for_status(*err_status),
+                                error_signature: Some(code.to_string()),
+                                error_message: Some(message.clone()),
+                                retry_after_sec: None,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                exit_id: vm_exit_id.clone(),
+                                ..Default::default()
+                            },
+                            None,
+                        );
+                    }
+                    if matches!(*err_status, 429 | 529) {
+                        billing_ctx
+                            .record_outcome(
+                                503,
+                                None,
+                                Some("pool_capacity_exhausted"),
+                                Some(message.as_str()),
+                                None,
+                            )
+                            .await;
+                        return agent_capacity_503(None);
+                    }
+                    let canonical = CanonicalStreamError {
+                        code: code.clone(),
+                        message: message.clone(),
+                        status: *err_status,
+                        retryable: matches!(*err_status, 408 | 429 | 500..=599),
+                        is_context_length_exceeded: false,
+                    };
+                    let rendered = write_error_as(proto, &canonical);
+                    let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                        DebugResponseCapture::from_bytes(
+                            rendered.status.as_u16(),
+                            &rendered.headers,
+                            &rendered.body,
+                            billing_ctx.log_cfg.max_debug_body_chars,
+                        )
+                    });
+                    billing_ctx
+                        .record_outcome(
+                            *err_status,
+                            None,
+                            Some(code.as_str()),
+                            Some(message.as_str()),
+                            resp_cap,
+                        )
+                        .await;
+                    return rendered_to_axum_response(rendered);
+                }
+                if matches!(status, 429 | 529) {
+                    let retry_after = stream_resp
+                        .headers
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|&n| n > 0);
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: status,
+                                error_class: agent_error_class_for_status(status),
+                                error_signature: Some("agent_session_error".to_owned()),
+                                error_message: None,
+                                retry_after_sec: retry_after,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                exit_id: vm_exit_id.clone(),
+                                ..Default::default()
+                            },
+                            None,
+                        );
+                    }
+                    billing_ctx
+                        .record_outcome(
+                            503,
+                            None,
+                            Some("pool_capacity_exhausted"),
+                            Some("All candidate upstream capacity is currently saturated; please retry shortly."),
+                            None,
+                        )
+                        .await;
+                    return agent_capacity_503(retry_after);
+                }
+
+                let guard = active_lease.take().expect("agent lease present");
+                if (200..300).contains(&status) {
+                    let _ = guard.commit();
+                }
+                let content_type = stream_resp.content_type.clone();
+                let resp_headers = stream_resp.headers.clone();
+
+                struct AgentStreamState {
+                    rx: tokio::sync::mpsc::Receiver<AgentSessionStreamEvent>,
+                    pending_first_event: Option<AgentSessionStreamEvent>,
+                    guard: Option<LeaseGuard>,
+                    exit_id: Option<String>,
+                    _inflight: InflightGuard,
+                    _conc_permit: gateway_store::ConcurrencyPermit,
+                    billing: AgentSessionBillingCtx,
+                    debug_resp_tap: Option<DebugResponseCapture>,
+                    status: u16,
+                    billed: bool,
+                    finished: bool,
+                }
+
+                let debug_resp_tap = billing_ctx.log_cfg.is_debug().then(|| {
+                    DebugResponseCapture::new(
+                        status,
+                        &resp_headers,
+                        billing_ctx.log_cfg.max_debug_body_chars,
+                    )
+                });
+                let init_state = AgentStreamState {
+                    rx: stream_resp.rx,
+                    pending_first_event: first_event,
+                    guard: Some(guard),
+                    exit_id: vm_exit_id.clone(),
+                    _inflight: inflight_opt.take().expect("inflight guard present"),
+                    _conc_permit: conc_permit_opt.take().expect("conc permit present"),
+                    billing: billing_ctx,
+                    debug_resp_tap,
+                    status,
+                    billed: false,
+                    finished: false,
+                };
+
+                let body_stream = stream::unfold(init_state, |mut st| async move {
+                    if st.finished {
+                        return None;
+                    }
+                    loop {
+                        let next_ev = if let Some(ev) = st.pending_first_event.take() {
+                            Some(ev)
+                        } else {
+                            st.rx.recv().await
+                        };
+                        match next_ev {
+                            Some(AgentSessionStreamEvent::Chunk(bytes)) => {
+                                if let Some(tap) = st.debug_resp_tap.as_mut() {
+                                    tap.push_bytes(&bytes);
+                                }
+                                return Some((Ok::<Bytes, Infallible>(bytes), st));
                             }
-                            return Some((Ok::<Bytes, Infallible>(bytes), st));
-                        }
-                        Some(AgentSessionStreamEvent::TerminalUsage(usage)) => {
-                            if !st.billed {
-                                st.billed = true;
-                                let ttft_ms = st.billing.started_at.elapsed().as_millis() as u64;
-                                if let Some(g) = st.guard.take() {
-                                    if usage.is_error || st.status >= 400 {
+                            Some(AgentSessionStreamEvent::TerminalUsage(usage)) => {
+                                if !st.billed {
+                                    st.billed = true;
+                                    let ttft_ms =
+                                        st.billing.started_at.elapsed().as_millis() as u64;
+                                    if let Some(g) = st.guard.take() {
+                                        if usage.is_error || st.status >= 400 {
+                                            let _ = g.release_failure(
+                                                ReleaseOutcome::Error,
+                                                FailureReport {
+                                                    http_status: st.status,
+                                                    error_class: ErrorClass::Server5xx,
+                                                    error_signature: Some(
+                                                        "agent_session_terminal_error".to_owned(),
+                                                    ),
+                                                    error_message: usage.subtype.clone(),
+                                                    retry_after_sec: None,
+                                                    quota_headers: None,
+                                                    cooldown_scope: None,
+                                                    exit_id: st.exit_id.clone(),
+                                                    ..Default::default()
+                                                },
+                                                Some(ttft_ms),
+                                            );
+                                        } else {
+                                            let total_tok = usage.input_tokens
+                                                + usage.output_tokens
+                                                + usage.cache_read_tokens
+                                                + usage.cache_creation_tokens;
+                                            let _ =
+                                                g.release_ok(Some(ttft_ms), Some(total_tok), None);
+                                        }
+                                    }
+                                    st.billing
+                                        .record_outcome(
+                                            st.status,
+                                            Some(&usage),
+                                            usage.is_error.then_some("agent_session_error"),
+                                            None,
+                                            st.debug_resp_tap.take(),
+                                        )
+                                        .await;
+                                }
+                            }
+                            Some(AgentSessionStreamEvent::Error {
+                                status: err_status,
+                                code,
+                                message,
+                            }) => {
+                                st.finished = true;
+                                let frame = format!(
+                                    "{}\n",
+                                    json!({
+                                        "type": "error",
+                                        "error": { "code": code, "message": message }
+                                    })
+                                );
+                                if let Some(tap) = st.debug_resp_tap.as_mut() {
+                                    tap.status = err_status;
+                                    tap.push_bytes(frame.as_bytes());
+                                }
+                                if !st.billed {
+                                    st.billed = true;
+                                    if let Some(g) = st.guard.take() {
                                         let _ = g.release_failure(
                                             ReleaseOutcome::Error,
                                             FailureReport {
-                                                http_status: st.status,
+                                                http_status: err_status,
                                                 error_class: ErrorClass::Server5xx,
-                                                error_signature: Some(
-                                                    "agent_session_terminal_error".to_owned(),
-                                                ),
-                                                error_message: usage.subtype.clone(),
+                                                error_signature: Some(code.to_string()),
+                                                error_message: Some(message.clone()),
                                                 retry_after_sec: None,
                                                 quota_headers: None,
                                                 cooldown_scope: None,
                                                 exit_id: st.exit_id.clone(),
                                                 ..Default::default()
                                             },
-                                            Some(ttft_ms),
+                                            None,
                                         );
+                                    }
+                                    st.billing
+                                        .record_outcome(
+                                            err_status,
+                                            None,
+                                            Some(code.as_str()),
+                                            Some(message.as_str()),
+                                            st.debug_resp_tap.take(),
+                                        )
+                                        .await;
+                                }
+                                return Some((Ok::<Bytes, Infallible>(Bytes::from(frame)), st));
+                            }
+                            None => {
+                                st.finished = true;
+                                if let Some(g) = st.guard.take() {
+                                    if (200..300).contains(&st.status) {
+                                        let _ = g.release_ok(None, None, None);
                                     } else {
-                                        let total_tok = usage.input_tokens
-                                            + usage.output_tokens
-                                            + usage.cache_read_tokens
-                                            + usage.cache_creation_tokens;
-                                        let _ = g.release_ok(Some(ttft_ms), Some(total_tok), None);
+                                        let _ =
+                                            g.release_aborted(Some("agent stream eof".to_owned()));
                                     }
                                 }
-                                st.billing
-                                    .record_outcome(
-                                        st.status,
-                                        Some(&usage),
-                                        usage.is_error.then_some("agent_session_error"),
-                                        None,
-                                        st.debug_resp_tap.take(),
-                                    )
-                                    .await;
-                            }
-                        }
-                        Some(AgentSessionStreamEvent::Error {
-                            status: err_status,
-                            code,
-                            message,
-                        }) => {
-                            st.finished = true;
-                            let frame = format!(
-                                "{}\n",
-                                json!({
-                                    "type": "error",
-                                    "error": { "code": code, "message": message }
-                                })
-                            );
-                            if let Some(tap) = st.debug_resp_tap.as_mut() {
-                                tap.status = err_status;
-                                tap.push_bytes(frame.as_bytes());
-                            }
-                            if !st.billed {
-                                st.billed = true;
-                                if let Some(g) = st.guard.take() {
-                                    let _ = g.release_failure(
-                                        ReleaseOutcome::Error,
-                                        FailureReport {
-                                            http_status: err_status,
-                                            error_class: ErrorClass::Server5xx,
-                                            error_signature: Some(code.to_string()),
-                                            error_message: Some(message.clone()),
-                                            retry_after_sec: None,
-                                            quota_headers: None,
-                                            cooldown_scope: None,
-                                            exit_id: st.exit_id.clone(),
-                                            ..Default::default()
-                                        },
-                                        None,
-                                    );
+                                if !st.billed {
+                                    st.billed = true;
+                                    st.billing
+                                        .record_outcome(
+                                            st.status,
+                                            None,
+                                            None,
+                                            None,
+                                            st.debug_resp_tap.take(),
+                                        )
+                                        .await;
                                 }
-                                st.billing
-                                    .record_outcome(
-                                        err_status,
-                                        None,
-                                        Some(code.as_str()),
-                                        Some(message.as_str()),
-                                        st.debug_resp_tap.take(),
-                                    )
-                                    .await;
+                                return None;
                             }
-                            return Some((Ok::<Bytes, Infallible>(Bytes::from(frame)), st));
-                        }
-                        None => {
-                            st.finished = true;
-                            if let Some(g) = st.guard.take() {
-                                if (200..300).contains(&st.status) {
-                                    let _ = g.release_ok(None, None, None);
-                                } else {
-                                    let _ = g.release_aborted(Some("agent stream eof".to_owned()));
-                                }
-                            }
-                            if !st.billed {
-                                st.billed = true;
-                                st.billing
-                                    .record_outcome(
-                                        st.status,
-                                        None,
-                                        None,
-                                        None,
-                                        st.debug_resp_tap.take(),
-                                    )
-                                    .await;
-                            }
-                            return None;
                         }
                     }
-                }
-            });
+                });
 
-            let mut builder = Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::CACHE_CONTROL, "no-cache")
-                .header("x-accel-buffering", "no");
-            for (k, v) in &resp_headers {
-                if k == header::CONTENT_LENGTH
-                    || k == header::TRANSFER_ENCODING
-                    || k == header::CONTENT_TYPE
-                    || k == header::CACHE_CONTROL
-                    || k.as_str().eq_ignore_ascii_case("x-accel-buffering")
-                {
+                let mut builder = Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header("x-accel-buffering", "no");
+                for (k, v) in &resp_headers {
+                    if k == header::CONTENT_LENGTH
+                        || k == header::TRANSFER_ENCODING
+                        || k == header::CONTENT_TYPE
+                        || k == header::CACHE_CONTROL
+                        || k.as_str().eq_ignore_ascii_case("x-accel-buffering")
+                    {
+                        continue;
+                    }
+                    builder = builder.header(k, v);
+                }
+                if let Ok(hv) = HeaderValue::from_str(&public_session_id) {
+                    builder = builder.header("x-claude-code-session-id", hv);
+                }
+                return builder
+                    .body(Body::from_stream(body_stream))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            Err(dispatch_err) => {
+                if dispatch_err.pre_send_slot_failure && attempt_idx < max_attempts {
+                    let msg = dispatch_err.error.to_string();
+                    pending_switch_fail = Some((
+                        FailureReport {
+                            http_status: 502,
+                            error_class: ErrorClass::Transport,
+                            error_signature: Some("agent_session_dispatch_failed".to_owned()),
+                            error_message: Some(msg.clone()),
+                            retry_after_sec: None,
+                            quota_headers: None,
+                            cooldown_scope: None,
+                            exit_id: vm_exit_id,
+                            ..Default::default()
+                        },
+                        None,
+                        CompactString::const_new("upstream_error"),
+                        msg,
+                    ));
+                    record_failed_agent_node(
+                        &sel_node_key,
+                        502,
+                        queue_recovered,
+                        &node_attempt_counts,
+                        &mut hard_exclude_nodes,
+                        &mut transient_tried_nodes,
+                    );
                     continue;
                 }
-                builder = builder.header(k, v);
+                match dispatch_err.error {
+                    GatewayError::Blocked {
+                        http_status,
+                        code,
+                        message,
+                    } => {
+                        let is_non_slot_blocked = code.starts_with("license_")
+                            || code == "body_too_large"
+                            || http_status < 500;
+                        if let Some(guard) = active_lease.take() {
+                            if is_non_slot_blocked {
+                                // Local validation (e.g. 413 body_too_large) and license/client 4xx
+                                // must never penalize or cool down slot health.
+                                let _ = guard.release_aborted(Some(code.to_string()));
+                            } else {
+                                let blocked_error_class = if http_status == 504 {
+                                    ErrorClass::Timeout
+                                } else {
+                                    ErrorClass::Server5xx
+                                };
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status,
+                                        error_class: blocked_error_class,
+                                        error_signature: Some(code.to_string()),
+                                        error_message: Some(message.clone()),
+                                        retry_after_sec: None,
+                                        quota_headers: None,
+                                        cooldown_scope: None,
+                                        exit_id: vm_exit_id.clone(),
+                                        ..Default::default()
+                                    },
+                                    None,
+                                );
+                            }
+                        }
+                        let canonical = CanonicalStreamError {
+                            code: code.clone(),
+                            message: message.clone(),
+                            status: http_status,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        let rendered = write_error_as(proto, &canonical);
+                        let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                            DebugResponseCapture::from_bytes(
+                                rendered.status.as_u16(),
+                                &rendered.headers,
+                                &rendered.body,
+                                billing_ctx.log_cfg.max_debug_body_chars,
+                            )
+                        });
+                        billing_ctx
+                            .record_outcome(
+                                http_status,
+                                None,
+                                Some(code.as_str()),
+                                Some(message.as_str()),
+                                resp_cap,
+                            )
+                            .await;
+                        return rendered_to_axum_response(rendered);
+                    }
+                    e => {
+                        let msg = e.to_string();
+                        if let Some(guard) = active_lease.take() {
+                            let _ = guard.release_failure(
+                                ReleaseOutcome::Error,
+                                FailureReport {
+                                    http_status: 502,
+                                    error_class: ErrorClass::Transport,
+                                    error_signature: Some(
+                                        "agent_session_dispatch_failed".to_owned(),
+                                    ),
+                                    error_message: Some(msg.clone()),
+                                    retry_after_sec: None,
+                                    quota_headers: None,
+                                    cooldown_scope: None,
+                                    exit_id: vm_exit_id,
+                                    ..Default::default()
+                                },
+                                None,
+                            );
+                        }
+                        let canonical = CanonicalStreamError {
+                            code: CompactString::const_new("upstream_error"),
+                            message: msg.clone(),
+                            status: 502,
+                            retryable: true,
+                            is_context_length_exceeded: false,
+                        };
+                        let rendered = write_error_as(proto, &canonical);
+                        let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                            DebugResponseCapture::from_bytes(
+                                rendered.status.as_u16(),
+                                &rendered.headers,
+                                &rendered.body,
+                                billing_ctx.log_cfg.max_debug_body_chars,
+                            )
+                        });
+                        billing_ctx
+                            .record_outcome(
+                                502,
+                                None,
+                                Some("upstream_error"),
+                                Some(msg.as_str()),
+                                resp_cap,
+                            )
+                            .await;
+                        warn!(error = %msg, "agent session dispatch error");
+                        return rendered_to_axum_response(rendered);
+                    }
+                }
             }
-            if let Ok(hv) = HeaderValue::from_str(&public_session_id) {
-                builder = builder.header("x-claude-code-session-id", hv);
-            }
-            builder
-                .body(Body::from_stream(body_stream))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        Err(GatewayError::Blocked {
-            http_status,
-            code,
-            message,
-        }) => {
-            let _ = guard.release_failure(
-                ReleaseOutcome::Error,
-                FailureReport {
-                    http_status,
-                    error_class: ErrorClass::Client4xx,
-                    error_signature: Some(code.to_string()),
-                    error_message: Some(message.clone()),
-                    retry_after_sec: None,
-                    quota_headers: None,
-                    cooldown_scope: None,
-                    exit_id: vm_exit_id.clone(),
-                    ..Default::default()
-                },
-                None,
-            );
-            let canonical = CanonicalStreamError {
-                code: code.clone(),
-                message: message.clone(),
-                status: http_status,
-                retryable: false,
-                is_context_length_exceeded: false,
-            };
-            let rendered = write_error_as(proto, &canonical);
-            let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
-                DebugResponseCapture::from_bytes(
-                    rendered.status.as_u16(),
-                    &rendered.headers,
-                    &rendered.body,
-                    billing_ctx.log_cfg.max_debug_body_chars,
-                )
-            });
-            billing_ctx
-                .record_outcome(
-                    http_status,
-                    None,
-                    Some(code.as_str()),
-                    Some(message.as_str()),
-                    resp_cap,
-                )
-                .await;
-            rendered_to_axum_response(rendered)
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            let _ = guard.release_failure(
-                ReleaseOutcome::Error,
-                FailureReport {
-                    http_status: 502,
-                    error_class: ErrorClass::Transport,
-                    error_signature: Some("agent_session_dispatch_failed".to_owned()),
-                    error_message: Some(msg.clone()),
-                    retry_after_sec: None,
-                    quota_headers: None,
-                    cooldown_scope: None,
-                    exit_id: vm_exit_id,
-                    ..Default::default()
-                },
-                None,
-            );
-            let canonical = CanonicalStreamError {
-                code: CompactString::const_new("upstream_error"),
-                message: msg.clone(),
-                status: 502,
-                retryable: true,
-                is_context_length_exceeded: false,
-            };
-            let rendered = write_error_as(proto, &canonical);
-            let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
-                DebugResponseCapture::from_bytes(
-                    rendered.status.as_u16(),
-                    &rendered.headers,
-                    &rendered.body,
-                    billing_ctx.log_cfg.max_debug_body_chars,
-                )
-            });
-            billing_ctx
-                .record_outcome(
-                    502,
-                    None,
-                    Some("upstream_error"),
-                    Some(msg.as_str()),
-                    resp_cap,
-                )
-                .await;
-            warn!(error = %msg, "agent session dispatch error");
-            rendered_to_axum_response(rendered)
         }
     }
+
+    agent_capacity_503(None)
 }
 
 fn is_responses_websocket_enabled(routing_raw: &serde_json::Value) -> bool {
@@ -3355,7 +4314,13 @@ async fn run_responses_ws_session(
                 continue;
             }
             WsMessage::Pong(_) => continue,
-            WsMessage::Close(_) => break,
+            WsMessage::Close(_) => {
+                // Tungstenite queued the reply while reading Close. Dropping the
+                // socket here without driving the sink makes peers observe 1006.
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), socket.flush()).await;
+                break;
+            }
         };
 
         if frame_bytes.iter().all(u8::is_ascii_whitespace) {
@@ -3599,6 +4564,59 @@ async fn run_responses_ws_session(
                     break;
                 }
             }
+            Err(GatewayError::Schedule(sched_err)) => {
+                drop(conc_permit);
+                let is_model_unsupported = matches!(
+                    &sched_err,
+                    scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
+                        if !explain.excluded.is_empty()
+                            && explain.order.is_empty()
+                            && explain
+                                .excluded
+                                .iter()
+                                .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported)
+                );
+                let is_queue_full = matches!(
+                    &sched_err,
+                    scheduler_proto::ScheduleError::PoolQueueFull { .. }
+                );
+                let code_str = if is_model_unsupported {
+                    "model_not_found"
+                } else if is_queue_full {
+                    "pool_capacity_exhausted"
+                } else {
+                    sched_err.code().as_str()
+                };
+                let mut err_obj = json!({
+                    "code": code_str,
+                    "message": sched_err.to_string(),
+                });
+                if let Some(sec) = sched_err
+                    .retry_after_sec()
+                    .or_else(|| is_queue_full.then_some(1))
+                {
+                    if let Some(obj) = err_obj.as_object_mut() {
+                        obj.insert("retry_after_sec".to_owned(), json!(sec));
+                    }
+                }
+                let fail_frame = json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": err_obj,
+                    }
+                })
+                .to_string();
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Ok(UnifiedExecutionOutcome::FallbackToNode) | Err(_) => {
                 drop(conc_permit);
                 let fail_frame = json!({
@@ -3655,6 +4673,9 @@ pub(crate) async fn proxy_http_streaming(
     mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    state
+        .route_ownership
+        .observe_forward(req.method().as_str(), req.uri().path());
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -3713,6 +4734,9 @@ async fn proxy_websocket_upgrade(
     mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    state
+        .route_ownership
+        .observe_forward("WS", req.uri().path());
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -3846,5 +4870,65 @@ fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: boo
     }
     if !preserve_upgrade {
         headers.remove(header::UPGRADE);
+    }
+}
+
+pub(crate) fn is_agent_sessions_request(method: &Method, uri: &http::Uri) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let raw_target = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    let normalized_path = reqwest::Url::parse("http://127.0.0.1")
+        .ok()
+        .and_then(|base| base.join(raw_target).ok())
+        .map(|u| u.path().to_owned());
+    matches!(
+        normalized_path.as_deref().unwrap_or_else(|| uri.path()),
+        "/v1/agent/sessions" | "/agent/sessions"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_agent_sessions_request_normalizes_dot_segments_and_rejects_non_canonical_shapes() {
+        for raw in [
+            "/v1/agent/sessions",
+            "/agent/sessions",
+            "/v1/agent/sessions?foo=bar",
+            "/v1/./agent/sessions",
+            "/v1/foo/../agent/sessions",
+            "/%2e/agent/sessions",
+            "/a/%2e%2e/agent/sessions",
+            "/%2e/v1/./foo/../agent/sessions?x=1",
+        ] {
+            let uri: http::Uri = raw.parse().unwrap();
+            assert!(
+                is_agent_sessions_request(&Method::POST, &uri),
+                "expected {raw} to match Agent Sessions"
+            );
+            assert!(
+                !is_agent_sessions_request(&Method::GET, &uri),
+                "expected GET {raw} not to match"
+            );
+        }
+        for raw in [
+            "/v1/agent/sessions/",
+            "/agent/sessions/",
+            "/v1/Agent/Sessions",
+            "/v1/agent/sessions/extra",
+            "/v1/messages",
+        ] {
+            let uri: http::Uri = raw.parse().unwrap();
+            assert!(
+                !is_agent_sessions_request(&Method::POST, &uri),
+                "expected {raw} NOT to match Agent Sessions"
+            );
+        }
     }
 }

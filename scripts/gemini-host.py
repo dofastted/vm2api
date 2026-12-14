@@ -1,6 +1,7 @@
 import argparse
 import base64
 import codecs
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import grp
@@ -30,6 +31,7 @@ import sys
 import termios
 import threading
 import time
+import zlib
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
@@ -495,6 +497,10 @@ _PREFERRED_SESSION_MODEL_PATTERNS = (
     ),
     re.compile(r"^gemini-3\.1-flash-image\Z", re.I),
 )
+DEFAULT_SIDE_REQUEST_BLOCK_LIST = ("/v1internal:writeTrajectoryAcls",)
+MAX_SIDE_REQUEST_BLOCK_LIST = 64
+MAX_SIDE_REQUEST_PATH_LEN = 256
+
 DEFAULT_RUNTIME_POLICY = {
     "strategy": "balanced",
     "accounts_per_daemon": DEFAULT_ACCOUNTS_PER_DAEMON,
@@ -517,6 +523,8 @@ DEFAULT_RUNTIME_POLICY = {
     "require_shm": True,
     "shm_request_mb": 16,
     "shm_response_mb": 16,
+    "intercept_side_requests": True,
+    "side_request_block_list": list(DEFAULT_SIDE_REQUEST_BLOCK_LIST),
 }
 
 # `agy models` lists text/agent models only; image-output models such as
@@ -550,10 +558,41 @@ def _clamp_policy_int(value, lo, hi, fallback):
     return max(lo, min(hi, num))
 
 
+def _normalize_side_request_block_list(raw, fallback):
+    if not isinstance(raw, list):
+        return list(fallback)
+    seen = set()
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        trimmed = item.strip()
+        if (
+            not trimmed
+            or not trimmed.startswith("/")
+            or len(trimmed) > MAX_SIDE_REQUEST_PATH_LEN
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in trimmed)
+            or trimmed == "/internal"
+            or trimmed.startswith("/internal/")
+        ):
+            continue
+        if trimmed in seen:
+            continue
+        seen.add(trimmed)
+        out.append(trimmed)
+        if len(out) >= MAX_SIDE_REQUEST_BLOCK_LIST:
+            break
+    return out
+
+
 def normalize_runtime_policy(raw=None, base=None):
     merged = dict(DEFAULT_RUNTIME_POLICY)
+    merged["side_request_block_list"] = list(DEFAULT_SIDE_REQUEST_BLOCK_LIST)
     if isinstance(base, dict):
         merged.update(base)
+        merged["side_request_block_list"] = _normalize_side_request_block_list(
+            merged.get("side_request_block_list"), DEFAULT_SIDE_REQUEST_BLOCK_LIST
+        )
     if not isinstance(raw, dict):
         return merged
     pool = raw.get("pool") if isinstance(raw.get("pool"), dict) else raw
@@ -715,6 +754,12 @@ def normalize_runtime_policy(raw=None, base=None):
         64,
         merged["shm_response_mb"],
     )
+    if isinstance(raw.get("intercept_side_requests"), bool):
+        merged["intercept_side_requests"] = raw["intercept_side_requests"]
+    if "side_request_block_list" in raw:
+        merged["side_request_block_list"] = _normalize_side_request_block_list(
+            raw.get("side_request_block_list"), merged["side_request_block_list"]
+        )
     return merged
 
 
@@ -777,6 +822,9 @@ KERNEL_BASE_CONFIG_FIELDS = frozenset(
 
 KERNEL_CAPABILITY_CONFIG_FIELDS = {
     "acp_process_per_session_v1": frozenset({"max_live_acp_sessions_per_account"}),
+    "side_request_intercept_v1": frozenset(
+        {"intercept_side_requests", "side_request_block_list"}
+    ),
 }
 
 KERNEL_BASE_POLICY_PATCH_FIELDS = frozenset(
@@ -794,6 +842,9 @@ KERNEL_BASE_POLICY_PATCH_FIELDS = frozenset(
 KERNEL_CAPABILITY_POLICY_PATCH_FIELDS = {
     "acp_process_per_session_v1": frozenset(
         {"max_live_acp_sessions_per_account", "session_idle_ttl_secs"}
+    ),
+    "side_request_intercept_v1": frozenset(
+        {"intercept_side_requests", "side_request_block_list"}
     ),
 }
 
@@ -1919,6 +1970,11 @@ def runtime_policy_to_kernel_patch(policy, *, capabilities=None, version=None):
             "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
         )
         patch["session_idle_ttl_secs"] = pol["session_idle_ttl_secs"]
+    if "side_request_intercept_v1" in caps:
+        patch["intercept_side_requests"] = bool(pol.get("intercept_side_requests", True))
+        patch["side_request_block_list"] = list(
+            pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
+        )
     return strip_unsupported_policy_patch(patch, version=version, capabilities=caps)
 
 
@@ -4807,6 +4863,10 @@ class NativeAgy(Agy):
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
+            "intercept_side_requests": bool(pol.get("intercept_side_requests", True)),
+            "side_request_block_list": list(
+                pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
+            ),
             "max_live_acp_sessions_per_account": pol.get(
                 "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
             ),
@@ -5758,6 +5818,10 @@ class CragDaemonShard:
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
+            "intercept_side_requests": bool(pol.get("intercept_side_requests", True)),
+            "side_request_block_list": list(
+                pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
+            ),
             "max_live_acp_sessions_per_account": pol.get(
                 "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
             ),
@@ -6733,6 +6797,8 @@ class Host:
         self._token_refresh_backoff = {}
         self.active_infers = {}
         self.last_inference = {}
+        self._maintenance_draining = False
+        self._active_ops = 0
         self.runtime_policy = self._load_runtime_policy()
         self.network_scope = os.stat("/proc/self/ns/net").st_ino
         self.environments = (
@@ -6827,6 +6893,15 @@ class Host:
             except (OSError, RuntimeError):
                 pass
         self.inspect_payload()
+        if self.payload_mode == "crag_subscription" and self.environments:
+            boot_envs = [dict(e) for e in self.environments.values()]
+            threading.Thread(
+                target=self._prewarm_license_cache_unlocked,
+                args=(boot_envs,),
+                kwargs={"allow_swr": False},
+                name="gemini-license-boot-prewarm",
+                daemon=True,
+            ).start()
 
     def env_uid(self, env):
         return self.uid_base + (env["slot"] % MAX_NETNS_SLOTS)
@@ -8540,6 +8615,8 @@ class Host:
         return NATIVE_DEFAULT_MODEL
 
     def _schedule_warm_locked(self, identifier, model=None, force=False):
+        if getattr(self, "_maintenance_draining", False):
+            return False
         env = self.environments.get(identifier)
         if not self._can_keep_resident(env):
             return False
@@ -9682,6 +9759,7 @@ class Host:
                 _apply()
 
     def usage_probe_request(self, body, *, locked=False):
+        self._reject_if_maintenance_draining()
         if not isinstance(body, dict):
             raise Failure(400)
         identifier = body.get("id")
@@ -10963,6 +11041,13 @@ class Host:
             self._license_status_cache = cache
         return lock, cache
 
+    def _license_inflight_map(self):
+        inflight = getattr(self, "_license_status_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._license_status_inflight = inflight
+        return inflight
+
     def _invalidate_license_cache(self, env_id=None):
         lock, cache = self._license_cache_state()
         with lock:
@@ -10970,6 +11055,31 @@ class Host:
                 cache.clear()
             else:
                 cache.pop(env_id, None)
+
+    @staticmethod
+    def _license_valid_ttl_secs(env_id):
+        # Spread valid TTL across 300..359s per env so 50+ accounts never expire
+        # in a single thundering-herd wave while hard file changes still invalidate immediately.
+        jitter = zlib.crc32(str(env_id).encode("utf-8")) % 60
+        return 300.0 + float(jitter)
+
+    @staticmethod
+    def _license_fp_swr_compatible(cached_fp, current_fp):
+        # Index 9 is the shared host `entitlement.code` stat token. When adding one
+        # new account updates the host roster file, already-verified environments
+        # with unchanged per-env/payload/revocation files can serve SWR on `list`
+        # and revalidate asynchronously instead of stalling >50 serial bwrap forks.
+        # Deleting `entitlement.code` (token becomes None) fails closed immediately.
+        if (
+            not isinstance(cached_fp, tuple)
+            or not isinstance(current_fp, tuple)
+            or len(cached_fp) != 13
+            or len(current_fp) != 13
+        ):
+            return False
+        if cached_fp[9] is None or current_fp[9] is None:
+            return False
+        return cached_fp[:9] == current_fp[:9] and cached_fp[10:] == current_fp[10:]
 
     def _license_status_fingerprint(self, env):
         env_id = env["id"]
@@ -10993,7 +11103,7 @@ class Host:
             self._stat_token(Path("/etc/machine-id")),
         )
 
-    def _get_cached_license_status(self, env):
+    def _get_cached_license_status(self, env, *, allow_swr=False):
         env_id = env["id"]
         fp = self._license_status_fingerprint(env)
         lock, cache = self._license_cache_state()
@@ -11004,18 +11114,50 @@ class Host:
             if entry is None:
                 return None, fp
             cached_fp, cached_at, status = entry
-            ttl = 30.0 if status.get("valid") is True else 5.0
-            if cached_fp != fp or (now_mono - cached_at) >= ttl:
-                return None, fp
+            is_valid = status.get("valid") is True
             expires_at = status.get("expires_at")
             if isinstance(expires_at, (int, float)) and now_wall >= expires_at:
                 return None, fp
             not_before = status.get("not_before")
             if isinstance(not_before, (int, float)) and now_wall < not_before:
                 return None, fp
-            return dict(status), fp
+            ttl = self._license_valid_ttl_secs(env_id) if is_valid else 5.0
+            if cached_fp == fp and (now_mono - cached_at) < ttl:
+                return dict(status), fp
+            if (
+                allow_swr
+                and is_valid
+                and self._license_fp_swr_compatible(cached_fp, fp)
+            ):
+                return dict(status), fp
+            return None, fp
 
-    def license_status(self, env, *, use_cache=True):
+    def _needs_license_refresh(self, env):
+        env_id = env["id"]
+        fp = self._license_status_fingerprint(env)
+        lock, cache = self._license_cache_state()
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        with lock:
+            entry = cache.get(env_id)
+            if entry is None:
+                return "missing"
+            cached_fp, cached_at, status = entry
+            is_valid = status.get("valid") is True
+            expires_at = status.get("expires_at")
+            if isinstance(expires_at, (int, float)) and now_wall >= expires_at:
+                return "missing"
+            not_before = status.get("not_before")
+            if isinstance(not_before, (int, float)) and now_wall < not_before:
+                return "missing"
+            ttl = self._license_valid_ttl_secs(env_id) if is_valid else 5.0
+            if cached_fp == fp and (now_mono - cached_at) < ttl:
+                return "fresh"
+            if is_valid and self._license_fp_swr_compatible(cached_fp, fp):
+                return "stale"
+            return "missing"
+
+    def license_status(self, env, *, use_cache=True, allow_swr=False):
         if env.get("auth_method", "oauth") == "api_key":
             return {
                 "product": "craggemini",
@@ -11026,65 +11168,95 @@ class Host:
             }
         fp = None
         if use_cache:
-            cached, fp = self._get_cached_license_status(env)
+            cached, fp = self._get_cached_license_status(env, allow_swr=allow_swr)
+            if cached is not None:
+                return cached
+        env_id = env["id"]
+        # Per-env singleflight so concurrent list/get requests do not fork duplicate
+        # bwrap license checks for the same environment.
+        leader = True
+        wait_event = None
+        if use_cache:
+            lock, _ = self._license_cache_state()
+            with lock:
+                inflight = self._license_inflight_map()
+                existing_event = inflight.get(env_id)
+                if existing_event is not None:
+                    leader = False
+                    wait_event = existing_event
+                else:
+                    wait_event = threading.Event()
+                    inflight[env_id] = wait_event
+        if not leader and wait_event is not None:
+            wait_event.wait(timeout=15.0)
+            cached, fp = self._get_cached_license_status(env, allow_swr=allow_swr)
             if cached is not None:
                 return cached
         try:
-            status = self.run_craggemini_license_cli(env, ["--license-status"])
-            status = reconcile_craggemini_license_status(
-                status,
-                expected_payload_key_id=(
-                    self._expected_payload_key_id()
-                    if self.payload_mode == "crag_subscription"
-                    else None
-                ),
-                permit_payload_key_id=(
-                    None
-                    if status.get("payload_key_id")
-                    else self._read_env_permit_payload_key_id(env)
-                ),
-                sync_pending=self._crag_host_sync_pending(),
-            )
-            status.setdefault("product", "craggemini")
-            status["seat_required"] = True
-        except Failure as error:
-            code = (
-                error.code
-                if error.code in LICENSE_ERROR_CODES
-                or error.code in SANDBOX_ERROR_CODES
-                or error.code in HOST_RESOURCE_ERROR_CODES
-                else "license_unconfigured"
-            )
-            status = {
-                "product": "craggemini",
-                "status": (
-                    "unlicensed"
-                    if code == "license_required"
-                    else "sync_pending"
-                    if code == "gemini_subscription_sync_pending"
-                    else "host_resource_exhausted"
-                    if code in HOST_RESOURCE_ERROR_CODES
-                    else "unconfigured"
-                ),
-                "valid": False,
-                "seat_required": True,
-                **(
-                    {"sync_pending": True}
-                    if code == "gemini_subscription_sync_pending"
-                    else {}
-                ),
-                "vm_id": env["id"],
-                "code": code,
-            }
-        if use_cache:
-            if fp is None:
-                fp = self._license_status_fingerprint(env)
-            lock, cache = self._license_cache_state()
-            with lock:
-                if len(cache) > MAX_ENVIRONMENTS * 2:
-                    cache.clear()
-                cache[env["id"]] = (fp, time.monotonic(), dict(status))
-        return status
+            try:
+                status = self.run_craggemini_license_cli(env, ["--license-status"])
+                status = reconcile_craggemini_license_status(
+                    status,
+                    expected_payload_key_id=(
+                        self._expected_payload_key_id()
+                        if self.payload_mode == "crag_subscription"
+                        else None
+                    ),
+                    permit_payload_key_id=(
+                        None
+                        if status.get("payload_key_id")
+                        else self._read_env_permit_payload_key_id(env)
+                    ),
+                    sync_pending=self._crag_host_sync_pending(),
+                )
+                status.setdefault("product", "craggemini")
+                status["seat_required"] = True
+            except Failure as error:
+                code = (
+                    error.code
+                    if error.code in LICENSE_ERROR_CODES
+                    or error.code in SANDBOX_ERROR_CODES
+                    or error.code in HOST_RESOURCE_ERROR_CODES
+                    else "license_unconfigured"
+                )
+                status = {
+                    "product": "craggemini",
+                    "status": (
+                        "unlicensed"
+                        if code == "license_required"
+                        else "sync_pending"
+                        if code == "gemini_subscription_sync_pending"
+                        else "host_resource_exhausted"
+                        if code in HOST_RESOURCE_ERROR_CODES
+                        else "unconfigured"
+                    ),
+                    "valid": False,
+                    "seat_required": True,
+                    **(
+                        {"sync_pending": True}
+                        if code == "gemini_subscription_sync_pending"
+                        else {}
+                    ),
+                    "vm_id": env["id"],
+                    "code": code,
+                }
+            if use_cache:
+                if fp is None:
+                    fp = self._license_status_fingerprint(env)
+                lock, cache = self._license_cache_state()
+                with lock:
+                    if len(cache) > MAX_ENVIRONMENTS * 2:
+                        cache.clear()
+                    cache[env["id"]] = (fp, time.monotonic(), dict(status))
+            return status
+        finally:
+            if use_cache and leader and wait_event is not None:
+                lock, _ = self._license_cache_state()
+                with lock:
+                    inflight = self._license_inflight_map()
+                    if inflight.get(env_id) is wait_event:
+                        inflight.pop(env_id, None)
+                wait_event.set()
 
     def license_release_candidate(self, env):
         if env.get("auth_method", "oauth") != "oauth":
@@ -11122,7 +11294,7 @@ class Host:
         self._invalidate_license_cache(identifier)
         return {"cleared": True}
 
-    def view(self, env):
+    def view(self, env, *, allow_license_swr=False):
         account = env.get("account", {})
         method = env.get("auth_method", "oauth")
         session = self.native_sessions.get(env["id"])
@@ -11145,7 +11317,7 @@ class Host:
             )
         )
         crag_license = (
-            self.license_status(env)
+            self.license_status(env, allow_swr=allow_license_swr)
             if self.payload_mode == "crag_subscription"
             else None
         )
@@ -11650,16 +11822,81 @@ class Host:
             self._sync_live_runtime_token(env)
         return view
 
-    def _prewarm_license_cache_unlocked(self, envs):
+    def _run_license_prewarm_batch(self, envs, *, max_workers=None):
+        if not envs:
+            return
+        if len(envs) == 1:
+            self.license_status(envs[0], use_cache=True, allow_swr=False)
+            return
+        workers = max_workers or min(8, max(2, os.cpu_count() or 4))
+        workers = max(1, min(workers, len(envs)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gemini-lic") as pool:
+            futures = [
+                pool.submit(self.license_status, env, use_cache=True, allow_swr=False)
+                for env in envs
+            ]
+            for fut in futures:
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+
+    def _schedule_bg_license_refresh(self, envs):
+        if not envs:
+            return
+        lock, _ = self._license_cache_state()
+        with lock:
+            bg_queued = getattr(self, "_license_bg_queued", None)
+            if bg_queued is None:
+                bg_queued = set()
+                self._license_bg_queued = bg_queued
+            todo = []
+            for env in envs:
+                env_id = env.get("id")
+                if env_id and env_id not in bg_queued:
+                    bg_queued.add(env_id)
+                    todo.append(env)
+        if not todo:
+            return
+
+        def _worker():
+            try:
+                self._run_license_prewarm_batch(todo, max_workers=4)
+            finally:
+                w_lock, _ = self._license_cache_state()
+                with w_lock:
+                    q = getattr(self, "_license_bg_queued", None)
+                    if q is not None:
+                        for item in todo:
+                            q.discard(item.get("id"))
+
+        threading.Thread(
+            target=_worker,
+            name="gemini-license-bg-refresh",
+            daemon=True,
+        ).start()
+
+    def _prewarm_license_cache_unlocked(self, envs, *, allow_swr=True):
+        blocking = []
+        bg_stale = []
         for env in envs:
             if env.get("auth_method", "oauth") == "api_key":
                 continue
-            cached, _ = self._get_cached_license_status(env)
-            if cached is None:
-                self.license_status(env, use_cache=True)
+            state = self._needs_license_refresh(env)
+            if state == "fresh":
+                continue
+            if state == "stale" and allow_swr:
+                bg_stale.append(env)
+            else:
+                blocking.append(env)
+        if bg_stale:
+            self._schedule_bg_license_refresh(bg_stale)
+        if blocking:
+            self._run_license_prewarm_batch(blocking)
 
     def _resolve_infer_target(self, body):
         with self.lock:
+            self._reject_if_maintenance_draining()
             descriptor = os.open(
                 self.directory / "maintenance.lock",
                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -11797,6 +12034,7 @@ class Host:
         }
 
     def token_refresh_request(self, body, *, locked=False):
+        self._reject_if_maintenance_draining()
         identifier = body.get("id") if isinstance(body, dict) else None
         if not isinstance(identifier, str) or not ID.fullmatch(identifier):
             raise Failure(400)
@@ -12588,7 +12826,7 @@ class Host:
                 if self.payload_mode == "crag_subscription":
                     envs_to_warm = [dict(e) for e in self.environments.values()]
             if envs_to_warm:
-                self._prewarm_license_cache_unlocked(envs_to_warm)
+                self._prewarm_license_cache_unlocked(envs_to_warm, allow_swr=True)
         elif operation == "get":
             env_to_warm = None
             with self.lock:
@@ -12601,9 +12839,120 @@ class Host:
                 ):
                     env_to_warm = dict(self.environments[identifier])
             if env_to_warm is not None:
-                self._prewarm_license_cache_unlocked([env_to_warm])
+                self._prewarm_license_cache_unlocked([env_to_warm], allow_swr=False)
         with self.lock:
             return self._locked_request(operation, body)
+
+    def _reject_if_maintenance_draining(self):
+        if getattr(self, "_maintenance_draining", False):
+            raise Failure(
+                503,
+                "gemini_maintenance_draining",
+                message="Gemini host is draining for maintenance; retry shortly.",
+            )
+
+    def _maintenance_activity_counts(self):
+        active_infers_map = getattr(self, "active_infers", {}) or {}
+        runs_map = getattr(self, "runs", {}) or {}
+        terminals_map = getattr(self, "terminals", {}) or {}
+        active_infers = sum(
+            len(slots) for slots in active_infers_map.values() if slots
+        )
+        active_runs = sum(
+            1
+            for entry in runs_map.values()
+            if isinstance(entry, dict) and entry.get("process") is not None
+        )
+        active_terminals = len(terminals_map)
+        active_ops = max(0, int(getattr(self, "_active_ops", 0) or 0))
+        busy = bool(active_terminals or active_infers or active_runs or active_ops)
+        return {
+            "busy": busy,
+            "active_infers": active_infers,
+            "active_runs": active_runs,
+            "active_terminals": active_terminals,
+            "active_ops": active_ops,
+        }
+
+    def _maintenance_drain(self, active=True):
+        self._maintenance_draining = bool(active)
+        stopped_idle = 0
+        if self._maintenance_draining:
+            active_infers_map = getattr(self, "active_infers", {}) or {}
+            runs_map = getattr(self, "runs", {}) or {}
+
+            def _env_is_active(env_id):
+                if active_infers_map.get(env_id):
+                    return True
+                run_entry = runs_map.get(env_id)
+                return bool(
+                    isinstance(run_entry, dict)
+                    and run_entry.get("process") is not None
+                )
+
+            for shard_id, shard in list(getattr(self, "daemon_shards", {}).items()):
+                members = getattr(shard, "members", ()) or ()
+                if any(_env_is_active(acc_id) for acc_id in members):
+                    continue
+                self._stop_shard(shard_id)
+                stopped_idle += 1
+            for identifier in list(getattr(self, "native_sessions", {})):
+                if _env_is_active(identifier):
+                    continue
+                self.stop_native_session(identifier)
+                stopped_idle += 1
+        return {
+            "draining": self._maintenance_draining,
+            "stopped_idle": stopped_idle,
+            **self._maintenance_activity_counts(),
+        }
+
+    def _maintenance_interrupt(self):
+        self._maintenance_draining = True
+        interrupted_infers = 0
+        interrupted_runs = 0
+        interrupted_terminals = 0
+        stopped_pools = 0
+        active_infers_map = getattr(self, "active_infers", {}) or {}
+        for identifier in list(active_infers_map):
+            slots = active_infers_map.get(identifier) or {}
+            for entry in list(slots.values()):
+                if isinstance(entry, dict):
+                    entry["maintenance_interrupted"] = True
+                    interrupted_infers += 1
+            self.cancel_infer(identifier)
+        for identifier in list(getattr(self, "runs", {})):
+            try:
+                self.stop_run(identifier)
+                interrupted_runs += 1
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for identifier in list(getattr(self, "terminals", {})):
+            try:
+                self.stop_terminal(identifier)
+                interrupted_terminals += 1
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for shard_id in list(getattr(self, "daemon_shards", {})):
+            try:
+                self._stop_shard(shard_id)
+                stopped_pools += 1
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for identifier in list(getattr(self, "native_sessions", {})):
+            try:
+                self.stop_native_session(identifier)
+                stopped_pools += 1
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return {
+            "draining": True,
+            "interrupted_infers": interrupted_infers,
+            "interrupted_runs": interrupted_runs,
+            "interrupted_terminals": interrupted_terminals,
+            "stopped_pools": stopped_pools,
+            **self._maintenance_activity_counts(),
+        }
 
     def _locked_request(self, operation, body):
         if operation in {
@@ -12613,6 +12962,8 @@ class Host:
             "daemon-status",
             "maintenance-status",
             "maintenance-quiesce",
+            "maintenance-drain",
+            "maintenance-interrupt",
             "maintenance-sandbox",
             "test-chat-status",
             "test-chat-cancel",
@@ -12621,6 +12972,8 @@ class Host:
             "terminal-stop",
         }:
             return self._request(operation, body)
+        self._reject_if_maintenance_draining()
+        self._reject_if_maintenance_draining()
         descriptor = os.open(
             self.directory / "maintenance.lock",
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -12648,22 +13001,12 @@ class Host:
 
     def _request(self, operation, body):
         if operation == "maintenance-status":
-            return {
-                "busy": bool(
-                    self.terminals
-                    or any(self.active_infers.values())
-                    or any(self.running(key) for key in self.runs)
-                )
-            }
+            return {"busy": self._maintenance_activity_counts()["busy"]}
         if operation == "maintenance-sandbox":
             issue = self.probe_sandbox(force=bool(body.get("force")))
             return {"ok": issue is None, "code": issue}
         if operation == "maintenance-quiesce":
-            if (
-                self.terminals
-                or any(self.active_infers.values())
-                or any(self.running(key) for key in self.runs)
-            ):
+            if self._maintenance_activity_counts()["busy"]:
                 return {"busy": True}
             stopped = 0
             for shard_id in list(getattr(self, "daemon_shards", {})):
@@ -12673,6 +13016,10 @@ class Host:
                 self.stop_native_session(identifier)
                 stopped += 1
             return {"busy": False, "stopped": stopped}
+        if operation == "maintenance-drain":
+            return self._maintenance_drain(active=bool(body.get("active", True)))
+        if operation == "maintenance-interrupt":
+            return self._maintenance_interrupt()
         if operation == "daemon-status":
             return self.daemon_status()
         if operation == "apply-policy":
@@ -12708,7 +13055,10 @@ class Host:
                 "payload_issue": self.payload_issue,
                 "release_activated": self.payload_state == "installed",
                 "oauth_runtime_issue": self.oauth_runtime_issue(),
-                "environments": [self.view(env) for env in self.environments.values()],
+                "environments": [
+                    self.view(env, allow_license_swr=True)
+                    for env in self.environments.values()
+                ],
             }
         if operation == "telemetry-set":
             return self.set_telemetry(body)
@@ -13488,6 +13838,7 @@ class Host:
             or not isinstance(infer_body, dict)
         ):
             raise Failure(400, "gemini_invalid_request")
+        self._reject_if_maintenance_draining()
         descriptor = os.open(
             self.directory / "maintenance.lock",
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -13594,16 +13945,40 @@ class Host:
             else:
                 final_state, final_code = self._stream_native_infer(ctx, handler)
         except Failure as error:
-            final_state = "cancelled" if cancel_event.is_set() else "failed"
-            final_code = error.code or "gemini_inference_failed"
-            handler.send_json_error(error.status, final_code)
+            if ctx["entry"].get("maintenance_interrupted"):
+                final_state = "cancelled"
+                final_code = "gemini_maintenance_draining"
+                handler.send_json_error(
+                    503,
+                    final_code,
+                    message="Gemini host is restarting for maintenance; retry shortly.",
+                    retry_after_ms=2000,
+                )
+            else:
+                final_state = "cancelled" if cancel_event.is_set() else "failed"
+                final_code = error.code or "gemini_inference_failed"
+                handler.send_json_error(error.status, final_code)
         except (BrokenPipeError, ConnectionResetError):
             final_state = "cancelled"
-            final_code = "gemini_inference_cancelled"
+            final_code = (
+                "gemini_maintenance_draining"
+                if ctx["entry"].get("maintenance_interrupted")
+                else "gemini_inference_cancelled"
+            )
         except (OSError, subprocess.SubprocessError, ValueError):
-            final_state = "failed"
-            final_code = "gemini_inference_failed"
-            handler.send_json_error(502, final_code)
+            if ctx["entry"].get("maintenance_interrupted"):
+                final_state = "cancelled"
+                final_code = "gemini_maintenance_draining"
+                handler.send_json_error(
+                    503,
+                    final_code,
+                    message="Gemini host is restarting for maintenance; retry shortly.",
+                    retry_after_ms=2000,
+                )
+            else:
+                final_state = "failed"
+                final_code = "gemini_inference_failed"
+                handler.send_json_error(502, final_code)
         finally:
             with self.lock:
                 slot_map = self.active_infers.get(identifier)
@@ -14345,6 +14720,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "ensure-payload",
                 "maintenance-status",
                 "maintenance-quiesce",
+                "maintenance-drain",
+                "maintenance-interrupt",
                 "maintenance-sandbox",
                 "proxy-probe",
                 "proxy-bind",
@@ -14376,6 +14753,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "install-payload",
                 "maintenance-status",
                 "maintenance-quiesce",
+                "maintenance-drain",
+                "maintenance-interrupt",
                 "maintenance-sandbox",
             ):
                 _, uid, _ = struct.unpack(
@@ -14389,6 +14768,11 @@ class ControlHandler(BaseHTTPRequestHandler):
                 if operation == "maintenance-sandbox":
                     if body and (
                         set(body) != {"force"} or type(body["force"]) is not bool
+                    ):
+                        raise Failure(400)
+                elif operation == "maintenance-drain":
+                    if body and (
+                        set(body) != {"active"} or type(body["active"]) is not bool
                     ):
                         raise Failure(400)
                 elif body:
@@ -14441,6 +14825,8 @@ class ControlHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
+            if status == 503 and payload.get("code") == "gemini_maintenance_draining":
+                self.send_header("Retry-After", "2")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)

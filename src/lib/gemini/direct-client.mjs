@@ -575,7 +575,11 @@ const LOCAL_PROXY_ERROR_CODES = new Set([
   'proxy_bridge_start_failed',
 ])
 
-const LOCAL_HOST_ERROR_CODES = new Set(['gemini_host_protocol_error', 'gemini_host_unavailable'])
+const LOCAL_HOST_ERROR_CODES = new Set([
+  'gemini_host_protocol_error',
+  'gemini_host_unavailable',
+  'gemini_maintenance_draining',
+])
 
 export const WORKER_INVALID_OUTPUT_502_CODES = new Set([
   'empty_upstream_stream',
@@ -1107,6 +1111,16 @@ export function mapCragWorkerError(httpStatus, payload) {
     const proxyCode = code === 'gemini_proxy_unavailable' ? 'gemini_proxy_unavailable' : 'gemini_proxy_error'
     return markLocalError(makeErr(proxyCode === 'gemini_proxy_unavailable' ? 503 : 502, proxyCode, message))
   }
+  if (code === 'gemini_maintenance_draining' || extracted.workerCode === 'gemini_maintenance_draining') {
+    const err = markLocalError(
+      makeErr(503, 'gemini_maintenance_draining', message || 'Gemini host is restarting for maintenance; retry shortly.'),
+    )
+    err.maintenanceDraining = true
+    err.retryable = true
+    err.failoverable = false
+    err.tripCircuit = false
+    return err
+  }
   if (code && LOCAL_HOST_ERROR_CODES.has(code)) {
     return markLocalError(makeErr(code === 'gemini_host_unavailable' ? 503 : 502, code, message))
   }
@@ -1167,9 +1181,12 @@ export function mapCragWorkerError(httpStatus, payload) {
     const err = markLocalError(
       makeErr(503, isBusy ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable', message),
     )
+    if (code === 'acp_worker_draining' || code === 'kernel_stopping') {
+      err.maintenanceDraining = true
+    }
     if (typeof extracted.retryable !== 'boolean') err.retryable = false
     if (typeof extracted.failoverable !== 'boolean') err.failoverable = true
-    if (isBusy) err.tripCircuit = false
+    if (isBusy || err.maintenanceDraining) err.tripCircuit = false
     return err
   }
   if ((code && WORKER_TIMEOUT_CODES.has(code)) || effectiveStatus === 504 || effectiveStatus === 408) {
@@ -1551,6 +1568,10 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
         model,
       })
     } catch (err) {
+      if (err?.code === 'gemini_maintenance_draining') {
+        targets.delete(id)
+        throw err
+      }
       // Older Python hosts without /infer-target return 404 -> disable briefly & fall back cleanly.
       if (err?.status === 404 || err?.code === 'gemini_environment_not_found' || err?.code === 'not_found') {
         unsupportedUntil = now() + UNSUPPORTED_RETRY_MS
@@ -1935,7 +1956,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     })
   }
 
-  const cancelDirectTurn = (target, requestId) => {
+  const cancelDirectTurn = (target, requestId, { signal } = {}) => {
     if (!target || typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId)) {
       return Promise.resolve(false)
     }
@@ -1947,6 +1968,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
           method: 'POST',
           path: target.cancelPath,
           agent: cancelAgent,
+          signal,
           timeout: 2000,
           headers: {
             Host: 'localhost',
@@ -1955,9 +1977,9 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
             'Content-Length': payload.length,
           },
         },
-        (res) => {
-          res.resume()
-          resolve(res.statusCode === 200)
+        async (res) => {
+          const result = await readJsonErrorBody(res)
+          resolve(res.statusCode === 200 && result?.cancelled === true)
         },
       )
       req.on('error', () => resolve(false))

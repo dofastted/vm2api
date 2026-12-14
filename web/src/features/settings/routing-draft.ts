@@ -59,7 +59,7 @@ export function normalizeIdleFirstWindowSeconds(value: unknown): number | null {
 }
 
 export const FAILOVER_DEFAULTS = {
-  max_accounts_per_request: 3,
+  max_accounts_per_request: 4,
   max_same_account_retries: 3,
   same_account_retry_delay_ms: 500,
   max_account_switches: 3,
@@ -368,6 +368,11 @@ export function changedRoutingSections(
   return changed
 }
 
+const SIGNATURE_KEYS = [
+  'preserve_thinking_signatures',
+  'craggemini_preserve_thought_signatures',
+] as const
+
 const SECTION_TAB_HINT: Record<string, SettingsTabId> = {
   sticky: 'sticky',
   pool: 'pool',
@@ -399,11 +404,17 @@ export function dirtySettingsTabLabels(
     if (section === 'failover') {
       const df = objOf(draft, 'failover')
       const sf = objOf(server, 'failover')
-      if (!sameJson(df.max_request_mib, sf.max_request_mib)) tabs.add('quota')
+      if (!sameJson(df.max_request_mib, sf.max_request_mib))
+        tabs.add('request-size')
+      if (!sameJson(df.signature_repair, sf.signature_repair)) {
+        tabs.add('thinking-signatures')
+      }
       const dfRest = { ...df }
       const sfRest = { ...sf }
       delete dfRest.max_request_mib
       delete sfRest.max_request_mib
+      delete dfRest.signature_repair
+      delete sfRest.signature_repair
       if (!sameJson(dfRest, sfRest)) tabs.add('pool')
       continue
     }
@@ -437,6 +448,18 @@ export function dirtySettingsTabLabels(
       const scRest = { ...sc }
       delete dcRest.min_max_tokens
       delete scRest.min_max_tokens
+      for (const key of SIGNATURE_KEYS) {
+        if (!sameJson(dc[key], sc[key])) tabs.add('thinking-signatures')
+        delete dcRest[key]
+        delete scRest[key]
+      }
+      if (
+        !sameJson(dc.crag_drop_foreign_thinking, sc.crag_drop_foreign_thinking)
+      ) {
+        tabs.add('thinking-signatures')
+      }
+      delete dcRest.crag_drop_foreign_thinking
+      delete scRest.crag_drop_foreign_thinking
       if (!sameJson(dcRest, scRest)) tabs.add('protocol')
       continue
     }
@@ -477,21 +500,74 @@ export function buildRoutingSavePayload(
 
   if (changedSections.has('compatibility')) {
     const compat = objOf(body, 'compatibility')
-    body.compatibility = {
-      ...compat,
-      cache_ttl: cacheTtlFromCompat(compat),
-      count_tokens: countTokensEnabledFromCompat(compat),
-      count_tokens_mode: countTokensModeFromCompat(compat),
-      detect_proxied_official_cc: detectProxiedOfficialCcFromCompat(compat),
-      claude_code_only: compat.claude_code_only === true,
-      official_cc_passthrough: compat.official_cc_passthrough === true,
-      cch_enabled: cchEnabledFromCompat(compat),
-      thinking_display: thinkingDisplayFromCompat(compat),
-      crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
-        cragDropForeignThinkingFromCompat(compat)
-      ),
-      preserve_pruned_tool_results: preservePrunedToolResultsFromCompat(compat),
-      tool_result_prune_cache_mib: toolResultPruneCacheMibFromCompat(compat),
+    const previous = objOf(server, 'compatibility')
+    const signaturePatch: Obj = {}
+    const other = { ...compat }
+    const otherPrevious = { ...previous }
+    for (const key of SIGNATURE_KEYS) {
+      if (
+        Object.prototype.hasOwnProperty.call(compat, key) &&
+        !sameJson(compat[key], previous[key])
+      ) {
+        signaturePatch[key] = compat[key] === true
+      }
+      delete other[key]
+      delete otherPrevious[key]
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(
+        compat,
+        'crag_drop_foreign_thinking'
+      ) &&
+      !sameJson(
+        compat.crag_drop_foreign_thinking,
+        previous.crag_drop_foreign_thinking
+      )
+    ) {
+      signaturePatch.crag_drop_foreign_thinking =
+        cragDropForeignThinkingToCompat(
+          cragDropForeignThinkingFromCompat(compat)
+        )
+    }
+    delete other.crag_drop_foreign_thinking
+    delete otherPrevious.crag_drop_foreign_thinking
+    body.compatibility = sameJson(other, otherPrevious)
+      ? signaturePatch
+      : {
+          ...other,
+          ...signaturePatch,
+          cache_ttl: cacheTtlFromCompat(compat),
+          count_tokens: countTokensEnabledFromCompat(compat),
+          count_tokens_mode: countTokensModeFromCompat(compat),
+          detect_proxied_official_cc: detectProxiedOfficialCcFromCompat(compat),
+          claude_code_only: compat.claude_code_only === true,
+          official_cc_passthrough: compat.official_cc_passthrough === true,
+          cch_enabled: cchEnabledFromCompat(compat),
+          thinking_display: thinkingDisplayFromCompat(compat),
+          crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
+            cragDropForeignThinkingFromCompat(compat)
+          ),
+          preserve_pruned_tool_results:
+            preservePrunedToolResultsFromCompat(compat),
+          tool_result_prune_cache_mib:
+            toolResultPruneCacheMibFromCompat(compat),
+        }
+  }
+  if (changedSections.has('failover') && server) {
+    const failover = objOf(body, 'failover')
+    const previous = objOf(server, 'failover')
+    const rest = { ...failover }
+    const restPrevious = { ...previous }
+    delete rest.signature_repair
+    delete restPrevious.signature_repair
+    if (
+      Object.prototype.hasOwnProperty.call(failover, 'signature_repair') &&
+      !sameJson(failover.signature_repair, previous.signature_repair) &&
+      sameJson(rest, restPrevious)
+    ) {
+      body.failover = {
+        signature_repair: failover.signature_repair === true,
+      }
     }
   }
   if (changedSections.has('inference')) {

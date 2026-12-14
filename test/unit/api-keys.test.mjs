@@ -8,6 +8,7 @@ import { ApiKeyStore, generateApiKey, maskApiKey, makeApiKeyGateError } from '..
 import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
+import { resolveEmbeddedControlPlanePolicy } from '../../src/lib/http/graceful-shutdown.mjs'
 
 async function tmpStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-keys-'))
@@ -54,6 +55,30 @@ test('create + authenticate + list mask', async (t) => {
   assert.equal(listed.length, 1)
   assert.ok(listed[0].key.includes('…'))
   assert.notEqual(listed[0].key, rec.key)
+})
+
+test('device_id_trust: defaults to trusted, round-trips untrusted, rejects unknown values', async (t) => {
+  const store = await tmpStore(t)
+  const plain = store.create({ name: 'direct' })
+  assert.equal(store.getById(plain.id).device_id_trust, 'trusted')
+  assert.equal(store.list().find((k) => k.id === plain.id).device_id_trust, 'trusted')
+
+  const relay = store.create({ name: 'relay', device_id_trust: 'untrusted' })
+  assert.equal(store.getById(relay.id).device_id_trust, 'untrusted')
+  assert.equal(store.authenticate(relay.key).record.device_id_trust, 'untrusted')
+  assert.equal(store.list().find((k) => k.id === relay.id).device_id_trust, 'untrusted')
+
+  // An unrelated patch keeps the setting; an explicit patch flips it; null resets to the default.
+  store.update(relay.id, { name: 'relay-renamed' })
+  assert.equal(store.getById(relay.id).device_id_trust, 'untrusted')
+  store.update(plain.id, { device_id_trust: 'UNTRUSTED' })
+  assert.equal(store.getById(plain.id).device_id_trust, 'untrusted')
+  store.update(plain.id, { device_id_trust: null })
+  assert.equal(store.getById(plain.id).device_id_trust, 'trusted')
+
+  assert.throws(() => store.update(relay.id, { device_id_trust: 'relay' }), { code: 'invalid_device_id_trust' })
+  assert.throws(() => store.create({ name: 'bad', device_id_trust: 'maybe' }), { code: 'invalid_device_id_trust' })
+  assert.equal(store.getById(relay.id).device_id_trust, 'untrusted')
 })
 
 test('reveal returns the plaintext for copy; rotate swaps it in place', async (t) => {
@@ -507,6 +532,7 @@ test('ApiKeysRepo.recordUsage and recordUsageAsync use single-statement atomic C
       owner_id TEXT,
       allowed_endpoints TEXT NOT NULL DEFAULT '[]',
       allowed_gemini_envs TEXT NOT NULL DEFAULT '[]',
+      device_id_trust TEXT NOT NULL DEFAULT 'trusted',
       user_id TEXT,
       group_id INTEGER,
       quota REAL NOT NULL DEFAULT 0,
@@ -853,4 +879,40 @@ test('custom pool binding with group_type=anthropic does not fail VM guard and i
   })
   assert.equal(updated.group_type, 'anthropic')
   await getCacheRuntime().entity.invalidatePoolAccess(created.id)
+})
+
+test('embedded all: Node does not claim Rust billing deltas, including on shutdown', async (t) => {
+  const base = await tmpStore(t)
+  const policy = resolveEmbeddedControlPlanePolicy({ KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'all' })
+  const store = new ApiKeyStore({ db: base.db, rustOwnsUsageQueue: policy.rustOwnsUsageQueue })
+  const rec = store.create({ name: 'usage-owner', quota: 3 })
+  const billing = getCacheRuntime().billing
+  const claim = t.mock.method(billing, 'claimDirtyKeyUsage', async () => ({
+    entries: [],
+    redisClaims: [],
+    localEntries: [],
+  }))
+  const enqueue = t.mock.method(billing, 'accumulateKeyUsage', async () => true)
+  store.startUsageFlusher()
+  assert.equal(store._usageTimer, null)
+  store.recordUsage(rec, { input_tokens: 31, output_tokens: 7 }, { officialCost: 1.25 })
+  await store.flushPendingUsage()
+  await store.close()
+  assert.equal(claim.mock.callCount(), 0)
+  assert.equal(enqueue.mock.callCount(), 0)
+  const persisted = base.repo.getById(rec.id)
+  assert.equal(persisted.requests, 1)
+  assert.equal(persisted.quota_used, 1.25)
+})
+
+test('usage queue ownership follows embedded full-platform policy only', () => {
+  const env = { KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'all' }
+  assert.equal(resolveEmbeddedControlPlanePolicy(env).rustOwnsUsageQueue, true)
+  for (const override of [
+    { KIN_GATEWAY_EMBEDDED: '0' },
+    { KIN_RUST_DATAPLANE_MODE: 'shadow' },
+    { KIN_RUST_DATAPLANE_PLATFORMS: 'codex,gemini' },
+  ]) {
+    assert.equal(resolveEmbeddedControlPlanePolicy({ ...env, ...override }).rustOwnsUsageQueue, false)
+  }
 })

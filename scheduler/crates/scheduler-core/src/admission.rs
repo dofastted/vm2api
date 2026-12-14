@@ -7,17 +7,18 @@
 
 use crate::daily_gate::{DailySessionLedger, next_day_reset_ms, timezone_offset_minutes};
 use crate::node_state::{
-    COLD_INSPECT_FLAGS, FLAG_HOST_MEM_PRESSURE, FLAG_INACTIVE_HOURS, FLAG_NEW_SESSIONS_BLOCKED,
-    FLAG_SINK_RATE_LIMIT, HARD_UNAVAIL_FLAGS, NodeMetricsSnapshot, NodeMutable, NodeRuntimeState,
+    BAN_PROBE_MIN_INTERVAL_MS, COLD_INSPECT_FLAGS, FLAG_HOST_MEM_PRESSURE, FLAG_INACTIVE_HOURS,
+    FLAG_NEW_SESSIONS_BLOCKED, FLAG_SINK_RATE_LIMIT, HARD_UNAVAIL_FLAGS, NodeMetricsSnapshot,
+    NodeMutable, NodeRuntimeState, TransientBanHold, TransientBanPhase,
 };
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
-    AcquireRequest, ActiveHoursWindow, AnthropicQuotaPolicy, BackendNodeConfig, CodexQuotaPolicy,
-    ExcludeReason, ExcludedEntry, MemberRole, ModelFamily, NodeKey, NodeQuotaOverride, NodeType,
-    PoolAvailabilityState, PoolConfig, PoolMemberConfig, Provider, RestrictReason,
-    UnavailableReason,
+    AcquireRequest, ActiveHoursWindow, AnthropicQuotaPolicy, BackendNodeConfig, BanRecoveryState,
+    CodexQuotaPolicy, ExcludeReason, ExcludedEntry, MemberRole, ModelFamily, NodeKey,
+    NodeQuotaOverride, NodeType, PoolAvailabilityState, PoolConfig, PoolMemberConfig, Provider,
+    RestrictReason, TransientBanExplain, UnavailableReason,
 };
 use smallvec::SmallVec;
 use std::cmp::Reverse;
@@ -48,6 +49,12 @@ pub struct NodeClassification {
     pub probe_eligible_until_ms: Option<u64>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
+    /// Half-open transient ban (Q1 = B): this node may take exactly one probe request now,
+    /// ranked first inside its own `(band, role, weight_tier)` group.
+    pub ban_probe: bool,
+    /// Structured transient-ban state whenever the node has a live ban (R9 explain; reported on
+    /// the node's `ExcludedEntry` whichever classification check excluded it).
+    pub transient_ban: Option<TransientBanExplain>,
 }
 
 impl NodeClassification {
@@ -93,6 +100,8 @@ pub struct AdmittedCandidate<'a> {
     pub member_role: MemberRole,
     pub member_order: i32,
     pub is_probe_one: bool,
+    /// Half-open transient-ban probe candidate (see `NodeClassification::ban_probe`).
+    pub is_ban_probe: bool,
     pub node_cfg: &'a BackendNodeConfig,
     pub node_rt: Option<Arc<NodeRuntimeState>>,
     pub metrics: NodeMetricsSnapshot,
@@ -406,7 +415,7 @@ fn classify_unschedulable_reason(reason: Option<&str>) -> UnavailableReason {
     }
 }
 
-fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
+pub(crate) fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
     let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
     lower.contains("ban")
         || lower.contains("auth")
@@ -420,11 +429,43 @@ fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
         || lower.contains("offline")
 }
 
-/// Returns `true` when runtime node state is hard-unavailable for scheduling
+/// Returns `true` when the account behind a node is invalid, the only runtime state that may
+/// drop L2 device stickiness (design §12-3: "device 粘性只有账号无效失效，其余等到期"):
+/// - `permanent_unschedulable` (permanent ban, incl. enforce `CredentialState::Banned`);
+/// - `schedulable = false` set by an operator (`manual_off`, `schedulable_false`,
+///   `manual_disabled`, see `is_crag_side_unschedulable_reason`);
+/// - `schedulable = false` whose reason the shared panel classifier maps to `AuthDead` or
+///   `PermanentBan` (auth_dead, verification_required, reauth_required, oauth_revoked,
+///   location/client unsupported, ineligible, ...).
+///
+/// Timed states never count: `auth_error` / `ban_suspected` cooldowns, temp parks, the
+/// transient ban, `proxy_ready = false`, CRAG license, `Offline` / `BanSuspected` reasons.
+pub(crate) fn is_node_state_account_invalid(st: &NodeMutable) -> bool {
+    if st.permanent_unschedulable {
+        return true;
+    }
+    if st.effective_schedulable() {
+        return false;
+    }
+    let reason = st.unschedulable_reason.as_deref();
+    let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "manual_off" | "schedulable_false" | "manual_disabled"
+    ) {
+        return true;
+    }
+    matches!(
+        classify_unschedulable_reason(reason),
+        UnavailableReason::AuthDead | UnavailableReason::PermanentBan
+    )
+}
+
+/// Returns `true` when runtime node state is permanently/auth hard-unavailable for scheduling
 /// (permanent ban, `schedulable=false`, `proxy_ready=false`, `crag_license_ok=false`,
-/// `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park).
-/// Excludes transient capacity saturation, active-hours rest, 429/529, and quota gates.
-pub(crate) fn is_node_state_hard_unavailable(
+/// `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park), excluding R1 transient
+/// bans which are recoverable after their cooldown window / half-open probe.
+pub(crate) fn is_node_state_permanently_or_auth_unavailable(
     st: &NodeMutable,
     node_cfg: Option<&BackendNodeConfig>,
     now_ms: u64,
@@ -441,6 +482,30 @@ pub(crate) fn is_node_state_hard_unavailable(
     {
         return true;
     }
+    temp_park_until_live(st, node_cfg, now_ms)
+        .is_some_and(|(_, park_reason)| is_hard_non_quota_park_reason(park_reason))
+}
+
+/// Returns `true` when runtime node state is hard-unavailable for scheduling
+/// (permanent ban, `schedulable=false`, `proxy_ready=false`, `crag_license_ok=false`,
+/// any R1 transient-ban state (window, held or half-open: a ban is a slot switch, so its L1
+/// session pins are released), `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park).
+/// Excludes transient capacity saturation, active-hours rest, 429/529, and quota gates.
+pub(crate) fn is_node_state_hard_unavailable(
+    st: &NodeMutable,
+    node_cfg: Option<&BackendNodeConfig>,
+    now_ms: u64,
+) -> bool {
+    is_node_state_permanently_or_auth_unavailable(st, node_cfg, now_ms) || st.has_transient_ban()
+}
+
+/// The live `temp_unschedulable` park `(until_ms, reason)` (live telemetry when authoritative,
+/// else live state falling back to static config), or `None` when no park is running.
+pub(crate) fn temp_park_until_live<'a>(
+    st: &'a NodeMutable,
+    node_cfg: Option<&'a BackendNodeConfig>,
+    now_ms: u64,
+) -> Option<(u64, Option<&'a str>)> {
     let (park_until, park_reason) = if st.temp_park_live_authoritative {
         (
             st.temp_unschedulable_until_ms,
@@ -455,8 +520,8 @@ pub(crate) fn is_node_state_hard_unavailable(
                 .or_else(|| node_cfg.and_then(|n| n.temp_unschedulable_reason.as_deref())),
         )
     };
-    temp_park_detail_live(park_until, park_reason, now_ms).is_some()
-        && is_hard_non_quota_park_reason(park_reason)
+    temp_park_detail_live(park_until, park_reason, now_ms)?;
+    park_until.map(|until| (until, park_reason))
 }
 
 #[inline]
@@ -931,6 +996,45 @@ fn evaluate_gemini_group_gates(
     }
 }
 
+/// R9: structured transient-ban state at `now_ms` (`None` when the node is not banned). Built
+/// from the node state alone, so a node excluded by `classify_node` reports it whichever check
+/// excluded it first (a `user_action` hold is usually excluded by the credential lock itself).
+pub fn transient_ban_explain(st: &NodeMutable, now_ms: u64) -> Option<TransientBanExplain> {
+    let (recovery, until_ms, reason) = match st.transient_ban_phase(now_ms) {
+        TransientBanPhase::Clear => return None,
+        TransientBanPhase::Banned {
+            until_ms: Some(until),
+        } => match st.transient_ban_wait {
+            Some(reason) => (BanRecoveryState::Waiting, Some(until), Some(reason)),
+            None => (BanRecoveryState::Window, Some(until), None),
+        },
+        TransientBanPhase::Banned { until_ms: None } => match &st.transient_ban_hold {
+            Some(TransientBanHold::Held(reason)) => (BanRecoveryState::Held, None, Some(*reason)),
+            _ => (BanRecoveryState::Pending, None, None),
+        },
+        TransientBanPhase::HalfOpen { probe_ready: true } => {
+            (BanRecoveryState::HalfOpenProbeReady, None, None)
+        }
+        TransientBanPhase::HalfOpen { .. } if st.ban_probe_in_flight() => {
+            (BanRecoveryState::HalfOpenProbeInFlight, None, None)
+        }
+        TransientBanPhase::HalfOpen { .. } => (
+            BanRecoveryState::HalfOpenThrottled,
+            Some(
+                st.ban_last_probe_at_ms
+                    .saturating_add(BAN_PROBE_MIN_INTERVAL_MS),
+            ),
+            None,
+        ),
+    };
+    Some(TransientBanExplain {
+        cause: st.transient_ban_cause,
+        recovery,
+        until_ms,
+        reason: reason.map(CompactString::const_new),
+    })
+}
+
 /// Core classification helper given already-locked cold `NodeMutable` (or `None` when node has no runtime state yet).
 #[allow(clippy::too_many_arguments)]
 pub fn classify_node_with_state(
@@ -961,6 +1065,8 @@ pub fn classify_node_with_state(
         probe_eligible_until_ms: None,
         probe_in_flight: false,
         last_probe_at_ms: 0,
+        ban_probe: false,
+        transient_ban: st_opt.and_then(|st| transient_ban_explain(st, now_ms)),
     };
 
     let metrics = match st_opt {
@@ -978,6 +1084,7 @@ pub fn classify_node_with_state(
             max_rpm: node.capacity.max_rpm.unwrap_or(0),
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
+            soonest_reset_at_ms: None,
             sink_seq: 0,
             kernel_busy: false,
         },
@@ -1065,6 +1172,60 @@ pub fn classify_node_with_state(
         ));
         cls.live_reason = Some("missing_capability");
         return (cls, metrics);
+    }
+
+    // R1/R2 transient ban (Timeout / Server5xx, 30s): Unavailable inside the window and while the
+    // expiry is held; half-open (credential-health `Recovery::Probe`) admits exactly one probe.
+    // Never probeOne-eligible: the window is fixed and the half-open probe is its own channel.
+    if let Some(st) = st_opt {
+        match st.transient_ban_phase(now_ms) {
+            TransientBanPhase::Clear => {}
+            TransientBanPhase::HalfOpen { probe_ready: true } => cls.ban_probe = true,
+            phase => {
+                let cause = st
+                    .transient_ban_cause
+                    .map(|c| c.as_str())
+                    .unwrap_or("unknown");
+                let detail = match phase {
+                    TransientBanPhase::Banned {
+                        until_ms: Some(until),
+                    } => {
+                        let effective_until = until.max(st.node_cooldown_until_ms);
+                        cls.note_until(effective_until, now_ms);
+                        format!(
+                            "transient_ban(cause={cause},left_ms={})",
+                            until.saturating_sub(now_ms)
+                        )
+                    }
+                    TransientBanPhase::HalfOpen { .. } => {
+                        if st.ban_probe_in_flight() {
+                            format!("transient_ban(cause={cause},half_open,probe_in_flight)")
+                        } else {
+                            let next = st
+                                .ban_last_probe_at_ms
+                                .saturating_add(BAN_PROBE_MIN_INTERVAL_MS);
+                            cls.note_until(next, now_ms);
+                            format!(
+                                "transient_ban(cause={cause},half_open,probe_throttled_ms={})",
+                                next.saturating_sub(now_ms)
+                            )
+                        }
+                    }
+                    _ => match &st.transient_ban_hold {
+                        Some(TransientBanHold::Held(reason)) => {
+                            format!("transient_ban(cause={cause},held={reason})")
+                        }
+                        _ => format!("transient_ban(cause={cause},expiry_pending)"),
+                    },
+                };
+                cls.push_unavailable(UnavailableReason::HardFaultCooldown);
+                cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
+                cls.exclude_detail = Some(detail);
+                // Keep the panel-facing legacy reason stable; the detail carries `transient_ban`.
+                cls.live_reason = Some("cooldown");
+                return (cls, metrics);
+            }
+        }
     }
 
     // Check active node-level cooldown:
@@ -1422,7 +1583,7 @@ pub fn classify_node(
                 && cd_until <= now_ms
                 && (earliest_held_exp == 0 || earliest_held_exp > now_ms)
             {
-                let metrics = rt.fast.snapshot_metrics_fast(&node.capacity);
+                let metrics = rt.fast.snapshot_metrics_fast(&node.capacity, now_ms);
                 let rpm_needs_prune = metrics.max_rpm > 0 && metrics.recent_rpm >= metrics.max_rpm;
                 let has_policy = has_explicit_quota_policy(snap, node);
                 if !rpm_needs_prune
@@ -1444,6 +1605,8 @@ pub fn classify_node(
                         probe_eligible_until_ms: None,
                         probe_in_flight: false,
                         last_probe_at_ms: 0,
+                        ban_probe: false,
+                        transient_ban: None,
                     };
                     if metrics.sink_seq > 0 && (flags & FLAG_SINK_RATE_LIMIT) != 0 {
                         cls.push_restrict(RestrictReason::RateLimited429);
@@ -1545,6 +1708,51 @@ pub fn filter_members_detailed<'a>(
     pool_last_probe_at_ms: Option<u64>,
     collect_explain: bool,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
+    filter_members_detailed_with_recovery_window(
+        snap,
+        pool,
+        req,
+        nodes,
+        daily_ledger,
+        now_ms,
+        continuing_node,
+        own_continuing_node,
+        pool_last_probe_at_ms,
+        0,
+        collect_explain,
+    )
+}
+
+#[inline]
+pub(crate) fn resolve_live_effective_weight_tier(
+    member: &PoolMemberConfig,
+    node: &BackendNodeConfig,
+    node_rt: Option<&NodeRuntimeState>,
+    now_ms: u64,
+) -> u16 {
+    let live_reset_7d_at_ms = node_rt.and_then(NodeRuntimeState::live_quota_reset_7d_at_ms);
+    member
+        .weight_tier_override
+        .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now_ms))
+        .clamp(1, 10)
+}
+
+/// Stage 0 filter that suppresses premature `probeOne` for cooldowns expiring within
+/// `suppress_short_probe_window_ms` so requests enter `RecoveryWaitable` queuing cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_members_detailed_with_recovery_window<'a>(
+    snap: &'a IndexedSnapshot,
+    pool: &PoolConfig,
+    req: &AcquireRequest,
+    nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    daily_ledger: Option<&DailySessionLedger>,
+    now_ms: u64,
+    continuing_node: Option<&NodeKey>,
+    own_continuing_node: Option<&NodeKey>,
+    pool_last_probe_at_ms: Option<u64>,
+    suppress_short_probe_window_ms: u64,
+    collect_explain: bool,
+) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
     let mut admitted = Vec::with_capacity(pool.members.len());
     let mut excluded = Vec::new();
     let mut cooled: Vec<CooledCandidate<'a>> = Vec::new();
@@ -1569,6 +1777,7 @@ pub fn filter_members_detailed<'a>(
                     node: member.node_key.clone(),
                     reason: ExcludeReason::MemberDisabled,
                     detail: String::new(),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1581,6 +1790,7 @@ pub fn filter_members_detailed<'a>(
                     node: member.node_key.clone(),
                     reason: ExcludeReason::NodeMissing,
                     detail: "node missing from config snapshot".to_owned(),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1593,18 +1803,22 @@ pub fn filter_members_detailed<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::NodeDisabled,
                     detail: String::new(),
+                    transient_ban: None,
                 });
             }
             continue;
         }
 
-        if req.exclude_nodes.contains(&node.node_key) {
+        if req.exclude_nodes.contains(&node.node_key)
+            || req.transient_tried_nodes.contains(&node.node_key)
+        {
             if collect_explain {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
                     node: node.node_key.clone(),
                     reason: ExcludeReason::ExplicitExclude,
                     detail: "excluded by attempt history".to_owned(),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1620,6 +1834,7 @@ pub fn filter_members_detailed<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::KeyScopeFiltered,
                     detail: "not in api_key allowed_node_keys".to_owned(),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1638,6 +1853,7 @@ pub fn filter_members_detailed<'a>(
                         node: node.node_key.clone(),
                         reason: ExcludeReason::TenantMismatch,
                         detail: format!("tenant owner_id mismatch (key={req_owner})"),
+                        transient_ban: None,
                     });
                 }
                 continue;
@@ -1657,6 +1873,7 @@ pub fn filter_members_detailed<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::ModelUnsupported,
                     detail: format!("model '{}' not in api_key allowed_models", req.model),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1676,6 +1893,7 @@ pub fn filter_members_detailed<'a>(
                         "model '{}' not in pool '{}' allowed_models",
                         req.model, pool.id
                     ),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1688,6 +1906,7 @@ pub fn filter_members_detailed<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::CapabilityMismatch,
                     detail,
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1701,6 +1920,7 @@ pub fn filter_members_detailed<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::CapabilityMismatch,
                     detail,
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1717,6 +1937,7 @@ pub fn filter_members_detailed<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::ModelUnsupported,
                     detail: format!("node does not support model '{}'", req.model),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1732,13 +1953,8 @@ pub fn filter_members_detailed<'a>(
             .or_else(|| snap.get_node_rt(&node.node_key).cloned())
             .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 
-        let live_reset_7d_at_ms = node_rt
-            .as_deref()
-            .and_then(NodeRuntimeState::live_quota_reset_7d_at_ms);
-        let effective_weight_tier = member
-            .weight_tier_override
-            .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now_ms))
-            .clamp(1, 10);
+        let effective_weight_tier =
+            resolve_live_effective_weight_tier(member, node, node_rt.as_deref(), now_ms);
         let sub_weight = member
             .sub_weight_override
             .unwrap_or(node.sub_weight)
@@ -1785,6 +2001,7 @@ pub fn filter_members_detailed<'a>(
             member_role: member.member_role,
             member_order: member.member_order,
             is_probe_one,
+            is_ban_probe: cls.ban_probe && !is_probe_one,
             node_cfg: node,
             node_rt: node_rt.clone(),
             metrics,
@@ -1806,16 +2023,21 @@ pub fn filter_members_detailed<'a>(
                     node: node.node_key.clone(),
                     reason: cls.exclude_reason.unwrap_or(ExcludeReason::NotSchedulable),
                     detail: cls.exclude_detail.unwrap_or_default(),
+                    transient_ban: cls.transient_ban,
                 });
             }
             if let Some(cd_until) = cls.probe_eligible_until_ms {
-                cooled.push(CooledCandidate {
-                    candidate: build_cand(true),
-                    cooldown_until_ms: cd_until,
-                    probe_in_flight: cls.probe_in_flight,
-                    last_probe_at_ms: cls.last_probe_at_ms,
-                    excluded_idx,
-                });
+                let short_recoverable = suppress_short_probe_window_ms > 0
+                    && cd_until <= now_ms.saturating_add(suppress_short_probe_window_ms);
+                if !short_recoverable {
+                    cooled.push(CooledCandidate {
+                        candidate: build_cand(true),
+                        cooldown_until_ms: cd_until,
+                        probe_in_flight: cls.probe_in_flight,
+                        last_probe_at_ms: cls.last_probe_at_ms,
+                        excluded_idx,
+                    });
+                }
             }
             continue;
         }
@@ -1891,7 +2113,9 @@ pub fn request_matches_static_node(
     if !member.enabled || !node.enabled {
         return false;
     }
-    if req.exclude_nodes.contains(&node.node_key) {
+    if req.exclude_nodes.contains(&node.node_key)
+        || req.transient_tried_nodes.contains(&node.node_key)
+    {
         return false;
     }
     if !req.api_key_scope.allowed_node_keys.is_empty()
@@ -2338,13 +2562,8 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         .get_node_rt(&node.node_key)
         .cloned()
         .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
-    let live_reset_7d_at_ms = rt
-        .as_deref()
-        .and_then(NodeRuntimeState::live_quota_reset_7d_at_ms);
-    let effective_weight_tier = member
-        .weight_tier_override
-        .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now_ms))
-        .clamp(1, 10);
+    let effective_weight_tier =
+        resolve_live_effective_weight_tier(member, node, rt.as_deref(), now_ms);
     let sub_weight = member
         .sub_weight_override
         .unwrap_or(node.sub_weight)
@@ -2389,6 +2608,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         member_role: member.member_role,
         member_order: member.member_order,
         is_probe_one: false,
+        is_ban_probe: cls.ban_probe,
         node_cfg: node,
         node_rt: rt,
         metrics,
@@ -2474,6 +2694,7 @@ mod api_endpoint_protocol_tests {
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         }
     }
 

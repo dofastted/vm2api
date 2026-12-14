@@ -186,6 +186,10 @@ export function KeyLimitsDialog({
         allowed_gemini_envs: initial.allowed_gemini_envs || [],
         ...(isAdmin
           ? {
+              device_id_trust:
+                initial.device_id_trust === 'untrusted'
+                  ? ('untrusted' as const)
+                  : ('trusted' as const),
               pool_binding_mode: bindingMode,
               default_pool_id: defPool,
               allowed_pool_ids: allowedPools,
@@ -624,6 +628,31 @@ export function KeyLimitsDialog({
                 </Field>
               </div>
 
+              <div className='space-y-1'>
+                <label className='flex cursor-pointer items-center gap-2 text-sm'>
+                  <input
+                    type='checkbox'
+                    className='size-3.5'
+                    checked={draft.device_id_trust === 'untrusted'}
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        device_id_trust: e.target.checked
+                          ? 'untrusted'
+                          : 'trusted',
+                      }))
+                    }
+                  />
+                  <span>中转 Key：不信任入站 device_id（device_id_trust）</span>
+                </label>
+                <p className='text-[11px] text-muted-foreground'>
+                  勾选后，这把 Key
+                  后面的请求不按设备身份封禁：拒答不写设备封禁，也不按已有设备封禁拦截；会话封禁、拒答指纹与相似拦截照常。用于
+                  new-api 一类把多个终端用户经同一把 Key 转发进来、共用同一个
+                  device_id 的中转站。默认不勾选。
+                </p>
+              </div>
+
               {channels && channels.length > 0 ? (
                 <div className='space-y-1'>
                   <Label>
@@ -965,6 +994,7 @@ function blankDraft(isAdmin = false): KeyLimitsDraft {
           owner_id: '',
           allowed_endpoints: [],
           allowed_gemini_envs: [],
+          device_id_trust: 'trusted' as const,
           pool_binding_mode: 'legacy_scope' as const,
           default_pool_id: '',
           allowed_pool_ids: [],

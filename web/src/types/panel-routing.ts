@@ -165,6 +165,7 @@ export type SessionBlockCopyScenarioId =
   | 'third_party_client'
   | 'flagged_session'
   | 'api_error_refusal'
+  | 'reasoning_extraction'
   | 'unable_to_respond'
   | 'upstream_400'
   | 'gemini_upstream_unsupported'
@@ -187,6 +188,7 @@ export type SessionBlockCopyScenario = {
 
 export type RiskAuditPolicy = {
   ban_steps: number[]
+  session_block_minutes?: number
   blocked_tools: { name: string; message: string }[]
   block_system_prompt_rewrite: boolean
   upstream_policy_phrases: string[]
@@ -220,7 +222,7 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
-  /** Google/Gemini 上游 429 止损与 10 分钟会话封禁，默认 false（不拦截）。 */
+  /** Google/Gemini 上游 429 止损与临时会话封禁，默认 false（不拦截）。 */
   gemini_429_block_enabled?: boolean
   session_block_copy_presets?: SessionBlockCopyPreset[]
   session_block_copy_scenarios?: SessionBlockCopyScenario[]
@@ -313,6 +315,8 @@ export type JevInterceptConfig = {
   account_types: string[]
   account_plan_types: string[]
   account_ids: string[]
+  /** Single server-authenticated API Key record exempt from hard regex, distill, and JEV. */
+  bypass_api_key_id?: string
   account_scope?: JevScopeInventory
   provider: 'jev' | 'laya' | 'modernbert'
   providers?: {
@@ -840,6 +844,9 @@ export type RoutingFailoverConfig = {
 export type GeminiRoutingConfig = {
   enabled?: boolean
   official_passthrough?: boolean
+  default_google_search?: boolean
+  intercept_side_requests?: boolean
+  side_request_block_list?: string[]
   protocols?: Record<string, boolean>
   pool?: GeminiRoutingPoolConfig
   sticky?: {

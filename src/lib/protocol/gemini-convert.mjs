@@ -1476,16 +1476,96 @@ function formatExecutableCodePart(part) {
   return ''
 }
 
+function isOpenAIChatShapedMessagesBody(body) {
+  if (!isPlainObject(body)) return false
+  if (
+    body.max_completion_tokens != null ||
+    body.reasoning_effort != null ||
+    body.reasoning != null ||
+    body.response_format != null ||
+    body.stream_options != null ||
+    body.functions != null ||
+    body.function_call != null ||
+    body.stop != null ||
+    body.n != null
+  ) {
+    return true
+  }
+  if (
+    Array.isArray(body.tools) &&
+    body.tools.some((t) => isPlainObject(t) && t.type === 'function' && isPlainObject(t.function))
+  ) {
+    return true
+  }
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      if (!isPlainObject(msg)) continue
+      if (
+        msg.role === 'tool' ||
+        msg.role === 'function' ||
+        Array.isArray(msg.tool_calls) ||
+        isPlainObject(msg.function_call) ||
+        typeof msg.tool_call_id === 'string'
+      ) {
+        return true
+      }
+      if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (
+            isPlainObject(part) &&
+            (part.type === 'image_url' ||
+              part.type === 'input_image' ||
+              part.type === 'input_audio' ||
+              part.type === 'file')
+          ) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * When a caller sends an Anthropic Messages or OpenAI Chat `messages` payload to a
+ * native Gemini endpoint (`contents` absent or empty), detect the actual body dialect
+ * so parsing, canonicalization, and upstream dispatch handle it without a spurious 400.
+ */
+export function detectGeminiInboundBodyProtocol(protocol, body) {
+  if (protocol !== 'gemini' || !isPlainObject(body)) return protocol
+  if (Array.isArray(body.contents) && body.contents.length > 0) return 'gemini'
+  if (body.contents != null && !Array.isArray(body.contents)) return 'gemini'
+  if (!Array.isArray(body.messages) || body.messages.length === 0) return 'gemini'
+  return isOpenAIChatShapedMessagesBody(body) ? 'openai-chat' : 'anthropic'
+}
+
 function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = {} }) {
-  const body = geminiCamelCase(rawBody)
-  const rawSelected = routeModel || (typeof body.model === 'string' ? body.model : '')
-  if (body.model != null && routeModel && body.model !== routeModel) {
+  const rawModel = typeof rawBody.model === 'string' ? rawBody.model : ''
+  const rawSelected = routeModel || rawModel
+  if (rawBody.model != null && routeModel && rawBody.model !== routeModel) {
     throw makeProtocolError(400, 'gemini_invalid_model', 'A valid Gemini model is required.')
   }
   const { model, parenEffort } = parseInboundModelSpec(rawSelected, { allowLeadingModelsPrefix: true })
   if (!model) {
     throw makeProtocolError(400, 'gemini_invalid_model', 'A valid Gemini model is required.')
   }
+  const foreignProto = detectGeminiInboundBodyProtocol('gemini', rawBody)
+  if (foreignProto !== 'gemini') {
+    const adaptedBody = { ...rawBody, model: rawSelected }
+    delete adaptedBody.contents
+    const adaptedIr =
+      foreignProto === 'openai-chat'
+        ? parseOpenAIChatInbound(adaptedBody, { headers })
+        : parseAnthropicInbound(adaptedBody, { headers })
+    return {
+      ...adaptedIr,
+      protocol: 'gemini',
+      adaptedFromProtocol: foreignProto,
+      stream: typeof routeStream === 'boolean' ? routeStream : rawBody.stream === true,
+    }
+  }
+  const body = geminiCamelCase(rawBody)
   if (!Array.isArray(body.contents) || body.contents.length === 0) {
     throw makeProtocolError(400, 'gemini_invalid_request', 'Gemini contents must be a non-empty array.')
   }
@@ -4230,8 +4310,6 @@ export function parseInboundToGemini(protocol, body, { routeModel = null, routeS
 export const MAX_ANTIGRAVITY_TURN_TEXT_BYTES = DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES
 export const MAX_ANTIGRAVITY_OOM_TEXT_BYTES = DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES
 
-const BASE64_CHUNK_RE = /^(?:[A-Za-z0-9+/_-]{4})*(?:[A-Za-z0-9+/_-]{2}(?:==)?|[A-Za-z0-9+/_-]{3}=?)?$/
-
 function assertValidAntigravityMedia(media) {
   if (!media || typeof media !== 'object') return
   if (media.url) {
@@ -4254,9 +4332,7 @@ function assertValidAntigravityMedia(media) {
     err.details = { reason: 'unsupported_media_type', media_type: mime || 'application/octet-stream' }
     throw err
   }
-  const cleanData = typeof media.data === 'string' ? media.data.replace(/\s+/g, '') : ''
-  const canonicalData = canonicalizeInlineBase64(cleanData)
-  if (!canonicalData || canonicalData.length < 4 || !BASE64_CHUNK_RE.test(cleanData)) {
+  if (!canonicalizeInlineBase64(media.data)) {
     const err = makeProtocolError(400, 'gemini_invalid_request', 'Invalid base64 image payload.')
     err.details = { reason: 'invalid_media' }
     throw err
@@ -4287,6 +4363,32 @@ export function validateAntigravityTargetAdmission(
   } = {},
 ) {
   const parsed = ir || parseInboundToGemini(protocol, rawBody, { routeModel })
+  const lastAssistantIndex = parsed.messages?.findLastIndex((message) => message?.role === 'assistant') ?? -1
+  if (lastAssistantIndex >= 0) {
+    const calls = (parsed.messages[lastAssistantIndex].parts || []).filter((part) => part?.kind === 'tool_call')
+    const ids = calls.map((call) => call.id)
+    if (ids.length > 1 && ids.every((id) => typeof id === 'string' && id.length > 0)) {
+      const results = parsed.messages
+        .slice(lastAssistantIndex + 1)
+        .flatMap((message) => message?.parts || [])
+        .filter((part) => part?.kind === 'tool_result')
+      const expected = new Set(ids)
+      if (
+        results.length &&
+        (expected.size !== ids.length ||
+          results.length !== ids.length ||
+          results.some((result) => !expected.delete(result.callId)))
+      ) {
+        const err = makeProtocolError(
+          400,
+          'gemini_invalid_request',
+          'A tool batch requires exactly one result for every tool_use id.',
+        )
+        err.details = { reason: 'unmatched_tool_result' }
+        throw err
+      }
+    }
+  }
   const effectivePolicy =
     acpPolicy ||
     resolveEffectiveAgyAcpPolicy({

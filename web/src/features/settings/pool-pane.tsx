@@ -362,7 +362,7 @@ export function PoolPane({
 
   const begin = (kind: PoolDialog) => {
     const accountCap = Math.min(
-      3,
+      16,
       Math.max(
         1,
         numOf(
@@ -449,7 +449,6 @@ export function PoolPane({
         oauth_401_cooldown_ms: failoverDraft.oauth_401_cooldown_ms,
         same_account_retry_max_hop_ms:
           failoverDraft.same_account_retry_max_hop_ms,
-        signature_repair: failoverDraft.signature_repair,
         delivery_mode: failoverDraft.delivery_mode,
         stream_idle_timeout_ms: failoverDraft.stream_idle_timeout_ms,
         eager_tool_streaming: failoverDraft.eager_tool_streaming !== false,
@@ -462,7 +461,7 @@ export function PoolPane({
   const failoverDraft = drafts.failover
   const inferenceDraft = drafts.inference
   const draftAccountCap = Math.min(
-    3,
+    16,
     Math.max(
       1,
       numOf(
@@ -976,14 +975,14 @@ export function PoolPane({
                 <StepperSetting
                   id='failover-accounts'
                   label='单请求账号总数'
-                  desc='包含首号，最多 3 个（Web 权威总上限，统一约束 Claude VM / API / Codex / Gemini 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
+                  desc='包含首号，最多 16 个（Web 权威总上限，统一约束 Claude VM / API / Codex / Gemini 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
                   value={draftAccountCap}
                   min={1}
-                  max={3}
+                  max={16}
                   unit='个'
                   fallback={FAILOVER_DEFAULTS.max_accounts_per_request}
                   onChange={(value) => {
-                    const nextCap = Math.min(3, Math.max(1, value))
+                    const nextCap = Math.min(16, Math.max(1, value))
                     const nextSwitchCap = Math.max(0, nextCap - 1)
                     const currentSwitches = Math.max(
                       0,
@@ -1068,24 +1067,6 @@ export function PoolPane({
                     updateDraft('failover', { delivery_mode: value })
                   }
                 />
-                <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
-                  <div>
-                    <Label htmlFor='failover-signature-repair'>
-                      思考签名自动修复
-                    </Label>
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      当历史消息中的 thinking
-                      签名损坏或跨账号不兼容且可修复时，自动清理异常块并重试一次。
-                    </p>
-                  </div>
-                  <Switch
-                    id='failover-signature-repair'
-                    checked={failoverDraft.signature_repair === true}
-                    onCheckedChange={(value) =>
-                      updateDraft('failover', { signature_repair: value })
-                    }
-                  />
-                </div>
               </>
             ) : null}
           </fieldset>

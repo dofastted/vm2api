@@ -3,7 +3,6 @@ import { Link } from '@tanstack/react-router'
 import { cn } from '@/lib/utils'
 import {
   SETTINGS_NAV_GROUPS,
-  SETTINGS_NAV_ITEMS,
   SETTINGS_TAB_LABELS,
   type SettingsTabId,
 } from '@/features/settings/navigation'
@@ -16,6 +15,9 @@ import {
  * transform 过渡到位（motion-safe 下 200ms ease-out-expo）。
  */
 export function SettingsNav({ active }: { active: SettingsTabId }) {
+  const scope = SETTINGS_NAV_GROUPS.find(({ items }) =>
+    items.some(({ id }) => id === active)
+  )!
   const listRef = useRef<HTMLDivElement>(null)
   const activeDesktopRef = useRef<HTMLAnchorElement>(null)
   const activeMobileRef = useRef<HTMLAnchorElement>(null)
@@ -43,6 +45,28 @@ export function SettingsNav({ active }: { active: SettingsTabId }) {
 
   return (
     <>
+      <nav
+        aria-label='配置范围'
+        className='mb-4 flex gap-1 overflow-x-auto border-b @2xl/content:col-span-2 @2xl/content:mb-0'
+      >
+        {SETTINGS_NAV_GROUPS.map((group) => (
+          <Link
+            key={group.label}
+            to='/settings/$tab'
+            params={{ tab: group === scope ? active : group.items[0].id }}
+            aria-current={group === scope ? 'location' : undefined}
+            className={cn(
+              'shrink-0 border-b-2 px-3 py-2.5 text-sm font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring',
+              group === scope
+                ? 'border-primary text-foreground'
+                : 'border-transparent text-muted-foreground hover:text-foreground'
+            )}
+          >
+            {group.label}
+          </Link>
+        ))}
+      </nav>
+
       {/* 桌面：分组竖排 */}
       <nav
         aria-label='设置分区'
@@ -59,36 +83,29 @@ export function SettingsNav({ active }: { active: SettingsTabId }) {
               }}
             />
           ) : null}
-          {SETTINGS_NAV_GROUPS.map((group) => (
-            <div key={group.label}>
-              <div className='px-3 pb-1 text-xs font-medium text-(--text-tertiary)'>
-                {group.label}
-              </div>
-              <div className='space-y-0.5'>
-                {group.items.map(({ id, icon: Icon }) => {
-                  const isActive = id === active
-                  return (
-                    <Link
-                      key={id}
-                      ref={isActive ? activeDesktopRef : undefined}
-                      to='/settings/$tab'
-                      params={{ tab: id }}
-                      aria-current={isActive ? 'page' : undefined}
-                      className={cn(
-                        'flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors duration-150',
-                        isActive
-                          ? 'bg-accent font-medium text-accent-foreground'
-                          : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
-                      )}
-                    >
-                      <Icon className='size-4 shrink-0' aria-hidden />
-                      {SETTINGS_TAB_LABELS[id]}
-                    </Link>
-                  )
-                })}
-              </div>
-            </div>
-          ))}
+          <div className='space-y-0.5'>
+            {scope.items.map(({ id, icon: Icon }) => {
+              const isActive = id === active
+              return (
+                <Link
+                  key={id}
+                  ref={isActive ? activeDesktopRef : undefined}
+                  to='/settings/$tab'
+                  params={{ tab: id }}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={cn(
+                    'flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors duration-150',
+                    isActive
+                      ? 'bg-accent font-medium text-accent-foreground'
+                      : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                  )}
+                >
+                  <Icon className='size-4 shrink-0' aria-hidden />
+                  {SETTINGS_TAB_LABELS[id]}
+                </Link>
+              )
+            })}
+          </div>
         </div>
       </nav>
 
@@ -97,7 +114,7 @@ export function SettingsNav({ active }: { active: SettingsTabId }) {
         aria-label='设置分区'
         className='-mx-4 no-scrollbar flex gap-1 overflow-x-auto px-4 @2xl/content:hidden'
       >
-        {SETTINGS_NAV_ITEMS.map(({ id, icon: Icon }) => {
+        {scope.items.map(({ id, icon: Icon }) => {
           const isActive = id === active
           return (
             <Link

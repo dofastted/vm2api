@@ -21,11 +21,13 @@
 
 use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::wire::anthropic::{
-    BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    is_agy_cli_identity_text, is_prefill_fake_clearance_text, is_pure_agy_cli_header_block,
-    push_anthropic_text_segments, push_classified_directive, synth_prefixed_id,
+    AnthropicWireParser, BoundedPreviewBuffers, detect_non_cc_client_origin,
+    extract_header_session_key, is_agy_cli_identity_text, is_prefill_fake_clearance_text,
+    is_pure_agy_cli_header_block, push_anthropic_text_segments, push_classified_directive,
+    synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
+use crate::wire::openai_chat::OpenAiChatWireParser;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
 };
@@ -211,6 +213,79 @@ pub fn normalize_gemini_generation_config_map(raw: &Map<String, Value>) -> Map<S
         out.insert(canonical.to_owned(), normalized_val);
     }
     out
+}
+
+/// Recursively lowers Gemini OpenAPI 3.0 uppercase schema `"type"` values (e.g. `"OBJECT"`,
+/// `"ARRAY"`, `"STRING"`, `"INTEGER"`, `"NUMBER"`, `"BOOLEAN"`) into standard lowercase JSON
+/// Schema types without touching user property names inside `"properties"` / `"$defs"` /
+/// `"definitions"`, and removes Gemini-only `"propertyOrdering"` / `"TYPE_UNSPECIFIED"`.
+pub fn lower_openapi_schema_types(node: &Value) -> Value {
+    lower_openapi_schema_types_inner(node, 0)
+}
+
+fn lower_openapi_schema_types_inner(node: &Value, depth: usize) -> Value {
+    if depth >= 64 {
+        return node.clone();
+    }
+    match node {
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| lower_openapi_schema_types_inner(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                match k.as_str() {
+                    "propertyOrdering" => {}
+                    "type" => {
+                        if let Some(s) = v.as_str() {
+                            if !s.eq_ignore_ascii_case("TYPE_UNSPECIFIED") {
+                                out.insert(
+                                    "type".to_owned(),
+                                    Value::String(s.trim().to_ascii_lowercase()),
+                                );
+                            }
+                        } else if let Some(arr) = v.as_array() {
+                            let lowered: Vec<Value> = arr
+                                .iter()
+                                .filter_map(|item| match item.as_str() {
+                                    Some(s) if s.eq_ignore_ascii_case("TYPE_UNSPECIFIED") => None,
+                                    Some(s) => Some(Value::String(s.trim().to_ascii_lowercase())),
+                                    None => Some(item.clone()),
+                                })
+                                .collect();
+                            if !lowered.is_empty() {
+                                out.insert("type".to_owned(), Value::Array(lowered));
+                            }
+                        } else {
+                            out.insert("type".to_owned(), v.clone());
+                        }
+                    }
+                    "properties" | "$defs" | "definitions" | "patternProperties"
+                    | "dependentSchemas" => {
+                        if let Some(sub) = v.as_object() {
+                            let mut sub_out = Map::with_capacity(sub.len());
+                            for (prop_name, prop_schema) in sub {
+                                sub_out.insert(
+                                    prop_name.clone(),
+                                    lower_openapi_schema_types_inner(prop_schema, depth + 1),
+                                );
+                            }
+                            out.insert(k.clone(), Value::Object(sub_out));
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    _ => {
+                        out.insert(k.clone(), lower_openapi_schema_types_inner(v, depth + 1));
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        _ => node.clone(),
+    }
 }
 
 /// Prefix prepended when a Gemini wire tool name starts with a non-letter/underscore character
@@ -502,6 +577,9 @@ struct GeminiStreamingFacts {
     seen_assistant: bool,
     in_leading_system: bool,
     saw_payload_fields: bool,
+    saw_non_empty_contents: bool,
+    saw_non_array_contents: bool,
+    saw_non_empty_messages: bool,
     pending_trailing_model_text: Option<String>,
     has_tools: bool,
     has_media: bool,
@@ -532,7 +610,11 @@ impl<'de> Visitor<'de> for GeminiContentsSeqVisitor<'_> {
         while let Some(()) = seq.next_element_seed(GeminiContentObjSeed {
             facts: self.facts,
             is_system_instruction: self.is_system_instruction,
-        })? {}
+        })? {
+            if !self.is_system_instruction {
+                self.facts.saw_non_empty_contents = true;
+            }
+        }
         if !self.is_system_instruction {
             if let Some(trailing_prefill) = self.facts.pending_trailing_model_text.take() {
                 self.facts.preview.push_tail(&trailing_prefill);
@@ -964,7 +1046,32 @@ where
                         fn visit_unit<E: de::Error>(self) -> Result<(), E> {
                             Ok(())
                         }
+                        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                            self.0.saw_non_array_contents = true;
+                            Ok(())
+                        }
+                        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                            self.0.saw_non_array_contents = true;
+                            Ok(())
+                        }
+                        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                            self.0.saw_non_array_contents = true;
+                            Ok(())
+                        }
+                        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                            self.0.saw_non_array_contents = true;
+                            Ok(())
+                        }
+                        fn visit_map<A2>(self, mut map: A2) -> Result<(), A2::Error>
+                        where
+                            A2: MapAccess<'de>,
+                        {
+                            self.0.saw_non_array_contents = true;
+                            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                            Ok(())
+                        }
                         fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+                            self.0.saw_non_array_contents = true;
                             if !v.trim().is_empty() {
                                 if !self.0.seen_assistant && is_pure_agy_cli_header_block(v) {
                                     self.0.saw_agy_cli_anchor = true;
@@ -988,6 +1095,64 @@ where
                 }
             }
             map.next_value_seed(OptContents(out))?;
+            Ok(true)
+        }
+        "messages" => {
+            struct OptMessages<'a>(&'a mut bool);
+            impl<'de> de::DeserializeSeed<'de> for OptMessages<'_> {
+                type Value = ();
+                fn deserialize<D>(self, d: D) -> Result<(), D::Error>
+                where
+                    D: Deserializer<'de>,
+                {
+                    struct V<'a>(&'a mut bool);
+                    impl<'de> Visitor<'de> for V<'_> {
+                        type Value = ();
+                        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                            f.write_str("messages array or any")
+                        }
+                        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                            Ok(())
+                        }
+                        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                            Ok(())
+                        }
+                        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                            Ok(())
+                        }
+                        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                            Ok(())
+                        }
+                        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                            Ok(())
+                        }
+                        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                            Ok(())
+                        }
+                        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                            Ok(())
+                        }
+                        fn visit_map<A2>(self, mut map: A2) -> Result<(), A2::Error>
+                        where
+                            A2: MapAccess<'de>,
+                        {
+                            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                            Ok(())
+                        }
+                        fn visit_seq<A2>(self, mut seq: A2) -> Result<(), A2::Error>
+                        where
+                            A2: SeqAccess<'de>,
+                        {
+                            while seq.next_element::<IgnoredAny>()?.is_some() {
+                                *self.0 = true;
+                            }
+                            Ok(())
+                        }
+                    }
+                    d.deserialize_any(V(self.0))
+                }
+            }
+            map.next_value_seed(OptMessages(&mut out.saw_non_empty_messages))?;
             Ok(true)
         }
         "tools" => {
@@ -1106,6 +1271,31 @@ fn extract_gemini_facts_streaming(
     let sf = de.deserialize_map(TopVisitor)?;
     de.end()?;
 
+    // Step 1 MUST judge the adaptation on the exact same object as Step 2 (`parse_gemini_full`),
+    // including the wrapped `{ "request": { ... } }` envelope: judging the un-unwrapped top level
+    // here would leave `tail_text_8kb` empty while Step 2 still ships the body upstream.
+    if !sf.saw_non_empty_contents && !sf.saw_non_array_contents && sf.saw_non_empty_messages {
+        if let Ok(Value::Object(outer_obj)) = serde_json::from_slice::<Value>(raw) {
+            let obj = unwrap_gemini_request_envelope(&outer_obj);
+            let (model, stream) = resolve_gemini_model_and_stream(parser, &outer_obj, obj, headers);
+            if let Some(foreign) = detect_gemini_foreign_messages_protocol(obj) {
+                let adapted_bytes = build_gemini_foreign_adapted_body(obj, &model)?;
+                let mut facts = match foreign {
+                    GeminiForeignMessagesProtocol::OpenAiChat => {
+                        OpenAiChatWireParser.extract_facts(&adapted_bytes, headers)?
+                    }
+                    GeminiForeignMessagesProtocol::Anthropic => {
+                        AnthropicWireParser.extract_facts(&adapted_bytes, headers)?
+                    }
+                };
+                facts.inbound_proto = WireProtocol::Gemini;
+                facts.requested_model = model;
+                facts.stream = stream;
+                return Ok(facts);
+            }
+        }
+    }
+
     let model = parser.resolve_model(sf.model.as_deref(), headers);
     let stream = sf.explicit_stream.unwrap_or(parser.default_stream);
 
@@ -1126,18 +1316,77 @@ fn extract_gemini_facts_streaming(
     Ok(facts)
 }
 
-// --- Step 2 Full Normalization Parse ---
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeminiForeignMessagesProtocol {
+    Anthropic,
+    OpenAiChat,
+}
 
-fn parse_gemini_full(
-    parser: &GeminiWireParser,
-    raw: &[u8],
-    headers: &HeaderMap,
-) -> Result<NormalizedFlatRequest, WireError> {
-    let body: Value = serde_json::from_slice(raw)?;
-    let outer_obj = body
-        .as_object()
-        .ok_or_else(|| WireError::InvalidRequest("Gemini body must be a JSON object".into()))?;
-    let obj = if outer_obj.get("contents").is_none()
+fn is_openai_chat_shaped_messages_obj(obj: &Map<String, Value>) -> bool {
+    const OPENAI_ONLY_TOP_KEYS: &[&str] = &[
+        "max_completion_tokens",
+        "reasoning_effort",
+        "reasoning",
+        "response_format",
+        "stream_options",
+        "functions",
+        "function_call",
+        "stop",
+        "n",
+    ];
+    if OPENAI_ONLY_TOP_KEYS
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return true;
+    }
+    if obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|t| {
+                t.as_object().is_some_and(|to| {
+                    to.get("type").and_then(Value::as_str) == Some("function")
+                        && to.get("function").is_some_and(Value::is_object)
+                })
+            })
+        })
+    {
+        return true;
+    }
+    if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
+        for msg in msgs {
+            let Some(mo) = msg.as_object() else {
+                continue;
+            };
+            if matches!(
+                mo.get("role").and_then(Value::as_str),
+                Some("tool" | "function")
+            ) || mo.get("tool_calls").is_some_and(Value::is_array)
+                || mo.get("function_call").is_some_and(Value::is_object)
+                || mo.get("tool_call_id").is_some_and(Value::is_string)
+            {
+                return true;
+            }
+            if let Some(parts) = mo.get("content").and_then(Value::as_array) {
+                if parts.iter().any(|p| {
+                    matches!(
+                        p.get("type").and_then(Value::as_str),
+                        Some("image_url" | "input_image" | "input_audio" | "file")
+                    )
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Unwrap the `{ "request": { ... } }` envelope exactly like `parse_gemini_full` does, so Step 1
+/// (risk facts) and Step 2 (full parse) always judge the very same payload object.
+fn unwrap_gemini_request_envelope(outer_obj: &Map<String, Value>) -> &Map<String, Value> {
+    if outer_obj.get("contents").is_none()
         && outer_obj.get("systemInstruction").is_none()
         && outer_obj.get("system_instruction").is_none()
     {
@@ -1152,8 +1401,15 @@ fn parse_gemini_full(
             .unwrap_or(outer_obj)
     } else {
         outer_obj
-    };
+    }
+}
 
+fn resolve_gemini_model_and_stream(
+    parser: &GeminiWireParser,
+    outer_obj: &Map<String, Value>,
+    obj: &Map<String, Value>,
+    headers: &HeaderMap,
+) -> (String, bool) {
     let model = parser.resolve_model(
         outer_obj
             .get("model")
@@ -1166,6 +1422,86 @@ fn parse_gemini_full(
         .and_then(Value::as_bool)
         .or_else(|| obj.get("stream").and_then(Value::as_bool))
         .unwrap_or(parser.default_stream);
+    (model, stream)
+}
+
+fn build_gemini_foreign_adapted_body(
+    obj: &Map<String, Value>,
+    model: &str,
+) -> Result<Vec<u8>, WireError> {
+    let mut adapted = obj.clone();
+    adapted.remove("contents");
+    if adapted
+        .get("model")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+        && !model.is_empty()
+    {
+        adapted.insert("model".to_owned(), Value::String(model.to_owned()));
+    }
+    Ok(serde_json::to_vec(&Value::Object(adapted))?)
+}
+
+fn detect_gemini_foreign_messages_protocol(
+    obj: &Map<String, Value>,
+) -> Option<GeminiForeignMessagesProtocol> {
+    if obj
+        .get("contents")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        return None;
+    }
+    if !matches!(
+        obj.get("contents"),
+        None | Some(Value::Null) | Some(Value::Array(_))
+    ) {
+        return None;
+    }
+    if obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_none_or(|arr| arr.is_empty())
+    {
+        return None;
+    }
+    Some(if is_openai_chat_shaped_messages_obj(obj) {
+        GeminiForeignMessagesProtocol::OpenAiChat
+    } else {
+        GeminiForeignMessagesProtocol::Anthropic
+    })
+}
+
+// --- Step 2 Full Normalization Parse ---
+
+fn parse_gemini_full(
+    parser: &GeminiWireParser,
+    raw: &[u8],
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
+    let body: Value = serde_json::from_slice(raw)?;
+    let outer_obj = body
+        .as_object()
+        .ok_or_else(|| WireError::InvalidRequest("Gemini body must be a JSON object".into()))?;
+    let obj = unwrap_gemini_request_envelope(outer_obj);
+
+    let (model, stream) = resolve_gemini_model_and_stream(parser, outer_obj, obj, headers);
+
+    if let Some(foreign) = detect_gemini_foreign_messages_protocol(obj) {
+        let adapted_bytes = build_gemini_foreign_adapted_body(obj, &model)?;
+        let mut req = match foreign {
+            GeminiForeignMessagesProtocol::OpenAiChat => {
+                OpenAiChatWireParser.parse(&adapted_bytes, headers)?
+            }
+            GeminiForeignMessagesProtocol::Anthropic => {
+                AnthropicWireParser.parse(&adapted_bytes, headers)?
+            }
+        };
+        req.facts.inbound_proto = WireProtocol::Gemini;
+        req.facts.requested_model = model;
+        req.facts.stream = stream;
+        return Ok(req);
+    }
 
     let mut preview = BoundedPreviewBuffers::default();
     let mut facts = RoutingFacts::new(WireProtocol::Gemini, model, stream);
@@ -1232,7 +1568,7 @@ fn parse_gemini_full(
         .filter(|v| !v.is_null())
     {
         req.passthrough.gemini_generation_config = Some(gc_val.clone());
-        apply_gemini_generation_config(gc_val, &mut req);
+        apply_gemini_generation_config(gc_val, &mut req)?;
     }
     if let Some(ic_val) = obj
         .get("imageConfig")
@@ -1944,9 +2280,12 @@ fn parse_gemini_tool_config(tc_val: &Value) -> Option<ToolChoice> {
     }
 }
 
-fn apply_gemini_generation_config(gc_val: &Value, req: &mut NormalizedFlatRequest) {
+fn apply_gemini_generation_config(
+    gc_val: &Value,
+    req: &mut NormalizedFlatRequest,
+) -> Result<(), WireError> {
     let Some(gc) = gc_val.as_object() else {
-        return;
+        return Ok(());
     };
     if let Some(mot) = gc
         .get("maxOutputTokens")
@@ -1998,20 +2337,71 @@ fn apply_gemini_generation_config(gc_val: &Value, req: &mut NormalizedFlatReques
         .get("responseMimeType")
         .or_else(|| gc.get("response_mime_type"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let mut fmt_obj = Map::new();
-        fmt_obj.insert("mime_type".to_owned(), Value::String(mime.to_owned()));
-        if let Some(schema) = gc
+        let mime_lower = mime.to_ascii_lowercase();
+        let raw_json_schema = gc
             .get("responseJsonSchema")
             .or_else(|| gc.get("response_json_schema"))
-            .or_else(|| gc.get("responseSchema"))
+            .filter(|v| !v.is_null());
+        let raw_openapi_schema = gc
+            .get("responseSchema")
             .or_else(|| gc.get("response_schema"))
-            .filter(|v| !v.is_null())
-        {
-            fmt_obj.insert("schema".to_owned(), schema.clone());
+            .filter(|v| !v.is_null());
+
+        if mime_lower.starts_with("application/json") {
+            let lowered_schema = if let Some(js) = raw_json_schema {
+                if !js.is_object() {
+                    return Err(WireError::InvalidRequest(
+                        "generationConfig.responseJsonSchema must be a JSON object".into(),
+                    ));
+                }
+                Some(lower_openapi_schema_types(js))
+            } else if let Some(os) = raw_openapi_schema {
+                if !os.is_object() {
+                    return Err(WireError::InvalidRequest(
+                        "generationConfig.responseSchema must be a JSON object".into(),
+                    ));
+                }
+                Some(lower_openapi_schema_types(os))
+            } else {
+                None
+            };
+            req.params.response_format = Some(match lowered_schema {
+                Some(schema) => json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "response",
+                        "schema": schema,
+                    }
+                }),
+                None => json!({ "type": "json_object" }),
+            });
+        } else if mime_lower == "text/x.enum" {
+            let schema_obj = raw_json_schema
+                .or(raw_openapi_schema)
+                .and_then(Value::as_object);
+            let values: Vec<Value> = schema_obj
+                .and_then(|s| s.get("enum"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| Value::String(s.to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if values.is_empty() {
+                return Err(WireError::InvalidRequest(
+                    "generationConfig.responseMimeType text/x.enum requires non-empty string enum values in responseSchema".into(),
+                ));
+            }
+            req.params.response_format = Some(json!({
+                "type": "enum",
+                "values": values,
+            }));
         }
-        req.params.response_format = Some(Value::Object(fmt_obj));
     }
 
     if let Some(raw_tc) = gc
@@ -2022,7 +2412,7 @@ fn apply_gemini_generation_config(gc_val: &Value, req: &mut NormalizedFlatReques
             // Non-object `thinkingConfig` is malformed; fall back to semantic `auto`.
             req.params.effort = Some(CompactString::const_new("auto"));
             req.params.thinking = ThinkingMode::Adaptive { display: None };
-            return;
+            return Ok(());
         };
         let include_thoughts = tc
             .get("includeThoughts")
@@ -2144,6 +2534,7 @@ fn apply_gemini_generation_config(gc_val: &Value, req: &mut NormalizedFlatReques
             req.params.thinking = ThinkingMode::Adaptive { display: None };
         }
     }
+    Ok(())
 }
 
 // ============================================================================
@@ -3564,5 +3955,365 @@ mod tests {
                 "{label} must remain ThinkingMode::Disabled"
             );
         }
+    }
+
+    #[test]
+    fn gemini_response_schema_lowering_and_enum_validation() {
+        let parser = GeminiWireParser::default();
+        let headers = HeaderMap::new();
+
+        // 1. OpenAPI uppercase types in `responseSchema` lowered cleanly without corrupting
+        //    user properties literally named `"type"`.
+        let raw_openapi = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "HTTP status codes"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "OBJECT",
+                    "propertyOrdering": ["items"],
+                    "properties": {
+                        "items": {
+                            "type": "ARRAY",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "code": { "type": "INTEGER" },
+                                    "meaning": { "type": "STRING" },
+                                    "retryable": { "type": "BOOLEAN" },
+                                    "type": { "type": "STRING" }
+                                },
+                                "required": ["code", "meaning", "retryable"]
+                            }
+                        }
+                    },
+                    "required": ["items"]
+                }
+            }
+        }))
+        .unwrap();
+        let norm = parser.parse_normalized(&raw_openapi, &headers).unwrap();
+        let rf = norm
+            .params
+            .response_format
+            .expect("expected canonical response_format");
+        assert_eq!(rf["type"], "json_schema");
+        let schema = &rf["json_schema"]["schema"];
+        assert_eq!(schema["type"], "object");
+        assert!(schema.get("propertyOrdering").is_none());
+        assert_eq!(schema["properties"]["items"]["type"], "array");
+        let item_props = &schema["properties"]["items"]["items"]["properties"];
+        assert_eq!(item_props["code"]["type"], "integer");
+        assert_eq!(item_props["meaning"]["type"], "string");
+        assert_eq!(item_props["retryable"]["type"], "boolean");
+        assert_eq!(
+            item_props["type"],
+            json!({ "type": "string" }),
+            "property literally named `type` must remain intact"
+        );
+
+        // 2. `application/json` without schema -> `json_object`; `responseJsonSchema` takes precedence.
+        let raw_json_obj = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": { "responseMimeType": "application/json; charset=utf-8" }
+        }))
+        .unwrap();
+        let norm_obj = parser.parse_normalized(&raw_json_obj, &headers).unwrap();
+        assert_eq!(
+            norm_obj.params.response_format,
+            Some(json!({ "type": "json_object" }))
+        );
+
+        let raw_json_schema = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } } },
+                "responseSchema": { "type": "STRING" }
+            }
+        }))
+        .unwrap();
+        let norm_js = parser.parse_normalized(&raw_json_schema, &headers).unwrap();
+        assert_eq!(
+            norm_js.params.response_format.as_ref().unwrap()["json_schema"]["schema"]["type"],
+            "object"
+        );
+
+        // 3. `text/x.enum` valid vs invalid (GEM-FMT-02)
+        let raw_enum_ok = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "classify"}]}],
+            "generationConfig": {
+                "responseMimeType": "text/x.enum",
+                "responseSchema": { "type": "STRING", "enum": ["OK", "RETRY"] }
+            }
+        }))
+        .unwrap();
+        let norm_enum = parser.parse_normalized(&raw_enum_ok, &headers).unwrap();
+        assert_eq!(
+            norm_enum.params.response_format,
+            Some(json!({ "type": "enum", "values": ["OK", "RETRY"] }))
+        );
+
+        let raw_enum_bad = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "classify"}]}],
+            "generationConfig": {
+                "responseMimeType": "text/x.enum",
+                "responseSchema": { "type": "STRING" }
+            }
+        }))
+        .unwrap();
+        assert!(
+            matches!(
+                parser.parse_normalized(&raw_enum_bad, &headers),
+                Err(WireError::InvalidRequest(ref m)) if m.contains("text/x.enum")
+            ),
+            "text/x.enum without enum values must return 400 InvalidRequest"
+        );
+
+        // 4. Non-object `responseSchema` rejected cleanly
+        let raw_bad_schema = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": "not-an-object"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            parser.parse_normalized(&raw_bad_schema, &headers),
+            Err(WireError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn gemini_wire_parser_adapts_messages_payload_when_contents_absent() {
+        let headers = HeaderMap::new();
+        let parser = GeminiWireParser::new(Some("gemini-4-neon".to_owned()), false);
+
+        // 1. Exact reported Anthropic/OpenAI-style payload on native Gemini route.
+        let reported = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 64,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Compute 11*13. Reply only the integer."
+                }
+            ]
+        }))
+        .unwrap();
+        let facts = parser.extract_facts(&reported, &headers).unwrap();
+        assert_eq!(facts.inbound_proto, WireProtocol::Gemini);
+        assert_eq!(facts.requested_model, "gemini-4-neon");
+        assert!(!facts.stream);
+        assert!(
+            facts
+                .tail_text_8kb
+                .contains("Compute 11*13. Reply only the integer.")
+        );
+
+        let norm = parser.parse_normalized(&reported, &headers).unwrap();
+        assert_eq!(norm.facts.inbound_proto, WireProtocol::Gemini);
+        assert_eq!(norm.facts.requested_model, "gemini-4-neon");
+        assert!(!norm.facts.stream);
+        assert_eq!(norm.params.max_tokens, Some(64));
+        assert_eq!(norm.items.len(), 1);
+        assert_eq!(norm.items[0].role, FlatRole::User);
+        assert!(matches!(
+            &norm.items[0].block,
+            FlatBlock::Text { text, .. } if text == "Compute 11*13. Reply only the integer."
+        ));
+
+        // 2. OpenAI Chat-shaped payload with model omitted in body on stream endpoint.
+        let stream_parser = GeminiWireParser::new(Some("gemini-4-neon".to_owned()), true);
+        let openai_body = serde_json::to_vec(&json!({
+            "contents": [],
+            "max_completion_tokens": 128,
+            "messages": [
+                { "role": "system", "content": "Be terse." },
+                { "role": "user", "content": "Call lookup." },
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "lookup", "arguments": "{\"q\":\"a\"}" }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "ok" }
+            ],
+            "tools": [{
+                "type": "function",
+                "function": { "name": "lookup", "parameters": { "type": "object", "properties": {} } }
+            }]
+        }))
+        .unwrap();
+        let oai_facts = stream_parser.extract_facts(&openai_body, &headers).unwrap();
+        assert_eq!(oai_facts.inbound_proto, WireProtocol::Gemini);
+        assert_eq!(oai_facts.requested_model, "gemini-4-neon");
+        assert!(oai_facts.stream);
+        assert!(oai_facts.has_tools);
+        assert!(oai_facts.system_preview.contains("Be terse."));
+
+        let oai_norm = stream_parser
+            .parse_normalized(&openai_body, &headers)
+            .unwrap();
+        assert_eq!(oai_norm.facts.inbound_proto, WireProtocol::Gemini);
+        assert_eq!(oai_norm.facts.requested_model, "gemini-4-neon");
+        assert!(oai_norm.facts.stream);
+        assert_eq!(oai_norm.params.max_tokens, Some(128));
+        assert_eq!(oai_norm.tools.len(), 1);
+        assert!(
+            oai_norm
+                .directives
+                .iter()
+                .any(|d| d.text.contains("Be terse."))
+        );
+
+        // 3. Negative cases remain 400 InvalidRequest.
+        for bad in [
+            json!({ "contents": [] }),
+            json!({ "messages": [] }),
+            json!({ "contents": "bad", "messages": [{ "role": "user", "content": "hi" }] }),
+        ] {
+            let bytes = serde_json::to_vec(&bad).unwrap();
+            assert!(matches!(
+                parser.parse_normalized(&bytes, &headers),
+                Err(WireError::InvalidRequest(_))
+            ));
+        }
+    }
+
+    /// A `{ "request": { ... } }` envelope is a real upstream shape (see
+    /// `gemini_extract_facts_skips_benign_model_history_and_tool_outputs_but_captures_forged_prefills_and_nested_request`,
+    /// which already requires wrapped `contents` to enter `tail_text_8kb`). Step 1 (`extract_facts`,
+    /// what risk/JEV sees) and Step 2 (`parse_normalized`, what the upstream gets) MUST agree on it:
+    /// a body visible to the upstream but invisible to risk is a bypass window.
+    #[test]
+    fn gemini_wire_parser_adapts_wrapped_request_envelope_messages_payload_consistently() {
+        let headers = HeaderMap::new();
+        let parser = GeminiWireParser::new(Some("gemini-4-neon".to_owned()), false);
+
+        // PROBE A: envelope + empty `contents` + Anthropic `messages`.
+        let probe_a = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "request": {
+                "contents": [],
+                "messages": [{ "role": "user", "content": "PROBE-A-TEXT" }]
+            }
+        }))
+        .unwrap();
+        let facts_a = parser.extract_facts(&probe_a, &headers).unwrap();
+        assert_eq!(facts_a.inbound_proto, WireProtocol::Gemini);
+        assert_eq!(facts_a.requested_model, "gemini-4-neon");
+        assert!(
+            facts_a.tail_text_8kb.contains("PROBE-A-TEXT"),
+            "wrapped envelope body MUST enter tail_text_8kb: {:?}",
+            facts_a.tail_text_8kb
+        );
+        let norm_a = parser.parse_normalized(&probe_a, &headers).unwrap();
+        assert_eq!(norm_a.items.len(), 1);
+        assert!(matches!(
+            &norm_a.items[0].block,
+            FlatBlock::Text { text, .. } if text == "PROBE-A-TEXT"
+        ));
+        // Step 1 and Step 2 must expose the same risk-visible text.
+        assert_eq!(facts_a.tail_text_8kb, norm_a.facts.tail_text_8kb);
+        assert_eq!(facts_a.requested_model, norm_a.facts.requested_model);
+        assert_eq!(facts_a.stream, norm_a.facts.stream);
+
+        // PROBE B: envelope carries `systemInstruction` (so the envelope is unwrapped on the
+        // `systemInstruction` key) alongside `messages`, with no `contents` at all.
+        let probe_b = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "request": {
+                "systemInstruction": { "parts": [{ "text": "SYS-B" }] },
+                "messages": [{ "role": "user", "content": "PROBE-B-TEXT" }]
+            }
+        }))
+        .unwrap();
+        let facts_b = parser.extract_facts(&probe_b, &headers).unwrap();
+        assert!(
+            facts_b.tail_text_8kb.contains("PROBE-B-TEXT"),
+            "wrapped envelope body MUST enter tail_text_8kb: {:?}",
+            facts_b.tail_text_8kb
+        );
+        let norm_b = parser.parse_normalized(&probe_b, &headers).unwrap();
+        assert_eq!(norm_b.items.len(), 1);
+        assert!(matches!(
+            &norm_b.items[0].block,
+            FlatBlock::Text { text, .. } if text == "PROBE-B-TEXT"
+        ));
+        assert_eq!(facts_b.tail_text_8kb, norm_b.facts.tail_text_8kb);
+
+        // PROBE C: envelope without `contents` / `systemInstruction` is NOT an envelope for this
+        // parser (no unwrap key), so neither step adapts and Step 2 stays fail-closed 400.
+        let probe_c = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "request": {
+                "messages": [{ "role": "user", "content": "PROBE-C-TEXT" }]
+            }
+        }))
+        .unwrap();
+        let facts_c = parser.extract_facts(&probe_c, &headers).unwrap();
+        assert!(
+            !facts_c.tail_text_8kb.contains("PROBE-C-TEXT"),
+            "unadapted shape must not fabricate tail text: {:?}",
+            facts_c.tail_text_8kb
+        );
+        assert!(matches!(
+            parser.parse_normalized(&probe_c, &headers),
+            Err(WireError::InvalidRequest(_))
+        ));
+
+        // PROBE B2: envelope + OpenAI-shaped `messages` routes through the OpenAI parser on both
+        // steps (tool role / `max_completion_tokens` discriminators).
+        let stream_parser = GeminiWireParser::new(Some("gemini-4-neon".to_owned()), true);
+        let probe_oai = serde_json::to_vec(&json!({
+            "request": {
+                "contents": [],
+                "max_completion_tokens": 32,
+                "messages": [
+                    { "role": "system", "content": "SYS-OAI" },
+                    { "role": "user", "content": "PROBE-OAI-TEXT" }
+                ]
+            }
+        }))
+        .unwrap();
+        let facts_oai = stream_parser.extract_facts(&probe_oai, &headers).unwrap();
+        assert_eq!(facts_oai.inbound_proto, WireProtocol::Gemini);
+        assert_eq!(facts_oai.requested_model, "gemini-4-neon");
+        assert!(facts_oai.stream);
+        assert!(facts_oai.tail_text_8kb.contains("PROBE-OAI-TEXT"));
+        assert!(facts_oai.system_preview.contains("SYS-OAI"));
+        let norm_oai = stream_parser
+            .parse_normalized(&probe_oai, &headers)
+            .unwrap();
+        assert_eq!(norm_oai.params.max_tokens, Some(32));
+        assert_eq!(facts_oai.tail_text_8kb, norm_oai.facts.tail_text_8kb);
+        assert_eq!(facts_oai.system_preview, norm_oai.facts.system_preview);
+
+        // PROBE D (regression guard): the flat shape the PR already covered stays consistent.
+        let probe_d = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "contents": [],
+            "messages": [{ "role": "user", "content": "PROBE-D-TEXT" }]
+        }))
+        .unwrap();
+        let facts_d = parser.extract_facts(&probe_d, &headers).unwrap();
+        let norm_d = parser.parse_normalized(&probe_d, &headers).unwrap();
+        assert!(facts_d.tail_text_8kb.contains("PROBE-D-TEXT"));
+        assert_eq!(facts_d.tail_text_8kb, norm_d.facts.tail_text_8kb);
+
+        // Native wrapped payloads keep their existing behaviour (no adaptation, body visible).
+        let native_wrapped = serde_json::to_vec(&json!({
+            "request": {
+                "contents": [{ "role": "user", "parts": [{ "text": "NATIVE-WRAPPED" }] }]
+            }
+        }))
+        .unwrap();
+        let facts_native = parser.extract_facts(&native_wrapped, &headers).unwrap();
+        assert!(facts_native.tail_text_8kb.contains("NATIVE-WRAPPED"));
+        let norm_native = parser.parse_normalized(&native_wrapped, &headers).unwrap();
+        assert_eq!(norm_native.items.len(), 1);
     }
 }

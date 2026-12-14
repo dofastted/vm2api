@@ -72,6 +72,8 @@ pub struct StreamOutcome {
     pub terminal_verified: bool,
     pub usage: TokenUsage,
     pub stop_reason: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_details_category: Option<CompactString>,
     pub error_class: Option<ErrorClass>,
     /// Captured non-empty `usage.iterations` array (e.g. advisor iterations) for billing on raw SSE passthrough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +96,8 @@ pub struct StreamOutcome {
     /// Captured downstream-emitted SSE response bytes when `SseProcessorConfig::max_response_capture_bytes > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_response: Option<CapturedSseResponse>,
+    #[serde(skip)]
+    pub pre_commit_error: Option<PreCommitSseError>,
     /// Captured `message.id` (`msg_...`) from `message_start` for `--resume` `diagnostics.previous_message_id` chaining.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
@@ -114,6 +118,18 @@ pub struct SseProcessorConfig {
     pub timed_out: bool,
     /// When > 0 (debug mode only), captures up to this many bytes of client-facing SSE output.
     pub max_response_capture_bytes: usize,
+    /// When true in `SseMode::Realtime`, stages pre-commit non-substantive frames (`ping`,
+    /// `message_start`) until the first substantive content/terminal frame arrives, and captures
+    /// pre-commit `event: error` frames instead of emitting them to the downstream channel.
+    pub defer_pre_commit_frames: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreCommitSseError {
+    pub error_class: ErrorClass,
+    pub error_type: CompactString,
+    pub message: String,
+    pub status: u16,
 }
 
 /// Incremental UTF-8-safe SSE frame decoder operating directly on raw `&[u8]` chunks.
@@ -246,6 +262,47 @@ fn is_business_commit_event_name(name: &str) -> bool {
     )
 }
 
+fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
+    let error_class = error_class_from_sse_error(event);
+    let err = event.get("error").unwrap_or(event);
+    let error_type = err
+        .get("type")
+        .or_else(|| err.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("api_error");
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Upstream stream failed before first byte")
+        .to_owned();
+    let status = match error_type.to_ascii_lowercase().as_str() {
+        "rate_limit_error" => 429,
+        "overloaded_error" => 529,
+        "authentication_error" => 401,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "invalid_request_error" | "request_too_large" => 400,
+        _ => match error_class {
+            ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted => 429,
+            ErrorClass::Overloaded529 => 529,
+            ErrorClass::AuthError | ErrorClass::PermanentBan => 401,
+            ErrorClass::Timeout => 504,
+            ErrorClass::ContextTooLong | ErrorClass::Client4xx | ErrorClass::Refusal => 400,
+            _ => 502,
+        },
+    };
+    PreCommitSseError {
+        error_class,
+        error_type: CompactString::from(error_type),
+        message,
+        status,
+    }
+}
+
 fn error_class_from_sse_error(event: &Value) -> ErrorClass {
     let err = event.get("error").unwrap_or(event);
     let ty = err
@@ -277,6 +334,11 @@ fn serialize_sse_frame(event_type: &str, payload: &Value) -> Bytes {
     Bytes::from(format!("event: {event_type}\ndata: {json}\n\n"))
 }
 
+struct StagedPreCommitFrame {
+    bytes: Bytes,
+    evictable: bool,
+}
+
 /// Single-pass streaming SSE state machine with bounded channel backpressure.
 pub struct SseStreamProcessor {
     mode: SseMode,
@@ -290,6 +352,9 @@ pub struct SseStreamProcessor {
     keepalive: KeepaliveState,
     pending_verified: Vec<Bytes>,
     pending_verified_bytes: usize,
+    pre_commit_staging: Vec<StagedPreCommitFrame>,
+    pre_commit_staging_bytes: usize,
+    pre_commit_error: Option<PreCommitSseError>,
     upstream_headers: BTreeMap<String, String>,
     outbound_headers: Option<Value>,
     tool_indices: HashSet<usize>,
@@ -331,6 +396,9 @@ impl SseStreamProcessor {
             keepalive: KeepaliveState::default(),
             pending_verified: Vec::new(),
             pending_verified_bytes: 0,
+            pre_commit_staging: Vec::new(),
+            pre_commit_staging_bytes: 0,
+            pre_commit_error: None,
             upstream_headers: BTreeMap::new(),
             outbound_headers: None,
             tool_indices: HashSet::new(),
@@ -416,6 +484,14 @@ impl SseStreamProcessor {
         &self.keepalive
     }
 
+    pub fn is_committed(&self) -> bool {
+        self.outcome.committed
+    }
+
+    pub fn take_pre_commit_error(&mut self) -> Option<PreCommitSseError> {
+        self.pre_commit_error.take()
+    }
+
     pub fn recovered_thinking_only(&self) -> bool {
         self.recovered_thinking_only
     }
@@ -471,7 +547,7 @@ impl SseStreamProcessor {
         if !self.saw_message_stop && !self.saw_error && !self.persona_maskers.is_empty() {
             let tail_frames = self.flush_all_persona_maskers();
             for f in tail_frames {
-                self.emit_public_frame(f, false).await?;
+                self.emit_public_frame(f, false, false).await?;
             }
         }
 
@@ -491,6 +567,16 @@ impl SseStreamProcessor {
                     self.send_downstream(frame).await?;
                 }
                 self.outcome.committed = true;
+            } else if self.mode == SseMode::Realtime
+                && self.config.defer_pre_commit_frames
+                && !self.outcome.committed
+                && !self.pre_commit_staging.is_empty()
+            {
+                let staged = std::mem::take(&mut self.pre_commit_staging);
+                self.pre_commit_staging_bytes = 0;
+                let frames: Vec<Bytes> = staged.into_iter().map(|f| f.bytes).collect();
+                self.flush_coalesced_frames(frames, None).await?;
+                self.outcome.committed = true;
             }
             if let Some(recovery_bytes) = build_recovered_thinking_only_sse_frames(
                 &facts,
@@ -504,6 +590,7 @@ impl SseStreamProcessor {
                 self.outcome.usage = self.handoff.authoritative_usage();
                 self.outcome.outbound_headers = self.outbound_headers.take();
                 self.outcome.captured_response = self.take_captured_response();
+                self.outcome.pre_commit_error = self.pre_commit_error.take();
                 self.recovered_thinking_only = true;
                 return Ok(self.outcome);
             }
@@ -580,6 +667,19 @@ impl SseStreamProcessor {
                 self.pending_verified.clear();
                 self.pending_verified_bytes = 0;
             }
+        } else if self.config.defer_pre_commit_frames
+            && !self.outcome.committed
+            && !self.saw_error
+            && self.saw_message_stop
+        {
+            let staged = std::mem::take(&mut self.pre_commit_staging);
+            self.pre_commit_staging_bytes = 0;
+            let frames: Vec<Bytes> = staged.into_iter().map(|f| f.bytes).collect();
+            self.flush_coalesced_frames(frames, None).await?;
+            self.outcome.committed = true;
+        } else if self.config.defer_pre_commit_frames && !self.outcome.committed {
+            self.pre_commit_staging.clear();
+            self.pre_commit_staging_bytes = 0;
         } else if self.outcome.committed && !self.saw_message_stop && !self.saw_error {
             // Realtime stream-truncation recovery:
             // - Non-native-handoff, non-timeout, closable block (None | text | tool_use) -> max_tokens
@@ -628,6 +728,7 @@ impl SseStreamProcessor {
         }
         self.outcome.outbound_headers = self.outbound_headers.take();
         self.outcome.captured_response = self.take_captured_response();
+        self.outcome.pre_commit_error = self.pre_commit_error.take();
 
         Ok(self.outcome)
     }
@@ -675,7 +776,7 @@ impl SseStreamProcessor {
         // --- ZERO-JSON-PARSE RAW FAST PATH for `content_block_delta` & `ping` ---
         if !self.has_delta_transforms() {
             if meta.event_name == Some("ping") {
-                return self.emit_public_frame(raw_frame, false).await;
+                return self.emit_public_frame(raw_frame, false, true).await;
             }
             let needs_sig_track = self.config.origin_account_id.is_some()
                 && frame_str.contains("\"signature_delta\"");
@@ -683,7 +784,7 @@ impl SseStreamProcessor {
                 && !needs_sig_track
                 && (!self.config.native_handoff || self.tool_indices.is_empty())
             {
-                return self.emit_public_frame(raw_frame, true).await;
+                return self.emit_public_frame(raw_frame, true, false).await;
             }
         }
 
@@ -757,6 +858,15 @@ impl SseStreamProcessor {
                         msg.get("stop_sequence").and_then(Value::as_str),
                         msg.get("usage"),
                     );
+                    if let Some(cat) = msg
+                        .get("stop_details")
+                        .and_then(|sd| sd.get("category"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.outcome.stop_details_category = Some(CompactString::from(cat));
+                    }
                     if let Some(u) = msg.get("usage") {
                         self.merge_observed_token_usage(u);
                     }
@@ -883,6 +993,16 @@ impl SseStreamProcessor {
                 if let Some(sr) = stop_reason {
                     self.outcome.stop_reason = Some(CompactString::from(sr));
                 }
+                if let Some(cat) = event
+                    .get("delta")
+                    .and_then(|d| d.get("stop_details"))
+                    .and_then(|sd| sd.get("category"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.outcome.stop_details_category = Some(CompactString::from(cat));
+                }
                 if let Some(u) = event.get("usage") {
                     self.merge_observed_token_usage(u);
                 }
@@ -901,6 +1021,16 @@ impl SseStreamProcessor {
                 self.saw_error = true;
                 self.handoff.observe_error(&event);
                 self.outcome.error_class = Some(error_class_from_sse_error(&event));
+                if self.mode == SseMode::Realtime
+                    && self.config.defer_pre_commit_frames
+                    && !self.outcome.committed
+                {
+                    let pre_err = pre_commit_sse_error_from_event(&event);
+                    self.pre_commit_error = Some(pre_err);
+                    self.pre_commit_staging.clear();
+                    self.pre_commit_staging_bytes = 0;
+                    return Ok(());
+                }
             }
             _ => {}
         }
@@ -957,7 +1087,7 @@ impl SseStreamProcessor {
 
         // 5. Emit any flushed persona tail frames before the current frame.
         for extra in extra_prefix_frames {
-            self.emit_public_frame(extra, true).await?;
+            self.emit_public_frame(extra, true, false).await?;
         }
         if suppress_frame {
             return Ok(());
@@ -965,12 +1095,14 @@ impl SseStreamProcessor {
 
         // 6. Emit the frame (re-serialize ONCE only if modified; otherwise forward raw bytes!).
         let commit_eligible = is_business_commit_event_name(&event_type);
+        let evictable = !commit_eligible && event_type == "ping";
         let out_bytes = if modified {
             serialize_sse_frame(&event_type, &event)
         } else {
             raw_frame
         };
-        self.emit_public_frame(out_bytes, commit_eligible).await
+        self.emit_public_frame(out_bytes, commit_eligible, evictable)
+            .await
     }
 
     fn merge_observed_token_usage(&mut self, u: &Value) {
@@ -1168,13 +1300,93 @@ impl SseStreamProcessor {
         out
     }
 
+    /// Coalesce buffered pre-commit / verified frames into a single bounded channel
+    /// send so large frame counts never deadlock an un-polled downstream `mpsc::Receiver`.
+    async fn flush_coalesced_frames(
+        &mut self,
+        frames: Vec<Bytes>,
+        trailing: Option<Bytes>,
+    ) -> Result<(), ProtoError> {
+        let total_len: usize = frames
+            .iter()
+            .map(Bytes::len)
+            .sum::<usize>()
+            .saturating_add(trailing.as_ref().map_or(0, Bytes::len));
+        if total_len == 0 {
+            return Ok(());
+        }
+        let mut combined = BytesMut::with_capacity(total_len);
+        for prev in frames {
+            combined.extend_from_slice(&prev);
+        }
+        if let Some(tail) = trailing {
+            combined.extend_from_slice(&tail);
+        }
+        self.send_downstream(combined.freeze()).await
+    }
+
     async fn emit_public_frame(
         &mut self,
         frame: Bytes,
         commit_eligible: bool,
+        evictable: bool,
     ) -> Result<(), ProtoError> {
         match self.mode {
             SseMode::Realtime => {
+                if self.config.defer_pre_commit_frames && !self.outcome.committed {
+                    if !commit_eligible {
+                        const MAX_PRE_COMMIT_STAGING_PINGS: usize = 4;
+                        let max_buf = self.config.max_buffer_bytes.unwrap_or(MAX_BUFFER_BYTES);
+                        if evictable {
+                            while self
+                                .pre_commit_staging
+                                .iter()
+                                .filter(|f| f.evictable)
+                                .count()
+                                >= MAX_PRE_COMMIT_STAGING_PINGS
+                            {
+                                let Some(idx) =
+                                    self.pre_commit_staging.iter().position(|f| f.evictable)
+                                else {
+                                    break;
+                                };
+                                let dropped = self.pre_commit_staging.remove(idx);
+                                self.pre_commit_staging_bytes = self
+                                    .pre_commit_staging_bytes
+                                    .saturating_sub(dropped.bytes.len());
+                            }
+                        }
+                        while self.pre_commit_staging_bytes.saturating_add(frame.len()) > max_buf {
+                            let Some(idx) =
+                                self.pre_commit_staging.iter().position(|f| f.evictable)
+                            else {
+                                break;
+                            };
+                            let dropped = self.pre_commit_staging.remove(idx);
+                            self.pre_commit_staging_bytes = self
+                                .pre_commit_staging_bytes
+                                .saturating_sub(dropped.bytes.len());
+                        }
+                        if self.pre_commit_staging_bytes.saturating_add(frame.len()) > max_buf {
+                            if evictable {
+                                return Ok(());
+                            }
+                            return Err(ProtoError::BufferLimitExceeded(max_buf));
+                        }
+                        self.pre_commit_staging_bytes += frame.len();
+                        self.pre_commit_staging.push(StagedPreCommitFrame {
+                            bytes: frame,
+                            evictable,
+                        });
+                        return Ok(());
+                    }
+                    let staged = std::mem::take(&mut self.pre_commit_staging);
+                    self.pre_commit_staging_bytes = 0;
+                    let frames: Vec<Bytes> = staged.into_iter().map(|prev| prev.bytes).collect();
+                    self.flush_coalesced_frames(frames, Some(frame)).await?;
+                    self.outcome.committed = true;
+                    return Ok(());
+                }
                 if commit_eligible {
                     self.outcome.committed = true;
                 }
@@ -1358,5 +1570,189 @@ mod tests {
         assert_eq!(outcome.cache_creation_5m_tokens, Some(100));
         assert_eq!(outcome.cache_creation_1h_tokens, Some(400));
         assert_eq!(outcome.service_tier.as_deref(), Some("standard"));
+    }
+
+    #[tokio::test]
+    async fn defer_pre_commit_frames_preserves_non_evictable_frames_and_message_start_across_pings()
+    {
+        let raw_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ping_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n";
+        let raw_ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+        let raw_cb_start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+        let raw_cb_delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n";
+        let raw_stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+        // 1. Non-evictable staged frames must never be evicted by >= 4 subsequent pre-commit pings.
+        for ping_count in [6usize, 100usize] {
+            let (tx, mut rx) = mpsc::channel(32);
+            let mut proc = SseStreamProcessor::with_config(
+                SseMode::Realtime,
+                SseTransformPlan::RawFastPath,
+                SseProcessorConfig {
+                    defer_pre_commit_frames: true,
+                    ..SseProcessorConfig::default()
+                },
+                tx,
+            );
+
+            let essential_pre_commit =
+                Bytes::from_static(b"event: custom_init\ndata: {\"ok\":true}\n\n");
+            proc.emit_public_frame(essential_pre_commit.clone(), false, false)
+                .await
+                .unwrap();
+            for _ in 0..ping_count {
+                proc.push_chunk(raw_ping.as_bytes()).await.unwrap();
+            }
+            assert!(
+                !proc.is_committed(),
+                "non-commit staged frames and pings alone must not commit downstream"
+            );
+
+            proc.push_chunk(raw_start.as_bytes()).await.unwrap();
+            assert!(
+                proc.is_committed(),
+                "message_start must flush staged frames"
+            );
+            proc.push_chunk(raw_cb_start.as_bytes()).await.unwrap();
+            proc.push_chunk(raw_cb_delta.as_bytes()).await.unwrap();
+            proc.push_chunk(raw_stop.as_bytes()).await.unwrap();
+            let outcome = proc.finish().await.unwrap();
+            assert!(outcome.terminal_verified);
+
+            let mut combined = String::new();
+            while let Ok(chunk) = rx.try_recv() {
+                combined.push_str(std::str::from_utf8(&chunk).unwrap());
+            }
+            let frames: Vec<&str> = combined.split_inclusive("\n\n").collect();
+            assert_eq!(
+                frames[0],
+                std::str::from_utf8(&essential_pre_commit).unwrap(),
+                "non-evictable staged frame must not be evicted by pings (ping_count={ping_count})"
+            );
+            let delivered_pings = frames.iter().filter(|f| **f == raw_ping).count();
+            assert_eq!(delivered_pings, 4, "staged pings should stay capped at 4");
+            let start_pos = frames.iter().position(|f| *f == raw_start).unwrap();
+            assert!(start_pos > 0);
+        }
+
+        // 2. Real Anthropic sequence: message_start -> 6 pings -> content_block_start preserves message_start.
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Realtime,
+            SseTransformPlan::RawFastPath,
+            SseProcessorConfig {
+                defer_pre_commit_frames: true,
+                ..SseProcessorConfig::default()
+            },
+            tx,
+        );
+        proc.push_chunk(raw_start.as_bytes()).await.unwrap();
+        for _ in 0..6 {
+            proc.push_chunk(raw_ping.as_bytes()).await.unwrap();
+        }
+        proc.push_chunk(raw_cb_start.as_bytes()).await.unwrap();
+        proc.push_chunk(raw_cb_delta.as_bytes()).await.unwrap();
+        proc.push_chunk(raw_stop.as_bytes()).await.unwrap();
+        let outcome = proc.finish().await.unwrap();
+        assert!(outcome.terminal_verified);
+
+        let mut frames = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            frames.push(String::from_utf8(chunk.to_vec()).unwrap());
+        }
+        assert_eq!(frames[0], raw_start);
+        assert_eq!(frames.iter().filter(|f| *f == raw_ping).count(), 6);
+        let joined = frames.concat();
+        assert!(joined.contains("content_block_start"));
+        assert!(joined.contains("content_block_delta"));
+        assert!(joined.contains("message_stop"));
+    }
+
+    #[tokio::test]
+    async fn pre_commit_staging_coalesces_many_non_ping_frames_without_channel_deadlock() {
+        // Channel capacity = 2 while 16 non-evictable pre-commit frames arrive before `message_start`
+        // without polling `rx`: coalesced flush uses 1 channel slot instead of deadlocking.
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Realtime,
+            SseTransformPlan::RawFastPath,
+            SseProcessorConfig {
+                defer_pre_commit_frames: true,
+                ..SseProcessorConfig::default()
+            },
+            tx,
+        );
+
+        let mut expected_custom_frames = Vec::new();
+        for idx in 0..16 {
+            let f = Bytes::from(format!("event: custom_init\ndata: {{\"idx\":{idx}}}\n\n"));
+            expected_custom_frames.push(String::from_utf8(f.to_vec()).unwrap());
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                proc.emit_public_frame(f, false, false),
+            )
+            .await
+            .expect("staging non-evictable pre-commit frame must not block")
+            .unwrap();
+        }
+        assert!(!proc.is_committed());
+
+        let raw_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_coalesce\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n";
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            proc.push_chunk(raw_start.as_bytes()),
+        )
+        .await
+        .expect("coalesced pre-commit flush must not deadlock tiny bounded channel")
+        .unwrap();
+        assert!(proc.is_committed());
+
+        let mut combined = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            combined.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        let frames: Vec<&str> = combined.split_inclusive("\n\n").collect();
+        assert_eq!(frames.len(), 17);
+        for (idx, expected) in expected_custom_frames.iter().enumerate() {
+            assert_eq!(frames[idx], expected);
+        }
+        assert_eq!(frames[16], raw_start);
+    }
+
+    #[tokio::test]
+    async fn pre_commit_staging_drops_incoming_evictable_ping_when_required_frames_fill_budget() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let init_frame = Bytes::from_static(b"event: custom_init\ndata: {\"ok\":true}\n\n");
+        let ping_frame = Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Realtime,
+            SseTransformPlan::RawFastPath,
+            SseProcessorConfig {
+                defer_pre_commit_frames: true,
+                max_buffer_bytes: Some(init_frame.len()),
+                ..SseProcessorConfig::default()
+            },
+            tx,
+        );
+
+        proc.emit_public_frame(init_frame.clone(), false, false)
+            .await
+            .unwrap();
+        // Required frames fill the exact budget; incoming evictable ping must be discarded cleanly (Ok).
+        proc.emit_public_frame(ping_frame, false, true)
+            .await
+            .unwrap();
+        assert!(!proc.is_committed());
+
+        let raw_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ping_drop\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n";
+        proc.push_chunk(raw_start.as_bytes()).await.unwrap();
+        assert!(proc.is_committed());
+
+        let mut combined = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            combined.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        assert!(combined.contains("custom_init"));
+        assert!(!combined.contains("event: ping"));
+        assert!(combined.contains("message_start"));
     }
 }

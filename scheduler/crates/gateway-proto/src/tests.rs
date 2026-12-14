@@ -251,6 +251,31 @@ fn verify_official_cc_with_fp3_cch_and_strict_passthrough_byte_preservation() {
 }
 
 #[test]
+fn strict_anthropic_outbound_rectifies_undeclared_tool_references() {
+    use serde_json::Value;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../test/fixtures/anthropic-tool-references-golden.json"
+    ))
+    .unwrap();
+    let raw = Bytes::from(fixture["input"].to_string());
+    let opts = AnthropicBodyPrepOptions {
+        strict_passthrough: true,
+        ..Default::default()
+    };
+    let inbound = parse_anthropic_inbound(raw).unwrap();
+    let prepared = prepare_anthropic_body(&inbound, &opts).unwrap();
+    let outbound: Value = serde_json::from_slice(&prepared.body_bytes).unwrap();
+    assert_eq!(outbound["messages"], fixture["expected_messages"]);
+    assert_eq!(outbound["tools"], fixture["input"]["tools"]);
+    assert!(prepared.mutated);
+
+    let clean = parse_anthropic_inbound(prepared.body_bytes.clone()).unwrap();
+    let unchanged = prepare_anthropic_body(&clean, &opts).unwrap();
+    assert_eq!(unchanged.body_bytes.as_ptr(), prepared.body_bytes.as_ptr());
+    assert!(!unchanged.mutated);
+}
+
+#[test]
 fn dual_gate_rejects_clones_and_allows_claude_desktop_probe_and_blocked_clients() {
     // 1. Zero-width obfuscated clone harness rejected fail-closed.
     let session_id = "11111111-2222-4333-8444-555555555555";
@@ -1030,8 +1055,7 @@ fn build_headers_with_ua(ua: &str, session_id: &str, include_code_beta: bool) ->
     h
 }
 
-#[test]
-fn shared_golden_fixture_official_cc_compatibility_parity() {
+fn official_cc_compatibility_fixture() -> serde_json::Value {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../test/fixtures/official-cc-compatibility.json");
     let raw_fixture = std::fs::read_to_string(&fixture_path).unwrap_or_else(|e| {
@@ -1040,9 +1064,12 @@ fn shared_golden_fixture_official_cc_compatibility_parity() {
             fixture_path.display()
         )
     });
-    let fixture: serde_json::Value =
-        serde_json::from_str(&raw_fixture).expect("valid golden fixture json");
+    serde_json::from_str(&raw_fixture).expect("valid golden fixture json")
+}
 
+#[test]
+fn shared_golden_fixture_official_cc_compatibility_parity() {
+    let fixture = official_cc_compatibility_fixture();
     let clients = fixture["clients"].as_array().expect("clients array");
     let local_commands = fixture["localCommands"]
         .as_array()
@@ -1135,7 +1162,176 @@ fn shared_golden_fixture_official_cc_compatibility_parity() {
 }
 
 #[test]
-fn security_2961_title_injection_and_tier3a_cch_hardening() {
+fn cli_2_1_346_naming_shared_golden() {
+    let fixture = official_cc_compatibility_fixture();
+    let naming = &fixture["cliNaming"];
+    let session = "11111111-2222-4333-8444-555555555555";
+    let user_id = json!({"device_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90".repeat(2), "account_uuid": "", "session_id": session});
+    let routing = json!({ "compatibility": { "claude_code_only": true } });
+    for case in naming["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut headers =
+            build_headers_with_ua(naming["userAgent"].as_str().unwrap(), session, true);
+        if let Some(overrides) = case["headers"].as_object() {
+            for (key, value) in overrides {
+                headers.insert(
+                    http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value.as_str().unwrap()).unwrap(),
+                );
+            }
+        }
+        let mut body = naming["body"].clone();
+        body["metadata"] = json!({ "user_id": user_id.to_string() });
+        if let Some(tools) = case.get("tools") {
+            body["tools"] = tools.clone();
+        }
+        if case["omitTools"] == true {
+            body.as_object_mut().unwrap().remove("tools");
+        }
+        let blocks = body["system"].as_array_mut().unwrap();
+        if case["seal"] == true {
+            blocks[0]["text"] = json!(format!(
+                "{} cch=00000;",
+                blocks[0]["text"].as_str().unwrap()
+            ));
+        }
+        if let Some(prompt) = case.get("prompt") {
+            blocks[2]["text"] = prompt.clone();
+        }
+        if let Some(count) = case["repeatPrompt"].as_u64() {
+            blocks[2]["text"] = json!(blocks[2]["text"].as_str().unwrap().repeat(count as usize));
+        }
+        if case["omitIdentity"] == true {
+            blocks.remove(1);
+        }
+        if let Some(text) = case["extraBlock"].as_str() {
+            blocks.push(json!({"type":"text", "text":text}));
+        }
+        if let Some(suffix) = case["append"].as_str() {
+            blocks[2]["text"] = json!(format!("{}{suffix}", blocks[2]["text"].as_str().unwrap()));
+        }
+        let req = parse_anthropic_inbound(seal_cch_in_raw_json(&body.to_string())).unwrap();
+        let failure = case["failure"].as_str();
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (_, actual) => panic!("{name}: expected {failure:?}, got {actual:?}"),
+        };
+        let tier = match case["tier"].as_str() {
+            Some("official_auxiliary") => OfficialCcTier::OfficialAuxiliary,
+            Some("official_proxied") => OfficialCcTier::OfficialProxied,
+            None => OfficialCcTier::SpoofedCc,
+            other => panic!("unexpected tier {other:?}"),
+        };
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{name}"
+        );
+        assert_eq!(verdict.tier, tier, "{name}");
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(
+            verdict.auxiliary,
+            tier == OfficialCcTier::OfficialAuxiliary,
+            "{name}"
+        );
+        assert_eq!(verdict.allow_passthrough, failure.is_none(), "{name}");
+    }
+}
+
+#[test]
+fn proxied_entrypoint_compatibility_and_t3_code_block() {
+    let fixture = official_cc_compatibility_fixture();
+    let cases = fixture["proxiedEntrypoints"].as_array().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", HeaderValue::from_static("litellm/1.100.5"));
+    let routing = json!({
+        "compatibility": { "claude_code_only": true, "detect_proxied_official_cc": true }
+    });
+    let block_t3_code = json!({
+        "compatibility": { "claude_code_only": true, "blocked_clients": { "t3_code": true } }
+    });
+    let text = "Please explain the synthetic relay regression.";
+    for case in cases {
+        let entrypoint = case["entrypoint"].as_str().unwrap();
+        let version = case["version"].as_str().unwrap_or("2.1.332");
+        let cch = case["cch"].as_str().unwrap_or("sealed");
+        let suffix = match cch {
+            "omitted" => String::new(),
+            "sealed" => " cch=00000;".to_owned(),
+            value => format!(" cch={value};"),
+        };
+        let bad_fp3 = case["badFp3"] == true;
+        let failure = case["failure"].as_str();
+        let fp3 = if bad_fp3 {
+            "000".into()
+        } else {
+            compute_fingerprint_from_text_utf16(text, version)
+        };
+        let mut body = json!({
+            "model": "claude-sonnet-4-6",
+            "system": [
+                {"type": "text", "text": format!("x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint};{suffix}")},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "tools": [
+                {"name": "Bash", "input_schema": {"type": "object"}},
+                {"name": "Read", "input_schema": {"type": "object"}},
+                {"name": "Edit", "input_schema": {"type": "object"}}
+            ],
+            "metadata": {},
+            "messages": [{"role": "user", "content": text}]
+        });
+        if case["omitUserId"] != true {
+            body["metadata"]["user_id"] = json!(format!(
+                "user_{}_account__session_11111111-2222-4333-8444-555555555555",
+                "b".repeat(64)
+            ));
+        }
+        if entrypoint == "t3-code" {
+            body["tools"].as_array_mut().unwrap().push(json!({
+                "name": "mcp__t3-code__send_to_user", "input_schema": {"type": "object"}
+            }));
+        }
+        let raw = body.to_string();
+        let req = parse_anthropic_inbound(if cch == "sealed" {
+            seal_cch_in_raw_json(&raw)
+        } else {
+            Bytes::from(raw)
+        })
+        .unwrap();
+        if entrypoint == "t3-code" {
+            assert!(matches!(
+                evaluate_inbound_gates(&headers, &req, &block_t3_code, false),
+                InboundGateOutcome::BlockedClient(blocked) if blocked.id == "t3_code"
+            ));
+        }
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (expected, actual) => panic!("{case}: expected {expected:?}, got {actual:?}"),
+        };
+        assert_eq!(verdict.billing.fp3_verified, !bad_fp3, "{entrypoint}");
+        assert_eq!(verdict.billing.cch_verified, cch == "sealed", "{case}");
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{entrypoint}"
+        );
+        let expected_tier = if failure.is_some() {
+            OfficialCcTier::ThirdParty
+        } else {
+            OfficialCcTier::OfficialProxied
+        };
+        assert_eq!(verdict.tier, expected_tier, "{entrypoint}");
+        assert_eq!(verdict.allow_passthrough, failure.is_none(), "{entrypoint}");
+    }
+}
+
+#[test]
+fn security_2961_title_injection_and_tier3a_optional_cch() {
     let session_id = "11111111-2222-4333-8444-555555555555";
     let device_id = "c".repeat(64);
     let user_text = "Summarize this session cleanly for title generation.";
@@ -1242,7 +1438,6 @@ fn security_2961_title_injection_and_tier3a_cch_hardening() {
     assert_eq!(v3.tier, OfficialCcTier::OfficialAuxiliary);
     assert!(v3.official);
 
-    // 4. Tier 3a `claude-desktop-3p` >= 2.1.296 WITHOUT `cch` MUST be rejected (`proxied_cch_required`).
     let mut relay_h = HeaderMap::new();
     relay_h.insert("user-agent", HeaderValue::from_static("custom-relay/1.0"));
     let fp3_desktop = compute_fingerprint_from_text_utf16(user_text, "2.1.335");
@@ -1270,15 +1465,9 @@ fn security_2961_title_injection_and_tier3a_cch_hardening() {
             ..Default::default()
         },
     );
-    assert!(!v_no_cch.official);
-    assert!(
-        v_no_cch
-            .fail_reasons
-            .iter()
-            .any(|r| r == "proxied_cch_required"),
-        "expected proxied_cch_required, got {:?}",
-        v_no_cch.fail_reasons
-    );
+    assert_eq!(v_no_cch.tier, OfficialCcTier::OfficialProxied);
+    assert!(v_no_cch.official);
+    assert!(!v_no_cch.billing.cch_verified);
 
     // 5. Same Tier 3a `claude-desktop-3p` WITH sealed `cch` passes as OfficialProxied.
     let with_cch_placeholder = json!({
@@ -3945,7 +4134,7 @@ fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
     assert_eq!(proxied.tier, OfficialCcTier::OfficialProxied);
     assert!(proxied.official);
 
-    // Boundary: missing Edit still fails with missing_standard_tools; bad fp3 still fails as SpoofedCc
+    // Boundary: without the Agent SDK UA marker, PowerShell still requires Edit.
     let missing_edit_ph = json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -3963,8 +4152,13 @@ fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
     });
     let sealed_missing = seal_cch_in_raw_json(&missing_edit_ph.to_string());
     let body_missing: serde_json::Value = serde_json::from_slice(&sealed_missing).unwrap();
+    let non_sdk_headers = build_headers_with_ua(
+        "claude-cli/2.1.334 (external, claude-desktop-3p)",
+        session_id,
+        true,
+    );
     let v_missing = verify_official_claude_code_detailed(
-        &headers,
+        &non_sdk_headers,
         &body_missing,
         OfficialCcVerifyOptions {
             raw_body_bytes: Some(&sealed_missing),
@@ -4235,7 +4429,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_flat_tool_wire_mapping() {
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.20");
+    assert_eq!(baseline["crag_version"], "6.0.23");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["flat_1to1"], true);
     assert_eq!(tools["forbid_mcp_ext_prefix"], true);

@@ -33,6 +33,7 @@ export const STRICT_CLAUDE_CLI_UA_RE =
   /^claude-cli\/(\d+\.\d+\.\d+) \(external, ([a-z0-9_-]+)(?:,\s*(?:agent-sdk|client-app|workload)\/[^\s,)]+)*\)$/
 
 const CLAUDE_CLI_PREFIX_RE = /^claude-cli\//i
+const AGENT_SDK_CLI_UA_RE = /^claude-cli\/\d+\.\d+\.\d+ \(external, [a-z0-9_-]+, agent-sdk\/\d+\.\d+\.\d+\)$/
 const DESKTOP_AGENT_SDK_RE = /(?:^|[ (,])agent-sdk\/\d+\.\d+\.\d+(?=[,)])/
 const SEMVER_RE = /^\d+\.\d+\.\d+$/
 const RUNTIME_VERSION_RE = /^v?\d+\.\d+/
@@ -204,6 +205,9 @@ const ALLOWED_PROXIED_ENTRYPOINTS = new Set([
   'cowork',
   'desktop',
   'local-agent',
+  'orca',
+  't3-code',
+  'lobehub',
 ])
 
 const OFFICIAL_SERVER_TOOL_NAMES = new Set([
@@ -359,6 +363,21 @@ function hasOfficialOnlyToolSet(tools) {
   return tools.every((tool) => tool && typeof tool === 'object' && isOfficialClaudeToolName(tool.name, tool))
 }
 
+function hasOfficialShellReadTools(tools) {
+  if (!hasOfficialOnlyToolSet(tools)) return false
+  let hasShell = false
+  let hasRead = false
+  for (const tool of tools) {
+    const toolType = typeof tool.type === 'string' ? tool.type.trim() : ''
+    if (toolType && toolType !== 'custom') continue
+    const name = typeof tool.name === 'string' ? tool.name.trim() : ''
+    if (name === 'Bash' || name === 'PowerShell') hasShell = true
+    if (name === 'Read') hasRead = true
+    if (hasShell && hasRead) return true
+  }
+  return false
+}
+
 /**
  * Strict metadata.user_id parser & validator.
  * - JSON (<= 512 UTF-8 bytes): 64 lowercase hex non-zero `device_id`,
@@ -452,7 +471,10 @@ export function hasVerifiedDesktopHeaders(headers = {}) {
 /**
  * Verify the complete direct Claude Code header bundle (H1 + H2, plus optional H3 beta).
  */
-export function verifyDirectClaudeCodeHeaders(reqOrHeaders = {}, { requireCodeBeta = true } = {}) {
+export function verifyDirectClaudeCodeHeaders(
+  reqOrHeaders = {},
+  { requireCodeBeta = true, allowVerifiedCoworkLocalAgent = false } = {},
+) {
   const h = normalizeHeaders(reqOrHeaders)
   const failReasons = []
   const ua = headerStr(h, 'user-agent')
@@ -462,7 +484,7 @@ export function verifyDirectClaudeCodeHeaders(reqOrHeaders = {}, { requireCodeBe
 
   if (!uaMatch) {
     failReasons.push('ua_syntax')
-  } else if (uaEntrypoint === 'local-agent' && !hasVerifiedDesktopHeaders(h)) {
+  } else if (uaEntrypoint === 'local-agent' && !hasVerifiedDesktopHeaders(h) && !allowVerifiedCoworkLocalAgent) {
     failReasons.push('desktop_headers_missing')
   }
 
@@ -572,9 +594,7 @@ export function textMatchesCloneSignature(rawText) {
   return null
 }
 
-function isVerifiedProxiedCoworkLocalAgent(headers, body, blocks) {
-  const ua = headerStr(headers, 'user-agent')
-  if (!ua || CLAUDE_CLI_PREFIX_RE.test(ua)) return false
+function hasVerifiedCoworkLocalAgentEnvelope(body, blocks) {
   if (!blocks.length) return false
   if (!/^x-anthropic-billing-header:[ \t]*/i.test(blocks[0])) return false
   if (!/\bcc_entrypoint=local-agent(?=;|\s|$)/i.test(blocks[0].split(/\r?\n/, 1)[0])) return false
@@ -583,6 +603,23 @@ function isVerifiedProxiedCoworkLocalAgent(headers, body, blocks) {
   const second = String(blocks[1] || '').trimStart()
   if (!OFFICIAL_IDENTITY_PREFIXES.some((prefix) => second.startsWith(prefix))) return false
   return blocks.some(isCoworkApplicationDetailsBlock)
+}
+
+function isVerifiedDirectCoworkLocalAgent(headers, body, blocks) {
+  if (headerStr(headers, 'anthropic-client-platform') || headerStr(headers, 'anthropic-client-version')) {
+    return false
+  }
+  const ua = headerStr(headers, 'user-agent')
+  const match = STRICT_CLAUDE_CLI_UA_RE.exec(ua)
+  if (!match || match[2] !== 'local-agent') return false
+  if (!DESKTOP_AGENT_SDK_RE.test(ua)) return false
+  return hasVerifiedCoworkLocalAgentEnvelope(body, blocks) && blocks.some(isDesktopAgentApplicationDetailsBlock)
+}
+
+function isVerifiedProxiedCoworkLocalAgent(headers, body, blocks) {
+  const ua = headerStr(headers, 'user-agent')
+  if (!ua || CLAUDE_CLI_PREFIX_RE.test(ua)) return false
+  return hasVerifiedCoworkLocalAgentEnvelope(body, blocks)
 }
 
 /**
@@ -636,6 +673,7 @@ export function detectCloneHarness(reqOrHeaders = {}, body = {}) {
   // (or verified proxied Cowork envelope on non-claude-cli relay traffic).
   if (/\bcc_entrypoint\s*=\s*local-agent\b/i.test(combined)) {
     if (hasVerifiedDesktopHeaders(h)) return null
+    if (isVerifiedDirectCoworkLocalAgent(h, body, cleanedBlocks)) return null
     if (isVerifiedProxiedCoworkLocalAgent(h, body, cleanedBlocks)) return null
     return 'omp_local_agent'
   }
@@ -1049,9 +1087,19 @@ export function findSecurityMonitorSystemBlock(system) {
   return null
 }
 
+function isDesktopAgentApplicationDetailsBlock(text) {
+  const t = String(text || '').trimStart()
+  return (
+    t.startsWith('<application_details>') && t.includes('Claude is operating as an agent inside the Claude desktop app')
+  )
+}
+
 function isCoworkApplicationDetailsBlock(text) {
   const t = String(text || '').trimStart()
-  return t.startsWith('<application_details>') && t.includes('Claude is powering Cowork mode')
+  return (
+    (t.startsWith('<application_details>') && t.includes('Claude is powering Cowork mode')) ||
+    isDesktopAgentApplicationDetailsBlock(t)
+  )
 }
 
 function isOfficialAgentPromptText(text) {
@@ -1062,6 +1110,16 @@ function isOfficialAgentPromptText(text) {
   if (/You are an interactive agent that helps users with software engineering tasks/i.test(t)) return true
   if (/Help the user complete the current request/.test(t)) return true
   return false
+}
+
+function isCliNamingBlock(text) {
+  const prompt = text.trim()
+  return (
+    prompt.startsWith('Generate a short kebab-case name (2-4 words) ') &&
+    prompt.endsWith('Return JSON with a "name" field.') &&
+    !prompt.includes('\0') &&
+    Buffer.byteLength(prompt) <= 512
+  )
 }
 
 function isOfficialTitleBlock(text) {
@@ -1123,6 +1181,7 @@ export function isForeignOfficialSystemBlock(block, { isSecurityMonitor = false,
   if (isOfficialAgentPromptText(trimmed)) return false
   if (classifySystemText(text) !== 'other') return false
   if (/^[ \t]*# Environment\b/m.test(text)) return false
+  if (allowTitle && isCliNamingBlock(text)) return false
   if (isAnchoredOfficialPrefix(text, { allowChild: true, allowTitle })) return false
   if (isCoworkApplicationDetailsBlock(text)) return false
   if (
@@ -1292,9 +1351,20 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     return makeResult(uaStartsWithClaudeCli ? 'spoofed_cc' : 'third_party')
   }
 
+  const isCliNaming =
+    zeroTools &&
+    billing.present &&
+    blocks.length === 3 &&
+    isAnchoredOfficialPrefix(blocks[1], { allowChild: false, allowTitle: false }) &&
+    isCliNamingBlock(blocks[2])
+
   // --- Direct CC Path (UA starts with claude-cli/) — NEVER falls back to Tier 3 ---
   if (uaStartsWithClaudeCli) {
-    const headerCheck = verifyDirectClaudeCodeHeaders(h, { requireCodeBeta: false })
+    const directCoworkLocalAgent = isVerifiedDirectCoworkLocalAgent(h, safeBody, blocks)
+    const headerCheck = verifyDirectClaudeCodeHeaders(h, {
+      requireCodeBeta: false,
+      allowVerifiedCoworkLocalAgent: directCoworkLocalAgent,
+    })
     if (!headerCheck.ok) {
       return makeResult('spoofed_cc', headerCheck.failReasons)
     }
@@ -1340,7 +1410,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     const isExplicitAuxClass =
       AUXILIARY_REQUEST_CLASSES.has(requestClass) &&
       isAnchoredOfficialPrefix(anchorBlock, { allowChild: true, allowTitle: zeroTools })
-    if (!headerCheck.hasCodeBeta && (isExplicitAuxClass || (zeroTools && isChildOrTitleOnly))) {
+    if (isCliNaming || (!headerCheck.hasCodeBeta && (isExplicitAuxClass || (zeroTools && isChildOrTitleOnly)))) {
       return makeResult('official_auxiliary')
     }
 
@@ -1351,10 +1421,24 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     }
     const hasDesktopLocalAgentTools =
       !hasCoreTools &&
-      hasVerifiedDesktopHeaders(h) &&
+      (hasVerifiedDesktopHeaders(h) || directCoworkLocalAgent) &&
       (!billing.present || billing.entrypoint === 'local-agent') &&
       hasOfficialOnlyToolSet(tools)
-    if (!(isExplicitAuxClass || (zeroTools && isChildOrTitleOnly)) && !hasCoreTools && !hasDesktopLocalAgentTools) {
+    const hasAgentSdkMainCliTools =
+      !hasCoreTools &&
+      AGENT_SDK_CLI_UA_RE.test(ua) &&
+      billing.fp3Verified &&
+      anchorTrimmed.startsWith("You are Claude Code, Anthropic's official CLI for Claude.") &&
+      hasOfficialShellReadTools(tools)
+    if (
+      !(
+        isExplicitAuxClass ||
+        (zeroTools && isChildOrTitleOnly) ||
+        hasCoreTools ||
+        hasDesktopLocalAgentTools ||
+        hasAgentSdkMainCliTools
+      )
+    ) {
       return makeResult('spoofed_cc', ['missing_standard_tools'])
     }
 
@@ -1381,6 +1465,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     AUXILIARY_REQUEST_CLASSES.has(proxiedRequestClass) &&
     isAnchoredOfficialPrefix(proxiedAnchorBlock, { allowChild: true, allowTitle: zeroTools })
   const isProxiedAux =
+    isCliNaming ||
     isSecurityMonitor ||
     isSideQueryBody(safeBody, billing, blocks) ||
     isProxiedExplicitAuxClass ||

@@ -13,6 +13,18 @@ import {
 
 const base = { id: 'px-1', host: '1.2.3.4', port: 1080 }
 
+it('sorts numbered names naturally and leaves blank labels last', () => {
+  const rows = ['Tokyo-10', ' ', 'tokyo-2', 'Tokyo-1'].map((label, i) => ({
+    ...base,
+    id: String(i),
+    label,
+  }))
+  const ids = (dir: 'asc' | 'desc') =>
+    sortedProxies(rows, 'label', dir).map((row) => row.id)
+  expect(ids('asc')).toEqual(['3', '2', '0', '1'])
+  expect(ids('desc')).toEqual(['0', '2', '3', '1'])
+})
+
 describe('proxyLabel', () => {
   it('puts the proxy name before the endpoint', () => {
     expect(proxyLabel({ ...base, label: '东京-2' })).toBe(

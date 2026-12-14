@@ -21,6 +21,7 @@ const VALID_STOPS: &[&str] = &[
     "pause_turn",
     "refusal",
     "model_context_window_exceeded",
+    "compaction",
 ];
 
 static MSG_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^msg_[A-Za-z0-9_-]+$").unwrap());
@@ -994,6 +995,33 @@ fn validate_provider_result_v2_index(obj: &Map<String, Value>) -> Result<(), Pro
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compaction_stop_requires_a_valid_complete_handoff() {
+        let mut value = json!({
+            "type":"kin_provider_result", "schema_version":2, "provider_complete":true,
+            "message_id":"msg_compact", "model":"claude-sonnet-4-6", "stop_reason":"compaction",
+            "usage_complete":true, "usage":{"input_tokens":120,"output_tokens":7}
+        });
+        let mut state = NativeHandoffState::new(true, false);
+        state.observe_result(&value);
+        assert_eq!(
+            state.authoritative_stop_reason().as_deref(),
+            Some("compaction")
+        );
+        assert!(
+            state
+                .validate_stream_completion(true, false, true, false)
+                .unwrap()
+        );
+        assert!(
+            state
+                .validate_stream_completion(false, false, true, false)
+                .is_err()
+        );
+        value["stop_reason"] = json!("unexpected_stop");
+        assert!(parse_provider_result(&value).is_err());
+    }
 
     #[test]
     fn v2_result_index_rejects_invalid_fields_and_conflicting_duplicate_headers() {

@@ -13,9 +13,17 @@ const CONTEXT_OVERFLOW_MARKERS: &[&str] = &[
     "maximum context length",
     "exceeds the maximum number of tokens",
     "input token count exceeds",
+    "token count exceeds",
+    "too many tokens",
     "context window exceeds",
     "request_too_large",
     "string_above_max_length",
+    "prompt_part_too_long",
+    "maxmessagetokens must be positive",
+    "max_message_tokens must be positive",
+    "acp systemprompt.append length",
+    "compiled acp prompt length",
+    "request payload size exceeds",
 ];
 
 /// Returns true if an upstream error message indicates a context-length overflow.
@@ -277,5 +285,21 @@ mod tests {
         assert_eq!(v_gem_503["error"]["status"], "UNAVAILABLE");
         let (_, v_ant_503) = parse_body(write_error_as(WireProtocol::Anthropic, &overloaded_503));
         assert_eq!(v_ant_503["error"]["type"], "overloaded_error");
+
+        // CRAGGemini / ACP overflow markers normalize to context_length_exceeded across protocols
+        for msg in [
+            "prompt_part_too_long: ACP systemPrompt.append length (4200000 bytes) exceeds limit",
+            "serializing trajectory: maxMessageTokens must be positive, got 0",
+            "The input token count (1200000) exceeds the maximum number of tokens allowed",
+        ] {
+            assert!(
+                is_context_length_exceeded_message(msg),
+                "expected overflow detection for: {msg}"
+            );
+            let ctx_err = make_err(400, "invalid_request", msg);
+            let (st_oai, v_oai) = parse_body(write_error_as(WireProtocol::OpenAiChat, &ctx_err));
+            assert_eq!(st_oai, StatusCode::BAD_REQUEST);
+            assert_eq!(v_oai["error"]["code"], "context_length_exceeded");
+        }
     }
 }

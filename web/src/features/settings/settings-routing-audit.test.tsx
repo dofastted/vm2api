@@ -3,11 +3,12 @@ import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { LogsPane } from './logs-pane'
+import { SETTINGS_NAV_GROUPS, settingsTabId } from './navigation'
 import { OpenaiPane } from './openai-pane'
 import { PoolLivePanel } from './pool-live-panel'
 import { ProtocolPane } from './protocol-pane'
 import { PlatformAccountList } from './quota-controls'
-import { QuotaTierPane } from './quota-tier-pane'
+import { QuotaTierPane, RequestSizePane } from './quota-tier-pane'
 import {
   DAILY_SESSION_LIMIT_MAX,
   formatDailySessionGateSummary,
@@ -33,7 +34,9 @@ import {
   validateLoggingDraft,
   validateRedactionDraft,
 } from './routing-draft'
+import { SettingsNav } from './settings-nav'
 import { StickyPane } from './sticky-pane'
+import { ThinkingSignaturesPane } from './thinking-signatures-pane'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({
@@ -58,6 +61,114 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 
 describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-tab toasts', () => {
+  it('routes to unified thinking signature controls and saves only changed policies', () => {
+    const tab = 'thinking-signatures'
+    expect(settingsTabId(tab)).toBe(tab)
+    expect(
+      SETTINGS_NAV_GROUPS.flatMap(({ items }) => items).filter(
+        ({ id }) => id === tab
+      )
+    ).toHaveLength(1)
+    const render = (
+      compat: Record<string, unknown>,
+      failover: Record<string, unknown> = {}
+    ) =>
+      renderToStaticMarkup(
+        <ThinkingSignaturesPane
+          compat={compat}
+          failover={failover}
+          onChange={() => {}}
+          onFailoverChange={() => {}}
+        />
+      )
+    const defaultHtml = render({})
+    expect(
+      defaultHtml.match(/role="switch"[^>]*aria-checked="false"/g)
+    ).toHaveLength(3)
+    expect(
+      defaultHtml.match(/role="radio"[^>]*aria-checked="true"/g)
+    ).toHaveLength(1)
+    expect(defaultHtml).toContain('实时示范：当前设置下思考签名是否存在')
+    expect(defaultHtml).toContain('已移除 signature')
+    expect(defaultHtml).toContain('已移除 thoughtSignature')
+    expect(defaultHtml).toContain('始终有签名')
+    const server = {
+      compatibility: {
+        preserve_thinking_signatures: false,
+        craggemini_preserve_thought_signatures: true,
+        crag_drop_foreign_thinking: 'off',
+        count_tokens: true,
+      },
+      failover: { signature_repair: true, max_same_account_retries: 2 },
+    }
+    const html = render(server.compatibility, server.failover)
+    expect(html).toContain('已移除 signature')
+    expect(html).toContain('保留原 thoughtSignature')
+    expect(html).toContain('已开启自动修复')
+    expect(html).toMatch(
+      /data-state="unchecked"[^>]*aria-label="保留 Anthropic 思考签名"/
+    )
+    expect(html).toMatch(
+      /data-state="checked"[^>]*aria-label="保留 Google 思考签名"/
+    )
+    expect(html).toMatch(
+      /data-state="checked"[^>]*aria-label="思考签名自动修复"/
+    )
+    expect(html).toContain('旧版 Node：CRAG 丢弃外来 thinking')
+    for (const patch of [
+      { preserve_thinking_signatures: true },
+      { craggemini_preserve_thought_signatures: false },
+      { crag_drop_foreign_thinking: 'foreign_only' },
+    ]) {
+      const draft = {
+        ...server,
+        compatibility: { ...server.compatibility, ...patch },
+      }
+      expect(dirtySettingsTabLabels(draft, server)).toEqual(['思考签名'])
+      expect(buildRoutingSavePayload(draft, server).body).toEqual({
+        compatibility: patch,
+      })
+    }
+    const repairDraft = {
+      ...server,
+      failover: { ...server.failover, signature_repair: false },
+    }
+    expect(dirtySettingsTabLabels(repairDraft, server)).toEqual(['思考签名'])
+    expect(buildRoutingSavePayload(repairDraft, server).body).toEqual({
+      failover: { signature_repair: false },
+    })
+    const protocol = {
+      ...server,
+      compatibility: { ...server.compatibility, count_tokens: false },
+    }
+    const saved = buildRoutingSavePayload(protocol, server).body.compatibility
+    expect(saved).not.toHaveProperty('preserve_thinking_signatures')
+    expect(saved).not.toHaveProperty('craggemini_preserve_thought_signatures')
+  })
+
+  it('derives the visible navigation from the route and reports changes across scopes', () => {
+    const html = renderToStaticMarkup(<SettingsNav active='gemini' />)
+    for (const label of [
+      '共享配置',
+      'Anthropic',
+      'Google',
+      'OpenAI',
+      'Gemini 维护',
+    ]) {
+      expect(html).toContain(label)
+    }
+    expect(html).not.toContain('日志保留')
+    expect(html).not.toContain('初装')
+    const server = { failover: { max_request_mib: 32 }, quota: { rpm: 1 } }
+    const draft = { failover: { max_request_mib: 64 }, quota: { rpm: 2 } }
+    expect(dirtySettingsTabLabels(draft, server).sort()).toEqual(
+      ['请求体上限', '配额'].sort()
+    )
+    expect(
+      dirtySettingsTabLabels({ ...server, failover: draft.failover }, server)
+    ).toEqual(['请求体上限'])
+  })
+
   it('preserves unexposed compatibility fields instead of clobbering overlay_preset/cache_breakpoints', () => {
     const server = {
       compatibility: {
@@ -246,7 +357,7 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
         'utf8'
       )
     )
-    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(3)
+    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(4)
     expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(
       shipped.failover.max_accounts_per_request
     )
@@ -338,13 +449,9 @@ describe('P2-06 & P2-07: QuotaTierPane exhaustion ordering and KIN_MAX_BODY ceil
   it('renders KIN_MAX_BODY ceiling warning and calibrated reload timing copy', () => {
     const html = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
-        <QuotaTierPane
-          tiers={{}}
-          quota={{}}
+        <RequestSizePane
           failover={{ max_request_mib: 64 }}
           maxBodyMib={32}
-          onChange={() => {}}
-          onQuotaChange={() => {}}
           onFailoverChange={() => {}}
         />
       </QueryClientProvider>
@@ -963,7 +1070,6 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
         <QuotaTierPane
           tiers={{}}
           quota={{}}
-          failover={{}}
           pendingCards={{
             gates: false,
             concurrency: false,
@@ -972,11 +1078,11 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
           }}
           onChange={() => {}}
           onQuotaChange={() => {}}
-          onFailoverChange={() => {}}
         />
       </QueryClientProvider>
     )
     expect(htmlOff).toContain('每日新会话闸门')
+    expect(htmlOff).not.toContain('允许的最大请求体')
     expect(htmlOff).toContain('已关闭')
     expect(htmlOff).toContain('待保存')
 
@@ -991,10 +1097,8 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
               tier_limits: { pro: 20, max_5x: 50, max_20x: 100 },
             },
           }}
-          failover={{}}
           onChange={() => {}}
           onQuotaChange={() => {}}
-          onFailoverChange={() => {}}
         />
       </QueryClientProvider>
     )
