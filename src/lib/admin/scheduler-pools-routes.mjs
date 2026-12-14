@@ -25,6 +25,7 @@ import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { DEFAULT_GEMINI_WEIGHT, GEMINI_SLOT_PREFS_KEY } from '../gemini/slot-prefs.mjs'
 import { codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
+import { attributeSaturation } from '../pool/saturation.mjs'
 import { resolveCredentialScheduleLevel, resolveVmWeeklyResetAt } from '../pool/credential-weight.mjs'
 import { toPercentUsed } from '../pool/quota-window.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
@@ -714,13 +715,14 @@ function mainPoolForProviderScope(scope) {
   return null
 }
 
-function resolveMemberTwoState({ liveNode, schedulable, penalty, unschedReason, inflight, maxConcurrency }) {
+export function resolveMemberTwoState({ liveNode, schedulable, penalty, unschedReason, inflight, maxConcurrency }) {
   if (liveNode && (liveNode.availability_state === 'available' || liveNode.availability_state === 'unavailable')) {
     const unavailable = liveNode.availability_state === 'unavailable'
+    const reasons = unavailable ? [] : attributeSaturation(liveNode.restrict_reasons, liveNode)
     return {
       availability_state: liveNode.availability_state,
       restricted: unavailable ? false : Boolean(liveNode.restricted),
-      restrict_reasons: unavailable ? [] : Array.isArray(liveNode.restrict_reasons) ? liveNode.restrict_reasons : [],
+      restrict_reasons: reasons,
       unavailable_reasons: unavailable
         ? Array.isArray(liveNode.unavailable_reasons)
           ? liveNode.unavailable_reasons
@@ -755,7 +757,11 @@ function resolveMemberTwoState({ liveNode, schedulable, penalty, unschedReason, 
     restrictReasons.push(pr.includes('quota') ? 'quota_gate_reached' : 'rate_limited_429')
   }
   if (maxConcurrency > 0 && inflight >= maxConcurrency) {
-    restrictReasons.push('seats_full')
+    // In-flight requests saturating the concurrency cap is not a seat-book
+    // condition: a slot can sit at 1 session and still report this. Keep it
+    // distinct from the kernel's seats_full so the panel does not show
+    // "seats full" next to an almost empty seat book.
+    restrictReasons.push('concurrency_full')
   }
   return {
     availability_state: 'available',
@@ -2330,11 +2336,10 @@ export function createSchedulerPoolsHandler({
             node: o.node,
             member_role: o.member_role || memberRoleByKey.get(String(o.node)) || 'active',
             restricted: Boolean(o.restricted ?? live?.restricted),
-            restrict_reasons: Array.isArray(o.restrict_reasons)
-              ? o.restrict_reasons
-              : Array.isArray(live?.restrict_reasons)
-                ? live.restrict_reasons
-                : [],
+            restrict_reasons: attributeSaturation(
+              Array.isArray(o.restrict_reasons) ? o.restrict_reasons : live?.restrict_reasons,
+              live || o,
+            ),
             node_type: parsed?.node_type,
             node_id: parsed?.node_id,
             name: meta.name,

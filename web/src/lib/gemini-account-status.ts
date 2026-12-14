@@ -1540,9 +1540,11 @@ export function geminiAccountStatus(
           ? '额度触线'
           : environment.restrict_reasons?.includes('rate_limited_429')
             ? '429 限流'
-            : environment.restrict_reasons?.includes('seats_full')
-              ? '席位已满'
-              : '受限')
+            : environment.restrict_reasons?.includes('concurrency_full')
+              ? '同时请求数已满'
+              : environment.restrict_reasons?.includes('seats_full')
+                ? '席位已满'
+                : '受限')
     }
     if (tone.cls === 'ok' || tone.cls === 'none') {
       tone = { key: 'cool', cls: 'caution', text: restrictReason }
