@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.201 — 2026-12-14 · 修复原生 Gemini 路由跨模型共享 `scheduler_session_id` 导致工具批次 400 冲突（#4212）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.200` 之后合入 `origin/dev`（`658183250`）的修复 PR `#4212`。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本；升级控制面镜像至 `v2.0.201` 即可消除原生 Gemini 路由不同模型共用同一 `scheduler_session_id` 引发的工具调用批次碰撞，配合 CF R2 已发布的 `CRAGGemini 0.6.35`（`payload-2026.12.14-gemini-0.6.35`）可完整修复 `400 a tool batch requires exactly one result for each tool_use id`。
+
+- **原生 Gemini 路由跨模型会话隔离修复**（#4212）：
+  - 修复 `src/lib/gemini/routes.mjs` 在 `supportsStream === true` 路径下 `requested` 为 `null`，向 `resolveSchedulerIdentity` 传入 `requestedModel: ""` 导致不同模型（如 `gemini-4-carbon`、`gemini-4-neon`、`gemini-4-hydrogen`）在相同首轮 prompt 下哈希为同一 `scheduler_session_id` 并相互覆盖 parked tool call 的问题。
+  - 改为传入 `requestedModel: targetModel || requested?.model || ""`，并补充跨模型会话隔离回归单测（`test/unit/gemini-host.test.mjs`）。
+- **验证与未验证项**：PR `#4212`（head `b1cdd8aa0`，CI run `49263974110`：`changes`、`backend`、`ci` 全绿，含本地 `test:ci` 6/6、`test:contracts` 3/3、Gemini 回归 66/66 及手破复现）已合入 `origin/dev`（`658183250`）；配套内核 `CRAGGemini 0.6.35`（`dofastted/antigravity-cli-proxy#72`/`#73`，`payload-2026.12.14-gemini-0.6.35`）已在 `rust:1.98-bookworm` 完成编译签名（`<= GLIBC_2.34`，零密钥轮换，已 `shred -u` 明文核心）并全量上传 CF R2。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构镜像与全套发布资产由 `release.yml` 流水线构建并校验。
+
 ## 2.0.200 — 2026-12-14 · 修复 Rust 网关 OpenAI Chat/Responses 流式与非流式 `MediaOutput` 生图编码并对齐 Gemini 图像输出路由与 `image_generation` 工具映射（#4210），新增集群槽镜像构建 dangling 层清理防磁盘耗尽（#4209）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.199` 之后合入 `origin/dev`（`632b544ef`）的 2 个修复 PR（`#4209`、`#4210`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本 `scripts/gemini-host.py`；直接升级控制面镜像至 `v2.0.200` 即可生效（如需配合 OpenAI raw wire 原生生图 SSE 编码，宿主机 CRAGGemini 可同步升级至 `0.6.34`）。
