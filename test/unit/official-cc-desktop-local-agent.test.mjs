@@ -102,4 +102,48 @@ describe('Claude Desktop 2.1.345 local-agent verification', () => {
     assert.equal(verdict.official, false)
     assert.ok(verdict.failReasons.includes('missing_standard_tools'))
   })
+
+  it('allows direct Claude Desktop 2.1.345 local-agent subagent with cc_is_subagent=true and official subagent prompt', () => {
+    const body = makeDesktop21345Body()
+    body.system = [
+      {
+        type: 'text',
+        text: 'x-anthropic-billing-header: cc_version=2.1.345.2b3; cc_entrypoint=local-agent; cc_is_subagent=true;',
+      },
+      {
+        type: 'text',
+        text: "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+      },
+      {
+        type: 'text',
+        text: "You are an agent for Claude Code, Anthropic's official CLI for Claude. Given the user's message, you should use the tools available to complete the task.",
+      },
+    ]
+    const verdict = verifyOfficialClaudeCode(makeDesktop21345Headers(), body)
+    assert.equal(verdict.tier, 'official_direct')
+    assert.equal(verdict.official, true)
+    assert.deepEqual(verdict.failReasons, [])
+  })
+
+  it('rejects spoofed local-agent subagent with custom system[2] prompt', () => {
+    const body = makeDesktop21345Body()
+    body.system = [
+      {
+        type: 'text',
+        text: 'x-anthropic-billing-header: cc_version=2.1.345.2b3; cc_entrypoint=local-agent; cc_is_subagent=true;',
+      },
+      {
+        type: 'text',
+        text: "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+      },
+      {
+        type: 'text',
+        text: 'You are a custom third-party assistant.',
+      },
+    ]
+    const verdict = verifyOfficialClaudeCode(makeDesktop21345Headers(), body)
+    assert.equal(verdict.tier, 'spoofed_cc')
+    assert.equal(verdict.official, false)
+    assert.ok(verdict.failReasons.includes('clone:omp_local_agent'))
+  })
 })

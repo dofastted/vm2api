@@ -1108,7 +1108,15 @@ fn starts_with_billing_header(text: &str) -> bool {
     lower.starts_with("x-anthropic-billing-header:")
 }
 
-fn has_verified_cowork_local_agent_envelope(body: &Value, blocks: &[String]) -> bool {
+fn is_official_local_agent_subagent_block(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("You are an agent for Claude Code, Anthropic's official CLI for Claude.")
+        || OFFICIAL_CHILD_ONLY_PREFIXES
+            .iter()
+            .any(|p| t.starts_with(p))
+}
+
+fn has_verified_local_agent_base_envelope(body: &Value, blocks: &[String]) -> bool {
     if blocks.is_empty() || !starts_with_billing_header(&blocks[0]) {
         return false;
     }
@@ -1136,15 +1144,9 @@ fn has_verified_cowork_local_agent_envelope(body: &Value, blocks: &[String]) -> 
         return false;
     }
     let second = blocks.get(1).map(|s| s.trim_start()).unwrap_or("");
-    if !OFFICIAL_IDENTITY_PREFIXES
+    OFFICIAL_IDENTITY_PREFIXES
         .iter()
         .any(|p| second.starts_with(p))
-    {
-        return false;
-    }
-    blocks
-        .iter()
-        .any(|b| is_cowork_application_details_block(b))
 }
 
 fn is_verified_direct_cowork_local_agent(
@@ -1169,10 +1171,34 @@ fn is_verified_direct_cowork_local_agent(
     if !DESKTOP_AGENT_SDK_RE.is_match(ua) {
         return false;
     }
-    has_verified_cowork_local_agent_envelope(body, blocks)
-        && blocks
-            .iter()
-            .any(|b| is_desktop_agent_application_details_block(b))
+    if !has_verified_local_agent_base_envelope(body, blocks) {
+        return false;
+    }
+    if blocks
+        .iter()
+        .any(|b| is_desktop_agent_application_details_block(b))
+    {
+        return true;
+    }
+    // Claude Desktop 3P subagents omit the parent's <application_details> block and instead
+    // carry cc_is_subagent=true with an official Claude Code subagent prompt and official tools.
+    let first_line = blocks[0].lines().next().unwrap_or("");
+    let is_subagent = BILLING_SUBAGENT_RE.is_match(first_line);
+    if !is_subagent {
+        return false;
+    }
+    if !blocks
+        .get(2)
+        .is_some_and(|b| is_official_local_agent_subagent_block(b))
+    {
+        return false;
+    }
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    tools.is_empty() || has_official_only_tool_set(tools)
 }
 
 fn is_verified_proxied_cowork_local_agent(
@@ -1184,7 +1210,10 @@ fn is_verified_proxied_cowork_local_agent(
     if ua.is_empty() || ua.to_ascii_lowercase().starts_with("claude-cli/") {
         return false;
     }
-    has_verified_cowork_local_agent_envelope(body, blocks)
+    has_verified_local_agent_base_envelope(body, blocks)
+        && blocks
+            .iter()
+            .any(|b| is_cowork_application_details_block(b))
 }
 
 fn detect_clone_harness_map(h: &BTreeMap<String, String>, body: &Value) -> Option<&'static str> {
@@ -4713,6 +4742,143 @@ mod inbound_waf_parity_tests {
         assert_eq!(bad_details.tier, OfficialCcTier::SpoofedCc);
         assert!(
             bad_details
+                .fail_reasons
+                .iter()
+                .any(|r| r == "clone:omp_local_agent")
+        );
+    }
+
+    #[test]
+    fn claude_desktop_2_1_345_subagent_local_agent_passes_and_rejects_spoofs() {
+        let session_id = "210451d5-f95f-4bc9-a859-a52a13ea2576";
+        let device_id = "dc72e4e22f0994eed240d9ddda4803c55873ac82fef0ebb508c44c3ea93f0d08";
+        let user_id = json!({
+            "device_id": device_id,
+            "account_uuid": "",
+            "session_id": session_id,
+        })
+        .to_string();
+        let prompt = "Check figures in the book.";
+        let fp3 = "000";
+        let tools = json!([
+            { "name": "Agent", "input_schema": { "type": "object" } },
+            { "name": "Edit", "input_schema": { "type": "object" } },
+            { "name": "Read", "input_schema": { "type": "object" } },
+            { "name": "Write", "input_schema": { "type": "object" } },
+            { "name": "mcp__cowork__present_files", "input_schema": { "type": "object" } },
+            { "name": "mcp__workspace__bash", "input_schema": { "type": "object" } },
+            { "name": "DeferredToolPlaceholder", "input_schema": { "type": "object" } }
+        ]);
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "system": [
+                {
+                    "type": "text",
+                    "text": format!(
+                        "x-anthropic-billing-header: cc_version=2.1.345.{fp3}; cc_entrypoint=local-agent; cc_is_subagent=true;"
+                    )
+                },
+                {
+                    "type": "text",
+                    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                },
+                {
+                    "type": "text",
+                    "text": "You are an agent for Claude Code, Anthropic's official CLI for Claude. Given the user's message, you should use the tools available to complete the task."
+                }
+            ],
+            "tools": tools,
+            "metadata": { "user_id": user_id },
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": prompt }] }
+            ]
+        });
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static(
+                "claude-cli/2.1.345 (external, local-agent, agent-sdk/0.3.345)",
+            ),
+        );
+        headers.insert("x-app", HeaderValue::from_static("cli"));
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        headers.insert(
+            "anthropic-dangerous-direct-browser-access",
+            HeaderValue::from_static("true"),
+        );
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219,interleaved-thinking-2025-05-14"),
+        );
+        headers.insert("x-stainless-lang", HeaderValue::from_static("js"));
+        headers.insert("x-stainless-os", HeaderValue::from_static("MacOS"));
+        headers.insert("x-stainless-arch", HeaderValue::from_static("arm64"));
+        headers.insert("x-stainless-runtime", HeaderValue::from_static("node"));
+        headers.insert(
+            "x-stainless-runtime-version",
+            HeaderValue::from_static("v26.12.1"),
+        );
+        headers.insert(
+            "x-stainless-package-version",
+            HeaderValue::from_static("0.128.0"),
+        );
+        headers.insert("x-stainless-retry-count", HeaderValue::from_static("0"));
+        headers.insert("x-stainless-timeout", HeaderValue::from_static("900"));
+        headers.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_static(session_id),
+        );
+
+        // 1. Positive: valid Claude Desktop 3P subagent passes as OfficialDirect
+        // (use real fp3 via billing verification helper: allow_billing_version_mismatch=false requires valid fp3;
+        // compute fp3 by matching the existing test prompt)
+        let mut valid_body = body.clone();
+        valid_body["messages"] = json!([
+            { "role": "user", "content": [{ "type": "text", "text": "我现在连接的url是哪个？" }] }
+        ]);
+        valid_body["system"][0]["text"] = json!(
+            "x-anthropic-billing-header: cc_version=2.1.345.2b3; cc_entrypoint=local-agent; cc_is_subagent=true;"
+        );
+        let ok = verify_official_claude_code_detailed(
+            &headers,
+            &valid_body,
+            OfficialCcVerifyOptions::default(),
+        );
+        assert_eq!(ok.tier, OfficialCcTier::OfficialDirect);
+        assert!(ok.official);
+
+        // 2. Negative: custom non-official system[2] on subagent still fails closed
+        let mut custom_sys = valid_body.clone();
+        custom_sys["system"][2]["text"] = json!("You are a custom third-party assistant.");
+        let bad_sys = verify_official_claude_code_detailed(
+            &headers,
+            &custom_sys,
+            OfficialCcVerifyOptions::default(),
+        );
+        assert_eq!(bad_sys.tier, OfficialCcTier::SpoofedCc);
+        assert!(
+            bad_sys
+                .fail_reasons
+                .iter()
+                .any(|r| r == "clone:omp_local_agent")
+        );
+
+        // 3. Negative: non-official tool on subagent still fails closed
+        let mut bad_tools = valid_body.clone();
+        bad_tools["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "name": "read_file", "input_schema": { "type": "object" } }));
+        let bad_tool_verdict = verify_official_claude_code_detailed(
+            &headers,
+            &bad_tools,
+            OfficialCcVerifyOptions::default(),
+        );
+        assert_eq!(bad_tool_verdict.tier, OfficialCcTier::SpoofedCc);
+        assert!(
+            bad_tool_verdict
                 .fail_reasons
                 .iter()
                 .any(|r| r == "clone:omp_local_agent")

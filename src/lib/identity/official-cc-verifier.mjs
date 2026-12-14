@@ -594,15 +594,22 @@ export function textMatchesCloneSignature(rawText) {
   return null
 }
 
-function hasVerifiedCoworkLocalAgentEnvelope(body, blocks) {
+function isOfficialLocalAgentSubagentBlock(text) {
+  const t = String(text || '').trimStart()
+  return (
+    t.startsWith("You are an agent for Claude Code, Anthropic's official CLI for Claude.") ||
+    OFFICIAL_CHILD_ONLY_PREFIXES.some((prefix) => t.startsWith(prefix))
+  )
+}
+
+function hasVerifiedLocalAgentBaseEnvelope(body, blocks) {
   if (!blocks.length) return false
   if (!/^x-anthropic-billing-header:[ \t]*/i.test(blocks[0])) return false
   if (!/\bcc_entrypoint=local-agent(?=;|\s|$)/i.test(blocks[0].split(/\r?\n/, 1)[0])) return false
   if (/\bcch=00000(?=;|\s|$)/i.test(blocks[0])) return false
   if (!isValidStrictOfficialUserId(body?.metadata?.user_id)) return false
   const second = String(blocks[1] || '').trimStart()
-  if (!OFFICIAL_IDENTITY_PREFIXES.some((prefix) => second.startsWith(prefix))) return false
-  return blocks.some(isCoworkApplicationDetailsBlock)
+  return OFFICIAL_IDENTITY_PREFIXES.some((prefix) => second.startsWith(prefix))
 }
 
 function isVerifiedDirectCoworkLocalAgent(headers, body, blocks) {
@@ -613,13 +620,19 @@ function isVerifiedDirectCoworkLocalAgent(headers, body, blocks) {
   const match = STRICT_CLAUDE_CLI_UA_RE.exec(ua)
   if (!match || match[2] !== 'local-agent') return false
   if (!DESKTOP_AGENT_SDK_RE.test(ua)) return false
-  return hasVerifiedCoworkLocalAgentEnvelope(body, blocks) && blocks.some(isDesktopAgentApplicationDetailsBlock)
+  if (!hasVerifiedLocalAgentBaseEnvelope(body, blocks)) return false
+  if (blocks.some(isDesktopAgentApplicationDetailsBlock)) return true
+  const firstLine = blocks[0].split(/\r?\n/, 1)[0]
+  if (!/\bcc_is_subagent=true(?=;|\s|$)/i.test(firstLine)) return false
+  if (!isOfficialLocalAgentSubagentBlock(blocks[2])) return false
+  const tools = Array.isArray(body?.tools) ? body.tools : []
+  return tools.length === 0 || hasOfficialOnlyToolSet(tools)
 }
 
 function isVerifiedProxiedCoworkLocalAgent(headers, body, blocks) {
   const ua = headerStr(headers, 'user-agent')
   if (!ua || CLAUDE_CLI_PREFIX_RE.test(ua)) return false
-  return hasVerifiedCoworkLocalAgentEnvelope(body, blocks)
+  return hasVerifiedLocalAgentBaseEnvelope(body, blocks) && blocks.some(isCoworkApplicationDetailsBlock)
 }
 
 /**

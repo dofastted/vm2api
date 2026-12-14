@@ -641,8 +641,26 @@ export function stopPerSlotCodexKernel(exec, opts = {}) {
     const paths = typeof exec === 'object' ? codexKernelPaths(exec) : { socketPath: null, configPath: null }
     if (!child) {
       if (!paths.socketPath || !fs.existsSync(paths.socketPath)) return { ok: true, stopped: false }
+      let original = null
+      try {
+        original = fs.statSync(paths.socketPath)
+      } catch {
+        original = null
+      }
       const health = await codexKernelHealth(exec, { timeoutMs: 500 })
-      if (health.code === 'ENOENT' || health.code === 'ECONNREFUSED') return { ok: true, stopped: false }
+      if (['ENOENT', 'ECONNREFUSED', 'ENOTSOCK'].includes(health.code)) {
+        // Stale socket file with no listener: remove it so hasResidualPerSlotKernel
+        // stops reporting a residual kernel that does not exist. CAS-guarded like
+        // stopDetachedKernel: never unlink a file a spawning kernel re-created.
+        try {
+          if (original) {
+            const current = fs.statSync(paths.socketPath)
+            if (current.dev === original.dev && current.ino === original.ino) fs.unlinkSync(paths.socketPath)
+          }
+        } catch {}
+        clearCodexKernelSocketCache(paths.socketPath)
+        return { ok: true, stopped: false, cleanedStaleSocket: true }
+      }
       // Verify the detached owner; do not interrupt the draining controller.
       if (isOverlap() || handoverRole() !== 'leader') return { ok: false, reason: 'controller_overlap' }
       return stopDetachedKernel(paths, opts)
@@ -1188,6 +1206,18 @@ function hasResidualPerSlotKernel(projectRoot, vmId) {
 async function ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts = {}) {
   const vmId = String(vm?.id || '').trim()
   if (!vmId || !hasResidualPerSlotKernel(projectRoot, vmId)) return { ok: true, stopped: false }
+  const perSlotExec = {
+    vmId,
+    homeDir: path.join(projectRoot, 'vms', vmId, 'cli-home'),
+    vm: vm || { id: vmId },
+  }
+  // Untracked slot whose residual socket has no listener: the file is inert garbage
+  // left by a crashed or recycled ABI 1 kernel. The in-flight gate below exists to
+  // drain a LIVE per-slot kernel; gating on traffic here only re-arms per_slot_busy
+  // on every reconcile while the slot serves normally through the shared kernel.
+  if (!starts.has(vmId) && (await isStalePerSlotSocket(perSlotExec))) {
+    return { ok: true, stopped: false, cleanedStaleSocket: true }
+  }
   const inFlight = effectiveCodexInFlight(vmId)
   const ownSeat = ownsCodexKernelInFlight(vmId, opts.requestLease) ? 1 : 0
   if (inFlight > ownSeat) {
@@ -1196,12 +1226,35 @@ async function ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts = {}) {
   if (!starts.has(vmId) && (isOverlap() || handoverRole() !== 'leader')) {
     return { ok: false, reason: 'controller_overlap' }
   }
-  const perSlotExec = {
-    vmId,
-    homeDir: path.join(projectRoot, 'vms', vmId, 'cli-home'),
-    vm: vm || { id: vmId },
-  }
   return stopPerSlotCodexKernel(perSlotExec, opts)
+}
+
+/**
+ * True when the slot has an untracked codex-kernel.sock with no live listener.
+ * Such a file is removed on detection: a kernel re-spawn re-creates it on bind,
+ * so unlinking cannot race a starting kernel, while leaving it in place makes
+ * `hasResidualPerSlotKernel` report a kernel that does not exist.
+ */
+async function isStalePerSlotSocket(exec) {
+  const paths = codexKernelPaths(exec)
+  if (!paths.socketPath || !fs.existsSync(paths.socketPath)) return false
+  let original = null
+  try {
+    original = fs.statSync(paths.socketPath)
+  } catch {
+    return false
+  }
+  const health = await codexKernelHealth(exec, { timeoutMs: 500 }).catch(() => null)
+  if (!['ENOENT', 'ECONNREFUSED', 'ENOTSOCK'].includes(health?.code)) return false
+  try {
+    // CAS-guard the unlink: a kernel (re)spawn between probe and unlink replaces
+    // the file with a fresh inode — never remove that one.
+    const current = fs.statSync(paths.socketPath)
+    if (current.dev === original.dev && current.ino === original.ino) fs.unlinkSync(paths.socketPath)
+  } catch {}
+  clearCodexKernelSocketCache(paths.socketPath)
+  invalidateCodexKernelHealthCache(exec?.vmId)
+  return true
 }
 
 const HARD_DOWN_CODEX_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
@@ -1221,10 +1274,33 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
     token: shared.token,
   }
 
-  // Single-writer red line: stop any residual ABI 1 per-slot processes before registering accounts.
+  let listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5000 })
+  const liveRefs = new Set(
+    (listed.ok ? listed.accounts : []).map((row) => String(row?.ref || '').trim()).filter(Boolean),
+  )
+
+  // Single-writer red line: stop any residual ABI 1 per-slot processes before
+  // registering accounts. A slot that cannot be drained right now (live per-slot
+  // kernel serving traffic, or an overlapping controller owns the stop) is SKIPPED
+  // instead of aborting the whole reconcile: an aborted boot reconcile leaves every
+  // account unregistered and 404ing `account_unknown` until an operator re-runs it.
+  // Reconcile replaces the registry with the submitted set, so a busy slot whose
+  // account is ALREADY registered stays in the payload — dropping it would evict a
+  // live account; an unregistered one is simply left for on-demand upsert.
+  const skipped = []
+  const registeredVms = []
   for (const vm of activeVms) {
     const stopped = await ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts)
-    if (!stopped.ok) return { ok: false, reason: stopped.reason, vmId: vm.id }
+    if (stopped.ok) {
+      registeredVms.push(vm)
+    } else if (liveRefs.has(String(vm.id).trim())) {
+      registeredVms.push(vm)
+    } else {
+      skipped.push({ ref: String(vm.id).trim(), reason: stopped.reason })
+    }
+  }
+  if (registeredVms.length === 0 && activeVms.length > 0) {
+    return { ok: false, reason: 'all_slots_busy', skipped, socketPath: shared.socketPath }
   }
 
   const buildListWithKernelGens = (listedAccounts = []) => {
@@ -1235,7 +1311,7 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
       }
     }
     const built = []
-    for (const vm of activeVms) {
+    for (const vm of registeredVms) {
       const ref = String(vm.id).trim()
       const cached = sharedAccountState.get(ref)
       const kernelGen = kernelGens.get(ref) || 0
@@ -1250,7 +1326,6 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
     return built
   }
 
-  let listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5000 })
   let revision = listed.ok ? listed.registry_revision : undefined
   let built = buildListWithKernelGens(listed.ok ? listed.accounts : [])
   let ack = await reconcileCodexAccounts(
@@ -1302,6 +1377,7 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
     mode: 'shared',
     registryState: ack.registry_state || 'ready',
     accounts: ack.accounts ?? built.length,
+    skipped,
     socketPath: shared.socketPath,
     tokenPath: shared.tokenPath,
     token: shared.token,
