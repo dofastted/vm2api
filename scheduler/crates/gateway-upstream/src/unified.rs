@@ -3135,61 +3135,37 @@ const PRE_COMMIT_SILENT_DEADLINE_CAP_MS: u64 = 55_000;
 struct SseCollectionDeadline {
     at: tokio::time::Instant,
     pre_commit_ms: u64,
-    idle: Option<Duration>,
+    idle: Duration,
+    silent_cap_applied: bool,
     started: bool,
 }
 
 impl SseCollectionDeadline {
     fn progress(&mut self) {
-        if let Some(idle) = self.idle {
-            self.started = true;
-            self.at = tokio::time::Instant::now() + idle;
-        }
+        self.started = true;
+        self.at = tokio::time::Instant::now() + self.idle;
     }
 
-    fn observe_native(&mut self, frames: &[(Option<String>, String)]) {
-        if self.idle.is_none() {
-            return;
-        }
-        for (name, data) in frames {
-            let event = match name.as_deref() {
-                None | Some("message_start") => serde_json::from_str::<Value>(data).ok(),
-                _ => None,
-            };
-            match name
-                .as_deref()
-                .or_else(|| event.as_ref()?.get("type")?.as_str())
-            {
-                Some("message_start")
-                    if event
-                        .as_ref()
-                        .is_some_and(|value| value["message"].is_object()) =>
-                {
-                    self.progress()
-                }
-                Some(
-                    "content_block_start"
-                    | "content_block_delta"
-                    | "content_block_stop"
-                    | "message_delta"
-                    | "message_stop",
-                ) if self.started => self.progress(),
-                _ => continue,
-            }
-            return;
+    fn observe_sse(&mut self, frames: &[(Option<String>, String)]) {
+        let accept_start = self.silent_cap_applied && !self.started;
+        if frames.iter().any(|(name, data)| {
+            sse_frame_is_substantive_progress(name.as_deref(), data, accept_start)
+        }) {
+            self.progress();
         }
     }
 
     fn timeout(&self) -> CanonicalStreamError {
-        let message = match self.idle.filter(|_| self.started) {
-            Some(idle) => format!(
-                "upstream SSE collection idle timeout ({}ms) exceeded",
-                idle.as_millis()
-            ),
-            None => format!(
+        let message = if self.started {
+            format!(
+                "upstream non-streaming SSE idle timeout ({}ms) exceeded",
+                self.idle.as_millis()
+            )
+        } else {
+            format!(
                 "upstream pre-commit deadline ({}ms) exceeded",
                 self.pre_commit_ms
-            ),
+            )
         };
         CanonicalStreamError {
             code: CompactString::const_new("upstream_timeout"),
@@ -4096,6 +4072,146 @@ fn with_no_retry_header(mut rendered: RenderedClientResponse) -> RenderedClientR
         HeaderName::from_static("x-should-retry"),
         HeaderValue::from_static("false"),
     );
+    rendered
+}
+
+const CONTINUATION_GONE_REASONS: &[&str] = &[
+    "waiting_expired",
+    "handoff_expired",
+    "receipt_expired",
+    "cancelled",
+];
+
+const PARTIAL_CONTINUATION_DETAIL_KEYS: &[&str] = &[
+    "prior_reason",
+    "interrupted_at",
+    "retry_after_sec",
+    "recovery_attempts",
+    "max_recoveries",
+    "recovery_exhausted",
+];
+
+/// Mirror Node's `terminalRelayDetails` (`src/lib/core/errors.mjs`) + `respond.mjs`
+/// `x-should-retry: false` & `Retry-After` forwarding on terminal upstream errors
+/// (CRAG 409 `partial_provider_output_nonretryable` / `refused_continuation_conflict` /
+/// `tool_continuation_account_changed`, 410 `continuation_gone`, or explicit
+/// `error.details.retryable === false` on non-capacity statuses).
+fn apply_terminal_upstream_error_relay(
+    mut rendered: RenderedClientResponse,
+    up_status: StatusCode,
+    up_headers: &HeaderMap,
+    err_text: &str,
+) -> RenderedClientResponse {
+    let status_u16 = up_status.as_u16();
+    // Capacity errors (429 / 529) are excluded on purpose: clients are meant to retry them.
+    if matches!(status_u16, 429 | 529) {
+        return rendered;
+    }
+
+    let parsed = serde_json::from_str::<Value>(err_text).ok();
+    let up_err = parsed.as_ref().and_then(|v| v.get("error"));
+    let up_type = up_err
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let up_details = up_err
+        .and_then(|e| e.get("details"))
+        .and_then(Value::as_object);
+
+    let is_partial_409 =
+        status_u16 == 409 && up_type == Some("partial_provider_output_nonretryable");
+    let is_terminal_conflict_409 = status_u16 == 409
+        && matches!(
+            up_type,
+            Some("refused_continuation_conflict" | "tool_continuation_account_changed")
+        );
+    let is_410 = status_u16 == 410;
+    let explicit_non_retryable = up_details
+        .and_then(|d| d.get("retryable"))
+        .and_then(Value::as_bool)
+        == Some(false);
+
+    if !is_partial_409 && !is_terminal_conflict_409 && !is_410 && !explicit_non_retryable {
+        return rendered;
+    }
+
+    let mut relayed_details = serde_json::Map::new();
+    if let Some(ty) = up_type {
+        relayed_details.insert("upstream_type".to_owned(), Value::String(ty.to_owned()));
+    }
+    relayed_details.insert("upstream_status".to_owned(), Value::from(status_u16));
+    relayed_details.insert("retryable".to_owned(), Value::Bool(false));
+
+    let mut body_retry_after_sec: Option<u64> = None;
+    if is_partial_409 {
+        if let Some(src) = up_details {
+            for &key in PARTIAL_CONTINUATION_DETAIL_KEYS {
+                if let Some(val) = src.get(key) {
+                    let allowed = match val {
+                        Value::String(_) | Value::Bool(_) => true,
+                        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+                        _ => false,
+                    };
+                    if allowed {
+                        if key == "retry_after_sec" {
+                            if let Some(sec) = val.as_u64() {
+                                body_retry_after_sec = Some(sec);
+                            } else if let Some(f) = val.as_f64() {
+                                if f.is_finite() && f > 0.0 {
+                                    body_retry_after_sec = Some(f.ceil() as u64);
+                                }
+                            }
+                        }
+                        relayed_details.insert(key.to_owned(), val.clone());
+                    }
+                }
+            }
+        }
+    } else if is_410 {
+        if let Some(reason) = up_details
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str)
+        {
+            if CONTINUATION_GONE_REASONS.contains(&reason) {
+                relayed_details.insert("reason".to_owned(), Value::String(reason.to_owned()));
+            }
+        }
+    }
+
+    rendered = with_no_retry_header(rendered);
+
+    if !rendered.headers.contains_key(http::header::RETRY_AFTER) {
+        if let Some(hdr_val) = up_headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hv) = HeaderValue::from_str(hdr_val) {
+                rendered.headers.insert(http::header::RETRY_AFTER, hv);
+            }
+        } else if let Some(sec) = body_retry_after_sec.filter(|&s| s > 0) {
+            if let Ok(hv) = HeaderValue::from_str(&sec.to_string()) {
+                rendered.headers.insert(http::header::RETRY_AFTER, hv);
+            }
+        }
+    }
+
+    if let Ok(mut body_val) = serde_json::from_slice::<Value>(&rendered.body) {
+        if let Some(err_obj) = body_val.get_mut("error").and_then(Value::as_object_mut) {
+            if is_partial_409 || is_terminal_conflict_409 {
+                if let Some(ty) = up_type {
+                    err_obj.insert("type".to_owned(), Value::String(ty.to_owned()));
+                }
+            }
+            err_obj.insert("details".to_owned(), Value::Object(relayed_details));
+            if let Ok(bytes) = serde_json::to_vec(&body_val) {
+                rendered.body = Bytes::from(bytes);
+            }
+        }
+    }
+
     rendered
 }
 
@@ -9073,7 +9189,12 @@ impl FailoverRunner {
                             if replaced_with_400_copy {
                                 with_no_retry_header(r)
                             } else {
-                                r
+                                apply_terminal_upstream_error_relay(
+                                    r,
+                                    up_status,
+                                    &up_headers,
+                                    &err_text,
+                                )
                             }
                         }
                     };
@@ -9226,10 +9347,9 @@ impl FailoverRunner {
                     let mut collection = SseCollectionDeadline {
                         at: tokio::time::Instant::from_std(deadline),
                         pre_commit_ms: eff_deadline_ms,
-                        idle: (upstream_is_sse
-                            && deadline == local_deadline
-                            && eff_deadline_ms < eff_cfg.total_retry_deadline_ms)
-                            .then(|| Duration::from_millis(eff_cfg.stream_idle_timeout_ms)),
+                        idle: Duration::from_millis(eff_cfg.stream_idle_timeout_ms.max(1)),
+                        silent_cap_applied: deadline == local_deadline
+                            && eff_deadline_ms < eff_cfg.total_retry_deadline_ms,
                         started: false,
                     };
                     // --- Non-Streaming Client (`stream = false`) ---
@@ -9308,7 +9428,7 @@ impl FailoverRunner {
                                             break;
                                         }
                                         let batch = framer.push_bytes(&chunk);
-                                        collection.observe_native(&batch);
+                                        collection.observe_sse(&batch);
                                         frames.extend(batch);
                                     }
                                     Ok(Some(Err(e))) => {
@@ -13864,6 +13984,48 @@ impl ExtraBillingUsage {
     }
 }
 
+/// Returns `true` when an SSE frame carries substantive provider generation progress
+/// (as opposed to stream-open stubs or keepalive pings). Used by non-streaming SSE
+/// assembly so active long responses past the 55s pre-commit deadline switch to the
+/// per-progress `stream_idle_timeout_ms`, while pre-commit ping-only stalls still fail
+/// fast at `total_retry_deadline_ms`.
+fn sse_frame_is_substantive_progress(
+    ev_name: Option<&str>,
+    data: &str,
+    accept_start: bool,
+) -> bool {
+    let ev = ev_name.map(str::trim).unwrap_or("");
+    if ev.eq_ignore_ascii_case("ping")
+        || ev.eq_ignore_ascii_case("keepalive")
+        || ev.eq_ignore_ascii_case("response.created")
+        || ev.eq_ignore_ascii_case("response.in_progress")
+    {
+        return false;
+    }
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return false;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let ty = val.get("type").and_then(Value::as_str).unwrap_or(ev);
+        if ev.eq_ignore_ascii_case("message_start") || ty.eq_ignore_ascii_case("message_start") {
+            return accept_start
+                && ty.eq_ignore_ascii_case("message_start")
+                && val["message"].is_object();
+        }
+        if let Some(ty) = val.get("type").and_then(Value::as_str) {
+            if ty.eq_ignore_ascii_case("ping")
+                || ty.eq_ignore_ascii_case("keepalive")
+                || ty.eq_ignore_ascii_case("response.created")
+                || ty.eq_ignore_ascii_case("response.in_progress")
+            {
+                return false;
+            }
+        }
+    }
+    !ev.eq_ignore_ascii_case("message_start")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn collect_full_response_from_upstream(
     up_stream: &mut UnifiedRawStream,
@@ -14008,7 +14170,9 @@ async fn collect_full_response_from_upstream(
             }
             let mut evs = Vec::new();
             if upstream_is_sse {
-                for (ev_name, data) in framer.push_bytes(&chunk) {
+                let batch = framer.push_bytes(&chunk);
+                collection.observe_sse(&batch);
+                for (ev_name, data) in batch {
                     extra_billing.maybe_merge_raw_str(&data);
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut evs)
@@ -14038,16 +14202,14 @@ async fn collect_full_response_from_upstream(
                             is_context_length_exceeded: false,
                         })?;
                 }
-            }
-            if evs.iter().any(|event| {
-                !matches!(
-                    event,
-                    FlatStreamEvent::KeepAlive
-                        | FlatStreamEvent::Error(_)
-                        | FlatStreamEvent::Usage(_)
-                )
-            }) {
-                collection.progress();
+                if evs.iter().any(|e| {
+                    !matches!(
+                        e,
+                        FlatStreamEvent::MessageStart { .. } | FlatStreamEvent::KeepAlive
+                    )
+                }) {
+                    collection.progress();
+                }
             }
             push_batch(
                 evs,
@@ -14960,21 +15122,24 @@ mod tests {
         let mut deadline = SseCollectionDeadline {
             at: first,
             pre_commit_ms: 55_000,
-            idle: Some(Duration::from_secs(180)),
+            idle: Duration::from_secs(180),
+            silent_cap_applied: true,
             started: false,
         };
         let ping = [(Some("ping".into()), r#"{"type":"ping"}"#.into())];
-        deadline.observe_native(&ping);
-        deadline.observe_native(&[(Some("message_start".into()), "{}".into())]);
+        deadline.observe_sse(&ping);
+        deadline.observe_sse(&[(Some("message_start".into()), "{}".into())]);
         assert_eq!(deadline.at, first);
         assert!(deadline.timeout().retryable);
-        deadline.observe_native(&[(
+        let start = [(
             None,
             r#"{"type":"message_start","message":{"id":"msg_test"}}"#.into(),
-        )]);
+        )];
+        deadline.observe_sse(&start);
         let idle = deadline.at;
         assert!(idle > first);
-        deadline.observe_native(&ping);
+        deadline.observe_sse(&ping);
+        deadline.observe_sse(&start);
         assert_eq!(deadline.at, idle);
         assert!(!deadline.timeout().retryable);
         assert!(deadline.timeout().message.contains("idle timeout"));
