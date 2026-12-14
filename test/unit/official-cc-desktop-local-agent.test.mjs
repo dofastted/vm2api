@@ -161,6 +161,33 @@ describe('Claude Desktop 2.1.345 local-agent verification', () => {
     assert.equal(verdict.official, false)
     assert.ok(verdict.failReasons.includes('clone:omp_local_agent'))
   })
+
+  const { localAgentFp3 } = COMPAT_FIXTURE
+  for (const { name, entrypoint = 'local-agent', turns, fp3, omitEnvelope, failure } of localAgentFp3.cases) {
+    it(`#3920 ${name}`, () => {
+      const version = '2.1.345'
+      const sdk = entrypoint === 'cli' ? '' : ', agent-sdk/0.3.345'
+      const headers = makeDesktop21345Headers({ 'user-agent': `claude-cli/${version} (external, ${entrypoint}${sdk})` })
+      const body = makeDesktop21345Body({
+        messages: turns.map((turn) => ({
+          role: 'user',
+          content: turn.map((block) => ({ type: 'text', text: localAgentFp3.blocks[block] })),
+        })),
+      })
+      const fingerprint = computeFingerprintFromTextUtf16(localAgentFp3.blocks[fp3], version)
+      body.system[0].text = `x-anthropic-billing-header: cc_version=${version}.${fingerprint}; cc_entrypoint=${entrypoint};`
+      if (entrypoint !== 'local-agent') {
+        body.system[1].text = "You are Claude Code, Anthropic's official CLI for Claude."
+        body.tools = ['Bash', 'Read', 'Edit'].map((tool) => ({ name: tool, input_schema: { type: 'object' } }))
+      }
+      if (omitEnvelope || entrypoint !== 'local-agent') body.system.pop()
+
+      const verdict = verifyOfficialClaudeCode(headers, body)
+      assert.deepEqual(verdict.failReasons, failure ? [failure] : [])
+      assert.equal(verdict.official, !failure)
+      assert.equal(verdict.billing.fp3Verified, failure !== 'fp3_mismatch')
+    })
+  }
 })
 
 describe('Agent SDK web_search side-query verification (#4038, #4113)', () => {

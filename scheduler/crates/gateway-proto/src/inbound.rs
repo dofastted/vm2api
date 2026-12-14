@@ -1608,6 +1608,7 @@ fn text_from_content_block(block: &Value) -> &str {
 fn candidate_first_user_texts(
     messages: Option<&Value>,
     allow_all_first_user_text_blocks: bool,
+    allow_leading_desktop_reminders: bool,
 ) -> Vec<String> {
     let Some(arr) = messages.and_then(Value::as_array) else {
         return vec![String::new()];
@@ -1637,6 +1638,20 @@ fn candidate_first_user_texts(
             saw_first_user = true;
             let raw_first = first_text_from_message(msg).unwrap_or("");
             add_cand(&mut out, raw_first);
+            if let Some(blocks) = content_arr.filter(|_| allow_leading_desktop_reminders) {
+                // Desktop local-agent can hash a whole reminder before the first user text (#3920).
+                for block in blocks {
+                    let text = text_from_content_block(block);
+                    if !trim_left_ascii(text).starts_with("<system-reminder>") {
+                        break;
+                    }
+                    let parsed = consume_leading_meta_wrappers(text);
+                    if !parsed.valid || parsed.count != 1 || !parsed.stripped.is_empty() {
+                        break;
+                    }
+                    add(&mut out, text);
+                }
+            }
             if allow_all_first_user_text_blocks {
                 if let Some(blocks) = content_arr {
                     for block in blocks {
@@ -2107,7 +2122,10 @@ pub fn verify_billing_header(
     if !base.version.is_empty() && !base.fp3.is_empty() {
         if let Some(msgs) = messages {
             let allow_all = base.entrypoint.eq_ignore_ascii_case("claude-desktop-3p");
-            let cands = candidate_first_user_texts(Some(msgs), allow_all);
+            let allow_leading_desktop_reminders =
+                base.entrypoint.eq_ignore_ascii_case("local-agent");
+            let cands =
+                candidate_first_user_texts(Some(msgs), allow_all, allow_leading_desktop_reminders);
             if cands
                 .iter()
                 .any(|txt| compute_fingerprint_from_text_utf16(txt, &base.version) == base.fp3)
