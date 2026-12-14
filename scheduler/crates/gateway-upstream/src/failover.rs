@@ -1919,6 +1919,8 @@ impl FailoverRunner {
                     non_empty(&req.session_id),
                     Some(&routing_snap.raw),
                 );
+                let keepalive_ms =
+                    gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
                 drop(routing_snap);
                 let pump_meta = PumpMetadata {
                     request_id: ctx.request_id.clone(),
@@ -1984,6 +1986,7 @@ impl FailoverRunner {
                         processor,
                         tx_watch,
                         upstream_body,
+                        keepalive_ms,
                         pump_meta,
                     )
                     .await;
@@ -3541,8 +3544,10 @@ async fn run_committed_stream_pump(
     mut processor: SseStreamProcessor,
     tx_watch: mpsc::Sender<Bytes>,
     mut upstream_body: UpstreamBody,
+    keepalive_ms: u64,
     meta: PumpMetadata,
 ) {
+    let mut keepalive = crate::unified::StreamKeepalive::new(keepalive_ms);
     let mut downstream_aborted = false;
     let mut stream_err: Option<UpstreamStreamError> = None;
     let mut lease_heartbeat = tokio::time::interval(
@@ -3552,43 +3557,48 @@ async fn run_committed_stream_pump(
     let _ = lease_heartbeat.tick().await;
 
     loop {
-        tokio::select! {
-            biased;
-            _ = tx_watch.closed() => {
-                downstream_aborted = true;
+        let next = keepalive
+            .wait_for_chunk(
+                upstream_body.next_chunk(),
+                &tx_watch,
+                &mut lease_heartbeat,
+                || {
+                    let _ = engine.heartbeat(HeartbeatRequest {
+                        controller_epoch: CompactString::default(),
+                        lease_ids: vec![guard.lease_id().clone()],
+                    });
+                },
+                crate::unified::KeepaliveTarget::Raw(
+                    &mut processor,
+                    "anthropic.messages",
+                    meta.user_agent.as_deref().unwrap_or_default(),
+                ),
+            )
+            .await;
+        let Ok(next) = next else {
+            downstream_aborted = true;
+            break;
+        };
+        match next {
+            Some(Ok(chunk)) => match keepalive.push_raw(&mut processor, &chunk).await {
+                Ok(()) => {}
+                Err(ProtoError::DownstreamClosed) => {
+                    downstream_aborted = true;
+                    break;
+                }
+                Err(err) => {
+                    stream_err = Some(UpstreamStreamError::new(
+                        crate::error::UpstreamTransportKind::Protocol,
+                        err.to_string(),
+                    ));
+                    break;
+                }
+            },
+            Some(Err(err)) => {
+                stream_err = Some(err);
                 break;
             }
-            _ = lease_heartbeat.tick() => {
-                let _ = engine.heartbeat(HeartbeatRequest {
-                    controller_epoch: CompactString::default(),
-                    lease_ids: vec![guard.lease_id().clone()],
-                });
-            }
-            next = upstream_body.next_chunk() => {
-                match next {
-                    Some(Ok(chunk)) => {
-                        match processor.push_chunk(&chunk).await {
-                            Ok(()) => {}
-                            Err(ProtoError::DownstreamClosed) => {
-                                downstream_aborted = true;
-                                break;
-                            }
-                            Err(err) => {
-                                stream_err = Some(UpstreamStreamError::new(
-                                    crate::error::UpstreamTransportKind::Protocol,
-                                    err.to_string(),
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                    Some(Err(err)) => {
-                        stream_err = Some(err);
-                        break;
-                    }
-                    None => break,
-                }
-            }
+            None => break,
         }
     }
 
