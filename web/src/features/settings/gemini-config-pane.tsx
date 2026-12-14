@@ -1198,8 +1198,8 @@ export function GeminiConfigPane({
           <div className='grid gap-4 border-t pt-4 sm:grid-cols-3'>
             <StepperSetting
               id='gemini-max-concurrency'
-              label='API Key 默认并发槽位'
-              desc='单个 Google API Key 模式可同时处理的最大并发请求槽位数（默认 20）；OAuth / Antigravity 由调度器固定为单账号 1 在途隔离。'
+              label='单账号默认并发槽位'
+              desc='单个 Google 账号可同时处理的最大并发请求槽位数（默认 20）。'
               value={maxConc}
               min={1}
               max={64}

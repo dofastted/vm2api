@@ -79,9 +79,8 @@ use gateway_platform::codex_oauth::{
 };
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
-    GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id,
-    derive_scoped_gemini_conversation_id_with_reset, is_valid_gemini_conversation_id,
-    resolve_gemini_default_google_search,
+    GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id_with_reset,
+    is_valid_gemini_conversation_id, resolve_gemini_default_google_search,
 };
 use gateway_platform::google_interactions::{
     GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode,
@@ -1330,7 +1329,6 @@ impl SseEventFramer {
 enum UnifiedRawStream {
     Crag(crate::crag_uds::CragBodyStream),
     CodexOrGemini(CodexBodyStream),
-    Gemini(crate::gemini_turn::GeminiBody),
     ApiDirect(crate::api_direct::ApiDirectBodyStream),
 }
 
@@ -1339,7 +1337,6 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.next_chunk().await,
             Self::CodexOrGemini(s) => s.next_chunk().await,
-            Self::Gemini(body) => body.next_chunk().await,
             Self::ApiDirect(s) => s.next_chunk().await,
         }
     }
@@ -1348,42 +1345,15 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.collect_bounded(max_bytes).await,
             Self::CodexOrGemini(s) => s.collect_bounded(max_bytes).await,
-            Self::Gemini(body) => body.collect_bounded(max_bytes).await,
             Self::ApiDirect(s) => s.collect_bounded(max_bytes).await,
-        }
-    }
-
-    fn submission_uncertain(&self, error: &CanonicalStreamError) -> bool {
-        matches!(self, Self::Gemini(body) if body.turn.is_some() || matches!(
-            error.code.as_str(),
-            "upstream_empty_stream" | "upstream_truncated_empty" | "truncated_response"
-                | "upstream_truncated" | "upstream_decode_error"
-        ))
-    }
-
-    async fn abort_gemini_turn_for_failover(&mut self) {
-        if let Self::Gemini(body) = self {
-            body.abort_for_failover().await;
         }
     }
 }
 
-/// Classify retryable Gemini turn-isolation 503 errors (`"Gemini turn unavailable"`) so they
-/// enter `resolve_unified_pre_commit_failure` and activate account failover instead of returning
-/// 503 immediately.
-///
-/// Returns `Some((error_class, hard_exclude_node))`:
-/// - `gemini_operation_busy` / `gemini_turn_state_unavailable`: `ErrorClass::KernelBusy`
-///   (zero node health penalty; excludes this node for the remainder of the request and switches
-///   to another eligible account).
-/// - `gemini_submission_uncertain` / `gemini_turn_binding_unavailable` /
-///   `gemini_environment_required`: `ErrorClass::Server5xx` + hard-exclude this node so we never
-///   replay onto an uncertain or misconfigured account, switching immediately to another account.
-///
-/// Non-retryable hard blocks (e.g. Claude `license_binding_mismatch` 403, `gemini_waf_required`,
-/// `google_ai_plan_reauth_required`, `gemini_turn_envelope_required`, `gemini_cancel_target_invalid`)
-/// return `None` and stay terminal `Blocked`.
-fn classify_retryable_gemini_turn_blocked(
+/// Classify retryable Gemini kernel 503 errors (`gemini_maintenance_draining`) so they enter
+/// `resolve_unified_pre_commit_failure` and activate account failover instead of returning 503
+/// immediately.
+fn classify_retryable_gemini_blocked(
     target_channel: TargetChannel,
     http_status: u16,
     code: &str,
@@ -1393,12 +1363,6 @@ fn classify_retryable_gemini_turn_blocked(
     }
     match code {
         "gemini_maintenance_draining" => Some((ErrorClass::KernelBusy, false)),
-        "gemini_operation_busy" | "gemini_turn_state_unavailable" => {
-            Some((ErrorClass::KernelBusy, true))
-        }
-        "gemini_submission_uncertain"
-        | "gemini_turn_binding_unavailable"
-        | "gemini_environment_required" => Some((ErrorClass::Server5xx, true)),
         _ => None,
     }
 }
@@ -6596,29 +6560,6 @@ impl FailoverRunner {
         } else {
             ctx.request_id.clone()
         };
-        let turn_session = (model_family == ModelFamily::Gemini
-            && has_stable_scheduler_session
-            && !is_ephemeral_probe
-            && (!derived_skip_session_gate || direct_continuation_binding.is_some()))
-        .then(|| {
-            let owner = ctx
-                .api_key
-                .owner_id
-                .as_deref()
-                .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
-                .map(|id| format!("user:{id}"));
-            derive_scoped_gemini_conversation_id(
-                owner.as_deref(),
-                Some(origin_pool_id.as_str()),
-                Some(if ctx.api_key.id.is_empty() {
-                    "anon"
-                } else {
-                    ctx.api_key.id.as_str()
-                }),
-                "",
-                session_id.as_str(),
-            )
-        });
         let build_acq_req = |attempt_no: u32,
                              mut excluded: Vec<NodeKey>,
                              transient_tried: Vec<NodeKey>,
@@ -6985,11 +6926,6 @@ impl FailoverRunner {
             };
 
             let node = &acquired.selected_node;
-            let turn_snapshot =
-                (node.node_type == NodeType::GeminiEnv).then(|| self.engine().config_snapshot());
-            let turn_binding = turn_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.raw.gemini_turn_bindings.get(&node.node_key));
             // Build `TargetChannel` and `SlotContext` for this attempt before cutover check so
             // `ApiDirect` channels inherit their paired platform switch (`anthropic` / `codex` / `gemini`).
             let vm_rec = self.fleet_store().get_vm(node.node_id.as_str());
@@ -7659,24 +7595,6 @@ impl FailoverRunner {
                         .filter(|s| !s.is_empty())
                         .or(effective_pre_session_id.as_deref())
                 };
-                if target_channel == TargetChannel::GeminiCrag
-                    && !turn_binding.is_some_and(|entry| entry.api_key)
-                    && !gemini_waf_cfg.waf_enabled
-                {
-                    if let Some((guard, _)) = active_lease.take() {
-                        let _ = guard.release_aborted(Some("gemini_waf_required".into()));
-                    }
-                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                        inbound_proto,
-                        &CanonicalStreamError {
-                            code: "gemini_waf_required".into(),
-                            message: "Gemini WAF is required".to_owned(),
-                            status: 503,
-                            retryable: false,
-                            is_context_length_exceeded: false,
-                        },
-                    )));
-                }
                 let mut pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
                     self.sanitizer_prefix_cache(),
                     target_channel,
@@ -7774,8 +7692,6 @@ impl FailoverRunner {
                         log_cfg.capture_outbound,
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
-                        turn_binding,
-                        turn_session.as_deref(),
                         Some(deadline),
                     ),
                 )
@@ -7822,7 +7738,7 @@ impl FailoverRunner {
                             message,
                         }) => {
                             if let Some((error_class, hard_exclude_this_node)) =
-                                classify_retryable_gemini_turn_blocked(
+                                classify_retryable_gemini_blocked(
                                     target_channel,
                                     http_status,
                                     code.as_str(),
@@ -9799,10 +9715,6 @@ impl FailoverRunner {
                                     force_non_retryable = true;
                                 }
                             }
-                            let uncertain_gemini_turn = up_stream.submission_uncertain(&err);
-                            if uncertain_gemini_turn {
-                                up_stream.abort_gemini_turn_for_failover().await;
-                            }
                             let mut pending = if matches!(
                                 target_channel,
                                 TargetChannel::GeminiCrag
@@ -9815,9 +9727,6 @@ impl FailoverRunner {
                             } else {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                             };
-                            if uncertain_gemini_turn {
-                                pending.retry_same_account = false;
-                            }
                             if force_non_retryable {
                                 pending.canonical.retryable = false;
                                 pending.retry_same_account = false;
@@ -9858,11 +9767,6 @@ impl FailoverRunner {
                             {
                                 UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                 UnifiedAttemptFailureAction::SwitchToNextNode => {
-                                    if uncertain_gemini_turn
-                                        && !hard_exclude_nodes.contains(&node.node_key)
-                                    {
-                                        hard_exclude_nodes.push(node.node_key.clone());
-                                    }
                                     last_attempt_log_snap = Some(make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
                                         None,
@@ -10873,10 +10777,6 @@ impl FailoverRunner {
                                         force_non_retryable = true;
                                     }
                                 }
-                                let uncertain_gemini_turn = up_stream.submission_uncertain(&err);
-                                if uncertain_gemini_turn {
-                                    up_stream.abort_gemini_turn_for_failover().await;
-                                }
                                 let mut pending = if matches!(
                                     target_channel,
                                     TargetChannel::GeminiCrag
@@ -10893,9 +10793,6 @@ impl FailoverRunner {
                                         true,
                                     )
                                 };
-                                if uncertain_gemini_turn {
-                                    pending.retry_same_account = false;
-                                }
                                 if force_non_retryable {
                                     pending.canonical.retryable = false;
                                     pending.retry_same_account = false;
@@ -10936,11 +10833,6 @@ impl FailoverRunner {
                                 {
                                     UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                     UnifiedAttemptFailureAction::SwitchToNextNode => {
-                                        if uncertain_gemini_turn
-                                            && !hard_exclude_nodes.contains(&node.node_key)
-                                        {
-                                            hard_exclude_nodes.push(node.node_key.clone());
-                                        }
                                         last_attempt_log_snap = Some(make_post_dispatch_log_snap(
                                             Some(up_status.as_u16() as i32),
                                             None,
@@ -11713,8 +11605,6 @@ impl FailoverRunner {
             None,
             &ResolvedPromptPolicy::default(),
             None,
-            None,
-            None,
         )
         .await
     }
@@ -11825,8 +11715,6 @@ impl FailoverRunner {
         capture_outbound: bool,
         resolved_cache_ttl: Option<ProtoCacheTtl>,
         prompt_policy: &ResolvedPromptPolicy,
-        turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
-        turn_session: Option<&str>,
         pre_commit_deadline: Option<Instant>,
     ) -> Result<
         (
@@ -12393,7 +12281,7 @@ impl FailoverRunner {
             }
             TargetChannel::GeminiCrag => {
                 let default_google_search = resolve_gemini_default_google_search(routing_raw);
-                let mut outbound = GeminiNativeBuilder::default()
+                let outbound = GeminiNativeBuilder::default()
                     .with_default_google_search(default_google_search)
                     .fill(draft, slot_ctx)
                     .map_err(|e| {
@@ -12433,14 +12321,7 @@ impl FailoverRunner {
                 });
                 let mut resp = self
                     .gemini_client()
-                    .dispatch_turn(
-                        vm_rec,
-                        &mut outbound,
-                        fb_timeout,
-                        idle_timeout,
-                        turn_binding,
-                        turn_session,
-                    )
+                    .dispatch_gemini(vm_rec, &outbound, fb_timeout, idle_timeout)
                     .await?;
                 if resp.status == StatusCode::NOT_FOUND
                     && outbound.endpoint_path.ends_with("/responses/compact")
@@ -12472,14 +12353,7 @@ impl FailoverRunner {
                     };
                     resp = self
                         .gemini_client()
-                        .dispatch_turn(
-                            vm_rec,
-                            &mut fallback,
-                            compact_fb_timeout,
-                            idle_timeout,
-                            turn_binding,
-                            turn_session,
-                        )
+                        .dispatch_gemini(vm_rec, &fallback, compact_fb_timeout, idle_timeout)
                         .await?;
                 }
                 let mut dec = GeminiUpstreamEventDecoder::new(
@@ -12515,7 +12389,7 @@ impl FailoverRunner {
                 Ok((
                     resp.status,
                     resp.headers,
-                    UnifiedRawStream::Gemini(resp.body),
+                    UnifiedRawStream::CodexOrGemini(resp.body),
                     AnyUpstreamDecoder::Gemini(Box::new(dec)),
                     attempt_meta,
                 ))
@@ -13602,9 +13476,6 @@ async fn hold_until_first_stream_commit(
                                 | FlatStreamEvent::Error(_)
                         )
                     }) {
-                        if let UnifiedRawStream::Gemini(body) = up_stream {
-                            body.complete().await;
-                        }
                         return Err(err.clone());
                     }
                 }
@@ -23234,7 +23105,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_activate_failover() {
+    async fn gemini_empty_stream_failover_and_compact_overflow_retry() {
         use crate::CragGeminiClient;
         use gateway_risk::UnifiedPreDispatchGate;
         use gateway_store::FleetSnapshotStore;
@@ -23326,20 +23197,18 @@ mod tests {
 
         #[derive(Clone, Copy)]
         enum SlotAMode {
-            Ok,
-            GatewayTimeout504,
             Empty200Eof,
             CompactOverflowOver(usize),
         }
 
         let tmp_dir = std::env::temp_dir().join(format!(
-            "kin-gem-turn-503-{}",
+            "kin-gem-eof-compact-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let sock_path = tmp_dir.join("craggemini.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
-        let slot_a_mode = Arc::new(Mutex::new(SlotAMode::Ok));
+        let slot_a_mode = Arc::new(Mutex::new(SlotAMode::Empty200Eof));
         let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let body_lens: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
         let mode_ref = Arc::clone(&slot_a_mode);
@@ -23367,34 +23236,16 @@ mod tests {
                                 .unwrap_or(0);
                             hits_ref.lock().unwrap().push(path.clone());
                             lens_ref.lock().unwrap().push(body_bytes);
-                            if path.ends_with("/cancel") {
-                                return Ok::<_, hyper::Error>(
-                                    http::Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header("content-type", "application/json")
-                                        .body(http_body_util::Full::new(Bytes::from_static(
-                                            br#"{"cancelled":false}"#,
-                                        )))
-                                        .unwrap(),
-                                );
-                            }
                             if path.contains("/genv-a") {
                                 match mode {
-                                    SlotAMode::GatewayTimeout504 => {
-                                        return Ok(http::Response::builder()
-                                            .status(StatusCode::GATEWAY_TIMEOUT)
-                                            .header("content-type", "application/json")
-                                            .body(http_body_util::Full::new(Bytes::from_static(
-                                                br#"{"error":{"code":"gemini_inference_timeout","message":"timed out"}}"#,
-                                            )))
-                                            .unwrap());
-                                    }
                                     SlotAMode::Empty200Eof => {
-                                        return Ok(http::Response::builder()
-                                            .status(StatusCode::OK)
-                                            .header("content-type", "text/event-stream")
-                                            .body(http_body_util::Full::new(Bytes::new()))
-                                            .unwrap());
+                                        return Ok::<_, hyper::Error>(
+                                            http::Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header("content-type", "text/event-stream")
+                                                .body(http_body_util::Full::new(Bytes::new()))
+                                                .unwrap(),
+                                        );
                                     }
                                     SlotAMode::CompactOverflowOver(cap) if body_bytes > cap => {
                                         return Ok(http::Response::builder()
@@ -23405,7 +23256,7 @@ mod tests {
                                             )))
                                             .unwrap());
                                     }
-                                    SlotAMode::CompactOverflowOver(_) | SlotAMode::Ok => {}
+                                    SlotAMode::CompactOverflowOver(_) => {}
                                 }
                             }
                             Ok(http::Response::builder()
@@ -23485,12 +23336,7 @@ mod tests {
             proxy_id: Some(CompactString::from(proxy)),
             ..Default::default()
         };
-        let valid_binding = |proxy: &str| scheduler_proto::GeminiTurnBinding {
-            api_key: false,
-            resources: vec![crate::gemini_turn::digest(&format!("proxy:{proxy}"))],
-        };
-        let build_runner = |bindings: BTreeMap<NodeKey, scheduler_proto::GeminiTurnBinding>,
-                            include_b: bool| {
+        let build_runner = |include_b: bool| {
             let clock = Arc::new(ManualClock::new(100_000));
             let engine = Arc::new(SchedulerEngine::with_clock(
                 EngineOptions::default(),
@@ -23531,7 +23377,6 @@ mod tests {
                 config_snapshot: ConfigSnapshot {
                     config_version: 1,
                     nodes,
-                    gemini_turn_bindings: bindings,
                     pools: vec![PoolConfig {
                         id: CompactString::const_new("__virtual_gemini__"),
                         members,
@@ -23551,7 +23396,7 @@ mod tests {
             );
             let usage = Arc::new(Mutex::new(Vec::new()));
             let attempts = Arc::new(Mutex::new(Vec::new()));
-            let runner = FailoverRunner::new(
+            FailoverRunner::new(
                 Arc::clone(&engine),
                 Arc::new(QaTestAuthStore),
                 Arc::clone(&fleet),
@@ -23567,12 +23412,11 @@ mod tests {
                 )),
                 api_direct,
             )
-            .with_gemini_client(Arc::clone(&gemini_client));
-            (runner, engine, gemini_client, usage, attempts)
+            .with_gemini_client(Arc::clone(&gemini_client))
         };
 
         let api_key = ApiKeyAuthRecord {
-            id: CompactString::const_new("ak-gem-503"),
+            id: CompactString::const_new("ak-gem-eof"),
             status: CompactString::const_new("active"),
             allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
             ..Default::default()
@@ -23611,184 +23455,12 @@ mod tests {
             }
         };
 
-        // 1) `gemini_operation_busy` (503 "Gemini turn unavailable"):
-        //    When `genv-a` already holds an active turn, a concurrent request switches to `genv-b`
-        //    and succeeds 200 OK with ZERO health penalty / cooldown on `genv-a`!
-        {
-            *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
-            hits.lock().unwrap().clear();
-            let mut bindings = BTreeMap::new();
-            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-            bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-            let (runner, engine, gemini_client, _usage, attempts) = build_runner(bindings, true);
-            // Hold `genv-a` active in `TurnPool` without reading its body yet.
-            let mut held_outbound = gateway_platform::OutboundRequest {
-                endpoint_path: CompactString::const_new("/internal/v1/accounts/genv-a/messages"),
-                headers: HeaderMap::new(),
-                payload: gateway_platform::gemini_native::GeminiNativePayload {
-                    model: Some("gemini-2.5-pro".to_owned()),
-                    contents: vec![json!({"role":"user","parts":[{"text":"hold"}]})],
-                    ..Default::default()
-                },
-                transport_envelope: Some(json!({"model":"gemini-2.5-pro","body":{"contents":[]}})),
-            };
-            let mut held_resp = gemini_client
-                .dispatch_turn(
-                    Some(&make_vm("genv-a", "proxy-a")),
-                    &mut held_outbound,
-                    Duration::from_secs(2),
-                    Duration::from_secs(2),
-                    Some(&valid_binding("proxy-a")),
-                    None,
-                )
-                .await
-                .unwrap();
-
-            let out = runner
-                .execute_unified(make_gem_req("req-busy-switch", "sess-busy-1", false))
-                .await
-                .unwrap();
-            let UnifiedExecutionOutcome::Immediate(resp) = out else {
-                panic!("expected immediate 200 non-stream response after failover");
-            };
-            assert_eq!(resp.status, StatusCode::OK);
-            let body_text = String::from_utf8_lossy(&resp.body);
-            assert!(body_text.contains("hello from genv-b"), "got: {body_text}");
-            let (cd_a, sink_a, _, _) = engine.node_health_snapshot("gemini_env:genv-a");
-            assert_eq!(cd_a, 0, "busy slot must not be cooled down");
-            assert_eq!(sink_a, 0, "busy slot must not be sunk");
-            assert!(
-                attempts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|a| a.error_code.as_deref() == Some("gemini_operation_busy")
-                        && a.action.as_deref() == Some("switch")),
-                "expected switch attempt row for gemini_operation_busy"
-            );
-            let _ = held_resp.body.collect_bounded(1024).await;
-        }
-
-        // 2) `gemini_submission_uncertain` (503 "Gemini turn unavailable" from 504 + negative cancel):
-        //    Must switch to `genv-b` even with the SAME stable `session_id`, while cancelling and
-        //    quarantining `genv-a` (never replaying `genv-a`).
-        {
-            *slot_a_mode.lock().unwrap() = SlotAMode::GatewayTimeout504;
-            hits.lock().unwrap().clear();
-            let mut bindings = BTreeMap::new();
-            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-            bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-            let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
-
-            let out = runner
-                .execute_unified(make_gem_req("req-uncertain-switch", "sess-shared-2", true))
-                .await
-                .unwrap();
-            let UnifiedExecutionOutcome::Stream(mut stream_resp) = out else {
-                panic!("expected streaming 200 OK after switching from uncertain 504 slot");
-            };
-            assert_eq!(stream_resp.status, StatusCode::OK);
-            let mut chunks = Vec::new();
-            while let Some(c) = stream_resp.body_rx.recv().await {
-                chunks.extend_from_slice(&c);
-            }
-            let text = String::from_utf8_lossy(&chunks);
-            assert!(text.contains("hello from genv-b"), "got: {text}");
-            let recorded_hits = hits.lock().unwrap().clone();
-            assert_eq!(
-                recorded_hits
-                    .iter()
-                    .filter(|p| p.starts_with("/internal/v1/accounts/genv-a")
-                        && p.ends_with("/messages"))
-                    .count(),
-                1,
-                "uncertain slot genv-a must never be replayed: {recorded_hits:?}"
-            );
-            assert_eq!(
-                recorded_hits
-                    .iter()
-                    .filter(|p| p.starts_with("/internal/v1/accounts/genv-b")
-                        && p.ends_with("/messages"))
-                    .count(),
-                1,
-                "expected failover dispatch onto genv-b: {recorded_hits:?}"
-            );
-            assert!(
-                engine
-                    .transient_ban_snapshot("gemini_env:genv-a")
-                    .1
-                    .is_some(),
-                "uncertain 504 slot genv-a should get transient Server5xx ban"
-            );
-            assert!(
-                attempts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(
-                        |a| a.error_code.as_deref() == Some("gemini_submission_uncertain")
-                            && a.action.as_deref() == Some("switch")
-                    ),
-                "expected switch attempt row for gemini_submission_uncertain"
-            );
-        }
-
-        // 3) `gemini_turn_binding_unavailable` (503 "Gemini turn unavailable"):
-        //    Empty binding on `genv-a` must switch to properly bound `genv-b` (200 OK), and on a
-        //    single-slot pool must cleanly return 503 with usage log recorded.
-        {
-            *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
-            hits.lock().unwrap().clear();
-            let mut bindings = BTreeMap::new();
-            bindings.insert(
-                "gemini_env:genv-a".into(),
-                scheduler_proto::GeminiTurnBinding {
-                    api_key: false,
-                    resources: vec![],
-                },
-            );
-            bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-            let (runner, _engine, _gemini_client, _usage, _attempts) =
-                build_runner(bindings.clone(), true);
-            let out = runner
-                .execute_unified(make_gem_req("req-binding-switch", "sess-bind-3", false))
-                .await
-                .unwrap();
-            let UnifiedExecutionOutcome::Immediate(resp) = out else {
-                panic!("expected 200 OK after switching from unbound genv-a");
-            };
-            assert_eq!(resp.status, StatusCode::OK);
-
-            // Single-slot pool with broken binding returns 503 and logs usage row.
-            let (single_runner, _e2, _gc2, single_usage, _a2) = build_runner(bindings, false);
-            let out_single = single_runner
-                .execute_unified(make_gem_req("req-binding-single", "sess-bind-4", false))
-                .await
-                .unwrap();
-            let UnifiedExecutionOutcome::Immediate(resp_single) = out_single else {
-                panic!("expected immediate 503 on single unbound slot");
-            };
-            assert_eq!(resp_single.status, StatusCode::SERVICE_UNAVAILABLE);
-            let rows = single_usage.lock().unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].status, Some(503));
-            assert_eq!(
-                rows[0].error_code.as_deref(),
-                Some("gemini_turn_binding_unavailable")
-            );
-        }
-
-        // 4) Pre-commit HTTP 200 empty stream EOF ("Gemini turn closed without a response"):
-        //    Must abort turn session and switch to `genv-b` for both streaming and non-streaming!
+        // 1) Pre-commit HTTP 200 empty stream EOF switches to `genv-b` for both streaming and non-streaming.
         {
             *slot_a_mode.lock().unwrap() = SlotAMode::Empty200Eof;
             for (idx, stream_flag) in [true, false].into_iter().enumerate() {
                 hits.lock().unwrap().clear();
-                let mut bindings = BTreeMap::new();
-                bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-                bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-                let (runner, _engine, _gemini_client, _usage, _attempts) =
-                    build_runner(bindings, true);
+                let runner = build_runner(true);
                 let out = runner
                     .execute_unified(make_gem_req(
                         &format!("req-empty-eof-{idx}"),
@@ -23816,15 +23488,6 @@ mod tests {
                 assert_eq!(
                     recorded_hits
                         .iter()
-                        .filter(|p| p.starts_with("/internal/v1/accounts/genv-a")
-                            && p.ends_with("/messages"))
-                        .count(),
-                    1,
-                    "empty-EOF slot genv-a must not be replayed: {recorded_hits:?}"
-                );
-                assert_eq!(
-                    recorded_hits
-                        .iter()
                         .filter(|p| p.starts_with("/internal/v1/accounts/genv-b")
                             && p.ends_with("/messages"))
                         .count(),
@@ -23834,17 +23497,14 @@ mod tests {
             }
         }
 
-        // 5) Compact reactive 400 overflow retry on a single CRAGGemini slot:
+        // 2) Compact reactive 400 overflow retry on a single CRAGGemini slot:
         //    When upstream rejects oversized compact with `maxMessageTokens must be positive`,
         //    gateway progressively trims middle turns and retries on the same slot to 200 OK.
         {
             *slot_a_mode.lock().unwrap() = SlotAMode::CompactOverflowOver(60_000);
             hits.lock().unwrap().clear();
             body_lens.lock().unwrap().clear();
-            let mut bindings = BTreeMap::new();
-            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-            let (runner, _engine, _gemini_client, _usage, _attempts) =
-                build_runner(bindings, false);
+            let runner = build_runner(false);
             let mut contents = vec![json!({
                 "role": "user",
                 "parts": [{ "text": "Opening task: fix auth module" }]

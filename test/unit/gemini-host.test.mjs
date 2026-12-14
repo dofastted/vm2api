@@ -15,6 +15,7 @@ import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import {
   DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS,
   GEMINI_HOST_MAX_RESPONSE_BYTES,
@@ -2218,7 +2219,7 @@ test('Gemini environment concurrency config and strict OAuth proxy calibration d
   assert.equal(startPayloads[0]?.login, true)
 })
 
-test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', { timeout: 5000 }, async () => {
+test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-account proxy calibration', async () => {
   const environments = [
     {
       id: 'gemini-acc1',
@@ -2246,8 +2247,11 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
   const pool = new PoolScheduler()
   const runtime = createMockSchedulerRuntime({ poolScheduler: pool, maxConcurrency: 10 })
   const inflightPayloads = []
-  const started = Promise.withResolvers()
-  const release = Promise.withResolvers()
+  const releases = []
+  let resolveAll10
+  const tenActive = new Promise((resolve) => {
+    resolveAll10 = resolve
+  })
 
   const scheduler = createGeminiScheduler({
     poolScheduler: pool,
@@ -2264,13 +2268,14 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
       assert.equal(payload.proxy_id, 'px-1')
       assert.equal(payload.proxy_sha256, createHash('sha256').update(proxyMap['px-1']).digest('hex'))
       inflightPayloads.push(payload)
-      started.resolve()
+      if (inflightPayloads.length === 10) resolveAll10()
+      const gate = new Promise((resolve) => releases.push(resolve))
       return {
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream' },
         destroy() {},
         async *[Symbol.asyncIterator]() {
-          await release.promise
+          await gate
           yield Buffer.from(
             `data: {"candidates":[{"content":{"parts":[{"text":"slot-${payload.request_id}"}]},"finishReason":"STOP"}]}\n\n`,
           )
@@ -2279,26 +2284,48 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
     },
   })
 
-  const run = (index) =>
+  const tasks = Array.from({ length: 10 }, (_, i) =>
     scheduler.stream({
       model,
-      requestId: `req-${index}`,
-      geminiBody: { model, contents: [{ role: 'user', parts: [{ text: `hi ${index}` }] }] },
-    })
-  const first = run(0)
-  await started.promise
-  try {
-    await Promise.all(
-      Array.from({ length: 9 }, (_, index) => assert.rejects(run(index + 1), { code: 'gemini_operation_busy' })),
-    )
-    assert.equal(inflightPayloads.length, 1)
-    assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 1)
-  } finally {
-    release.resolve()
-    assert.equal((await first).text, `slot-${inflightPayloads[0].request_id}`)
-  }
+      requestId: `req-${i}`,
+      geminiBody: { model, contents: [{ role: 'user', parts: [{ text: `hi ${i}` }] }] },
+    }),
+  )
+  await tenActive
+  assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 10)
+  for (const release of releases) release()
+  const results = await Promise.all(tasks)
+  assert.equal(results.length, 10)
   assert.equal(runtime.inflightCount(), 0)
   assert.equal(pool.inflight.size, 0)
+})
+
+test('SchedulerRuntime.buildConfigSnapshot passes configured OAuth max_concurrency without clamping to 1', () => {
+  const runtime = createSchedulerRuntime({
+    cfg: { paths: { project: '' } },
+    getDb: () => null,
+    getVms: () => [],
+    geminiScheduler: {
+      listEnvironments: () => [
+        {
+          id: 'gem-oauth-10',
+          name: 'OAuth 10',
+          auth_method: 'oauth',
+          auth_state: 'authorized',
+          proxy_id: 'px-1',
+          max_concurrency: 10,
+          runtime_ready: true,
+          models_discovered: true,
+          models: [model],
+        },
+      ],
+    },
+  })
+  const snap = runtime.buildConfigSnapshot({ dbPools: [] })
+  const node = snap.nodes.find((entry) => entry.node_id === 'gem-oauth-10')
+  assert.ok(node)
+  assert.equal(node.capacity.max_concurrency, 10)
+  assert.equal(snap.gemini_turn_bindings, undefined)
 })
 
 test('warmGeminiEnvironments proactively warms authorized licensed OAuth envs and skips ineligible ones', async () => {

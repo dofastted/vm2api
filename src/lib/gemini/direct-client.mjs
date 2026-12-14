@@ -1113,7 +1113,11 @@ export function mapCragWorkerError(httpStatus, payload) {
   }
   if (code === 'gemini_maintenance_draining' || extracted.workerCode === 'gemini_maintenance_draining') {
     const err = markLocalError(
-      makeErr(503, 'gemini_maintenance_draining', message || 'Gemini host is restarting for maintenance; retry shortly.'),
+      makeErr(
+        503,
+        'gemini_maintenance_draining',
+        message || 'Gemini host is restarting for maintenance; retry shortly.',
+      ),
     )
     err.maintenanceDraining = true
     err.retryable = true
@@ -1956,7 +1960,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     })
   }
 
-  const cancelDirectTurn = (target, requestId, { signal } = {}) => {
+  const cancelDirectTurn = (target, requestId) => {
     if (!target || typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId)) {
       return Promise.resolve(false)
     }
@@ -1968,7 +1972,6 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
           method: 'POST',
           path: target.cancelPath,
           agent: cancelAgent,
-          signal,
           timeout: 2000,
           headers: {
             Host: 'localhost',
@@ -1977,9 +1980,9 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
             'Content-Length': payload.length,
           },
         },
-        async (res) => {
-          const result = await readJsonErrorBody(res)
-          resolve(res.statusCode === 200 && result?.cancelled === true)
+        (res) => {
+          res.resume()
+          resolve(res.statusCode === 200)
         },
       )
       req.on('error', () => resolve(false))

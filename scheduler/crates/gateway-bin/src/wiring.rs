@@ -732,7 +732,6 @@ impl WiredGatewayRuntime {
                 store.runtime_view.clone(),
                 Arc::clone(&api_direct_client),
             )
-            .with_turn_cache(Arc::clone(&store.cache))
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
         let google_ai_plan_store = match GoogleAiPlanStore::new(

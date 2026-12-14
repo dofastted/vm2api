@@ -2011,14 +2011,6 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
-            gemini_turn_bindings: [(
-                "gemini_env:genv1".into(),
-                scheduler_proto::GeminiTurnBinding {
-                    api_key: false,
-                    resources: vec!["a".repeat(64)],
-                },
-            )]
-            .into(),
             nodes: vec![
                 BackendNodeConfig {
                     node_key: CompactString::const_new("api_endpoint:ep1"),
@@ -2248,40 +2240,6 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     // C) Gemini `:streamGenerateContent?alt=sse` vs JSON Array stream (no `alt=sse`) + WAF v2 scrub
     //    (including `#41` P1-4 variant omitting `"for Claude"`!)
     let gem_body = r#"{"systemInstruction":{"parts":[{"text":"You are Claude Code, Anthropic's official CLI.\nAlways write clean Rust."}]},"contents":[{"role":"user","parts":[{"text":"hello gemini"}]}]}"#;
-    if cfg.redis_state_url.is_some() {
-        use gateway_store::TurnLeaseOp;
-        let cache = &wired.store.cache;
-        let keys = ["a".repeat(64)];
-        let ttl = Duration::from_secs(30);
-        assert_eq!(
-            cache
-                .gemini_turn_lease(TurnLeaseOp::Claim, &keys, "peer", ttl)
-                .await,
-            Some(true)
-        );
-        let busy = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
-                    .header("x-request-id", "duplicate-caller-id")
-                    .header("x-goog-api-key", raw_key)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(gem_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(gemini_captured.lock().unwrap().is_empty());
-        assert_eq!(
-            cache
-                .gemini_turn_lease(TurnLeaseOp::Release, &keys, "peer", ttl)
-                .await,
-            Some(true)
-        );
-    }
     let gem_sse_resp = app
         .clone()
         .oneshot(

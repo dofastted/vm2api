@@ -528,16 +528,25 @@ describe('Gemini quota window freshness', () => {
     expect(mapped.total_cost).toBe(15.8)
   })
 
-  it('projects OAuth effective_max_concurrency=1 and live Rust inflight onto seats_used/seats_max while preserving API Key concurrency', () => {
+  it('projects OAuth and API Key effective_max_concurrency and live Rust inflight onto seats_used/seats_max', () => {
     const oauthEnv = environment()
     oauthEnv.auth_method = 'oauth'
     oauthEnv.max_concurrency = 20
-    oauthEnv.effective_max_concurrency = 1
-    oauthEnv.inflight = 1
+    oauthEnv.effective_max_concurrency = 20
+    oauthEnv.inflight = 4
     const oauthSlot = geminiSlot(oauthEnv)
-    expect(oauthSlot.seats_used).toBe(1)
-    expect(oauthSlot.seats_max).toBe(1)
-    expect(oauthSlot.inflight).toBe(1)
+    expect(oauthSlot.seats_used).toBe(4)
+    expect(oauthSlot.seats_max).toBe(20)
+    expect(oauthSlot.inflight).toBe(4)
+
+    const oauthFallbackEnv = environment()
+    oauthFallbackEnv.auth_method = 'oauth'
+    oauthFallbackEnv.max_concurrency = 10
+    oauthFallbackEnv.inflight = 2
+    const oauthFallbackSlot = geminiSlot(oauthFallbackEnv)
+    expect(oauthFallbackSlot.seats_used).toBe(2)
+    expect(oauthFallbackSlot.seats_max).toBe(10)
+    expect(oauthFallbackSlot.inflight).toBe(2)
 
     const apiKeyEnv = environment()
     apiKeyEnv.auth_method = 'api_key'

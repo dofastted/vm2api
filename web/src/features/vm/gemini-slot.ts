@@ -253,11 +253,7 @@ export function geminiSlot(
     Number.isFinite(environment.effective_max_concurrency) &&
     environment.effective_max_concurrency > 0
       ? environment.effective_max_concurrency
-      : configuredMax != null
-        ? environment.auth_method === 'api_key'
-          ? configuredMax
-          : 1
-        : null
+      : configuredMax
   const activeSlots =
     typeof environment.inflight === 'number' &&
     Number.isSafeInteger(environment.inflight) &&

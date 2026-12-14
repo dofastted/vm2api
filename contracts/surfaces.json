@@ -73,7 +73,6 @@
   ],
   "repo_tooling_and_ci": [
    "scripts/bench-20k/",
-   "scripts/bench-gemini-turns.mjs",
    "scripts/check-gofmt.mjs",
    "scripts/check-slot.sh",
    "scripts/ci/",

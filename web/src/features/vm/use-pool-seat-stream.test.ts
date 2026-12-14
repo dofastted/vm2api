@@ -312,7 +312,7 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
     billing_ready: true,
     kernel_version: '0.6.14',
     max_concurrency: 20,
-    effective_max_concurrency: 1,
+    effective_max_concurrency: 20,
     inflight: 0,
     created_at: null,
     updated_at: null,
@@ -323,13 +323,13 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
     seats: {},
     gemini_seats: {
       'gemini-001': {
-        seats_used: 1,
-        seats_max: 1,
+        seats_used: 3,
+        seats_max: 20,
         queue_depth: 0,
-        inflight: 1,
+        inflight: 3,
         availability_state: 'available',
-        restricted: true,
-        restrict_reasons: ['seats_full'],
+        restricted: false,
+        restrict_reasons: [],
       },
     },
     global_queue_depth: 0,
@@ -337,9 +337,9 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
     ts: 10,
   }
   const updated = mergeGeminiEnvironmentSeat(env, frame)
-  expect(updated.inflight).toBe(1)
-  expect(updated.effective_max_concurrency).toBe(1)
-  expect(updated.restricted).toBe(true)
-  expect(updated.restrict_reasons).toEqual(['seats_full'])
+  expect(updated.inflight).toBe(3)
+  expect(updated.effective_max_concurrency).toBe(20)
+  expect(updated.restricted).toBe(false)
+  expect(updated.restrict_reasons).toEqual([])
   expect(mergeGeminiEnvironmentSeat(updated, frame)).toBe(updated)
 })
