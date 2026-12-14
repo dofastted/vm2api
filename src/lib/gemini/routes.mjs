@@ -9679,19 +9679,28 @@ export function createGeminiPublicHandler({
       }
     }
     const codexStyleKey = stickyRouter?.extractPoolKey?.(req, body, { platform: 'gemini' }) || null
+    const isExplicitCodexStyleKey = Boolean(codexStyleKey && !/:ch:/.test(codexStyleKey))
     const previousResponseId =
       !isCompactTurn && typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()
         ? body.previous_response_id.trim()
         : null
     const passthroughHeaders = extractCodexPassthroughHeaders(req.headers)
-    const stickySeed = stickyHeader || previousResponseId || deriveFirstUserFingerprint() || ''
+    const derivedIdentitySeed =
+      inboundIdentity?.sessionId &&
+      typeof inboundIdentity?.sessionSource === 'string' &&
+      inboundIdentity.sessionSource !== 'generated_random' &&
+      !inboundIdentity.isEphemeralProbe
+        ? `sid:${inboundIdentity.sessionId}`
+        : ''
+    const stickySeed = stickyHeader || previousResponseId || derivedIdentitySeed || deriveFirstUserFingerprint() || ''
     const stickyKey =
-      codexStyleKey || (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
+      (isExplicitCodexStyleKey ? codexStyleKey : null) ||
+      (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
     const hasExplicitSessionSeed = Boolean(
       stickyHeader ||
         previousResponseId ||
         parsed?.conversationId ||
-        codexStyleKey ||
+        isExplicitCodexStyleKey ||
         (typeof body?.prompt_cache_key === 'string' && body.prompt_cache_key.trim()),
     )
     const hasClientTools = Boolean(

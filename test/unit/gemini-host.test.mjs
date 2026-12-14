@@ -4942,11 +4942,15 @@ test('gemini-nano-banana-3 default image model, policy, and OpenAI Responses SSE
   )
 })
 
-test('Gemini native routes pass targetModel into resolveSchedulerIdentity so different models never collide on session_id', async () => {
+test('Gemini native routes pass targetModel into resolveSchedulerIdentity and isolate stickyKey across models', async () => {
   const seenSessions = new Map()
+  const seenStickyKeys = new Map()
   const handle = createGeminiPublicHandler({
     json: (_res, status, body) => ({ status, body }),
     readBody: async (req) => req.body,
+    stickyRouter: {
+      extractPoolKey: () => 'gemini:kkey_model_iso:ch:same_prompt_hash',
+    },
     scheduler: {
       async catalog() {
         return {
@@ -4959,6 +4963,7 @@ test('Gemini native routes pass targetModel into resolveSchedulerIdentity so dif
       },
       async stream(opts) {
         seenSessions.set(opts.model, opts.inboundIdentity?.sessionId || null)
+        seenStickyKeys.set(opts.model, opts.stickyKey || null)
         return {
           text: 'ok',
           parts: [{ kind: 'text', text: 'ok' }],
@@ -5009,4 +5014,12 @@ test('Gemini native routes pass targetModel into resolveSchedulerIdentity so dif
   assert.notEqual(sCarbon, sNeon, 'gemini-4-carbon and gemini-4-neon must not collide on session_id')
   assert.notEqual(sNeon, sHydrogen, 'gemini-4-neon and gemini-4-hydrogen must not collide on session_id')
   assert.notEqual(sCarbon, sHydrogen, 'gemini-4-carbon and gemini-4-hydrogen must not collide on session_id')
+
+  const kCarbon = seenStickyKeys.get('gemini-4-carbon')
+  const kNeon = seenStickyKeys.get('gemini-4-neon')
+  const kHydrogen = seenStickyKeys.get('gemini-4-hydrogen')
+  assert.ok(kCarbon && kNeon && kHydrogen, 'every model must resolve a stickyKey')
+  assert.notEqual(kCarbon, kNeon, 'gemini-4-carbon and gemini-4-neon must not collide on stickyKey')
+  assert.notEqual(kNeon, kHydrogen, 'gemini-4-neon and gemini-4-hydrogen must not collide on stickyKey')
+  assert.notEqual(kCarbon, kHydrogen, 'gemini-4-carbon and gemini-4-hydrogen must not collide on stickyKey')
 })
