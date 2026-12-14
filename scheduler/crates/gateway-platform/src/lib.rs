@@ -269,6 +269,7 @@ mod tests {
             tool_choice: None,
             parallel_tool_calls: None,
             reasoning: None,
+            text: None,
             service_tier: Some("priority".to_owned()),
             prompt_cache_key: None,
             include: vec![],

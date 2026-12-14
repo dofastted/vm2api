@@ -2423,6 +2423,7 @@ pub(crate) fn push_anthropic_text_segments(
                 block: FlatBlock::Text {
                     text: raw_text.to_owned(),
                     signature,
+                    phase: None,
                 },
                 block_boundary: true,
                 cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
@@ -2469,6 +2470,7 @@ pub(crate) fn push_anthropic_text_segments(
             block: FlatBlock::Text {
                 text: raw_text.to_owned(),
                 signature,
+                phase: None,
             },
             block_boundary: true,
             cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
@@ -2522,6 +2524,7 @@ pub(crate) fn push_anthropic_text_segments(
                 block: FlatBlock::Text {
                     text: seg.to_owned(),
                     signature: None,
+                    phase: None,
                 },
                 block_boundary: true,
                 cache_ttl: None,
@@ -2562,6 +2565,7 @@ pub(crate) fn push_anthropic_text_segments(
             block: FlatBlock::Text {
                 text: remainder.to_owned(),
                 signature,
+                phase: None,
             },
             block_boundary: !split_any,
             cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
@@ -3078,6 +3082,9 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                 cache_ttl,
                 cache_scope,
                 custom_tool: false,
+                namespace: None,
+                namespace_raw_name: None,
+                namespace_description: None,
                 server_tool_type: None,
                 raw_server_spec: None,
             });
@@ -3119,6 +3126,9 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                     cache_ttl,
                     cache_scope,
                     custom_tool: false,
+                    namespace: None,
+                    namespace_raw_name: None,
+                    namespace_description: None,
                     server_tool_type: Some(CompactString::from(raw_type)),
                     raw_server_spec: Some(tool_val.clone()),
                 });
@@ -3170,6 +3180,9 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
             cache_ttl,
             cache_scope,
             custom_tool: false,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
             server_tool_type: None,
             raw_server_spec: has_extra_custom.then(|| tool_val.clone()),
         });
@@ -3868,7 +3881,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     }
                 }
             }
-            FlatStreamEvent::TextDelta { index, text } => {
+            FlatStreamEvent::TextDelta { index, text, .. } => {
                 if text.is_empty() && !self.upstream_to_client.contains_key(&index) {
                     return Ok(());
                 }
@@ -4269,16 +4282,20 @@ impl AnthropicResponseRenderer {
                                     "type": "redacted_thinking",
                                     "data": data,
                                 }));
+                                continue;
                             }
                             SealedBlob::Opaque {
                                 proto: VendorProto::Anthropic,
                                 payload,
                             } => {
                                 content.push(payload.clone());
+                                continue;
                             }
-                            _ => {}
+                            _ => {
+                                // Foreign vendor sealed blob (e.g. OpenAI Responses encrypted_content):
+                                // fall through so any visible thinking summary text is still rendered.
+                            }
                         }
-                        continue;
                     }
                     let thought_str = text.as_deref().unwrap_or("");
                     if let Some(sig) = signature {
@@ -4319,7 +4336,9 @@ impl AnthropicResponseRenderer {
                         "signature": sig_str,
                     }));
                 }
-                FlatBlock::Text { text, signature } => {
+                FlatBlock::Text {
+                    text, signature, ..
+                } => {
                     if let Some(sig) = signature.as_ref() {
                         if is_real_gemini_thought_signature(sig) {
                             fallback_gemini_sig.get_or_insert(sig.raw_signature.as_str());
@@ -5627,7 +5646,13 @@ mod tests {
             let mut encoder = AnthropicStreamEncoder::new().with_user_agent(ua);
             let mut out = BytesMut::new();
             encoder
-                .encode(FlatStreamEvent::ThinkingStart { index: 5 }, &mut out)
+                .encode(
+                    FlatStreamEvent::ThinkingStart {
+                        index: 5,
+                        item_id: None,
+                    },
+                    &mut out,
+                )
                 .unwrap();
             assert!(out.is_empty());
             assert_eq!(heartbeat(&mut encoder), ping);
@@ -5643,6 +5668,7 @@ mod tests {
                     FlatStreamEvent::TextDelta {
                         index: 6,
                         text: "answer".into(),
+                        phase: None,
                     },
                     "text_delta",
                 ),
@@ -5653,6 +5679,7 @@ mod tests {
                         call_id: "toolu_test".into(),
                         name: "Read".into(),
                         signature: None,
+                        namespace: None,
                     },
                     "input_json_delta",
                 ),
@@ -5721,7 +5748,10 @@ mod tests {
                 ..Default::default()
             }),
             // Empty ThinkingStart at index 0 (never receives delta) -> skipped!
-            FlatStreamEvent::ThinkingStart { index: 0 },
+            FlatStreamEvent::ThinkingStart {
+                index: 0,
+                item_id: None,
+            },
             // Foreign Responses encrypted_content at index 1 -> skipped!
             FlatStreamEvent::SealedThinking {
                 index: 1,
@@ -5735,6 +5765,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 5,
                 text: "Checking file.".to_owned(),
+                phase: None,
             },
             // Nameless tool call at upstream index 7 -> skipped!
             FlatStreamEvent::ToolCallStart {
@@ -5743,6 +5774,7 @@ mod tests {
                 name: "  ".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallEnd {
                 index: 7,
@@ -5755,6 +5787,7 @@ mod tests {
                 name: "Read".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 9,
@@ -5815,6 +5848,7 @@ mod tests {
                 FlatStreamEvent::TextDelta {
                     index: 0,
                     text: "partial".to_owned(),
+                    phase: None,
                 },
                 &mut trunc_out,
             )
@@ -5848,7 +5882,10 @@ mod tests {
                 reasoning_tokens: None,
                 web_search_requests: None,
             }),
-            FlatStreamEvent::ThinkingStart { index: 0 },
+            FlatStreamEvent::ThinkingStart {
+                index: 0,
+                item_id: None,
+            },
             FlatStreamEvent::ThinkingDelta {
                 index: 0,
                 text: "Checking invariants.".to_owned(),
@@ -5871,6 +5908,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 2,
                 text: "Done.".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::Usage(FlatUsage {
                 output_tokens: Some(19),
@@ -6215,6 +6253,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 3,
                 text: "Final answer.".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::Usage(FlatUsage {
                 input_tokens: Some(80),
@@ -6891,6 +6930,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 2,
                 text: "Rust 1.86 is out.".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::TextCitation {
                 index: 2,
@@ -7032,6 +7072,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 signature: Some(VendorSignature::new(VendorProto::Gemini, None, real_sig)),
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,
@@ -7112,6 +7153,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 1,
                 text: "44".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::TextSignature {
                 index: 1,
@@ -7165,6 +7207,7 @@ mod tests {
                 signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
             },
             FlatStreamEvent::TextDelta {
+                phase: None,
                 index: 1,
                 text: "44".to_owned(),
             },
@@ -7213,6 +7256,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 0,
                 text: "44".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::TextSignature {
                 index: 0,
@@ -7287,6 +7331,7 @@ mod tests {
                 name: "calc_add".to_owned(),
                 signature: Some(VendorSignature::new(VendorProto::Gemini, None, real_sig)),
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 0,
@@ -7352,6 +7397,7 @@ mod tests {
                 role: FlatRole::Assistant,
             },
             FlatStreamEvent::TextDelta {
+                phase: None,
                 index: 0,
                 text: "Calling calc_add".to_owned(),
             },
@@ -7361,6 +7407,7 @@ mod tests {
             },
             FlatStreamEvent::ToolCallStart {
                 is_custom: false,
+                namespace: None,
                 index: 1,
                 call_id: "call_add_2".to_owned(),
                 name: "calc_add".to_owned(),
@@ -7428,6 +7475,7 @@ mod tests {
                 role: FlatRole::Assistant,
             },
             FlatStreamEvent::TextDelta {
+                phase: None,
                 index: 0,
                 text: "Working".to_owned(),
             },
@@ -7437,6 +7485,7 @@ mod tests {
             },
             FlatStreamEvent::ToolCallStart {
                 is_custom: false,
+                namespace: None,
                 index: 1,
                 call_id: "call_add_3".to_owned(),
                 name: "calc_add".to_owned(),
@@ -7495,6 +7544,7 @@ mod tests {
                 FlatStreamEvent::TextDelta {
                     index: 0,
                     text: "ok".to_owned(),
+                    phase: None,
                 },
                 &mut mock_buf,
             )

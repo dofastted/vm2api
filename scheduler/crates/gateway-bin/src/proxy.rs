@@ -4547,6 +4547,7 @@ async fn run_responses_ws_session(
             let warmup_id = format!("resp_warmup_{now_ns:x}_{turn_counter}");
             let frames = render_ws_warmup_events(&parsed.facts.requested_model, Some(&warmup_id));
             let custom_names = parsed.effective_custom_tool_names();
+            let namespaced_tools = parsed.effective_namespaced_tools();
             dp.failover.previous_responses().record_turn(
                 warmup_id,
                 parsed.directives,
@@ -4554,6 +4555,7 @@ async fn run_responses_ws_session(
                 parsed.tools,
                 parsed.passthrough.custom_tool_call_ids,
                 custom_names,
+                namespaced_tools,
                 None,
             );
             let mut send_failed = false;

@@ -1068,6 +1068,7 @@ fn build_collected_response(
         blocks: vec![FlatBlock::Text {
             text: decision.reply_text.clone(),
             signature: None,
+            phase: None,
         }],
         stop_reason: FlatStopReason::EndTurn,
         usage: FlatUsage {
@@ -1103,6 +1104,7 @@ fn encode_stream_with_encoder(
         FlatStreamEvent::TextDelta {
             index: 0,
             text: decision.reply_text.clone(),
+            phase: None,
         },
         &mut out,
     )?;

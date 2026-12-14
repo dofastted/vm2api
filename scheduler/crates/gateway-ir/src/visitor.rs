@@ -249,7 +249,9 @@ impl FlatTextVisitor {
                 }
 
                 match &item.block {
-                    FlatBlock::Text { text, signature } if self.scope.visit_items => {
+                    FlatBlock::Text {
+                        text, signature, ..
+                    } if self.scope.visit_items => {
                         if signature.is_some() {
                             continue;
                         }

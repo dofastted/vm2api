@@ -1137,6 +1137,7 @@ impl GeminiWafPreSanitizer {
                 FlatBlock::Text {
                     text,
                     signature: None,
+                    ..
                 } if it.role == FlatRole::User => {
                     let item_has_agy_identity = is_agy_cli_system_text(text);
                     let mut cleaned = strip_inbound_official_from_user_item(
@@ -1182,6 +1183,7 @@ impl GeminiWafPreSanitizer {
                     if let FlatBlock::Text {
                         text,
                         signature: None,
+                        ..
                     } = &it.block
                     {
                         return !text.trim().is_empty();
@@ -1310,6 +1312,7 @@ impl GeminiWafPreSanitizer {
                 FlatBlock::Text {
                     text,
                     signature: None,
+                    ..
                 } => {
                     let hygienic = strip_ansi_and_illegal_controls(text);
                     if data_url_mode == DataUrlMode::Keep {
@@ -1489,13 +1492,14 @@ impl GeminiWafPreSanitizer {
             }
             if draft.items().iter().any(|it| {
                 !it.readonly_protected
-                    && matches!(&it.block, FlatBlock::Text { text, signature: None } if is_standalone_billing_metadata(text))
+                    && matches!(&it.block, FlatBlock::Text { text, signature: None, .. } if is_standalone_billing_metadata(text))
             }) {
                 retain_items_with_remap(draft, |_idx, it| {
                     if !it.readonly_protected {
                         if let FlatBlock::Text {
                             text,
                             signature: None,
+                            ..
                         } = &it.block
                         {
                             return !is_standalone_billing_metadata(text);
@@ -1597,6 +1601,7 @@ impl GeminiWafPreSanitizer {
                 FlatBlock::Text {
                     text,
                     signature: None,
+                    ..
                 } => {
                     if item.role != FlatRole::User {
                         // `model` (`Assistant`) unsigned text: ONLY Header track + custom rules;
@@ -1836,13 +1841,14 @@ impl GeminiWafPreSanitizer {
         // 2. Prune unsigned non-thinking `Text` items that became whitespace-only after scrubbing.
         if draft.items().iter().any(|it| {
             !it.readonly_protected
-                && matches!(&it.block, FlatBlock::Text { text, signature: None } if text.trim().is_empty())
+                && matches!(&it.block, FlatBlock::Text { text, signature: None, .. } if text.trim().is_empty())
         }) {
             retain_items_with_remap(draft, |_idx, it| {
                 if !it.readonly_protected {
                     if let FlatBlock::Text {
                         text,
                         signature: None,
+                        ..
                     } = &it.block
                     {
                         return !text.trim().is_empty();
@@ -3104,7 +3110,8 @@ fn strip_turn1_attached_envelopes_for_strict_pure(draft: &mut AttemptDraft, tag:
                 &it.block,
                 FlatBlock::Text {
                     text,
-                    signature: None
+                    signature: None,
+                    ..
                 } if is_attached_system_prompt_envelope(text, tag)
                     || contains_attached_system_prompt_outside_fences(text, tag)
             )
@@ -3121,6 +3128,7 @@ fn strip_turn1_attached_envelopes_for_strict_pure(draft: &mut AttemptDraft, tag:
         let FlatBlock::Text {
             text,
             signature: None,
+            ..
         } = &it.block
         else {
             continue;
@@ -3147,6 +3155,7 @@ fn strip_turn1_attached_envelopes_for_strict_pure(draft: &mut AttemptDraft, tag:
                 if let FlatBlock::Text {
                     text,
                     signature: None,
+                    ..
                 } = &it.block
                 {
                     return !text.trim().is_empty();
@@ -3245,7 +3254,8 @@ fn has_caller_leading_system_before_policy(
                 &it.block,
                 FlatBlock::Text {
                     text,
-                    signature: None
+                    signature: None,
+                    ..
                 } if is_attached_system_prompt_envelope(text, &cfg.system_prompt_tag)
                     || contains_attached_system_prompt_outside_fences(text, &cfg.system_prompt_tag)
             )
@@ -4166,6 +4176,7 @@ fn apply_slash_escaping(draft: &mut AttemptDraft, mode: SlashEscapeMode) {
         let FlatBlock::Text {
             text,
             signature: None,
+            ..
         } = &item.block
         else {
             continue;

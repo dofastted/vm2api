@@ -663,6 +663,7 @@ struct StoredResponseTurn {
     tools: Vec<FlatToolDef>,
     custom_tool_call_ids: BTreeSet<String>,
     custom_tool_names: BTreeSet<String>,
+    namespaced_tools: BTreeMap<String, (CompactString, String)>,
     root_session_id: Option<CompactString>,
     stored_at: Instant,
 }
@@ -700,6 +701,7 @@ impl PreviousResponseStore {
             Vec::new(),
             BTreeSet::new(),
             BTreeSet::new(),
+            BTreeMap::new(),
             root_session_id,
         );
     }
@@ -716,6 +718,7 @@ impl PreviousResponseStore {
         tools: Vec<FlatToolDef>,
         custom_tool_call_ids: BTreeSet<String>,
         custom_tool_names: BTreeSet<String>,
+        namespaced_tools: BTreeMap<String, (CompactString, String)>,
         root_session_id: Option<CompactString>,
     ) {
         let id = response_id.into();
@@ -744,6 +747,7 @@ impl PreviousResponseStore {
                 tools,
                 custom_tool_call_ids,
                 custom_tool_names,
+                namespaced_tools,
                 root_session_id: root_session_id.filter(|s| !s.trim().is_empty()),
                 stored_at: now,
             },
@@ -826,6 +830,12 @@ impl PreviousResponseStore {
         req.passthrough
             .custom_tool_names
             .extend(prev_turn.custom_tool_names);
+        for (qname, entry) in prev_turn.namespaced_tools {
+            req.passthrough
+                .namespaced_tools
+                .entry(qname)
+                .or_insert(entry);
+        }
         prev_turn.items.append(&mut req.items);
         req.items = prev_turn.items;
         // Clear `previous_response_id` once materialized into full flat items so cross-protocol
@@ -849,6 +859,25 @@ fn collect_response_custom_call_ids(
                     || custom_tool_names.contains(name.as_str()))
             {
                 out.insert(call_id.clone());
+            }
+        }
+    }
+    out
+}
+
+fn collect_response_namespaced_tools(
+    base_map: &BTreeMap<String, (CompactString, String)>,
+    collected: &CollectedFlatResponse,
+) -> BTreeMap<String, (CompactString, String)> {
+    let mut out = base_map.clone();
+    for (idx, blk) in collected.blocks.iter().enumerate() {
+        if let FlatBlock::ToolCall { name, .. } = blk {
+            if let Some(ns) = collected.tool_namespaces.get(&idx) {
+                let prefix = format!("{ns}__");
+                let raw = name.strip_prefix(&prefix).unwrap_or(name).to_owned();
+                if !name.trim().is_empty() && !raw.is_empty() {
+                    out.entry(name.clone()).or_insert((ns.clone(), raw));
+                }
             }
         }
     }
@@ -1697,7 +1726,10 @@ fn decode_nonstreaming_upstream_json(
                     let idx = i as u32;
                     match blk.get("type").and_then(Value::as_str).unwrap_or("") {
                         "thinking" => {
-                            out.push(FlatStreamEvent::ThinkingStart { index: idx });
+                            out.push(FlatStreamEvent::ThinkingStart {
+                                index: idx,
+                                item_id: None,
+                            });
                             if let Some(t) = blk.get("thinking").and_then(Value::as_str) {
                                 out.push(FlatStreamEvent::ThinkingDelta {
                                     index: idx,
@@ -1741,6 +1773,7 @@ fn decode_nonstreaming_upstream_json(
                                 out.push(FlatStreamEvent::TextDelta {
                                     index: idx,
                                     text: t.to_owned(),
+                                    phase: None,
                                 });
                             }
                         }
@@ -1765,6 +1798,7 @@ fn decode_nonstreaming_upstream_json(
                                 name,
                                 signature: None,
                                 is_custom: false,
+                                namespace: None,
                             });
                             out.push(FlatStreamEvent::ToolCallArgsDelta {
                                 index: idx,
@@ -1880,7 +1914,10 @@ fn decode_nonstreaming_upstream_json(
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        out.push(FlatStreamEvent::ThinkingStart { index: next_idx });
+                        out.push(FlatStreamEvent::ThinkingStart {
+                            index: next_idx,
+                            item_id: None,
+                        });
                         out.push(FlatStreamEvent::ThinkingDelta {
                             index: next_idx,
                             text: rc.to_owned(),
@@ -1892,6 +1929,7 @@ fn decode_nonstreaming_upstream_json(
                             out.push(FlatStreamEvent::TextDelta {
                                 index: next_idx,
                                 text: content.to_owned(),
+                                phase: None,
                             });
                             if let Some(sig) = msg
                                 .get("extra_content")
@@ -1971,6 +2009,7 @@ fn decode_nonstreaming_upstream_json(
                                 name,
                                 signature: tc_sig,
                                 is_custom: false,
+                                namespace: None,
                             });
                             out.push(FlatStreamEvent::ToolCallArgsDelta {
                                 index: next_idx,
@@ -3687,6 +3726,7 @@ fn make_client_stream_encoder(
     kind: &InboundEndpointKind,
     user_agent: &str,
     custom_tool_names: &BTreeSet<String>,
+    namespaced_tools: &BTreeMap<String, (CompactString, String)>,
 ) -> Box<dyn ClientStreamEncoder> {
     match kind {
         InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
@@ -3698,12 +3738,14 @@ fn make_client_stream_encoder(
         | InboundEndpointKind::OpenAiResponsesInputTokens => Box::new(
             OpenAiResponsesStreamEncoder::new_sse()
                 .with_user_agent(user_agent)
-                .with_custom_tools(custom_tool_names.iter().cloned()),
+                .with_custom_tools(custom_tool_names.iter().cloned())
+                .with_namespaced_tools(namespaced_tools.clone()),
         ),
         InboundEndpointKind::OpenAiResponsesWs => Box::new(
             OpenAiResponsesStreamEncoder::new_websocket()
                 .with_user_agent(user_agent)
-                .with_custom_tools(custom_tool_names.iter().cloned()),
+                .with_custom_tools(custom_tool_names.iter().cloned())
+                .with_namespaced_tools(namespaced_tools.clone()),
         ),
         InboundEndpointKind::Gemini { path_and_query } => {
             let (_, alt_sse, _) = parse_gemini_endpoint_path(path_and_query);
@@ -3717,6 +3759,7 @@ struct GenericStreamMaskState {
     mask_cfg: Option<PersonaResponseMaskConfig>,
     hide_cfg: Option<PersonaHideConfig>,
     text_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
+    text_phases: BTreeMap<u32, CompactString>,
     thinking_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
     raw_usage: FlatUsage,
     client_usage_hide_applied: bool,
@@ -3749,10 +3792,12 @@ impl GenericStreamMaskState {
     fn flush_text_index(&mut self, idx: u32, out: &mut Vec<FlatStreamEvent>) {
         if let Some(mut m) = self.text_maskers.remove(&idx) {
             let tail = m.flush();
+            let phase = self.text_phases.remove(&idx);
             if !tail.is_empty() {
                 out.push(FlatStreamEvent::TextDelta {
                     index: idx,
                     text: tail,
+                    phase,
                 });
             }
         }
@@ -3810,18 +3855,42 @@ impl GenericStreamMaskState {
                     out.push(FlatStreamEvent::Usage(ev_u));
                 }
             }
-            FlatStreamEvent::TextDelta { index, text } => {
+            FlatStreamEvent::TextDelta { index, text, phase } => {
+                if let Some(ref p) = phase {
+                    if !p.trim().is_empty() {
+                        self.text_phases.entry(index).or_insert_with(|| p.clone());
+                    }
+                }
+                let effective_phase = phase.or_else(|| self.text_phases.get(&index).cloned());
                 if let Some(ref cfg) = self.mask_cfg {
-                    let m = self
-                        .text_maskers
-                        .entry(index)
-                        .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
-                    let next = m.push(&text);
-                    if !next.is_empty() {
-                        out.push(FlatStreamEvent::TextDelta { index, text: next });
+                    if text.is_empty() {
+                        if effective_phase.is_some() {
+                            out.push(FlatStreamEvent::TextDelta {
+                                index,
+                                text,
+                                phase: effective_phase,
+                            });
+                        }
+                    } else {
+                        let m = self
+                            .text_maskers
+                            .entry(index)
+                            .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
+                        let next = m.push(&text);
+                        if !next.is_empty() {
+                            out.push(FlatStreamEvent::TextDelta {
+                                index,
+                                text: next,
+                                phase: effective_phase,
+                            });
+                        }
                     }
                 } else {
-                    out.push(FlatStreamEvent::TextDelta { index, text });
+                    out.push(FlatStreamEvent::TextDelta {
+                        index,
+                        text,
+                        phase: effective_phase,
+                    });
                 }
             }
             FlatStreamEvent::ThinkingDelta { index, text } => {
@@ -3841,6 +3910,10 @@ impl GenericStreamMaskState {
             FlatStreamEvent::ThinkingSignature { index, signature } => {
                 self.flush_thinking_index(index, out);
                 out.push(FlatStreamEvent::ThinkingSignature { index, signature });
+            }
+            FlatStreamEvent::SealedThinking { index, sealed } => {
+                self.flush_thinking_index(index, out);
+                out.push(FlatStreamEvent::SealedThinking { index, sealed });
             }
             FlatStreamEvent::TextSignature { index, signature } => {
                 self.flush_text_index(index, out);
@@ -4059,6 +4132,7 @@ fn render_nonstream_for_endpoint(
     collected: &CollectedFlatResponse,
     service_tier: Option<&str>,
     custom_tool_names: &BTreeSet<String>,
+    namespaced_tools: &BTreeMap<String, (CompactString, String)>,
 ) -> Result<RenderedClientResponse, WireError> {
     match kind {
         InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
@@ -4068,9 +4142,8 @@ fn render_nonstream_for_endpoint(
         InboundEndpointKind::OpenAiResponsesCompact => render_responses_compaction(collected),
         InboundEndpointKind::OpenAiResponsesHttp
         | InboundEndpointKind::OpenAiResponsesWs
-        | InboundEndpointKind::OpenAiResponsesInputTokens => {
-            OpenAiResponsesResponseRenderer.render_with_custom_tools(collected, custom_tool_names)
-        }
+        | InboundEndpointKind::OpenAiResponsesInputTokens => OpenAiResponsesResponseRenderer
+            .render_with_responses_context(collected, custom_tool_names, namespaced_tools),
         InboundEndpointKind::Gemini { .. } => GeminiResponseRenderer.render(collected),
     }
 }
@@ -10461,6 +10534,7 @@ impl FailoverRunner {
                             }
 
                             let custom_tool_names = shared_flat.effective_custom_tool_names();
+                            let namespaced_tools = shared_flat.effective_namespaced_tools();
                             if inbound_proto == WireProtocol::OpenAiResponses
                                 && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact
                             {
@@ -10474,6 +10548,10 @@ impl FailoverRunner {
                                     &custom_tool_names,
                                     &collected,
                                 );
+                                let full_namespaced_tools = collect_response_namespaced_tools(
+                                    &namespaced_tools,
+                                    &collected,
+                                );
                                 self.previous_responses().record_turn(
                                     collected.message_id.clone(),
                                     shared_flat.directives.clone(),
@@ -10481,6 +10559,7 @@ impl FailoverRunner {
                                     shared_flat.tools.clone(),
                                     full_custom_ids,
                                     custom_tool_names.clone(),
+                                    full_namespaced_tools,
                                     effective_pre_session_id.clone(),
                                 );
                             }
@@ -10576,6 +10655,7 @@ impl FailoverRunner {
                                 &collected,
                                 up_service_tier.as_deref(),
                                 &custom_tool_names,
+                                &namespaced_tools,
                             )
                             .map_err(|e| {
                                 GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -12080,6 +12160,7 @@ impl FailoverRunner {
                     });
 
                     let stream_custom_tool_names = shared_flat.effective_custom_tool_names();
+                    let stream_namespaced_tools = shared_flat.effective_namespaced_tools();
                     let mut encoder = make_client_stream_encoder(
                         &ctx.endpoint_kind,
                         ctx.headers
@@ -12087,6 +12168,7 @@ impl FailoverRunner {
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or(""),
                         &stream_custom_tool_names,
+                        &stream_namespaced_tools,
                     );
                     encoder.set_service_tier(decoder.upstream_service_tier());
                     let resp_content_type = encoder.content_type();
@@ -12589,6 +12671,10 @@ impl FailoverRunner {
                                     &stream_custom_tool_names,
                                     &collected,
                                 );
+                                let full_namespaced_tools = collect_response_namespaced_tools(
+                                    &stream_namespaced_tools,
+                                    &collected,
+                                );
                                 prev_store.record_turn(
                                     collected.message_id,
                                     base_dirs,
@@ -12596,6 +12682,7 @@ impl FailoverRunner {
                                     base_tools,
                                     full_custom_ids,
                                     stream_custom_tool_names,
+                                    full_namespaced_tools,
                                     scheduler_session_clone.as_deref().map(CompactString::from),
                                 );
                             }
@@ -16247,7 +16334,8 @@ mod tests {
     #[test]
     fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
         let keepalive = |kind: &InboundEndpointKind, user_agent: &str| {
-            let mut encoder = make_client_stream_encoder(kind, user_agent, &BTreeSet::new());
+            let mut encoder =
+                make_client_stream_encoder(kind, user_agent, &BTreeSet::new(), &BTreeMap::new());
             let mut out = BytesMut::new();
             encoder.keepalive(&mut out);
             String::from_utf8(out.to_vec()).unwrap()
@@ -16357,6 +16445,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 0,
                 text: "EOF text".into(),
+                phase: None,
             },
             FlatStreamEvent::Usage(FlatUsage {
                 input_tokens: Some(3),
@@ -16395,6 +16484,7 @@ mod tests {
         let mut event = FlatStreamEvent::TextDelta {
             index: 0,
             text: "[[KIN_RED".into(),
+            phase: None,
         };
         output
             .restorer
@@ -16452,6 +16542,7 @@ mod tests {
             vec![FlatBlock::Text {
                 text: "EOF text".into(),
                 signature: None,
+                phase: None,
             }],
         );
     }
@@ -19825,6 +19916,7 @@ mod tests {
             vec![custom_tool_def],
             BTreeSet::from(["call_ctc_1".to_owned()]),
             BTreeSet::from(["exec".to_owned()]),
+            BTreeMap::new(),
             Some(root),
         );
         let turn2_raw = serde_json::to_vec(&json!({
@@ -19853,6 +19945,92 @@ mod tests {
                 .contains("call_ctc_1")
         );
         assert!(turn2_parsed.effective_custom_tool_names().contains("exec"));
+
+        // 1c. PreviousResponseStore preserves `message.phase` and `namespaced_tools` across turns.
+        let mut ns_tool_def = FlatToolDef::function(
+            "collaboration__spawn_agent",
+            Some("Spawn agent".to_owned()),
+            json!({"type": "object", "properties": {}}),
+        );
+        ns_tool_def.namespace = Some(CompactString::const_new("collaboration"));
+        ns_tool_def.namespace_raw_name = Some("spawn_agent".to_owned());
+        store.record_turn(
+            "resp_ns_phase_1",
+            vec![],
+            vec![
+                FlatItem::user_text(0, "Start helper"),
+                FlatItem {
+                    turn_index: 1,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::Text {
+                        text: "Launching helper.".to_owned(),
+                        signature: None,
+                        phase: Some(CompactString::const_new("commentary")),
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: false,
+                },
+                FlatItem {
+                    turn_index: 1,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::ToolCall {
+                        call_id: "call_ns_prev".to_owned(),
+                        name: "collaboration__spawn_agent".to_owned(),
+                        args_json: "{}".to_owned(),
+                        signature: None,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: false,
+                },
+            ],
+            vec![ns_tool_def],
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeMap::from([(
+                "collaboration__spawn_agent".to_owned(),
+                (
+                    CompactString::const_new("collaboration"),
+                    "spawn_agent".to_owned(),
+                ),
+            )]),
+            None,
+        );
+        let ns_turn2_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_ns_phase_1",
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "call_ns_prev",
+                "output": "ok"
+            }]
+        }))
+        .unwrap();
+        let mut ns_turn2 = parse_normalized_for_endpoint(
+            &InboundEndpointKind::OpenAiResponsesHttp,
+            &ns_turn2_raw,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert!(store.expand_into_request(&mut ns_turn2));
+        assert!(matches!(
+            &ns_turn2.items[1].block,
+            FlatBlock::Text { phase: Some(p), .. } if p == "commentary"
+        ));
+        assert_eq!(
+            ns_turn2
+                .effective_namespaced_tools()
+                .get("collaboration__spawn_agent"),
+            Some(&(
+                CompactString::const_new("collaboration"),
+                "spawn_agent".to_owned()
+            ))
+        );
 
         // 2. Gemini URL `requested_model` participates in v2 seed and strips -thinking suffix.
         let api_key = ApiKeyAuthRecord {
@@ -24116,6 +24294,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 0,
                 text: format!("pre {}", &snippet[..mid]),
+                phase: None,
             },
             &mut out,
         );
@@ -24123,6 +24302,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 0,
                 text: format!("{} post", &snippet[mid..]),
+                phase: None,
             },
             &mut out,
         );

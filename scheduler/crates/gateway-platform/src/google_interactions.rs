@@ -1721,7 +1721,10 @@ impl UpstreamEventDecoder for GoogleInteractionsUpstreamEventDecoder {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        out.push(FlatStreamEvent::ThinkingStart { index: block_index });
+                        out.push(FlatStreamEvent::ThinkingStart {
+                            index: block_index,
+                            item_id: None,
+                        });
                         if let Some(summary) = step.get("summary").and_then(Value::as_array) {
                             for part in summary {
                                 if part.get("type").and_then(Value::as_str) == Some("text") {
@@ -1755,6 +1758,7 @@ impl UpstreamEventDecoder for GoogleInteractionsUpstreamEventDecoder {
                                             out.push(FlatStreamEvent::TextDelta {
                                                 index: block_index,
                                                 text: t.to_owned(),
+                                                phase: None,
                                             });
                                         }
                                     }
@@ -1784,6 +1788,7 @@ impl UpstreamEventDecoder for GoogleInteractionsUpstreamEventDecoder {
                             name,
                             signature: None,
                             is_custom: false,
+                            namespace: None,
                         });
                         let mut emitted_args = false;
                         if let Some(args_val) = step.get("arguments") {
@@ -1837,6 +1842,7 @@ impl UpstreamEventDecoder for GoogleInteractionsUpstreamEventDecoder {
                                 out.push(FlatStreamEvent::TextDelta {
                                     index: *block_index,
                                     text: text.to_owned(),
+                                    phase: None,
                                 });
                             }
                         }

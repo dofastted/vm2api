@@ -3114,16 +3114,20 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                     signature,
                     sealed,
                 } => {
-                    if let Some(SealedBlob::Opaque {
-                        proto: VendorProto::Gemini,
-                        payload,
-                    }) = sealed
-                    {
-                        parts.push(payload.clone());
-                        continue;
-                    }
-                    if sealed.is_some() {
-                        continue;
+                    if let Some(sb) = sealed {
+                        match sb {
+                            SealedBlob::Opaque {
+                                proto: VendorProto::Gemini,
+                                payload,
+                            } => {
+                                parts.push(payload.clone());
+                                continue;
+                            }
+                            SealedBlob::ResponsesEncryptedContent { .. } => {
+                                // Preserve visible reasoning summary text on cross-protocol Gemini output.
+                            }
+                            _ => continue,
+                        }
                     }
                     let thought_str = text.as_deref().unwrap_or("");
                     let real_sig = signature
@@ -3144,7 +3148,9 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                     }
                     parts.push(Value::Object(p));
                 }
-                FlatBlock::Text { text, signature } => {
+                FlatBlock::Text {
+                    text, signature, ..
+                } => {
                     let real_sig = signature
                         .as_ref()
                         .map(|s| s.raw_signature.as_str())
@@ -3342,6 +3348,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 1,
                 text: "Running tool.".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::ToolCallStart {
                 index: 2,
@@ -3349,6 +3356,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 2,
@@ -3443,6 +3451,7 @@ mod tests {
                 FlatStreamEvent::TextDelta {
                     index: 0,
                     text: "partial".to_owned(),
+                    phase: None,
                 },
                 &mut trunc_buf,
             )
@@ -3736,6 +3745,7 @@ mod tests {
                     real_tool_sig,
                 )),
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,
@@ -3790,6 +3800,7 @@ mod tests {
                 name: "inspect_rollout".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,

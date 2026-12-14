@@ -287,7 +287,9 @@ impl NormalizedFlatRequest {
             let mut drop_empty_dirty = false;
             if !item.readonly_protected && !item.block.has_readonly_asset() {
                 match &mut item.block {
-                    FlatBlock::Text { text, signature } if signature.is_none() => {
+                    FlatBlock::Text {
+                        text, signature, ..
+                    } if signature.is_none() => {
                         let had_undefined = text.contains(UNDEFINED_PLACEHOLDER);
                         if had_undefined {
                             let cleaned = scrub_undefined_protected(text);
@@ -606,6 +608,7 @@ mod tests {
                     block: FlatBlock::Text {
                         text: " [undefined] ".to_owned(),
                         signature: None,
+                        phase: None,
                     },
                     block_boundary: true,
                     cache_ttl: None,
@@ -619,6 +622,7 @@ mod tests {
                     block: FlatBlock::Text {
                         text: "Hello".to_owned(),
                         signature: None,
+                        phase: None,
                     },
                     block_boundary: true,
                     cache_ttl: None,
@@ -632,6 +636,7 @@ mod tests {
                     block: FlatBlock::Text {
                         text: "Hi there".to_owned(),
                         signature: None,
+                        phase: None,
                     },
                     block_boundary: true,
                     cache_ttl: None,

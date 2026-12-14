@@ -11,6 +11,7 @@
 //! observe native `stop_reason` (`"stop_sequence"` / `"max_tokens"`) semantics while
 //! aborting the upstream CRAG stream immediately to avoid wasted tokens.
 
+use compact_str::CompactString;
 use gateway_ir::{FlatStopReason, FlatStreamEvent, FlatUsage};
 
 const UNITS_PER_TOKEN: u64 = 12;
@@ -23,7 +24,7 @@ pub struct ClientOutputLimiter {
     limit_units: u64,
     used_units: u64,
     count_thinking: bool,
-    pending_text: Option<(u32, String)>,
+    pending_text: Option<(u32, String, Option<CompactString>)>,
     open_tool_calls: Vec<(u32, String)>,
     triggered: bool,
 }
@@ -94,15 +95,18 @@ impl ClientOutputLimiter {
         }
 
         match event {
-            FlatStreamEvent::TextDelta { index, text } => {
+            FlatStreamEvent::TextDelta { index, text, phase } => {
                 if text.is_empty() {
+                    if phase.is_some() {
+                        out.push(FlatStreamEvent::TextDelta { index, text, phase });
+                    }
                     return;
                 }
                 if self.stop_sequences.is_empty() {
-                    self.emit_text_with_budget(index, &text, out);
+                    self.emit_text_with_budget(index, &text, phase, out);
                     return;
                 }
-                if let Some((prev_idx, _)) = self.pending_text {
+                if let Some((prev_idx, _, _)) = self.pending_text {
                     if prev_idx != index {
                         self.flush_pending_text(out);
                         if self.triggered {
@@ -111,8 +115,13 @@ impl ClientOutputLimiter {
                     }
                 }
                 match &mut self.pending_text {
-                    Some((_, b)) => b.push_str(&text),
-                    slot @ None => *slot = Some((index, text)),
+                    Some((_, b, p_slot)) => {
+                        if p_slot.is_none() && phase.is_some() {
+                            *p_slot = phase;
+                        }
+                        b.push_str(&text);
+                    }
+                    slot @ None => *slot = Some((index, text, phase)),
                 }
                 self.drain_stop_buffer(index, out);
             }
@@ -133,6 +142,7 @@ impl ClientOutputLimiter {
                 name,
                 signature,
                 is_custom,
+                namespace,
             } => {
                 self.flush_pending_text(out);
                 if self.triggered {
@@ -155,6 +165,7 @@ impl ClientOutputLimiter {
                     name,
                     signature,
                     is_custom,
+                    namespace,
                 });
             }
             FlatStreamEvent::ToolCallArgsDelta {
@@ -247,7 +258,7 @@ impl ClientOutputLimiter {
     }
 
     fn drain_stop_buffer(&mut self, index: u32, out: &mut Vec<FlatStreamEvent>) {
-        let Some((_, mut buf)) = self.pending_text.take() else {
+        let Some((_, mut buf, phase)) = self.pending_text.take() else {
             return;
         };
 
@@ -256,7 +267,7 @@ impl ClientOutputLimiter {
         {
             let prefix = &buf[..match_start];
             if !prefix.is_empty() {
-                self.emit_text_with_budget(index, prefix, out);
+                self.emit_text_with_budget(index, prefix, phase, out);
                 if self.triggered {
                     return;
                 }
@@ -270,24 +281,24 @@ impl ClientOutputLimiter {
             let split = floor_char_boundary(&buf, buf.len() - holdback);
             if split > 0 {
                 let tail = buf.split_off(split);
-                self.emit_text_with_budget(index, &buf, out);
+                self.emit_text_with_budget(index, &buf, phase.clone(), out);
                 if self.triggered {
                     return;
                 }
                 if !tail.is_empty() {
-                    self.pending_text = Some((index, tail));
+                    self.pending_text = Some((index, tail, phase));
                 }
                 return;
             }
         }
 
         if !buf.is_empty() {
-            self.pending_text = Some((index, buf));
+            self.pending_text = Some((index, buf, phase));
         }
     }
 
     fn flush_pending_text(&mut self, out: &mut Vec<FlatStreamEvent>) {
-        let Some((index, buf)) = self.pending_text.take() else {
+        let Some((index, buf, phase)) = self.pending_text.take() else {
             return;
         };
         if buf.is_empty() {
@@ -298,7 +309,7 @@ impl ClientOutputLimiter {
         {
             let prefix = &buf[..match_start];
             if !prefix.is_empty() {
-                self.emit_text_with_budget(index, prefix, out);
+                self.emit_text_with_budget(index, prefix, phase, out);
                 if self.triggered {
                     return;
                 }
@@ -306,10 +317,16 @@ impl ClientOutputLimiter {
             self.finish_triggered(FlatStopReason::StopSequence, Some(matched_seq), out);
             return;
         }
-        self.emit_text_with_budget(index, &buf, out);
+        self.emit_text_with_budget(index, &buf, phase, out);
     }
 
-    fn emit_text_with_budget(&mut self, index: u32, text: &str, out: &mut Vec<FlatStreamEvent>) {
+    fn emit_text_with_budget(
+        &mut self,
+        index: u32,
+        text: &str,
+        phase: Option<CompactString>,
+        out: &mut Vec<FlatStreamEvent>,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -318,6 +335,7 @@ impl ClientOutputLimiter {
             out.push(FlatStreamEvent::TextDelta {
                 index,
                 text: text.to_owned(),
+                phase,
             });
             return;
         }
@@ -328,6 +346,7 @@ impl ClientOutputLimiter {
             out.push(FlatStreamEvent::TextDelta {
                 index,
                 text: text.to_owned(),
+                phase,
             });
             return;
         }
@@ -339,6 +358,7 @@ impl ClientOutputLimiter {
             out.push(FlatStreamEvent::TextDelta {
                 index,
                 text: prefix.to_owned(),
+                phase,
             });
         }
         self.finish_triggered(FlatStopReason::MaxTokens, None, out);
@@ -513,6 +533,7 @@ mod tests {
                 FlatStreamEvent::TextDelta {
                     index: 0,
                     text: chunk.to_owned(),
+                    phase: None,
                 },
                 &mut out,
             );
@@ -536,6 +557,7 @@ mod tests {
                 FlatStreamEvent::TextDelta {
                     index: 0,
                     text: chunk.to_owned(),
+                    phase: None,
                 },
                 &mut out_cjk,
             );
@@ -560,6 +582,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 0,
                 text: "Hello ST".to_owned(),
+                phase: None,
             },
             &mut out,
         );
@@ -567,6 +590,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 0,
                 text: "ART".to_owned(),
+                phase: None,
             },
             &mut out,
         );
@@ -607,6 +631,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 1,
                 text: "One two three four five six seven eight nine ten eleven twelve thirteen fourteen".to_owned(),
+                phase: None,
             },
             &mut out,
         );
@@ -638,6 +663,7 @@ mod tests {
                 name: "read".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             &mut out,
         );
@@ -679,6 +705,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 0,
                 text: "xABCy".to_owned(),
+                phase: None,
             },
             &mut out,
         );
