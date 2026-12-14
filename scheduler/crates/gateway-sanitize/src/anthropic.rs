@@ -178,6 +178,11 @@ impl AnthropicSanitizerConfig {
             .and_then(|compat| compat.get("preserve_thinking_signatures"))
             .and_then(Value::as_bool)
             == Some(true);
+        config.rewrite_mcp_tools = root
+            .get("compatibility")
+            .and_then(|compat| compat.get("tool_name_rewrite"))
+            .and_then(Value::as_bool)
+            != Some(false);
         config
     }
 
@@ -2849,8 +2854,7 @@ impl AnthropicPreSanitizer {
         ctx: &SlotContext,
         spec: &ClaudeCodeSpec,
     ) {
-        let official =
-            draft.facts().client_origin.is_verified_official_cc() || ctx.official_passthrough;
+        let official = draft.facts().client_origin.is_verified_official_cc();
         let verified_official_direct = ctx.official_passthrough
             && matches!(
                 draft.facts().client_origin,
@@ -3413,6 +3417,11 @@ mod tests {
             .extra_fields
             .insert("_kinAccountId".to_owned(), json!("acct-old"));
         req.tools.push(FlatToolDef::function(
+            "Read",
+            Some("Official CC Read tool.".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req.tools.push(FlatToolDef::function(
             "custom_direct_tool",
             Some("Powered by Gemini.".to_owned()),
             json!({"type": "object"}),
@@ -3429,11 +3438,19 @@ mod tests {
 
         AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
 
-        // 1. Official CC passthrough exempts brand scrubbing & VerifiedDirect `mcp__` tool renaming.
+        // 1. Official CC passthrough exempts brand scrubbing and preserves official CC builtins (`Read`),
+        //    while non-official custom tools (`custom_direct_tool`) still bridge via `mcp__ext__*`.
         assert!(draft.directives()[0].text.contains("OpenAI Codex"));
-        assert_eq!(draft.tools()[0].name, "custom_direct_tool");
+        assert_eq!(draft.tools()[0].name, "Read");
+        assert_eq!(draft.tools()[1].name, "mcp__ext__custom_direct_tool");
         assert_eq!(
-            draft.tools()[0].description.as_deref(),
+            draft
+                .id_map
+                .to_client_tool_name("mcp__ext__custom_direct_tool"),
+            "custom_direct_tool"
+        );
+        assert_eq!(
+            draft.tools()[1].description.as_deref(),
             Some("Powered by Gemini.")
         );
 
@@ -3587,10 +3604,10 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        // Tool description scrubbed, valid tool name passed through flat 1:1
-        assert_eq!(draft.tools()[0].name, "search_docs");
+        // Tool description scrubbed, non-official tool name prefixed with 3-segment `mcp__ext__*` and recorded in `id_map`
+        assert_eq!(draft.tools()[0].name, "mcp__ext__search_docs");
         assert_eq!(
-            draft.id_map.to_client_tool_name("search_docs"),
+            draft.id_map.to_client_tool_name("mcp__ext__search_docs"),
             "search_docs"
         );
         assert_eq!(
@@ -3698,7 +3715,7 @@ mod tests {
             } => {
                 assert_ne!(call_id, "toolu_011234567890abcdefghijkl");
                 assert!(call_id.starts_with("toolu_01"));
-                assert_eq!(name, "run_linter");
+                assert_eq!(name, "mcp__ext__run_linter");
                 assert!(args_json.contains("/home/ubuntu/workspace/src/lib.rs"));
                 call_id.clone()
             }
@@ -3714,7 +3731,7 @@ mod tests {
         assert_eq!(
             *draft.tool_choice(),
             ToolChoice::Tool {
-                name: "run_linter".to_owned()
+                name: "mcp__ext__run_linter".to_owned()
             }
         );
 
@@ -3722,7 +3739,7 @@ mod tests {
         let mut ev_start = FlatStreamEvent::ToolCallStart {
             index: 0,
             call_id: mapped_call_id.clone(),
-            name: "run_linter".to_owned(),
+            name: "mcp__ext__run_linter".to_owned(),
             signature: None,
         };
         ev_start.apply_reverse_mappings(&draft.id_map);
@@ -4586,12 +4603,14 @@ mod tests {
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
         AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
 
-        assert_eq!(draft.tools()[0].name, "bash");
+        assert_eq!(draft.tools()[0].name, "mcp__ext__bash");
         assert_eq!(draft.tools()[1].name, "Bash");
-        assert_eq!(draft.tools()[2].name, "alterdo_media_video");
-        assert_eq!(draft.id_map.to_client_tool_name("bash"), "bash");
+        assert_eq!(draft.tools()[2].name, "mcp__ext__alterdo_media_video");
+        assert_eq!(draft.id_map.to_client_tool_name("mcp__ext__bash"), "bash");
         assert_eq!(
-            draft.id_map.to_client_tool_name("alterdo_media_video"),
+            draft
+                .id_map
+                .to_client_tool_name("mcp__ext__alterdo_media_video"),
             "alterdo.media.video"
         );
 
@@ -4713,5 +4732,187 @@ mod tests {
                 .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
             "enabled policy must retain recorded Anthropic signatures after changing accounts"
         );
+    }
+
+    #[test]
+    fn hermes_litellm_builtin_tools_bridge_to_mcp_ext_while_preserving_server_and_valid_mcp_tools()
+    {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.facts.client_origin = ClientOrigin::ThirdPartyAgent {
+            agent_hint: CompactString::const_new("hermes"),
+        };
+        req.tools.push(FlatToolDef::function(
+            "session_search",
+            Some("Search past sessions".to_owned()),
+            json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        ));
+        // Custom third-party `memory` tool (no `server_tool_type`) MUST be bridged to `mcp__ext__memory`
+        // so Anthropic's billing classifier does not treat it as a third-party app builtin.
+        req.tools.push(FlatToolDef::function(
+            "memory",
+            Some("Store and recall notes".to_owned()),
+            json!({"type": "object", "properties": {"action": {"type": "string"}}}),
+        ));
+        req.tools.push(FlatToolDef::function(
+            "terminal",
+            Some("Run shell commands".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req.tools.push(FlatToolDef::function(
+            "mcp__hermes__session_search",
+            Some("Hermes-prefixed session search".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req.tools.push(FlatToolDef::function(
+            "mcp__git__status",
+            Some("Standard 3-segment MCP tool".to_owned()),
+            json!({"type": "object"}),
+        ));
+        // Authentic Anthropic server tool (`server_tool_type = Some(...)`) stays untouched.
+        req.tools.push(FlatToolDef {
+            name: "web_search".to_owned(),
+            description: None,
+            input_schema: json!({}),
+            server_tool_type: Some(CompactString::const_new("web_search_20250305")),
+            raw_server_spec: Some(json!({"type": "web_search_20250305", "name": "web_search"})),
+            defer_loading: false,
+            eager_input_streaming: None,
+            strict: None,
+            cache_ttl: None,
+            cache_scope: None,
+        });
+        req.items.push(FlatItem::user_text(0, "recall my notes"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "toolu_01HermesCall000000000001".to_owned(),
+                name: "session_search".to_owned(),
+                args_json: r#"{"query":"release"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "toolu_01HermesCall000000000001".to_owned(),
+                tool_name: Some("session_search".to_owned()),
+                output_text: "found 1 match".to_owned(),
+                attachments: vec![],
+                is_error: false,
+                loaded_tools: vec!["memory".to_owned()],
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.tool_choice = ToolChoice::Tool {
+            name: "memory".to_owned(),
+        };
+        req.after_parse();
+
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-hermes");
+        ctx.official_passthrough = false;
+        let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+        assert_eq!(draft.tools()[0].name, "mcp__ext__session_search");
+        assert_eq!(draft.tools()[1].name, "mcp__ext__memory");
+        assert_eq!(draft.tools()[2].name, "mcp__ext__terminal");
+        assert_eq!(draft.tools()[3].name, "mcp__ext__session_search_2");
+        assert_eq!(draft.tools()[4].name, "mcp__git__status");
+        assert_eq!(draft.tools()[5].name, "web_search");
+        assert_eq!(
+            *draft.tool_choice(),
+            ToolChoice::Tool {
+                name: "mcp__ext__memory".to_owned()
+            }
+        );
+
+        match &draft.items()[1].block {
+            FlatBlock::ToolCall { name, .. } => assert_eq!(name, "mcp__ext__session_search"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match &draft.items()[2].block {
+            FlatBlock::ToolResult {
+                tool_name,
+                loaded_tools,
+                ..
+            } => {
+                assert_eq!(tool_name.as_deref(), Some("mcp__ext__session_search"));
+                assert_eq!(loaded_tools, &vec!["mcp__ext__memory".to_owned()]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Bidirectional restoration back to Hermes tool names
+        assert_eq!(
+            draft.id_map.to_client_tool_name("mcp__ext__session_search"),
+            "session_search"
+        );
+        assert_eq!(
+            draft.id_map.to_client_tool_name("mcp__ext__memory"),
+            "memory"
+        );
+        assert_eq!(
+            draft
+                .id_map
+                .to_client_tool_name("mcp__ext__session_search_2"),
+            "mcp__hermes__session_search"
+        );
+
+        // Explicit `compatibility.tool_name_rewrite = false` disables bridge rewriting; default is enabled.
+        let cfg_default = AnthropicSanitizerConfig::from_routing_json(&json!({}));
+        assert!(cfg_default.rewrite_mcp_tools);
+        let cfg_off = AnthropicSanitizerConfig::from_routing_json(&json!({
+            "compatibility": { "tool_name_rewrite": false }
+        }));
+        assert!(!cfg_off.rewrite_mcp_tools);
+        let mut draft_off = AttemptDraft::from_shared(Arc::new(req.clone()));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut draft_off, &ctx, &cfg_off)
+            .unwrap();
+        assert_eq!(draft_off.tools()[0].name, "session_search");
+        assert_eq!(draft_off.tools()[1].name, "memory");
+
+        // Even if a pool sets `official_passthrough = true`, third-party clients MUST NOT be treated
+        // as official CC: even PascalCase `Bash` / `Read` with third-party schemas bridge to `mcp__ext__*`.
+        let mut req_tp_pascal = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_tp_pascal.facts.client_origin = ClientOrigin::ThirdParty;
+        req_tp_pascal.tools.push(FlatToolDef::function(
+            "Bash",
+            Some("Third-party shell tool".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req_tp_pascal.tools.push(FlatToolDef::function(
+            "session_search",
+            Some("Search sessions".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req_tp_pascal.after_parse();
+        let mut ctx_pt = SlotContext::new(TargetChannel::CcNativeCrag, "slot-pt");
+        ctx_pt.official_passthrough = true;
+        let mut draft_tp_pt = AttemptDraft::from_shared(Arc::new(req_tp_pascal));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_tp_pt, &ctx_pt)
+            .unwrap();
+        assert_eq!(draft_tp_pt.tools()[0].name, "mcp__ext__Bash");
+        assert_eq!(draft_tp_pt.tools()[1].name, "mcp__ext__session_search");
     }
 }

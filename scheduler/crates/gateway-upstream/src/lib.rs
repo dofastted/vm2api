@@ -2680,15 +2680,15 @@ mod tests {
         let downstream = String::from_utf8(collect_rx_bytes(resp.body_rx).await).unwrap();
         wait_until_zero_leases(&engine, 1000).await;
 
-        // 1. Upstream received prepared body (valid tool passed flat 1:1, invalid sanitized, eager_input_streaming injected).
+        // 1. Upstream received prepared body (non-official tools rewritten to 3-segment mcp__ext__*, eager_input_streaming injected).
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_upstream_body.lock().unwrap()).unwrap();
         let sent_tool_name = sent_json["tools"][0]["name"].as_str().unwrap();
         assert_eq!(
-            sent_tool_name, "my_custom_tool",
-            "expected flat 1:1 passthrough for valid custom tool, got {sent_tool_name}"
+            sent_tool_name, "mcp__ext__my_custom_tool",
+            "expected mcp__ext__ bridge rewrite for non-official tool, got {sent_tool_name}"
         );
-        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
+        assert_eq!(sent_json["tools"][1]["name"], "mcp__ext__bad_tool_");
         assert_eq!(sent_json["tools"][0]["eager_input_streaming"], true);
 
         // 2. Downstream NEVER sees internal frames (`kin_outbound_headers` / `kin_provider_result`).
@@ -3061,18 +3061,18 @@ mod tests {
             .expect("non-streaming request should succeed");
         assert_eq!(resp.status, StatusCode::OK);
 
-        // Upstream received flat passthrough `custom_calc`, sanitized `bad_tool_`, & anonymized Feistel ID.
+        // Upstream received 3-segment `mcp__ext__*` wire names & anonymized Feistel ID.
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_body.lock().unwrap()).unwrap();
-        assert_eq!(sent_json["tools"][0]["name"], "custom_calc");
-        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
+        assert_eq!(sent_json["tools"][0]["name"], "mcp__ext__custom_calc");
+        assert_eq!(sent_json["tools"][1]["name"], "mcp__ext__bad_tool_");
         assert_eq!(
             sent_json["tools"][0]["input_schema"]["properties"]["x"]["type"],
             "number"
         );
         assert_ne!(sent_json["messages"][1]["content"][0]["id"], orig_tool_id);
 
-        // Downstream non-streaming 2xx JSON restores BOTH sanitized tool name (`bad tool!`) and Feistel tool ID!
+        // Downstream non-streaming 2xx JSON restores BOTH bridged tool names (`custom_calc`, `bad tool!`) and Feistel tool ID!
         let downstream_bytes = collect_rx_bytes(resp.body_rx).await;
         let downstream_json: serde_json::Value =
             serde_json::from_slice(&downstream_bytes).expect("valid non-stream json");
@@ -3166,6 +3166,7 @@ mod tests {
                     {"type": "text", "text": "Custom MCP Workspace Guide: always run unit tests."}
                 ],
                 "tools": [
+                    {"name": "Read", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}},
                     {"name": "MyVerifiedTool", "input_schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
                 ],
                 "messages": [{"role": "user", "content": "hello"}]
@@ -3176,7 +3177,7 @@ mod tests {
         //    - strips billing header + official prefix completely
         //    - relocates non-official extra block as <system-reminder> into messages[0]
         //    - deletes body.system and emits CragPromptSpec (replace / passthrough:false / native_tools_mode:"caller")
-        //    - preserves verified OfficialDirect tool name (`MyVerifiedTool`, no `mcp__`) & untouched input_schema!
+        //    - preserves official CC 2.1.337 builtin (`Read`), bridges non-official tool (`MyVerifiedTool` -> `mcp__ext__MyVerifiedTool`) & keeps untouched input_schema!
         let mut official_ctx = sample_ctx("req-crag-official-1")
             .with_strict_passthrough(true)
             .with_official_verdict(gateway_proto::OfficialCcDetailedVerdict {
@@ -3231,9 +3232,10 @@ mod tests {
         assert!(relocated_text.contains("Custom MCP Workspace Guide"));
         assert!(!relocated_text.contains("x-anthropic-billing-header"));
         assert!(!relocated_text.contains("You are Claude Code"));
-        assert_eq!(env1["body"]["tools"][0]["name"], "MyVerifiedTool");
+        assert_eq!(env1["body"]["tools"][0]["name"], "Read");
+        assert_eq!(env1["body"]["tools"][1]["name"], "mcp__ext__MyVerifiedTool");
         assert_eq!(
-            env1["body"]["tools"][0]["input_schema"]["properties"]["a"]["type"],
+            env1["body"]["tools"][1]["input_schema"]["properties"]["a"]["type"],
             "string"
         );
         assert_eq!(env1["headers"]["x-claude-1p-request-class"], "main");

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.202 — 2026-12-14 · 恢复 Anthropic & Gemini 非官方工具三段式 `mcp__ext__*` 桥接（#4220、#4223），修复 Gemini `stickyKey` 绕过模型感知 `inboundIdentity` 导致跨模型工具批次 400 冲突（#4226）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.201` 之后合入 `origin/dev`（`1ec4b421e`）的 3 个修复 PR（`#4220`、`#4223`、`#4226`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本；直接升级控制面镜像至 `v2.0.202` 即可默认生效（`routing.compatibility.tool_name_rewrite` 默认 `true`，同时彻底消除原生 Gemini 路由跨模型同 prompt 下的 `stickyKey` / `outboundConversationId` 碰撞）。
+
+- **非官方 Anthropic 工具三段式 `mcp__ext__*` 桥接与双端对齐**（#4220）：
+  - **对齐 CC 2.1.337 真实抓包口径**：在 `scheduler/crates/gateway-proto/src/body_prep.rs` 恢复 `sanitize_mcp_ext_tool_name` 与 `wire_tool_name_with_spec`，除官方 Claude Code 内置工具（`official_builtin_names` 69 项）、Anthropic 原生 server tool 及合规三段式 `mcp__<server>__<tool>` 外，其余所有非官方工具统一桥接为 `mcp__ext__<sanitized_name>` 并在响应中无损还原为调用方原名。
+  - **收口直通绕过与配置接入**：`scheduler/crates/gateway-sanitize/src/anthropic.rs` 接入 `routing.compatibility.tool_name_rewrite`（默认 `true`），移除直通绕过，同步更新 Node `anthropic-policy.mjs` 与 8 组 golden 向量。
+- **Gemini 通道非 MCP 与第三方 Harness 工具三段式 `mcp__ext__*` 桥接**（#4223）：
+  - 在 `scheduler/crates/gateway-sanitize/src/gemini_waf.rs`、`gateway-proto/src/body_prep.rs`、`wire/gemini.rs` 与 `gateway-upstream/src/unified.rs` 为 `GeminiCrag` 与 `GoogleAiPlan` 双通道补齐非 MCP / 第三方 Harness 工具的出站 `mcp__ext__*` 桥接与流式/非流式回包无损还原。
+- **Gemini `stickyKey` 跨模型会话隔离修复**（#4226）：
+  - 修复 `src/lib/gemini/routes.mjs` 在无显式会话头时绕过已含 `canonicalModel`/`systemFp`/`toolsFp` 的 SSOT `inboundIdentity.sessionId`，改用不含模型的 `:ch:` 内容指纹生成 `stickyKey`，导致 `scheduler.mjs:getConversationMemory` 在不同模型发送相同首轮 prompt 时复用前一个模型的 `outboundConversationId` 并覆盖同账号上另一模型的 parked `tool_use`（引发 `400 a tool batch requires exactly one result for each tool_use id`）。
+  - 仅保留非 `:ch:` 显式会话键作为显式 `stickyKey`，其余优先采用 `sid:<inboundIdentity.sessionId>`，并在 `test/unit/gemini-host.test.mjs` 补充跨模型 `stickyKey` 隔离回归测试。
+- **验证与未验证项**：PR `#4220`（head `226dca35d`）、PR `#4223`（`0c7656d95`）与 PR `#4226`（head `173b0fc53`，`changes`/`backend`/`ci` 全绿 + 手破复现通过）均已合入 `origin/dev`（`1ec4b421e`）；`deploy/payload.json` 与 `v2.0.201` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与发布资产由 `release.yml` 流水线构建并校验。
+
 ## 2.0.201 — 2026-12-14 · 修复原生 Gemini 路由跨模型共享 `scheduler_session_id` 导致工具批次 400 冲突（#4212）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.200` 之后合入 `origin/dev`（`658183250`）的修复 PR `#4212`。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本；升级控制面镜像至 `v2.0.201` 即可消除原生 Gemini 路由不同模型共用同一 `scheduler_session_id` 引发的工具调用批次碰撞，配合 CF R2 已发布的 `CRAGGemini 0.6.35`（`payload-2026.12.14-gemini-0.6.35`）可完整修复 `400 a tool batch requires exactly one result for each tool_use id`。

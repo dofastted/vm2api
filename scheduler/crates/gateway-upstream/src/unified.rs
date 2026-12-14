@@ -5066,8 +5066,15 @@ fn run_sanitizer_with_prefix_cache(
             GeminiWafPreSanitizer::new(gemini_cfg.clone()).sanitize(draft, slot_ctx)?;
         }
         TargetChannel::GoogleAiPlan => {
-            // Official Google AI Plan forwarding does not apply CRAGGemini Antigravity WAF
-            // scrubbing; system prompt rewriting happens cleanly inside GoogleInteractionsBuilder.
+            // Official Google AI Plan forwarding does not apply CRAGGemini Antigravity WAF text
+            // scrubbing (system prompt rewriting happens inside GoogleInteractionsBuilder), while
+            // still bridging non-MCP / third-party harness tool names onto 3-segment `mcp__ext__*`
+            // aliases (64B ceiling, controlled by `routing.compatibility.tool_name_rewrite`).
+            gateway_sanitize::gemini_waf::register_gemini_wire_tool_names(
+                draft,
+                gateway_proto::wire::gemini::MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN,
+                gemini_cfg.tool_name_rewrite,
+            );
         }
     }
 
@@ -22043,7 +22050,7 @@ mod tests {
             assert!(env["stream"].as_bool() == Some(true));
             assert_eq!(env["body"]["stream"], true);
             assert_eq!(env["body"]["max_tokens"], 128_000);
-            assert_eq!(env["body"]["tools"][0]["name"], "bash");
+            assert_eq!(env["body"]["tools"][0]["name"], "mcp__ext__bash");
             assert!(env["body"].get("system").is_none());
             let msg0_text = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
             assert!(msg0_text.contains("Summarize this web page content accurately."));
@@ -24818,5 +24825,546 @@ mod tests {
         assert_eq!(eng.health().active_leases, 0);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_across_anthropic_and_openai_chat()
+     {
+        use http_body_util::BodyExt;
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use scheduler_core::{EngineOptions, ManualClock};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            NodeKey, NodeType, PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct TempFileDrop(std::path::PathBuf);
+        impl Drop for TempFileDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        struct HermesCragLicense;
+        impl gateway_risk::CragLicenseVerifier for HermesCragLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        #[derive(Default)]
+        struct HermesVmFleet {
+            vms: std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>,
+        }
+        impl FleetSnapshotStore for HermesVmFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot::default())
+            }
+            fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(Arc::new)
+                    .collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Ok(Arc::from("uds-hermes-tok"))
+            }
+        }
+
+        let uds_path = std::env::temp_dir().join(format!(
+            "crag-hermes-mcp-bridge-{}.sock",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_file(&uds_path);
+        let _uds_guard = TempFileDrop(uds_path.clone());
+        let listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+        let captured_uds: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_uds_srv = Arc::clone(&captured_uds);
+
+        let uds_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let log = Arc::clone(&captured_uds_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let log = Arc::clone(&log);
+                        async move {
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let env: Value =
+                                serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                            log.lock().unwrap().push(env.clone());
+
+                            let first_tool = env["body"]["tools"][0]["name"]
+                                .as_str()
+                                .unwrap_or("mcp__ext__session_search")
+                                .to_owned();
+                            let second_tool = env["body"]["tools"][1]["name"]
+                                .as_str()
+                                .unwrap_or("mcp__ext__memory")
+                                .to_owned();
+
+                            let sse = format!(
+                                concat!(
+                                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_hermes_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":100,\"output_tokens\":1}}}}}}\n\n",
+                                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_01WireCallA00000000000001\",\"name\":\"{t0}\",\"input\":{{}}}}}}\n\n",
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"query\\\":\\\"notes\\\"}}\"}}}}\n\n",
+                                    "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_01WireCallB00000000000002\",\"name\":\"{t1}\",\"input\":{{}}}}}}\n\n",
+                                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"action\\\":\\\"get\\\"}}\"}}}}\n\n",
+                                    "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
+                                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":25}}}}\n\n",
+                                    "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                                ),
+                                t0 = first_tool,
+                                t1 = second_tool,
+                            );
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(http_body_util::Full::new(Bytes::from(sse)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let clock = Arc::new(ManualClock::new(40_000));
+        let eng = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-hermes-mcp"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("claude_vm:vm-hermes-1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-hermes-1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("claude_vm:vm-hermes-1"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-hermes-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(HermesVmFleet {
+            vms: std::sync::Mutex::new(vec![gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-hermes-1"),
+                node_key: CompactString::const_new("claude_vm:vm-hermes-1"),
+                account_id: Some(CompactString::const_new(
+                    "22222222-2222-4222-8222-333333333333",
+                )),
+                dataplane: CompactString::const_new("crag"),
+                persona_preset: Some("official_full".to_owned()),
+                kernel_socket: Some(uds_path.clone()),
+                worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+                ..Default::default()
+            }]),
+        });
+
+        let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet.clone(),
+            Arc::new(HermesCragLicense),
+        ));
+        let runner = FailoverRunner::new(
+            Arc::clone(&eng),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(gateway_risk::NoopPreDispatchGate),
+            crag_client,
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-hermes-bridge"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        // 1. Anthropic Messages streaming request (Hermes via LiteLLM) with `session_search` & `memory`
+        let mut anth_headers = HeaderMap::new();
+        anth_headers.insert("user-agent", "litellm/1.108.1".parse().unwrap());
+        let anth_out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-hermes-anth-sse"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: anth_headers,
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-5-5",
+                        "stream": true,
+                        "max_tokens": 1024,
+                        "tools": [
+                            {"name": "session_search", "description": "Search previous sessions", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+                            {"name": "memory", "description": "Read or write Hermes memory", "input_schema": {"type": "object", "properties": {"action": {"type": "string"}}}}
+                        ],
+                        "messages": [
+                            {"role": "user", "content": "check notes"},
+                            {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "tool_use", "id": "toolu_01PrevCall00000000000001", "name": "session_search", "input": {"query": "prev"}}
+                                ]
+                            },
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "tool_result", "tool_use_id": "toolu_01PrevCall00000000000001", "content": "ok"}
+                                ]
+                            }
+                        ]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut anth_stream) = anth_out else {
+            panic!("expected streaming Anthropic outcome");
+        };
+        assert_eq!(anth_stream.status, StatusCode::OK);
+        let mut anth_sse_bytes = Vec::new();
+        while let Some(chunk) = anth_stream.body_rx.recv().await {
+            anth_sse_bytes.extend_from_slice(&chunk);
+        }
+        let anth_sse = String::from_utf8(anth_sse_bytes).unwrap();
+        assert!(
+            anth_sse.contains("\"name\":\"session_search\""),
+            "downstream Anthropic SSE must restore session_search, got:\n{anth_sse}"
+        );
+        assert!(
+            anth_sse.contains("\"name\":\"memory\""),
+            "downstream Anthropic SSE must restore memory, got:\n{anth_sse}"
+        );
+        assert!(
+            !anth_sse.contains("mcp__ext__"),
+            "downstream Anthropic SSE must never leak mcp__ext__ prefix, got:\n{anth_sse}"
+        );
+
+        // 2. OpenAI Chat Completions non-streaming request (LiteLLM OpenAI path -> Claude) with `session_search` & `memory`
+        let oai_out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-hermes-oai-chat"),
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-5-5",
+                        "stream": false,
+                        "tools": [
+                            {"type": "function", "function": {"name": "session_search", "description": "Search sessions", "parameters": {"type": "object"}}},
+                            {"type": "function", "function": {"name": "memory", "description": "Access memory", "parameters": {"type": "object"}}}
+                        ],
+                        "messages": [{"role": "user", "content": "recall"}]
+                    }))
+                    .unwrap(),
+                ),
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(oai_resp) = oai_out else {
+            panic!("expected non-streaming OpenAI Chat outcome");
+        };
+        assert_eq!(oai_resp.status, StatusCode::OK);
+        let oai_json: Value = serde_json::from_slice(&oai_resp.body).unwrap();
+        let tool_calls = oai_json["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("tool_calls array");
+        assert_eq!(tool_calls[0]["function"]["name"], "session_search");
+        assert_eq!(tool_calls[1]["function"]["name"], "memory");
+
+        // Verify upstream CRAG envelopes for BOTH inbound protocols received `mcp__ext__*` wire names
+        // and `x-claude-code-sandy-plover` marked executed bridged tools with `"mcp": true`.
+        {
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(log.len(), 2);
+
+            let env_anth = &log[0];
+            assert_eq!(
+                env_anth["body"]["tools"][0]["name"],
+                "mcp__ext__session_search"
+            );
+            assert_eq!(env_anth["body"]["tools"][1]["name"], "mcp__ext__memory");
+            assert_eq!(
+                env_anth["body"]["messages"][1]["content"][0]["name"],
+                "mcp__ext__session_search"
+            );
+            let plover = env_anth["headers"]["x-claude-code-sandy-plover"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                plover.contains(r#""name":"mcp__ext__session_search","mcp":true"#),
+                "expected sandy-plover MCP mark for bridged tool, got: {plover}"
+            );
+
+            let env_oai = &log[1];
+            assert_eq!(
+                env_oai["body"]["tools"][0]["name"],
+                "mcp__ext__session_search"
+            );
+            assert_eq!(env_oai["body"]["tools"][1]["name"], "mcp__ext__memory");
+        }
+
+        uds_task.abort();
+    }
+
+    #[test]
+    fn gemini_crag_and_google_ai_plan_bridge_hermes_tools_to_mcp_ext_and_restore_losslessly() {
+        use gateway_platform::PlatformBuilder;
+        use gateway_platform::google_interactions::{
+            GoogleAiPlanConfig, GoogleInteractionsBuilder, GoogleInteractionsUpstreamEventDecoder,
+        };
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+        use gateway_sanitize::PlatformPreSanitizer;
+        use gateway_sanitize::gemini_waf::{
+            GeminiWafConfig, GeminiWafPreSanitizer, register_gemini_wire_tool_names,
+        };
+        use gateway_sanitize::redactor::SseRedactionRestorer;
+
+        let raw_hermes = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 256,
+            "stream": true,
+            "tools": [
+                {"name": "session_search", "description": "Search past sessions", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}},
+                {"name": "memory", "description": "Read or write memory", "input_schema": {"type": "object", "properties": {"key": {"type": "string"}}}},
+                {"name": "mcp__hermes__exec", "description": "Run command", "input_schema": {"type": "object"}},
+                {"name": "mcp__git__status", "description": "Git status", "input_schema": {"type": "object"}}
+            ],
+            "tool_choice": {"type": "tool", "name": "session_search"},
+            "messages": [
+                {"role": "user", "content": "Search release notes."},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_01HermesGem1", "name": "session_search", "input": {"q": "release"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01HermesGem1", "content": "hit"}
+                ]}
+            ]
+        }))
+        .unwrap();
+
+        let headers = http::HeaderMap::new();
+        let mut parsed = AnthropicWireParser.parse(&raw_hermes, &headers).unwrap();
+        parsed.after_parse();
+        let shared = Arc::new(parsed);
+
+        // 1. TargetChannel::GeminiCrag (CRAGGemini 46B bridge + `mcp_crag_` response restore)
+        let mut crag_draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-gem-hermes");
+        crag_ctx.account_id = CompactString::const_new("gemini-acct-hermes");
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut crag_draft, &crag_ctx)
+            .unwrap();
+
+        let crag_out = GeminiNativeBuilder::default()
+            .fill(&crag_draft, &crag_ctx)
+            .unwrap();
+        let crag_body = &crag_out
+            .transport_envelope
+            .as_ref()
+            .expect("craggemini envelope")["body"];
+        let decls = crag_body["tools"][0]["functionDeclarations"]
+            .as_array()
+            .expect("functionDeclarations");
+        assert_eq!(decls[0]["name"], "mcp__ext__session_search");
+        assert_eq!(decls[1]["name"], "mcp__ext__memory");
+        assert_eq!(decls[2]["name"], "mcp__ext__exec");
+        assert_eq!(decls[3]["name"], "mcp__git__status");
+        assert_eq!(
+            crag_body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0],
+            "mcp__ext__session_search"
+        );
+        assert_eq!(
+            crag_body["contents"][1]["parts"][0]["functionCall"]["name"],
+            "mcp__ext__session_search"
+        );
+        assert_eq!(
+            crag_body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "mcp__ext__session_search"
+        );
+
+        let mut gem_dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("gemini-acct-hermes")),
+            "gemini-4-neon",
+        )
+        .with_id_map(crag_draft.id_map.clone());
+        let crag_sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[",
+            "{\"functionCall\":{\"id\":\"call_gem_1\",\"name\":\"mcp_crag_mcp__ext__session_search\",\"args\":{\"q\":\"v2\"}}},",
+            "{\"functionCall\":{\"id\":\"call_gem_2\",\"name\":\"mcp_crag_mcp__ext__memory\",\"args\":{\"key\":\"notes\"}}},",
+            "{\"functionCall\":{\"id\":\"call_gem_3\",\"name\":\"mcp_crag_mcp__ext__exec\",\"args\":{}}},",
+            "{\"functionCall\":{\"id\":\"call_gem_4\",\"name\":\"mcp_crag_mcp__git__status\",\"args\":{}}}",
+            "]},\"finishReason\":\"STOP\"}]}\n\n"
+        );
+        let mut crag_events = Vec::new();
+        gem_dec
+            .decode_chunk(None, crag_sse, &mut crag_events)
+            .unwrap();
+        gem_dec.finish(&mut crag_events).unwrap();
+        let crag_calls: Vec<&str> = crag_events
+            .iter()
+            .filter_map(|ev| match ev {
+                FlatStreamEvent::ToolCallStart { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            crag_calls,
+            vec![
+                "session_search",
+                "memory",
+                "mcp__hermes__exec",
+                "mcp__git__status"
+            ]
+        );
+
+        // 2. TargetChannel::GoogleAiPlan (64B bridge + Interactions API + SseRedactionRestorer)
+        let mut gap_draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut gap_ctx = SlotContext::new(TargetChannel::GoogleAiPlan, "slot-gap-hermes");
+        gap_ctx.account_id = CompactString::const_new("gap-acct-hermes");
+        register_gemini_wire_tool_names(
+            &mut gap_draft,
+            gateway_proto::wire::gemini::MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN,
+            true,
+        );
+
+        let gap_out = GoogleInteractionsBuilder::new(GoogleAiPlanConfig::default())
+            .fill(&gap_draft, &gap_ctx)
+            .unwrap();
+        let gap_payload = serde_json::to_value(&gap_out.payload).unwrap();
+        let gap_tools = gap_payload["tools"].as_array().expect("interactions tools");
+        // Forced tool narrowing narrows `tools[]` to the bridged forced tool `mcp__ext__session_search`.
+        assert_eq!(gap_tools.len(), 1);
+        assert_eq!(gap_tools[0]["name"], "mcp__ext__session_search");
+        let gap_input = gap_payload["input"].as_array().expect("interactions input");
+        let gap_fc = gap_input
+            .iter()
+            .find(|s| s["type"] == "function_call")
+            .expect("function_call step");
+        let gap_fr = gap_input
+            .iter()
+            .find(|s| s["type"] == "function_result")
+            .expect("function_result step");
+        assert_eq!(gap_fc["name"], "mcp__ext__session_search");
+        assert_eq!(gap_fr["name"], "mcp__ext__session_search");
+
+        let mut gap_dec = GoogleInteractionsUpstreamEventDecoder::new("gemini-3.1-pro-preview");
+        let mut gap_events = Vec::new();
+        let gap_frames = [
+            r#"{"event_type":"interaction.start","interaction":{"id":"int_1"}}"#,
+            r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"fc_1","name":"mcp__ext__session_search","arguments":{"q":"v2"}}}"#,
+            r#"{"event_type":"step.stop","index":0}"#,
+            r#"{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"fc_2","name":"mcp__ext__memory","arguments":{"key":"k"}}}"#,
+            r#"{"event_type":"step.stop","index":1}"#,
+            r#"{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"requires_action"}}"#,
+        ];
+        for frame in gap_frames {
+            gap_dec.decode_chunk(None, frame, &mut gap_events).unwrap();
+        }
+        gap_dec.finish(&mut gap_events).unwrap();
+
+        let mut restorer = SseRedactionRestorer::new();
+        let mut restored_gap_calls = Vec::new();
+        for mut ev in gap_events {
+            let mut pre = Vec::new();
+            restorer.restore_stream_event(&mut ev, &gap_draft.id_map, &mut pre);
+            if let FlatStreamEvent::ToolCallStart { name, .. } = ev {
+                restored_gap_calls.push(name);
+            }
+        }
+        assert_eq!(restored_gap_calls, vec!["session_search", "memory"]);
     }
 }
