@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.197 — 2026-12-14 · P0 热修：修复 Rust 网关启用 state Redis 时无 session Gemini 请求误报 `503 gemini_turn_state_unavailable`（#4191）
+
+本版为 `v2.0.196` 的紧急 P0 修复版，按 `dev → main` 正式发版，包含 PR `#4191`。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本，升级控制面镜像至 `v2.0.197` 即可恢复无 session Gemini 调用。
+
+- **Rust 网关 Gemini 无 session 租约热修**（#4191）：
+  - 修复 `v2.0.196`（#4172）放开 OAuth 账号级互斥后，无 `session` 请求向 `TurnPool::claim_scoped(Vec::new(), None)` 传入空 keys 列表，在启用 state Redis 的环境中被 `cache.gemini_turn_lease` 拒为 `None` 并返回 `503 Gemini turn unavailable`（`gemini_turn_state_unavailable`）的问题。
+  - 在 `scheduler/crates/gateway-upstream/src/gemini_turn.rs` 新增无锁变体 `Lease::None` 对空 keys 短路跳过 Redis 租约与本地锁，完整保留无 session 请求的取消确认生命周期；带 `session` 请求继续严格走 Redis 共享租约与 fail-closed 保护。
+- **验证与未验证项**：PR `#4191`（head `121285761`，CI run `49233970802`：`changes`、`rust`、`ci` 全绿）及手破验证（修复前新单测真实复现 503 `gemini_turn_state_unavailable`，修复后通过）均已验收；`deploy/payload.json` 与 `v2.0.196` 一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放，待 `release.yml` 构建完成后推送升级并实测恢复。
+
 ## 2.0.196 — 2026-12-14 · 恢复 Gemini / CRAGGemini OAuth 多并发与默认 10 并发（#4172）、Gemini WAF 国内外 Harness 与大厂牌全轨道清洗并统一替换为 Google/Gemini/Antigravity（#4169）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.195` 之后至 `origin/dev`（`25aac8959`）合入的两个紧急修复 PR（`#4169`、`#4172`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.195` 已核验载荷清单与 `geminiPublicKeyPin`）与 `docker/`；本版同步调整了宿主机脚本 `scripts/gemini-host.py` 的单账号默认并发上限为 `10`（仍支持面板/账号 `1–64` 自定义覆盖），启用宿主机 `vm2api-gemini` 的实例升级控制面后建议同步更新 `scripts/gemini-host.py` 并按需重启。
