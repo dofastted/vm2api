@@ -146,7 +146,7 @@ export function GeminiRedeemDialog({
             : ''
         setCode('')
         setSuccessMessage(
-          `CRAGGemini 宿主订阅已激活（席位额度 ${limitLabel}，可用席位 ${availableLabel}${stackedSuffix}）。请为需要的 Google OAuth 环境绑定席位。`
+          `CRAGGemini 宿主订阅已激活（授权额度 ${limitLabel}，可用授权名额 ${availableLabel}${stackedSuffix}）。请为需要的 Google OAuth 环境绑定授权名额。`
         )
       } else {
         const result = await api<{ kernel_version: string }>(
@@ -224,7 +224,7 @@ export function GeminiRedeemDialog({
           </DialogTitle>
           <DialogDescription>
             {isSubscriptionMode
-              ? '输入 CRAGGemini 宿主机兑换码（CRAGR1.…，支持 1个月/10槽可叠加码与 7天/10槽测试码）以开通或叠加席位，不占用 Claude CRAG 槽位。'
+              ? '输入 CRAGGemini 宿主机兑换码（CRAGR1.…，支持 1个月/10槽可叠加码与 7天/10槽测试码）以开通或叠加授权名额，不占用 Claude CRAG 槽位。'
               : '支持 CRAGGemini 兑换码（CRAGR1.…，含 1个月/10槽可叠加码与 7天/10槽测试码）或旧版内核授权码（CGG1-…），不占用 Claude CRAG 槽位。'}
           </DialogDescription>
         </DialogHeader>

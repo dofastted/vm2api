@@ -17,7 +17,7 @@ export function DeleteActiveVmHint({
     return (
       <p className='mt-2 text-destructive'>
         删除 Gemini 宿主环境不可恢复：将释放已绑定的 CRAGGemini
-        席位并清除凭据与代理绑定。
+        授权名额并清除凭据与代理绑定。
       </p>
     )
   }

@@ -120,7 +120,7 @@ it('warns with deferred reclaim copy when Gemini deletion leaves seat reclamatio
 
   await completeGeminiDeletion(client, { reclaim_pending: true }, 'gem-01')
   expect(toast.warning).toHaveBeenCalledExactlyOnceWith('已删除 gem-01', {
-    description: 'CRAG 席位已加入待回收队列，权威端恢复后将自动补释放。',
+    description: 'CRAG 授权名额已加入待回收队列，权威端恢复后将自动补释放。',
   })
   expect(toast.success).not.toHaveBeenCalled()
   expect(client.getQueryState(geminiKey)?.isInvalidated).toBe(true)

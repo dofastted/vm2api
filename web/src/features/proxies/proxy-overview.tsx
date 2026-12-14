@@ -34,7 +34,7 @@ const GAP = 3
 const MAX_ROWS = 10
 
 /**
- * 席位点阵：每个点是一个绑定位，实心 = 已绑（按代理健康着色），空心 = 可绑空位，
+ * 槽位绑定点阵：每个点是一个可绑槽位，实心 = 已绑（按代理健康着色），空心 = 可绑空位，
  * 淡点 = 失效 / 禁用代理上用不了的位。一条代理一列，按地区成簇。
  *
  * 一眼回答「哪个地区还能塞、塞在哪条上」：簇名旁是该地区空位数，点簇名即筛到该地区；
@@ -116,7 +116,7 @@ export function ProxyOverview({
           country: g.country,
           label: g.label,
           proxies: list,
-          // 与地区栏同一个数：按当前席位 / 健康 / 搜索筛选算，不是整池空位。
+          // 与地区栏同一个数：按当前槽位绑定 / 健康 / 搜索筛选算，不是整池空位。
           free: g.free,
         }
       })
@@ -147,7 +147,7 @@ export function ProxyOverview({
             id='proxy-seat-title'
             className='flex items-baseline gap-2 text-sm font-semibold tracking-[-0.01em]'
           >
-            席位
+            槽位绑定
             <span className='text-xs font-normal text-muted-foreground tabular-nums'>
               <span className='text-base font-[620] tracking-[-0.02em] text-foreground'>
                 {slotsUsed}
@@ -156,7 +156,7 @@ export function ProxyOverview({
             </span>
           </h3>
           <dl className='flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs'>
-            <Figure label='空余席位' value={freeSeats} />
+            <Figure label='空余可绑槽位' value={freeSeats} />
             <Figure label='代理' value={proxies.length} />
             <Figure
               label='池外槽位'
@@ -208,7 +208,7 @@ export function ProxyOverview({
       {proxies.length ? (
         <>
           <p className='sr-only'>
-            共 {proxies.length} 条代理，已绑 {slotsUsed} 个席位，空余{' '}
+            共 {proxies.length} 条代理，已绑 {slotsUsed} 个槽位，空余{' '}
             {freeSeats} 个。
           </p>
           <div className='mt-3 flex flex-wrap items-end gap-x-6 gap-y-3'>
@@ -275,7 +275,7 @@ export function ProxyOverview({
             hover={hover}
             byId={byId}
             poolLimit={poolLimit}
-            idle={`${lastProbe ? `最近探测 ${fmtAgo(lastProbe)}` : '还没有探测记录'} · 每 ${probeMin} 分钟自动探测 · 一个点一个席位，点地区名筛选，点一列定位到表格行`}
+            idle={`${lastProbe ? `最近探测 ${fmtAgo(lastProbe)}` : '还没有探测记录'} · 每 ${probeMin} 分钟自动探测 · 一个点一个槽位，点地区名筛选，点一列定位到表格行`}
           />
         </>
       ) : (
