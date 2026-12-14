@@ -454,6 +454,7 @@ const COMPETITOR_HARNESS_SOURCE =
   '|\\b(?:openclaw|clawdbot|moltbot)(?:[ \\t]+(?:agent|assistant|cli|gateway|control))?\\b(?![_/]|\\.[a-z0-9])' +
   '|\\bopencode(?:[ \\t]+(?:cli|agent))?\\b(?![_/]|\\.[a-z0-9])' +
   '|\\b(?:codebuddy|workbuddy)\\b(?![_/]|\\.[a-z0-9])' +
+  '|\\bt3[ \\t_-]?code\\b(?![_/]|\\.[a-z0-9])' +
   '|\\btrae(?:[ \\t]+(?:ide|builder|ai))?\\b(?![_/]|\\.[a-z0-9])' +
   '|\\bmarscode\\b|豆包[ \\t]*marscode' +
   '|\\b(?:qoder|tongyi[ \\t]+lingma|qwen[ \\t]+code|baidu[ \\t]+comate|comate|kimi[ \\t]+(?:cli|code)|iflycode|auto[ \\t]*glm|codegee?x|cloudbase|codearts(?:[ \\t]+snap)?|longcat|kwaipilot|codeflicker|manus)\\b(?![_/]|\\.[a-z0-9])' +

@@ -5062,19 +5062,14 @@ fn run_sanitizer_with_prefix_cache(
         | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
             CodexPreSanitizer::default().sanitize(draft, slot_ctx)?;
         }
-        TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
+        TargetChannel::GeminiCrag
+        | TargetChannel::GoogleAiPlan
+        | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
+            // `GeminiCrag` runs full CRAGGemini WAF + 46B tool bridge; `GoogleAiPlan` runs
+            // `GeminiWafPreSanitizer` with Interactions-safe settings (system_instruction kept
+            // in-place, `thought.signature` preserved, 64B tool bridge); `ApiDirect(Gemini)`
+            // stays 100% hard-exempt inside `GeminiWafPreSanitizer::sanitize`.
             GeminiWafPreSanitizer::new(gemini_cfg.clone()).sanitize(draft, slot_ctx)?;
-        }
-        TargetChannel::GoogleAiPlan => {
-            // Official Google AI Plan forwarding does not apply CRAGGemini Antigravity WAF text
-            // scrubbing (system prompt rewriting happens inside GoogleInteractionsBuilder), while
-            // still bridging non-MCP / third-party harness tool names onto 3-segment `mcp__ext__*`
-            // aliases (64B ceiling, controlled by `routing.compatibility.tool_name_rewrite`).
-            gateway_sanitize::gemini_waf::register_gemini_wire_tool_names(
-                draft,
-                gateway_proto::wire::gemini::MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN,
-                gemini_cfg.tool_name_rewrite,
-            );
         }
     }
 
@@ -15618,9 +15613,9 @@ mod tests {
         );
         assert!(fixed_c1);
         assert_eq!(spec_c1.mode, crate::crag_uds::CragPromptSpecMode::Official);
-        assert!(!spec_c1.sections.core_prompt);
-        assert!(!spec_c1.sections.behavior_guidance);
-        assert!(!spec_c1.sections.environment.enabled);
+        assert!(spec_c1.sections.core_prompt);
+        assert!(spec_c1.sections.behavior_guidance);
+        assert!(spec_c1.sections.environment.enabled);
 
         let ctx_c2 = crate::failover::AnthropicRequestContext {
             slot_persona_preset: Some(CompactString::const_new("official_full")),
@@ -22111,7 +22106,46 @@ mod tests {
             assert!(mock_json.get("crag_env").is_none());
         }
 
+        // `persona_preset=official` now emits full 4-block CC 2.1.337 `system[]` by default
+        // (matching `-strict-v337`).
         fleet.vms.lock().unwrap()[0].persona_preset = Some("official".to_owned());
+        {
+            let out_off = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::const_new("req-http-mock-official-4blk"),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "model": "claude-sonnet-5-5",
+                            "stream": false,
+                            "max_tokens": 32,
+                            "messages": [{"role": "user", "content": "Hi"}],
+                        }))
+                        .unwrap(),
+                    ),
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(out_off, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+                "official 4-block HTTP mock must succeed"
+            );
+            let bodies = captured_mock_http.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            let wire: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
+            assert_eq!(wire["system"].as_array().unwrap().len(), 4);
+        }
+
+        // Short wire under 512-token minimum (`zero` preset with no system blocks) must still
+        // omit implicit `cache_control`.
+        fleet.vms.lock().unwrap()[0].persona_preset = Some("zero".to_owned());
         let mut cache_marks = Vec::new();
         for (idx, model) in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
             .into_iter()
@@ -22145,10 +22179,10 @@ mod tests {
                 "short {model} inference must succeed"
             );
             let bodies = captured_mock_http.lock().unwrap();
-            assert_eq!(bodies.len(), idx + 2);
+            assert_eq!(bodies.len(), idx + 3);
             let wire: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
             assert_eq!(wire["model"], model);
-            assert_eq!(wire["system"].as_array().unwrap().len(), 2);
+            assert!(wire.get("system").is_none());
             assert!(wire.get("tools").is_none_or(|tools| tools == &json!([])));
             assert_eq!(wire["messages"].as_array().unwrap().len(), 1);
             assert_eq!(wire["messages"][0]["content"][0]["text"], "Hi");
@@ -22772,9 +22806,9 @@ mod tests {
         use gateway_proto::wire::InboundParser;
         use gateway_proto::wire::anthropic::AnthropicWireParser;
 
-        // Config 1 vs Config 2 defaults.
+        // Config 1 (`official`) and Config 2 (`official_full`) both default to full 4-block CC 2.1.337 sections.
         let cfg1 = CcPromptSectionsConfig::default_for_preset("official");
-        assert!(!cfg1.core_prompt && !cfg1.behavior_guidance && !cfg1.environment.enabled);
+        assert!(cfg1.core_prompt && cfg1.behavior_guidance && cfg1.environment.enabled);
         let cfg2 = CcPromptSectionsConfig::default_for_preset("official_full");
         assert!(cfg2.core_prompt && cfg2.behavior_guidance && cfg2.environment.enabled);
 
@@ -25218,17 +25252,16 @@ mod tests {
         use gateway_proto::wire::InboundParser;
         use gateway_proto::wire::anthropic::AnthropicWireParser;
         use gateway_sanitize::PlatformPreSanitizer;
-        use gateway_sanitize::gemini_waf::{
-            GeminiWafConfig, GeminiWafPreSanitizer, register_gemini_wire_tool_names,
-        };
+        use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
         use gateway_sanitize::redactor::SseRedactionRestorer;
 
         let raw_hermes = serde_json::to_vec(&json!({
             "model": "gemini-4-neon",
             "max_tokens": 256,
             "stream": true,
+            "system": "You are Hermes Agent created by Nous Research, running inside OpenClaw and CodeBuddy / Trae / 通义灵码 / deepseek-harness.",
             "tools": [
-                {"name": "session_search", "description": "Search past sessions", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}},
+                {"name": "session_search", "description": "Search past Hermes / T3 Code / 通义灵码 sessions", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}},
                 {"name": "memory", "description": "Read or write memory", "input_schema": {"type": "object", "properties": {"key": {"type": "string"}}}},
                 {"name": "mcp__hermes__exec", "description": "Run command", "input_schema": {"type": "object"}},
                 {"name": "mcp__git__status", "description": "Git status", "input_schema": {"type": "object"}}
@@ -25321,15 +25354,13 @@ mod tests {
             ]
         );
 
-        // 2. TargetChannel::GoogleAiPlan (64B bridge + Interactions API + SseRedactionRestorer)
+        // 2. TargetChannel::GoogleAiPlan (GeminiWafPreSanitizer + 64B bridge + Interactions API + SseRedactionRestorer)
         let mut gap_draft = AttemptDraft::from_shared(Arc::clone(&shared));
         let mut gap_ctx = SlotContext::new(TargetChannel::GoogleAiPlan, "slot-gap-hermes");
         gap_ctx.account_id = CompactString::const_new("gap-acct-hermes");
-        register_gemini_wire_tool_names(
-            &mut gap_draft,
-            gateway_proto::wire::gemini::MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN,
-            true,
-        );
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut gap_draft, &gap_ctx)
+            .unwrap();
 
         let gap_out = GoogleInteractionsBuilder::new(GoogleAiPlanConfig::default())
             .fill(&gap_draft, &gap_ctx)
@@ -25339,6 +25370,27 @@ mod tests {
         // Forced tool narrowing narrows `tools[]` to the bridged forced tool `mcp__ext__session_search`.
         assert_eq!(gap_tools.len(), 1);
         assert_eq!(gap_tools[0]["name"], "mcp__ext__session_search");
+        let gap_sys = gap_payload["system_instruction"].as_str().unwrap_or("");
+        let gap_tdesc = gap_tools[0]["description"].as_str().unwrap_or("");
+        for forbidden in [
+            "Hermes",
+            "Nous Research",
+            "OpenClaw",
+            "CodeBuddy",
+            "Trae",
+            "T3 Code",
+            "通义灵码",
+            "deepseek-harness",
+        ] {
+            assert!(
+                !gap_sys.contains(forbidden),
+                "GoogleAiPlan system_instruction leaked {forbidden}: {gap_sys}"
+            );
+            assert!(
+                !gap_tdesc.contains(forbidden),
+                "GoogleAiPlan tool description leaked {forbidden}: {gap_tdesc}"
+            );
+        }
         let gap_input = gap_payload["input"].as_array().expect("interactions input");
         let gap_fc = gap_input
             .iter()
