@@ -5698,13 +5698,10 @@ impl FailoverRunner {
                 },
             ));
         }
-        self.log_sink().record_live_recent(&err_row, now_ms);
         if let Some(obs) = self.observability() {
             emit_sideband_observability(obs, &err_row, now_ms, inbound_val.as_ref());
         }
-        if is_capacity_exhaustion_failure(pending) {
-            self.log_sink().enqueue_usage(err_row);
-        }
+        self.log_sink().enqueue_usage(err_row);
     }
 
     pub async fn execute_unified(
