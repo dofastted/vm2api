@@ -21,6 +21,9 @@
 //!    -> `ClientStreamEncoder` (SSE / JSON Array / WS bare JSON, never fabricating terminal frames
 //!    on truncated streams) or `FlatResultCollector` + `ClientResponseRenderer` + `write_error_as`.
 
+mod codex_overload;
+use codex_overload::{CodexOverload, CodexReceipt};
+
 use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text, resolve_upstream_pool};
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{
@@ -3032,6 +3035,7 @@ struct UnifiedAttemptLogCtx<'a> {
     upstream_status: Option<i32>,
     upstream_type: Option<String>,
     error_scope: &'static str,
+    overload: Option<CodexOverload>,
     upstream_body: Option<String>,
 }
 
@@ -3042,7 +3046,7 @@ fn emit_unified_pre_commit_attempt(
     pending: &PendingAttemptFailure,
     action: &UnifiedAttemptFailureAction,
 ) {
-    if !ctx.log_enabled {
+    if !ctx.log_enabled && ctx.overload.is_none() {
         return;
     }
     let (action_str, terminal_state) = match action {
@@ -3050,7 +3054,7 @@ fn emit_unified_pre_commit_attempt(
         UnifiedAttemptFailureAction::SwitchToNextNode => ("switch", "switch"),
         UnifiedAttemptFailureAction::ReturnImmediate(_) => ("stop", "failed"),
     };
-    ctx.log_sink.enqueue_attempt(RequestAttemptRow {
+    let row = RequestAttemptRow {
         request_id: ctx.request_id.to_owned(),
         attempt_no: attempt_no.max(1),
         vm_id: Some(ctx.vm_id.to_owned()),
@@ -3071,12 +3075,15 @@ fn emit_unified_pre_commit_attempt(
         scheduling_ms: ctx.scheduling_ms,
         error_code: Some(pending.canonical.code.to_string()),
         upstream_type: ctx.upstream_type.clone(),
-        error_details_json: ctx
-            .upstream_body
-            .as_ref()
-            .map(|body| serde_json::json!({ "upstream_body": body }).to_string()),
         ..RequestAttemptRow::default()
-    });
+    };
+    codex_overload::enqueue_attempt(
+        ctx.log_sink.as_ref(),
+        row,
+        ctx.log_enabled,
+        ctx.overload.as_ref(),
+        ctx.upstream_body.as_deref(),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7893,6 +7900,7 @@ impl FailoverRunner {
                         upstream_status,
                         upstream_type,
                         error_scope,
+                        overload: None,
                         upstream_body,
                     }
                 };
@@ -8772,6 +8780,16 @@ impl FailoverRunner {
                     m.has_tools = Some(attempt_has_tools);
                 });
 
+                let codex_receipt = CodexReceipt::new(
+                    &routing_snap.raw,
+                    target_channel,
+                    &up_headers,
+                    up_status,
+                    vm_rec.as_deref(),
+                    &ctx.api_key,
+                    panel_diagnostics,
+                );
+
                 // Handle non-2xx upstream HTTP status.
                 if !up_status.is_success() {
                     let tokio_deadline = tokio::time::Instant::from_std(deadline);
@@ -9415,7 +9433,7 @@ impl FailoverRunner {
                     };
                     let upstream_body = (!err_text.is_empty())
                         .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
-                    let attempt_log = make_attempt_log(
+                    let mut attempt_log = make_attempt_log(
                         Some(up_status.as_u16() as i32),
                         extract_upstream_error_type(&err_text),
                         if class.retryable {
@@ -9425,6 +9443,8 @@ impl FailoverRunner {
                         },
                         upstream_body,
                     );
+                    attempt_log.overload =
+                        codex_receipt.and_then(|receipt| receipt.http_error(&err_bytes));
                     let resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,
@@ -9913,6 +9933,7 @@ impl FailoverRunner {
                                     deadline,
                                     inflight_token.clone(),
                                     UnifiedUsageLogMeta {
+                                        overload: None,
                                         client_session_id: effective_client_session_id.clone(),
                                         scheduler_session_id: effective_pre_session_id
                                             .as_ref()
@@ -10220,6 +10241,7 @@ impl FailoverRunner {
                                         deadline,
                                         inflight_token.clone(),
                                         UnifiedUsageLogMeta {
+                                            overload: None,
                                             client_session_id: facts.session_key.clone(),
                                             scheduler_session_id: effective_pre_session_id
                                                 .as_ref()
@@ -10401,12 +10423,14 @@ impl FailoverRunner {
                                 &node.node_key,
                                 &pending,
                             );
-                            let attempt_log = make_attempt_log(
+                            let mut attempt_log = make_attempt_log(
                                 Some(up_status.as_u16() as i32),
                                 None,
                                 "stream",
                                 None,
                             );
+                            attempt_log.overload = codex_receipt
+                                .and_then(|receipt| receipt.error(&pending.canonical.code));
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -11317,6 +11341,7 @@ impl FailoverRunner {
                                 total_ms,
                                 jev_state_clone.as_deref(),
                                 UnifiedUsageLogMeta {
+                                    overload: None,
                                     client_session_id: client_session_clone,
                                     scheduler_session_id: scheduler_session_clone,
                                     outbound_session_id: outbound_session_clone,
@@ -11485,12 +11510,14 @@ impl FailoverRunner {
                                     &node.node_key,
                                     &pending,
                                 );
-                                let attempt_log = make_attempt_log(
+                                let mut attempt_log = make_attempt_log(
                                     Some(up_status.as_u16() as i32),
                                     None,
                                     "stream",
                                     None,
                                 );
+                                attempt_log.overload = codex_receipt
+                                    .and_then(|receipt| receipt.error(&pending.canonical.code));
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
                                     is_home_node,
@@ -11686,6 +11713,7 @@ impl FailoverRunner {
                         let mut collector = record_prev.then(FlatResultCollector::new);
                         let mut truncated = false;
                         let mut saw_error_event = false;
+                        let mut stream_error_code = None;
                         let mut saw_refusal = false;
                         let mut first_token_ms: Option<i64> = None;
                         let mut observed_stop_reason: Option<String> = None;
@@ -11695,6 +11723,7 @@ impl FailoverRunner {
                             started_at,
                             &mut first_token_ms,
                             &mut observed_stop_reason,
+                            &mut stream_error_code,
                         );
 
                         if let Some(iters) = decoder.usage_iterations() {
@@ -11845,6 +11874,7 @@ impl FailoverRunner {
                                             started_at,
                                             &mut first_token_ms,
                                             &mut observed_stop_reason,
+                                            &mut stream_error_code,
                                         );
                                         let out_bytes = encode_stream_events(
                                             raw_evs,
@@ -11951,6 +11981,7 @@ impl FailoverRunner {
                                 started_at,
                                 &mut first_token_ms,
                                 &mut observed_stop_reason,
+                                &mut stream_error_code,
                             );
                             if flush_stream_tail(
                                 &tx,
@@ -12135,6 +12166,9 @@ impl FailoverRunner {
                                     total_ms,
                                     jev_state_clone.as_deref(),
                                     UnifiedUsageLogMeta {
+                                        overload: codex_receipt.and_then(|receipt| {
+                                            receipt.error(stream_error_code.as_deref()?)
+                                        }),
                                         client_session_id: client_session_clone,
                                         scheduler_session_id: scheduler_session_clone,
                                         outbound_session_id: effective_outbound_session,
@@ -14928,6 +14962,7 @@ struct DispatchedAttemptMeta {
 
 #[derive(Clone, Debug, Default)]
 struct UnifiedUsageLogMeta {
+    overload: Option<CodexOverload>,
     client_session_id: Option<String>,
     scheduler_session_id: Option<String>,
     outbound_session_id: Option<String>,
@@ -14956,8 +14991,12 @@ fn observe_stream_events_for_log(
     started_at: Instant,
     first_token_ms: &mut Option<i64>,
     stop_reason: &mut Option<String>,
+    stream_error_code: &mut Option<CompactString>,
 ) {
     for ev in events {
+        if let FlatStreamEvent::Error(err) = ev {
+            *stream_error_code = Some(err.code.clone());
+        }
         if first_token_ms.is_none()
             && matches!(
                 ev,
@@ -15125,129 +15164,14 @@ async fn record_usage_and_billing_impl(
         None
     };
 
-    if !meta.log_cfg.is_off() {
-        let user_agent = ctx
-            .headers
-            .get(http::header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+    if !meta.log_cfg.is_off() || meta.overload.is_some() {
         let final_state = if meta.final_state.is_empty() {
             "verified"
         } else {
             meta.final_state
         };
         let attempt_error_code = meta.error_code.clone();
-        let logged_vm_id = canonical_logged_vm_id(target_channel, slot_id);
-        let logged_usage_account_id =
-            canonical_logged_usage_account_id(target_channel, slot_id, account_id);
-        let usage_row = UsageLogRow {
-            id: uuid::Uuid::new_v4().to_string(),
-            request_id: ctx.request_id.to_string(),
-            created_at: crate::error::format_utc_rfc3339_ms(now_ms),
-            log_mode: Some(meta.log_cfg.as_str().to_owned()),
-            method: Some(ctx.method.clone()),
-            path: Some(ctx.path.clone()),
-            protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
-            model: Some(req_model.to_owned()),
-            requested_model: Some(req_model.to_owned()),
-            upstream_model: Some(up_model.to_owned()),
-            model_mismatch: compute_model_mismatch(req_model, up_model),
-            stream: Some(i32::from(stream)),
-            has_tools: Some(i32::from(meta.has_tools)),
-            status: Some(200),
-            upstream_status: Some(200),
-            duration_ms: Some(duration_ms),
-            first_byte_ms: meta.first_byte_ms,
-            first_token_ms: meta.first_token_ms,
-            generation_ms: meta.generation_ms,
-            stop_reason: meta.stop_reason,
-            attempt_count: Some(meta.attempt_count.max(1)),
-            api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
-            api_key_id: Some(ctx.api_key.id.to_string()),
-            user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
-            vm_owner_user_id: engine.and_then(|e| {
-                e.resolve_vm_owner_user_id(
-                    (!logged_vm_id.is_empty())
-                        .then_some(logged_vm_id.as_str())
-                        .or(Some(slot_id)),
-                )
-            }),
-            group_id: group_id_for_log(&ctx.api_key),
-            vm_id: (!logged_vm_id.is_empty()).then_some(logged_vm_id),
-            account_id: Some(account_id.to_owned()),
-            final_account_id: Some(account_id.to_owned()),
-            usage_account_id: (!logged_usage_account_id.is_empty())
-                .then_some(logged_usage_account_id),
-            via: Some(via_str.to_owned()),
-            upstream_type: None,
-            final_state: Some(final_state.to_owned()),
-            error_code: meta.error_code,
-            input_tokens: in_tok as i64,
-            output_tokens: out_tok as i64,
-            cache_read_tokens: cache_read as i64,
-            cache_creation_tokens: Some(cache_total as i64),
-            cache_creation_5m_tokens: cost.cache_creation_5m_tokens as i64,
-            cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
-            web_search_requests: cost.web_search_requests as i32,
-            input_cost: cost.known.then_some(cost.input_cost),
-            output_cost: cost.known.then_some(cost.output_cost),
-            cache_read_cost: cost.known.then_some(cost.cache_read_cost),
-            cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
-            web_search_cost: cost.known.then_some(cost.web_search_cost),
-            image_cost: cost.known.then_some(cost.image_cost).flatten(),
-            image_usage: extra_billing.image_usage_json.clone(),
-            advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
-            advisor_usage: extra_billing.advisor_usage_json.clone(),
-            total_cost: cost.known.then_some(cost.total_cost),
-            actual_cost: cost.known.then_some(cost.actual_cost),
-            pricing_model: Some(cost.db_pricing_model().to_owned()),
-            price_source: cost.known.then_some(cost.price_source).flatten(),
-            price_version: cost.known.then_some(cost.price_version).flatten(),
-            rate_multiplier: Some(cost.effective_rate_multiplier),
-            service_tier: cost.service_tier.clone(),
-            speed: Some(cost.speed.clone()),
-            long_context: Some(i32::from(cost.long_context)),
-            session_id: session_id_for_log(meta.client_session_id.as_deref()),
-            outbound_session_id: session_id_for_log(meta.outbound_session_id.as_deref()),
-            scheduler_session_id: session_id_for_log(meta.scheduler_session_id.as_deref()),
-            reasoning_effort: serde_json::from_slice::<Value>(&ctx.raw_body)
-                .ok()
-                .as_ref()
-                .and_then(reasoning_effort_of_inbound)
-                .map(str::to_owned),
-            actual_reasoning_effort: meta.actual_reasoning_effort,
-            inbound_device_id: session_id_for_log(
-                meta.inbound_device_id
-                    .as_deref()
-                    .or(ctx.device_id.as_deref()),
-            ),
-            ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
-            user_agent,
-            jev_state: jev_state.map(str::to_owned),
-            ..UsageLogRow::default()
-        };
-        let inbound_val = if meta.log_cfg.is_debug() || observability.is_some() {
-            serde_json::from_slice::<Value>(&ctx.raw_body).ok()
-        } else {
-            None
-        };
-        if meta.log_cfg.is_debug() {
-            log_sink.enqueue_debug(build_request_debug_row(
-                &usage_row,
-                DebugRecordInput {
-                    log_cfg: meta.log_cfg,
-                    inbound_headers: &ctx.headers,
-                    inbound_body: inbound_val.as_ref(),
-                    outbound: meta.outbound_capture,
-                    response: meta.response_capture,
-                    hop_meta: None,
-                },
-            ));
-        }
-        if let Some(obs) = observability {
-            emit_sideband_observability(obs, &usage_row, now_ms, inbound_val.as_ref());
-        }
-        log_sink.enqueue_attempt(RequestAttemptRow {
+        let attempt_row = RequestAttemptRow {
             request_id: ctx.request_id.to_string(),
             attempt_no: meta.attempt_no.max(meta.attempt_count).max(1),
             vm_id: Some(slot_id.to_owned()),
@@ -15278,8 +15202,140 @@ async fn record_usage_and_billing_impl(
             error_code: attempt_error_code,
             upstream_type: None,
             ..RequestAttemptRow::default()
-        });
-        log_sink.enqueue_usage(usage_row);
+        };
+        if meta.log_cfg.is_off() {
+            codex_overload::enqueue_attempt(
+                log_sink.as_ref(),
+                attempt_row,
+                false,
+                meta.overload.as_ref(),
+                None,
+            );
+        } else {
+            let user_agent = ctx
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let logged_vm_id = canonical_logged_vm_id(target_channel, slot_id);
+            let logged_usage_account_id =
+                canonical_logged_usage_account_id(target_channel, slot_id, account_id);
+            let usage_row = UsageLogRow {
+                id: uuid::Uuid::new_v4().to_string(),
+                request_id: ctx.request_id.to_string(),
+                created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                log_mode: Some(meta.log_cfg.as_str().to_owned()),
+                method: Some(ctx.method.clone()),
+                path: Some(ctx.path.clone()),
+                protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+                model: Some(req_model.to_owned()),
+                requested_model: Some(req_model.to_owned()),
+                upstream_model: Some(up_model.to_owned()),
+                model_mismatch: compute_model_mismatch(req_model, up_model),
+                stream: Some(i32::from(stream)),
+                has_tools: Some(i32::from(meta.has_tools)),
+                status: Some(200),
+                upstream_status: Some(200),
+                duration_ms: Some(duration_ms),
+                first_byte_ms: meta.first_byte_ms,
+                first_token_ms: meta.first_token_ms,
+                generation_ms: meta.generation_ms,
+                stop_reason: meta.stop_reason,
+                attempt_count: Some(meta.attempt_count.max(1)),
+                api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
+                api_key_id: Some(ctx.api_key.id.to_string()),
+                user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                vm_owner_user_id: engine.and_then(|e| {
+                    e.resolve_vm_owner_user_id(
+                        (!logged_vm_id.is_empty())
+                            .then_some(logged_vm_id.as_str())
+                            .or(Some(slot_id)),
+                    )
+                }),
+                group_id: group_id_for_log(&ctx.api_key),
+                vm_id: (!logged_vm_id.is_empty()).then_some(logged_vm_id),
+                account_id: Some(account_id.to_owned()),
+                final_account_id: Some(account_id.to_owned()),
+                usage_account_id: (!logged_usage_account_id.is_empty())
+                    .then_some(logged_usage_account_id),
+                via: Some(via_str.to_owned()),
+                upstream_type: None,
+                final_state: Some(final_state.to_owned()),
+                error_code: meta.error_code,
+                input_tokens: in_tok as i64,
+                output_tokens: out_tok as i64,
+                cache_read_tokens: cache_read as i64,
+                cache_creation_tokens: Some(cache_total as i64),
+                cache_creation_5m_tokens: cost.cache_creation_5m_tokens as i64,
+                cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
+                web_search_requests: cost.web_search_requests as i32,
+                input_cost: cost.known.then_some(cost.input_cost),
+                output_cost: cost.known.then_some(cost.output_cost),
+                cache_read_cost: cost.known.then_some(cost.cache_read_cost),
+                cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
+                web_search_cost: cost.known.then_some(cost.web_search_cost),
+                image_cost: cost.known.then_some(cost.image_cost).flatten(),
+                image_usage: extra_billing.image_usage_json.clone(),
+                advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
+                advisor_usage: extra_billing.advisor_usage_json.clone(),
+                total_cost: cost.known.then_some(cost.total_cost),
+                actual_cost: cost.known.then_some(cost.actual_cost),
+                pricing_model: Some(cost.db_pricing_model().to_owned()),
+                price_source: cost.known.then_some(cost.price_source).flatten(),
+                price_version: cost.known.then_some(cost.price_version).flatten(),
+                rate_multiplier: Some(cost.effective_rate_multiplier),
+                service_tier: cost.service_tier.clone(),
+                speed: Some(cost.speed.clone()),
+                long_context: Some(i32::from(cost.long_context)),
+                session_id: session_id_for_log(meta.client_session_id.as_deref()),
+                outbound_session_id: session_id_for_log(meta.outbound_session_id.as_deref()),
+                scheduler_session_id: session_id_for_log(meta.scheduler_session_id.as_deref()),
+                reasoning_effort: serde_json::from_slice::<Value>(&ctx.raw_body)
+                    .ok()
+                    .as_ref()
+                    .and_then(reasoning_effort_of_inbound)
+                    .map(str::to_owned),
+                actual_reasoning_effort: meta.actual_reasoning_effort,
+                inbound_device_id: session_id_for_log(
+                    meta.inbound_device_id
+                        .as_deref()
+                        .or(ctx.device_id.as_deref()),
+                ),
+                ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+                user_agent,
+                jev_state: jev_state.map(str::to_owned),
+                ..UsageLogRow::default()
+            };
+            let inbound_val = if meta.log_cfg.is_debug() || observability.is_some() {
+                serde_json::from_slice::<Value>(&ctx.raw_body).ok()
+            } else {
+                None
+            };
+            if meta.log_cfg.is_debug() {
+                log_sink.enqueue_debug(build_request_debug_row(
+                    &usage_row,
+                    DebugRecordInput {
+                        log_cfg: meta.log_cfg,
+                        inbound_headers: &ctx.headers,
+                        inbound_body: inbound_val.as_ref(),
+                        outbound: meta.outbound_capture,
+                        response: meta.response_capture,
+                        hop_meta: None,
+                    },
+                ));
+            }
+            if let Some(obs) = observability {
+                emit_sideband_observability(obs, &usage_row, now_ms, inbound_val.as_ref());
+            }
+            codex_overload::enqueue_attempt(
+                log_sink.as_ref(),
+                attempt_row,
+                true,
+                meta.overload.as_ref(),
+                None,
+            );
+            log_sink.enqueue_usage(usage_row);
+        }
     }
 
     if let Some((delta, staged)) = billing_pending {
@@ -16919,6 +16975,7 @@ mod tests {
             upstream_status: Some(529),
             upstream_type: Some("overloaded_error".to_owned()),
             error_scope: "upstream",
+            overload: None,
             upstream_body: Some("{\"error\":{\"message\":\"overloaded\"}}".to_owned()),
         };
         emit_unified_pre_commit_attempt(
