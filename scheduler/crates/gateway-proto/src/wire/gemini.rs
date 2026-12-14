@@ -326,12 +326,28 @@ pub fn is_synthetic_auto_call_id(call_id: &str) -> bool {
 pub fn make_gemini_wire_tool_name(
     raw_name: &str,
     max_len: usize,
+    used_names: Option<&mut HashSet<String>>,
+) -> String {
+    make_gemini_wire_tool_name_with_seed(raw_name, None, max_len, used_names)
+}
+
+/// Variant of [`make_gemini_wire_tool_name`] that accepts an explicit `hash_seed` (typically the
+/// original unbridged client tool name) so two distinct caller tools that bridge onto the same
+/// `mcp__ext__*` candidate deterministically receive distinct 8-hex SHA-256 disambiguation suffixes.
+pub fn make_gemini_wire_tool_name_with_seed(
+    raw_name: &str,
+    hash_seed: Option<&str>,
+    max_len: usize,
     mut used_names: Option<&mut HashSet<String>>,
 ) -> String {
     let trimmed = raw_name.trim();
     if trimmed.is_empty() {
         return String::new();
     }
+    let seed = hash_seed
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
     let effective_max = max_len.max(12);
     let prefixed = if trimmed
         .bytes()
@@ -365,7 +381,7 @@ pub fn make_gemini_wire_tool_name(
     }
 
     let hash8 = || {
-        let digest = sha256(trimmed.as_bytes());
+        let digest = sha256(seed.as_bytes());
         hex_encode_lower(&digest[..4])
     };
 

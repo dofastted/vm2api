@@ -1270,16 +1270,28 @@ pub fn is_valid_anthropic_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn parse_valid_three_segment_mcp_name(name: &str) -> Option<(&str, &str)> {
+/// Parse a 3-segment MCP tool name (`mcp__<server>__<tool>`) whose `<server>` and `<tool>`
+/// segments are non-empty ASCII `[A-Za-z0-9_-]` identifiers, without enforcing Anthropic's 64B
+/// length ceiling (used by Gemini wire aliasing which applies its own 46B/64B SHA-256 truncation).
+pub fn parse_three_segment_mcp_name_unbounded(name: &str) -> Option<(&str, &str)> {
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    name.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .filter(|(srv, tool)| valid_seg(srv) && valid_seg(tool))
+}
+
+pub fn parse_valid_three_segment_mcp_name(name: &str) -> Option<(&str, &str)> {
     if !is_valid_anthropic_tool_name(name) {
         return None;
     }
-    name.strip_prefix("mcp__")
-        .and_then(|rest| rest.split_once("__"))
-        .filter(|(srv, tool)| !srv.is_empty() && !tool.is_empty())
+    parse_three_segment_mcp_name_unbounded(name)
 }
 
-fn is_third_party_harness_mcp_server(srv: &str) -> bool {
+pub fn is_third_party_harness_mcp_server(srv: &str) -> bool {
     matches!(
         srv.to_ascii_lowercase().as_str(),
         "openclaw"
