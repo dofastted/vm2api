@@ -830,6 +830,7 @@ impl FailoverRunner {
             client_ip: ctx.client_ip.clone(),
             headers: flat_headers.clone(),
             messages_tail_text,
+            refusal_text: gateway_risk::refusal_user_text(&req.body_json),
             is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
                 &req.body_json,
                 ctx.official_verdict.as_ref().is_some_and(|v| v.official),

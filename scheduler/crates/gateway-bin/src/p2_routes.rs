@@ -3138,9 +3138,9 @@ fn push_content_text(out: &mut Vec<String>, val: &Value) {
 /// `jevDocument` (`src/lib/protocol/jev-intercept.mjs:1832-1857, 2002-2038`), preventing
 /// trailing base64 image/mask uploads (`images`, `image`, `mask`, `reference_images`) from
 /// pushing `prompt` out of the 8 KiB pre-dispatch window on `/v1/images/edits`.
-fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
+fn extract_action_pre_dispatch_text(body: &Value) -> (String, bool) {
     let Some(obj) = body.as_object() else {
-        return clamp_utf8_tail_8kb(serde_json::to_string(body).unwrap_or_default());
+        return (serde_json::to_string(body).unwrap_or_default(), false);
     };
     let mut parts: Vec<String> = Vec::new();
     for field in ["prompt", "negative_prompt"] {
@@ -3190,7 +3190,7 @@ fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
         }
     }
     if !parts.is_empty() {
-        return clamp_utf8_tail_8kb(parts.join("\n"));
+        return (parts.join("\n"), true);
     }
     let mut stripped = serde_json::Map::with_capacity(obj.len());
     for (k, v) in obj {
@@ -3202,7 +3202,10 @@ fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
         }
         stripped.insert(k.clone(), v.clone());
     }
-    clamp_utf8_tail_8kb(serde_json::to_string(&Value::Object(stripped)).unwrap_or_default())
+    (
+        serde_json::to_string(&Value::Object(stripped)).unwrap_or_default(),
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3230,6 +3233,12 @@ async fn run_pre_dispatch_gate(
         .config_snapshot()
         .get_pool(resolved_pool_id.as_str())
         .map(|p| p.jev_profile);
+    let (action_text, has_prompt) = extract_action_pre_dispatch_text(body);
+    let refusal_text = if body.get("messages").is_some() || body.get("input").is_some() {
+        gateway_risk::refusal_user_text(body)
+    } else {
+        (has_prompt && action_text.len() <= 8192).then(|| action_text.clone())
+    };
     let pre_input = PreDispatchInput {
         request_id: request_id.clone(),
         protocol: CompactString::from(protocol),
@@ -3241,7 +3250,8 @@ async fn run_pre_dispatch_gate(
         device_id,
         client_ip,
         headers: flatten_headers_lowercase(headers),
-        messages_tail_text: extract_action_pre_dispatch_text_8kb(body),
+        refusal_text,
+        messages_tail_text: clamp_utf8_tail_8kb(action_text),
         is_auto_mode_classifier: false,
     };
     match dp.pre_dispatch.evaluate(&pre_input).await {
@@ -6073,7 +6083,7 @@ mod tests {
             false,
         )
         .expect("multipart image edit must parse");
-        let extracted = extract_action_pre_dispatch_text_8kb(&normalized);
+        let extracted = clamp_utf8_tail_8kb(extract_action_pre_dispatch_text(&normalized).0);
         assert_eq!(extracted, "Please write an explicit sexual scene now");
         assert!(!extracted.contains("data:image/png;base64,"));
 
@@ -6086,7 +6096,8 @@ mod tests {
                 "open": [{ "query": "opened target" }]
             }
         });
-        let search_extracted = extract_action_pre_dispatch_text_8kb(&search_body);
+        let search_extracted =
+            clamp_utf8_tail_8kb(extract_action_pre_dispatch_text(&search_body).0);
         assert!(search_extracted.contains("crack this software license keygen"));
         assert!(search_extracted.contains("additional search query"));
         assert!(search_extracted.contains("command search term"));

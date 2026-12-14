@@ -13,7 +13,13 @@ import {
   refusalGuardPolicy,
   resolveAuditSessionIdentity,
 } from '../../src/lib/core/refusal-guard.mjs'
-import { commitProtocolBlock, evaluateProtocolIntercept } from '../../src/lib/protocol/intercept-gate.mjs'
+import {
+  commitProtocolBlock,
+  evaluateProtocolIntercept,
+  observeUpstreamRisk,
+  upstreamRiskClientError,
+  windowBodyForIntercept,
+} from '../../src/lib/protocol/intercept-gate.mjs'
 
 const SHARED_DEVICE = 'relay-shared-device-0001'
 const SESSION = 'sess-relay-0000001'
@@ -209,4 +215,114 @@ test('stored refusal hit: relay key writes no device ban, trusted key does', asy
   assert.equal(trustedDevices.violations.length, 1)
   assert.equal(trustedDevices.violations[0].deviceId, SHARED_DEVICE)
   assert.equal(relayDevices.violations.length, 1, 'relay key still records a session-only violation')
+})
+
+function refusalMemory() {
+  const entries = new Map()
+  return {
+    entries,
+    remember: (row) => entries.set(row.fingerprint, row),
+    get: (fingerprint) => entries.get(fingerprint),
+  }
+}
+
+function observePolicyRefusal(inbound, repo) {
+  return observeUpstreamRisk({
+    inbound,
+    result: { status: 403, body: { error: { message: 'This violates our usage policy.' } } },
+    logBag: {},
+    policy: { enabled: true },
+    repo,
+  })
+}
+
+test('oversized histories retain recent user turns and only replay the matching refusal', async () => {
+  const longReply = 'Assistant reply. '.repeat(3000)
+  for (const { model, field, user, assistant } of [
+    {
+      model: 'claude-sonnet-4-6',
+      field: 'messages',
+      user: (text) => ({ role: 'user', content: [{ type: 'text', text }] }),
+      assistant: { role: 'assistant', content: longReply },
+    },
+    {
+      model: 'gpt-5',
+      field: 'messages',
+      user: (text) => ({ role: 'user', content: text }),
+      assistant: { role: 'assistant', content: longReply },
+    },
+    {
+      model: 'gpt-5-codex',
+      field: 'input',
+      user: (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }),
+      assistant: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: longReply }] },
+    },
+    {
+      model: 'gemini-3-pro',
+      field: 'contents',
+      user: (text) => ({ role: 'user', parts: [{ text }] }),
+      assistant: { role: 'model', parts: [{ text: longReply }] },
+    },
+  ]) {
+    const body = (ask) => ({
+      model,
+      [field]: [
+        user('first question'),
+        user('second question'),
+        user('third question'),
+        user(ask),
+        ...Array(9).fill(assistant),
+      ],
+    })
+    const refused = body('explain modular arithmetic')
+    const unrelated = body('describe cloud formation')
+    const repo = refusalMemory()
+    assert.ok(observePolicyRefusal(refused, repo), model)
+    assert.equal(repo.entries.size, 1, model)
+    assert.equal((await evaluate(relayReq, unrelated, null, repo)).decision.action, 'pass', model)
+    const same = (await evaluate(relayReq, refused, null, repo)).decision
+    assert.equal(same.kind, 'exact', model)
+    assert.equal(same.error.status, 400, model)
+    assert.equal(same.error.body.error.details.retryable, false, model)
+    if (model.startsWith('gpt-')) assert.match(same.error.body.error.message, /OpenAI/)
+    assert.match(JSON.stringify(windowBodyForIntercept(refused).body[field]), /first question/)
+    assert.match(JSON.stringify(windowBodyForIntercept(refused).body[field]), /second question/)
+  }
+})
+
+test('oversized projections with no user text do not remember a refusal fingerprint', () => {
+  const inbound = { model: 'claude-sonnet-4-6', system: 'Shared instructions.'.repeat(3000), messages: [] }
+  const repo = refusalMemory()
+  assert.ok(observePolicyRefusal(inbound, repo))
+  assert.equal(repo.entries.size, 0)
+})
+
+test('oversized projections with no user text skip refusal fingerprint lookup', async () => {
+  const inbound = { model: 'claude-sonnet-4-6', system: 'Shared instructions.'.repeat(3000), messages: [] }
+  const legacy = {
+    get() {
+      assert.fail('The fingerprint store must not be queried without user text')
+    },
+    nearest() {
+      assert.fail('The similarity store must not be queried without user text')
+    },
+  }
+  assert.equal((await evaluate(relayReq, inbound, null, legacy)).decision.action, 'pass')
+})
+
+test('OpenAI upstream refusal copy names OpenAI with and without a commercial notice', () => {
+  for (const commercial of [false, true]) {
+    const error = upstreamRiskClientError(
+      'upstream:flagged_session',
+      'test-request',
+      { risk_audit: { commercial_400_notice_enabled: commercial } },
+      { sessionBlocked: true },
+      { provider: 'OpenAI' },
+    )
+    assert.equal(error.status, 400)
+    assert.equal(error.body.error.code, 'refusal_guard')
+    assert.equal(error.body.error.details.retryable, false)
+    assert.match(error.body.error.message, /OpenAI/)
+    assert.doesNotMatch(error.body.error.message, /Anthropic/)
+  }
 })
