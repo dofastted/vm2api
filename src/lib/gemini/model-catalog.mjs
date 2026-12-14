@@ -29,6 +29,7 @@ const GEMINI_EFFORT_RANK = new Map(GEMINI_EFFORT_ORDER.map((effort, index) => [e
 const MODEL_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/
 const BLOCKED_UPSTREAM_MODEL_RE = /(?:^tab_|(?:-disabled)$)/i
 const GEMINI_MODEL_ALIASES = Object.freeze({
+  'nano-banana-3': 'gemini-nano-banana-3',
   'nano-banana-2': 'gemini-3.1-flash-image',
 })
 const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|extra_high|max|ultra)$/i
