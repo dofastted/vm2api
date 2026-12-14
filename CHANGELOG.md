@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.200 — 2026-12-14 · 修复 Rust 网关 OpenAI Chat/Responses 流式与非流式 `MediaOutput` 生图编码并对齐 Gemini 图像输出路由与 `image_generation` 工具映射（#4210），新增集群槽镜像构建 dangling 层清理防磁盘耗尽（#4209）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.199` 之后合入 `origin/dev`（`632b544ef`）的 2 个修复 PR（`#4209`、`#4210`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本 `scripts/gemini-host.py`；直接升级控制面镜像至 `v2.0.200` 即可生效（如需配合 OpenAI raw wire 原生生图 SSE 编码，宿主机 CRAGGemini 可同步升级至 `0.6.34`）。
+
+- **Rust 网关 `MediaOutput` 编码与 Gemini 图像输出路由修复**（#4210）：
+  - **OpenAI Chat Completions 图像编码**：`scheduler/crates/gateway-proto/src/wire/openai_chat.rs` 中 `OpenAiChatStreamEncoder` 与 `OpenAiChatResponseRenderer` 不再静默丢弃 `FlatStreamEvent::MediaOutput` / `FlatBlock::Media`，统一编码为 Markdown data URI（`![image](data:<mime>;base64,...)`）并与 Node SSOT 对齐。
+  - **OpenAI Responses `image_generation_call` 规范对齐**：`scheduler/crates/gateway-proto/src/wire/openai_responses.rs` 中 `OpenAiResponsesStreamEncoder` 按 OpenAI Responses 规范依次发射 `response.output_item.added`（`status: "in_progress"`，不重复塞入 base64 `result`）→ `response.image_generation_call.completed` → `response.output_item.done`（携带完整 `result`）并写入 `response.completed.output`；`OpenAiResponsesResponseRenderer` 同步输出标准 `image_generation_call` 项。
+  - **Gemini `image_generation` 工具映射与默认生图模型对齐**：`scheduler/crates/gateway-platform/src/gemini_native.rs` 与 `scheduler/crates/gateway-bin/src/p2_routes.rs` 将 OpenAI Responses `tools: [{"type": "image_generation"}]` 映射为 `generationConfig.responseModalities: ["TEXT", "IMAGE"]` 与 `imageConfig`（不泄漏至 Gemini `tools[]`），将 `nano-banana` 纳入非思考模型判定，并将默认图像模型与别名对齐为 `gemini-nano-banana-3`。
+  - **Node 侧 Gemini 图像输出协议路由**：`src/lib/gemini/scheduler.mjs` 新增 `shouldUseGeminiWireForImageOutput`，对 OpenAI Chat/Responses 生图请求统一经 `gemini` wire 与 `gemini-convert.mjs` 编码标准输出。
+- **集群槽镜像构建 dangling 层自动清理**（#4209）：
+  - 在 `src/lib/cluster/docker-remote.mjs` 与 `src/lib/cluster/placement.mjs` 中，每个成功预热的 kernel 镜像即清理自身旧标签并执行 dangling-only prune；磁盘空间不足清理后至多重试一次，构建失败轮次结束时再次清理 dangling 层（不动其他仓库镜像、无 force 删除），防止失败构建持续占满节点磁盘。
+- **验证与未验证项**：PR `#4209`（head `4ad2b3abe`：`node --check`、`cluster-slot-image-warm` 12/12、关联集群单测 10/10、`test:ci` 6/6、`test:contracts` 3/3 与手破验证均通过）与 PR `#4210`（head `4dab45ded`：`cargo fmt --check`、`gateway-proto` 142/142、`gateway-platform` 93/93、`p2_routes::tests::gemini_image_routing`、`cargo check --workspace`、`gemini-host.test.mjs` 与 `test:contracts` 均通过）均已验收合入 `origin/dev`（`632b544ef`）；`deploy/payload.json` 与 `v2.0.199` 逐字节一致。**未验证**：发版切版提交尚未在生产宿主机实槽回放；多架构控制面镜像与发布资产由 `release.yml` 流水线构建并校验。
+
 ## 2.0.199 — 2026-12-14 · 修复固定官方模式剥离 `<total_tokens>` 样板块丢失尾部 `cache_control` 断点并建立 Node/Rust 双端断点守恒与尾部滚动守卫（#4202，Fixes #4195），补齐 Rust 网关 SSE 保活饿死与非流式 55s 超时保护（#4201）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.198` 之后合入 `origin/dev`（`89f665887`）的 3 个合并 PR（`#4201`、`#4202`、`#4204`）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`、`docker/` 与宿主机脚本，直接升级控制面镜像至 `v2.0.199` 即可生效。
