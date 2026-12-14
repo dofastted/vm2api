@@ -14386,35 +14386,58 @@ fn sse_frame_is_substantive_progress(
     accept_start: bool,
 ) -> bool {
     let ev = ev_name.map(str::trim).unwrap_or("");
-    if ev.eq_ignore_ascii_case("ping")
-        || ev.eq_ignore_ascii_case("keepalive")
-        || ev.eq_ignore_ascii_case("response.created")
-        || ev.eq_ignore_ascii_case("response.in_progress")
-    {
+    let metadata = |kind: &str| {
+        [
+            "ping",
+            "keepalive",
+            "response.created",
+            "response.in_progress",
+            "response.queued",
+            "response.keepalive",
+            "response.metadata",
+            "codex.response.metadata",
+            "codex.rate_limits",
+            "response.rate_limits",
+            "rate_limits",
+            "rate_limits.updated",
+        ]
+        .iter()
+        .any(|name| kind.eq_ignore_ascii_case(name))
+    };
+    if metadata(ev) {
         return false;
     }
-    let trimmed = data.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+    let ty = obj.get("type").and_then(Value::as_str).unwrap_or(ev);
+    if obj.is_empty() || metadata(ty) {
         return false;
     }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let ty = val.get("type").and_then(Value::as_str).unwrap_or(ev);
-        if ev.eq_ignore_ascii_case("message_start") || ty.eq_ignore_ascii_case("message_start") {
-            return accept_start
-                && ty.eq_ignore_ascii_case("message_start")
-                && val["message"].is_object();
-        }
-        if let Some(ty) = val.get("type").and_then(Value::as_str) {
-            if ty.eq_ignore_ascii_case("ping")
-                || ty.eq_ignore_ascii_case("keepalive")
-                || ty.eq_ignore_ascii_case("response.created")
-                || ty.eq_ignore_ascii_case("response.in_progress")
-            {
-                return false;
-            }
-        }
+    if ev.eq_ignore_ascii_case("message_start") || ty.eq_ignore_ascii_case("message_start") {
+        return accept_start
+            && ty.eq_ignore_ascii_case("message_start")
+            && obj
+                .get("message")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
     }
-    !ev.eq_ignore_ascii_case("message_start")
+    if ty.starts_with("response.") && ty.ends_with(".delta") {
+        return obj
+            .get("delta")
+            .is_some_and(|d| !d.is_null() && d.as_str() != Some(""));
+    }
+    if ty == "content_block_delta" {
+        return obj
+            .get("delta")
+            .and_then(Value::as_object)
+            .is_some_and(|delta| {
+                delta.iter().any(|(key, value)| {
+                    key != "type" && !value.is_null() && value.as_str() != Some("")
+                })
+            });
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -15507,6 +15530,42 @@ mod tests {
     /// The conversion encoder is the path a Responses stream actually takes today (the raw
     /// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both
     /// the HTTP SSE and the WebSocket flavour.
+    #[test]
+    fn non_stream_collection_does_not_extend_for_transport_metadata() {
+        for payload in [
+            r#"{"type":"response.queued"}"#,
+            r#"{"type":"response.keepalive"}"#,
+            r#"{"type":"response.metadata"}"#,
+            r#"{"type":"codex.rate_limits"}"#,
+            r#"{"type":"message_start","message":{}}"#,
+            r#"{"type":"response.output_text.delta","delta":""}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":""}}"#,
+            r#"{}"#,
+            r#"not json"#,
+        ] {
+            assert!(
+                !sse_frame_is_substantive_progress(None, payload, true),
+                "{payload}"
+            );
+        }
+        assert!(!sse_frame_is_substantive_progress(
+            Some("response.keepalive"),
+            r#"{"at":1}"#,
+            false
+        ));
+        for payload in [
+            r#"{"type":"response.output_text.delta","delta":"ok"}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+            r#"{"choices":[{"delta":{"content":"text"}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
+        ] {
+            assert!(
+                sse_frame_is_substantive_progress(None, payload, false),
+                "{payload}"
+            );
+        }
+    }
+
     #[test]
     fn non_stream_collection_ignores_ping_and_malformed_starts() {
         let first = tokio::time::Instant::now() + Duration::from_millis(10);
