@@ -2797,6 +2797,7 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                 call_id,
                 name,
                 signature,
+                ..
             } => {
                 if name.trim().is_empty() {
                     self.ignored_indices.insert(index);
@@ -3322,6 +3323,7 @@ mod tests {
                 call_id: "call_g1".to_owned(),
                 name: "read_file".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 2,
@@ -3708,6 +3710,7 @@ mod tests {
                     None,
                     real_tool_sig,
                 )),
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,
@@ -3761,6 +3764,7 @@ mod tests {
                 call_id: "call_2".to_owned(),
                 name: "inspect_rollout".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,

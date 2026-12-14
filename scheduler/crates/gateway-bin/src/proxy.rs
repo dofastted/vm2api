@@ -4446,9 +4446,16 @@ async fn run_responses_ws_session(
                 .unwrap_or(0);
             let warmup_id = format!("resp_warmup_{now_ns:x}_{turn_counter}");
             let frames = render_ws_warmup_events(&parsed.facts.requested_model, Some(&warmup_id));
-            dp.failover
-                .previous_responses()
-                .record(warmup_id, parsed.directives, parsed.items);
+            let custom_names = parsed.effective_custom_tool_names();
+            dp.failover.previous_responses().record_turn(
+                warmup_id,
+                parsed.directives,
+                parsed.items,
+                parsed.tools,
+                parsed.passthrough.custom_tool_call_ids,
+                custom_names,
+                None,
+            );
             let mut send_failed = false;
             for frame in frames {
                 if socket.send(WsMessage::Text(frame.into())).await.is_err() {

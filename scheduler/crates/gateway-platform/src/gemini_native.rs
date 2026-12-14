@@ -3392,6 +3392,7 @@ impl GeminiUpstreamEventDecoder {
                 call_id: call_id.clone(),
                 name: clean_name,
                 signature: sig,
+                is_custom: false,
             });
             out.push(FlatStreamEvent::ToolCallArgsDelta {
                 index: idx,
@@ -6493,6 +6494,7 @@ mod tests {
         flat.items
             .push(FlatItem::user_text(0, "Draw a red circle".to_owned()));
         flat.tools.push(gateway_ir::FlatToolDef {
+            custom_tool: false,
             name: "image_generation".to_owned(),
             description: None,
             input_schema: Value::Null,

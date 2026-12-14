@@ -3958,6 +3958,7 @@ mod tests {
             call_id: mapped_call_id.clone(),
             name: "mcp__ext__run_linter".to_owned(),
             signature: None,
+            is_custom: false,
         };
         ev_start.apply_reverse_mappings(&draft.id_map);
         assert_eq!(
@@ -3967,6 +3968,7 @@ mod tests {
                 call_id: "toolu_011234567890abcdefghijkl".to_owned(),
                 name: "run_linter".to_owned(),
                 signature: None,
+                is_custom: false,
             }
         );
 
@@ -4991,6 +4993,7 @@ mod tests {
         ));
         // Authentic Anthropic server tool (`server_tool_type = Some(...)`) stays untouched.
         req.tools.push(FlatToolDef {
+            custom_tool: false,
             name: "web_search".to_owned(),
             description: None,
             input_schema: json!({}),
@@ -5256,6 +5259,7 @@ mod tests {
             true,
         ));
         req.tools.push(FlatToolDef {
+            custom_tool: false,
             name: "lookup_docs".to_owned(),
             description: Some("Lookup project docs".to_owned()),
             input_schema: json!({"type": "object"}),

@@ -6135,6 +6135,7 @@ impl ClaudeUpstreamEventDecoder {
                     call_id,
                     name,
                     signature,
+                    is_custom: false,
                 });
             }
             "server_tool_use" | "mcp_tool_use" => {
@@ -9659,6 +9660,7 @@ mod tests {
             eager_input_streaming: None,
             cache_ttl: Some(CacheTtl::OneHour),
             cache_scope: None,
+            custom_tool: false,
             server_tool_type: None,
             raw_server_spec: None,
         });
@@ -9739,6 +9741,7 @@ mod tests {
             false,
         ));
         shm_req_tools.tools.push(FlatToolDef {
+            custom_tool: false,
             name: "read_file".to_owned(),
             description: Some("Read a file".to_owned()),
             input_schema: json!({"type": "object", "properties": {}}),
@@ -11282,6 +11285,7 @@ mod tests {
             json!({ "total": 50000 }),
         );
         req.tools.push(FlatToolDef {
+            custom_tool: false,
             name: "run_sql".to_owned(),
             description: Some("Query SQL".to_owned()),
             input_schema: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),

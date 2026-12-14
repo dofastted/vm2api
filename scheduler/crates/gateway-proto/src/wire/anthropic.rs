@@ -3077,6 +3077,7 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                 eager_input_streaming: tobj.get("eager_input_streaming").and_then(Value::as_bool),
                 cache_ttl,
                 cache_scope,
+                custom_tool: false,
                 server_tool_type: None,
                 raw_server_spec: None,
             });
@@ -3117,6 +3118,7 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                         .and_then(Value::as_bool),
                     cache_ttl,
                     cache_scope,
+                    custom_tool: false,
                     server_tool_type: Some(CompactString::from(raw_type)),
                     raw_server_spec: Some(tool_val.clone()),
                 });
@@ -3167,6 +3169,7 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
             eager_input_streaming,
             cache_ttl,
             cache_scope,
+            custom_tool: false,
             server_tool_type: None,
             raw_server_spec: has_extra_custom.then(|| tool_val.clone()),
         });
@@ -3922,6 +3925,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 call_id,
                 name,
                 signature,
+                ..
             } => {
                 if name.trim().is_empty() {
                     self.ignored_upstream_indices.insert(index);
@@ -5644,6 +5648,7 @@ mod tests {
                 ),
                 (
                     FlatStreamEvent::ToolCallStart {
+                        is_custom: false,
                         index: 7,
                         call_id: "toolu_test".into(),
                         name: "Read".into(),
@@ -5737,6 +5742,7 @@ mod tests {
                 call_id: "bad".to_owned(),
                 name: "  ".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallEnd {
                 index: 7,
@@ -5748,6 +5754,7 @@ mod tests {
                 call_id: "toolu_valid".to_owned(),
                 name: "Read".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 9,
@@ -7024,6 +7031,7 @@ mod tests {
                 call_id: "call_1".to_owned(),
                 name: "read_file".to_owned(),
                 signature: Some(VendorSignature::new(VendorProto::Gemini, None, real_sig)),
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,
@@ -7278,6 +7286,7 @@ mod tests {
                 call_id: "call_add_1".to_owned(),
                 name: "calc_add".to_owned(),
                 signature: Some(VendorSignature::new(VendorProto::Gemini, None, real_sig)),
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 0,
@@ -7351,6 +7360,7 @@ mod tests {
                 signature: VendorSignature::new(VendorProto::Gemini, None, text_then_tool_sig),
             },
             FlatStreamEvent::ToolCallStart {
+                is_custom: false,
                 index: 1,
                 call_id: "call_add_2".to_owned(),
                 name: "calc_add".to_owned(),
@@ -7426,6 +7436,7 @@ mod tests {
                 signature: VendorSignature::new(VendorProto::Gemini, None, text_then_tool_sig),
             },
             FlatStreamEvent::ToolCallStart {
+                is_custom: false,
                 index: 1,
                 call_id: "call_add_3".to_owned(),
                 name: "calc_add".to_owned(),

@@ -2707,6 +2707,7 @@ impl OpenAiChatUpstreamEventDecoder {
             call_id: call_id.clone(),
             name: raw_name.to_owned(),
             signature: google_sig,
+            is_custom: false,
         });
         if !args_piece.is_empty() {
             out.push(FlatStreamEvent::ToolCallArgsDelta {
@@ -2748,6 +2749,7 @@ impl OpenAiChatUpstreamEventDecoder {
                 call_id: h.call_id.clone(),
                 name: h.name,
                 signature: h.signature,
+                is_custom: false,
             });
             if !h.args_buf.is_empty() {
                 out.push(FlatStreamEvent::ToolCallArgsDelta {
@@ -5151,6 +5153,7 @@ mod tests {
             level: CompactString::const_new("xhigh"),
         };
         req.tools.push(FlatToolDef {
+            custom_tool: false,
             name: "search".to_owned(),
             description: Some("Search docs".to_owned()),
             input_schema: json!({
@@ -5212,6 +5215,7 @@ mod tests {
             json!({ "total": 20000 }),
         );
         req.tools.push(FlatToolDef {
+            custom_tool: false,
             name: "lookup".to_owned(),
             description: Some("Lookup".to_owned()),
             input_schema: json!({ "type": "object", "properties": {} }),

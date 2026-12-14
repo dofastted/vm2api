@@ -132,6 +132,7 @@ impl ClientOutputLimiter {
                 call_id,
                 name,
                 signature,
+                is_custom,
             } => {
                 self.flush_pending_text(out);
                 if self.triggered {
@@ -153,6 +154,7 @@ impl ClientOutputLimiter {
                     call_id,
                     name,
                     signature,
+                    is_custom,
                 });
             }
             FlatStreamEvent::ToolCallArgsDelta {
@@ -635,6 +637,7 @@ mod tests {
                 call_id: "toolu_1".to_owned(),
                 name: "read".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             &mut out,
         );
