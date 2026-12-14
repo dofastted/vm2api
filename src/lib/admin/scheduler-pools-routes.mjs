@@ -25,6 +25,7 @@ import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { DEFAULT_GEMINI_WEIGHT, GEMINI_SLOT_PREFS_KEY } from '../gemini/slot-prefs.mjs'
 import { codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
+import { attributeSaturation } from '../pool/saturation.mjs'
 import { resolveCredentialScheduleLevel, resolveVmWeeklyResetAt } from '../pool/credential-weight.mjs'
 import { toPercentUsed } from '../pool/quota-window.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
@@ -717,21 +718,7 @@ function mainPoolForProviderScope(scope) {
 export function resolveMemberTwoState({ liveNode, schedulable, penalty, unschedReason, inflight, maxConcurrency }) {
   if (liveNode && (liveNode.availability_state === 'available' || liveNode.availability_state === 'unavailable')) {
     const unavailable = liveNode.availability_state === 'unavailable'
-    const reasons = unavailable ? [] : Array.isArray(liveNode.restrict_reasons) ? [...liveNode.restrict_reasons] : []
-    // The kernel reports one seats_full for every kind of saturation (seats,
-    // concurrency, sessions, primary sessions, RPM). When the seat book is
-    // visibly not full and in-flight requests are at the concurrency cap, the
-    // saturation is concurrency — say so instead of showing 席位满 next to an
-    // almost empty seat book. Anything we cannot attribute stays seats_full.
-    if (!unavailable && reasons.includes('seats_full')) {
-      const sessions = Number(liveNode.active_sessions) || 0
-      const sessionCap = Number(liveNode.max_sessions) || 0
-      const concurrencySaturated = maxConcurrency > 0 && inflight >= maxConcurrency
-      const seatBookFull = sessionCap > 0 && sessions >= sessionCap
-      if (concurrencySaturated && !seatBookFull) {
-        reasons[reasons.indexOf('seats_full')] = 'concurrency_full'
-      }
-    }
+    const reasons = unavailable ? [] : attributeSaturation(liveNode.restrict_reasons, liveNode)
     return {
       availability_state: liveNode.availability_state,
       restricted: unavailable ? false : Boolean(liveNode.restricted),
@@ -2349,11 +2336,10 @@ export function createSchedulerPoolsHandler({
             node: o.node,
             member_role: o.member_role || memberRoleByKey.get(String(o.node)) || 'active',
             restricted: Boolean(o.restricted ?? live?.restricted),
-            restrict_reasons: Array.isArray(o.restrict_reasons)
-              ? o.restrict_reasons
-              : Array.isArray(live?.restrict_reasons)
-                ? live.restrict_reasons
-                : [],
+            restrict_reasons: attributeSaturation(
+              Array.isArray(o.restrict_reasons) ? o.restrict_reasons : live?.restrict_reasons,
+              live || o,
+            ),
             node_type: parsed?.node_type,
             node_id: parsed?.node_id,
             name: meta.name,

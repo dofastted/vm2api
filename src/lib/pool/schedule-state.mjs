@@ -11,6 +11,8 @@
  * `schedule_manual` are derived on every write so older readers keep working.
  */
 
+import { attributeSaturation } from './saturation.mjs'
+
 /** Deterministic failures. Text is the panel label after 「不可调度 ·」. */
 const UNSCHEDULABLE_REASONS = Object.freeze({
   no_credential: '无凭证',
@@ -467,7 +469,7 @@ export function projectTwoStateStatus({ triad = {}, liveNode = null } = {}) {
 
   const rReasons = new Set()
   if (Array.isArray(liveNode?.restrict_reasons)) {
-    for (const r of liveNode.restrict_reasons) {
+    for (const r of attributeSaturation(liveNode.restrict_reasons, liveNode)) {
       if (r) rReasons.add(String(r))
     }
   }
