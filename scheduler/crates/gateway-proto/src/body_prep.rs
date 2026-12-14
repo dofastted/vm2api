@@ -2722,6 +2722,55 @@ pub fn wrap_system_reminder_text(text: &str) -> String {
     format!("{REMINDER_OPEN_TAG}\n{text}\n{REMINDER_CLOSE_TAG}")
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// True iff `text` is a standalone volatile token-budget reminder matching
+/// `/^<total_tokens>\s*\d+\s+tokens\s+left\s*<\/total_tokens>$/i` (Node `TOTAL_TOKENS_ONLY_RE`).
+fn is_standalone_total_tokens_reminder(text: &str) -> bool {
+    const OPEN: &str = "<total_tokens>";
+    const CLOSE: &str = "</total_tokens>";
+    let t = text.trim();
+    if t.len() < OPEN.len() + CLOSE.len() {
+        return false;
+    }
+    let Some(after_open) = strip_prefix_ascii_ci(t, OPEN) else {
+        return false;
+    };
+    let close_start = after_open.len() - CLOSE.len();
+    if !after_open.is_char_boundary(close_start)
+        || !after_open[close_start..].eq_ignore_ascii_case(CLOSE)
+    {
+        return false;
+    }
+    let inner = after_open[..close_start].trim();
+    let digits_end = inner.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_end == 0 {
+        return false;
+    }
+    let after_digits = &inner[digits_end..];
+    let after_digits_ws = after_digits.trim_start();
+    if after_digits_ws.len() == after_digits.len() {
+        return false;
+    }
+    let Some(after_tokens) = strip_prefix_ascii_ci(after_digits_ws, "tokens") else {
+        return false;
+    };
+    let after_tokens_ws = after_tokens.trim_start();
+    if after_tokens_ws.len() == after_tokens.len() {
+        return false;
+    }
+    after_tokens_ws.eq_ignore_ascii_case("left")
+}
+
 fn is_standalone_official_identity(text: &str) -> bool {
     let normalized = text
         .trim()
@@ -2734,7 +2783,10 @@ fn is_standalone_official_identity(text: &str) -> bool {
 fn is_third_party_drop_boilerplate(raw_text: &str) -> bool {
     let cleaned = strip_billing_lines_from_text(raw_text);
     let t = cleaned.trim();
-    t.is_empty() || t == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__" || is_standalone_official_identity(t)
+    t.is_empty()
+        || t == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+        || is_standalone_total_tokens_reminder(t)
+        || is_standalone_official_identity(t)
 }
 
 /// Classify whether a system block on official Claude Code traffic is official CC boilerplate
@@ -2752,7 +2804,10 @@ pub fn is_official_cc_boilerplate_system_block(raw_text: &str) -> bool {
     if text_matches_clone_signature(t).is_some() {
         return false;
     }
-    if t == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__" || is_standalone_official_identity(t) {
+    if t == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+        || is_standalone_total_tokens_reminder(t)
+        || is_standalone_official_identity(t)
+    {
         return true;
     }
     if t.starts_with("You are an agent working with the user toward their goals")
