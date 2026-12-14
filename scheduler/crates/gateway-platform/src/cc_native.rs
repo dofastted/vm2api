@@ -108,6 +108,7 @@ const BETA_CACHE_DIAGNOSIS: &str = "cache-diagnosis-2026-04-07";
 const BETA_CONTEXT_1M: &str = "context-1m-2025-08-07";
 const BETA_COMPACT_20260904: &str = "compact-2026-09-04";
 const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15";
+const BETA_INLINE_TOOLS: &str = "inline-tools-2026-09-15";
 
 const DEFAULT_15_BETAS: &[&str] = &[
     BETA_CLAUDE_CODE,
@@ -880,10 +881,13 @@ impl CcNativeBuilder {
             None
         } else if let Some(mut existing) = draft.passthrough().anthropic_context_management.clone()
         {
-            if !allow_compact_20260112 || !allow_compact_20260904 {
+            if !thinking_active || !allow_compact_20260112 || !allow_compact_20260904 {
                 if let Some(edits) = existing.get_mut("edits").and_then(Value::as_array_mut) {
                     edits.retain(|e| {
                         let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
+                        if !thinking_active && ty.starts_with("clear_thinking_") {
+                            return false;
+                        }
                         if !allow_compact_20260112 && ty.eq_ignore_ascii_case("compact_20260112") {
                             return false;
                         }
@@ -1011,6 +1015,18 @@ impl CcNativeBuilder {
             tools_val.as_deref().unwrap_or_default(),
         ) {
             messages = rectified;
+        }
+        // Assembly may fold away tool changes, so gate the beta on the final wire blocks.
+        if !rejected_betas.contains(BETA_INLINE_TOOLS)
+            && messages
+                .iter()
+                .filter_map(|msg| msg.get("content").and_then(Value::as_array))
+                .flatten()
+                .any(|block| {
+                    block["type"] == "tool_addition" && block["tool"]["type"] == "tool_definition"
+                })
+        {
+            active_betas.push(BETA_INLINE_TOOLS.to_owned());
         }
         let payload = CcNativeMessagesPayload {
             model: wire_model.clone(),
@@ -7798,6 +7814,70 @@ mod tests {
     }
 
     #[test]
+    fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        const INLINE_BETA: &str = "inline-tools-2026-09-15";
+        let definition = json!({
+            "type": "tool_definition",
+            "definition": {"name": "Lookup", "input_schema": {"type": "object"}}
+        });
+        let reference = json!({"type": "tool_reference", "tool_name": "Lookup"});
+        for (tool, inbound, rejected, expected) in [
+            (&definition, true, false, 1),
+            (&definition, false, false, 1),
+            (&reference, false, false, 0),
+            (&definition, true, true, 0),
+        ] {
+            let tools = if tool == &reference {
+                json!([definition["definition"]])
+            } else {
+                json!([])
+            };
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "tools": tools,
+                "messages": [
+                    {"role": "user", "content": "Look this up"},
+                    {"role": "system", "content": [{"type": "tool_addition", "tool": tool}]},
+                    {"role": "assistant", "content": "I can use Lookup."},
+                    {"role": "user", "content": "Use Lookup"}
+                ]
+            }))
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            if inbound {
+                headers.insert("anthropic-beta", INLINE_BETA.parse().unwrap());
+            }
+            let request = AnthropicWireParser
+                .parse_normalized(&raw, &headers)
+                .unwrap();
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-inline-tools");
+            if rejected {
+                ctx.sticky_rejected_betas.push(INLINE_BETA.to_owned());
+            }
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+                .unwrap();
+            assert!(out.payload.messages.iter().any(|message| {
+                message["role"] == "system"
+                    && message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "tool_addition"
+                                && block["tool"]["type"] == tool["type"]
+                        })
+                    })
+            }));
+            let betas = out.headers["anthropic-beta"].to_str().unwrap();
+            assert_eq!(
+                betas.split(',').filter(|beta| *beta == INLINE_BETA).count(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_request_classes() {
         // Bug #1 + Bug #2 + Bug #3 + Bug #4 comprehensive positive & negative coverage.
         let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
@@ -8029,11 +8109,8 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(!rej_betas.contains(BETA_COMPACT_20260112));
-        let rej_edits = out_rej.payload.context_management.as_ref().unwrap()["edits"]
-            .as_array()
-            .unwrap();
-        assert_eq!(rej_edits.len(), 1);
-        assert_eq!(rej_edits[0]["type"], "clear_thinking_20251015");
+        assert!(out_rej.payload.thinking.is_none());
+        assert!(out_rej.payload.context_management.is_none());
 
         // Bug #3: top-level and tool_result `document` `source.type == "text"` preserved; PDF stays `"base64"`.
         let user0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
@@ -8464,6 +8541,54 @@ mod tests {
             out48.payload.context_management.is_some(),
             "opus-4-8 with adaptive thinking may include clear_thinking_20251015"
         );
+    }
+
+    #[test]
+    fn unsigned_open_tool_loop_drops_clear_thinking_but_keeps_other_edits() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-33");
+        let clear = json!({"type": "clear_thinking_20251015", "keep": "all"});
+        let compact = json!({"type": "compact_20260112"});
+        for (signed, keep_compact) in [(false, false), (false, true), (true, true)] {
+            let thinking = if signed {
+                json!({"type": "thinking", "thinking": "check", "signature": "sig_acct_12345678901234567890"})
+            } else {
+                json!({"type": "thinking", "thinking": "check"})
+            };
+            let mut edits = vec![clear.clone()];
+            if keep_compact {
+                edits.push(compact.clone());
+            }
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-opus-4-8",
+                "max_tokens": 64000,
+                "thinking": {"type": "adaptive", "display": "updates"},
+                "context_management": {"edits": edits},
+                "messages": [
+                    {"role": "user", "content": "Check the file"},
+                    {"role": "assistant", "content": [thinking,
+                        {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}
+                ]
+            }))
+            .unwrap();
+            let request = AnthropicWireParser
+                .parse_normalized(&raw, &HeaderMap::new())
+                .unwrap();
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+                .unwrap();
+
+            assert_eq!(out.payload.thinking.is_some(), signed);
+            let expected = match (signed, keep_compact) {
+                (true, _) => Some(json!({"edits": edits})),
+                (false, true) => Some(json!({"edits": [compact]})),
+                (false, false) => None,
+            };
+            assert_eq!(out.payload.context_management, expected);
+        }
     }
 
     #[test]

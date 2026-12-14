@@ -1288,6 +1288,83 @@ async fn zero_session_queue_timeout_falls_back_to_default_and_waits_cleanly() {
 }
 
 #[tokio::test]
+async fn ineligible_standby_must_not_shorten_fifo_wait() {
+    assert_ineligible_standby_keeps_fifo_wait(false).await;
+}
+
+#[tokio::test]
+async fn live_model_ineligible_standby_returns_to_fifo_after_divert() {
+    assert_ineligible_standby_keeps_fifo_wait(true).await;
+}
+
+async fn assert_ineligible_standby_keeps_fifo_wait(live_allowlist: bool) {
+    let engine = build_two_node_engine();
+    let mut snap = engine.config_snapshot().raw.clone();
+    snap.config_version = 2;
+    snap.pools[0].session_queue_timeout_ms = 60_000;
+    snap.pools[0].session_overflow_policy = SessionOverflowPolicy::SpillImmediately;
+    let standby = snap.nodes[1].node_key.clone();
+    if !live_allowlist {
+        snap.nodes[1].supported_models = vec!["other-model".into()];
+        // The caller deadline has time for FIFO, but no room for this unnecessary switch buffer.
+        snap.pools[0].slot_switch_enqueue_buffer_ms = 10_000;
+    }
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snap,
+            })
+            .applied
+    );
+    if live_allowlist {
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::Full,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: standby.clone(),
+                model_allowlist: Some(Some(vec!["other-model".into()])),
+                ..Default::default()
+            }],
+        });
+    }
+    let request = |id: &str| {
+        let mut req = make_req(id, "pool_1", ModelFamily::Claude, "test-session");
+        req.min_config_version = 2;
+        req
+    };
+    let mut holder = request("first");
+    holder.exclude_nodes.push(standby);
+    let first = engine.acquire(holder).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: first.lease_id.clone(),
+    });
+    let mut waiter = request("second");
+    if !live_allowlist {
+        waiter.max_wait_ms = Some(20_000);
+    }
+    let release = async {
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        engine.release(ReleaseRequest {
+            lease_id: first.lease_id.clone(),
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    };
+    let (next, _) = tokio::join!(engine.acquire(waiter), release);
+    let next = next.expect("an ineligible standby must leave time for the original node");
+    assert_eq!(next.selected_node.node_key, first.selected_node.node_key);
+    assert!(!next.stood_in);
+    assert!(next.explain.slot_switch.is_none());
+    assert!(next.session_gate_wait_ms >= 15_000);
+    engine.release(ReleaseRequest {
+        lease_id: next.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
 async fn committed_long_turn_overflows_session_gate_to_stand_in_and_strict_keeps_timeout() {
     let engine = build_two_node_engine();
     let mut snap = engine.config_snapshot().raw.clone();

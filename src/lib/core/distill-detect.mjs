@@ -159,6 +159,7 @@ export function extractPrompt(inbound, body, opts = {}) {
   return {
     system: systems[0] || '',
     user: latestOnly ? scanUsers[0] || '' : users[0] || '',
+    hasUserText: users.some((text) => text.trim()),
     joined: [...systems, ...scanUsers].join('\n'),
   }
 }

@@ -176,6 +176,8 @@ const SIDE_QUERY_IDENTITY_PREFIXES = Object.freeze([
   "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
   "You are Claude Code, Anthropic's official CLI for Claude.",
 ])
+const AGENT_SDK_SIDE_QUERY_IDENTITY_PREFIX =
+  "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
 
 const OFFICIAL_TITLE_PREFIXES = Object.freeze([
   'You write short session titles',
@@ -874,7 +876,10 @@ function scanLeadingLocalCommandRun(messages) {
   return { afterText: null, caveatCommands }
 }
 
-function candidateFirstUserTexts(messages, { allowAllFirstUserTextBlocks = false } = {}) {
+function candidateFirstUserTexts(
+  messages,
+  { allowAllFirstUserTextBlocks = false, allowLeadingDesktopReminders = false } = {},
+) {
   if (!Array.isArray(messages)) return ['']
   const out = []
   const add = (val) => {
@@ -896,6 +901,16 @@ function candidateFirstUserTexts(messages, { allowAllFirstUserTextBlocks = false
       sawFirstUser = true
       const rawFirst = firstTextFromMessage(msg)
       addCand(rawFirst)
+      if (allowLeadingDesktopReminders && Array.isArray(content)) {
+        // Desktop local-agent can hash a whole reminder before the first user text (#3920).
+        for (const block of content) {
+          const text = textFromContentBlock(block)
+          if (!trimLeftAscii(text).startsWith('<system-reminder>')) break
+          const parsed = consumeLeadingMetaWrappers(text)
+          if (!parsed.valid || parsed.count !== 1 || parsed.stripped !== '') break
+          add(text)
+        }
+      }
       if (allowAllFirstUserTextBlocks && Array.isArray(content)) {
         for (const block of content) {
           const text = textFromContentBlock(block)
@@ -1078,6 +1093,7 @@ export function verifyBillingHeader(
   if (base.version && base.fp3 && messages != null) {
     const candidates = candidateFirstUserTexts(messages, {
       allowAllFirstUserTextBlocks: base.entrypoint === 'claude-desktop-3p',
+      allowLeadingDesktopReminders: base.entrypoint === 'local-agent',
     })
     const matched = candidates.some((txt) => computeFingerprintFromTextUtf16(txt, base.version) === base.fp3)
     if (matched) {
@@ -1242,10 +1258,19 @@ function isQuotaProbeBody(body) {
   return singleTurnText(messages[0].content) === 'quota'
 }
 
-function isSideQueryBody(body, billing, blocks) {
+function hasAgentSdkUa(ua) {
+  return STRICT_CLAUDE_CLI_UA_RE.test(ua) && DESKTOP_AGENT_SDK_RE.test(ua)
+}
+
+function hasAllowedSideQueryIdentity(second, ua = '') {
+  if (SIDE_QUERY_IDENTITY_PREFIXES.some((prefix) => second.startsWith(prefix))) return true
+  return hasAgentSdkUa(ua) && second.startsWith(AGENT_SDK_SIDE_QUERY_IDENTITY_PREFIX)
+}
+
+function isSideQueryBody(body, billing, blocks, ua = '') {
   if (!billing.present || !billing.valid) return false
   const second = String(blocks[1] || '')
-  if (!SIDE_QUERY_IDENTITY_PREFIXES.some((prefix) => second.startsWith(prefix))) return false
+  if (!hasAllowedSideQueryIdentity(second, ua)) return false
   const messages = Array.isArray(body?.messages) ? body.messages : []
   if (messages.length !== 1 || messages[0]?.role !== 'user') return false
   const text = singleTurnText(messages[0].content) ?? ''
@@ -1400,7 +1425,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     }
 
     // Tier 2c: WebSearch / WebFetch side queries (no claude-code beta required)
-    if (isSideQueryBody(safeBody, billing, blocks)) {
+    if (isSideQueryBody(safeBody, billing, blocks, ua)) {
       return makeResult('official_auxiliary')
     }
 
@@ -1480,7 +1505,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
   const isProxiedAux =
     isCliNaming ||
     isSecurityMonitor ||
-    isSideQueryBody(safeBody, billing, blocks) ||
+    isSideQueryBody(safeBody, billing, blocks, ua) ||
     isProxiedExplicitAuxClass ||
     (zeroTools && isProxiedChildOrTitleOnly)
 

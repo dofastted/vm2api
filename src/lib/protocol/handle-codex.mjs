@@ -1798,6 +1798,7 @@ export async function handleCodexProtocol({
           res._kinRequestId,
           logBag._riskPolicy || null,
           logBag._riskPunishment,
+          { provider: 'OpenAI' },
         )
         logBag.final_state = 'refusal_guard'
         logBag.error_code = error.body.error.code
