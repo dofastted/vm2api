@@ -51,6 +51,7 @@ const SIDE_QUERY_IDENTITY_PREFIXES: &[&str] = &[
     "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
     "You are Claude Code, Anthropic's official CLI for Claude.",
 ];
+const AGENT_SDK_SIDE_QUERY_IDENTITY_PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
 
 const OFFICIAL_TITLE_SHORT_RE_PAT: &str = r"^You write short session titles(?:\. Reply with only the tagged fields the prompt asks for\.| for (?:coding (?:sessions|conversations)|the (?:conversation|session))\.|\.)?$";
 const OFFICIAL_TITLE_LONG_SHORT_RE_PAT: &str = r"^You are naming a coding session so the user can pick it out of a long list of sessions\.(?: The title is a name for what the session is about\.)?$";
@@ -2416,15 +2417,31 @@ fn is_quota_probe_body(body: &Value) -> bool {
     single_turn_text(msgs[0].get("content")) == Some("quota")
 }
 
-fn is_side_query_body(body: &Value, billing: &BillingHeaderVerdict, blocks: &[String]) -> bool {
+fn has_agent_sdk_ua(ua: &str) -> bool {
+    STRICT_CLAUDE_CLI_UA_RE.is_match(ua) && DESKTOP_AGENT_SDK_RE.is_match(ua)
+}
+
+fn has_allowed_side_query_identity(second: &str, ua: Option<&str>) -> bool {
+    if SIDE_QUERY_IDENTITY_PREFIXES
+        .iter()
+        .any(|p| second.starts_with(p))
+    {
+        return true;
+    }
+    ua.is_some_and(has_agent_sdk_ua) && second.starts_with(AGENT_SDK_SIDE_QUERY_IDENTITY_PREFIX)
+}
+
+fn is_side_query_body(
+    body: &Value,
+    billing: &BillingHeaderVerdict,
+    blocks: &[String],
+    ua: Option<&str>,
+) -> bool {
     if !billing.present || !billing.valid {
         return false;
     }
     let second = blocks.get(1).map(String::as_str).unwrap_or("");
-    if !SIDE_QUERY_IDENTITY_PREFIXES
-        .iter()
-        .any(|p| second.starts_with(p))
-    {
+    if !has_allowed_side_query_identity(second, ua) {
         return false;
     }
     let Some(msgs) = body.get("messages").and_then(Value::as_array) else {
@@ -2698,7 +2715,7 @@ pub fn verify_official_claude_code_detailed(
         }
 
         if is_quota_probe_body(body)
-            || is_side_query_body(body, &billing, &blocks)
+            || is_side_query_body(body, &billing, &blocks, Some(ua))
             || (is_security_monitor && has_transcript_or_classify_tool(body))
         {
             return make_result(
@@ -2839,7 +2856,7 @@ pub fn verify_official_claude_code_detailed(
         && is_anchored_official_prefix(proxied_anchor_block, true, zero_tools);
     let is_proxied_aux = is_cli_naming
         || is_security_monitor
-        || is_side_query_body(body, &billing, &blocks)
+        || is_side_query_body(body, &billing, &blocks, Some(ua))
         || is_proxied_explicit_aux
         || is_verified_subagent_request(&h, &billing, proxied_anchor_block, tools, zero_tools)
         || (zero_tools && is_proxied_child_or_title);
@@ -3247,7 +3264,7 @@ pub fn is_official_auxiliary_request(
         valid: billing_present,
         ..Default::default()
     };
-    if is_side_query_body(body, &billing_stub, &blocks) {
+    if is_side_query_body(body, &billing_stub, &blocks, None) {
         return true;
     }
     let zero_tools = match body.get("tools") {
