@@ -2077,6 +2077,43 @@ enum StagedMessage {
         directive: Box<SystemDirective>,
         extra_inline_blocks: Vec<Value>,
     },
+    CarryBreakpoint(CacheControlMark),
+}
+
+fn directive_cache_control(dir: &SystemDirective) -> Option<CacheControlMark> {
+    dir.cache_control.clone().or_else(|| {
+        dir.turn_controls
+            .as_ref()
+            .and_then(|tc| tc.cache_control.clone())
+    })
+}
+
+fn staged_has_preceding_content(staged: &[StagedMessage]) -> bool {
+    staged.iter().any(|entry| match entry {
+        StagedMessage::Conversation { blocks, .. } => !blocks.is_empty(),
+        StagedMessage::MidSystem {
+            directive,
+            extra_inline_blocks,
+        } => {
+            !extra_inline_blocks.is_empty()
+                || !directive
+                    .turn_controls
+                    .as_ref()
+                    .is_some_and(|tc| tc.is_pure_output_control(&directive.text))
+        }
+        StagedMessage::CarryBreakpoint(_) => false,
+    })
+}
+
+fn push_staged_after_item_entries(staged: &mut Vec<StagedMessage>, entries: Vec<StagedMessage>) {
+    for entry in entries {
+        if matches!(entry, StagedMessage::CarryBreakpoint(_))
+            && !staged_has_preceding_content(staged)
+        {
+            continue;
+        }
+        staged.push(entry);
+    }
 }
 
 fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDirective> {
@@ -2141,9 +2178,17 @@ fn assemble_cc_messages(
                 }
                 let wrapped = dir.wrapper.wrap_idempotent(&dir.text, false);
                 if !wrapped.trim().is_empty() {
+                    let cc = if matches!(
+                        prompt_mode,
+                        CcPromptMode::Official | CcPromptMode::OfficialFull
+                    ) {
+                        None
+                    } else {
+                        dir.cache_control.as_ref()
+                    };
                     leading_reminder_blocks.push(make_text_block_no_global_scope(
                         wrapped,
-                        dir.cache_control.as_ref(),
+                        cc,
                         default_ttl,
                     ));
                 }
@@ -2191,9 +2236,22 @@ fn assemble_cc_messages(
                     ReminderWrapper::wrap_bare_idempotent(effective, true)
                 };
                 if !wrapped.trim().is_empty() {
+                    // Scheme A (#4195): in fixed-official mode (`Official` / `OfficialFull`),
+                    // gateway/CRAG owns the `system[]` cache prefix. Never migrate a leading
+                    // `system[]` breakpoint into `messages[0]`, where it becomes a static
+                    // head marker that consumes message budget and blinds rolling tail guards.
+                    let cc = if matches!(
+                        prompt_mode,
+                        CcPromptMode::Official | CcPromptMode::OfficialFull
+                    ) && dir.origin == DirectiveOrigin::CustomSystem
+                    {
+                        None
+                    } else {
+                        dir.cache_control.as_ref()
+                    };
                     leading_reminder_blocks.push(make_text_block_no_global_scope(
                         wrapped,
-                        dir.cache_control.as_ref(),
+                        cc,
                         default_ttl,
                     ));
                 }
@@ -2201,15 +2259,28 @@ fn assemble_cc_messages(
         }
     }
 
-    // Index `AfterItem(idx)` directives by item index.
-    let mut after_item_dirs: BTreeMap<usize, Vec<SystemDirective>> = BTreeMap::new();
+    // Index `AfterItem(idx)` directives by item index, preserving carried breakpoints
+    // when boilerplate/env directives are stripped (#4195 Invariant 2).
+    let mut after_item_dirs: BTreeMap<usize, Vec<StagedMessage>> = BTreeMap::new();
     for dir in draft.directives() {
         if let DirectivePos::AfterItem(idx) = dir.position {
             match dir.origin {
                 DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
                 | DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity) => {
+                    if let Some(cc) = directive_cache_control(dir) {
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::CarryBreakpoint(cc));
+                    }
                     if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
-                        after_item_dirs.entry(idx).or_default().push(pure_dir);
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::MidSystem {
+                                directive: Box::new(pure_dir),
+                                extra_inline_blocks: Vec::new(),
+                            });
                     }
                     continue;
                 }
@@ -2217,9 +2288,22 @@ fn assemble_cc_messages(
                 | DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
                     if is_shm_channel || !is_official_cc_inbound =>
                 {
-                    // #74 cascade guard: never swallow per-turn `output_config` when stripping `# Environment`!
+                    // #74 cascade guard + #4195 carry-over: never swallow per-turn
+                    // `output_config` or `cache_control` when stripping `# Environment`!
+                    if let Some(cc) = directive_cache_control(dir) {
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::CarryBreakpoint(cc));
+                    }
                     if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
-                        after_item_dirs.entry(idx).or_default().push(pure_dir);
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::MidSystem {
+                                directive: Box::new(pure_dir),
+                                extra_inline_blocks: Vec::new(),
+                            });
                     }
                     continue;
                 }
@@ -2228,20 +2312,43 @@ fn assemble_cc_messages(
                 {
                     if let Some(cleaned) = strip_official_boilerplate_from_text(&dir.text) {
                         if cleaned.trim().is_empty() {
+                            if let Some(cc) = directive_cache_control(dir) {
+                                after_item_dirs
+                                    .entry(idx)
+                                    .or_default()
+                                    .push(StagedMessage::CarryBreakpoint(cc));
+                            }
                             if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
-                                after_item_dirs.entry(idx).or_default().push(pure_dir);
+                                after_item_dirs.entry(idx).or_default().push(
+                                    StagedMessage::MidSystem {
+                                        directive: Box::new(pure_dir),
+                                        extra_inline_blocks: Vec::new(),
+                                    },
+                                );
                             }
                             continue;
                         }
                         let mut updated = dir.clone();
                         updated.text = cleaned;
-                        after_item_dirs.entry(idx).or_default().push(updated);
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::MidSystem {
+                                directive: Box::new(updated),
+                                extra_inline_blocks: Vec::new(),
+                            });
                         continue;
                     }
                 }
                 _ => {}
             }
-            after_item_dirs.entry(idx).or_default().push(dir.clone());
+            after_item_dirs
+                .entry(idx)
+                .or_default()
+                .push(StagedMessage::MidSystem {
+                    directive: Box::new(dir.clone()),
+                    extra_inline_blocks: Vec::new(),
+                });
         }
     }
 
@@ -2262,13 +2369,15 @@ fn assemble_cc_messages(
             {
                 if let Some(cleaned) = strip_official_boilerplate_from_reminder_text(text) {
                     if cleaned.trim().is_empty() {
-                        if let Some(dirs) = after_item_dirs.remove(&idx) {
-                            for d in dirs {
-                                staged.push(StagedMessage::MidSystem {
-                                    directive: Box::new(d),
-                                    extra_inline_blocks: Vec::new(),
-                                });
+                        if let Some(ttl) = item.cache_ttl {
+                            if staged_has_preceding_content(&staged) {
+                                staged.push(StagedMessage::CarryBreakpoint(
+                                    CacheControlMark::ephemeral(ttl),
+                                ));
                             }
+                        }
+                        if let Some(entries) = after_item_dirs.remove(&idx) {
+                            push_staged_after_item_entries(&mut staged, entries);
                         }
                         continue;
                     }
@@ -2291,13 +2400,15 @@ fn assemble_cc_messages(
                     if text.contains("Attribution for git commits and pull requests")
             )
         {
-            if let Some(dirs) = after_item_dirs.remove(&idx) {
-                for d in dirs {
-                    staged.push(StagedMessage::MidSystem {
-                        directive: Box::new(d),
-                        extra_inline_blocks: Vec::new(),
-                    });
+            if let Some(ttl) = item.cache_ttl {
+                if staged_has_preceding_content(&staged) {
+                    staged.push(StagedMessage::CarryBreakpoint(CacheControlMark::ephemeral(
+                        ttl,
+                    )));
                 }
+            }
+            if let Some(entries) = after_item_dirs.remove(&idx) {
+                push_staged_after_item_entries(&mut staged, entries);
             }
             continue;
         }
@@ -2325,13 +2436,8 @@ fn assemble_cc_messages(
                         });
                     }
                 }
-                if let Some(dirs) = after_item_dirs.remove(&idx) {
-                    for d in dirs {
-                        staged.push(StagedMessage::MidSystem {
-                            directive: Box::new(d),
-                            extra_inline_blocks: Vec::new(),
-                        });
-                    }
+                if let Some(entries) = after_item_dirs.remove(&idx) {
+                    push_staged_after_item_entries(&mut staged, entries);
                 }
                 continue;
             }
@@ -2353,22 +2459,12 @@ fn assemble_cc_messages(
             }
         }
 
-        if let Some(dirs) = after_item_dirs.remove(&idx) {
-            for d in dirs {
-                staged.push(StagedMessage::MidSystem {
-                    directive: Box::new(d),
-                    extra_inline_blocks: Vec::new(),
-                });
-            }
+        if let Some(entries) = after_item_dirs.remove(&idx) {
+            push_staged_after_item_entries(&mut staged, entries);
         }
     }
-    for (_, dirs) in after_item_dirs {
-        for d in dirs {
-            staged.push(StagedMessage::MidSystem {
-                directive: Box::new(d),
-                extra_inline_blocks: Vec::new(),
-            });
-        }
+    for (_, entries) in after_item_dirs {
+        push_staged_after_item_entries(&mut staged, entries);
     }
 
     // 3. C3 Rule 2: Guarantee `messages[0]` is ALWAYS a valid `role: "user"` turn!
@@ -2475,6 +2571,9 @@ fn assemble_cc_messages(
                     "content": blocks,
                 }));
             }
+            StagedMessage::CarryBreakpoint(mark) => {
+                attach_carried_breakpoint_to_out_messages(&mut out_messages, mark, default_ttl);
+            }
             StagedMessage::MidSystem {
                 directive,
                 extra_inline_blocks,
@@ -2492,6 +2591,13 @@ fn assemble_cc_messages(
                         .as_ref()
                         .is_some_and(|tc| tc.is_pure_output_control(&directive.text));
                 if is_pure_ctrl {
+                    if let Some(cc) = directive_cache_control(directive) {
+                        attach_carried_breakpoint_to_out_messages(
+                            &mut out_messages,
+                            &cc,
+                            default_ttl,
+                        );
+                    }
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
                             out_messages.push(json!({
@@ -2506,6 +2612,13 @@ fn assemble_cc_messages(
 
                 let stripped_text = strip_billing_lines_from_text(&directive.text);
                 if stripped_text.trim().is_empty() && extra_inline_blocks.is_empty() {
+                    if let Some(cc) = directive_cache_control(directive) {
+                        attach_carried_breakpoint_to_out_messages(
+                            &mut out_messages,
+                            &cc,
+                            default_ttl,
+                        );
+                    }
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
                             out_messages.push(json!({
@@ -2600,6 +2713,87 @@ fn is_pure_control_wire_msg(msg: &Value) -> bool {
         && msg.get("output_config").is_some_and(Value::is_object)
 }
 
+fn is_thinking_wire_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
+fn is_stampable_wire_msg(msg: &Value) -> bool {
+    if is_pure_control_wire_msg(msg) {
+        return false;
+    }
+    msg.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| blocks.iter().any(|b| !is_thinking_wire_block(b)))
+}
+
+fn wire_msg_has_cache_control(msg: &Value) -> bool {
+    msg.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                !is_thinking_wire_block(b) && b.get("cache_control").is_some_and(Value::is_object)
+            })
+        })
+}
+
+fn has_tail_message_breakpoint(messages: &[Value], tail_window: usize) -> bool {
+    let stampable: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| is_stampable_wire_msg(m).then_some(i))
+        .collect();
+    if stampable.is_empty() {
+        return true;
+    }
+    let keep = tail_window.max(1).min(stampable.len());
+    stampable[stampable.len() - keep..]
+        .iter()
+        .any(|&idx| wire_msg_has_cache_control(&messages[idx]))
+}
+
+/// Carry a dropped block/directive's `cache_control` backward onto the immediately preceding
+/// cacheable non-thinking block in `out_messages` (skipping pure-control turns and thinking
+/// blocks, stripping `scope: "global"`, and preserving any existing `cache_control`).
+fn attach_carried_breakpoint_to_out_messages(
+    out_messages: &mut [Value],
+    mark: &CacheControlMark,
+    default_ttl: CacheTtl,
+) -> bool {
+    let ttl = mark
+        .ttl
+        .unwrap_or(CacheTtl::Omitted)
+        .resolve_with_default(default_ttl);
+    let carried_cc = json!({
+        "type": "ephemeral",
+        "ttl": ttl.as_str(),
+    });
+    for msg in out_messages.iter_mut().rev() {
+        if is_pure_control_wire_msg(msg) {
+            continue;
+        }
+        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in blocks.iter_mut().rev() {
+            if is_thinking_wire_block(block) {
+                continue;
+            }
+            let Some(obj) = block.as_object_mut() else {
+                continue;
+            };
+            if obj.get("cache_control").is_some_and(Value::is_object) {
+                return true;
+            }
+            obj.insert("cache_control".to_owned(), carried_cc);
+            return true;
+        }
+    }
+    false
+}
+
 fn can_precede_non_directive_system(out_messages: &[Value]) -> bool {
     let Some(anchor) = out_messages
         .iter()
@@ -2641,6 +2835,7 @@ fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
                 }
                 // Another non-empty MidSystem merges into the same system slot; keep looking ahead.
             }
+            StagedMessage::CarryBreakpoint(_) => continue,
             _ => {}
         }
     }
@@ -3208,19 +3403,34 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
             .sum::<usize>()
         + usize::from(top_level_cache_control.is_some());
 
+    let max_wire_breakpoints = if system.is_none() {
+        4usize.saturating_sub(reserved_gateway_system_breakpoints)
+    } else {
+        4
+    };
+
     // Rolling breakpoint #3 for third-party / fixed `2.1.337` layout:
-    // Only stamp when spare breakpoint budget remains (`< 4`, accounting for CRAG-injected
-    // `system` breakpoints when `payload.system` is omitted) and caller did NOT already supply
-    // top-level automatic `body.cache_control` (which caches the trailing message block itself),
-    // so caller-authored multi-breakpoint caching layouts are never crowded out.
+    // - When spare breakpoint budget remains (`< 4`, accounting for CRAG-injected `system`
+    //   breakpoints when `payload.system` is omitted), stamp the rolling breakpoint.
+    // - Tail-coverage guard (#4195 Invariant 3): on multi-turn conversations without top-level
+    //   automatic caching, if the tail window (last 2 stampable messages) has NO breakpoint
+    //   (even if earlier messages/tools filled the budget), still stamp the tail cacheable
+    //   non-thinking block so priority eviction below preserves the active tail and evicts
+    //   stale/injected breakpoints first.
+    let tail_uncovered_multi_turn = is_multi_turn
+        && !is_official_cc_inbound
+        && top_level_cache_control.is_none()
+        && max_wire_breakpoints > 0
+        && !has_tail_message_breakpoint(messages, 2);
     if !is_official_cc_inbound
         && !messages.is_empty()
-        && existing_total_breakpoints + reserved_gateway_system_breakpoints < 4
         && top_level_cache_control.is_none()
+        && (existing_total_breakpoints + reserved_gateway_system_breakpoints < 4
+            || tail_uncovered_multi_turn)
     {
         let delegated_system = system_is_gateway_injected && system.is_none();
         let target_idx = if is_multi_turn {
-            messages.iter().rposition(|m| !is_pure_control_wire_msg(m))
+            messages.iter().rposition(is_stampable_wire_msg)
         } else {
             // Turn 1: ensure breakpoint #3 sits on `messages[1]` when already populated.
             // Never fall back to stamping `messages[0]` when `messages[1]` is a pure-control
@@ -3235,12 +3445,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
                 .get("content")?
                 .as_array()?
                 .iter()
-                .rposition(|b| {
-                    !matches!(
-                        b.get("type").and_then(Value::as_str),
-                        Some("thinking" | "redacted_thinking")
-                    )
-                })?;
+                .rposition(|b| !is_thinking_wire_block(b))?;
             implicit_cache_minimum
                 .is_none_or(|minimum| {
                     let minimal_system = delegated_system
@@ -3359,7 +3564,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
     };
 
     let all_locs = collect_locs(tools, system, messages, top_level_cache_control);
-    if all_locs.len() > 4 {
+    if all_locs.len() > max_wire_breakpoints {
         let mut stale_msgs = Vec::new();
         let mut tool_locs = Vec::new();
         let mut sys_locs = Vec::new();
@@ -3396,7 +3601,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
             drop_order.extend(tail_msgs);
         }
 
-        let to_drop = all_locs.len() - 4;
+        let to_drop = all_locs.len() - max_wire_breakpoints;
         for loc in drop_order.into_iter().take(to_drop) {
             match loc {
                 Loc::Tool(i) => {
@@ -7834,8 +8039,8 @@ mod tests {
             .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
             .count();
         assert_eq!(
-            slim_msg_cc_count, 3,
-            "all 3 caller breakpoints must survive on slim CRAG payload"
+            slim_msg_cc_count, 2,
+            "Scheme A (#4195): relocated system[0] drops its static m0 breakpoint; PDF + turn-2 caller breakpoints survive within <= 4 - reserved(2)"
         );
 
         let out = CcNativeBuilder
@@ -7851,6 +8056,18 @@ mod tests {
 
         // D9: PDF `title`, `context`, and `citations` must survive into outbound `messages[0]`.
         let msg0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
+        let relocated_sys0 = msg0_blocks
+            .iter()
+            .find(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains("Long cached domain guide A"))
+            })
+            .expect("relocated system[0] text present");
+        assert!(
+            relocated_sys0.get("cache_control").is_none(),
+            "Scheme A (#4195): relocated system[0] must not carry static cache_control into messages[0]"
+        );
         let pdf_blk = msg0_blocks
             .iter()
             .find(|b| b["type"] == "document")
@@ -7859,16 +8076,16 @@ mod tests {
         assert_eq!(pdf_blk["context"], "Q4 financial appendix");
         assert_eq!(pdf_blk["citations"], json!({ "enabled": true }));
 
-        // D2: All 3 caller breakpoints (relocated system doc A + PDF doc B + turn-2 text C) MUST survive;
-        // gateway-injected dynamic `system[3]` must be evicted first so total <= 4.
+        // D2 + Scheme A: both caller message breakpoints (PDF doc B + turn-2 text C) and both
+        // gateway system breakpoints (`system[2]` + `system[3]`) fit cleanly within `<= 4`.
         let sys = out.payload.system.as_ref().unwrap();
         assert!(
             sys[2].get("cache_control").is_some(),
             "static system[2] kept"
         );
         assert!(
-            sys[3].get("cache_control").is_none(),
-            "dynamic system[3] evicted first"
+            sys[3].get("cache_control").is_some(),
+            "dynamic system[3] kept because Scheme A freed the static m0 slot (total == 4)"
         );
 
         let msg_cc_count: usize = out
@@ -7879,7 +8096,10 @@ mod tests {
             .flatten()
             .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
             .count();
-        assert_eq!(msg_cc_count, 3, "all 3 caller breakpoints must survive");
+        assert_eq!(
+            msg_cc_count, 2,
+            "PDF doc B + turn-2 text C caller breakpoints must survive"
+        );
         assert!(pdf_blk.get("cache_control").is_some());
     }
 
@@ -8300,10 +8520,9 @@ mod tests {
                     .is_some_and(|t| t.contains("You are CodeBuddy Code."))
             })
             .expect("CodeBuddy system[0] must be relocated into messages[0]");
-        assert_eq!(
-            relocated["cache_control"],
-            json!({ "type": "ephemeral", "ttl": "1h" }),
-            "CodeBuddy system[0] 1h cache_control breakpoint must survive relocation"
+        assert!(
+            relocated.get("cache_control").is_none(),
+            "Scheme A (#4195): relocated CodeBuddy system[0] must not emit a dead static m0 breakpoint in official_full mode"
         );
 
         // Genuine official CC boilerplate is still stripped in fixed official_full mode.
@@ -8765,9 +8984,14 @@ mod tests {
             )
             .unwrap();
         assert!(out_shm.payload.system.is_none());
-        assert_eq!(
-            out_shm.payload.tools.as_ref().unwrap()[0]["cache_control"],
-            json!({ "type": "ephemeral", "ttl": "5m" })
+        // With `official_full` (`reserved_gateway_system_breakpoints = 2`), wire budget is
+        // `4 - 2 = 2`: `tools[0]` is evicted while both message breakpoints survive and downgrade
+        // `1h -> 5m` (stripping `scope`).
+        assert!(
+            out_shm.payload.tools.as_ref().unwrap()[0]
+                .get("cache_control")
+                .is_none(),
+            "tools[0] evicted so wire(2) + CRAG reserved system(2) <= 4"
         );
         assert_eq!(
             out_shm.payload.messages[0]["content"][0]["cache_control"],
@@ -8783,6 +9007,45 @@ mod tests {
                 .and_then(|e| e.get("cache_ttl"))
                 .and_then(Value::as_str),
             Some("5m")
+        );
+
+        // When total wire breakpoints fit within `4 - reserved(2) = 2`, `tools[0]` 1h also
+        // survives and downgrades to `5m` on `CcNativeShm`.
+        let mut shm_req_tools = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        shm_req_tools.tools.push(FlatToolDef {
+            name: "read_file".to_owned(),
+            description: Some("Read a file".to_owned()),
+            input_schema: json!({"type": "object", "properties": {}}),
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: Some(CacheTtl::OneHour),
+            cache_scope: None,
+            server_tool_type: None,
+            raw_server_spec: None,
+        });
+        shm_req_tools
+            .items
+            .push(FlatItem::user_text(0, "Inspect repo"));
+        shm_req_tools.after_parse();
+        let out_shm_tools = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(shm_req_tools)),
+                &shm_ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    cache_ttl: Some(CacheTtl::FiveMin),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_shm_tools.payload.tools.as_ref().unwrap()[0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
         );
     }
 
@@ -9392,8 +9655,10 @@ mod tests {
                 .and_then(Value::as_str),
             Some("Reply with SUBAGENT_OK")
         );
-        // P3 Turn 1 CRAG UDS must NOT double-stamp messages[0] while messages[1] is pure-control
-        // awaiting CRAG `# Environment` rebuild, leaving budget for CRAG system[2..3] + messages[1].
+        // P3 Turn 1 CRAG UDS: Scheme A (#4195) omits the static breakpoint on relocated
+        // `system[2]` (`blocks[0]`), while Invariant 2 carries stripped `messages[1]`
+        // `# Environment`'s breakpoint backward onto `messages[0]`'s tail block so total
+        // `messages[0]` breakpoints remains 1 (no double-stamping, leaving budget for CRAG).
         let crag_msg0_blocks = crag_out.payload.messages[0]["content"].as_array().unwrap();
         let crag_msg0_ccs: usize = crag_msg0_blocks
             .iter()
@@ -9401,19 +9666,19 @@ mod tests {
             .count();
         assert_eq!(
             crag_msg0_ccs, 1,
-            "relocated search specialist block keeps 1 breakpoint; user tail must NOT be double-stamped: {crag_msg0_blocks:?}"
+            "messages[0] keeps exactly 1 breakpoint without double-stamping: {crag_msg0_blocks:?}"
         );
         assert!(
-            crag_msg0_blocks[0].get("cache_control").is_some(),
-            "relocated system[2] keeps its cache_control"
+            crag_msg0_blocks[0].get("cache_control").is_none(),
+            "Scheme A (#4195): relocated system[2] must not carry a static head breakpoint"
         );
         assert!(
             crag_msg0_blocks
                 .last()
                 .unwrap()
                 .get("cache_control")
-                .is_none(),
-            "trailing user prompt block must not consume a 2nd Turn-1 breakpoint"
+                .is_some(),
+            "Invariant 2 (#4195): stripped messages[1] # Environment breakpoint carries back to messages[0] tail"
         );
         assert!(
             is_pure_control_wire_msg(&crag_out.payload.messages[1]),
@@ -9698,6 +9963,431 @@ mod tests {
         assert_eq!(
             out_switched.payload.diagnostics,
             Some(json!({ "previous_message_id": null }))
+        );
+    }
+
+    #[test]
+    fn issue_4195_cache_breakpoint_conservation_exact_shape_and_prefix_stability() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let make_ctx = || {
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4195");
+            ctx.persona_preset = Some(CompactString::const_new("official_full"));
+            ctx.fixed_official = true;
+            ctx
+        };
+
+        let build_turn = |body: &Value, emit_fixed: bool| {
+            let mut parsed = AnthropicWireParser
+                .parse(body.to_string().as_bytes(), &HeaderMap::new())
+                .unwrap();
+            parsed.after_parse();
+            CcNativeBuilder::new()
+                .fill_with_options(
+                    &AttemptDraft::from_shared(Arc::new(parsed)),
+                    &make_ctx(),
+                    &CcNativeBuildOptions {
+                        emit_fixed_system_on_crag: emit_fixed,
+                        cache_ttl: Some(CacheTtl::OneHour),
+                        ..CcNativeBuildOptions::default()
+                    },
+                )
+                .unwrap()
+        };
+
+        // Turn k: Issue #4195 exact shape — `official_full`, `system[0]` with `1h` `cache_control`,
+        // multi-turn `user -> assistant(tool_use) -> user(tool_result)` + trailing `role: "system"`
+        // volatile `<total_tokens>14649768 tokens left</total_tokens>` carrying `cache_control`.
+        let turn_k_body = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 4096,
+            "system": [{
+                "type": "text",
+                "text": "Custom coding harness instructions for repo workspace.",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "tools": [{
+                "name": "read_file",
+                "description": "Read a workspace file",
+                "input_schema": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "Inspect Cargo.toml" }] },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_k1",
+                        "name": "read_file",
+                        "input": { "path": "Cargo.toml" }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_k1",
+                        "content": "[workspace]\nmembers = [\"crates/*\"]"
+                    }]
+                },
+                {
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": "<total_tokens>14649768 tokens left</total_tokens>",
+                        "cache_control": { "type": "ephemeral" }
+                    }]
+                }
+            ]
+        });
+
+        for emit_fixed in [false, true] {
+            let out_k = build_turn(&turn_k_body, emit_fixed);
+            let serialized_msgs = serde_json::to_string(&out_k.payload.messages).unwrap();
+            assert!(
+                !serialized_msgs.contains("<total_tokens>"),
+                "volatile <total_tokens> reminder must be stripped (emit_fixed={emit_fixed})"
+            );
+            assert_eq!(out_k.payload.messages.len(), 3);
+
+            // Invariant 1 (Scheme A): `messages[0]` relocated `system[0]` MUST NOT hold a static breakpoint.
+            let msg0_blocks = out_k.payload.messages[0]["content"].as_array().unwrap();
+            assert!(
+                msg0_blocks.iter().all(|b| b.get("cache_control").is_none()),
+                "messages[0] must not have a static system breakpoint (emit_fixed={emit_fixed}): {msg0_blocks:?}"
+            );
+
+            // Invariant 2 (Backward Carry-Over): `tool_result` receives the carried breakpoint.
+            let tr_block = &out_k.payload.messages[2]["content"][0];
+            assert_eq!(tr_block["type"], "tool_result");
+            assert_eq!(
+                tr_block["cache_control"],
+                json!({ "type": "ephemeral", "ttl": "1h" }),
+                "tool_result must receive carried breakpoint with monotonic 1h TTL (emit_fixed={emit_fixed})"
+            );
+
+            // Budget accounting: total wire breakpoints + reserved CRAG system breakpoints <= 4.
+            let sys_bps = out_k
+                .payload
+                .system
+                .as_ref()
+                .map(|s| {
+                    s.iter()
+                        .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+                        .count()
+                })
+                .unwrap_or(0);
+            let reserved = if emit_fixed { 0 } else { 2 };
+            let msg_bps: usize = out_k
+                .payload
+                .messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(Value::as_array))
+                .flatten()
+                .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+                .count();
+            assert!(
+                sys_bps + msg_bps + reserved <= 4,
+                "total breakpoints including reserved system must stay <= 4 (sys={sys_bps}, msg={msg_bps}, reserved={reserved})"
+            );
+        }
+
+        // Turn k+1: conversation continues with a second tool round + decremented `<total_tokens>`.
+        // Prefix up to `tool_result_k` (excluding the rolling `cache_control` that moved to Turn k+1 tail)
+        // must match Turn k byte-for-byte!
+        let turn_k1_body = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 4096,
+            "system": [{
+                "type": "text",
+                "text": "Custom coding harness instructions for repo workspace.",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "tools": [{
+                "name": "read_file",
+                "description": "Read a workspace file",
+                "input_schema": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "Inspect Cargo.toml" }] },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_k1",
+                        "name": "read_file",
+                        "input": { "path": "Cargo.toml" }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_k1",
+                        "content": "[workspace]\nmembers = [\"crates/*\"]"
+                    }]
+                },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_k2",
+                        "name": "read_file",
+                        "input": { "path": "crates/gateway-platform/Cargo.toml" }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_k2",
+                        "content": "[package]\nname = \"gateway-platform\""
+                    }]
+                },
+                {
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": "<total_tokens>14641200 tokens left</total_tokens>",
+                        "cache_control": { "type": "ephemeral" }
+                    }]
+                }
+            ]
+        });
+
+        let out_k = build_turn(&turn_k_body, true);
+        let out_k1 = build_turn(&turn_k1_body, true);
+        assert_eq!(out_k.payload.system, out_k1.payload.system);
+        assert_eq!(out_k.payload.tools, out_k1.payload.tools);
+
+        let strip_cc = |msgs: &[Value]| -> Vec<Value> {
+            msgs.iter()
+                .map(|m| {
+                    let mut cloned = m.clone();
+                    clear_message_cache_controls(&mut cloned);
+                    cloned
+                })
+                .collect()
+        };
+        assert_eq!(
+            serde_json::to_string(&strip_cc(&out_k.payload.messages[..3])).unwrap(),
+            serde_json::to_string(&strip_cc(&out_k1.payload.messages[..3])).unwrap(),
+            "Turn k cached prefix up to tool_result_k must match Turn k+1 history byte-for-byte"
+        );
+        assert_eq!(
+            out_k1.payload.messages[4]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "Turn k+1 tail tool_result must receive the carried rolling breakpoint"
+        );
+    }
+
+    #[test]
+    fn issue_4195_carried_breakpoint_skips_preceding_thinking_only_turn() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 4096,
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "Analyze memory layout." }] },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "thinking",
+                        "thinking": "Evaluating cache alignment...",
+                        "signature": "sig_thinking_only_valid_1234567890123456"
+                    }]
+                },
+                {
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": "<total_tokens>998877 tokens left</total_tokens>",
+                        "cache_control": { "type": "ephemeral", "ttl": "5m" }
+                    }]
+                },
+                { "role": "user", "content": [{ "type": "text", "text": "Continue with next step." }] }
+            ]
+        }))
+        .unwrap();
+
+        let mut parsed = AnthropicWireParser.parse(&raw, &HeaderMap::new()).unwrap();
+        parsed.after_parse();
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4195-think");
+        ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx.fixed_official = true;
+
+        let out = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed)),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(out.payload.messages.len(), 3);
+        let serialized = serde_json::to_string(&out.payload.messages).unwrap();
+        assert!(!serialized.contains("<total_tokens>"));
+        // Assistant thinking-only block must NEVER carry `cache_control`.
+        let assistant_blocks = out.payload.messages[1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert!(
+            assistant_blocks[0].get("cache_control").is_none(),
+            "thinking block must never receive cache_control"
+        );
+        // Carried 5m breakpoint skips the thinking-only assistant turn and lands on user[0].
+        assert_eq!(
+            out.payload.messages[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" }),
+            "carried breakpoint must skip preceding thinking-only turn onto previous cacheable block"
+        );
+        // Trailing user[2] gets monotonic 5m rolling breakpoint (never 1h after 5m).
+        assert_eq!(
+            out.payload.messages[2]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" }),
+            "trailing user turn must keep monotonic 5m TTL after carried 5m breakpoint"
+        );
+    }
+
+    #[test]
+    fn issue_4195_budget_full_multi_turn_tail_protection_evicts_stale_markers() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        // Earlier tool + head messages fill the wire budget (`tools[0]` + `messages[0]` + `messages[2]`),
+        // leaving the active multi-turn tail (`messages[4]`) without any breakpoint.
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 4096,
+            "tools": [{
+                "name": "bash",
+                "description": "Run shell command",
+                "input_schema": { "type": "object", "properties": {} },
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "Turn 1 prompt",
+                        "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                    }]
+                },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Turn 1 reply" }] },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "Turn 2 prompt",
+                        "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                    }]
+                },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Turn 2 reply" }] },
+                { "role": "user", "content": [{ "type": "text", "text": "Turn 3 latest prompt" }] }
+            ]
+        }))
+        .unwrap();
+
+        let mut parsed = AnthropicWireParser.parse(&raw, &HeaderMap::new()).unwrap();
+        parsed.after_parse();
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4195-tail");
+        ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx.fixed_official = true;
+
+        // 1. Slim CRAG (`system.is_none()`, `reserved = 2`): wire ceiling is `4 - 2 = 2`.
+        //    Tail (`messages[4]`) MUST be stamped, and stale head/tool markers evicted!
+        let out_slim = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed.clone())),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_slim.payload.messages[4]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "multi-turn tail must receive rolling breakpoint even when earlier markers filled budget"
+        );
+        let slim_tool_bps = out_slim
+            .payload
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|t| t.get("cache_control").is_some_and(Value::is_object))
+            .count();
+        let slim_msg_bps: usize = out_slim
+            .payload
+            .messages
+            .iter()
+            .filter_map(|m| m.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+            .count();
+        assert!(
+            slim_tool_bps + slim_msg_bps <= 2,
+            "slim CRAG payload must stay <= 4 - reserved(2) = 2 (tools={slim_tool_bps}, msgs={slim_msg_bps})"
+        );
+        assert!(
+            out_slim.payload.messages[0]["content"][0]
+                .get("cache_control")
+                .is_none(),
+            "stale messages[0] marker must be evicted before active tail"
+        );
+
+        // 2. Fixed system (`emit_fixed_system_on_crag: true`, `reserved = 0`): total ceiling is 4.
+        //    Tail (`messages[4]`) MUST be stamped and total breakpoints across tools+system+messages <= 4.
+        let out_fixed = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed)),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_fixed.payload.messages[4]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "fixed-system multi-turn tail must receive rolling breakpoint even when budget was full"
+        );
+        let fixed_total = out_fixed
+            .payload
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|t| t.get("cache_control").is_some_and(Value::is_object))
+            .count()
+            + out_fixed
+                .payload
+                .system
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|s| s.get("cache_control").is_some_and(Value::is_object))
+                .count()
+            + out_fixed
+                .payload
+                .messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(Value::as_array))
+                .flatten()
+                .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+                .count();
+        assert!(
+            fixed_total <= 4,
+            "fixed-system total breakpoints must stay <= 4, got {fixed_total}"
         );
     }
 }

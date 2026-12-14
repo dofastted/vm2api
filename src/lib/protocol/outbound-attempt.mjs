@@ -48,7 +48,9 @@ import {
 import {
   applyMessageBreakpoints,
   DEFAULT_CACHE_TTL,
+  ensureRollingMessageTailBreakpoint,
   fillMissingCacheTtl,
+  hasTailMessageBreakpoint,
   normalizeCacheTtl,
   listCacheMarkers,
   materializeAutomaticCache,
@@ -295,11 +297,11 @@ export function prepareCliPersonaInput(body, preset) {
  */
 export function foldThirdPartyRoleSystemMessages(body) {
   if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return body
-  const { moved, movedAt, messages: kept, changed } = extractThirdPartySystemMessages(body.messages)
+  const { moved, movedAt, droppedBreakpoints, messages: kept, changed } = extractThirdPartySystemMessages(body.messages)
   if (!changed) return body
   // Each text block rejoins the user turn before its system turn (see placeSystemTextInHistory),
   // so a reminder added later never rewrites messages[0] and the cached prefix only grows.
-  const placed = placeSystemTextInHistory(kept, moved, movedAt)
+  const placed = placeSystemTextInHistory(kept, moved, movedAt, droppedBreakpoints)
   const merged = mergeConsecutiveAnthropicMessages(placed.messages, { preserveConsecutiveSystem: true })
   if (placed.lead.length) {
     const firstUser = merged.findIndex((m) => m?.role === 'user')
@@ -473,6 +475,13 @@ export function prepareCliHopBody(
       if (!markers.some((marker) => marker.section === 'messages') && fixedBudgetLimit > 0) {
         const ttl = markers.some((marker) => marker.ttl !== '1h') ? '5m' : cacheTtl
         body.messages = officialMessageMarker(body.messages, ttl, Math.min(2, fixedBudgetLimit))
+      } else if (!hasTailMessageBreakpoint(body) && fixedBudgetLimit > 0) {
+        body = ensureRollingMessageTailBreakpoint(body, {
+          ttl: cacheTtl,
+          limit: 4,
+          reservedSystemBreakpoints: fixedReservedSystem,
+          requireMultiTurn: true,
+        })
       }
       const afterMarkers = listCacheMarkers(body)
       const prefixCount = afterMarkers.filter((marker) => marker.section !== 'messages').length
@@ -503,6 +512,14 @@ export function prepareCliHopBody(
           // existing prefix TTLs intact and only shorten our new message markers.
           const ttl = markers.some((marker) => marker.ttl !== '1h') ? '5m' : cacheTtl
           body.messages = officialMessageMarker(body.messages, ttl, Math.min(2, available))
+        } else if (!hasTailMessageBreakpoint(body)) {
+          const reserved = personaPreset === 'official' || personaPreset === 'official_full' ? 2 : 0
+          body = ensureRollingMessageTailBreakpoint(body, {
+            ttl: cacheTtl,
+            limit: 4,
+            reservedSystemBreakpoints: reserved,
+            requireMultiTurn: true,
+          })
         }
         // These CLI presets always stamp both system boundaries, including one
         // Node may have unmarked while preserving interpolated caller anchors.

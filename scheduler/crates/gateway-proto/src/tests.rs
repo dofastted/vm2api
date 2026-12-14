@@ -1569,6 +1569,25 @@ fn environment_heading_anchored_no_false_official_or_false_drop() {
     assert!(is_official_environment_block(real_env));
     assert!(!is_foreign_official_system_block(real_env, false, false));
     assert!(is_official_cc_boilerplate_system_block(real_env));
+
+    // Issue #4195: standalone volatile `<total_tokens>N tokens left</total_tokens>` reminders
+    // (ASCII case-insensitive) are stripped as boilerplate, while non-standalone text containing
+    // `<total_tokens>` is preserved.
+    assert!(is_official_cc_boilerplate_system_block(
+        "<total_tokens>14649768 tokens left</total_tokens>"
+    ));
+    assert!(is_official_cc_boilerplate_system_block(
+        "  <TOTAL_TOKENS>  42\t Tokens \n Left </TOTAL_TOKENS>  "
+    ));
+    assert!(!is_official_cc_boilerplate_system_block(
+        "Custom instructions\n<total_tokens>100 tokens left</total_tokens>"
+    ));
+    assert!(!is_official_cc_boilerplate_system_block(
+        "<total_tokens>abc tokens left</total_tokens>"
+    ));
+    assert!(!is_official_cc_boilerplate_system_block(
+        "<total_tokens>100tokens left</total_tokens>"
+    ));
 }
 
 #[test]
