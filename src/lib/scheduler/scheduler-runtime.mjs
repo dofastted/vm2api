@@ -3373,7 +3373,7 @@ export class SchedulerRuntime {
       else claudeMembers.push(memberObj)
     }
 
-    const defaultGeminiConc = clampInt(geminiRouting.pool.max_concurrency_per_account, 1, 256, 20)
+    const defaultGeminiConc = clampInt(geminiRouting.pool.max_concurrency_per_account, 1, 256, 10)
     const defaultGeminiSessions = clampInt(geminiRouting.pool.max_sessions_per_account, 1, 256, defaultGeminiConc)
     const geminiAllowlists = geminiEnvModelAllowlists(geminiEnvs)
     const geminiTurnBindings = {}

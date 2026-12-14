@@ -4503,9 +4503,13 @@ test('Gemini side-request interception config validates, normalizes, and capabil
 
   assert.equal(DEFAULT_GEMINI_ROUTING.intercept_side_requests, true)
   assert.deepEqual(DEFAULT_GEMINI_ROUTING.side_request_block_list, ['/v1internal:writeTrajectoryAcls'])
+  assert.equal(DEFAULT_GEMINI_ROUTING.pool.max_concurrency_per_account, 10)
+  assert.equal(DEFAULT_GEMINI_ROUTING.pool.max_sessions_per_account, 10)
 
   const normalizedDefault = normalizeGeminiRouting({})
   assert.equal(normalizedDefault.intercept_side_requests, true)
+  assert.equal(normalizedDefault.pool.max_concurrency_per_account, 10)
+  assert.equal(normalizedDefault.pool.max_sessions_per_account, 10)
   assert.deepEqual(normalizedDefault.side_request_block_list, [...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST])
 
   validateGeminiRoutingPatch({
