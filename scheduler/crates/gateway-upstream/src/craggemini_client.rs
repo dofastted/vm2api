@@ -110,6 +110,8 @@ struct InferTargetResponse {
     #[serde(default)]
     direct: bool,
     #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
     socket_path: Option<String>,
     #[serde(default)]
     token: Option<String>,
@@ -1117,6 +1119,7 @@ impl CragGeminiClient {
             }
 
             let mut host_draining = false;
+            let mut attempted_infer_target = false;
             if resolved.is_none() {
                 if let (Some(eid), Some(proxy_id), Some(proxy_url)) = (
                     target_env_id.as_deref(),
@@ -1128,6 +1131,7 @@ impl CragGeminiClient {
                         .filter(|s| !s.is_empty() && !v_is_http_dataplane(vm, s)),
                 ) {
                     if is_existing_uds_socket(&host_socket) {
+                        attempted_infer_target = true;
                         match self
                             .request_infer_target_via_host_socket(
                                 &host_socket,
@@ -1145,12 +1149,22 @@ impl CragGeminiClient {
                     } else if self.in_observed_maintenance_window() {
                         host_draining = true;
                     }
+                } else if is_existing_uds_socket(&host_socket)
+                    && !legacy_exists
+                    && target_env_id.is_some()
+                {
+                    // Host-managed `gemini_env` nodes are not stored in `vms` (`vm == None`), so
+                    // when `vm2api-gemini` restarts and `d/*/kernel.sock` is still warming while
+                    // `data/run/craggemini.sock` does not exist, enter bounded maintenance wait
+                    // instead of dialing a non-existent legacy socket and poisoning `error_rate`.
+                    host_draining = true;
                 } else if self.in_observed_maintenance_window()
                     && !is_existing_uds_socket(&host_socket)
                 {
                     host_draining = true;
                 }
             }
+            let _ = attempted_infer_target;
 
             if host_draining {
                 return UdsDispatchPlan {
@@ -1325,9 +1339,14 @@ impl CragGeminiClient {
             };
         };
         let collected = collected_body.to_bytes();
-        if status == StatusCode::SERVICE_UNAVAILABLE {
+        if matches!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT
+        ) {
             let text = String::from_utf8_lossy(&collected);
-            if is_maintenance_draining_body(&text) {
+            if is_maintenance_draining_body(&text)
+                || text.to_ascii_lowercase().contains("gemini_operation_busy")
+            {
                 return InferTargetOutcome::MaintenanceDraining;
             }
             return InferTargetOutcome::Unavailable;
@@ -1335,10 +1354,18 @@ impl CragGeminiClient {
         if status != StatusCode::OK || collected.len() > MAX_INFER_TARGET_RESPONSE_BYTES {
             return InferTargetOutcome::Unavailable;
         }
-        match serde_json::from_slice::<InferTargetResponse>(&collected)
-            .ok()
-            .and_then(parse_valid_infer_target)
+        let Ok(raw) = serde_json::from_slice::<InferTargetResponse>(&collected) else {
+            return InferTargetOutcome::Unavailable;
+        };
+        if !raw.direct
+            && matches!(
+                raw.reason.as_deref().map(str::trim),
+                Some("warming" | "starting" | "draining")
+            )
         {
+            return InferTargetOutcome::MaintenanceDraining;
+        }
+        match parse_valid_infer_target(raw) {
             Some(target) => InferTargetOutcome::Resolved(target),
             None => InferTargetOutcome::Unavailable,
         }
@@ -2941,5 +2968,142 @@ mod tests {
             started.elapsed()
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn craggemini_client_waits_for_warming_infer_target_and_cold_direct_root_without_legacy_sock()
+     {
+        let tmp = TestTempDir::new("craggemini-warming-wait");
+        let host_sock = tmp.path.join("control.sock");
+        let worker_sock = tmp.path.join("worker-warmed.sock");
+        let (worker_cap, worker_srv) = spawn_mock_craggemini_uds(
+            &worker_sock,
+            StatusCode::OK,
+            br#"{"candidates":[{"content":{"parts":[{"text":"warmed-ok"}]}}]}"#,
+        )
+        .await;
+
+        let host_calls = Arc::new(AtomicUsize::new(0));
+        let host_calls_srv = Arc::clone(&host_calls);
+        let worker_sock_str = worker_sock.to_string_lossy().to_string();
+        let host_listener = tokio::net::UnixListener::bind(&host_sock).unwrap();
+        let host_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = host_listener.accept().await {
+                let calls = Arc::clone(&host_calls_srv);
+                let sock = worker_sock_str.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let calls = Arc::clone(&calls);
+                        let sock = sock.clone();
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from_static(
+                                            br#"{"direct":false,"reason":"warming"}"#,
+                                        )))
+                                        .unwrap(),
+                                );
+                            }
+                            if n == 1 {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::CONFLICT)
+                                        .header(CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from_static(
+                                            br#"{"code":"gemini_operation_busy"}"#,
+                                        )))
+                                        .unwrap(),
+                                );
+                            }
+                            let reply = serde_json::json!({
+                                "direct": true,
+                                "socket_path": sock,
+                                "token": "tok_warmed_1234567890abcdef123456",
+                                "message_path": "/internal/v1/accounts/env-warm1/messages",
+                                "account_id": "env-warm1",
+                                "ttl_ms": 30000
+                            });
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(reply.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(host_sock.clone())
+        .with_maintenance_retry_window(Duration::from_millis(200))
+        .with_maintenance_retry_delays_ms(vec![15, 20, 25]);
+
+        // 1) `/infer-target` returning `reason="warming"` then `409 gemini_operation_busy` polls cleanly.
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("env-warm1"),
+            node_key: CompactString::const_new("gemini_env:env-warm1"),
+            account_id: Some(CompactString::const_new("env-warm1")),
+            proxy_id: Some(CompactString::const_new("px-1")),
+            proxy_url: Some("socks5://127.0.0.1:1080".to_owned()),
+            ..Default::default()
+        };
+        let outbound = sample_gemini_outbound("/internal/v1/accounts/env-warm1/messages");
+        let mut resp = client
+            .dispatch_gemini(
+                Some(&vm),
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("warming + operation_busy should wait and succeed once ready");
+        assert_eq!(resp.status, StatusCode::OK);
+        let body = resp.body.collect_bounded(4096).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("warmed-ok"));
+        assert_eq!(host_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(worker_cap.lock().len(), 1);
+
+        // 2) Host-managed `gemini_env` (`vm == None`, no `legacy_sock`, empty `d/`) returns
+        //    503 `gemini_maintenance_draining` instead of 502 ENOENT on dead `legacy_sock`.
+        let cold_outbound =
+            sample_gemini_outbound("/internal/v1/accounts/env-cold-unmatched/messages");
+        let err = client
+            .dispatch_gemini(
+                None,
+                &cold_outbound,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await
+            .err()
+            .expect("unwarmed host-managed env without legacy_sock must return 503 draining");
+        assert!(
+            matches!(
+                err,
+                GatewayError::Blocked {
+                    http_status: 503,
+                    ref code,
+                    ..
+                } if code == "gemini_maintenance_draining"
+            ),
+            "expected 503 gemini_maintenance_draining instead of 502 dead legacy_sock, got: {err:?}"
+        );
+
+        host_srv.abort();
+        worker_srv.abort();
     }
 }
