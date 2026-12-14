@@ -4511,6 +4511,11 @@ export function createGeminiPanelHandler({
     const fail = (status, code, message = code, extra = null) =>
       json(res, status, { ok: false, error: { code, message, ...(extra || {}) } })
     res.setHeader('Cache-Control', 'no-store')
+    // kin-gateway serves Google AI Plan panel routes before they reach Node. Without the gateway
+    // (default install), report the transport as unsupported so the panel hides it instead of 404ing.
+    if (req.method === 'GET' && pathname === `${PANEL_PATH}/google-ai-plan/status`) {
+      return ok({ runtime: 'node', supported: false })
+    }
     if (pathname === `${PANEL_PATH}/maintenance` || pathname.startsWith(`${PANEL_PATH}/maintenance/`)) {
       return maintenance(req, res, pathname)
     }
