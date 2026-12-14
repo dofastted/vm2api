@@ -41,6 +41,7 @@ import { RequestAttemptsRepo } from '../db/repos/request-attempts-repo.mjs'
 import { normalizeOfficialCcConfig } from '../oauth/official-cc-bootstrap.mjs'
 import { normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
+import { normalizeQuotaCooldownRevalidationConfig } from '../scheduler/quota-cooldown-revalidation.mjs'
 import { normalizeWarmupConfig } from '../pool/account-warmup.mjs'
 import { mergeCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { mergeNotifyConfig, validateNotifyRoutingPatch } from './notify.mjs'
@@ -104,6 +105,7 @@ export function createRoutingRuntime(ctx) {
   }
   const getHealth = () => (typeof ctx.getHealthMonitor === 'function' ? ctx.getHealthMonitor() : ctx.healthMonitor)
   const getUsage = () => ctx.usageProbeMonitor
+  const getQuotaCooldownRevalidation = () => ctx.quotaCooldownRevalidationMonitor
   const getGeminiUsageProbe = () =>
     typeof ctx.getGeminiUsageProbeMonitor === 'function'
       ? ctx.getGeminiUsageProbeMonitor()
@@ -506,6 +508,21 @@ export function createRoutingRuntime(ctx) {
     if (applyLive) getUsage()?.setConfig(target.usage_probe)
   }
 
+  function applyQuotaCooldownRevalidationRoutingBody(
+    body,
+    previous = null,
+    { target = getRouting(), applyLive = true } = {},
+  ) {
+    if (!body || typeof body !== 'object' || body.quota_cooldown_revalidation == null) return
+    target.quota_cooldown_revalidation = normalizeQuotaCooldownRevalidationConfig({
+      ...(previous && typeof previous === 'object' ? previous : {}),
+      ...(body.quota_cooldown_revalidation && typeof body.quota_cooldown_revalidation === 'object'
+        ? body.quota_cooldown_revalidation
+        : {}),
+    })
+    if (applyLive) getQuotaCooldownRevalidation()?.setConfig(target.quota_cooldown_revalidation)
+  }
+
   function applyWarmupRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
     if (!body || typeof body !== 'object' || body.warmup == null) return
     target.warmup = normalizeWarmupConfig({
@@ -744,6 +761,7 @@ export function createRoutingRuntime(ctx) {
     const prevOfficialCc = draft.official_cc
     const prevHealthProbe = draft.health_probe
     const prevUsageProbe = draft.usage_probe
+    const prevQuotaCooldownRevalidation = draft.quota_cooldown_revalidation
     const prevWarmup = draft.warmup
     const prevCragZombieGuard = draft.crag_zombie_guard
     const prevDeadSlotReap = draft.dead_slot_reap
@@ -914,6 +932,10 @@ export function createRoutingRuntime(ctx) {
     applyOfficialCcRoutingBody(body, prevOfficialCc, { target: draft })
     applyHealthProbeRoutingBody(body, prevHealthProbe, { target: draft, applyLive: false })
     applyUsageProbeRoutingBody(body, prevUsageProbe, { target: draft, applyLive: false })
+    applyQuotaCooldownRevalidationRoutingBody(body, prevQuotaCooldownRevalidation, {
+      target: draft,
+      applyLive: false,
+    })
     applyWarmupRoutingBody(body, prevWarmup, { target: draft, applyLive: false })
     applyCragZombieGuardRoutingBody(body, prevCragZombieGuard, { target: draft, applyLive: false })
     applyDeadSlotReapRoutingBody(body, prevDeadSlotReap, { target: draft, applyLive: false })
@@ -973,6 +995,9 @@ export function createRoutingRuntime(ctx) {
     const routingConfig = commitRoutingSnapshot(draft)
     if (body.health_probe != null) getHealth()?.setConfig(routingConfig.health_probe)
     if (body.usage_probe != null) getUsage()?.setConfig(routingConfig.usage_probe)
+    if (body.quota_cooldown_revalidation != null) {
+      getQuotaCooldownRevalidation()?.setConfig(routingConfig.quota_cooldown_revalidation)
+    }
     if (body.warmup != null) getWarmup()?.setConfig(routingConfig.warmup)
     if (body.crag_zombie_guard != null) getCragZombieGuard()?.setConfig(routingConfig.crag_zombie_guard)
     if (body.dead_slot_reap != null) getDeadSlotReaper()?.setConfig?.(routingConfig.dead_slot_reap)
@@ -1353,6 +1378,7 @@ export function createRoutingRuntime(ctx) {
     applyOfficialCcRoutingBody,
     applyHealthProbeRoutingBody,
     applyUsageProbeRoutingBody,
+    applyQuotaCooldownRevalidationRoutingBody,
     applyWarmupRoutingBody,
     applyDeadSlotReapRoutingBody,
     applyNotifyRoutingBody,
