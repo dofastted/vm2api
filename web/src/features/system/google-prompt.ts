@@ -369,6 +369,7 @@ export type GeminiWafSanitizerConfig = {
   rewrite_codemode: boolean
   text_data_url_mode: GeminiWafTextDataUrlMode
   sanitize_tools_description: boolean
+  sanitize_official_cli_contents: boolean
   apply_to_google_direct: boolean
   custom_rules: GeminiWafCustomRule[]
 }
@@ -504,6 +505,7 @@ export const DEFAULT_GEMINI_WAF_CONFIG: GeminiWafSanitizerConfig = {
   rewrite_codemode: true,
   text_data_url_mode: 'attach',
   sanitize_tools_description: true,
+  sanitize_official_cli_contents: false,
   apply_to_google_direct: false,
   custom_rules: [],
 }
@@ -615,6 +617,7 @@ export function normalizeGeminiWafConfig(
       obj.text_data_url_mode
     ),
     sanitize_tools_description: obj.sanitize_tools_description !== false,
+    sanitize_official_cli_contents: obj.sanitize_official_cli_contents === true,
     // Google API Key 直连无条件豁免 WAF（原样透传），忽略历史配置中的 true。
     apply_to_google_direct: false,
     custom_rules: customRules,

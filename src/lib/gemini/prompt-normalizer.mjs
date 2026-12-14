@@ -2203,6 +2203,7 @@ export function normalizeGeminiOutboundPrompt(
   const hadInboundSystem = hadTopLevelInboundSystem || hasLeadingAttachedInTurn1
   const inboundPolicyResult = applyCragGeminiInboundSystemPolicy(callerRaw, policy, { headers })
   const isAgyCliStrip = inboundPolicyResult.mode === 'agy_cli_strip'
+  const skipAgyContentsWaf = isAgyCliStrip && wafConfig.sanitize_official_cli_contents !== true
   const stripInboundSystem = inboundPolicyResult.mode === 'strict_pure' || isAgyCliStrip
   if (inboundPolicyResult.changed || inboundPolicyResult.stripped) {
     systemChanged = true
@@ -2273,7 +2274,7 @@ export function normalizeGeminiOutboundPrompt(
       preset,
       deconflictHostTags: deconflictTags,
       hasSystemInstruction,
-      skipContentsSystemWaf: isAgyCliStrip,
+      skipContentsSystemWaf: skipAgyContentsWaf,
       sanitizeToolsDescription: false,
       cleanUndefined: false,
       initialCodemodeBudget: initialCodemode,
@@ -2408,7 +2409,7 @@ export function normalizeGeminiOutboundPrompt(
           preset,
           deconflictHostTags,
           hasSystemInstruction,
-          skipContentsSystemWaf: isAgyCliStrip,
+          skipContentsSystemWaf: skipAgyContentsWaf,
           sanitizeToolsDescription: false,
           cleanUndefined: false,
           initialCodemodeBudget: runningCodemode,
@@ -2499,7 +2500,7 @@ export function normalizeGeminiOutboundPrompt(
           preset,
           deconflictHostTags,
           hasSystemInstruction,
-          skipContentsSystemWaf: isAgyCliStrip,
+          skipContentsSystemWaf: skipAgyContentsWaf,
           sanitizeToolsDescription: false,
           cleanUndefined: false,
           initialCodemodeBudget: runningCodemode,
@@ -2564,7 +2565,7 @@ export function normalizeGeminiOutboundPrompt(
           preset,
           deconflictHostTags,
           hasSystemInstruction,
-          skipContentsSystemWaf: isAgyCliStrip,
+          skipContentsSystemWaf: skipAgyContentsWaf,
           sanitizeToolsDescription: false,
           cleanUndefined: false,
           initialCodemodeBudget: runningCodemode,
@@ -2637,7 +2638,7 @@ export function normalizeGeminiOutboundPrompt(
           preset,
           deconflictHostTags,
           hasSystemInstruction,
-          skipContentsSystemWaf: isAgyCliStrip,
+          skipContentsSystemWaf: skipAgyContentsWaf,
           sanitizeToolsDescription: true,
           cleanUndefined: false,
           appliedRules: tlRules,
@@ -2753,7 +2754,7 @@ export function normalizeGeminiOutboundPrompt(
       preset,
       deconflictHostTags,
       hasSystemInstruction,
-      skipContentsSystemWaf: isAgyCliStrip,
+      skipContentsSystemWaf: skipAgyContentsWaf,
       sanitizeToolsDescription: true,
       cleanUndefined: false,
       initialCodemodeBudget: runningBudget,
@@ -2777,7 +2778,7 @@ export function normalizeGeminiOutboundPrompt(
       preset,
       deconflictHostTags,
       hasSystemInstruction,
-      skipContentsSystemWaf: isAgyCliStrip,
+      skipContentsSystemWaf: skipAgyContentsWaf,
       sanitizeToolsDescription: true,
       cleanUndefined: false,
       appliedRules,
@@ -6704,6 +6705,7 @@ export function canonicalizeInboundForAntigravity(
   }
   let hadInboundSystem = false
   let agyCliAutoStripped = isAgyCliRequest({ headers, systemText: '' })
+  const shouldSkipAgyContentsWaf = () => agyCliAutoStripped && wafConfig.sanitize_official_cli_contents !== true
   let cleanedCallerSystem = ''
   let cleanedGlobalPrompt = ''
   const resolveStaticSystemPolicy = (rawInboundStatic) => {
@@ -6826,7 +6828,8 @@ export function canonicalizeInboundForAntigravity(
     if (res.changed) recordDataUrlChange()
     return res
   }
-  const canCleanToolOutputBilling = () => wafEnabled && wafConfig.strip_billing_headers !== false && !agyCliAutoStripped
+  const canCleanToolOutputBilling = () =>
+    wafEnabled && wafConfig.strip_billing_headers !== false && !shouldSkipAgyContentsWaf()
   const recordToolOutputBillingClean = () => {
     activeRules.add('waf_billing_header')
     activeRules.add('waf_tool_output_billing')
@@ -7533,7 +7536,7 @@ export function canonicalizeInboundForAntigravity(
               scopesTouched: activeScopes,
               escapeSlashes,
               codemodeBudgetRef: promptCodemodeBudgetRef,
-              skipContentsSystemWaf: agyCliAutoStripped,
+              skipContentsSystemWaf: shouldSkipAgyContentsWaf(),
               isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
               isPrecedingUserTurn,
               isAnchoredScope: isAnchoredPartInTurn,
@@ -8045,7 +8048,7 @@ export function canonicalizeInboundForAntigravity(
               scopesTouched: activeScopes,
               escapeSlashes,
               codemodeBudgetRef: promptCodemodeBudgetRef,
-              skipContentsSystemWaf: agyCliAutoStripped,
+              skipContentsSystemWaf: shouldSkipAgyContentsWaf(),
               isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
               isPrecedingUserTurn,
               isAnchoredScope: isAnchoredPartInTurn,
@@ -8391,7 +8394,7 @@ export function canonicalizeInboundForAntigravity(
         scopesTouched,
         escapeSlashes,
         codemodeBudgetRef: promptCodemodeBudgetRef,
-        skipContentsSystemWaf: agyCliAutoStripped,
+        skipContentsSystemWaf: shouldSkipAgyContentsWaf(),
         wafConfig,
         customRules: promptCustomRules,
       })
@@ -8594,7 +8597,7 @@ export function canonicalizeInboundForAntigravity(
               scopesTouched: activeScopes,
               escapeSlashes,
               codemodeBudgetRef: promptCodemodeBudgetRef,
-              skipContentsSystemWaf: agyCliAutoStripped,
+              skipContentsSystemWaf: shouldSkipAgyContentsWaf(),
               isLeadingSystemScope: isPrecedingUserTurn,
               isPrecedingUserTurn,
               isAnchoredScope: isAnchoredItem,
@@ -8646,7 +8649,7 @@ export function canonicalizeInboundForAntigravity(
                 scopesTouched: activeScopes,
                 escapeSlashes,
                 codemodeBudgetRef: promptCodemodeBudgetRef,
-                skipContentsSystemWaf: agyCliAutoStripped,
+                skipContentsSystemWaf: shouldSkipAgyContentsWaf(),
                 isLeadingSystemScope: isPrecedingUserTurn,
                 isPrecedingUserTurn,
                 isAnchoredScope: isAnchoredFile,
@@ -8694,7 +8697,7 @@ export function canonicalizeInboundForAntigravity(
                 scopesTouched: activeScopes,
                 escapeSlashes,
                 codemodeBudgetRef: promptCodemodeBudgetRef,
-                skipContentsSystemWaf: agyCliAutoStripped,
+                skipContentsSystemWaf: shouldSkipAgyContentsWaf(),
                 isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
                 isPrecedingUserTurn,
                 isAnchoredScope: isAnchoredPartInTurn,
@@ -9137,7 +9140,7 @@ export function canonicalizeInboundForAntigravity(
               preset,
               deconflictHostTags: deconflictTags,
               hasSystemInstruction: true,
-              skipContentsSystemWaf: agyCliAutoStripped,
+              skipContentsSystemWaf: shouldSkipAgyContentsWaf(),
               sanitizeToolsDescription: false,
               cleanUndefined: false,
               initialCodemodeBudget: runningGeminiWafCodemode,
@@ -9603,7 +9606,7 @@ export function canonicalizeInboundForAntigravity(
             preset,
             deconflictHostTags: deconflictHostTagsFlag,
             hasSystemInstruction: hasGeminiSystem,
-            skipContentsSystemWaf: agyCliAutoStripped,
+            skipContentsSystemWaf: shouldSkipAgyContentsWaf(),
             sanitizeToolsDescription: false,
             cleanUndefined: false,
             initialCodemodeBudget: runningGeminiWafCodemode,
@@ -9664,7 +9667,7 @@ export function canonicalizeInboundForAntigravity(
             preset,
             deconflictHostTags: deconflictHostTagsFlag,
             hasSystemInstruction: hasGeminiSystem,
-            skipContentsSystemWaf: agyCliAutoStripped,
+            skipContentsSystemWaf: shouldSkipAgyContentsWaf(),
             sanitizeToolsDescription: false,
             cleanUndefined: false,
             initialCodemodeBudget: runningGeminiWafCodemode,

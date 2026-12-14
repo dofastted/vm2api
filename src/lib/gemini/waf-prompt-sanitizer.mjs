@@ -3094,6 +3094,7 @@ export const DEFAULT_GEMINI_WAF_SANITIZER_CONFIG = Object.freeze({
   rewrite_codemode: true,
   text_data_url_mode: 'attach',
   sanitize_tools_description: true,
+  sanitize_official_cli_contents: false,
   apply_to_google_direct: false,
   custom_rules: Object.freeze([]),
 })
@@ -3261,6 +3262,21 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
         'waf_custom_rule',
       ]),
       config_key: 'sanitize_tools_description',
+      channels: Object.freeze(['craggemini']),
+    }),
+    Object.freeze({
+      id: 'official_cli_contents_waf',
+      track: 'system',
+      title: '官方客户端特征请求的对话内容清洗',
+      summary:
+        '默认关闭以保持官方客户端透传兼容；开启后，即使命中入站系统提示词自动剥离，仍对对话内容执行完整的 System / Anchored 轨 WAF、第三方客户端身份与工具输出计费头清洗。',
+      rule_ids: Object.freeze([
+        'waf_identity_known_client',
+        'waf_competitor_brand',
+        'waf_billing_header',
+        'system_reminder_unwrap',
+      ]),
+      config_key: 'sanitize_official_cli_contents',
       channels: Object.freeze(['craggemini']),
     }),
     Object.freeze({
@@ -3694,6 +3710,7 @@ export function validateGeminiWafSanitizerPatch(raw, pathPrefix = 'gemini.waf_sa
     'rewrite_agent_guidelines',
     'rewrite_codemode',
     'sanitize_tools_description',
+    'sanitize_official_cli_contents',
     'apply_to_google_direct',
   ]) {
     if (Object.hasOwn(raw, key) && raw[key] !== undefined && typeof raw[key] !== 'boolean') {
@@ -3859,6 +3876,7 @@ export function normalizeGeminiWafSanitizerConfig(raw = {}) {
       ? src.text_data_url_mode
       : DEFAULT_GEMINI_WAF_SANITIZER_CONFIG.text_data_url_mode,
     sanitize_tools_description: src.sanitize_tools_description !== false,
+    sanitize_official_cli_contents: src.sanitize_official_cli_contents === true,
     // Google API Key direct channel is unconditionally exempt from WAF 429; legacy boolean field is accepted and normalized to false.
     apply_to_google_direct: false,
     custom_rules,
@@ -3877,6 +3895,7 @@ export function mergeGeminiWafSanitizerConfig(previous = {}, patch = {}) {
     'rewrite_codemode',
     'text_data_url_mode',
     'sanitize_tools_description',
+    'sanitize_official_cli_contents',
     'apply_to_google_direct',
     'custom_rules',
   ]) {

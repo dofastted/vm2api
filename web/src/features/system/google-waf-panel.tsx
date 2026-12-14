@@ -46,6 +46,7 @@ type BooleanWafKey =
   | 'rewrite_agent_guidelines'
   | 'rewrite_codemode'
   | 'sanitize_tools_description'
+  | 'sanitize_official_cli_contents'
 
 const WAF_BOOLEAN_SWITCHES: readonly {
   key: BooleanWafKey
@@ -74,6 +75,12 @@ const WAF_BOOLEAN_SWITCHES: readonly {
     label: '清洗工具声明描述',
     description:
       '仅清洗 tools[].functionDeclarations[].description，绝不改动工具名与参数 Schema。',
+  },
+  {
+    key: 'sanitize_official_cli_contents',
+    label: '清洗官方客户端特征请求的对话内容',
+    description:
+      '默认关闭以保持官方客户端透传兼容；开启后，命中入站系统提示词自动剥离时仍对对话内容执行完整 WAF 与第三方厂牌清洗。',
   },
 ]
 

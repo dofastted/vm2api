@@ -382,6 +382,7 @@ describe('system prompt save body', () => {
       ...DEFAULT_GEMINI_WAF_CONFIG,
       strip_ctf_policy: 'harness_only',
       rewrite_codemode: false,
+      sanitize_official_cli_contents: true,
       apply_to_google_direct: true,
       custom_rules: [
         {
@@ -401,6 +402,7 @@ describe('system prompt save body', () => {
         ...DEFAULT_GEMINI_WAF_CONFIG,
         strip_ctf_policy: 'harness_only',
         rewrite_codemode: false,
+        sanitize_official_cli_contents: true,
         apply_to_google_direct: false,
         custom_rules: [
           {

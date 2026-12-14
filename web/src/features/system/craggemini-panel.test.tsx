@@ -727,6 +727,9 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
       />
     )
     expect(panelHtml).toContain('data-testid="google-waf-sanitizer-section"')
+    expect(panelHtml).toContain(
+      'data-testid="google-waf-switch-sanitize_official_cli_contents"'
+    )
     expect(panelHtml).toContain('data-testid="google-waf-direct-badge"')
     expect(panelHtml).toContain('data-testid="google-waf-direct-exempt-notice"')
     expect(panelHtml).toContain('Google API Key 直连已豁免 WAF（原样透传）')
