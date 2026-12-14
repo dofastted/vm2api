@@ -556,6 +556,10 @@ it('renders Rust Google AI Plan standalone section, endpoints, and per-account t
   expect(paneHtml).toContain('/v1/google-ai-plan/v1/messages')
   expect(paneHtml).toContain('/v1/google-ai-plan/v1/chat/completions')
   expect(paneHtml).toContain('新增独立账号')
+  expect(paneHtml).toContain('仅参与内置虚拟池调度')
+  expect(paneHtml).toContain('暂不支持加入自建分组池')
+  expect(paneHtml).toContain('strict_pool')
+  expect(paneHtml).toContain('legacy_scope')
 
   const accountCardHtml = renderToStaticMarkup(
     <GoogleAiPlanAccountCard envId='gem-oauth-1' />
