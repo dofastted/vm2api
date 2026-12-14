@@ -6581,6 +6581,7 @@ impl FailoverRunner {
             client_ip: ctx.client_ip.clone(),
             headers: flat_hdrs,
             messages_tail_text: facts.tail_text_8kb.clone(),
+            refusal_text: gateway_risk::refusal_user_text(&inbound_body_json),
             is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
                 &inbound_body_json,
                 facts.client_origin.is_verified_official_cc(),
@@ -9100,7 +9101,11 @@ impl FailoverRunner {
                                         recorded_ban.as_ref().is_some_and(|b| b.scope == "device"),
                                     );
                                 canonical.code = CompactString::const_new("refusal_guard");
-                                canonical.message = client_msg;
+                                canonical.message = gateway_risk::refusal_copy_for_protocol(
+                                    client_msg,
+                                    inbound_proto.as_str(),
+                                    &facts.requested_model,
+                                );
                                 canonical.status = 400;
                                 replaced_with_400_copy = true;
                             }

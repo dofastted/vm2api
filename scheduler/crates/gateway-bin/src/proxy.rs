@@ -1559,6 +1559,7 @@ async fn handle_anthropic_shadow(
                     client_ip: extract_client_ip(&headers),
                     headers: flatten_headers_lowercase(&headers),
                     messages_tail_text: shadow_tail_text,
+                    refusal_text: gateway_risk::refusal_user_text(&inbound.body_json),
                     is_auto_mode_classifier:
                         gateway_proto::inbound::is_verified_auto_mode_classifier(
                             &inbound.body_json,
