@@ -1,0 +1,1237 @@
+//! Codex slots: one `codex_vm` node + its virtual-pool member (the Codex branch of the
+//! `buildConfigSnapshot` loop, scheduler-runtime.mjs:3243-3394, v2.0.203), the Codex branch of
+//! `buildTelemetryBatch` (:3847-3982), and the pure helpers they read:
+//!
+//! - `mergeCodexRuntimeIntoVm` (pool/codex-runtime-store.mjs:129) with `toIso` (:65);
+//! - `extraToCodexSnapshot` / `extractCodexWindows` / `normalizeCodexLimits` /
+//!   `codexLimitsToQuota` / `buildCodexUsageView` (protocol/codex-usage.mjs:185-448);
+//! - `extraFromSummary` / `quotaReset7dAt` / `codexScheduleLevel` (pool/codex-slot-pool.mjs:49-171);
+//! - the Codex branch of `extractQuotaDetailsForVm` (scheduler-runtime.mjs:748-780).
+
+use crate::claude::{
+    SlotCtx, build_active_hours_window, build_vm_runtime_capabilities, format_node_key,
+    is_concurrency_pinned, is_soft_quota_temp_park_reason, normalize_model_allowlist,
+    temp_unschedulable_state,
+};
+use crate::credential_weight::resolve_credential_schedule_level;
+use crate::js::{
+    Js, clamp_int, coalesce, is_integer_number, is_nullish, n, opt_num, optional_positive_int,
+    path, positive_int_or_null, prop, to_js_string, to_number, truthy,
+};
+use serde_json::{Map, Value, json};
+use vm2_core::jscompat_local::math_round;
+use vm2_core::jscompat_local::string::js_trim;
+use vm2_core::jscompat_local::time::{date_parse, iso_millis};
+use vm2_core::jscompat_local::value::{
+    delete as js_delete, object_like, set as js_set, spread as js_spread,
+};
+use vm2_sched_helpers::panel::slots::quota::parse_reset_ms;
+
+/// What one Codex slot contributes to the snapshot (same shape as [`crate::claude::SlotOut`]).
+pub struct CodexOut {
+    pub node: Value,
+    pub member: Value,
+    /// `"<node_key>:<level>"` when the schedule level is automatic.
+    pub auto_tier_part: Option<String>,
+}
+
+/// `isCodexVm(vm)` (vm/vm-kind.mjs:57).
+pub fn is_codex_vm(vm: &Value) -> bool {
+    vm2_sched_helpers::slot::kind::is_codex_vm(&vm2_sched_helpers::slot::json_bridge::from_serde(
+        vm,
+    ))
+}
+
+// ------------------------------------------------------------------------- codex-usage.mjs
+
+/// `num(value)` (codex-usage.mjs:11).
+fn num_of(v: Js<'_>) -> Option<f64> {
+    if is_nullish(v) || v.and_then(Value::as_str) == Some("") {
+        return None;
+    }
+    let x = to_number(v);
+    x.is_finite().then_some(x)
+}
+
+/// `int(value)` (codex-usage.mjs:17).
+fn int_of(v: Js<'_>) -> Option<f64> {
+    num_of(v).map(f64::trunc)
+}
+
+/// `v || null`.
+fn truthy_or_null(v: Js<'_>) -> Value {
+    if truthy(v) {
+        v.cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    }
+}
+
+/// `v ?? null`.
+fn or_null(v: Js<'_>) -> Value {
+    v.filter(|x| !x.is_null()).cloned().unwrap_or(Value::Null)
+}
+
+/// `Object.keys(v).length > 0` for an object source of a spread.
+fn has_keys(v: Js<'_>) -> bool {
+    !js_spread(v).is_empty()
+}
+
+fn empty_snapshot() -> Value {
+    json!({
+        "primary_used_percent": null,
+        "primary_reset_after_seconds": null,
+        "primary_window_minutes": null,
+        "primary_reset_at": null,
+        "secondary_used_percent": null,
+        "secondary_reset_after_seconds": null,
+        "secondary_window_minutes": null,
+        "secondary_reset_at": null,
+        "primary_over_secondary_percent": null,
+        "updated_at": null,
+    })
+}
+
+/// `extraToCodexSnapshot(extra)` (codex-usage.mjs:185). `ownDefined` = the key is present (JSON
+/// has no `undefined`).
+pub fn extra_to_codex_snapshot(extra: Js<'_>) -> Value {
+    // An array is an object in JS but owns none of these keys: the empty snapshot as well.
+    let Some(Value::Object(m)) = extra else {
+        return empty_snapshot();
+    };
+    let pick = |own: &str, fallback: &str| own_or(m, own, fallback);
+    json!({
+        "primary_used_percent": opt_num(num_of(pick("codex_primary_used_percent", "codex_7d_used_percent"))),
+        "primary_reset_after_seconds": opt_num(int_of(pick("codex_primary_reset_after_seconds", "codex_7d_reset_after_seconds"))),
+        "primary_window_minutes": opt_num(int_of(pick("codex_primary_window_minutes", "codex_7d_window_minutes"))),
+        "primary_reset_at": truthy_or_null(pick("codex_primary_reset_at", "codex_7d_reset_at")),
+        "secondary_used_percent": opt_num(num_of(pick("codex_secondary_used_percent", "codex_5h_used_percent"))),
+        "secondary_reset_after_seconds": opt_num(int_of(pick("codex_secondary_reset_after_seconds", "codex_5h_reset_after_seconds"))),
+        "secondary_window_minutes": opt_num(int_of(pick("codex_secondary_window_minutes", "codex_5h_window_minutes"))),
+        "secondary_reset_at": truthy_or_null(pick("codex_secondary_reset_at", "codex_5h_reset_at")),
+        "primary_over_secondary_percent": opt_num(num_of(m.get("codex_primary_over_secondary_percent"))),
+        "updated_at": truthy_or_null(crate::js::or(m.get("codex_usage_updated_at"), m.get("updated_at"))),
+    })
+}
+
+/// `ownDefined(extra, own) ? extra[own] : extra[fallback]`.
+fn own_or<'a>(m: &'a Map<String, Value>, own: &str, fallback: &str) -> Js<'a> {
+    if m.contains_key(own) {
+        m.get(own)
+    } else {
+        m.get(fallback)
+    }
+}
+
+/// `codexWindowIdFromMinutes(minutes)` (codex-usage.mjs:275).
+pub fn codex_window_id_from_minutes(minutes: Option<f64>) -> Option<String> {
+    let mins = minutes.filter(|m| m.is_finite()).map(f64::trunc)?;
+    if mins <= 0.0 {
+        return None;
+    }
+    let s = |x: f64| to_js_string(Some(&n(x)));
+    Some(if mins == 300.0 {
+        "5h".to_owned()
+    } else if mins == 10080.0 {
+        "7d".to_owned()
+    } else if mins == 1440.0 {
+        "24h".to_owned()
+    } else if mins > 1440.0 && mins % 1440.0 == 0.0 {
+        format!("{}d", s(mins / 1440.0))
+    } else if mins % 60.0 == 0.0 {
+        format!("{}h", s(mins / 60.0))
+    } else {
+        format!("{}m", s(mins))
+    })
+}
+
+/// One entry of `extractCodexWindows`.
+#[derive(Clone, Debug)]
+struct Win {
+    id: String,
+    used: Option<f64>,
+    reset_at: Value,
+    reset_after: Option<f64>,
+    minutes: Option<f64>,
+}
+
+impl Win {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "label": self.id,
+            "used_percent": opt_num(self.used),
+            "reset_at": self.reset_at,
+            "reset_after_seconds": opt_num(self.reset_after),
+            "window_minutes": opt_num(self.minutes),
+        })
+    }
+}
+
+/// `extractCodexWindows(snapshot)` (codex-usage.mjs:307).
+fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
+    struct Slot {
+        primary: bool,
+        minutes: Option<f64>,
+        used: Option<f64>,
+        reset_after: Option<f64>,
+        reset_at: Value,
+        has_data: bool,
+    }
+    let s = Some(snapshot);
+    let raw = |role: &str| {
+        let minutes = int_of(prop(s, &format!("{role}_window_minutes")));
+        let used = num_of(prop(s, &format!("{role}_used_percent")));
+        let reset_after = int_of(prop(s, &format!("{role}_reset_after_seconds")));
+        let reset_at = truthy_or_null(prop(s, &format!("{role}_reset_at")));
+        let has_data = used.is_some() || reset_after.is_some() || !reset_at.is_null();
+        Slot {
+            primary: role == "primary",
+            minutes,
+            used,
+            reset_after,
+            reset_at,
+            has_data,
+        }
+    };
+    let slots = [raw("primary"), raw("secondary")];
+    let explicit: Vec<Option<String>> = slots
+        .iter()
+        .map(|sl| {
+            if sl.minutes.is_some_and(|m| m > 0.0) {
+                codex_window_id_from_minutes(sl.minutes)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let has = |id: &str| explicit.iter().any(|e| e.as_deref() == Some(id));
+    let mut by_id: Vec<Win> = Vec::new();
+    for sl in slots {
+        if sl.minutes.is_some_and(|m| m <= 0.0) {
+            continue;
+        }
+        let (id, window_minutes) = if sl.minutes.is_some() {
+            (codex_window_id_from_minutes(sl.minutes), sl.minutes)
+        } else if sl.has_data {
+            let id = if sl.primary {
+                if has("7d") && !has("5h") { "5h" } else { "7d" }
+            } else if has("5h") && !has("7d") {
+                "7d"
+            } else {
+                "5h"
+            };
+            (
+                Some(id.to_owned()),
+                Some(if id == "5h" { 300.0 } else { 10080.0 }),
+            )
+        } else {
+            continue;
+        };
+        let Some(id) = id else {
+            continue;
+        };
+        let entry = Win {
+            id,
+            used: sl.used,
+            reset_at: sl.reset_at,
+            reset_after: sl.reset_after,
+            minutes: window_minutes,
+        };
+        match by_id.iter_mut().find(|w| w.id == entry.id) {
+            None => by_id.push(entry),
+            Some(prev) => {
+                if prev.used.is_none() && entry.used.is_some() {
+                    *prev = entry;
+                }
+            }
+        }
+    }
+    by_id.sort_by(|a, b| {
+        let x = a.minutes.unwrap_or(f64::INFINITY);
+        let y = b.minutes.unwrap_or(f64::INFINITY);
+        x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    by_id
+}
+
+/// `normalizeCodexLimits(snapshot)` (codex-usage.mjs:346) over already extracted windows.
+fn limits_of(windows: &[Win]) -> Value {
+    let w5 = windows.iter().find(|w| w.id == "5h");
+    let w7 = windows.iter().find(|w| w.id == "7d");
+    let reset = |w: Option<&Win>| w.map(|w| w.reset_at.clone()).unwrap_or(Value::Null);
+    json!({
+        "used_5h_percent": opt_num(w5.and_then(|w| w.used)),
+        "reset_5h_seconds": opt_num(w5.and_then(|w| w.reset_after)),
+        "window_5h_minutes": opt_num(w5.and_then(|w| w.minutes)),
+        "reset_5h_at": reset(w5),
+        "used_7d_percent": opt_num(w7.and_then(|w| w.used)),
+        "reset_7d_seconds": opt_num(w7.and_then(|w| w.reset_after)),
+        "window_7d_minutes": opt_num(w7.and_then(|w| w.minutes)),
+        "reset_7d_at": reset(w7),
+    })
+}
+
+/// `normalizeCodexLimits(snapshot)` (codex-usage.mjs:346).
+pub fn normalize_codex_limits(snapshot: &Value) -> Value {
+    limits_of(&extract_codex_windows(snapshot))
+}
+
+/// `windowReadingExpired(resetAt, now)` (codex-usage.mjs:376).
+fn window_reading_expired(reset_at: Js<'_>, now: f64) -> bool {
+    match reset_at {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) if s.is_empty() => false,
+        Some(Value::Number(x)) => x.as_f64().is_some_and(|ms| ms <= now),
+        Some(other) => date_parse(&to_js_string(Some(other))).is_some_and(|ms| ms <= now),
+    }
+}
+
+/// `statusFromPercent(percent)` (codex-usage.mjs:397).
+fn status_from_percent(p: Option<f64>) -> Value {
+    match p {
+        None => Value::Null,
+        Some(x) if x >= 100.0 => json!("limited"),
+        Some(x) if x >= 90.0 => json!("warn"),
+        Some(x) if x >= 75.0 => json!("caution"),
+        Some(_) => json!("ok"),
+    }
+}
+
+/// `codexLimitsToQuota(limits, now)` (codex-usage.mjs:382).
+fn codex_limits_to_quota(limits: &Value, now: f64) -> Value {
+    let l = Some(limits);
+    let expired_5h = window_reading_expired(prop(l, "reset_5h_at"), now);
+    let expired_7d = window_reading_expired(prop(l, "reset_7d_at"), now);
+    let pct = |k: &str| prop(l, k).and_then(Value::as_f64);
+    let ratio = |p: Option<f64>| opt_num(p.map(|x| (x / 100.0).clamp(0.0, 1.0)));
+    let gate = |expired: bool, v: Value| if expired { Value::Null } else { v };
+    json!({
+        "utilization_5h": gate(expired_5h, ratio(pct("used_5h_percent"))),
+        "utilization_7d": gate(expired_7d, ratio(pct("used_7d_percent"))),
+        "reset_5h": gate(expired_5h, truthy_or_null(prop(l, "reset_5h_at"))),
+        "reset_7d": gate(expired_7d, truthy_or_null(prop(l, "reset_7d_at"))),
+        "status_5h": gate(expired_5h, status_from_percent(pct("used_5h_percent"))),
+        "status_7d": gate(expired_7d, status_from_percent(pct("used_7d_percent"))),
+    })
+}
+
+/// `isCodexSnapshot(value)` (codex-usage.mjs:405).
+fn is_codex_snapshot(v: Js<'_>) -> bool {
+    matches!(v, Some(Value::Object(m)) if m.contains_key("primary_used_percent"))
+}
+
+/// `buildCodexUsageView(extraOrSnapshot, now)` (codex-usage.mjs:410): accepts extra, a snapshot, or
+/// a previously built view.
+pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
+    let empty = json!({});
+    let input = match input {
+        Some(v @ (Value::Object(_) | Value::Array(_))) => v,
+        _ => &empty,
+    };
+    let snapshot = if is_codex_snapshot(Some(input)) {
+        input.clone()
+    } else if is_codex_snapshot(prop(Some(input), "snapshot")) {
+        prop(Some(input), "snapshot")
+            .cloned()
+            .unwrap_or(Value::Null)
+    } else {
+        extra_to_codex_snapshot(Some(input))
+    };
+    let extracted = extract_codex_windows(&snapshot);
+    let limits = limits_of(&extracted);
+    let quota = codex_limits_to_quota(&limits, now);
+    let non_standard = extracted.iter().any(|w| w.id != "5h" && w.id != "7d");
+    let windows = if non_standard {
+        Value::Array(extracted.iter().map(Win::to_json).collect())
+    } else {
+        let l = Some(&limits);
+        let g = |k: &str| prop(l, k).cloned().unwrap_or(Value::Null);
+        json!([
+            {
+                "id": "5h",
+                "label": "5h",
+                "used_percent": g("used_5h_percent"),
+                "reset_at": g("reset_5h_at"),
+                "reset_after_seconds": g("reset_5h_seconds"),
+                "window_minutes": g("window_5h_minutes"),
+            },
+            {
+                "id": "7d",
+                "label": "7d",
+                "used_percent": g("used_7d_percent"),
+                "reset_at": g("reset_7d_at"),
+                "reset_after_seconds": g("reset_7d_seconds"),
+                "window_minutes": g("window_7d_minutes"),
+            },
+        ])
+    };
+    json!({
+        "snapshot": snapshot,
+        "limits": limits,
+        "quota": quota,
+        "unit": "percent_used",
+        "windows": windows,
+    })
+}
+
+// ------------------------------------------------------------------ codex-runtime-store.mjs
+
+/// `toIso(ms)` (codex-runtime-store.mjs:65).
+fn to_iso(ms: Js<'_>) -> Value {
+    let x = to_number(ms);
+    if !x.is_finite() || x <= 0.0 {
+        return Value::Null;
+    }
+    iso_millis(x.min(8.64e15)).map_or(Value::Null, Value::String)
+}
+
+/// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
+/// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
+/// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
+/// Not a Codex slot, no record: the slot unchanged.
+pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> Value {
+    let Some(rt) = rt.filter(|r| truthy(Some(r))) else {
+        return vm.clone();
+    };
+    if !truthy(Some(vm)) || !is_codex_vm(vm) {
+        return vm.clone();
+    }
+    let r = Some(rt);
+    let v = Some(vm);
+    let rt_extra = prop(r, "extra");
+    let has_authoritative_usage =
+        !is_nullish(prop(r, "usage_updated_at")) || (truthy(rt_extra) && has_keys(rt_extra));
+    let mut merged_extra = if has_authoritative_usage {
+        js_spread(rt_extra.filter(|x| truthy(Some(x))))
+    } else {
+        js_spread(
+            crate::js::or(path(v, &["codex", "extra"]), prop(v, "codex_extra"))
+                .filter(|x| truthy(Some(x))),
+        )
+    };
+    if !is_nullish(prop(r, "limited_until_ms")) && !truthy(merged_extra.get("codex_limited_until"))
+    {
+        js_set(
+            &mut merged_extra,
+            "codex_limited_until",
+            to_iso(prop(r, "limited_until_ms")),
+        );
+    }
+    let merged_extra_has_keys = !merged_extra.is_empty();
+    let merged_extra = Value::Object(merged_extra);
+    let usage = if merged_extra_has_keys {
+        build_codex_usage_view(Some(&extra_to_codex_snapshot(Some(&merged_extra))), now)
+    } else {
+        let src = crate::js::or(path(v, &["codex", "usage"]), prop(v, "codex_usage"))
+            .filter(|x| truthy(Some(x)));
+        build_codex_usage_view(src, now)
+    };
+    let empty = json!({});
+    let quota = prop(Some(&usage), "quota")
+        .filter(|q| truthy(Some(q)))
+        .unwrap_or(&empty)
+        .clone();
+
+    let codex_src = prop(v, "codex");
+    let mut next_codex = if truthy(codex_src) && object_like(codex_src) {
+        js_spread(codex_src)
+    } else {
+        Map::new()
+    };
+    js_set(&mut next_codex, "extra", merged_extra);
+    js_set(&mut next_codex, "usage", usage.clone());
+    for (rt_key, codex_key) in [
+        ("email", "email"),
+        ("chatgpt_account_id", "chatgpt_account_id"),
+        ("plan_type", "plan_type"),
+        ("chatgpt_plan_type", "chatgpt_plan_type"),
+        (
+            "subscription_active_until",
+            "chatgpt_subscription_active_until",
+        ),
+    ] {
+        if let Some(x) = prop(r, rt_key).filter(|x| truthy(Some(x))) {
+            js_set(&mut next_codex, codex_key, x.clone());
+        }
+    }
+    let credits = prop(r, "credits").filter(|x| truthy(Some(x)));
+    if has_authoritative_usage {
+        match credits {
+            Some(c) => js_set(&mut next_codex, "credits", c.clone()),
+            None => js_delete(&mut next_codex, "credits"),
+        }
+    } else if let Some(c) = credits {
+        js_set(&mut next_codex, "credits", c.clone());
+    }
+    for k in ["reset_credits", "window_history"] {
+        if let Some(x) = prop(r, k).filter(|x| truthy(Some(x))) {
+            js_set(&mut next_codex, k, x.clone());
+        }
+    }
+
+    // `{ ...vm, codex: nextCodex }`: `codex` keeps its place (filled in at the end, once
+    // `nextCodex` is final — Node mutates the same object afterwards).
+    let mut next = js_spread(v);
+    js_set(&mut next, "codex", Value::Null);
+
+    if let Some(err) = prop(r, "refresh_error").filter(|x| truthy(Some(x))) {
+        js_set(&mut next, "refresh_error", err.clone());
+        js_set(&mut next_codex, "refresh_error", err.clone());
+        let at = truthy_or_null(crate::js::or(
+            prop(r, "refresh_error_at"),
+            next_codex.get("refresh_error_at"),
+        ));
+        js_set(&mut next_codex, "refresh_error_at", at);
+    } else {
+        js_delete(&mut next, "refresh_error");
+        js_delete(&mut next_codex, "refresh_error");
+        js_delete(&mut next_codex, "refresh_error_at");
+    }
+
+    let t_until = prop(r, "temp_unschedulable_until_ms").filter(|x| !x.is_null());
+    let t_reason = prop(r, "temp_unschedulable_reason").filter(|x| truthy(Some(x)));
+    let apply_temp = |m: &mut Map<String, Value>| {
+        if t_until.is_some() || t_reason.is_some() {
+            match t_until {
+                Some(u) => js_set(m, "temp_unschedulable_until", u.clone()),
+                None => js_delete(m, "temp_unschedulable_until"),
+            }
+            match t_reason {
+                Some(x) => js_set(m, "temp_unschedulable_reason", x.clone()),
+                None => js_delete(m, "temp_unschedulable_reason"),
+            }
+        } else {
+            js_delete(m, "temp_unschedulable_until");
+            js_delete(m, "temp_unschedulable_reason");
+        }
+    };
+    apply_temp(&mut next);
+    let claude = next.get("claude");
+    if truthy(claude) && object_like(claude) {
+        let mut next_claude = js_spread(claude);
+        apply_temp(&mut next_claude);
+        js_set(&mut next, "claude", Value::Object(next_claude));
+    }
+
+    // Summary-shaped fields when called on `listVms()` / `summarizeVm()` outputs.
+    let summary_shaped = matches!(vm, Value::Object(m) if m.contains_key("codex_usage") || m.contains_key("utilization_5h"));
+    if summary_shaped {
+        let q = Some(&quota);
+        js_set(&mut next, "codex_usage", usage.clone());
+        for (dst, src) in [
+            ("utilization_5h", "utilization_5h"),
+            ("utilization_7d", "utilization_7d"),
+            ("reset_5h", "reset_5h"),
+            ("reset_7d", "reset_7d"),
+            ("status_5h", "status_5h"),
+            ("status_7d", "status_7d"),
+        ] {
+            js_set(&mut next, dst, or_null(prop(q, src)));
+        }
+        for (dst, src) in [
+            ("codex_credits", "credits"),
+            ("reset_credits", "reset_credits"),
+            ("plan_type", "plan_type"),
+            ("chatgpt_plan_type", "chatgpt_plan_type"),
+            (
+                "chatgpt_subscription_active_until",
+                "chatgpt_subscription_active_until",
+            ),
+        ] {
+            let val = truthy_or_null(next_codex.get(src));
+            js_set(&mut next, dst, val);
+        }
+        if let Some(e) = prop(r, "email").filter(|x| truthy(Some(x))) {
+            if !truthy(next.get("email")) {
+                js_set(&mut next, "email", e.clone());
+            }
+        }
+        if let Some(a) = prop(r, "chatgpt_account_id").filter(|x| truthy(Some(x))) {
+            if !truthy(next.get("org_uuid")) {
+                js_set(&mut next, "org_uuid", a.clone());
+            }
+        }
+        if let Some(at) =
+            path(Some(&usage), &["snapshot", "updated_at"]).filter(|x| truthy(Some(x)))
+        {
+            js_set(&mut next, "refreshed_at", at.clone());
+        }
+    }
+
+    js_set(&mut next, "codex", Value::Object(next_codex));
+    Value::Object(next)
+}
+
+// ---------------------------------------------------------------------- codex-slot-pool.mjs
+
+/// `windowMinutesOf(win)` (codex-slot-pool.mjs:37).
+fn window_minutes_of(win: Js<'_>) -> Value {
+    if let Some(m) = prop(win, "window_minutes").filter(|m| !m.is_null()) {
+        return m.clone();
+    }
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(\d+)([mhd])$").unwrap_or_else(|e| panic!("window id regex: {e}"))
+    });
+    let id_raw = prop(win, "id");
+    let id = if truthy(id_raw) {
+        js_trim(&to_js_string(id_raw)).to_owned()
+    } else {
+        String::new()
+    };
+    let Some(c) = RE.captures(&id) else {
+        return Value::Null;
+    };
+    let amount = to_number(Some(&Value::String(
+        c.get(1).map_or("", |m| m.as_str()).to_owned(),
+    )));
+    if !amount.is_finite() || amount <= 0.0 {
+        return Value::Null;
+    }
+    match c.get(2).map_or("", |m| m.as_str()).to_lowercase().as_str() {
+        "m" => n(amount),
+        "h" => n(amount * 60.0),
+        _ => n(amount * 1440.0),
+    }
+}
+
+/// `extraFromSummary(vm)` (codex-slot-pool.mjs:49).
+fn extra_from_summary(vm: &Value) -> Value {
+    let v = Some(vm);
+    let ce = path(v, &["codex", "extra"]);
+    if truthy(ce) && object_like(ce) {
+        return ce.cloned().unwrap_or(Value::Null);
+    }
+    let cx = prop(v, "codex_extra");
+    if truthy(cx) && object_like(cx) {
+        return cx.cloned().unwrap_or(Value::Null);
+    }
+    let limited = truthy_or_null(prop(v, "codex_limited_until"));
+    let usage = prop(v, "codex_usage");
+    let snap = prop(usage, "snapshot");
+    if let Some(Value::Object(sm)) = snap {
+        if sm.contains_key("primary_used_percent") {
+            let mut out = Map::new();
+            for (dst, src) in [
+                ("codex_primary_used_percent", "primary_used_percent"),
+                (
+                    "codex_primary_reset_after_seconds",
+                    "primary_reset_after_seconds",
+                ),
+                ("codex_primary_window_minutes", "primary_window_minutes"),
+                ("codex_primary_reset_at", "primary_reset_at"),
+                ("codex_secondary_used_percent", "secondary_used_percent"),
+                (
+                    "codex_secondary_reset_after_seconds",
+                    "secondary_reset_after_seconds",
+                ),
+                ("codex_secondary_window_minutes", "secondary_window_minutes"),
+                ("codex_secondary_reset_at", "secondary_reset_at"),
+            ] {
+                // `snap.x` of an absent key is `undefined`: `ownDefined` reads it as absent.
+                if let Some(x) = sm.get(src) {
+                    out.insert(dst.into(), x.clone());
+                }
+            }
+            out.insert("codex_limited_until".into(), limited);
+            return Value::Object(out);
+        }
+    }
+    let empty: Vec<Value> = Vec::new();
+    let windows = match prop(usage, "windows") {
+        Some(Value::Array(w)) => w,
+        _ => &empty,
+    };
+    let is_custom = |w: &Value| {
+        let id = prop(Some(w), "id");
+        truthy(id)
+            && id.and_then(Value::as_str) != Some("5h")
+            && id.and_then(Value::as_str) != Some("7d")
+    };
+    if windows.iter().any(is_custom) {
+        let first = windows.first().filter(|w| truthy(Some(w)));
+        let second = windows.get(1).filter(|w| truthy(Some(w)));
+        return json!({
+            "codex_primary_used_percent": or_null(prop(first, "used_percent")),
+            "codex_primary_reset_at": or_null(prop(first, "reset_at")),
+            "codex_primary_reset_after_seconds": or_null(prop(first, "reset_after_seconds")),
+            "codex_primary_window_minutes": window_minutes_of(first),
+            "codex_secondary_used_percent": or_null(prop(second, "used_percent")),
+            "codex_secondary_reset_at": or_null(prop(second, "reset_at")),
+            "codex_secondary_reset_after_seconds": or_null(prop(second, "reset_after_seconds")),
+            "codex_secondary_window_minutes": window_minutes_of(second),
+            "codex_limited_until": limited,
+        });
+    }
+    let find = |id: &str| {
+        windows
+            .iter()
+            .find(|w| prop(Some(w), "id").and_then(Value::as_str) == Some(id))
+    };
+    let w5 = find("5h");
+    let w7 = find("7d");
+    let limits = prop(usage, "limits").filter(|l| truthy(Some(l)));
+    json!({
+        "codex_5h_used_percent": or_null(coalesce(&[prop(w5, "used_percent"), prop(limits, "used_5h_percent")])),
+        "codex_7d_used_percent": or_null(coalesce(&[prop(w7, "used_percent"), prop(limits, "used_7d_percent")])),
+        "codex_5h_reset_at": or_null(coalesce(&[prop(w5, "reset_at"), prop(limits, "reset_5h_at"), prop(v, "reset_5h")])),
+        "codex_7d_reset_at": or_null(coalesce(&[prop(w7, "reset_at"), prop(limits, "reset_7d_at"), prop(v, "reset_7d")])),
+        "codex_5h_window_minutes": or_null(coalesce(&[prop(w5, "window_minutes"), prop(limits, "window_5h_minutes")])),
+        "codex_7d_window_minutes": or_null(coalesce(&[prop(w7, "window_minutes"), prop(limits, "window_7d_minutes")])),
+        "codex_limited_until": limited,
+    })
+}
+
+/// `quotaReset7dAt(vm)` (codex-slot-pool.mjs:102).
+fn quota_reset_7d_at(vm: &Value) -> Option<f64> {
+    let limits = normalize_codex_limits(&extra_to_codex_snapshot(Some(&extra_from_summary(vm))));
+    let src = crate::js::or(
+        prop(Some(&limits), "reset_7d_at"),
+        prop(Some(vm), "reset_7d"),
+    );
+    if !truthy(src) {
+        return None;
+    }
+    date_parse(&to_js_string(src)).filter(|ms| ms.is_finite())
+}
+
+/// `codexScheduleLevel(vm, now, undefined, { resetPriority, fallbackResetAt })`
+/// (codex-slot-pool.mjs:143) → `(level, auto)`. `vm` = the merged slot; `fallback_reset_at` = the
+/// engine's live `quota_reset_7d_at_ms` (`liveResetByKey.get(node_key) ?? null`).
+pub fn codex_schedule_level(
+    vm: &Value,
+    now: f64,
+    reset_priority: bool,
+    fallback_reset_at: Option<f64>,
+) -> (f64, bool) {
+    let local = quota_reset_7d_at(vm);
+    let reset = match local {
+        Some(l) if l > now => n(l),
+        _ => match fallback_reset_at {
+            Some(f) => n(f),
+            None => opt_num(local),
+        },
+    };
+    // `manualLevel: vm?.schedule_level_manual ?? undefined`
+    let manual = prop(Some(vm), "schedule_level_manual").filter(|m| !m.is_null());
+    resolve_credential_schedule_level(vm, manual, None, Some(&reset), now, reset_priority)
+}
+
+// ------------------------------------------------------------------ scheduler-runtime.mjs
+
+/// `normalizeQuotaRatioToPct(val)` (scheduler-runtime.mjs:707).
+fn ratio_to_pct(v: Js<'_>) -> Option<f64> {
+    if is_nullish(v) || v.and_then(Value::as_str) == Some("") {
+        return None;
+    }
+    let x = to_number(v);
+    if !x.is_finite() || x < 0.0 {
+        return None;
+    }
+    let pct = if x <= 1.5 { x * 100.0 } else { x };
+    Some((math_round(pct * 10.0) / 10.0).clamp(0.0, 100.0))
+}
+
+/// `normalizeQuotaPercentField(val)` (scheduler-runtime.mjs:716).
+fn percent_field(v: Js<'_>) -> Option<f64> {
+    if is_nullish(v) || v.and_then(Value::as_str) == Some("") {
+        return None;
+    }
+    let x = to_number(v);
+    if !x.is_finite() || x < 0.0 {
+        return None;
+    }
+    Some((math_round(x * 10.0) / 10.0).clamp(0.0, 100.0))
+}
+
+/// `parseResetMs(a ?? b ?? …)` → `Math.floor` when finite and `> 0`.
+fn reset_ms(chain: &[Js<'_>]) -> Option<f64> {
+    let raw = parse_reset_ms(coalesce(chain));
+    (raw.is_finite() && raw > 0.0).then(|| raw.floor())
+}
+
+/// The Codex branch of `extractQuotaDetailsForVm(vm, acct, now)` (scheduler-runtime.mjs:748-780).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CodexQuota {
+    pub u5: Option<f64>,
+    pub u7: Option<f64>,
+    pub reset_5h_ms: Option<f64>,
+    pub reset_7d_ms: Option<f64>,
+}
+
+/// The Codex branch of `extractQuotaDetailsForVm` (`uFable7d` is always `null` for Codex).
+pub fn codex_quota_details(vm: &Value, acct: Option<&Value>) -> CodexQuota {
+    let v = Some(vm);
+    let unified = crate::js::or(
+        prop(acct, "unified").filter(|u| truthy(Some(u))),
+        prop(v, "unified").filter(|u| truthy(Some(u))),
+    );
+    let mut u5 = ratio_to_pct(path(unified, &["5h", "utilization"]));
+    let mut u7 = ratio_to_pct(path(unified, &["7d", "utilization"]));
+    if u5.is_none() {
+        u5 = ratio_to_pct(prop(v, "utilization_5h"));
+    }
+    if u7.is_none() {
+        u7 = ratio_to_pct(prop(v, "utilization_7d"));
+    }
+    let snap = [
+        path(v, &["codex_usage", "snapshot"]),
+        path(v, &["codex", "extra"]),
+        prop(v, "codex_extra"),
+    ]
+    .into_iter()
+    .find(|x| truthy(*x))
+    .flatten();
+    if (u5.is_none() || u7.is_none()) && object_like(snap) {
+        if u5.is_none() {
+            u5 = percent_field(coalesce(&[
+                prop(snap, "codex_5h_used_percent"),
+                prop(snap, "primary_used_percent"),
+            ]));
+        }
+        if u7.is_none() {
+            u7 = percent_field(coalesce(&[
+                prop(snap, "codex_7d_used_percent"),
+                prop(snap, "secondary_used_percent"),
+            ]));
+        }
+    }
+    let reset_5h_ms = reset_ms(&[
+        path(unified, &["5h", "resets_at"]),
+        path(unified, &["5h", "reset"]),
+        prop(v, "reset_5h"),
+        prop(snap, "codex_5h_reset_at"),
+        prop(snap, "primary_reset_at"),
+    ]);
+    let reset_7d_ms = reset_ms(&[
+        path(unified, &["7d", "resets_at"]),
+        path(unified, &["7d", "reset"]),
+        prop(v, "reset_7d"),
+        prop(snap, "codex_7d_reset_at"),
+        prop(snap, "secondary_reset_at"),
+    ]);
+    CodexQuota {
+        u5,
+        u7,
+        reset_5h_ms,
+        reset_7d_ms,
+    }
+}
+
+/// `vm?.codex?.plan_type || vm?.plan_type || vm?.chatgpt_plan_type || vm?.account_tier || null`.
+pub fn codex_plan_tier(vm: &Value) -> Value {
+    let v = Some(vm);
+    [
+        path(v, &["codex", "plan_type"]),
+        prop(v, "plan_type"),
+        prop(v, "chatgpt_plan_type"),
+        prop(v, "account_tier"),
+    ]
+    .into_iter()
+    .find(|x| truthy(*x))
+    .flatten()
+    .cloned()
+    .unwrap_or(Value::Null)
+}
+
+/// `vmOwnerId(vm) || PLATFORM_OWNER_SENTINEL` (admin/resource-owner.mjs:90).
+fn owner_of(vm: &Value) -> String {
+    let raw = prop(Some(vm), "owner_user_id");
+    let s = if truthy(raw) {
+        js_trim(&to_js_string(raw)).to_owned()
+    } else {
+        String::new()
+    };
+    if s.is_empty() {
+        crate::PLATFORM_OWNER_SENTINEL.to_owned()
+    } else {
+        s
+    }
+}
+
+/// The loop body of `buildConfigSnapshot` for one Codex slot (scheduler-runtime.mjs:3243-3394,
+/// `codex === true` branches): `vm = runtime ? mergeCodexRuntimeIntoVm(rawVm, runtime) : rawVm`,
+/// then a `codex_vm` node (provider / protocol `openai`, `codexScheduleLevel`, plan tier from the
+/// Codex identity, no health capabilities / v4 capacity / quota override / account session key)
+/// and its member. `None` when `raw_vm` has no `id` or is not a Codex slot (`isCodexVm`).
+///
+/// - `i`: index in the full `listVms` list (Claude and Codex interleaved) = `member_order`.
+/// - `acct`: `findAccountForVm(vm, acctLookup)` ([`crate::claude::find_account_for_vm`]; the merge
+///   does not touch the keys it reads, so the raw slot gives the same answer).
+/// - `live_reset_7d_ms`: `liveResetByKey.get("codex_vm:<id>")` (engine live
+///   `quota_reset_7d_at_ms` when `> 0`), used only when the slot's own 7d reset is not in the future.
+/// - `runtime`: Node's `#resolveCodexRuntime(vm.id, schedSnap)` (scheduler-runtime.mjs:2635): the
+///   decoded `codex_slot_runtime` row (`decodeCodexRuntimeRow`, db/repos/codex-runtime-repo.mjs:184;
+///   `listAllCodexRuntimeAsync` :258 = `SELECT … FROM codex_slot_runtime ORDER BY vm_id`, every
+///   row decoded, keyed by `vm_id`; the L1 store and the scheduling snapshot copy are the same
+///   decoded rows, the one with the larger `updated_at` string wins), `None` when there is no row.
+///   A JSON object, these keys in this order (`str?` = string or `null`; strings are
+///   `String(col).trim()` with `''` → `null`):
+///
+///   | key | type | PG column |
+///   |---|---|---|
+///   | `vm_id` | str | `vm_id` text (PK) |
+///   | `chatgpt_account_id` | str? | `chatgpt_account_id` text |
+///   | `email` | str? | `email` text |
+///   | `plan_type` | str? | `plan_type` text |
+///   | `chatgpt_plan_type` | str? | `chatgpt_plan_type` text |
+///   | `subscription_active_until` | str? | `subscription_active_until` text |
+///   | `extra` | object (never null; `{}` on null / invalid / non-object JSON) | `extra_json` text (JSON) |
+///   | `credits` | object? | `credits_json` text (JSON; arrays / invalid → `null`) |
+///   | `reset_credits` | object? | `reset_credits_json` text (JSON; same rule) |
+///   | `window_history` | object? | `window_history_json` text (JSON; same rule, arrays → `null`) |
+///   | `used_5h_pct` | number? (0..=100, 1 decimal) | `used_5h_pct` double precision |
+///   | `used_7d_pct` | number? (0..=100, 1 decimal) | `used_7d_pct` double precision |
+///   | `reset_5h_at` | str? | `reset_5h_at` text |
+///   | `reset_7d_at` | str? | `reset_7d_at` text |
+///   | `limited_until_ms` | integer? (`> 0`, floored; else `null`) | `limited_until_ms` bigint |
+///   | `temp_unschedulable_until_ms` | integer? (same rule) | `temp_unschedulable_until_ms` bigint |
+///   | `temp_unschedulable_reason` | str? | `temp_unschedulable_reason` text |
+///   | `refresh_error` | str? | `refresh_error` text |
+///   | `refresh_error_at` | str? | `refresh_error_at` text |
+///   | `usage_updated_at` | str? | `usage_updated_at` text |
+///   | `updated_at` | str (`null` column → now as ISO) | `updated_at` text |
+///
+///   The JSON columns are parsed with `JSON.parse` and sanitised (`sanitizeJsonValue`): keys
+///   `access_token` / `refresh_token` / `id_token` / `accessToken` / `refreshToken` / `idToken` /
+///   `__proto__` / `constructor` / `prototype` dropped at every depth, anything deeper than 12
+///   levels → `null`. A non-string column value that is already an object is sanitised the same
+///   way. The merge reads every key except `vm_id`, `used_*_pct`, `reset_*_at` and `updated_at`.
+pub fn build_codex_node(
+    raw_vm: &Value,
+    runtime: Option<&Value>,
+    i: usize,
+    acct: Option<&Value>,
+    live_reset_7d_ms: Option<f64>,
+    ctx: &SlotCtx<'_>,
+) -> Option<CodexOut> {
+    if !truthy(prop(Some(raw_vm), "id")) || !is_codex_vm(raw_vm) {
+        return None;
+    }
+    let vm = &merge_codex_runtime_into_vm(raw_vm, runtime, ctx.now);
+    let v = Some(vm);
+    let node_id = to_js_string(prop(v, "id"));
+    let node_key = format_node_key("codex_vm", &node_id);
+    let (level, auto) = codex_schedule_level(vm, ctx.now, ctx.reset_priority, live_reset_7d_ms);
+    let auto_tier_part = auto.then(|| format!("{node_key}:{}", to_js_string(Some(&n(level)))));
+    let owner = owner_of(vm);
+
+    let policy = prop(v, "policy");
+    let policy_conc_pinned = is_concurrency_pinned(policy)
+        || (prop(policy, "concurrencyOverride") != Some(&Value::Bool(false))
+            && positive_int_or_null(prop(policy, "max_concurrency")).is_some());
+    let explicit_max_conc = (if policy_conc_pinned {
+        positive_int_or_null(coalesce(&[
+            prop(policy, "max_concurrency"),
+            prop(policy, "maxConcurrency"),
+        ]))
+    } else {
+        None
+    })
+    .or_else(|| positive_int_or_null(prop(v, "max_concurrency")))
+    .or_else(|| positive_int_or_null(prop(acct, "max_concurrency")));
+    // Codex: `(vm?.policy?.sessionsOverride ?? vm?.max_sessions_override) !== false`.
+    let policy_sess_pinned = coalesce(&[
+        prop(policy, "sessionsOverride"),
+        prop(v, "max_sessions_override"),
+    ]) != Some(&Value::Bool(false));
+    let explicit_max_sessions = if policy_sess_pinned {
+        positive_int_or_null(coalesce(&[
+            prop(policy, "session_slots"),
+            prop(policy, "sessionSlots"),
+            prop(policy, "max_sessions"),
+            prop(policy, "maxSessions"),
+            prop(v, "session_slots"),
+            prop(v, "max_sessions"),
+        ]))
+    } else {
+        None
+    };
+    // No health capabilities and no v4 slot capacity for Codex: `fallbackVmConc = defaultVmConc`.
+    let max_conc = clamp_int(
+        explicit_max_conc.map(n).as_ref(),
+        1.0,
+        256.0,
+        ctx.default_vm_conc,
+    );
+    let fallback_max_sessions = positive_int_or_null(prop(v, "max_sessions")).unwrap_or(max_conc);
+    let max_sessions = clamp_int(
+        explicit_max_sessions.map(n).as_ref(),
+        1.0,
+        256.0,
+        fallback_max_sessions,
+    );
+    let max_primary = optional_positive_int(coalesce(&[
+        prop(policy, "max_primary_sessions"),
+        prop(policy, "maxPrimarySessions"),
+        prop(v, "max_primary_sessions"),
+    ]))
+    .or(ctx.default_primary_sessions);
+    let raw_sub = coalesce(&[
+        prop(policy, "max_subagents_per_session"),
+        prop(policy, "maxSubagentsPerSession"),
+        prop(v, "max_subagents_per_session"),
+    ]);
+    let max_subagents = if !is_nullish(raw_sub) && is_integer_number(raw_sub) {
+        Some(to_number(raw_sub).max(0.0))
+    } else {
+        ctx.default_subagents
+    };
+    let rpm_src = coalesce(&[
+        prop(policy, "max_rpm"),
+        prop(policy, "maxRpm"),
+        prop(v, "max_rpm"),
+        prop(acct, "max_rpm"),
+    ]);
+    let max_rpm = if is_nullish(rpm_src) {
+        ctx.default_vm_rpm
+    } else {
+        optional_positive_int(rpm_src)
+    };
+    let sub_weight = clamp_int(
+        coalesce(&[prop(policy, "weight"), prop(v, "weight")]),
+        1.0,
+        1000.0,
+        10.0,
+    );
+    let status_lower = if truthy(prop(v, "status")) {
+        to_js_string(prop(v, "status")).to_lowercase()
+    } else {
+        String::new()
+    };
+    let enabled = status_lower != "deleted" && status_lower != "disabled";
+    let allowlist = normalize_model_allowlist(vm);
+    let active_hours = build_active_hours_window(vm, ctx.now);
+
+    let auto_reset = auto && ctx.reset_priority;
+    let mut node = Map::new();
+    node.insert("node_key".into(), json!(node_key));
+    node.insert("node_type".into(), json!("codex_vm"));
+    node.insert("node_id".into(), json!(node_id));
+    node.insert("provider".into(), json!("openai"));
+    node.insert("protocol".into(), json!("openai"));
+    node.insert("owner_id".into(), json!(owner));
+    node.insert("plan_tier".into(), codex_plan_tier(vm));
+    node.insert(
+        "weight_tier_mode".into(),
+        json!(if auto_reset { "auto7d_reset" } else { "manual" }),
+    );
+    node.insert(
+        "weight_tier".into(),
+        n(clamp_int(Some(&n(level)), 1.0, 10.0, 5.0)),
+    );
+    node.insert(
+        "auto_weight_tier".into(),
+        if auto_reset {
+            n(clamp_int(Some(&n(level)), 1.0, 7.0, 1.0))
+        } else {
+            Value::Null
+        },
+    );
+    node.insert("sub_weight".into(), n(sub_weight));
+    node.insert("supported_models".into(), json!([]));
+    if !allowlist.is_empty() {
+        node.insert("model_allowlist".into(), json!(allowlist));
+    }
+    if let Some(w) = active_hours {
+        node.insert("active_hours_window".into(), w);
+    }
+    node.insert(
+        "capacity".into(),
+        json!({
+            "max_concurrency": n(max_conc),
+            "max_sessions": n(max_sessions),
+            "max_primary_sessions": opt_num(max_primary),
+            "max_subagents_per_session": opt_num(max_subagents),
+            "max_rpm": opt_num(max_rpm),
+        }),
+    );
+    node.insert("enabled".into(), json!(enabled));
+    let (_, park_until, park_reason) = temp_unschedulable_state(vm, ctx.now);
+    if let Some(until) = park_until {
+        if !park_reason
+            .as_deref()
+            .is_some_and(is_soft_quota_temp_park_reason)
+        {
+            node.insert("temp_unschedulable_until_ms".into(), n(until));
+            if let Some(r) = park_reason.filter(|r| !r.is_empty()) {
+                node.insert("temp_unschedulable_reason".into(), json!(r));
+            }
+        }
+    }
+    let member = json!({
+        "node_key": node_key,
+        "node_type": "codex_vm",
+        "node_id": node_id,
+        "enabled": enabled,
+        "member_role": "active",
+        "weight_tier_override": null,
+        "sub_weight_override": null,
+        "member_order": i,
+    });
+    Some(CodexOut {
+        node: Value::Object(node),
+        member,
+        auto_tier_part,
+    })
+}
+
+/// `isLeftoverQuotaScheduleOff(vm)` (pool/availability.mjs:560).
+fn is_leftover_quota_schedule_off(vm: &Value) -> bool {
+    let v = Some(vm);
+    if prop(v, "schedule_manual") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    if prop(v, "schedulable") != Some(&Value::Bool(false)) {
+        return false;
+    }
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^quota_\d+[mhd]").unwrap_or_else(|e| panic!("quota window regex: {e}"))
+    });
+    let reason = prop(v, "schedule_disabled_reason");
+    RE.is_match(&if truthy(reason) {
+        to_js_string(reason)
+    } else {
+        String::new()
+    })
+}
+
+/// The Codex branch of `buildTelemetryBatch` (scheduler-runtime.mjs:3847-3982): the
+/// `NodeTelemetryUpdate` of one Codex slot, Node's key order. `None` when `raw_vm` has no `id` or
+/// is not a Codex slot.
+///
+/// - `runtime` / `acct`: as for [`build_codex_node`] (the slot is merged with `runtime` first).
+/// - `proxy_ready`: `vmProxyReady(vm, proxyPool, proxyBlockedReason(vm.proxy))`, computed by the
+///   caller (the merge does not touch `proxy` / `proxy_id`).
+/// - `host_memory_critical`: `(hostMemoryPressure.levelForVm(vm) ?? hostMemoryLevelForVm(vm)) ===
+///   'critical'`.
+/// - `external_in_flight`: `Number(externalVms[vm.id] ?? externalVms[node_key] ?? 0)`.
+/// - `omit_dynamic_quota`: `resolveRustDataplaneOwnedPlatforms().codex`.
+/// - `ctx`: `runtime_capabilities` (`buildVmRuntimeCapabilities`: no health capabilities for Codex,
+///   the custom-OS flags and the record's explicit map); `ctx.now` is not read, `now` is.
+#[allow(clippy::too_many_arguments)]
+pub fn codex_telemetry_update(
+    raw_vm: &Value,
+    runtime: Option<&Value>,
+    acct: Option<&Value>,
+    now: f64,
+    proxy_ready: bool,
+    host_memory_critical: bool,
+    external_in_flight: f64,
+    omit_dynamic_quota: bool,
+    ctx: &SlotCtx<'_>,
+) -> Option<Value> {
+    if !truthy(prop(Some(raw_vm), "id")) || !is_codex_vm(raw_vm) {
+        return None;
+    }
+    let vm = &merge_codex_runtime_into_vm(raw_vm, runtime, now);
+    let v = Some(vm);
+    let node_key = format_node_key("codex_vm", &to_js_string(prop(v, "id")));
+    let status = if truthy(prop(v, "status")) {
+        to_js_string(prop(v, "status")).to_lowercase()
+    } else {
+        String::new()
+    };
+    let sched_off =
+        prop(v, "schedulable") == Some(&Value::Bool(false)) && !is_leftover_quota_schedule_off(vm);
+    let mut schedulable = true;
+    let mut reason: Option<String> = None;
+    if truthy(prop(v, "unschedulable")) {
+        schedulable = false;
+        let u = prop(v, "unschedulable");
+        reason = Some(match u {
+            Some(Value::Object(_)) => {
+                let r = crate::js::or(prop(u, "reason"), prop(u, "code"));
+                if truthy(r) {
+                    to_js_string(r)
+                } else {
+                    "unschedulable".into()
+                }
+            }
+            other => to_js_string(other),
+        });
+    } else if sched_off {
+        schedulable = false;
+        reason = Some("schedulable_false".into());
+    } else if matches!(status.as_str(), "dead" | "error" | "disabled") {
+        // `stopped` is leftover Claude docker lifecycle: not a Codex hard-down.
+        schedulable = false;
+        reason = Some(format!("vm_status_{status}"));
+    }
+    let (park_active, park_until, park_reason) = temp_unschedulable_state(vm, now);
+    let hard_park = park_active
+        && !park_reason
+            .as_deref()
+            .is_some_and(is_soft_quota_temp_park_reason);
+    if schedulable && hard_park {
+        schedulable = false;
+        reason = Some(
+            park_reason
+                .clone()
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "temp_unschedulable".into()),
+        );
+    }
+    let active_hours_ok = {
+        let ah = vm2_sched_helpers::panel::slots::summary::active_hours_of(vm);
+        !ah.is_object()
+            || vm2_sched_helpers::panel::slots::summary::evaluate_active_hours(
+                &ah,
+                now,
+                prop(v, "timezone"),
+            )
+            .0
+    };
+    let ext = external_in_flight;
+    let mut m = Map::new();
+    m.insert("node_key".into(), json!(node_key));
+    m.insert("schedulable".into(), json!(schedulable));
+    m.insert("unschedulable_reason".into(), json!(reason));
+    m.insert("active_hours_ok".into(), json!(active_hours_ok));
+    m.insert(
+        "active_hours_window".into(),
+        build_active_hours_window(vm, now).unwrap_or(Value::Null),
+    );
+    m.insert("host_memory_pressure".into(), json!(host_memory_critical));
+    m.insert("proxy_ready".into(), json!(proxy_ready));
+    // CRAG license only gates Claude CRAG-dataplane slots.
+    m.insert("crag_license_ok".into(), json!(true));
+    m.insert(
+        "external_in_flight".into(),
+        n(if ext.is_finite() && ext > 0.0 {
+            ext.floor()
+        } else {
+            0.0
+        }),
+    );
+    m.insert("plan_tier".into(), codex_plan_tier(vm));
+    m.insert(
+        "model_allowlist".into(),
+        json!(normalize_model_allowlist(vm)),
+    );
+    if !omit_dynamic_quota {
+        let q = codex_quota_details(vm, acct);
+        // `newSessionsBlocked = !codex && dailyGateFailClosed`.
+        m.insert("new_sessions_blocked".into(), json!(false));
+        m.insert("quota_reset_5h_at_ms".into(), opt_num(q.reset_5h_ms));
+        m.insert("quota_reset_7d_at_ms".into(), opt_num(q.reset_7d_ms));
+        if let Some(u5) = q.u5 {
+            m.insert("quota_util_5h_pct".into(), n(u5));
+        }
+        if let Some(u7) = q.u7 {
+            m.insert("quota_util_7d_pct".into(), n(u7));
+        }
+    }
+    // tempUnschedulableTelemetryFields (:930): soft quota parks and cleared parks send 0 / null.
+    if hard_park {
+        m.insert("temp_unschedulable_until_ms".into(), opt_num(park_until));
+        m.insert("temp_unschedulable_reason".into(), json!(park_reason));
+    } else {
+        m.insert("temp_unschedulable_until_ms".into(), json!(0));
+        m.insert("temp_unschedulable_reason".into(), Value::Null);
+    }
+    if let Some(c) = build_vm_runtime_capabilities(vm, ctx, ctx.env) {
+        m.insert("runtime_capabilities".into(), c);
+    }
+    Some(Value::Object(m))
+}

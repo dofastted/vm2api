@@ -11,6 +11,7 @@ pub mod observability;
 pub mod risk_store;
 pub mod runtime_view;
 pub mod scheduler_persistence;
+pub mod topology_inputs;
 pub mod traits;
 
 pub use auth::*;

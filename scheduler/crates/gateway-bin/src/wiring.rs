@@ -1,5 +1,5 @@
 use crate::cache_bridge::StoreCacheInvalidationSink;
-use crate::config::{DataplaneMode, GatewayConfig};
+use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig, TopologyOwner};
 use crate::handover::{
     GatewayRole, HandoverCoordinator, drain_and_persist_scheduler_state,
     hydrate_scheduler_state_from_store,
@@ -15,7 +15,7 @@ use gateway_risk::{
 };
 use gateway_store::{
     DbBackend, FleetSnapshotStore, GatewayCache, GatewayStore, SchedulerPersistenceStore,
-    SidebandObservabilitySink, StoreError, spawn_pg_notify_listener,
+    SidebandObservabilitySink, StoreError, is_vm_record_file, spawn_pg_notify_listener,
     spawn_redis_invalidation_subscriber, spawn_redis_reconnect_supervisor,
 };
 use gateway_upstream::{
@@ -23,15 +23,29 @@ use gateway_upstream::{
     CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner, GoogleAiPlanClient,
     GoogleAiPlanStore, PriceCatalog,
 };
+use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_daemon::router::CacheInvalidationSink;
-use scheduler_proto::{NodeTelemetryUpdate, Role, TelemetryBatchRequest, TelemetrySource};
+use scheduler_proto::{
+    ConfigSyncRequest, NodeTelemetryUpdate, Role, TelemetryBatchRequest, TelemetrySource,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
+use vm2_sched_helpers::slot::env::SlotEnv;
+use vm2_sched_helpers::slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_sched_helpers::slot::kernel_config::{ManifestFs, ManifestStat};
+use vm2_schedcfg::gate::{
+    DataPath, GateLive, PoolCfg, SnapEntry, read_worker_files, resolve_gate_entry,
+};
+use vm2_schedcfg::telemetry::{BatchLive, LiveCtx, ProxyView, SlotGate, SlotLive};
+use vm2_schedcfg::{BuildOutput, ManifestFsHandle, TopologyInput, drift};
 
 /// Lightweight O(1) operational observability payload served at `GET /internal/v1/gateway/stats`.
 #[derive(Clone, Debug, Serialize)]
@@ -642,9 +656,906 @@ fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
             || p.starts_with("proxies")
             || p.starts_with("entity:accounts")
             || p.starts_with("entity:vms")
+            || p.starts_with("entity:gemini")
+            || p.starts_with("gemini")
+            || p.starts_with("entity:codex")
+            || p.starts_with("codex")
+            || p.starts_with("entity:cluster_nodes")
             || p.contains("price")
             || p.contains("direct_link")
     })
+}
+
+// ---------------------------------------------------------------------------
+// Authoritative Rust scheduler topology owner (`KIN_SCHEDULER_TOPOLOGY_OWNER=rust`)
+// ---------------------------------------------------------------------------
+
+const RUST_TOPOLOGY_TICK_INTERVAL: Duration = Duration::from_secs(2);
+const TELEMETRY_FULL_HEARTBEAT_MS: u64 = 45_000;
+const AUTO_TIER_CHECK_INTERVAL_MS: u64 = 30_000;
+const CONFIG_SYNC_RETRY_MIN_MS: u64 = 10_000;
+const CONFIG_SYNC_RETRY_MAX_MS: u64 = 60_000;
+const HANDOVER_LOAD_MAX_AGE_MS: u64 = 15_000;
+#[cfg(unix)]
+const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
+#[cfg(unix)]
+const GEMINI_HOST_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const GEMINI_HOST_LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// `std::fs` implementation of `vm2_schedcfg::ManifestFs` for CRAG manifest capability lookup.
+#[derive(Clone, Copy, Debug, Default)]
+struct StdManifestFs;
+
+impl ManifestFs for StdManifestFs {
+    fn lstat(&self, path: &str) -> Option<ManifestStat> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let ft = meta.file_type();
+        Some(ManifestStat {
+            is_file: ft.is_file(),
+            is_symlink: ft.is_symlink(),
+            len: meta.len(),
+        })
+    }
+
+    fn read_to_string(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+}
+
+/// `#lastPushedTelemetryByKey` + `#lastFullTelemetryPushAt` (scheduler-runtime.mjs:4709-4766):
+/// 2s diff dedup + 45s full heartbeat + full push on config sync or node removal.
+#[derive(Default)]
+struct PushedTelemetryState {
+    by_key: HashMap<String, String>,
+    last_full_at: u64,
+}
+
+impl PushedTelemetryState {
+    fn reset(&mut self) {
+        self.by_key.clear();
+        self.last_full_at = 0;
+    }
+
+    fn select(&mut self, batch: Vec<Value>, now_ms: u64, diff: bool) -> Vec<Value> {
+        if batch.is_empty() {
+            self.by_key.clear();
+            return batch;
+        }
+        let serialized: Vec<(String, String)> = batch
+            .iter()
+            .map(|u| {
+                (
+                    u.get("node_key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    u.to_string(),
+                )
+            })
+            .collect();
+        let full_due = !diff
+            || self.last_full_at == 0
+            || now_ms.saturating_sub(self.last_full_at) >= TELEMETRY_FULL_HEARTBEAT_MS;
+        let has_removed = !full_due
+            && !self.by_key.is_empty()
+            && self
+                .by_key
+                .keys()
+                .any(|k| !serialized.iter().any(|(s, _)| s == k));
+        if full_due || has_removed {
+            self.by_key = serialized.into_iter().collect();
+            self.last_full_at = now_ms;
+            return batch;
+        }
+        let mut changed = Vec::new();
+        for ((key, json_str), upd) in serialized.into_iter().zip(batch) {
+            if self.by_key.get(&key) != Some(&json_str) {
+                self.by_key.insert(key, json_str);
+                changed.push(upd);
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Clone)]
+struct LastTopologyBuild {
+    out: BuildOutput,
+    records_fingerprint: u64,
+    routing_version: u64,
+}
+
+struct DiskTopologyScan {
+    raw_vms: Vec<Value>,
+    raw_by_id: HashMap<String, Value>,
+    records_fingerprint: u64,
+    worker_files: HashMap<String, (vm2_schedcfg::gate::WorkerProxy, String)>,
+    external_in_flight: Map<String, Value>,
+}
+
+struct GeminiHostListView {
+    environments: Vec<Value>,
+    payload_mode_subscription: bool,
+    oauth_runtime_issue: bool,
+}
+
+struct GatheredTopology {
+    input: TopologyInput,
+    records_fingerprint: u64,
+    routing_version: u64,
+    raw_by_id: HashMap<String, Value>,
+    by_account: Vec<(String, SnapEntry)>,
+    worker_files: HashMap<String, (vm2_schedcfg::gate::WorkerProxy, String)>,
+    external_in_flight: Map<String, Value>,
+    proxy_rows: Vec<JsObject>,
+    ipv6_enabled: bool,
+    daily_sessions_used: HashMap<String, u32>,
+    daily_gate_enabled: bool,
+    cluster_node_statuses: HashMap<String, String>,
+    pg_ok: bool,
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn fnv1a_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+fn scan_disk_topology(
+    project_root: &Path,
+    data_dir: &Path,
+    run_root: &str,
+    now_ms: u64,
+) -> DiskTopologyScan {
+    let vms_dir = project_root.join("vms");
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&vms_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_vm_record_file(&name) {
+                entries.push((name, entry.path()));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut raw_vms = Vec::with_capacity(entries.len());
+    let mut raw_by_id = HashMap::with_capacity(entries.len());
+    let mut worker_files = HashMap::with_capacity(entries.len());
+    let project_str = project_root.to_string_lossy();
+
+    for (name, path) in entries {
+        fp = fnv1a_mix(fp, name.as_bytes());
+        if let Ok(meta) = std::fs::metadata(&path) {
+            fp = fnv1a_mix(fp, &meta.len().to_le_bytes());
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            fp = fnv1a_mix(fp, &mtime.to_le_bytes());
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if !doc.is_object() {
+            continue;
+        }
+        if let Some(id) = doc
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            worker_files.insert(id.to_owned(), read_worker_files(&project_str, id, run_root));
+            raw_by_id.insert(id.to_owned(), doc.clone());
+        }
+        raw_vms.push(doc);
+    }
+
+    let external_in_flight = read_handover_external_load(data_dir, now_ms);
+    DiskTopologyScan {
+        raw_vms,
+        raw_by_id,
+        records_fingerprint: fp,
+        worker_files,
+        external_in_flight,
+    }
+}
+
+fn read_handover_external_load(data_dir: &Path, now_ms: u64) -> Map<String, Value> {
+    let file = data_dir.join("run").join("handover-load.json");
+    let Ok(bytes) = std::fs::read(&file) else {
+        return Map::new();
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+        return Map::new();
+    };
+    let at = doc.get("at").and_then(Value::as_u64).unwrap_or(0);
+    if at == 0 || now_ms.saturating_sub(at) > HANDOVER_LOAD_MAX_AGE_MS {
+        return Map::new();
+    }
+    doc.pointer("/load/vms")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn resolve_day_key_in_tz(now_ms: u64, reset_tz: &str) -> String {
+    let tz_name = if reset_tz.trim().is_empty() {
+        "UTC"
+    } else {
+        reset_tz.trim()
+    };
+    let z = vm2_sched_helpers::panel::tz::zone(tz_name);
+    let (year, month, day, _, _, _) = vm2_sched_helpers::panel::tz::zoned_parts(&z, now_ms as i64);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn json_proxy_rows_to_js_objects(rows: &[Value]) -> Vec<JsObject> {
+    rows.iter()
+        .filter_map(
+            |v| match vm2_sched_helpers::slot::json_bridge::from_serde(v) {
+                JsValue::Object(o) => Some(o),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+fn is_proxy_usable_for_gemini(proxy_id: &str, proxy_rows: &[JsObject], ipv6_enabled: bool) -> bool {
+    let Some(row) = proxy_rows
+        .iter()
+        .find(|r| r.get("id").map(JsValue::to_js_string).as_deref() == Some(proxy_id))
+    else {
+        return false;
+    };
+    let row_v = JsValue::Object(row.clone());
+    if vm2_sched_helpers::slot::socks::proxy_blocked_reason(Some(&row_v), ipv6_enabled).is_some() {
+        return false;
+    }
+    let enabled = row.get("enabled") != Some(&JsValue::Bool(false));
+    if vm2_sched_helpers::slot::naming::is_local_egress_proxy(Some(&row_v)) {
+        return enabled;
+    }
+    enabled && row.get("status").and_then(JsValue::as_str) != Some("dead")
+}
+
+#[cfg(unix)]
+async fn fetch_gemini_host_list() -> Option<GeminiHostListView> {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+
+    let socket_path = std::env::var("KIN_GEMINI_HOST_SOCKET")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_GEMINI_HOST_SOCKET.to_owned());
+    if !Path::new(&socket_path).exists() {
+        return None;
+    }
+
+    let stream = tokio::time::timeout(
+        GEMINI_HOST_LIST_TIMEOUT,
+        tokio::net::UnixStream::connect(&socket_path),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let (mut sender, conn) = tokio::time::timeout(
+        GEMINI_HOST_LIST_TIMEOUT,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("/list")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .ok()?;
+    let resp = tokio::time::timeout(GEMINI_HOST_LIST_TIMEOUT, sender.send_request(req))
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let mut body_bytes = Vec::new();
+    let mut body = resp.into_body();
+    while let Some(frame_res) = tokio::time::timeout(GEMINI_HOST_LIST_TIMEOUT, body.frame())
+        .await
+        .ok()?
+    {
+        let frame = frame_res.ok()?;
+        if let Some(chunk) = frame.data_ref() {
+            if body_bytes.len().saturating_add(chunk.len()) > GEMINI_HOST_LIST_MAX_BYTES {
+                return None;
+            }
+            body_bytes.extend_from_slice(chunk);
+        }
+    }
+
+    let parsed: Value = serde_json::from_slice(&body_bytes).ok()?;
+    let environments = parsed
+        .get("environments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let payload_mode_subscription =
+        parsed.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription");
+    let oauth_runtime_issue = parsed.get("oauth_runtime_issue") == Some(&Value::Bool(true));
+    Some(GeminiHostListView {
+        environments,
+        payload_mode_subscription,
+        oauth_runtime_issue,
+    })
+}
+
+#[cfg(not(unix))]
+async fn fetch_gemini_host_list() -> Option<GeminiHostListView> {
+    None
+}
+
+/// Authoritative Rust scheduler topology & telemetry controller (`KIN_SCHEDULER_TOPOLOGY_OWNER=rust`).
+///
+/// Builds `ConfigSnapshot` via `vm2_schedcfg::build_config_snapshot` (all 4 node types + 5 virtual
+/// pools + PG 031/032 + `credential_health` + `gemini_turn_bindings`), pushes monotonically
+/// versioned snapshots to `SchedulerEngine::sync_config`, preserves `GoogleAiPlanStore` overlays,
+/// and runs the 2s 238-node-gate diff telemetry + 45s heartbeat + `drift::detect` loop.
+#[derive(Clone)]
+struct RustTopologyController {
+    inner: Arc<RustTopologyInner>,
+}
+
+struct RustTopologyInner {
+    project_root: PathBuf,
+    data_dir: PathBuf,
+    run_root: String,
+    dataplane_platforms: DataplanePlatforms,
+    slot_env: SlotEnv,
+    manifest_fs: ManifestFsHandle,
+    engine: Arc<SchedulerEngine>,
+    store: Arc<GatewayStore>,
+    direct_dialer: Arc<ClusterDirectDialer>,
+    google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
+    version: AtomicU64,
+    last: Mutex<Option<LastTopologyBuild>>,
+    auto_tier_checked_at: AtomicU64,
+    retry: Mutex<Option<(u64, u64)>>,
+    pushed: Mutex<PushedTelemetryState>,
+}
+
+impl RustTopologyController {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        project_root: PathBuf,
+        data_dir: PathBuf,
+        dataplane_platforms: DataplanePlatforms,
+        engine: Arc<SchedulerEngine>,
+        store: Arc<GatewayStore>,
+        direct_dialer: Arc<ClusterDirectDialer>,
+        google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
+    ) -> Self {
+        let slot_env = SlotEnv::from_process();
+        let run_root = slot_env.trimmed("KIN_SLOT_RUN_ROOT");
+        let initial_ver = engine.config_snapshot().config_version();
+        Self {
+            inner: Arc::new(RustTopologyInner {
+                project_root,
+                data_dir,
+                run_root,
+                dataplane_platforms,
+                slot_env,
+                manifest_fs: ManifestFsHandle(Arc::new(StdManifestFs)),
+                engine,
+                store,
+                direct_dialer,
+                google_ai_plan_store,
+                version: AtomicU64::new(initial_ver),
+                last: Mutex::new(None),
+                auto_tier_checked_at: AtomicU64::new(0),
+                retry: Mutex::new(None),
+                pushed: Mutex::new(PushedTelemetryState::default()),
+            }),
+        }
+    }
+
+    async fn gather(&self, config_version: u64) -> GatheredTopology {
+        let now_u64 = current_epoch_ms();
+        let now_f64 = now_u64 as f64;
+        let routing_snap = self.inner.store.runtime_view.routing();
+        let routing_version = routing_snap.version;
+        let mut routing = routing_snap.raw.clone();
+
+        let project_root = self.inner.project_root.clone();
+        let data_dir = self.inner.data_dir.clone();
+        let run_root = self.inner.run_root.clone();
+        let disk_fut = tokio::task::spawn_blocking(move || {
+            scan_disk_topology(&project_root, &data_dir, &run_root, now_u64)
+        });
+
+        let sched_store = &self.inner.store.scheduler_store;
+        let gate_cfg = vm2_core::routing::normalize::normalize_daily_session_gate(
+            routing.pointer("/quota/daily_session_gate"),
+        );
+        let daily_gate_enabled = gate_cfg.get("enabled") == Some(&Value::Bool(true));
+        let reset_tz = gate_cfg
+            .get("reset_timezone")
+            .and_then(Value::as_str)
+            .unwrap_or("UTC")
+            .to_owned();
+        let day_key = resolve_day_key_in_tz(now_u64, &reset_tz);
+
+        let (
+            disk_res,
+            pools_res,
+            accounts_res,
+            endpoints_res,
+            codex_rt_res,
+            gemini_owners_res,
+            proxies_res,
+            risk_res,
+            proxy_cfg_res,
+            gemini_prefs_res,
+            cred_health_setting_res,
+            daily_used_res,
+            cluster_nodes_res,
+            gemini_host_opt,
+        ) = tokio::join!(
+            disk_fut,
+            sched_store.load_topology_db_pools(),
+            sched_store.load_topology_account_snapshots(),
+            sched_store.load_topology_api_endpoints(),
+            sched_store.load_topology_codex_runtime(),
+            sched_store.load_topology_gemini_owners(),
+            sched_store.load_topology_proxies(),
+            sched_store.load_setting_json("risk_audit_policy"),
+            sched_store.load_setting_json("proxy_pool_config"),
+            sched_store.load_setting_json("gemini_slot_prefs"),
+            sched_store.load_setting_json("credential_health_policy"),
+            sched_store.load_topology_daily_sessions_used(&day_key),
+            sched_store.load_topology_cluster_node_statuses(),
+            fetch_gemini_host_list(),
+        );
+
+        let disk = disk_res.unwrap_or(DiskTopologyScan {
+            raw_vms: Vec::new(),
+            raw_by_id: HashMap::new(),
+            records_fingerprint: 0,
+            worker_files: HashMap::new(),
+            external_in_flight: Map::new(),
+        });
+
+        let pg_ok = pools_res.is_ok();
+        let db_pools = match pools_res {
+            Ok(v) => v,
+            Err(e) => {
+                debug!(error = %e, "rust topology: load_topology_db_pools failed");
+                Vec::new()
+            }
+        };
+        let account_snaps = accounts_res.unwrap_or_default();
+        let mut accounts = Vec::with_capacity(account_snaps.len());
+        let mut by_account = Vec::with_capacity(account_snaps.len());
+        for (key, acc, state) in account_snaps {
+            if let Some(a) = &acc {
+                accounts.push(a.clone());
+            }
+            by_account.push((
+                key,
+                SnapEntry {
+                    account: acc,
+                    state,
+                },
+            ));
+        }
+        let api_endpoints = endpoints_res.unwrap_or_default();
+        let codex_runtime = codex_rt_res.unwrap_or_default();
+        let gemini_owners = gemini_owners_res.ok();
+        let proxy_vals = proxies_res.unwrap_or_default();
+        let proxy_rows = json_proxy_rows_to_js_objects(&proxy_vals);
+        let risk_audit_policy = risk_res.ok().flatten();
+        let ipv6_enabled = proxy_cfg_res
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("ipv6_enabled").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let gemini_prefs: Map<String, Value> = gemini_prefs_res
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if !routing
+            .get("credential_health")
+            .is_some_and(Value::is_object)
+        {
+            if let Some(setting @ Value::Object(_)) = cred_health_setting_res.ok().flatten() {
+                if let Value::Object(ref mut m) = routing {
+                    m.insert("credential_health".into(), setting);
+                }
+            }
+        }
+        let daily_sessions_used = daily_used_res.unwrap_or_default();
+        let cluster_node_statuses = cluster_nodes_res.unwrap_or_default();
+
+        // Collect engine live 7d resets for auto-tier fallback (in-process, zero IPC).
+        let live_snap = self.inner.engine.live_snapshot();
+        let mut live_reset_7d_ms = HashMap::new();
+        for node in &live_snap.nodes {
+            if let Some(ms) = node.quota_reset_7d_at_ms.filter(|&ms| ms > 0) {
+                live_reset_7d_ms.insert(node.node_key.to_string(), ms as f64);
+            }
+        }
+
+        // Project Gemini host environments through `vm2_schedcfg::gemini_envs::list_environments`.
+        let gemini_envs = if let Some(host) = gemini_host_opt {
+            let gemini_routing =
+                vm2_core::routing::normalize::normalize_gemini_routing(routing.get("gemini"));
+            let empty_pool = Value::Object(Map::new());
+            let pool_policy = gemini_routing.get("pool").unwrap_or(&empty_pool);
+            let owner_slice = gemini_owners.as_deref().unwrap_or(&[]);
+            let owner_of = |id: &str| -> Option<String> {
+                owner_slice
+                    .iter()
+                    .rev()
+                    .find(|(env_id, _)| env_id == id)
+                    .map(|(_, o)| o.clone())
+            };
+            let prefs_fn = |id: &str| -> Value {
+                match gemini_prefs.get(id) {
+                    Some(Value::Object(raw)) => {
+                        let mut resolved = raw.clone();
+                        if !resolved.contains_key("unschedulable_reason") {
+                            if let Some(reason) = raw
+                                .get("unschedulable")
+                                .and_then(|u| u.get("reason"))
+                                .cloned()
+                            {
+                                resolved.insert("unschedulable_reason".into(), reason);
+                            }
+                        }
+                        Value::Object(resolved)
+                    }
+                    _ => Value::Null,
+                }
+            };
+            let proxy_check = |pid: &str, _owner: Option<&str>| -> bool {
+                is_proxy_usable_for_gemini(pid, &proxy_rows, ipv6_enabled)
+            };
+            let pctx = vm2_schedcfg::gemini_envs::ProjectCtx {
+                prefs: Some(&prefs_fn),
+                owner_of: &owner_of,
+                proxy_ok: Some(&proxy_check),
+                payload_mode_subscription: host.payload_mode_subscription,
+                oauth_runtime_issue: host.oauth_runtime_issue,
+                pool_policy,
+                crag_admission: None,
+            };
+            vm2_schedcfg::gemini_envs::list_environments(&host.environments, &pctx)
+        } else {
+            Vec::new()
+        };
+
+        let vms = vm2_schedcfg::list_vms(&disk.raw_vms, &routing, now_f64);
+        let daily_gate = Some(gate_cfg);
+
+        let input = TopologyInput {
+            vms,
+            codex_runtime,
+            live_reset_7d_ms,
+            api_endpoints,
+            accounts,
+            gemini_envs,
+            gemini_owners,
+            gemini_prefs,
+            db_pools,
+            routing,
+            risk_audit_policy,
+            daily_gate,
+            project_root: self.inner.project_root.to_string_lossy().into_owned(),
+            slot_env: self.inner.slot_env.clone(),
+            manifest_fs: self.inner.manifest_fs.clone(),
+            kernel_health: None,
+            config_version,
+            now_ms: now_f64,
+        };
+
+        GatheredTopology {
+            input,
+            records_fingerprint: disk.records_fingerprint,
+            routing_version,
+            raw_by_id: disk.raw_by_id,
+            by_account,
+            worker_files: disk.worker_files,
+            external_in_flight: disk.external_in_flight,
+            proxy_rows,
+            ipv6_enabled,
+            daily_sessions_used,
+            daily_gate_enabled,
+            cluster_node_statuses,
+            pg_ok,
+        }
+    }
+
+    fn mark_dirty(&self, now_ms: u64) {
+        let mut r = self.inner.retry.lock();
+        let delay = match *r {
+            Some((_, d)) => (d * 2).min(CONFIG_SYNC_RETRY_MAX_MS),
+            None => CONFIG_SYNC_RETRY_MIN_MS,
+        };
+        *r = Some((now_ms.saturating_add(delay), delay));
+    }
+
+    fn data_path_for(&self, vm: &Value, node_statuses: &HashMap<String, String>) -> DataPath {
+        let Some(node_id) = vm
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return DataPath::Local;
+        };
+        if node_statuses
+            .get(node_id)
+            .is_some_and(|st| st == "offline" || st == "dead" || st == "disabled")
+        {
+            return DataPath::Offline;
+        }
+        if self.inner.direct_dialer.get_link(node_id).is_some() {
+            DataPath::Direct
+        } else {
+            DataPath::Ssh
+        }
+    }
+
+    fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> usize {
+        let now_u64 = gathered.input.now_ms as u64;
+        let pool_cfg = PoolCfg::from_routing(&gathered.input.routing);
+        let live_ctx = LiveCtx {
+            omit_dynamic_quota: self.inner.dataplane_platforms.anthropic,
+            omit_gemini_dynamic: self.inner.dataplane_platforms.gemini,
+            pool: Some(pool_cfg),
+        };
+        let proxy_view = (!gathered.proxy_rows.is_empty()).then_some(ProxyView {
+            rows: &gathered.proxy_rows,
+            ipv6_enabled: gathered.ipv6_enabled,
+        });
+        let slot_live = |vm: &Value| -> SlotLive {
+            let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
+            let codex = vm2_schedcfg::codex::is_codex_vm(vm);
+            let node_key = vm2_schedcfg::claude::format_node_key(
+                if codex { "codex_vm" } else { "claude_vm" },
+                id,
+            );
+            let ext = gathered
+                .external_in_flight
+                .get(id)
+                .or_else(|| gathered.external_in_flight.get(&node_key))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let gate = if !codex {
+                gathered.raw_by_id.get(id).map(|raw| {
+                    let (account, state) = resolve_gate_entry(id, raw, None, &gathered.by_account);
+                    let (worker_proxy, egress_mode) =
+                        gathered.worker_files.get(id).cloned().unwrap_or_default();
+                    let data_path = self.data_path_for(raw, &gathered.cluster_node_statuses);
+                    SlotGate {
+                        raw: raw.clone(),
+                        account: account.cloned(),
+                        state: state.cloned(),
+                        live: GateLive {
+                            health: None,
+                            unreachable_at_ms: None,
+                            kernel_faulted: false,
+                            worker_proxy,
+                            egress_mode,
+                            data_path,
+                        },
+                    }
+                })
+            } else {
+                None
+            };
+            let daily_sessions_used = if !codex {
+                let acc_key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+                if let Some(&used) = gathered.daily_sessions_used.get(&acc_key) {
+                    Some(used)
+                } else if gathered.daily_gate_enabled && !acc_key.is_empty() {
+                    Some(0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            SlotLive {
+                gate,
+                host_memory_critical: false,
+                crag_admitted: None,
+                external_in_flight: ext,
+                kernel_health: None,
+                daily_sessions_used,
+            }
+        };
+        let gemini_external = |node_key: &str, node_id: &str| -> f64 {
+            gathered
+                .external_in_flight
+                .get(node_key)
+                .or_else(|| gathered.external_in_flight.get(node_id))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        };
+        let batch_live = BatchLive {
+            ipv6_enabled: gathered.ipv6_enabled,
+            proxy_pool: proxy_view.as_ref(),
+            ctx: &live_ctx,
+            omit_codex_dynamic: self.inner.dataplane_platforms.codex,
+            slot_live: &slot_live,
+            gemini_external: &gemini_external,
+        };
+        let batch = vm2_schedcfg::telemetry::build_telemetry_batch(&gathered.input, &batch_live);
+        let to_push = self.inner.pushed.lock().select(batch, now_u64, diff);
+        let nodes: Vec<NodeTelemetryUpdate> = to_push
+            .into_iter()
+            .filter_map(|u| match serde_json::from_value(u) {
+                Ok(upd) => Some(upd),
+                Err(e) => {
+                    warn!(error = %e, "rust topology: failed to decode NodeTelemetryUpdate");
+                    None
+                }
+            })
+            .collect();
+        if nodes.is_empty() {
+            return 0;
+        }
+        self.inner
+            .engine
+            .update_telemetry_from(
+                TelemetrySource::ControlPlane,
+                TelemetryBatchRequest {
+                    source: TelemetrySource::ControlPlane,
+                    nodes,
+                },
+            )
+            .updated
+    }
+
+    async fn sync_topology(&self, reason: &str) -> bool {
+        let cur_engine_ver = self.inner.engine.config_snapshot().config_version();
+        let next_ver = self
+            .inner
+            .version
+            .load(Ordering::Acquire)
+            .max(cur_engine_ver)
+            .saturating_add(1);
+        let gathered = self.gather(next_ver).await;
+        let now_u64 = gathered.input.now_ms as u64;
+        if !gathered.pg_ok && gathered.input.db_pools.is_empty() && gathered.input.vms.is_empty() {
+            warn!(
+                reason,
+                "rust topology: PG unavailable during sync; scheduling retry"
+            );
+            self.mark_dirty(now_u64);
+            return false;
+        }
+        let out = vm2_schedcfg::build_config_snapshot(&gathered.input);
+        let snap = match out.config_snapshot() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, reason, "rust topology: ConfigSnapshot decode failed");
+                self.mark_dirty(now_u64);
+                let _ = self.push_telemetry(&gathered, false);
+                return false;
+            }
+        };
+        let node_count = snap.nodes.len();
+        let pool_count = snap.pools.len();
+        let res = self.inner.engine.sync_config(ConfigSyncRequest {
+            config_version: next_ver,
+            config_snapshot: snap,
+        });
+        if res.ok && res.applied {
+            self.inner
+                .version
+                .store(res.config_version, Ordering::Release);
+            *self.inner.retry.lock() = None;
+            self.inner.pushed.lock().reset();
+            self.inner
+                .auto_tier_checked_at
+                .store(now_u64, Ordering::Release);
+            *self.inner.last.lock() = Some(LastTopologyBuild {
+                out,
+                records_fingerprint: gathered.records_fingerprint,
+                routing_version: gathered.routing_version,
+            });
+            if let Some(ref gs) = self.inner.google_ai_plan_store {
+                gs.sync_standalone_envs_to_scheduler(&self.inner.engine);
+            }
+            let updated = self.push_telemetry(&gathered, false);
+            info!(
+                reason,
+                config_version = res.config_version,
+                pools = pool_count,
+                nodes = node_count,
+                telemetry_updated = updated,
+                "rust topology owner synced authoritative ConfigSnapshot"
+            );
+            true
+        } else {
+            self.mark_dirty(now_u64);
+            let _ = self.push_telemetry(&gathered, false);
+            false
+        }
+    }
+
+    async fn tick(&self) {
+        let now_u64 = current_epoch_ms();
+        let retry_due = self.inner.retry.lock().is_some_and(|(at, _)| now_u64 >= at);
+        if retry_due {
+            let _ = self.sync_topology("config_sync_retry").await;
+            return;
+        }
+        let last = self.inner.last.lock().clone();
+        let Some(last) = last else {
+            if self.inner.retry.lock().is_some() {
+                return;
+            }
+            let _ = self.sync_topology("initial").await;
+            return;
+        };
+        let last_ver = last
+            .out
+            .snapshot
+            .get("config_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let gathered = self.gather(last_ver).await;
+        let now_u64 = gathered.input.now_ms as u64;
+        let prev_checked = self.inner.auto_tier_checked_at.load(Ordering::Acquire);
+        let auto_tier_due = now_u64.saturating_sub(prev_checked) >= AUTO_TIER_CHECK_INTERVAL_MS;
+        if auto_tier_due {
+            self.inner
+                .auto_tier_checked_at
+                .store(now_u64, Ordering::Release);
+        }
+        let drift_reason = match drift::detect(&last.out, &gathered.input, auto_tier_due) {
+            Some(r) => Some(r.as_str()),
+            None if gathered.records_fingerprint != last.records_fingerprint => {
+                Some("vm_records_changed")
+            }
+            None if gathered.routing_version != last.routing_version => Some("routing_changed"),
+            None => None,
+        };
+        if let Some(reason) = drift_reason {
+            let _ = self.sync_topology(reason).await;
+        } else {
+            let _ = self.push_telemetry(&gathered, true);
+        }
+    }
 }
 
 /// Fully wired production Rust dataplane runtime connecting all workspace crates and
@@ -659,6 +1570,7 @@ pub struct WiredGatewayRuntime {
     pub direct_dialer: Arc<ClusterDirectDialer>,
     pub agent_sessions: Arc<AgentSessionClient>,
     engine: Arc<SchedulerEngine>,
+    topology_resync_wake: Option<Arc<Notify>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     task_names: Vec<&'static str>,
@@ -684,18 +1596,27 @@ impl WiredGatewayRuntime {
         let price_catalog = Arc::new(PriceCatalog::new());
         let direct_dialer = Arc::new(ClusterDirectDialer::new());
 
-        // Best-effort startup hydration (1.2 direct links, 1.3 pricing layers, 2D PG18 topology, 1.4 sticky/penalties/telemetry).
+        let rust_topology_owner = cfg.topology_owner == TopologyOwner::Rust;
+
+        // Best-effort startup hydration (1.2 direct links, 1.3 pricing layers, 2D PG18 topology, 1.4 5-table state).
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
-        let _ =
-            refresh_topology_from_db(&store.scheduler_store, store.runtime_view.as_ref(), &engine)
-                .await;
+        if !rust_topology_owner {
+            let _ = refresh_topology_from_db(
+                &store.scheduler_store,
+                store.runtime_view.as_ref(),
+                &engine,
+            )
+            .await;
+        }
         if let Err(e) =
             hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await
         {
             warn!(error = %e, "best-effort startup scheduler state hydration failed");
         }
-        let _ = sync_runtime_vm_telemetry(store.runtime_view.as_ref(), &engine);
+        if !rust_topology_owner {
+            let _ = sync_runtime_vm_telemetry(store.runtime_view.as_ref(), &engine);
+        }
 
         let cache_sink: Arc<dyn CacheInvalidationSink> =
             Arc::new(StoreCacheInvalidationSink::new(store.cache.clone()));
@@ -803,6 +1724,58 @@ impl WiredGatewayRuntime {
             "runtime_view_watcher",
         ];
 
+        // 0. When `KIN_SCHEDULER_TOPOLOGY_OWNER=rust`, build & push the authoritative
+        //    `vm2-schedcfg` ConfigSnapshot at startup and supervise the 2s diff telemetry +
+        //    45s heartbeat + drift::detect loop (never yielding to Node bootstrap).
+        let topology_resync_wake: Option<Arc<Notify>> = if rust_topology_owner {
+            let controller = RustTopologyController::new(
+                cfg.project_root.clone(),
+                cfg.data_dir.clone(),
+                cfg.dataplane_platforms,
+                Arc::clone(&engine),
+                Arc::clone(&store),
+                Arc::clone(&direct_dialer),
+                google_ai_plan_store.clone(),
+            );
+            let _ = controller.sync_topology("startup").await;
+            let wake = Arc::new(Notify::new());
+            let task_wake = Arc::clone(&wake);
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + RUST_TOPOLOGY_TICK_INTERVAL,
+                    RUST_TOPOLOGY_TICK_INTERVAL,
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = task_wake.notified() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            let _ = controller.sync_topology("resync_wake").await;
+                        }
+                        _ = ticker.tick() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            controller.tick().await;
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("rust_topology_syncer", handle));
+            task_names.push("rust_topology_syncer");
+            Some(wake)
+        } else {
+            None
+        };
+
         // 1. Billing write-behind batch flusher (always active).
         let billing_handle = store.auth.spawn_billing_flusher_with_shutdown(
             Duration::from_millis(250),
@@ -885,9 +1858,13 @@ impl WiredGatewayRuntime {
             let metadata_wake = Arc::new(Notify::new());
             {
                 let wake = Arc::clone(&metadata_wake);
+                let topo_wake = topology_resync_wake.clone();
                 store.cache.register_listener(move |prefixes, _reason| {
                     if should_wake_metadata_sync(prefixes) {
                         wake.notify_one();
+                        if let Some(ref tw) = topo_wake {
+                            tw.notify_one();
+                        }
                     }
                 });
             }
@@ -917,14 +1894,16 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
-                            if !eng.is_control_plane_bootstrapped() {
+                            if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
                             }
                             if let Some(ref gs) = gap_store_sync {
                                 let _ = gs.refresh_slot_prefs_from_storage().await;
                                 gs.sync_standalone_envs_to_scheduler(&eng);
                             }
-                            let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
+                            if !rust_topology_owner {
+                                let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
+                            }
                         }
                         _ = ticker.tick() => {
                             if *rx.borrow() {
@@ -932,14 +1911,16 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
-                            if !eng.is_control_plane_bootstrapped() {
+                            if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
                             }
                             if let Some(ref gs) = gap_store_sync {
                                 let _ = gs.refresh_slot_prefs_from_storage().await;
                                 gs.sync_standalone_envs_to_scheduler(&eng);
                             }
-                            let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
+                            if !rust_topology_owner {
+                                let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
+                            }
                         }
                     }
                 }
@@ -1045,10 +2026,18 @@ impl WiredGatewayRuntime {
             direct_dialer,
             agent_sessions,
             engine,
+            topology_resync_wake,
             shutdown_tx,
             bg_tasks,
             task_names,
         })
+    }
+
+    /// Trigger an immediate `vm2-schedcfg` topology + full telemetry resync (no-op in `node` mode).
+    pub fn notify_topology_resync(&self) {
+        if let Some(ref wake) = self.topology_resync_wake {
+            wake.notify_one();
+        }
     }
 
     /// Manually flush scheduler persistence deltas and sideband observability buffers immediately.

@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "kin-gateway"
 path = "src/main.rs"
@@ -43,6 +46,9 @@ tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+vm2-core.workspace = true
+vm2-sched-helpers.workspace = true
+vm2-schedcfg.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

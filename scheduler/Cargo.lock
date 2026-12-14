@@ -800,6 +800,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vm2-core",
+ "vm2-sched-helpers",
+ "vm2-schedcfg",
  "zstd",
 ]
 
@@ -2034,6 +2037,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "regress"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2162,6 +2174,12 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "ryu-js"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
 
 [[package]]
 name = "same-file"
@@ -2872,6 +2890,58 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vm2-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "arc-swap",
+ "base64 0.22.1",
+ "parking_lot",
+ "regex",
+ "regress",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "vm2-jscompat"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "regex-syntax",
+ "ryu-js",
+ "sha2 0.10.9",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "vm2-sched-helpers"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "url",
+ "vm2-core",
+]
+
+[[package]]
+name = "vm2-schedcfg"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "scheduler-proto",
+ "serde_json",
+ "vm2-core",
+ "vm2-sched-helpers",
+]
 
 [[package]]
 name = "walkdir"

@@ -47,7 +47,9 @@
   ],
   "rust_infra_crates": [
    "proxy-core",
-   "proxy-daemon"
+   "proxy-daemon",
+   "vm2-jscompat",
+   "vm2-core"
   ],
   "retained_python_runtime": [
    "scripts/claude-setup-token-pty.py",
@@ -198,7 +200,9 @@
     "credential-health",
     "scheduler-daemon",
     "gateway-store",
-    "gateway-bin"
+    "gateway-bin",
+    "vm2-sched-helpers",
+    "vm2-schedcfg"
    ],
    "web_features": ["pools"]
   },
