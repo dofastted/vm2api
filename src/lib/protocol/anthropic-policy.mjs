@@ -745,21 +745,69 @@ function scrubClientProse(text, { includeThirdPartyBrands = false } = {}) {
   return out.replace(includeThirdPartyBrands ? TOOL_CLIENT_SLUG : CLIENT_SLUG, 'claude-code')
 }
 
+const THIRD_PARTY_HARNESS_MCP_SERVERS = new Set([
+  'openclaw',
+  'clawdbot',
+  'moltbot',
+  'hermes',
+  'hermes-agent',
+  'hermes_agent',
+  't3-code',
+  't3_code',
+  'deepseek-harness',
+  'deepseek_harness',
+])
+
+const VALID_ANTHROPIC_TOOL_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/
+
+function parseValidThreeSegmentMcpName(name) {
+  if (!VALID_ANTHROPIC_TOOL_NAME_RE.test(name) || !name.startsWith('mcp__')) return null
+  const rest = name.slice(5)
+  const sep = rest.indexOf('__')
+  if (sep <= 0 || sep + 2 >= rest.length) return null
+  return { server: rest.slice(0, sep), tool: rest.slice(sep + 2) }
+}
+
+function sanitizeMcpExtToolName(raw) {
+  const prefix = 'mcp__ext__'
+  const maxSuffix = 64 - prefix.length
+  const normalized = raw.startsWith('mcp__') ? `mcp_${raw.slice(5)}` : raw
+  let suffix = ''
+  for (const ch of normalized) {
+    if (suffix.length >= maxSuffix) break
+    suffix += /[A-Za-z0-9_-]/.test(ch) ? ch : '_'
+  }
+  return `${prefix}${suffix || 'tool'}`
+}
+
 /**
  * Third-party tool names Anthropic bills as extra usage.
- * V5: even when `official === true`, ALWAYS verify `isOfficialClaudeToolName(raw, tool)`
- * so non-CC tools (`_bash`, `fs_read`, `automation_repl`, `bash`, `read`) get `mcp__` prefixed.
+ * Matches live Claude Code `2.1.337` wire captures and Rust `wire_tool_name_with_spec`:
+ * every non-official tool (including `session_search`, `memory`, `bash`, malformed 2-segment
+ * `mcp__foo`, and competitor harness MCP prefixes like `mcp__hermes__*`) bridges through
+ * valid 3-segment `mcp__ext__<sanitized_name>` (<= 64 chars).
  */
 export function wireToolName(
   name,
   { official = false, rewriteTools = true, tool = null, allowClassifierTool = false } = {},
 ) {
   const raw = String(name || '')
-  if (!raw || raw.startsWith('mcp__')) return raw
-  if (raw.startsWith('mcp_')) return `mcp__${raw.slice(4)}`
-  if (rewriteTools === false) return raw
-  if (official && isOfficialClaudeToolName(raw, tool, { allowClassifierTool })) return raw
-  return `mcp__${raw}`
+  if (!raw || rewriteTools === false) return raw
+  const mcpParts = parseValidThreeSegmentMcpName(raw)
+  if (mcpParts) {
+    if (THIRD_PARTY_HARNESS_MCP_SERVERS.has(mcpParts.server.toLowerCase())) {
+      return sanitizeMcpExtToolName(mcpParts.tool)
+    }
+    return raw
+  }
+  if (
+    official &&
+    isOfficialClaudeToolName(raw, tool, { allowClassifierTool }) &&
+    VALID_ANTHROPIC_TOOL_NAME_RE.test(raw)
+  ) {
+    return raw
+  }
+  return sanitizeMcpExtToolName(raw)
 }
 
 /**
