@@ -6038,29 +6038,29 @@ export function createGeminiScheduler({
             lastAuthMethod = authMethod
             const target = authMethod === 'api_key' ? 'gemini' : 'antigravity'
             if (target === 'antigravity') {
-              const keys = [`env:${id}`, `proxy:${proxyId}`]
-              if (turnSessionKey) keys.push(turnSessionKey)
-              if (boundRequestIp) keys.push(`ip:${boundRequestIp}`)
-              const principal = typeof account.email === 'string' ? account.email.trim().toLowerCase() : ''
-              if (principal) keys.push(`principal:${crypto.createHash('sha256').update(principal).digest('hex')}`)
               const wafDisabled =
                 policy.waf_sanitizer.enabled === false ||
                 (promptPolicy?.wafSanitizer ?? promptPolicy?.waf_sanitizer)?.enabled === false
-              if (!wafDisabled) turnLease = await acquireTurn(keys)
-              if (!turnLease) {
+              if (wafDisabled) {
                 admissionDenied = true
-                const code = wafDisabled
-                  ? 'gemini_waf_required'
-                  : turnLease === false
-                    ? 'gemini_operation_busy'
-                    : 'gemini_turn_state_unavailable'
-                const denied = fail(503, code)
+                const denied = fail(503, 'gemini_waf_required')
                 denied.localError = true
-                denied.retryable = !wafDisabled
                 denied.failoverable = false
                 throw denied
               }
-              if (turnLease.signal) {
+              if (turnSessionKey) {
+                turnLease = await acquireTurn([turnSessionKey])
+                if (!turnLease) {
+                  admissionDenied = true
+                  const code = turnLease === false ? 'gemini_operation_busy' : 'gemini_turn_state_unavailable'
+                  const denied = fail(503, code)
+                  denied.localError = true
+                  denied.retryable = true
+                  denied.failoverable = false
+                  throw denied
+                }
+              }
+              if (turnLease?.signal) {
                 turnSignal = signal ? AbortSignal.any([signal, turnLease.signal]) : turnLease.signal
               }
               turnSignal?.throwIfAborted()
