@@ -2087,6 +2087,9 @@ async function consumePassthroughStreamResponse(
           }
           return { kind: 'reasoning', item }
         }
+        if (type === 'image_generation_call') {
+          return { kind: 'image', item }
+        }
         let toolName = ''
         if (type === 'function_call' || type === 'custom_tool_call') {
           toolName = typeof item.name === 'string' ? item.name : ''
@@ -2326,6 +2329,15 @@ async function consumePassthroughStreamResponse(
           pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
+        if (res.kind === 'image') {
+          const hasResult = typeof res.item?.result === 'string' && res.item.result.trim().length > 0
+          if (hasResult) {
+            sawImage = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+          pushDownstreamFrame(frameToSend, { substantive: hasResult })
+          return
+        }
         pushDownstreamFrame(frameToSend)
         return
       }
@@ -2379,6 +2391,15 @@ async function consumePassthroughStreamResponse(
           pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
+        if (res.kind === 'image') {
+          const hasResult = typeof item?.result === 'string' && item.result.trim().length > 0
+          if (hasResult) {
+            sawImage = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+          pushDownstreamFrame(frameToSend, { substantive: hasResult })
+          return
+        }
         let itemHasText = false
         if (item?.type === 'message' && Array.isArray(item.content)) {
           for (const part of item.content) {
@@ -2428,6 +2449,9 @@ async function consumePassthroughStreamResponse(
               }
               let it = res.item
               if (it !== rawIt) respChanged = true
+              if (it?.type === 'image_generation_call' && typeof it.result === 'string' && it.result.trim()) {
+                sawImage = true
+              }
               if (it?.type === 'message' && Array.isArray(it.content)) {
                 if (contentTruncated) {
                   it = {
@@ -8168,6 +8192,25 @@ export function createGeminiScheduler({
               signal,
             })
             if (outcome.ok) {
+              const hasImageData =
+                Array.isArray(outcome.body?.data) &&
+                outcome.body.data.some(
+                  (row) =>
+                    row &&
+                    typeof row === 'object' &&
+                    ((typeof row.b64_json === 'string' && row.b64_json.trim().length > 0) ||
+                      (typeof row.url === 'string' && row.url.trim().length > 0)),
+                )
+              if (!hasImageData) {
+                const emptyErr = fail(
+                  502,
+                  'gemini_inference_invalid_output',
+                  'Gemini image upstream returned empty data.',
+                )
+                emptyErr.failoverable = true
+                lastUpstreamStatus = 502
+                throw emptyErr
+              }
               lastUpstreamStatus = outcome.status || 200
               await releaseLeaseSafe({ outcome: 'ok' })
               recordAccountUsage(apiKeyRecord, resolved.upstreamModel || effectiveModel, outcome.body?.usage || {}, {
