@@ -20,6 +20,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -46,6 +47,57 @@ const MAX_MAINTENANCE_RETRY_WINDOW_MS: u64 = 30_000;
 const DEFAULT_MAINTENANCE_RETRY_DELAYS_MS: &[u64] = &[300, 500, 800, 1200, 1500];
 const MAX_MAINTENANCE_RETRY_ATTEMPTS: usize = 30;
 
+/// TTL for worker `/internal/health` capability probes on non-`/infer-target` paths.
+const WORKER_CAPS_TTL: Duration = Duration::from_secs(30);
+/// Short negative-cache TTL after a failed capability probe (avoid probing on every request).
+const WORKER_CAPS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+const WORKER_CAPS_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const MAX_WORKER_HEALTH_BYTES: usize = 256 * 1024;
+const MAX_CACHED_WORKER_CAPS: usize = 256;
+
+/// Whitelisted ACP capabilities advertised by the target CRAGGemini worker (`/infer-target`
+/// `capabilities` / `protocol_capabilities`, or worker `/internal/health`). `None` means the
+/// worker did not declare the flag; mirrors Node `normalizeTargetCapabilities`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerAcpCapabilities {
+    pub acp_admission_v1: Option<bool>,
+    pub acp_custom_agent_v1: Option<bool>,
+}
+
+impl WorkerAcpCapabilities {
+    /// Parse `capabilities: [..]` + `protocol_capabilities: {..}` exactly like Node
+    /// `normalizeTargetCapabilities` (`pc.X === true || capabilities.includes(X)`).
+    pub fn from_worker_json(capabilities: Option<&Value>, protocol: Option<&Value>) -> Self {
+        let list_has = |name: &str| {
+            capabilities
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str().map(str::trim) == Some(name)))
+        };
+        let flag = |name: &str| -> Option<bool> {
+            let pc = protocol.and_then(|p| p.get(name)).and_then(Value::as_bool);
+            if pc == Some(true) || list_has(name) {
+                Some(true)
+            } else {
+                pc
+            }
+        };
+        Self {
+            acp_admission_v1: flag("acp_admission_v1"),
+            acp_custom_agent_v1: flag("acp_custom_agent_v1"),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.acp_admission_v1.is_none() && self.acp_custom_agent_v1.is_none()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedWorkerCaps {
+    caps: Option<WorkerAcpCapabilities>,
+    expires_at: Instant,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResolvedDirectTarget {
     socket_path: PathBuf,
@@ -53,6 +105,7 @@ struct ResolvedDirectTarget {
     message_path: String,
     account_id: Option<String>,
     ttl: Duration,
+    caps: Option<WorkerAcpCapabilities>,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +125,8 @@ struct UdsDispatchPlan {
     from_host_daemon: bool,
     maintenance_draining: bool,
     single_env_cold: bool,
+    /// Worker capabilities carried by `/infer-target` (None for other resolution paths).
+    caps: Option<WorkerAcpCapabilities>,
 }
 
 #[derive(Debug)]
@@ -123,6 +178,10 @@ struct InferTargetResponse {
     account_id: Option<String>,
     #[serde(default)]
     ttl_ms: Option<u64>,
+    #[serde(default)]
+    capabilities: Option<Value>,
+    #[serde(default)]
+    protocol_capabilities: Option<Value>,
 }
 
 pub struct CragGeminiResponse<Body = CodexBodyStream> {
@@ -140,6 +199,7 @@ pub struct CragGeminiClient {
     host_socket_override: Option<PathBuf>,
     craggemini_socket_override: Option<PathBuf>,
     direct_target_cache: Mutex<HashMap<(PathBuf, String), CachedDirectTarget>>,
+    worker_caps_cache: Mutex<HashMap<String, CachedWorkerCaps>>,
     maintenance_retry_window: Option<Duration>,
     maintenance_retry_delays_ms: Option<Vec<u64>>,
     maintenance_observed_until: Mutex<Option<Instant>>,
@@ -161,6 +221,7 @@ impl CragGeminiClient {
             host_socket_override: None,
             craggemini_socket_override: None,
             direct_target_cache: Mutex::new(HashMap::new()),
+            worker_caps_cache: Mutex::new(HashMap::new()),
             maintenance_retry_window: None,
             maintenance_retry_delays_ms: None,
             maintenance_observed_until: Mutex::new(None),
@@ -242,6 +303,108 @@ impl CragGeminiClient {
 
     pub fn direct_dialer(&self) -> Option<&Arc<ClusterDirectDialer>> {
         self.direct_dialer.as_ref()
+    }
+
+    /// Automatic ACP capability negotiation for the worker this request will be dispatched to
+    /// (matching Node `targetSupportsAcpCustomAgent` / `targetSupportsAcpAdmission`):
+    /// 1. host-managed `/infer-target` targets carry `capabilities` / `protocol_capabilities`;
+    /// 2. every other path (`KIN_CRAGGEMINI_URL`, HTTP dataplane, explicit/legacy/kernel.json
+    ///    sockets) probes the worker `GET /internal/health` with a TTL cache.
+    ///
+    /// Returns `None` when the worker cannot be probed or declares no ACP flags, so callers
+    /// must never emit `custom_agent_profile` in that case.
+    pub async fn resolve_target_capabilities(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        endpoint_path: &str,
+        model: &str,
+    ) -> Option<WorkerAcpCapabilities> {
+        if std::env::var("KIN_GEMINI_MOCK_HTTP_URL").is_ok_and(|v| !v.trim().is_empty()) {
+            return None;
+        }
+        let internal_token = vm
+            .and_then(|v| v.worker_token_file.as_deref())
+            .and_then(|p| self.fleet_store.read_token_cached(p).ok())
+            .or_else(|| {
+                std::env::var("KIN_CRAGGEMINI_INTERNAL_TOKEN")
+                    .or_else(|_| std::env::var("KIN_INTERNAL_TOKEN"))
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| Arc::from(s.trim()))
+            });
+
+        let http_env_url = std::env::var("KIN_CRAGGEMINI_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                vm.and_then(|v| v.proxy_url.clone())
+                    .filter(|u| v_is_http_dataplane(vm, u))
+            });
+        if let Some(base_url) = http_env_url {
+            let key = format!("http:{}", base_url.trim_end_matches('/'));
+            if let Some(hit) = self.cached_worker_caps(&key) {
+                return hit;
+            }
+            let caps = probe_worker_health_http(&base_url, internal_token.as_deref()).await;
+            return self.store_worker_caps(key, caps);
+        }
+
+        let plan = self
+            .resolve_uds_dispatch_plan(vm, endpoint_path, model, &HeaderMap::new(), false)
+            .await;
+        if plan.maintenance_draining {
+            return None;
+        }
+        if let Some(caps) = plan.caps {
+            return (!caps.is_empty()).then_some(caps);
+        }
+        let key = format!("uds:{}", plan.sock_path.display());
+        if let Some(hit) = self.cached_worker_caps(&key) {
+            return hit;
+        }
+        let token = if plan.from_host_daemon {
+            plan.token.as_deref().or(internal_token.as_deref())
+        } else {
+            internal_token.as_deref().or(plan.token.as_deref())
+        };
+        let caps = match self.dial_gemini_http1_sender(vm, &plan.sock_path).await {
+            Ok((sender, _)) => probe_worker_health_uds(sender, token).await,
+            Err(_) => None,
+        };
+        self.store_worker_caps(key, caps)
+    }
+
+    fn cached_worker_caps(&self, key: &str) -> Option<Option<WorkerAcpCapabilities>> {
+        let cache = self.worker_caps_cache.lock();
+        cache
+            .get(key)
+            .filter(|e| Instant::now() < e.expires_at)
+            .map(|e| e.caps)
+    }
+
+    fn store_worker_caps(
+        &self,
+        key: String,
+        caps: Option<WorkerAcpCapabilities>,
+    ) -> Option<WorkerAcpCapabilities> {
+        let caps = caps.filter(|c| !c.is_empty());
+        let ttl = if caps.is_some() {
+            WORKER_CAPS_TTL
+        } else {
+            WORKER_CAPS_NEGATIVE_TTL
+        };
+        let mut cache = self.worker_caps_cache.lock();
+        if cache.len() >= MAX_CACHED_WORKER_CAPS {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedWorkerCaps {
+                caps,
+                expires_at: Instant::now() + ttl,
+            },
+        );
+        caps
     }
 
     pub fn invalidate_target_cache(&self, env_id: Option<&str>) {
@@ -1039,6 +1202,7 @@ impl CragGeminiClient {
                     from_host_daemon: false,
                     maintenance_draining: false,
                     single_env_cold: false,
+                    caps: None,
                 };
             }
         }
@@ -1062,6 +1226,7 @@ impl CragGeminiClient {
                 from_host_daemon: false,
                 maintenance_draining: false,
                 single_env_cold: false,
+                caps: None,
             };
         }
 
@@ -1115,6 +1280,7 @@ impl CragGeminiClient {
                         from_host_daemon: true,
                         maintenance_draining: false,
                         single_env_cold: false,
+                        caps: target.caps,
                     };
                 }
             }
@@ -1199,6 +1365,7 @@ impl CragGeminiClient {
                     from_host_daemon: true,
                     maintenance_draining: true,
                     single_env_cold,
+                    caps: None,
                 };
             }
 
@@ -1232,6 +1399,7 @@ impl CragGeminiClient {
                     from_host_daemon: true,
                     maintenance_draining: false,
                     single_env_cold: false,
+                    caps: target.caps,
                 };
             }
         }
@@ -1248,6 +1416,7 @@ impl CragGeminiClient {
                 from_host_daemon: false,
                 maintenance_draining: false,
                 single_env_cold: false,
+                caps: None,
             };
         }
 
@@ -1263,6 +1432,7 @@ impl CragGeminiClient {
                     from_host_daemon: false,
                     maintenance_draining: false,
                     single_env_cold: false,
+                    caps: None,
                 };
             }
         }
@@ -1287,6 +1457,7 @@ impl CragGeminiClient {
             from_host_daemon: false,
             maintenance_draining: false,
             single_env_cold: false,
+            caps: None,
         }
     }
 
@@ -1483,6 +1654,68 @@ impl CragGeminiClient {
         });
         Ok((sender, None))
     }
+}
+
+fn parse_worker_health_caps(bytes: &[u8]) -> Option<WorkerAcpCapabilities> {
+    if bytes.len() > MAX_WORKER_HEALTH_BYTES {
+        return None;
+    }
+    let health: Value = serde_json::from_slice(bytes).ok()?;
+    let caps = WorkerAcpCapabilities::from_worker_json(
+        health.get("capabilities"),
+        health.get("protocol_capabilities"),
+    );
+    (!caps.is_empty()).then_some(caps)
+}
+
+async fn probe_worker_health_uds(
+    mut sender: http1::SendRequest<Full<Bytes>>,
+    token: Option<&str>,
+) -> Option<WorkerAcpCapabilities> {
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri("/internal/health")
+        .header(HOST, "localhost")
+        .header(CONNECTION, "close");
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.header(HEADER_KIN_INTERNAL_TOKEN, tok);
+    }
+    let req = builder.body(Full::new(Bytes::new())).ok()?;
+    let resp = tokio::time::timeout(WORKER_CAPS_PROBE_TIMEOUT, sender.send_request(req))
+        .await
+        .ok()?
+        .ok()?;
+    if resp.status() != StatusCode::OK {
+        return None;
+    }
+    let body = tokio::time::timeout(WORKER_CAPS_PROBE_TIMEOUT, resp.into_body().collect())
+        .await
+        .ok()?
+        .ok()?
+        .to_bytes();
+    parse_worker_health_caps(&body)
+}
+
+async fn probe_worker_health_http(
+    base_url: &str,
+    token: Option<&str>,
+) -> Option<WorkerAcpCapabilities> {
+    let client = reqwest::Client::builder()
+        .timeout(WORKER_CAPS_PROBE_TIMEOUT)
+        .no_proxy()
+        .build()
+        .ok()?;
+    let url = format!("{}/internal/health", base_url.trim_end_matches('/'));
+    let mut req = client.get(url);
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(HEADER_KIN_INTERNAL_TOKEN, tok);
+    }
+    let resp = req.send().await.ok()?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let body = resp.bytes().await.ok()?;
+    parse_worker_health_caps(&body)
 }
 
 fn is_maintenance_draining_body(text: &str) -> bool {
@@ -1779,6 +2012,7 @@ fn scan_direct_runtime_root(
             message_path,
             account_id,
             ttl: DIRECT_SCAN_CACHE_TTL,
+            caps: None,
         };
 
         let replace = match &best {
@@ -1826,12 +2060,17 @@ fn parse_valid_infer_target(raw: InferTargetResponse) -> Option<ResolvedDirectTa
         .ttl_ms
         .filter(|&ms| (1_000..=120_000).contains(&ms))
         .unwrap_or(DEFAULT_INFER_TARGET_TTL_MS);
+    let caps = WorkerAcpCapabilities::from_worker_json(
+        raw.capabilities.as_ref(),
+        raw.protocol_capabilities.as_ref(),
+    );
     Some(ResolvedDirectTarget {
         socket_path: sock_path,
         token: Some(token),
         message_path,
         account_id,
         ttl: Duration::from_millis(ttl_ms),
+        caps: Some(caps),
     })
 }
 
@@ -3189,5 +3428,387 @@ mod tests {
             plan.single_env_cold,
             "cold env with live sibling workers under d/ must use short single-env cold retry window"
         );
+    }
+
+    /// Spawn a mock worker answering `GET /internal/health` with `health` (token-gated) and
+    /// counting probes; every other path returns 404.
+    async fn spawn_mock_worker_health_uds(
+        sock_path: &Path,
+        token: &'static str,
+        health: serde_json::Value,
+    ) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::UnixListener::bind(sock_path).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_srv);
+                let health = health.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        let health = health.clone();
+                        async move {
+                            let authed = req
+                                .headers()
+                                .get(HEADER_KIN_INTERNAL_TOKEN)
+                                .and_then(|v| v.to_str().ok())
+                                == Some(token);
+                            let (status, body) = if req.method() == Method::GET
+                                && req.uri().path() == "/internal/health"
+                            {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                if authed {
+                                    (StatusCode::OK, health.to_string())
+                                } else {
+                                    (StatusCode::UNAUTHORIZED, "{}".to_owned())
+                                }
+                            } else {
+                                (StatusCode::NOT_FOUND, "{}".to_owned())
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (hits, handle)
+    }
+
+    /// Shape of craggemini 0.6.40 `/internal/health`: `acp_admission_v1` only in
+    /// `protocol_capabilities`, `acp_custom_agent_v1` only in the `capabilities` array.
+    fn craggemini_0640_health() -> serde_json::Value {
+        serde_json::json!({
+            "ok": true,
+            "capabilities": ["streaming", "acp_headless_v1", "provider_result_v2", "acp_custom_agent_v1"],
+            "protocol_capabilities": {
+                "provider_result_v2": true,
+                "acp_admission_v1": true,
+                "error_failoverable_v1": true
+            }
+        })
+    }
+
+    #[test]
+    fn worker_acp_capabilities_parse_matches_node_normalize_target_capabilities() {
+        let h = craggemini_0640_health();
+        let caps = WorkerAcpCapabilities::from_worker_json(
+            h.get("capabilities"),
+            h.get("protocol_capabilities"),
+        );
+        assert_eq!(caps.acp_admission_v1, Some(true));
+        assert_eq!(caps.acp_custom_agent_v1, Some(true));
+
+        // Older worker: no custom agent anywhere -> None (never emit custom_agent_profile).
+        let old = WorkerAcpCapabilities::from_worker_json(
+            Some(&serde_json::json!(["streaming"])),
+            Some(&serde_json::json!({ "acp_admission_v1": true })),
+        );
+        assert_eq!(old.acp_admission_v1, Some(true));
+        assert_eq!(old.acp_custom_agent_v1, None);
+
+        // Explicit protocol false is preserved; array membership still wins like Node.
+        let off = WorkerAcpCapabilities::from_worker_json(
+            None,
+            Some(&serde_json::json!({ "acp_custom_agent_v1": false })),
+        );
+        assert_eq!(off.acp_custom_agent_v1, Some(false));
+        assert!(WorkerAcpCapabilities::from_worker_json(None, None).is_empty());
+
+        // `/infer-target` passthrough.
+        let target = parse_valid_infer_target(InferTargetResponse {
+            direct: true,
+            reason: None,
+            socket_path: Some("/run/x/kernel.sock".to_owned()),
+            token: Some("tok-0123456789abcdef".to_owned()),
+            message_path: Some("/internal/v1/accounts/a1/messages".to_owned()),
+            account_id: Some("a1".to_owned()),
+            ttl_ms: Some(30_000),
+            capabilities: h.get("capabilities").cloned(),
+            protocol_capabilities: h.get("protocol_capabilities").cloned(),
+        })
+        .unwrap();
+        assert_eq!(
+            target.caps,
+            Some(WorkerAcpCapabilities {
+                acp_admission_v1: Some(true),
+                acp_custom_agent_v1: Some(true),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_target_capabilities_from_infer_target_without_extra_health_probe() {
+        let tmp = TestTempDir::new("cg-caps-it");
+        let host_sock = tmp.path.join("control.sock");
+        let worker_sock = tmp.path.join("worker.sock");
+        let env_id = "gemini-capsit0123456789ab";
+        let worker_tok = "tok-caps-infer-target-0000000000";
+        let (worker_health_hits, worker_srv) =
+            spawn_mock_worker_health_uds(&worker_sock, worker_tok, serde_json::json!({})).await;
+
+        let ctrl_listener = tokio::net::UnixListener::bind(&host_sock).unwrap();
+        let ctrl_hits = Arc::new(AtomicUsize::new(0));
+        let ctrl_hits_srv = Arc::clone(&ctrl_hits);
+        let worker_sock_str = worker_sock.to_string_lossy().into_owned();
+        let ctrl_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = ctrl_listener.accept().await {
+                let hits = Arc::clone(&ctrl_hits_srv);
+                let sock_str = worker_sock_str.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        let sock_str = sock_str.clone();
+                        async move {
+                            assert_eq!(req.uri().path(), "/infer-target");
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let h = craggemini_0640_health();
+                            let body = serde_json::json!({
+                                "direct": true,
+                                "socket_path": sock_str,
+                                "token": worker_tok,
+                                "message_path": format!("/internal/v1/accounts/{env_id}/messages"),
+                                "account_id": env_id,
+                                "capabilities": h["capabilities"],
+                                "protocol_capabilities": h["protocol_capabilities"],
+                                "ttl_ms": 30000
+                            });
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::new(env_id),
+            node_key: CompactString::new(format!("gemini_env:{env_id}")),
+            account_id: Some(CompactString::new(env_id)),
+            proxy_id: Some(CompactString::const_new("px-caps0001")),
+            proxy_url: Some("socks5://1.2.3.4:1080".to_owned()),
+            dataplane: CompactString::const_new("crag"),
+            ..Default::default()
+        };
+        let client = CragGeminiClient::new(
+            tmp.path.join("project"),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(host_sock);
+        let path = format!("/internal/v1/accounts/{env_id}/messages");
+        let caps = client
+            .resolve_target_capabilities(Some(&vm), &path, "gemini-4-neon")
+            .await;
+        assert_eq!(
+            caps,
+            Some(WorkerAcpCapabilities {
+                acp_admission_v1: Some(true),
+                acp_custom_agent_v1: Some(true),
+            })
+        );
+        assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
+        // Second resolution reuses the cached `/infer-target` target (same TTL as dispatch).
+        let again = client
+            .resolve_target_capabilities(Some(&vm), &path, "gemini-4-neon")
+            .await;
+        assert_eq!(again, caps);
+        assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            worker_health_hits.load(Ordering::SeqCst),
+            0,
+            "infer-target capabilities must not trigger a worker /internal/health probe"
+        );
+        ctrl_srv.abort();
+        worker_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_target_capabilities_probes_direct_worker_health_with_ttl_cache() {
+        let tmp = TestTempDir::new("cg-caps-uds");
+        let sock = tmp.path.join("explicit.sock");
+        let tok = "tok-caps-direct-health-00000000";
+        let (hits, srv) = spawn_mock_worker_health_uds(&sock, tok, craggemini_0640_health()).await;
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("genv-direct"),
+            node_key: CompactString::const_new("gemini_env:genv-direct"),
+            account_id: Some(CompactString::const_new("genv-direct")),
+            dataplane: CompactString::const_new("crag"),
+            ..Default::default()
+        };
+        // 1. Direct `KIN_CRAGGEMINI_SOCKET`-style worker WITHOUT a token: 401 -> None, cached short.
+        let client_no_tok = CragGeminiClient::new(
+            tmp.path.join("project"),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(sock.clone());
+        assert_eq!(
+            client_no_tok
+                .resolve_target_capabilities(
+                    Some(&vm),
+                    "/internal/v1/accounts/genv-direct/messages",
+                    "gemini-4-neon"
+                )
+                .await,
+            None
+        );
+
+        // 2. Same worker with sibling `kernel.json` token: auto-negotiates both ACP flags.
+        std::fs::write(
+            tmp.path.join("kernel.json"),
+            serde_json::json!({ "internal_token": tok }).to_string(),
+        )
+        .unwrap();
+        let client = CragGeminiClient::new(
+            tmp.path.join("project"),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(sock.clone());
+        let before = hits.load(Ordering::SeqCst);
+        let caps = client
+            .resolve_target_capabilities(
+                Some(&vm),
+                "/internal/v1/accounts/genv-direct/messages",
+                "gemini-4-neon",
+            )
+            .await;
+        assert_eq!(
+            caps,
+            Some(WorkerAcpCapabilities {
+                acp_admission_v1: Some(true),
+                acp_custom_agent_v1: Some(true),
+            })
+        );
+        // TTL cache: the second resolution does not re-probe the worker.
+        let _ = client
+            .resolve_target_capabilities(
+                Some(&vm),
+                "/internal/v1/accounts/genv-direct/messages",
+                "gemini-4-neon",
+            )
+            .await;
+        assert_eq!(hits.load(Ordering::SeqCst), before + 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_target_capabilities_probes_http_dataplane_health() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            let ok = req.uri().path() == "/internal/health"
+                                && req
+                                    .headers()
+                                    .get(HEADER_KIN_INTERNAL_TOKEN)
+                                    .and_then(|v| v.to_str().ok())
+                                    == Some("tok-http-caps");
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let body = if ok {
+                                // Older worker: admission only, NO custom agent.
+                                serde_json::json!({
+                                    "capabilities": ["streaming"],
+                                    "protocol_capabilities": { "acp_admission_v1": true }
+                                })
+                                .to_string()
+                            } else {
+                                "{}".to_owned()
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(if ok {
+                                        StatusCode::OK
+                                    } else {
+                                        StatusCode::UNAUTHORIZED
+                                    })
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        struct TokenFleet;
+        impl FleetSnapshotStore for TokenFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                Vec::new()
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+                Ok(Arc::from("tok-http-caps"))
+            }
+        }
+
+        let tmp = TestTempDir::new("cg-caps-http");
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("genv-http"),
+            node_key: CompactString::const_new("gemini_env:genv-http"),
+            account_id: Some(CompactString::const_new("genv-http")),
+            proxy_url: Some(format!("http://{addr}")),
+            dataplane: CompactString::const_new("http"),
+            worker_token_file: Some(tmp.path.join("token")),
+            ..Default::default()
+        };
+        let client = CragGeminiClient::new(
+            tmp.path.join("project"),
+            Arc::new(TokenFleet),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let caps = client
+            .resolve_target_capabilities(
+                Some(&vm),
+                "/internal/v1/accounts/genv-http/messages",
+                "gemini-4-neon",
+            )
+            .await;
+        assert_eq!(
+            caps,
+            Some(WorkerAcpCapabilities {
+                acp_admission_v1: Some(true),
+                acp_custom_agent_v1: None,
+            })
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        srv.abort();
     }
 }

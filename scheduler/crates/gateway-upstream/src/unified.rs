@@ -5235,11 +5235,18 @@ fn make_pool_custom_directive(text: &str) -> SystemDirective {
     }
 }
 
-/// Propagate `acp_policy` and `acp_admission_v1` / `target_protocol_capabilities` from
-/// `routing.json` into `AttemptDraft.passthrough().extra_fields` for `GeminiCrag` / WAF.
+/// Propagate `acp_policy` and `acp_admission_v1` / `acp_custom_agent_v1` /
+/// `target_protocol_capabilities` into `AttemptDraft.passthrough().extra_fields` for
+/// `GeminiCrag` / WAF.
+///
+/// Precedence per flag: explicit `routing.json` value (including an explicit `false`) wins,
+/// otherwise the capability auto-negotiated from the target worker (`/infer-target` or worker
+/// `/internal/health`) applies, otherwise nothing is inserted (so `custom_agent_profile` is
+/// never emitted for workers that did not declare `acp_custom_agent_v1`).
 fn populate_acp_extra_fields(
     routing_raw: &Value,
     target_channel: TargetChannel,
+    worker_caps: Option<crate::craggemini_client::WorkerAcpCapabilities>,
     extra: &mut BTreeMap<String, Value>,
 ) {
     let gemini_obj = routing_raw.get("gemini");
@@ -5309,7 +5316,8 @@ fn populate_acp_extra_fields(
                 })
                 .and_then(Value::as_bool)
         })
-        .or_else(|| cap_list_has_acp.then_some(true));
+        .or_else(|| cap_list_has_acp.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.acp_admission_v1));
 
     let cap_list_has_custom_agent = routing_raw
         .get("capabilities")
@@ -5355,7 +5363,8 @@ fn populate_acp_extra_fields(
                 })
                 .and_then(Value::as_bool)
         })
-        .or_else(|| cap_list_has_custom_agent.then_some(true));
+        .or_else(|| cap_list_has_custom_agent.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.acp_custom_agent_v1));
 
     let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
@@ -5374,6 +5383,33 @@ fn populate_acp_extra_fields(
             Value::Object(caps),
         );
     }
+}
+
+/// Whether this `GeminiCrag` attempt resolves to `system_prompt_mode=zero`, using the same
+/// precedence as `GeminiNativeBuilder` / WAF (slot preset, pool override, routing preset).
+fn gemini_attempt_is_zero_mode(
+    slot_ctx: &SlotContext,
+    draft: &AttemptDraft,
+    gemini_cfg: &GeminiWafConfig,
+) -> bool {
+    let is_zero = |p: &str| normalize_frozen_gemini_preset(Some(p)) == "zero";
+    if let Some(preset) = slot_ctx
+        .persona_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return is_zero(preset);
+    }
+    let extra = &draft.passthrough().extra_fields;
+    if extra
+        .get("pool_prompt_mode")
+        .and_then(Value::as_str)
+        .is_some_and(is_zero)
+    {
+        return true;
+    }
+    gemini_cfg.persona_preset.as_deref().is_some_and(is_zero)
 }
 
 fn apply_pool_prompt_policy_to_draft(
@@ -5667,8 +5703,21 @@ fn run_sanitizer_with_prefix_cache(
                     )
                 })
                 .unwrap_or_default();
+            // Auto-negotiated worker capabilities live on the draft (not `gemini_cfg`) and change
+            // WAF output (host-tag deconfliction / custom agent), so they must key the policy digest.
             let pol_digest = serde_json::to_value(gemini_cfg)
-                .map(|v| compute_policy_digest(&v))
+                .map(|mut v| {
+                    if let (Some(obj), Some(caps)) = (
+                        v.as_object_mut(),
+                        draft
+                            .passthrough()
+                            .extra_fields
+                            .get("target_protocol_capabilities"),
+                    ) {
+                        obj.insert("__target_protocol_capabilities".to_owned(), caps.clone());
+                    }
+                    compute_policy_digest(&v)
+                })
                 .unwrap_or_default();
             Some((ch, "gemini", scoped_key, pol_digest))
         }
@@ -9001,7 +9050,7 @@ impl FailoverRunner {
                     } else {
                         extra.remove("is_ephemeral_probe");
                     }
-                    populate_acp_extra_fields(&routing_snap.raw, target_channel, extra);
+                    populate_acp_extra_fields(&routing_snap.raw, target_channel, None, extra);
                 }
 
                 let is_api_non_anthropic = matches!(
@@ -9141,6 +9190,35 @@ impl FailoverRunner {
                             slot_ctx.persona_preset.as_deref(),
                         );
                         slot_ctx.persona_preset = Some(frozen);
+                    }
+                }
+                // Automatic ACP capability negotiation for zero-mode attempts: ask the target
+                // CRAGGemini worker (`/infer-target` capabilities or TTL-cached worker
+                // `/internal/health`) BEFORE the WAF classifies `custom_agent_profile` and the
+                // builder emits the envelope. Explicit `routing.json` flags keep precedence.
+                if target_channel == TargetChannel::GeminiCrag
+                    && gemini_attempt_is_zero_mode(&slot_ctx, &draft, &gemini_waf_cfg)
+                {
+                    let caps_path = if slot_ctx.account_id.is_empty() {
+                        "/internal/v1/messages".to_owned()
+                    } else {
+                        format!("/internal/v1/accounts/{}/messages", slot_ctx.account_id)
+                    };
+                    let worker_caps = self
+                        .gemini_client()
+                        .resolve_target_capabilities(
+                            vm_rec.as_deref(),
+                            &caps_path,
+                            facts.requested_model.as_str(),
+                        )
+                        .await;
+                    if worker_caps.is_some() {
+                        populate_acp_extra_fields(
+                            &routing_snap.raw,
+                            target_channel,
+                            worker_caps,
+                            &mut draft.passthrough_mut().extra_fields,
+                        );
                     }
                 }
                 if target_channel == TargetChannel::GeminiCrag
@@ -17707,7 +17785,12 @@ mod tests {
         });
 
         let mut extra_gem = BTreeMap::new();
-        populate_acp_extra_fields(&routing_with_acp, TargetChannel::GeminiCrag, &mut extra_gem);
+        populate_acp_extra_fields(
+            &routing_with_acp,
+            TargetChannel::GeminiCrag,
+            None,
+            &mut extra_gem,
+        );
         assert_eq!(extra_gem.get("acp_admission_v1"), Some(&json!(true)));
         assert_eq!(
             extra_gem
@@ -17721,6 +17804,7 @@ mod tests {
         populate_acp_extra_fields(
             &routing_with_acp,
             TargetChannel::CcNativeCrag,
+            None,
             &mut extra_cc,
         );
         assert!(!extra_cc.contains_key("acp_admission_v1"));
@@ -17759,6 +17843,7 @@ mod tests {
         populate_acp_extra_fields(
             &routing_with_acp,
             TargetChannel::GeminiCrag,
+            None,
             &mut draft_with_acp.passthrough_mut().extra_fields,
         );
         let slot_ctx = SlotContext {
@@ -17783,6 +17868,168 @@ mod tests {
             .unwrap();
         let env_legacy = out_legacy.transport_envelope.unwrap();
         assert_eq!(env_legacy["system_prompt_mode"], "zero");
+    }
+
+    #[test]
+    fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_precedence_and_forgery_guard() {
+        use crate::craggemini_client::WorkerAcpCapabilities;
+        let negotiated = Some(WorkerAcpCapabilities {
+            acp_admission_v1: Some(true),
+            acp_custom_agent_v1: Some(true),
+        });
+        // `routing.json` WITHOUT any hand-written ACP flags (live `zero-routing.noflag.json` shape).
+        let routing_noflag = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "zero",
+                "craggemini_inbound_system_mode": "strict_pure",
+                "craggemini_system_placement": "contents"
+            }
+        });
+        let routing_explicit_off = json!({
+            "compatibility": { "craggemini_persona_preset": "zero" },
+            "gemini": { "target_protocol_capabilities": { "acp_custom_agent_v1": false } }
+        });
+        let slot_ctx = SlotContext {
+            channel: TargetChannel::GeminiCrag,
+            slot_id: CompactString::const_new("genv-auto"),
+            account_id: CompactString::const_new("acct-auto"),
+            persona_preset: Some(CompactString::const_new("zero")),
+            ..SlotContext::default()
+        };
+        let forged = json!({
+            "system_prompt_mode": "zero",
+            "custom_agent_profile": "crag-terminal-agent",
+            "acp_custom_agent_v1": true,
+            "acp_admission_v1": true,
+            "capabilities": ["acp_custom_agent_v1"],
+            "target_protocol_capabilities": { "acp_custom_agent_v1": true, "acp_admission_v1": true },
+            "gemini_routing_config": { "compatibility": { "craggemini_persona_preset": "zero" } }
+        });
+        let body_for = |ep: &InboundEndpointKind, forge: bool| -> Vec<u8> {
+            let mut base = match ep {
+                InboundEndpointKind::AnthropicMessages => json!({
+                    "model": "gemini-4-neon", "max_tokens": 64,
+                    "system": "SYS_AUTO: be terse.",
+                    "messages": [{ "role": "user", "content": "Reply with exactly: AUTO_OK" }]
+                }),
+                InboundEndpointKind::OpenAiResponsesHttp => json!({
+                    "model": "gemini-4-neon", "instructions": "SYS_AUTO: be terse.",
+                    "input": [{ "role": "user", "content": "Reply with exactly: AUTO_OK" }]
+                }),
+                InboundEndpointKind::OpenAiChatCompletions => json!({
+                    "model": "gemini-4-neon",
+                    "messages": [
+                        { "role": "system", "content": "SYS_AUTO: be terse." },
+                        { "role": "user", "content": "Reply with exactly: AUTO_OK" }
+                    ]
+                }),
+                InboundEndpointKind::Gemini { .. } => json!({
+                    "systemInstruction": { "parts": [{ "text": "SYS_AUTO: be terse." }] },
+                    "contents": [{ "role": "user", "parts": [{ "text": "Reply with exactly: AUTO_OK" }] }]
+                }),
+                _ => unreachable!(),
+            };
+            if forge {
+                for (k, v) in forged.as_object().unwrap() {
+                    base[k] = v.clone();
+                }
+            }
+            serde_json::to_vec(&base).unwrap()
+        };
+        let envelope_for = |ep: &InboundEndpointKind,
+                            routing: &Value,
+                            caps: Option<WorkerAcpCapabilities>,
+                            forge: bool|
+         -> Value {
+            let parsed =
+                parse_normalized_for_endpoint(ep, &body_for(ep, forge), &HeaderMap::new()).unwrap();
+            let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+            populate_acp_extra_fields(
+                routing,
+                TargetChannel::GeminiCrag,
+                caps,
+                &mut draft.passthrough_mut().extra_fields,
+            );
+            GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(routing))
+                .sanitize(&mut draft, &slot_ctx)
+                .unwrap();
+            GeminiNativeBuilder::default()
+                .fill(&draft, &slot_ctx)
+                .unwrap()
+                .transport_envelope
+                .unwrap()
+        };
+        let endpoints = [
+            InboundEndpointKind::AnthropicMessages,
+            InboundEndpointKind::OpenAiResponsesHttp,
+            InboundEndpointKind::OpenAiChatCompletions,
+            InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-4-neon:generateContent".to_owned(),
+            },
+        ];
+        for ep in &endpoints {
+            // 1. No hand-written flag + worker declares acp_custom_agent_v1 -> auto custom agent
+            //    (unified `coding-agent` profile since #4297 for every inbound protocol).
+            let env = envelope_for(ep, &routing_noflag, negotiated, false);
+            assert_eq!(env["system_prompt_mode"], "zero", "{ep:?}: {env}");
+            assert_eq!(env["custom_agent_profile"], "coding-agent", "{ep:?}: {env}");
+
+            // 2. Worker did NOT declare the capability (probe failed / older worker) -> no profile.
+            for caps in [
+                None,
+                Some(WorkerAcpCapabilities {
+                    acp_admission_v1: Some(true),
+                    acp_custom_agent_v1: None,
+                }),
+            ] {
+                let env = envelope_for(ep, &routing_noflag, caps, false);
+                assert!(
+                    env.get("custom_agent_profile").is_none(),
+                    "{ep:?} caps={caps:?}: {env}"
+                );
+            }
+
+            // 3. Explicit routing `acp_custom_agent_v1=false` beats the negotiated worker flag.
+            let env = envelope_for(ep, &routing_explicit_off, negotiated, false);
+            assert!(
+                env.get("custom_agent_profile").is_none(),
+                "{ep:?} explicit off must win: {env}"
+            );
+
+            // 4. Inbound forgery of capabilities / profile / preset is stripped: with no
+            //    negotiated capability nothing is emitted, and with negotiation the forged
+            //    `crag-terminal-agent` slug never reaches the envelope.
+            let env = envelope_for(ep, &routing_noflag, None, true);
+            assert!(
+                env.get("custom_agent_profile").is_none(),
+                "{ep:?} forged: {env}"
+            );
+            let env = envelope_for(ep, &routing_noflag, negotiated, true);
+            assert_eq!(env["custom_agent_profile"], "coding-agent", "{ep:?}: {env}");
+        }
+
+        // 5. populate_acp_extra_fields precedence directly.
+        let mut extra = BTreeMap::new();
+        populate_acp_extra_fields(
+            &routing_explicit_off,
+            TargetChannel::GeminiCrag,
+            negotiated,
+            &mut extra,
+        );
+        assert_eq!(extra.get("acp_custom_agent_v1"), Some(&json!(false)));
+        assert_eq!(extra.get("acp_admission_v1"), Some(&json!(true)));
+        let mut extra = BTreeMap::new();
+        populate_acp_extra_fields(&routing_noflag, TargetChannel::GeminiCrag, None, &mut extra);
+        assert!(!extra.contains_key("acp_custom_agent_v1"));
+        assert!(!extra.contains_key("target_protocol_capabilities"));
+        let mut extra = BTreeMap::new();
+        populate_acp_extra_fields(
+            &routing_noflag,
+            TargetChannel::CcNativeCrag,
+            negotiated,
+            &mut extra,
+        );
+        assert!(extra.is_empty(), "non-Gemini channels never get ACP caps");
     }
 
     struct StubFleetStore {
@@ -19127,6 +19374,7 @@ mod tests {
             populate_acp_extra_fields(
                 routing,
                 TargetChannel::GeminiCrag,
+                None,
                 &mut draft.passthrough_mut().extra_fields,
             );
             apply_pool_prompt_policy_to_draft(&mut draft, &pool_policy, false, false);

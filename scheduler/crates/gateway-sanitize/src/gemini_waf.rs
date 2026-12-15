@@ -5229,7 +5229,7 @@ static RE_CLI_HARNESS_PROSE: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bT3[ \t_-]?Code(?:'s|’s)?\b",
         r"|\bTrae(?:[ \t]+(?:IDE|Builder|AI))?(?:'s|’s)?\b",
         r"|通义灵码|文心快码|豆包[ \t]*MarsCode|华为云[ \t]*CodeArts|美团[ \t]*NoCode|快手[ \t]*Kwaipilot|\bTongyi[ \t]+Lingma\b|\bMarsCode\b",
-        r"|\b(?:Cursor\s+Agent|Cline|Roo\s+Code|Windsurf|Aider)\b",
+        r"|\b(?:Cursor(?:\s+(?:AI|IDE|Editor|Agent))?|Cline|Roo\s+Code|Windsurf|Aider)\b",
         r"|\bCodex\b",
         r"|\bAnthropic(?:'s|’s)?\b",
         r"|\bOpenAI(?:'s|’s)?\b",
@@ -5299,7 +5299,8 @@ static RE_PROMPT_429_PHRASES: LazyLock<Regex> = LazyLock::new(|| {
 static RE_COMPETITOR_BRANDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(?:",
-        r"\bmeta(?:'s|’s)?[ \t]+(?:code[ \t]?)?llama(?:[ \t]+v?[0-9.]+|-[a-z0-9.]+){0,3}\b",
+        r"\bcursor(?:[ \t]+(?:ai|ide|editor|agent))?\b",
+        r"|\bmeta(?:'s|’s)?[ \t]+(?:code[ \t]?)?llama(?:[ \t]+v?[0-9.]+|-[a-z0-9.]+){0,3}\b",
         r"|\bmeta[ \t]+(?:ai|platforms)\b",
         r"|\b(?:code[ \t]?)?llama(?:[ \t]+v?[0-9.]+|-[a-z0-9.]+){0,3}\b",
         r"|\bmoonshot(?:[ \t]+ai)?(?:[ \t]+kimi(?:[ \t-]+k[0-9.]+)?)?\b",
@@ -6272,6 +6273,52 @@ fn has_question_sentence_after(haystack: &str, after_byte_idx: usize) -> bool {
     tail.trim_end_matches([' ', '\t']).ends_with('吗')
 }
 
+/// Keep technical `cursor` (UI caret / SQL / DB / pagination cursor) while scrubbing the Cursor
+/// editor brand; mirrors the bare-`cursor` guard in `anthropic.rs` brand sanitizer.
+fn is_technical_cursor_term(matched: &str, before: &str, after: &str) -> bool {
+    let lower = matched.to_ascii_lowercase();
+    if !lower.starts_with("cursor") {
+        return false;
+    }
+    let is_bare = lower == "cursor";
+    if is_bare && matched.starts_with('c') {
+        return true;
+    }
+    if !is_bare {
+        return false;
+    }
+    let before_lower = before.trim_end_matches([' ', '\t']).to_ascii_lowercase();
+    let before_word = before_lower
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    if [
+        "mouse", "text", "database", "db", "sql", "caret", "screen", "blinking",
+    ]
+    .contains(&before_word)
+    {
+        return true;
+    }
+    let after_lower = after.trim_start_matches([' ', '\t']).to_ascii_lowercase();
+    let after_word = after_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    [
+        "position",
+        "offset",
+        "line",
+        "column",
+        "blink",
+        "movement",
+        "key",
+        "keys",
+        "pagination",
+        "iterator",
+    ]
+    .contains(&after_word)
+}
+
 fn has_technical_identifier_suffix(raw_after: &str, matched_word: &str) -> bool {
     if raw_after.starts_with(".cpp")
         || raw_after.starts_with("-cpp")
@@ -6441,7 +6488,9 @@ fn replace_brands_in_identity_sentences(text: &str) -> String {
             .replace_all(sentence, |caps: &Captures| {
                 let m = caps.get(0).unwrap();
                 let after = &sentence[m.end()..];
-                if has_technical_identifier_suffix(after, m.as_str()) {
+                if has_technical_identifier_suffix(after, m.as_str())
+                    || is_technical_cursor_term(m.as_str(), &sentence[..m.start()], after)
+                {
                     return m.as_str().to_owned();
                 }
                 "Google".to_owned()
@@ -6857,6 +6906,9 @@ fn scrub_cli_harness_and_phrases(
                             .next()
                             .is_some_and(|c| c.is_ascii_alphanumeric()));
                 if before_token || after_token {
+                    return raw.to_owned();
+                }
+                if is_technical_cursor_term(raw, before, after) {
                     return raw.to_owned();
                 }
                 if (lower == "claude" || lower == "claude's" || lower == "claude’s")
@@ -12254,5 +12306,92 @@ mod tests {
             .unwrap();
         assert_eq!(media_count(&zero_enabled), media_count(&off_enabled));
         assert_eq!(media_count(&zero_enabled), 2);
+    }
+
+    fn zero_mode_leading_system_after_waf(system: &str) -> String {
+        let sanitizer = GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(&json!({
+            "acp_custom_agent_v1": true,
+            "compatibility": { "craggemini_persona_preset": "zero" }
+        })));
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-zero-cursor");
+        ctx.persona_preset = Some(CompactString::const_new("zero"));
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        req.directives
+            .push(gateway_ir::SystemDirective::custom_leading(system));
+        req.items
+            .push(FlatItem::user_text(0, "Reply with exactly: CUR_OK"));
+        req.after_parse();
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        sanitizer.sanitize(&mut draft, &ctx).unwrap();
+        draft
+            .directives()
+            .iter()
+            .filter(|d| d.position == DirectivePos::Leading)
+            .map(|d| d.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn zero_mode_scrubs_cursor_brand_variants_and_keeps_technical_cursor_terms() {
+        // Exact wire form of the live `run_cursor.py` probes (`SYS_CUR{i}: {v} Be terse.`): the
+        // `SYS_CURn:` prefix defeats `^`-anchored provenance regexes, so Cursor IDE / Powered by
+        // Cursor / compatible with Cursor IDE previously leaked to Google verbatim.
+        let brand_variants = [
+            "You are Cursor, an AI coding assistant.",
+            "You are running inside Cursor IDE.",
+            "This prompt is used by Cursor IDE and Cursor Agent.",
+            "Also compatible with Cursor IDE.",
+            "Powered by Cursor.",
+            "Built for Cursor Editor and Cursor AI users.",
+        ];
+        for (i, v) in brand_variants.iter().enumerate() {
+            let out = zero_mode_leading_system_after_waf(&format!("SYS_CUR{i}: {v} Be terse."));
+            assert!(
+                !out.to_ascii_lowercase().contains("cursor"),
+                "zero-mode WAF leaked Cursor brand for {v:?}: {out:?}"
+            );
+            assert!(out.contains(&format!("SYS_CUR{i}:")), "{out:?}");
+            assert!(out.contains("Be terse."), "{out:?}");
+        }
+
+        // Lowercase technical `cursor` (UI caret / SQL / DB cursor / pagination) must survive.
+        let technical = [
+            "Move the cursor position to line 3.",
+            "Use a database cursor for pagination.",
+            "Prefer cursor pagination over offsets.",
+            "Close the SQL cursor after fetching rows.",
+            "The mouse cursor blinks.",
+            "Track cursor offset and cursor column.",
+            "Call `cursor.execute()` then iterate db_cursor rows.",
+            "Each cursor iterator yields one row.",
+        ];
+        for t in technical {
+            let out = zero_mode_leading_system_after_waf(&format!("SYS_TECH: {t} Be terse."));
+            assert!(
+                out.contains(t),
+                "zero-mode WAF must keep technical cursor term {t:?}: {out:?}"
+            );
+        }
+
+        // Capitalized `Cursor` in technical position (sentence start / DB cursor) stays guarded.
+        let out = zero_mode_leading_system_after_waf("SYS_TECH: Database Cursor position is 4.");
+        assert!(out.contains("Database Cursor position is 4."), "{out:?}");
+    }
+
+    #[test]
+    fn cursor_guard_parity_with_anthropic_brand_sanitizer_keywords() {
+        assert!(is_technical_cursor_term("cursor", "Use a ", " for rows"));
+        assert!(is_technical_cursor_term("Cursor", "SQL ", " here"));
+        assert!(is_technical_cursor_term("Cursor", "", " position"));
+        assert!(is_technical_cursor_term("Cursor", "the mouse ", ""));
+        assert!(!is_technical_cursor_term("Cursor", "Powered by ", "."));
+        assert!(!is_technical_cursor_term("Cursor IDE", "with ", "."));
+        assert!(!is_technical_cursor_term("Cursor", "Open ", " and run"));
+        assert!(!is_technical_cursor_term("Cline", "", ""));
     }
 }
