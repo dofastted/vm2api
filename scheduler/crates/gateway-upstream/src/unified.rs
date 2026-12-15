@@ -3149,19 +3149,6 @@ fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
     cjk + non_cjk_bytes.div_ceil(3)
 }
 
-fn value_has_cache_control(v: &Value) -> bool {
-    match v {
-        Value::Object(map) => {
-            if map.get("cache_control").is_some_and(|cc| !cc.is_null()) {
-                return true;
-            }
-            map.values().any(value_has_cache_control)
-        }
-        Value::Array(arr) => arr.iter().any(value_has_cache_control),
-        _ => false,
-    }
-}
-
 fn estimate_value_tokens(v: &Value) -> u64 {
     match v {
         Value::String(s) => estimate_str_tokens_cjk_aware(s),
@@ -3176,67 +3163,100 @@ fn estimate_value_tokens(v: &Value) -> u64 {
     }
 }
 
-/// Estimate `(is_large_cold, estimated_uncached_tokens)` for Anthropic requests
-/// (parity with `src/lib/pool/quota-request-risk.mjs`).
-pub(crate) fn estimate_anthropic_large_cold(
-    raw_body: &[u8],
-    routing_raw: &Value,
-) -> (bool, Option<u64>) {
+#[derive(Clone, Copy)]
+struct AnthropicPromptRisk {
+    full: u64,
+    initial: u64,
+    threshold: u64,
+}
+
+impl AnthropicPromptRisk {
+    fn for_attempt(self, attempt_no: u32) -> (bool, Option<u64>) {
+        // A switch may land on a different account. Do not carry over a cache discount.
+        let tokens = if attempt_no > 1 {
+            self.full
+        } else {
+            self.initial
+        };
+        (self.threshold > 0 && tokens >= self.threshold, Some(tokens))
+    }
+}
+
+fn estimate_anthropic_large_cold(raw_body: &[u8], routing_raw: &Value) -> AnthropicPromptRisk {
     let threshold = routing_raw
         .get("quota")
         .and_then(|q| q.get("large_cold_uncached_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(100_000);
+    let fallback = AnthropicPromptRisk {
+        full: raw_body.len() as u64 / 4,
+        initial: raw_body.len() as u64 / 4,
+        threshold,
+    };
     if raw_body.len() < 32_000 {
-        return (false, Some((raw_body.len() as u64) / 4));
+        return AnthropicPromptRisk {
+            threshold: 0,
+            ..fallback
+        };
     }
     let Ok(val) = serde_json::from_slice::<Value>(raw_body) else {
-        let est = (raw_body.len() as u64) / 4;
-        return (threshold > 0 && est >= threshold, Some(est));
+        return fallback;
     };
-    let has_cc = value_has_cache_control(&val);
-    let mut segments: Vec<(bool, u64)> = Vec::new();
-    let mut push_segment = |item: &Value| {
-        segments.push((value_has_cache_control(item), estimate_value_tokens(item)));
+    // Only an explicit block breakpoint in the historical prefix is a hint.
+    // A tool schema/property named cache_control is data, not a cache hit.
+    let messages = val.get("messages").and_then(Value::as_array);
+    let last_assistant = messages.and_then(|msgs| {
+        msgs.iter()
+            .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("assistant"))
+    });
+    let mut full = 0;
+    let mut prefix = 0;
+    let mut push_segment = |item: &Value, historical: bool| {
+        full += estimate_value_tokens(item);
+        if historical
+            && item
+                .get("cache_control")
+                .and_then(|cc| cc.get("type"))
+                .and_then(Value::as_str)
+                == Some("ephemeral")
+        {
+            prefix = full;
+        }
     };
     if let Some(sys) = val.get("system") {
         if let Some(arr) = sys.as_array() {
             for item in arr {
-                push_segment(item);
+                push_segment(item, last_assistant.is_some());
             }
         } else {
-            push_segment(sys);
+            push_segment(sys, last_assistant.is_some());
         }
     }
     if let Some(tools) = val.get("tools").and_then(Value::as_array) {
         for tool in tools {
-            push_segment(tool);
+            push_segment(tool, last_assistant.is_some());
         }
     }
-    if let Some(msgs) = val.get("messages").and_then(Value::as_array) {
-        for msg in msgs {
+    if let Some(msgs) = messages {
+        for (i, msg) in msgs.iter().enumerate() {
+            let historical = last_assistant.is_some_and(|last| i <= last);
             if let Some(arr) = msg.get("content").and_then(Value::as_array) {
                 for block in arr {
-                    push_segment(block);
+                    push_segment(block, historical);
                 }
             } else {
-                push_segment(msg);
+                push_segment(msg, historical);
             }
         }
     }
-    let uncached = if has_cc {
-        if let Some(last_cc_idx) = segments.iter().rposition(|(cc, _)| *cc) {
-            segments[last_cc_idx + 1..].iter().map(|(_, t)| *t).sum()
-        } else {
-            0
-        }
-    } else if segments.is_empty() {
-        (raw_body.len() as u64) / 4
-    } else {
-        segments.iter().map(|(_, t)| *t).sum()
-    };
-    let is_large_cold = !has_cc && threshold > 0 && uncached >= threshold;
-    (is_large_cold, Some(uncached))
+    if full == 0 {
+        return fallback;
+    }
+    AnthropicPromptRisk {
+        full,
+        initial: full - prefix,
+        threshold,
+    }
 }
 
 /// Request-scoped model family classifier (#70 B2 fix):
@@ -7994,12 +8014,9 @@ impl FailoverRunner {
 
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
-        let (anthropic_is_large_cold, anthropic_uncached_tokens) =
-            if model_family == ModelFamily::Claude && !is_anthropic_count_tokens {
-                estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw)
-            } else {
-                (false, None)
-            };
+        let anthropic_prompt_risk = (model_family == ModelFamily::Claude
+            && !is_anthropic_count_tokens)
+            .then(|| estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw));
         let gemini_quota_group = if model_family == ModelFamily::Gemini {
             quota_group_for_model(facts.requested_model.as_str())
         } else {
@@ -8187,6 +8204,9 @@ impl FailoverRunner {
             } else {
                 Vec::new()
             };
+            let (anthropic_is_large_cold, anthropic_uncached_tokens) = anthropic_prompt_risk
+                .map(|risk| risk.for_attempt(attempt_no))
+                .unwrap_or((false, None));
             AcquireRequest {
                 request_id: scheduler_request_id.clone(),
                 attempt_no,
@@ -17875,7 +17895,7 @@ mod tests {
         let routing_default = json!({});
         let short = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#;
         assert_eq!(
-            estimate_anthropic_large_cold(short, &routing_default),
+            estimate_anthropic_large_cold(short, &routing_default).for_attempt(1),
             (false, Some((short.len() as u64) / 4))
         );
 
@@ -17885,19 +17905,46 @@ mod tests {
             "messages": [{"role": "user", "content": big_text}]
         }))
         .unwrap();
-        let (is_cold, est_cold) = estimate_anthropic_large_cold(&cold_body, &routing_default);
+        let (is_cold, est_cold) =
+            estimate_anthropic_large_cold(&cold_body, &routing_default).for_attempt(1);
         assert!(is_cold);
         assert!(est_cold.unwrap() >= 100_000);
 
-        let warm_body = serde_json::to_vec(&json!({
+        let mut body = json!({
             "model": "claude-sonnet-4-6",
             "system": [{"type": "text", "text": big_text, "cache_control": {"type": "ephemeral"}}],
             "messages": [{"role": "user", "content": "short follow-up"}]
-        }))
-        .unwrap();
-        let (is_warm_cold, est_warm) = estimate_anthropic_large_cold(&warm_body, &routing_default);
-        assert!(!is_warm_cold);
-        assert!(est_warm.unwrap() < 100);
+        });
+        let estimate = |body: &Value| {
+            estimate_anthropic_large_cold(&serde_json::to_vec(body).unwrap(), &routing_default)
+        };
+        // The first turn writes the prefix; it cannot assume a previous cache read.
+        let first = estimate(&body);
+        assert!(first.for_attempt(1).0);
+        body["messages"] = json!([
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"short follow-up"}
+        ]);
+        let follow_up = estimate(&body);
+        assert!(!follow_up.for_attempt(1).0);
+        assert!(follow_up.for_attempt(1).1.unwrap() < 100);
+        assert!(follow_up.for_attempt(2).0);
+        assert!(follow_up.for_attempt(2).1.unwrap() >= 100_000);
+
+        body["system"][0]["cache_control"] = Value::Null;
+        body["tools"] = json!([{"name":"read","input_schema":{"type":"object","properties":{
+            "cache_control":{"type":"string"}
+        }}}]);
+        assert!(estimate(&body).for_attempt(1).0);
+        body["tools"] = json!([]);
+        body["cache_control"] = json!({"type":"ephemeral"});
+        assert!(estimate(&body).for_attempt(1).0);
+        body["messages"][2]["content"] = json!([{
+            "type":"text","text":"长".repeat(110_000),"cache_control":{"type":"ephemeral"}
+        }]);
+        body["system"][0]["cache_control"] = json!({"type":"ephemeral"});
+        assert!(estimate(&body).for_attempt(1).0);
     }
 
     struct CaptureLogSink {
