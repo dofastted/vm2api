@@ -88,6 +88,16 @@ function OpenAIGates({
           达到停用线的窗口会直接停接，包含已有会话。
         </p>
       ) : null}
+      <StepperSetting
+        id='openai-daily-session-limit'
+        label='每日新会话上限'
+        desc='按账号统计可识别的新会话，跨槽共享。0 关闭；与 Claude 日限使用同一重置时区。无稳定标识的请求不计数。'
+        value={policy.daily_session_limit ?? 0}
+        min={0}
+        max={100000}
+        fallback={0}
+        onChange={(daily_session_limit) => onChange({ daily_session_limit })}
+      />
       <p className='rounded-md border bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground'>
         本地闸线只提前停止普通准入，不能解除上游硬限制；缺少或过期的用量数据显示为未知。
       </p>
@@ -241,6 +251,9 @@ export function OpenaiQuotaSection({
         ...(draft.new_session_ratio != null
           ? { new_session_ratio: draft.new_session_ratio }
           : {}),
+        ...(draft.daily_session_limit != null
+          ? { daily_session_limit: draft.daily_session_limit }
+          : {}),
       })
     } else if (dialog === 'concurrency') {
       onChange({ max_concurrency: draft.max_concurrency })
@@ -278,8 +291,19 @@ export function OpenaiQuotaSection({
             title='配额闸线'
             value={`${Math.round(effective.limit_5h * 100)}% / ${Math.round(effective.limit_7d * 100)}%`}
             desc={
-              effective.new_session_ratio
-                ? `5h / 7d 停用，${Math.round(effective.new_session_ratio * 100)}% 起仅续聊`
+              effective.new_session_ratio || effective.daily_session_limit
+                ? [
+                    '5h / 7d 停用',
+                    effective.new_session_ratio
+                      ? Math.round(effective.new_session_ratio * 100) +
+                        '% 起仅续聊'
+                      : '',
+                    effective.daily_session_limit
+                      ? '每日新会话 ' + effective.daily_session_limit + ' 个'
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join('，')
                 : '5h / 7d，本地软闸'
             }
             pending={pendingCards ? !!pendingCards.gates : pending}

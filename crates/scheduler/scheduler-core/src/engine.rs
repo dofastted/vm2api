@@ -5112,12 +5112,16 @@ impl SchedulerEngine {
                 }
             }
 
-            let daily_limit = DailySessionLedger::resolve_limit(
-                snap.raw.anthropic_quota.as_ref(),
-                node,
-                effective_plan_tier.as_deref(),
-                effective_override.as_ref(),
-            );
+            let daily_limit = if node.node_type == NodeType::CodexVm {
+                snap.raw.codex_quota.daily_session_limit
+            } else {
+                DailySessionLedger::resolve_limit(
+                    snap.raw.anthropic_quota.as_ref(),
+                    node,
+                    effective_plan_tier.as_deref(),
+                    effective_override.as_ref(),
+                )
+            };
             let node_daily_used = st.daily_sessions_used;
 
             let lease_id = if dry_run {
@@ -5172,13 +5176,21 @@ impl SchedulerEngine {
             let acc_key = DailySessionLedger::account_key(node);
             let is_summary_fork =
                 req.is_ephemeral_probe && req.session_id_source.as_deref() == Some("summary_fork");
-            let exempt = is_admin_pin || continuing_own_session || is_summary_fork;
-            let ok = if dry_run {
+            let exempt = is_admin_pin
+                || continuing_own_session
+                || is_summary_fork
+                || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
+            let daily_sid = DailySessionLedger::session_key(
+                node.node_type,
+                &req.api_key_scope.api_key_id,
+                &req.session_id,
+            );
+            let ok = if dry_run || !DailySessionLedger::countable(node.node_type, req) {
                 self.daily_ledger.is_available(
                     &acc_key,
                     daily_limit,
                     node_daily_used,
-                    Some(req.session_id.as_str()),
+                    Some(daily_sid.as_str()),
                     exempt,
                     tz,
                     now,
@@ -5189,7 +5201,7 @@ impl SchedulerEngine {
                     daily_limit,
                     node_daily_used,
                     &lease_id,
-                    &req.session_id,
+                    &daily_sid,
                     exempt,
                     tz,
                     now,
@@ -5799,10 +5811,25 @@ impl SchedulerEngine {
             };
 
             let continuing = ticket.continuing_node.as_ref() == Some(&node.node_key);
-            let continuing_known_session =
-                continuing || ticket.req.continuing_node_keys.contains(&node.node_key);
-            let continuing_own_session = ticket.own_continuing_node.as_ref()
-                == Some(&node.node_key)
+            // Queued tickets can outlive their sticky binding. A cross-day
+            // continuation must not spend a second daily seat on handoff.
+            let scoped_daily =
+                node.node_type == NodeType::CodexVm && snap.raw.codex_quota.daily_session_limit > 0;
+            let ledger_continuing = scoped_daily
+                && self.daily_ledger.is_session_continuing_for_account(
+                    &DailySessionLedger::account_key(node),
+                    &DailySessionLedger::session_key(
+                        node.node_type,
+                        &ticket.req.api_key_scope.api_key_id,
+                        &ticket.req.session_id,
+                    ),
+                    now,
+                );
+            let continuing_known_session = continuing
+                || ledger_continuing
+                || ticket.req.continuing_node_keys.contains(&node.node_key);
+            let continuing_own_session = ledger_continuing
+                || ticket.own_continuing_node.as_ref() == Some(&node.node_key)
                 || ticket.req.continuing_node_keys.contains(&node.node_key);
             let is_original_home = ticket
                 .machine_home_key
@@ -6378,7 +6405,11 @@ impl SchedulerEngine {
                 acc_key,
                 lease_snapshot.node_id.as_str(),
                 &lease_snapshot.lease_id,
-                &lease_snapshot.session_key.session_id,
+                &DailySessionLedger::session_key(
+                    lease_snapshot.node_type,
+                    &lease_snapshot.session_key.api_key_id,
+                    &lease_snapshot.session_key.session_id,
+                ),
                 tz,
                 now,
             ) {

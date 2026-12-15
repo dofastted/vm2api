@@ -716,6 +716,12 @@ pub fn normalize_openai_quota_policy(raw: Option<&Value>) -> Value {
     {
         result["new_session_ratio"] = num(value);
     }
+    if let Some(value) = at(src, "daily_session_limit")
+        .and_then(Value::as_f64)
+        .filter(|v| v.fract() == 0.0 && (1.0..=100000.0).contains(v))
+    {
+        result["daily_session_limit"] = num(value);
+    }
     result
 }
 

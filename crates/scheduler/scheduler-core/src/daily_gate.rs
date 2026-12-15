@@ -117,6 +117,34 @@ impl DailySessionLedger {
         gate.tier_limits.get(tier_key).copied().unwrap_or(0)
     }
 
+    /// Persist a scoped digest, never a caller key or raw Codex session ID.
+    pub fn session_key(kind: NodeType, api_key_id: &str, sid: &CompactString) -> CompactString {
+        if kind != NodeType::CodexVm || sid.is_empty() {
+            return sid.clone();
+        }
+        use sha2::{Digest, Sha256};
+        let scope = api_key_id.trim().as_bytes();
+        let digest = Sha256::new()
+            .chain_update((scope.len() as u64).to_be_bytes())
+            .chain_update(scope)
+            .chain_update(sid.as_bytes())
+            .finalize();
+        CompactString::from(format!("openai:{digest:x}"))
+    }
+
+    pub fn countable(kind: NodeType, req: &scheduler_proto::AcquireRequest) -> bool {
+        // A resolved previous_response_id already points at the root. A random ID,
+        // unresolved response reference or content-derived guess is not a new chat.
+        kind != NodeType::CodexVm
+            || (!req.is_ephemeral_probe
+                && !req.session_id.is_empty()
+                && !req.session_id.starts_with("resp_")
+                && matches!(
+                    req.session_id_source.as_deref(),
+                    Some("explicit" | "explicit_cache" | "subagent")
+                ))
+    }
+
     pub fn account_key(node: &BackendNodeConfig) -> CompactString {
         node.account_session_key
             .as_ref()
@@ -208,10 +236,13 @@ impl DailySessionLedger {
             .or_insert_with(|| Mutex::new(AccountDailyState::default()));
         let mut st = entry.lock();
         st.ensure_day(bucket, now_ms);
-        if st.is_session_known(session_id) || st.is_session_continuing(session_id, now_ms) {
+        if st.is_session_continuing(session_id, now_ms) {
             return true;
         }
-        if st.effective_used().max(node_telemetry_used) >= limit {
+        // Each racing lease owns its reservation. Losing the first lease must not
+        // release a seat still held by another attempt for the same session.
+        if !st.is_session_known(session_id) && st.effective_used().max(node_telemetry_used) >= limit
+        {
             return false;
         }
         st.pending_leases

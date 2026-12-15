@@ -12,6 +12,7 @@ description = "vm2 scheduler topology builder (TOPO): Node scheduler-runtime.mjs
 scheduler-proto.workspace = true
 # The tier / quota-group / park-reason regexes (all ASCII, no lookaround).
 regex.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 # JS semantics (Number(), String(), Math.round), routing normalizers and the ICU time-zone table.
 vm2-core.workspace = true

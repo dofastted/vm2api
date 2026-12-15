@@ -1388,6 +1388,7 @@ export type VmSchedulingInherited = {
 
 export type OpenAIQuotaPolicy = {
   new_session_ratio?: number
+  daily_session_limit?: number
   limit_5h: number
   limit_7d: number
   max_concurrency: number

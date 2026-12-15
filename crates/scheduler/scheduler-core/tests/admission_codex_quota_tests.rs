@@ -203,6 +203,7 @@ fn codex_soft_quota_uses_snapshot_fraction_not_hardcoded_95() {
         config_version: 1,
         codex_quota: CodexQuotaPolicy {
             new_session_ratio: 0.0,
+            daily_session_limit: 0,
             limit_5h: 0.8,
             limit_7d: 1.0,
         },
@@ -285,6 +286,7 @@ fn missing_codex_quota_object_defaults_to_legacy_95_percent() {
 fn invalid_quota_fraction_falls_back_to_legacy_95() {
     let policy = CodexQuotaPolicy {
         new_session_ratio: 0.0,
+        daily_session_limit: 0,
         limit_5h: f64::NAN,
         limit_7d: 1.0,
     };
@@ -332,6 +334,7 @@ fn claude_nodes_follow_control_plane_quota_gate_instead_of_fixed_95() {
         config_version: 1,
         codex_quota: CodexQuotaPolicy {
             new_session_ratio: 0.0,
+            daily_session_limit: 0,
             limit_5h: 1.0,
             limit_7d: 1.0,
         },
@@ -542,6 +545,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
             config_version: 1,
             codex_quota: CodexQuotaPolicy {
                 new_session_ratio: 0.0,
+                daily_session_limit: 0,
                 limit_5h: 0.80,
                 limit_7d: 0.95,
             },
@@ -1694,6 +1698,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
             config_version: version,
             codex_quota: CodexQuotaPolicy {
                 new_session_ratio: 0.0,
+                daily_session_limit: 0,
                 limit_5h: 1.0,
                 limit_7d: 1.0,
             },
@@ -2242,6 +2247,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
 fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
     let policy = CodexQuotaPolicy {
         new_session_ratio: 0.0,
+        daily_session_limit: 0,
         limit_5h: 0.90,
         limit_7d: 0.95,
     };
@@ -2650,6 +2656,7 @@ fn codex_new_session_gate_respects_own_pin_and_hard_stop() {
         config_version: 1,
         codex_quota: CodexQuotaPolicy {
             new_session_ratio: 0.9,
+            daily_session_limit: 0,
             limit_5h: 1.0,
             limit_7d: 1.0,
         },
@@ -2738,4 +2745,178 @@ fn codex_new_session_gate_respects_own_pin_and_hard_stop() {
         let (ok, no) = filter_members_for(&snap, &snap.raw.pools[0], &req, &nodes, now, None, None);
         assert_eq!(ok.len(), want, "now={now} {no:?}");
     }
+}
+
+#[tokio::test]
+async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::{
+        BootstrapRequest, CommitRequest, DrainRequest, ReleaseOutcome, ReleaseRequest, Role,
+    };
+    let day = 1_765_065_600_000;
+    let boot = |slot: &str, account: &str, now: u64, rows, limit| {
+        let engine =
+            SchedulerEngine::with_clock(EngineOptions::default(), Arc::new(ManualClock::new(now)));
+        let mut node = codex_node(slot, None, None);
+        node.account_session_key = Some(account.into());
+        node.capacity.max_concurrency = if slot == "queue" { 1 } else { 8 };
+        node.capacity.max_sessions = 8;
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "ep1".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![node.clone()],
+                pools: vec![pool_with(node)],
+                codex_quota: CodexQuotaPolicy {
+                    daily_session_limit: limit,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            daily_session_creations: rows,
+            ..Default::default()
+        });
+        engine
+    };
+    let request = |key: &str, sid: &str, source: &str| {
+        let mut req = make_req("gpt-5.1-codex", ModelFamily::Openai);
+        req.request_id = format!("r-{key}-{sid}").into();
+        req.session_id = sid.into();
+        req.session_id_source = Some(source.into());
+        req.api_key_scope.api_key_id = key.into();
+        req.api_key_scope.allowed_pool_ids = vec![req.origin_pool_id.clone()];
+        req.api_key_scope.default_pool_id = Some(req.origin_pool_id.clone());
+        req.no_queue = true;
+        req
+    };
+    let finish = |e: &SchedulerEngine, id: CompactString, commit: bool| {
+        if commit {
+            e.commit(CommitRequest {
+                lease_id: id.clone(),
+            });
+        }
+        e.release(ReleaseRequest {
+            lease_id: id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    };
+    let drain = |e: &SchedulerEngine| {
+        e.drain_persistence(DrainRequest {
+            max_items: 100,
+            ack_batch_id: None,
+            ack_only: false,
+        })
+        .unwrap()
+        .daily_session_creations
+    };
+    let e = boot("one", "openai:a", day, vec![], 1);
+    for source in ["generated_random", "derived_first_turn", "derived_digest"] {
+        let a = e.acquire(request("alpha", source, source)).await.unwrap();
+        finish(&e, a.lease_id, true);
+    }
+    let a = e
+        .acquire(request("alpha", "cancelled", "explicit"))
+        .await
+        .unwrap();
+    assert!(
+        e.acquire(request("alpha", "racing", "explicit"))
+            .await
+            .is_err()
+    );
+    finish(&e, a.lease_id, false);
+    let b = e
+        .acquire(request("alpha", "shared", "explicit"))
+        .await
+        .unwrap();
+    finish(&e, b.lease_id, true);
+    let rows = drain(&e);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].platform.as_str(), "openai");
+    assert_eq!(rows[0].account_key.as_str(), "openai:a");
+    assert!(!rows[0].session_id.contains("shared"));
+    let same = boot("two", "openai:a", day + 1000, rows.clone(), 1);
+    assert!(
+        same.acquire(request("beta", "shared", "explicit"))
+            .await
+            .is_err()
+    );
+    assert!(
+        same.acquire(request("alpha", "fresh", "explicit"))
+            .await
+            .is_err()
+    );
+    let resume = same
+        .acquire(request("alpha", "shared", "explicit"))
+        .await
+        .unwrap();
+    finish(&same, resume.lease_id, true);
+    assert!(drain(&same).is_empty());
+    let other = boot("two", "openai:b", day + 1000, rows.clone(), 1);
+    assert!(
+        other
+            .acquire(request("alpha", "fresh", "explicit"))
+            .await
+            .is_ok()
+    );
+    let queued = boot("queue", "openai:a", day + 86_400_000, rows.clone(), 1);
+    let blocker = queued
+        .acquire(request("alpha", "busy", "generated_random"))
+        .await
+        .unwrap();
+    let mut resume = request("alpha", "shared", "explicit");
+    resume.no_queue = false;
+    let pending = queued.acquire(resume);
+    tokio::pin!(pending);
+    tokio::select! {
+        result = &mut pending => panic!("continuation did not wait: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+    }
+    finish(&queued, blocker.lease_id, false);
+    let resumed = tokio::time::timeout(std::time::Duration::from_secs(1), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    finish(&queued, resumed.lease_id, true);
+    assert!(drain(&queued).is_empty());
+    assert!(
+        queued
+            .acquire(request("alpha", "after-queue", "explicit"))
+            .await
+            .is_ok()
+    );
+    let next = boot("two", "openai:a", day + 86_400_000, rows.clone(), 1);
+    let old = next
+        .acquire(request("alpha", "shared", "explicit"))
+        .await
+        .unwrap();
+    finish(&next, old.lease_id, true);
+    assert!(
+        next.acquire(request("alpha", "fresh", "explicit"))
+            .await
+            .is_ok()
+    );
+    let off = boot("two", "openai:a", day + 1000, rows, 0);
+    let new = off
+        .acquire(request("alpha", "new", "explicit"))
+        .await
+        .unwrap();
+    finish(&off, new.lease_id, true);
+    assert!(drain(&off).is_empty());
+}
+
+#[test]
+fn pending_retry_keeps_its_reservation_if_the_first_attempt_rolls_back() {
+    use scheduler_core::daily_gate::DailySessionLedger;
+    let ledger = DailySessionLedger::new();
+    let key = CompactString::from("openai:a");
+    for lease in ["first", "retry"] {
+        assert!(ledger.try_reserve(&key, 1, 0, &lease.into(), &"a".into(), false, "UTC", 1000));
+    }
+    ledger.rollback(&key, &"first".into());
+    assert!(!ledger.try_reserve(&key, 1, 0, &"other".into(), &"b".into(), false, "UTC", 1000));
+    ledger.rollback(&key, &"retry".into());
+    assert!(ledger.try_reserve(&key, 1, 0, &"other".into(), &"b".into(), false, "UTC", 1000));
 }
