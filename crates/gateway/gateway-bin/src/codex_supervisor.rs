@@ -1950,7 +1950,40 @@ impl CodexKernelSupervisor {
                     .as_ref()
                     .and_then(|c| c.bin_digest.clone())
             });
-        let shared_stale = shared_paths.sock_path.exists()
+        // The old container may have owned the adopted daemon. A matching binary
+        // marker can outlive its listener. Never signal the old namespace's PID.
+        let shared_gone = is_exclusive_leader
+            && self.mode == CodexKernelMode::Shared
+            && !codex_vms.is_empty()
+            && std::env::var("KIN_CRS_MOCK").ok().as_deref() != Some("1")
+            && matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(HEALTH_TIMEOUT_MS),
+                    tokio::net::UnixStream::connect(&shared_paths.sock_path),
+                ).await,
+                Ok(Err(e)) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound)
+            );
+        let mut recycled_shared = false;
+        let mut failed = Vec::new();
+        if shared_gone {
+            // Recovery cannot interrupt a live stream. Unrelated in-flight requests
+            // must not suppress the only exclusive pass after a handover.
+            let result = self
+                .reconcile_shared_codex_accounts_verified(codex_vms, routing, 3)
+                .await;
+            if result.ok {
+                recycled_shared = true;
+                self.stats.recycle_performed.fetch_add(1, Ordering::Relaxed);
+            } else {
+                failed.push("shared".to_owned());
+                warn!(
+                    missing = result.missing.len(),
+                    "shared Codex handover recovery failed"
+                );
+            }
+        }
+        let shared_stale = !shared_gone
+            && shared_paths.sock_path.exists()
             && running_shared_digest.as_deref() != Some(target_digest.as_str());
 
         let per_slot_ids: Vec<(String, Option<String>)> = self
@@ -1985,17 +2018,16 @@ impl CodexKernelSupervisor {
                 "inflight_busy"
             };
             return RecycleOutcome {
-                checked: false,
-                recycled_shared: false,
+                checked: shared_gone,
+                recycled_shared,
                 recycled_per_slot: Vec::new(),
                 deferred,
-                failed: Vec::new(),
+                failed,
                 skipped_reason: Some(reason.to_owned()),
                 current_digest,
             };
         }
 
-        let mut recycled_shared = false;
         if shared_stale {
             info!(
                 from = ?running_shared_digest,
@@ -2014,7 +2046,6 @@ impl CodexKernelSupervisor {
         }
 
         let mut recycled_per_slot = Vec::new();
-        let mut failed = Vec::new();
         for vm_id in stale_per_slots {
             match self.stop_per_slot_codex_kernel(&vm_id).await {
                 Ok(()) => {
@@ -2224,4 +2255,42 @@ pub fn spawn_startup_shared_reconcile(
             );
         }
     });
+}
+
+#[cfg(test)]
+mod handover_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[tokio::test]
+    async fn handover_recovers_a_dead_same_digest_socket_only_when_exclusive() {
+        let root = std::env::temp_dir().join(format!("bg-{}", Uuid::new_v4().simple()));
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
+        supervisor.mode = CodexKernelMode::Shared;
+        let paths = supervisor.shared_paths();
+        fs::create_dir_all(&paths.run_dir).unwrap();
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        // Deliberately non-executable: recovery must surface the failed restart.
+        fs::write(bin, b"stub").unwrap();
+        fs::write(
+            &paths.bin_marker_path,
+            supervisor.current_bin_digest().unwrap(),
+        )
+        .unwrap();
+        let listener = UnixListener::bind(&paths.sock_path).unwrap();
+        let slots = [json!({"id":"local"})];
+        let routing = json!({});
+        let run = |leader| supervisor.recycle_stale_codex_kernels(leader, 1, &slots, &routing);
+        assert!(run(true).await.failed.is_empty());
+        assert_eq!(supervisor.stats.reconcile_runs.load(Ordering::Relaxed), 0);
+        drop(listener);
+        assert!(run(false).await.failed.is_empty());
+        assert_eq!(supervisor.stats.reconcile_runs.load(Ordering::Relaxed), 0);
+        let result = run(true).await;
+        assert_eq!(result.failed, ["shared"]);
+        assert!(!result.recycled_shared);
+        assert!(supervisor.stats.reconcile_runs.load(Ordering::Relaxed) > 0);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
