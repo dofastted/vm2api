@@ -144,11 +144,11 @@ test('loadChangelog reads the warehouse CHANGELOG.md', () => {
   const entries = loadChangelog(path.resolve(import.meta.dirname, '../..'))
   assert.ok(entries.length >= 3)
   assert.equal(
-    entries.some((e) => e.version === '1.2.6'),
+    entries.some((e) => e.version === '2.0.0'),
     true,
   )
   assert.equal(
-    entries.some((e) => e.version === '1.0.0'),
+    entries.some((e) => e.version === '1.5.000'),
     true,
   )
 })
