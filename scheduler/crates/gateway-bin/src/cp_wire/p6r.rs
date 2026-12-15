@@ -3390,19 +3390,16 @@ impl SlotCredRuntime for P6Runtime {
                 Err(r.error.or(r.code).unwrap_or_else(|| "reload failed".into()))
             }
         } else {
-            let b = vm2_slot::lifecycle::SlotRuntime::start_ready(
-                rt,
-                &o,
-                vm2_slot::lifecycle::StartOpts {
-                    recreate: false,
-                    bind_subscription: false,
-                    by: "credential",
-                    pinned_image_id: None,
-                    allow_missing_credential: false,
-                    use_installed_crag: false,
-                },
-            )
-            .await;
+            // On its own task: a client that goes away mid-import does not cancel the boot
+            // halfway (Node never aborts a request's work on disconnect; the kernel install
+            // routes run detached the same way).
+            let rt = self.slots.runtime.clone();
+            let b = run_detached(async move {
+                vm2_slot::lifecycle::SlotRuntime::start_ready(rt.as_ref(), &o, import_start_opts())
+                    .await
+            })
+            .await
+            .ok_or_else(|| "runtime start failed (task aborted)".to_owned())?;
             if b.ok {
                 Ok(b.runtime.map(|x| val(&x)).unwrap_or(Value::Null))
             } else {
@@ -3447,14 +3444,24 @@ impl SlotCredRuntime for P6Runtime {
         self.client_sync(vm).await
     }
 
+    /// `writeSlotSeedFiles(project, vm, null, { routing, existingSettings?, replaceEnv? })`
+    /// (vm2-hostports `seed`, golden-checked against Node): see [`write_slot_seed`].
     fn write_seed_files(
         &self,
         vm: &Value,
-        _existing: Option<&Value>,
-        _replace_env: Option<bool>,
+        existing: Option<&Value>,
+        replace_env: Option<bool>,
     ) -> Value {
-        tracing::warn!(vm = %s(vm, "id"), "[p6r] writeSlotSeedFiles is not ported");
-        json!({ "wrote": false, "error": "seed_unported" })
+        let d = &self.host.exec_deps;
+        write_slot_seed(
+            &d.project_root,
+            &d.env,
+            (d.now_ms)(),
+            &(d.routing)(),
+            vm,
+            existing,
+            replace_env,
+        )
     }
 
     fn host_kind(&self, vm: &Value) -> String {
@@ -3649,5 +3656,76 @@ impl SlotCredRuntime for P6Runtime {
 
     async fn codex_refresh_credential(&self, vm: &Value) -> Result<Value, CodexCredError> {
         self.codex_cred.codex_refresh_credential(vm).await
+    }
+}
+
+/// `writeSlotSeedFiles(projectRoot, vm, null, { routing, existingSettings?, replaceEnv? })`
+/// (slot-seed.mjs:137): the controller-side `vms/<id>/cli-home/.claude/{settings.json,
+/// claude.setting, kin-seed.json}` (a KVM guest's `/home/kincli` is that directory over 9p, a
+/// Docker slot bind-mounts it) and, for a slot with a device id, `.claude.json`'s profile. The
+/// credential import calls it with the routing only (import-commit.mjs:550: no VM-native telemetry
+/// flag, settings merged from the local file) right after the identity / timezone sync, so the
+/// seed follows the committed record (`TZ` / `LANG` / `LC_ALL`, kin-seed `timezone` / `locale` /
+/// machine-profile fields, `seeded_at`); the create's seed (`seedFreshCliHome`) was written from
+/// the record before the import. A failure is a warning: Node's import ignores it, and the
+/// panel's seed route reads `wrote` (H11CREATE).
+fn write_slot_seed(
+    project_root: &std::path::Path,
+    env: &vm2_slot::env::SlotEnv,
+    now_ms: i64,
+    routing: &Value,
+    vm: &Value,
+    existing: Option<&Value>,
+    replace_env: Option<bool>,
+) -> Value {
+    let root = project_root.to_string_lossy().to_string();
+    let clock = vm2_slot::util::FixedClock(now_ms);
+    let cx = vm2_hostports::seed::SeedCtx {
+        project_root: &root,
+        env,
+        clock: &clock,
+    };
+    let vm_obj = match from_serde(vm) {
+        JsValue::Object(o) => o,
+        _ => JsObject::new(),
+    };
+    let opts = vm2_hostports::seed::WriteOpts {
+        existing_settings: existing.map(from_serde),
+        replace_env: replace_env.unwrap_or(false),
+        crag_native_telemetry: false,
+        routing: Some(from_serde(routing)),
+        disable_nonessential_traffic: None,
+    };
+    match vm2_hostports::seed::write_slot_seed_files(&cx, &vm_obj, None, &opts) {
+        Ok(o) => to_serde(&JsValue::Object(o)),
+        Err(e) => {
+            let code = e.code_or("seed_write_failed");
+            tracing::warn!(vm = %s(vm, "id"), code = %code, "[p6r] writeSlotSeedFiles failed: {e}");
+            json!({ "wrote": false, "error": code })
+        }
+    }
+}
+
+/// Run `fut` on its own task and wait for its result. Dropping the caller (an HTTP request whose
+/// client disconnected) leaves the task running to the end instead of cancelling it at an
+/// arbitrary await. `None` = the task panicked or was aborted.
+async fn run_detached<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    tokio::spawn(fut).await.ok()
+}
+
+/// `startSlotReady(existing, project, { routing, allowMissingCredential: true })` of the credential
+/// import (import-commit.mjs:343-347): the kernel of a slot that has no credential yet (every
+/// new slot: create skips it as `no_credential`) is started and judged ready without one, then
+/// the import hands it the credential.
+fn import_start_opts() -> vm2_slot::lifecycle::StartOpts {
+    vm2_slot::lifecycle::StartOpts {
+        recreate: false,
+        bind_subscription: false,
+        by: "credential",
+        pinned_image_id: None,
+        allow_missing_credential: true,
+        use_installed_crag: false,
     }
 }

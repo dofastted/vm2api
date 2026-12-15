@@ -2,7 +2,8 @@
 //!
 //! - registry: `vms/<id>.json` through vm2-slot [`VmStore`], the 24-hour recycle bin, and the PG
 //!   `vms` mirror — `PgVmMirror::reconcile_startup` runs once on the leader and never rebuilds or
-//!   upserts a slot whose row is in the persistent pending-delete queue;
+//!   upserts a slot whose row is in the persistent pending-delete queue; every record write reaches
+//!   the mirror through the store's write hook (H11, Node `setVmWriteHook`);
 //! - the per-slot serial executor (`SlotLifecycle::exec`, Node's `withVmLock`);
 //! - the Docker Engine client on the daemon socket (`VM2D_DOCKER_SOCKET`, default
 //!   `/var/run/docker.sock`);
@@ -87,6 +88,10 @@ pub struct SlotPlane {
     pub kernel_watch: std::sync::OnceLock<KernelWatchView>,
     /// `syncNodeLocalEgress` (activation task + `onNodesChanged`).
     pub local_egress: Arc<LocalEgressSync>,
+    /// RFPUB: late-attached `HostCredentialsService::refresh_publisher()` (`ClusterRefreshPublisher`,
+    /// preserving local UDS, cluster-node SSH 2x retry, and custom-erofs KVM `kin-slot-agent`
+    /// projection) bound by `control_plane.rs` Step 6a into [`crate::cp_wire::console::MirroringRefreshPublisher`].
+    pub refresh_publisher: Arc<std::sync::OnceLock<Arc<dyn vm2_oauth::worker::RefreshPublisher>>>,
 }
 
 /// What `diagnoseSlotServices`' `watchdogCheck` reads (`kernelFaults`, `watchdog.restartsInWindow`).
@@ -96,6 +101,14 @@ pub struct KernelWatchView {
 }
 
 impl SlotPlane {
+    /// Attach `HostCredentialsService::refresh_publisher()` to the single-writer refresh pipeline.
+    pub fn attach_refresh_publisher(
+        &self,
+        publisher: Arc<dyn vm2_oauth::worker::RefreshPublisher>,
+    ) {
+        let _ = self.refresh_publisher.set(publisher);
+    }
+
     /// Every slot record in file-name order (`listVms` without the views).
     pub fn records(&self) -> Vec<JsObject> {
         vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir())
@@ -930,7 +943,6 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     let leader = i.leader;
     let root = project_root.to_string_lossy().into_owned();
     let clock: Arc<dyn SlotClock> = Arc::new(SlotSystemClock);
-    let vm_store = Arc::new(VmStore::new(root.clone(), clock.clone()));
     let trash = Arc::new(SlotTrash::new(root.clone(), clock.clone()));
     let mirror = Arc::new(PgVmMirror::new(
         store.db().pool(vm2_store::pool::PoolRole::Write).clone(),
@@ -938,6 +950,16 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         clock.clone(),
         None,
     ));
+    // H11: Node's `initVmDbSync` → `setVmWriteHook` (vm-db-sync.mjs:544-548): every slot-record
+    // write is queued for the PG `vms` row, each flush ends with `notifyDbTablesMutated(['vms'])`
+    // (the store's cache routing). Installed on the plane's store and as the process hook (stores
+    // built ad hoc, the S2b identity writers). The hook only queues; it never touches vm.json.
+    let cache = store.cache().clone();
+    let write_hook = mirror.start_write_through(Some(Arc::new(move |tables: &[&str]| {
+        cache.on_tables_mutated(tables)
+    })));
+    vm2_slot::vm_file::set_process_write_hook(Some(write_hook.clone()));
+    let vm_store = Arc::new(VmStore::new(root.clone(), clock.clone()).with_write_hook(write_hook));
     let reconcile = if leader {
         log_trash_maintenance("startup", &trash.maintain());
         match mirror.reconcile_startup(&vm_store).await {
@@ -1129,10 +1151,25 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     });
 
     // Credential refresh: the single writer is kin-worker with --attempt-guard.
+    // RFPUB + H11: mirror the refreshed credential metadata to vm.json (triggering PG write-through)
+    // and then delegate projection to HostCredentialsService::refresh_publisher() attached in
+    // control_plane.rs Step 6a (preserving local UDS, cluster-node SSH 2x retry, and custom-KVM).
+    let refresh_publisher: Arc<std::sync::OnceLock<Arc<dyn vm2_oauth::worker::RefreshPublisher>>> =
+        Arc::new(std::sync::OnceLock::new());
     let mut executor = vm2_oauth::worker::WorkerExecutor::new(&project_root);
     if let Some(bin) = refresh_worker_bin(|k| env.get(k)) {
         executor.bin = bin;
     }
+    executor.publisher = Arc::new(crate::cp_wire::console::MirroringRefreshPublisher {
+        vm_store: vm_store.clone(),
+        mirror: crate::cp_wire::console::RefreshMirror {
+            lifecycle: tracker.clone(),
+            machine_profile: Some(crate::cp_wire::console::machine_profile_hook(
+                identity.clone(),
+            )),
+        },
+        delegate: refresh_publisher.clone(),
+    });
     let refresh = Arc::new(vm2_oauth::refresh::RefreshCoordinator::new(
         &project_root,
         Arc::new(executor),
@@ -1164,6 +1201,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         probe: std::sync::OnceLock::new(),
         kernel_watch: std::sync::OnceLock::new(),
         local_egress,
+        refresh_publisher,
     })
 }
 

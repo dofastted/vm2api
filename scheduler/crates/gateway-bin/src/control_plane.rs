@@ -439,6 +439,7 @@ impl ControlPlaneRuntime {
             Arc::clone(&vm_store),
             host_plane.node_runtime(),
         ));
+        slot_plane.attach_refresh_publisher(credentials.refresh_publisher());
 
         // 6b. LiveSources (`WorkerHealthCache`, `KernelFaults`, `HostMemoryPressure`,
         //     `ClusterManager`) attached to `wiring.rs` 238 node-gate telemetry.

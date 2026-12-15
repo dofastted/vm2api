@@ -225,8 +225,9 @@ pub trait SlotCredRuntime: Send + Sync {
     /// `syncClaudeClientCredentials(workerExec)` → `{ ok, ... }`.
     async fn client_credentials_sync(&self, vm: &Value) -> Value;
     /// `writeSlotSeedFiles(project, vm, null, { routing, existingSettings?, replaceEnv? })` → the
-    /// written seed (`{ wrote, settings, claude_setting, kin_seed }`); the import commit passes
-    /// no options and ignores the answer.
+    /// written seed (`{ wrote, settings, claude_setting, kin_seed }`); `{ wrote: false, error }` =
+    /// Node's throw (the panel seed route answers `seed_publish_failed`, nothing published). The
+    /// import commit passes no options and ignores the answer.
     fn write_seed_files(
         &self,
         vm: &Value,

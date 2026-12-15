@@ -146,6 +146,140 @@ pub fn notify_credentials_sync(project_root: &std::path::Path, vm: &Value) {
     });
 }
 
+/// What the post-refresh vm.json mirror needs (`persistOauthToVm`'s tracker and
+/// `ensureVmSlotMachineProfile`).
+#[derive(Clone)]
+pub(crate) struct RefreshMirror {
+    /// `activeLifecycleTracker` (the `auto_close_cancelled` event of a cleared pending auto-close).
+    pub lifecycle: Arc<dyn vm2_oauth::lifecycle::LifecycleSink>,
+    pub machine_profile: Option<vm2_oauth::import::MachineProfileHook>,
+}
+
+/// H11 `mirrorWorkerCredentialsToVm(vmPath, homeDir)` (oauth-credentials.mjs:1248): the refreshed
+/// panel credential's metadata (never a token) onto the slot record — `claude.*`, the auth
+/// cooldown and no-credential park cleared, a pending auto-close cancelled (`refresh_recovered`).
+/// The transform is the one the monitor / panel refresh use (`persist_oauth_to_vm`, written back
+/// whole, `refresh_record::write_whole_record`). It runs inside the refresh's credential locks
+/// (Node: inside `withCredentialRefreshLock`) and writes under the record lock, not through the
+/// slot queue: a caller already on the slot's queue (in-hop refresh, bring-up probe) would wait
+/// for itself. The exit on disk is kept (`VmStore::patch`). No record / no grant → nothing.
+pub(crate) fn mirror_refreshed_credential(
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm_id: &str,
+    home: &std::path::Path,
+    mirror: &RefreshMirror,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let Some(cred) = vm2_oauth::credfile::read_worker_credential_file(home) else {
+        return Ok(false);
+    };
+    let present = |k: &str| cred.get(k).is_some_and(|v| vm2_oauth::js::truthy(Some(v)));
+    if !present("access_token") && !present("refresh_token") {
+        return Ok(false);
+    }
+    let mut calls = Vec::new();
+    let opts = vm2_oauth::import::PersistOptions {
+        machine_profile: mirror.machine_profile.clone(),
+        ..Default::default()
+    };
+    let written = vm_store
+        .patch(vm_id, |vm| {
+            crate::cp_wire::refresh_record::write_whole_record(vm, |v| {
+                calls = vm2_oauth::import::persist_oauth_to_vm(v, &cred, &opts, now_ms);
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    for call in calls {
+        mirror.lifecycle.call(call);
+    }
+    Ok(written.is_some())
+}
+
+/// `ensureVmSlotMachineProfile(vm, { accountUuid, email, orgUuid, timezoneHint })` of
+/// `persistOauthToVm` (oauth-credentials.mjs:1343-1356) over the S2b identity — the panel's
+/// `persist_profile_hook` with `SlotIdentity::ensure_profile` (p6r `ensure_machine_profile`).
+pub(crate) fn machine_profile_hook(
+    identity: Arc<vm2_slot::identity::source::SlotIdentity>,
+) -> vm2_oauth::import::MachineProfileHook {
+    use vm2_slot::jscompat_local::json::JsObject;
+    Arc::new(move |vm: &mut Value| {
+        let claude = vm.get("claude").cloned().unwrap_or(Value::Null);
+        let hint = |k: &str| {
+            claude
+                .get(k)
+                .filter(|v| vm2_oauth::js::truthy(Some(v)))
+                .map(|v| JsValue::from(vm2_oauth::js::str_or_empty(Some(v)).as_str()))
+                .unwrap_or(JsValue::Null)
+        };
+        let tz =
+            vm2_panel::handlers::slots::summary::valid_timezone(vm.pointer("/proxy/geo/timezone"))
+                .or_else(|| {
+                    vm2_panel::handlers::slots::summary::valid_timezone(vm.get("timezone"))
+                });
+        let mut hints = JsObject::new();
+        hints.set("accountUuid", hint("account_uuid"));
+        hints.set("email", hint("email"));
+        hints.set("orgUuid", hint("org_uuid"));
+        if let Some(tz) = &tz {
+            hints.set("timezoneHint", tz.as_str());
+        }
+        let mut opts = JsObject::new();
+        opts.set("forceReseed", false);
+        let JsValue::Object(mut o) = vm2_slot::json_bridge::from_serde(vm) else {
+            return;
+        };
+        let ensured =
+            identity.ensure_profile(&mut o, &JsValue::Object(hints), &JsValue::Object(opts));
+        *vm = vm2_slot::json_bridge::to_serde(&JsValue::Object(o));
+        if let (Some(p), Some(m)) = (ensured.profile, vm.as_object_mut()) {
+            for k in ["timezone", "locale"] {
+                let missing = !m.get(k).is_some_and(|v| vm2_oauth::js::truthy(Some(v)));
+                if let Some(v) = p.get(k).filter(|v| v.truthy()) {
+                    if missing {
+                        m.insert(k.into(), vm2_slot::json_bridge::to_serde(v));
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// RFPUB + H11 post-refresh publisher for `vm2-oauth`'s single-writer worker refresh pipeline:
+///
+/// 1. Mirrors refreshed credential metadata (never tokens) into `vms/<id>.json` via
+///    [`mirror_refreshed_credential`] (which also triggers H11 PG `vms` write-through);
+/// 2. Delegates credential projection to [`vm2_hostports::credentials::HostCredentialsService`]'s
+///    [`vm2_cluster::node_runtime::ClusterRefreshPublisher`] (attached in `control_plane.rs` Step
+///    6a), preserving local UDS kernel sync, cluster-node SSH 2x 200ms retry, and custom-erofs KVM
+///    `kin-slot-agent` NDJSON-over-UDS projection.
+pub(crate) struct MirroringRefreshPublisher {
+    pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
+    pub mirror: RefreshMirror,
+    pub delegate: Arc<std::sync::OnceLock<Arc<dyn vm2_oauth::worker::RefreshPublisher>>>,
+}
+
+#[async_trait::async_trait]
+impl vm2_oauth::worker::RefreshPublisher for MirroringRefreshPublisher {
+    async fn after_refresh(&self, vm_id: &str, slot_dir: &std::path::Path) -> Result<(), String> {
+        // slot-oauth.mjs:540-546: seal (done by the worker), mirror to vm.json, then project.
+        mirror_refreshed_credential(
+            &self.vm_store,
+            vm_id,
+            &slot_dir.join("cli-home"),
+            &self.mirror,
+            vm2_oauth::js::now_ms(),
+        )?;
+        let Some(delegate) = self.delegate.get() else {
+            tracing::warn!(
+                vm = %vm_id,
+                "[rfpub] HostCredentialsService refresh publisher not attached yet; refusing projection (fail-closed)"
+            );
+            return Err("credential refresh publisher delegate not attached".into());
+        };
+        delegate.after_refresh(vm_id, slot_dir).await
+    }
+}
+
 /// Code returned when an optional credential step backend is not attached.
 pub const CONSOLE_CREDENTIALS_UNPORTED: &str = "console_credentials_unported";
 

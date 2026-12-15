@@ -237,6 +237,24 @@ impl SlotLifecycle {
         bind_subscription: bool,
         actor: &str,
     ) -> Result<Done, StepError> {
+        // H11-WDSTALE: an automatic boot (watchdog / activation revive) decides from a record
+        // snapshot taken before it queued; an operator stop that ran on this queue in between has
+        // already recorded `stopped`. Re-read here, on the slot's queue, and boot only a slot that
+        // is still recorded `running`. Recover's own power-on calls `power_on` directly and is not
+        // affected.
+        if by == StartBy::Auto {
+            let status = self
+                .read(id)
+                .map(|vm| str_or_empty(vm.get("status")).to_lowercase());
+            if status.as_deref() != Some("running") {
+                let now = status.as_deref().unwrap_or("missing").to_owned();
+                return Err(StepError::new(
+                    409,
+                    "revive_not_running",
+                    &format!("slot is recorded {now:?}; automatic boot skipped"),
+                ));
+            }
+        }
         let started = self.power_on(id, by, bind_subscription).await?;
         self.deps.watchdog.release_install_hold(id);
         if let Some(pending) = pending_auto_stop(&started.vm) {
@@ -394,6 +412,76 @@ impl SlotLifecycle {
             extra,
             status: 200,
         })
+    }
+
+    /// H12-KVMREBOOT: the kernel watchdog's full VM reboot of a local KVM slot whose container runs
+    /// but whose guest kernel did not come back from a kernel restart (Node has no such step; its
+    /// watchdog only boots a slot whose container is gone). On the slot's queue:
+    ///
+    /// * re-read the record; not recorded `running` (an operator stop got in first) → 409
+    ///   `revive_not_running`, nothing touched (same rule as H11-WDSTALE);
+    /// * runtime stop (fails → 500 `runtime_stop_failed`). Unlike [`Self::restart_route`] the record
+    ///   is not marked `stopped` and `schedule_off` is left alone;
+    /// * `power_on(StartBy::Auto)`: the exit port's `boot(BootKind::Revive)` keeps the bound exit or
+    ///   refuses the boot, never rebinds; on success the kernel-install safety hold is released
+    ///   like a start;
+    /// * a failed power-on leaves the slot 不可调度 `runtime_start_failed` (detail: the boot's code)
+    ///   unless it already carries a reason, so no traffic goes to a dead slot; the watchdog's
+    ///   healthy branch lifts that lock once the kernel answers again (`STALE_RUNTIME_LOCK_MS`).
+    pub(crate) async fn reboot_route(&self, id: &str) -> Result<Done, StepError> {
+        let existing = self.read(id);
+        let status = existing
+            .as_ref()
+            .map(|vm| str_or_empty(vm.get("status")).to_lowercase());
+        let Some(existing) = existing.filter(|_| status.as_deref() == Some("running")) else {
+            let now = status.as_deref().unwrap_or("missing").to_owned();
+            return Err(StepError::new(
+                409,
+                "revive_not_running",
+                &format!("slot is recorded {now:?}; automatic reboot skipped"),
+            ));
+        };
+        let halt = self.deps.runtime.stop(&existing).await;
+        if !halt.ok {
+            return Err(StepError::new(
+                500,
+                "runtime_stop_failed",
+                halt.error.as_deref().unwrap_or("runtime stop failed"),
+            ));
+        }
+        match self.power_on(id, StartBy::Auto, false).await {
+            Ok(started) => {
+                self.deps.watchdog.release_install_hold(id);
+                let mut extra = JsObject::new();
+                extra.set("halt", halt.action.clone());
+                extra.set("boot_ok", started.boot.ok);
+                Ok(Done {
+                    vm: Some(started.vm),
+                    extra,
+                    status: 200,
+                })
+            }
+            Err(e) => {
+                let now = self.now();
+                let mut detail = JsObject::new();
+                detail.set("code", e.code.as_str());
+                self.patch(id, |record| {
+                    migrate_schedule_record(record);
+                    if record.get("unschedulable").is_some_and(JsValue::truthy) {
+                        return Patch::Skip;
+                    }
+                    let _ = apply_unschedulable(
+                        record,
+                        "runtime_start_failed",
+                        Some(JsValue::Object(detail)),
+                        now,
+                    );
+                    Patch::Mutated
+                })
+                .await;
+                Err(e)
+            }
+        }
     }
 
     /// `POST /vms/:id/reload` — the execution layer rewrites worker/kernel

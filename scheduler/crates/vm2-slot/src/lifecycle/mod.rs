@@ -111,6 +111,9 @@ pub enum SlotCmd {
     Restart {
         bind_subscription: bool,
     },
+    /// H12-KVMREBOOT (kernel watchdog only, no Node counterpart): runtime stop then an automatic
+    /// power-on of a slot still recorded `running`; the record is never marked 关机.
+    Reboot,
 }
 
 impl SlotCmd {
@@ -124,6 +127,7 @@ impl SlotCmd {
             SlotCmd::Reset { .. } => "reset",
             SlotCmd::Patch { .. } => "patch",
             SlotCmd::Restart { .. } => "restart",
+            SlotCmd::Reboot => "reboot",
         }
     }
 
@@ -256,6 +260,7 @@ impl SlotLifecycle {
             SlotCmd::Restart { bind_subscription } => {
                 self.restart_route(vm_id, bind_subscription).await
             }
+            SlotCmd::Reboot => self.reboot_route(vm_id).await,
         }
     }
 

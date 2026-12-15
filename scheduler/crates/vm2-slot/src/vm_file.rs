@@ -312,8 +312,46 @@ fn read_record_file(path: &str) -> Option<JsObject> {
     }
 }
 
+// ---------------------------------------------------------------- process write hook (H11)
+//
+// Node has one `setVmWriteHook` for the whole process: every `atomicWriteJson` of the slot tree
+// reaches it, whoever wrote. The control plane also writes records through stores built ad hoc
+// (`fill_timezone`) and through the S2b identity writers ([`write_record_keep_exit`]), which hold
+// no [`VmStore`]. A store without its own hook, and those writers, report to this process hook.
+
+fn process_hook() -> &'static std::sync::RwLock<Option<Arc<dyn VmWriteHook>>> {
+    static HOOK: std::sync::OnceLock<std::sync::RwLock<Option<Arc<dyn VmWriteHook>>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(Default::default)
+}
+
+static PROCESS_HOOK_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Install (or clear) the process-wide write hook (the PG write-through, at boot).
+pub fn set_process_write_hook(hook: Option<Arc<dyn VmWriteHook>>) {
+    *process_hook().write().unwrap_or_else(|p| p.into_inner()) = hook;
+}
+
+/// Swallowed failures of the process hook (writes outside a hooked [`VmStore`]).
+pub fn process_hook_failures() -> u64 {
+    PROCESS_HOOK_FAILURES.load(Ordering::Relaxed)
+}
+
+fn notify_process(path: &str, record: &JsValue) {
+    let hook = process_hook()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(h) = hook {
+        if h.on_vm_write(path, record).is_err() {
+            PROCESS_HOOK_FAILURES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Write a slot record file that is not reached through a [`VmStore`] (S2b identity writers):
-/// under the record lock, keeping the exit on disk. Returns whether an exit change was dropped.
+/// under the record lock, keeping the exit on disk, reported to the process write hook like
+/// Node's `atomicWriteJson`. Returns whether an exit change was dropped.
 pub fn write_record_keep_exit(
     path: &str,
     record: &JsObject,
@@ -322,11 +360,9 @@ pub fn write_record_keep_exit(
     with_record_lock(path, || {
         let mut next = record.clone();
         let kept = read_record_file(path).is_some_and(|cur| keep_current_exit(&cur, &mut next));
-        write_atomic_text(
-            path,
-            &jsjson::stringify_pretty(&JsValue::Object(next)),
-            mode,
-        )?;
+        let written = JsValue::Object(next);
+        write_atomic_text(path, &jsjson::stringify_pretty(&written), mode)?;
+        notify_process(path, &written);
         Ok(kept)
     })
 }
@@ -390,11 +426,15 @@ impl VmStore {
         Ok(self.record_path(id))
     }
 
+    /// The store's hook, else the process hook ([`set_process_write_hook`]).
     fn notify(&self, path: &str, record: &JsValue) {
-        if let Some(hook) = &self.hook {
-            if hook.on_vm_write(path, record).is_err() {
-                self.hook_failures.fetch_add(1, Ordering::Relaxed);
+        match &self.hook {
+            Some(hook) => {
+                if hook.on_vm_write(path, record).is_err() {
+                    self.hook_failures.fetch_add(1, Ordering::Relaxed);
+                }
             }
+            None => notify_process(path, record),
         }
     }
 
@@ -562,26 +602,32 @@ impl VmStore {
         own_exit: Option<&JsValue>,
     ) -> Result<bool, VmFileError> {
         let path = self.checked_path(id)?;
+        // Node `atomicWriteJson(file, prevVmRaw)` reports the restored text to the write hook too.
+        let put_raw = |path: &str| -> Result<bool, VmFileError> {
+            write_atomic_text(path, raw, Some(0o600))?;
+            if let Ok(v) = jsjson::parse(raw) {
+                self.notify(path, &v);
+            }
+            Ok(false)
+        };
         with_record_lock(&path, || {
             let Ok(JsValue::Object(mut prev)) = jsjson::parse(raw) else {
-                write_atomic_text(&path, raw, Some(0o600))?;
-                return Ok(false);
+                return put_raw(&path);
             };
             let Some(cur) = read_record_file(&path) else {
-                write_atomic_text(&path, raw, Some(0o600))?;
-                return Ok(false);
+                return put_raw(&path);
             };
             // `own_exit` = `Some(null)` when the operation's own door write left no exit.
             let ours = own_exit.is_some_and(|p| {
                 cur.get("proxy").filter(|c| c.truthy()) == Some(p).filter(|p| p.truthy())
             });
             if ours || !keep_current_exit(&cur, &mut prev) {
-                write_atomic_text(&path, raw, Some(0o600))?;
-                return Ok(false);
+                return put_raw(&path);
             }
             self.exit_kept.fetch_add(1, Ordering::Relaxed);
-            let text = jsjson::stringify_pretty(&JsValue::Object(prev));
-            write_atomic_text(&path, &text, Some(0o600))?;
+            let kept = JsValue::Object(prev);
+            write_atomic_text(&path, &jsjson::stringify_pretty(&kept), Some(0o600))?;
+            self.notify(&path, &kept);
             Ok(true)
         })
     }

@@ -75,6 +75,32 @@ pub enum Admit {
     ExclusiveBusy,
 }
 
+/// `admissionWaiters--` (crag-subscription.mjs:1223 `finally`), cancellation included.
+struct WaiterGuard<'a>(&'a HostSubscription);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        g.admission_waiters = g.admission_waiters.saturating_sub(1);
+    }
+}
+
+/// `if (reserved) runtimeReservations.delete(vm.id)` (crag-subscription.mjs:1228 `finally`),
+/// cancellation included. `reserved` is set by `admit_start` once it took the seat.
+struct ReservationGuard<'a> {
+    sub: &'a HostSubscription,
+    id: String,
+    reserved: bool,
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.reserved {
+            self.sub.lock().runtime_reservations.remove(&self.id);
+        }
+    }
+}
+
 impl HostSubscription {
     /// `refreshExpired(hostId, previous, background, { forceStatusCheck })`.
     pub async fn refresh_expired(
@@ -231,13 +257,28 @@ impl HostSubscription {
             }
             g.admission_waiters += 1;
         }
-        let mut reserved = false;
+        // Node releases both in `finally` (crag-subscription.mjs:1223 / :1228); here the guards
+        // also release them when this future is dropped (a request whose client went away), or a
+        // cancelled start would keep the slot reserved (`crag_slot_start_busy` for every later
+        // start of it, the watchdog's included) and the waiter count would creep up to 32.
+        let waiting = WaiterGuard(self);
+        let mut reservation = ReservationGuard {
+            sub: self,
+            id: id.clone(),
+            reserved: false,
+        };
         let denial: Option<Value> = {
             let _queue = self.admission_queue.lock().await;
             let r = self
-                .admit_start(vm, prefer, install, bind_subscription, &mut reserved)
+                .admit_start(
+                    vm,
+                    prefer,
+                    install,
+                    bind_subscription,
+                    &mut reservation.reserved,
+                )
                 .await;
-            self.lock().admission_waiters -= 1;
+            drop(waiting);
             match r {
                 Ok(d) => d,
                 Err(e) => {
@@ -260,9 +301,7 @@ impl HostSubscription {
             Some(d) => d,
             None => self.admitted_start(&id, start).await,
         };
-        if reserved {
-            self.lock().runtime_reservations.remove(&id);
-        }
+        drop(reservation);
         out
     }
 
