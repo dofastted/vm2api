@@ -1255,7 +1255,7 @@ fn report_spec(raw: Js<'_>, cron: &str) -> Value {
     })
 }
 
-const NOTIFY_EVENTS: [(&str, bool); 23] = [
+const NOTIFY_EVENTS: [(&str, bool); 24] = [
     ("pool_empty", true),
     ("pool_low", true),
     ("pool_recovered", true),
@@ -1274,6 +1274,7 @@ const NOTIFY_EVENTS: [(&str, bool); 23] = [
     ("pool_quota_7d_recovered", true),
     ("vm_down", true),
     ("anthropic_400_burst", true),
+    ("account_upstream_error_burst", false),
     ("platform_error_spike", true),
     ("server_resource_high", true),
     ("subscription_expiring", true),
@@ -1338,6 +1339,8 @@ pub fn normalize_notify(raw: Js<'_>) -> Value {
         "thresholds": {
             "anthropic_400_window_min": th_("anthropic_400_window_min", 1.0, 120.0, 10.0),
             "anthropic_400_threshold": th_("anthropic_400_threshold", 1.0, 10_000.0, 20.0),
+            "account_error_window_min": th_("account_error_window_min", 1.0, 60.0, 5.0),
+            "account_error_threshold": th_("account_error_threshold", 1.0, 10_000.0, 5.0),
             "platform_error_rate_pct": th_("platform_error_rate_pct", 1.0, 100.0, 15.0),
             "platform_error_min_req": th_("platform_error_min_req", 1.0, 100_000.0, 30.0),
             "cpu_pct": th_("cpu_pct", 10.0, 100.0, 90.0),

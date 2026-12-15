@@ -1406,6 +1406,50 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
             },
         }));
     }
+    // #3846: per-account confirmed Codex upstream overload bursts (strict opt-in, one card per incident).
+    if ev.get("account_upstream_error_burst") == Some(&Value::Bool(true)) {
+        for row in arr(snap.get("account_overload_bursts")) {
+            let id = to_js_string_or_empty(row.get("account_id"));
+            if !ACCOUNT_HASH_RE.is_match(&id) {
+                continue;
+            }
+            let short = &id[..8];
+            let label = if truthy(row.get("slot_label")) {
+                to_js_string(row.get("slot_label"))
+            } else {
+                format!("账号 #{short}")
+            };
+            let th_or = |k: &str| match nn(th.get(k)) {
+                Some(v) => to_js_string(Some(v)),
+                None => "5".into(),
+            };
+            out.push(json!({
+                "fingerprint": format!("account_upstream_error_burst:openai:{id}"),
+                "event_type": "account_upstream_error_burst",
+                "platform": "openai",
+                "severity": "p1",
+                "title": format!("GPT 账号上游过载 · {label}"),
+                "debounce_sec": 0,
+                "repeat_on_cooldown": false,
+                "supports_recovery": false,
+                // Report the count in details, not as an escalation value: one card per incident.
+                "details": [
+                    format!(
+                        "近 {} 分钟：{} 次上游过载，涉及 {} 个请求（阈值 {} 次）。",
+                        th_or("account_error_window_min"),
+                        to_js_string(row.get("attempts")),
+                        to_js_string(row.get("requests")),
+                        th_or("account_error_threshold"),
+                    ),
+                    format!(
+                        "账号 #{short} · 涉及 {} 个槽位 · 最近一次 {}",
+                        to_js_string(row.get("slots")),
+                        to_js_string(row.get("last_at")),
+                    ),
+                ],
+            }));
+        }
+    }
     let err_rate = num_or(th.get("platform_error_rate_pct"), 15.0);
     let err_min = num_or(th.get("platform_error_min_req"), 30.0);
     if let Some(r5) = snap.get("recent_5m").filter(|v| truthy(Some(v))) {
@@ -1655,4 +1699,54 @@ pub fn detect_operational_signals(snap: &Value, cfg: &Value, now: f64) -> Vec<Va
 /// `${x}` of a JS value (undefined → "undefined").
 pub fn js_s(v: Js<'_>) -> String {
     to_js_string(v)
+}
+
+static ACCOUNT_HASH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-f0-9]{64}$").expect("static regex"));
+static SLOT_ALIAS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[\p{L}\p{N} _.-]{1,48}$").expect("static regex"));
+
+/// errors.mjs `safeSlotAlias(value)`: a short display-safe slot label or `None`.
+pub fn safe_slot_alias(v: Js<'_>) -> Option<String> {
+    let label = match v {
+        Some(Value::String(s)) => s.trim(),
+        _ => return None,
+    };
+    if label.is_empty() || !SLOT_ALIAS_RE.is_match(label) {
+        return None;
+    }
+    let lv = json!(label);
+    let cut = vm2_core::errors::sanitize_error_summary(Some(&lv), Some(&json!(48)))?;
+    (cut == label).then(|| label.to_owned())
+}
+
+/// snapshot.mjs `queryAccountOverloadBursts` SQL (PG; `$1` since ISO, `$2` until ISO, `$3` threshold).
+/// Only confirmed Codex overloads carry this scope; the window is by completion time (a long
+/// stream may have started before it). Node writes a hashed `account_id`; Rust tags the attempt and
+/// keeps the raw id for diagnostics, so group by `overload_account` first, never the raw id.
+pub const ACCOUNT_OVERLOAD_BURSTS_SQL: &str = "SELECT COALESCE(error_details_json::json->>'overload_account', account_id) AS account_id, \
+     MIN(error_details_json::json->>'slot_label') AS label, MIN(vm_id) AS slot_id, \
+     COUNT(DISTINCT vm_id)::bigint AS slots, COUNT(*)::bigint AS attempts, \
+     COUNT(DISTINCT request_id)::bigint AS requests, MAX(completed_at) AS last_at \
+     FROM request_attempts \
+     WHERE error_scope = 'codex_upstream_overload' AND completed_at > $1 AND completed_at <= $2 \
+     GROUP BY 1 HAVING COUNT(*) >= $3 \
+     ORDER BY COUNT(*) DESC, 1";
+
+/// `queryAccountOverloadBursts` row mapping: `{ ...row, slot_label: safeSlotAlias(label) ||
+/// safeSlotAlias(slot_id) }` without `label` / `slot_id`.
+pub fn reduce_account_overload_rows(rows: &[Value]) -> Vec<Value> {
+    rows.iter()
+        .map(|r| {
+            let mut m = r.as_object().cloned().unwrap_or_default();
+            let label = m.remove("label");
+            let slot = m.remove("slot_id");
+            let alias = safe_slot_alias(label.as_ref()).or_else(|| safe_slot_alias(slot.as_ref()));
+            m.insert(
+                "slot_label".into(),
+                alias.map_or(Value::Null, Value::String),
+            );
+            Value::Object(m)
+        })
+        .collect()
 }

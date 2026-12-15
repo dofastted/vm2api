@@ -132,8 +132,15 @@ impl NoiseEngine<'_> {
         self.store.get_incident_state(fp).await
     }
 
-    /// `evaluate(signals, { cfg, now })`.
-    pub async fn evaluate(&self, signals: &[Value], cfg: &Value, now: f64) -> Evaluation {
+    /// `evaluate(signals, { cfg, now, unavailableEventTypes })`: incidents of an unavailable event
+    /// type (its observation failed this round) are neither resolved nor recovered.
+    pub async fn evaluate(
+        &self,
+        signals: &[Value],
+        cfg: &Value,
+        now: f64,
+        unavailable_event_types: &[&str],
+    ) -> Evaluation {
         let now_iso = iso(now);
         let empty = json!({});
         let anti = cfg
@@ -440,7 +447,8 @@ impl NoiseEngine<'_> {
             if state != "pending_debounce" && state != "firing" {
                 continue;
             }
-            if seen.contains(&fp) {
+            let et = st.get("event_type").and_then(Value::as_str).unwrap_or("");
+            if seen.contains(&fp) || unavailable_event_types.contains(&et) {
                 continue;
             }
             self.store
