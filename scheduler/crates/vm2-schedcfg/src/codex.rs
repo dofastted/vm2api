@@ -1012,6 +1012,16 @@ pub fn build_codex_node(
     node.insert("protocol".into(), json!("openai"));
     node.insert("owner_id".into(), json!(owner));
     node.insert("plan_tier".into(), codex_plan_tier(vm));
+    if let Some(id) = vm
+        .pointer("/codex/chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        use sha2::{Digest, Sha256};
+        let key = format!("openai:{:x}", Sha256::digest(id.as_bytes()));
+        node.insert("account_session_key".into(), json!(key));
+    }
     node.insert(
         "weight_tier_mode".into(),
         json!(if auto_reset { "auto7d_reset" } else { "manual" }),

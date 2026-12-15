@@ -224,6 +224,16 @@ pub fn websocket(body: &Value) -> VResult {
                         ));
                     }
                 }
+                "daily_session_limit" => {
+                    if !v.as_f64().as_ref().is_some_and(|v| {
+                        *v == 0.0 || (v.fract() == 0.0 && (1.0..=100000.0).contains(v))
+                    }) {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.daily_session_limit is invalid",
+                        ));
+                    }
+                }
                 "limit_5h" | "limit_7d" => {
                     let ok = matches!(v, Value::Number(n) if n.as_f64().is_some_and(|f| f.is_finite() && (0.3..=1.0).contains(&f)));
                     if !ok {

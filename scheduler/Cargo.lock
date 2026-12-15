@@ -4393,6 +4393,7 @@ dependencies = [
  "regex",
  "scheduler-proto",
  "serde_json",
+ "sha2 0.10.9",
  "vm2-core",
  "vm2-sched-helpers",
 ]

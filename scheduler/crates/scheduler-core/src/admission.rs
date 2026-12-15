@@ -644,6 +644,72 @@ pub(crate) fn is_quota_near_limit_for_cooldown(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn evaluate_daily_gate(
+    daily_limit: u32,
+    tz: &str,
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+    req_opt: Option<&AcquireRequest>,
+    continuing_own_session: bool,
+    daily_ledger: Option<&DailySessionLedger>,
+    now_ms: u64,
+    out: &mut NodeClassification,
+) {
+    if daily_limit > 0 {
+        let acc_key = DailySessionLedger::account_key(node);
+        let node_used = st.map(|s| s.daily_sessions_used).unwrap_or(0);
+        match req_opt {
+            None => {
+                let used = daily_ledger
+                    .map(|l| l.effective_used(&acc_key, node_used, tz, now_ms))
+                    .unwrap_or(node_used);
+                if used >= daily_limit {
+                    out.push_restrict(RestrictReason::NewSessionsBlocked);
+                    out.restricted_band = out.restricted_band.max(2);
+                    out.dispatchable_now = false;
+                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
+                }
+            }
+            Some(req) => {
+                let is_summary_fork = req.is_ephemeral_probe
+                    && req.session_id_source.as_deref() == Some("summary_fork");
+                let exempt = req.is_admin_diagnostic
+                    || continuing_own_session
+                    || is_summary_fork
+                    || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
+                let ok = daily_ledger
+                    .map(|l| {
+                        l.is_available(
+                            &acc_key,
+                            daily_limit,
+                            node_used,
+                            Some(&DailySessionLedger::session_key(
+                                node.node_type,
+                                &req.api_key_scope.api_key_id,
+                                &req.session_id,
+                            )),
+                            exempt,
+                            tz,
+                            now_ms,
+                        )
+                    })
+                    .unwrap_or(exempt || node_used < daily_limit);
+                if !ok {
+                    out.push_restrict(RestrictReason::NewSessionsBlocked);
+                    out.restricted_band = out.restricted_band.max(2);
+                    out.dispatchable_now = false;
+                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
+                    if out.exclude_reason.is_none() {
+                        out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
+                        out.exclude_detail = Some("daily_session_limit".to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Evaluate Anthropic native quota, exhaustion guard, Fable, weekly split, large-cold, and daily session gate.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_anthropic_gates(
@@ -767,52 +833,17 @@ fn evaluate_anthropic_gates(
         effective_plan_tier,
         effective_override,
     );
-    if daily_limit > 0 {
-        let tz = policy.quota.daily_session_gate.reset_timezone.as_str();
-        let acc_key = DailySessionLedger::account_key(node);
-        let node_used = st.map(|s| s.daily_sessions_used).unwrap_or(0);
-        match req_opt {
-            None => {
-                let used = daily_ledger
-                    .map(|l| l.effective_used(&acc_key, node_used, tz, now_ms))
-                    .unwrap_or(node_used);
-                if used >= daily_limit {
-                    out.push_restrict(RestrictReason::NewSessionsBlocked);
-                    out.restricted_band = out.restricted_band.max(2);
-                    out.dispatchable_now = false;
-                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
-                }
-            }
-            Some(req) => {
-                let is_summary_fork = req.is_ephemeral_probe
-                    && req.session_id_source.as_deref() == Some("summary_fork");
-                let exempt = req.is_admin_diagnostic || continuing_own_session || is_summary_fork;
-                let ok = daily_ledger
-                    .map(|l| {
-                        l.is_available(
-                            &acc_key,
-                            daily_limit,
-                            node_used,
-                            Some(req.session_id.as_str()),
-                            exempt,
-                            tz,
-                            now_ms,
-                        )
-                    })
-                    .unwrap_or(exempt || node_used < daily_limit);
-                if !ok {
-                    out.push_restrict(RestrictReason::NewSessionsBlocked);
-                    out.restricted_band = out.restricted_band.max(2);
-                    out.dispatchable_now = false;
-                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
-                    if out.exclude_reason.is_none() {
-                        out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
-                        out.exclude_detail = Some("daily_session_limit".to_owned());
-                    }
-                }
-            }
-        }
-    }
+    evaluate_daily_gate(
+        daily_limit,
+        policy.quota.daily_session_gate.reset_timezone.as_str(),
+        node,
+        st,
+        req_opt,
+        continuing_own_session,
+        daily_ledger,
+        now_ms,
+        out,
+    );
 
     // 3. Request-level Anthropic model & prompt risk gates (only when a concrete request is evaluated)
     if let Some(req) = req_opt {
@@ -1434,6 +1465,26 @@ pub fn classify_node_with_state(
         }
     }
 
+    if node.node_type == NodeType::CodexVm && snap.raw.codex_quota.daily_session_limit > 0 {
+        let tz = snap
+            .raw
+            .anthropic_quota
+            .as_ref()
+            .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
+            .unwrap_or("UTC");
+        evaluate_daily_gate(
+            snap.raw.codex_quota.daily_session_limit,
+            tz,
+            node,
+            st_opt,
+            req_opt,
+            continuing_own_session,
+            daily_ledger,
+            now_ms,
+            &mut cls,
+        );
+    }
+
     // 2d. Telemetry `host_memory_pressure` & `new_sessions_blocked` (with continuing exemptions!)
     if let Some(st) = st_opt {
         if st.host_memory_pressure {
@@ -1599,7 +1650,9 @@ pub fn classify_node(
         let needs_anthropic =
             node.node_type == NodeType::ClaudeVm && snap.raw.anthropic_quota.is_some();
         let needs_caps = !pool.required_runtime_capabilities.is_empty();
-        let has_static_cold = node.temp_unschedulable_until_ms.is_some()
+        let has_static_cold = (node.node_type == NodeType::CodexVm
+            && snap.raw.codex_quota.daily_session_limit > 0)
+            || node.temp_unschedulable_until_ms.is_some()
             || node.quota_override.is_some()
             || !node.model_allowlist.is_empty()
             || node.active_hours_window.is_some();
@@ -1998,10 +2051,16 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             .clamp(1, 1000);
 
         let ledger_continuing = !req.session_id.is_empty()
+            && (node.node_type != NodeType::CodexVm
+                || snap.raw.codex_quota.daily_session_limit > 0)
             && daily_ledger.is_some_and(|l| {
                 l.is_session_continuing_for_account(
                     &DailySessionLedger::account_key(node),
-                    &req.session_id,
+                    &DailySessionLedger::session_key(
+                        node.node_type,
+                        &req.api_key_scope.api_key_id,
+                        &req.session_id,
+                    ),
                     now_ms,
                 )
             });

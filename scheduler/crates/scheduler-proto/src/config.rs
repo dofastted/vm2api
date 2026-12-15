@@ -118,6 +118,9 @@ pub struct CodexQuotaPolicy {
     /// Optional cutoff for new conversations only. Zero keeps legacy admission.
     #[serde(default)]
     pub new_session_ratio: f64,
+    /// Distinct stable sessions per Codex account and day. Zero disables accounting.
+    #[serde(default)]
+    pub daily_session_limit: u32,
     #[serde(default = "default_codex_quota_limit_5h")]
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
@@ -136,6 +139,7 @@ impl Default for CodexQuotaPolicy {
     fn default() -> Self {
         Self {
             new_session_ratio: 0.0,
+            daily_session_limit: 0,
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
         }

@@ -791,6 +791,12 @@ pub fn codex_quota(routing: &Value) -> Value {
     {
         result["new_session_ratio"] = n(value);
     }
+    if let Some(value) = prop(src, "daily_session_limit")
+        .and_then(Value::as_f64)
+        .filter(|v| v.fract() == 0.0 && (1.0..=100000.0).contains(v))
+    {
+        result["daily_session_limit"] = n(value);
+    }
     result
 }
 
@@ -927,5 +933,20 @@ fn codex_new_session_ratio_survives_panel_normalization_and_snapshot_projection(
         let quota = normalize_openai_quota_policy(Some(&json!({"new_session_ratio":input})));
         let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
         assert_eq!(snapshot.get("new_session_ratio"), expected.as_ref());
+    }
+}
+
+#[test]
+fn codex_daily_session_limit_survives_panel_normalization_and_snapshot_projection() {
+    use vm2_sched_helpers::panel::slots::summary::normalize_openai_quota_policy;
+    for (input, expected) in [
+        (json!(20), Some(json!(20))),
+        (json!(0), None),
+        (json!(0.5), None),
+        (json!("1"), None),
+    ] {
+        let quota = normalize_openai_quota_policy(Some(&json!({"daily_session_limit":input})));
+        let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
+        assert_eq!(snapshot.get("daily_session_limit"), expected.as_ref());
     }
 }
