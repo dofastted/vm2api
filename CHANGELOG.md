@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.211 — 2026-12-16 · 修复双架构控制面 Dockerfile 缺失 `codex-kernel-updates.json` 导致 `v2.0.210` 无镜像并新增跨目录 Rust `include_str!` 契约门禁（#4312）、`agy 1.5.31` 登记与导入 OAuth `onboardUser` 补齐（#4305）、Rust Gemini WAF Cursor 品牌清洗 / `acp_custom_agent_v1` 自动协商与非流式空签名 thinking 修复（#4310）
+
+本版按 `dev → main` 正式发版，**取代未能产出容器镜像的 `v2.0.210`**（`v2.0.210` 的 `release.yml` Run `#49592611062` 因双 Dockerfile `AS scheduler` 阶段遗漏 `src/lib/admin/codex-kernel-updates.json` 在双架构编译阶段失败），在完整包含 `v2.0.210` 全部 12 个 PR（`#4293`–`#4304`）的基础上，进一步打包此后合入 `origin/dev`（`199157a5c`）的全部 3 个 PR（`#4305`、`#4310`、`#4312`）。**升级后需要做的事**：
+- **无新增 PostgreSQL 迁移**：数据库结构保持 `001`–`038` 不变；所有生产实例可由 `v2.0.209` 直接升级至 `v2.0.211`（跳过无镜像的 `v2.0.210`）。
+- **配套载荷与宿主机脚本状态**：`deploy/payload.json` 零改动，配套载荷为 **`CRAG 6.0.24`**（`payload-2026.12.14-crag-6.0.24`）与 **`CRAGGemini 0.6.43`**（`payload-2026.12.15-gemini-0.6.43`），Codex 内核保持 `payload-2026.12.12-codex-kernel-0.5.9`，`geminiPublicKeyPin` 零轮换保持不变。双控制面 Dockerfile（`Dockerfile` 与 `deploy/Dockerfile.arm64-control`）已修复，升级直接拉取 `ghcr.io/dofastted/vm2api:v2.0.211`（或单架构 `-amd64` / `-arm64`）镜像即可生效；宿主机 `scripts/gemini-host.py`、`scripts/gemini_host_account.py` 与 `scripts/gemini_agy_patch.py` 包含 `#4305` 导入探测与 `agy 1.5.31` 支持增强，部署宿主机 `vm2api-gemini` 时建议同步宿主机脚本并配合 CF R2 签名载荷 **`CRAGGemini 0.6.43`**。
+
+- **双架构控制面镜像构建修复与 Rust 跨目录 `include_str!` 契约守卫（#4312）**：
+  - **补齐双 Dockerfile `AS scheduler` 构建上下文**：在 `Dockerfile` 与 `deploy/Dockerfile.arm64-control` 的 `AS scheduler` 阶段补充 `COPY src/lib/admin/codex-kernel-updates.json /src/src/lib/admin/codex-kernel-updates.json`，修复 PR `#4294` 在 `gateway-bin/src/cp_routes/vm_codex.rs` 嵌入该文件导致 `image-amd64` / `image-arm64` 构建失败的问题；全量核验确认 `scheduler/` 全部生产跨目录 `include_str!`/`include_bytes!`（`claude-code-spec.json`、`pg-migrations/*.sql`、`codex-kernel-updates.json`）均已 100% 覆盖。
+  - **CI 契约门禁与单测防回归**：在 `scripts/ci/check-contracts.mjs` 新增 `findCrossDirRustIncludes` / `findUncoveredRustIncludes`（自动剥离注释与 `#[cfg(test)]` 块并按容器 `WORKDIR` 校验覆盖路径），同步纳入 `backend` 与 `rust` 双 CI 门禁；在 `test/unit/docker-control-image.test.mjs` 补充覆盖率与漏项/忽略测试块回归单测。
+- **Google / Gemini 宿主机与 Rust 数据面修复（#4305、#4310）**：
+  - **登记 `agy 1.5.31` 钉选表项并补齐导入 OAuth `onboardUser` 流程**（#4305）：在 `scripts/gemini_agy_patch.py` 的 `AGY_SUPPORTED` 新增经官方 GCS 实测验证的 `1.5.31` 条目（保持 `AGY_DEFAULT_VERSION = "1.5.27"` 不变）；移除 `scripts/gemini_host_account.py` 的 `probe_oauth_token(..., imported=True)` 跳过 `onboardUser` 限制，补齐 `onboardUser(timeout=10)` + `loadCodeAssist(timeout=10)` 复核、将 `TOS_VIOLATION` 加入 `_ONBOARD_BLOCKING_REASONS`，并在 `scripts/gemini-host.py` 的 `probe_imported_account` 补传 `timeout=OAUTH_ACCOUNT_READ_TIMEOUT`。
+  - **Rust Gemini WAF 清洗 Cursor 品牌、自动协商 `acp_custom_agent_v1` 与消除非流式空签名 thinking 块**（#4310）：`gateway-sanitize/src/gemini_waf.rs` 扩展 `Cursor(?: AI| IDE| Editor| Agent)?` 品牌清洗并新增 `is_technical_cursor_term` 守卫保留技术词（SQL/DB/mouse/position/pagination 等）；`gateway-upstream` 解析 `/infer-target` 能力并对直连 worker 按需探测 `/internal/health`（30s 正向 / 5s 负向缓存），仅在 `zero` 模式自动协商 `acp_custom_agent_v1`（显式 `routing.json` 优先且入站伪造字段继续剥离）；`gateway-proto/src/wire/anthropic.rs` 非流式响应不再在零思考纯文本回合插入空签名 `thinking` 块，与 SSE（#4245）及 Node 行为一致。
+- **验证与未验证项**：上述 3 个 PR（`#4305`、`#4310`、`#4312`）均已在最新基线通过 CI 并合入 `origin/dev`（`199157a5c`，其中 `#4312` 通过 `changes`/`backend`/`rust`/`ci` 全绿）；切版前已通过 `check-contracts`、`check-data-ownership`、`check-surfaces` 与 `VERSION` / `CHANGELOG.md` 解析校验。**未验证**：发版切版提交尚未在生产服务器实槽滚动部署；双架构容器镜像（`ghcr.io/dofastted/vm2api:v2.0.211`）与全套发布资产将在后续 `dev → main` 普通合并并打 `v2.0.211` Annotated Tag 后由 `release.yml` 流水线构建并校验。
+
 ## 2.0.210 — 2026-12-16 · Rust 控制面全量装配与 Hotfix 11/12 同步（#4293/#4294/#4295/#4296/#4299/#4302）、Google 系统提示词体验整理、零注入联动与自定义 Agent 名称全链路（#4297/#4304）、调度质量逃逸/并发重试/Claude 缓存估算与风控误封修复（#4298/#4300/#4301/#4303）及配套 CRAG 6.0.24 / CRAGGemini 0.6.43 说明
 
 本版按 `dev → main` 正式发版，打包 `v2.0.209` 之后合入 `origin/dev`（`21643c23f`）的全部 12 个 PR（`#4293`、`#4294`、`#4295`、`#4296`、`#4297`、`#4298`、`#4299`、`#4300`、`#4301`、`#4302`、`#4303`、`#4304`）。**升级后需要做的事**：
