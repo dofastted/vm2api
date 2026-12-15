@@ -17,8 +17,12 @@
 //! - [`flushers`]: billing, quota, JEV usage and credential-lifecycle batch writers.
 //! - [`usage_logs_view`]: keyset-paginated `usage_logs` reads for the log page.
 //!
-//! The schema is owned by `src/lib/db/pg/pg-migrations/` (001..037); this crate runs no DDL and
-//! builds no connection pool: [`pool::Db`] borrows `gateway_store::GatewayStore`'s pool.
+//! - [`migrations`]: the `migrations-runner.mjs` executor over the embedded
+//!   `src/lib/db/pg/pg-migrations/` set (001..038), on one unpooled session
+//!   ([`pool::connect_direct`]); the only DDL this crate runs.
+//!
+//! The schema is owned by `src/lib/db/pg/pg-migrations/`; this crate builds no connection pool:
+//! [`pool::Db`] borrows `gateway_store::GatewayStore`'s pool.
 //!
 //! Deliberate departures from Node are listed in DIFFERENCES.md.
 
@@ -29,9 +33,11 @@ pub mod flushers;
 pub mod jscompat_local;
 pub mod log_writer;
 pub mod loose;
+pub mod migrations;
 pub mod pool;
 pub mod repos;
 pub mod secure;
+pub mod sql_split;
 pub mod time;
 pub mod usage_health;
 pub mod usage_logs_view;

@@ -44,6 +44,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(run_gateway(cfg, route_ownership))
 }
 
+/// Leader: `apply_migrations` (refuses to start on failure, like Node's `applyPgMigrations`).
+/// Standby: `verify_migrations` under the same `pg_try_advisory_lock` key (waits out a leader or
+/// Node that is migrating, never writes); a checksum mismatch refuses to start, pending files warn.
+async fn run_schema_migrations(cfg: &GatewayConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let store_cfg = cfg.to_store_config();
+    if store_cfg
+        .database_url
+        .as_deref()
+        .is_none_or(|u| u.trim().is_empty())
+    {
+        warn!("no PostgreSQL database_url configured; skipping schema migrations");
+        return Ok(());
+    }
+    let opts = vm2_store::migrations::MigrateOptions::default();
+    if cfg.standby_start {
+        let report = vm2_store::migrations::verify_migrations(&store_cfg, &opts).await?;
+        if report.pending.is_empty() {
+            info!(
+                verified = report.verified,
+                non_canonical = report.non_canonical.len(),
+                "standby verified pg schema migrations"
+            );
+        } else {
+            warn!(
+                verified = report.verified,
+                pending = ?report.pending,
+                "standby found pending pg schema migrations; the leader applies them"
+            );
+        }
+    } else {
+        let applied = vm2_store::migrations::apply_migrations(&store_cfg, &opts).await?;
+        info!(
+            applied = applied.len(),
+            files = ?applied,
+            "pg schema migrations up to date"
+        );
+    }
+    Ok(())
+}
+
 async fn run_gateway(
     cfg: GatewayConfig,
     route_ownership: Arc<RouteOwnership>,
@@ -69,6 +109,13 @@ async fn run_gateway(
         cfg.bluegreen_enabled,
         cfg.shutdown_drain_timeout_ms,
     ));
+
+    // 0. PostgreSQL schema migrations when no Node control plane runs them first (Node's
+    //    `database.mjs` applies them on boot). Before any store hydration, background job or
+    //    Node child, so an empty database is fully migrated before anything reads it.
+    if !route_ownership.needs_node() || route_ownership.any_control_plane_rust() {
+        run_schema_migrations(&cfg).await?;
+    }
 
     // 1. Wire concrete `gateway-{store,risk,proto,upstream}` runtime and background supervisors.
     let mut wired = match WiredGatewayRuntime::open_with_handover(
