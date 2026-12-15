@@ -313,6 +313,186 @@ pub fn normalize_usage_probe(raw: Js<'_>) -> Value {
     })
 }
 
+/// quota-cooldown-revalidation.mjs:76 `normalizeQuotaCooldownRevalidationConfig` (#4190).
+pub fn normalize_quota_cooldown_revalidation(raw: Js<'_>) -> Value {
+    let s_ = raw.filter(|v| is_objlike(Some(v)));
+    let g = |k: &str| prop(s_, k);
+    let clamp = |v: Js<'_>, min: f64, max: f64, fb: f64| -> f64 {
+        if is_nullish(v) || matches!(v, Some(Value::String(x)) if x.is_empty()) {
+            return fb;
+        }
+        let n = to_number(v);
+        if !n.is_finite() {
+            return fb;
+        }
+        max.min(min.max(round(n)))
+    };
+    json!({
+        "enabled": as_bool(g("enabled"), true),
+        "interval_secs": num(clamp(g("interval_secs"), 60.0, 3600.0, 600.0)),
+        "min_penalty_age_secs": num(clamp(g("min_penalty_age_secs"), 0.0, 86_400.0, 1800.0)),
+        "min_remaining_secs": num(clamp(g("min_remaining_secs"), 0.0, 86_400.0, 900.0)),
+        "recheck_backoff_secs": num(clamp(g("recheck_backoff_secs"), 0.0, 86_400.0, 1800.0)),
+        "max_per_tick": num(clamp(g("max_per_tick"), 1.0, 50.0, 3.0)),
+        "concurrency": 1,
+    })
+}
+
+/// codex-route.mjs:205 `normalizeCodexRouting(raw)`.
+pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
+    let src = plain_object(raw);
+    let g = |k: &str| get(src, k);
+    let norm_toggle = |v: Js<'_>, def: bool| -> Value {
+        let obj = plain_object(v);
+        let en = if def {
+            get(obj, "enabled") != Some(&Value::Bool(false))
+        } else {
+            get(obj, "enabled") == Some(&Value::Bool(true))
+        };
+        json!({ "enabled": en })
+    };
+    let transport = match g("upstream_transport").and_then(Value::as_str) {
+        Some("http") => "http",
+        _ => "prefer_websocket",
+    };
+    let ua = g("user_agent")
+        .and_then(Value::as_str)
+        .map(trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .unwrap_or("auto");
+    let catalog_ver = g("catalog_client_version")
+        .and_then(Value::as_str)
+        .map(trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    let strategy = match g("pool")
+        .and_then(|p| prop(Some(p), "strategy"))
+        .and_then(Value::as_str)
+        .map(|s| lower(trim(s)))
+        .as_deref()
+    {
+        Some("fill") => json!("fill"),
+        Some("cache_first") => json!("cache_first"),
+        Some("balanced" | "least_inflight_swrr" | "round_robin") => json!("balanced"),
+        _ => Value::Null,
+    };
+
+    let mut protocols = Obj::new();
+    for (k, def_mode, def_en) in [
+        ("openai.responses", "native", true),
+        ("openai.chat", "convert", true),
+        ("openai.completions", "convert", true),
+        ("anthropic.messages", "reject", false),
+    ] {
+        let item = prop(g("protocols"), k);
+        let mode = item
+            .and_then(|v| prop(Some(v), "mode"))
+            .and_then(Value::as_str)
+            .filter(|m| matches!(*m, "native" | "convert" | "reject"))
+            .unwrap_or(def_mode);
+        let en = item
+            .and_then(|v| prop(Some(v), "enabled"))
+            .map(|v| v != &Value::Bool(false))
+            .unwrap_or(def_en)
+            && mode != "reject";
+        protocols.insert(k.into(), json!({ "mode": mode, "enabled": en }));
+    }
+    if let Some(pm) = plain_object(g("protocols")) {
+        for (k, v) in pm {
+            if protocols.contains_key(k) {
+                continue;
+            }
+            let mode = prop(Some(v), "mode")
+                .and_then(Value::as_str)
+                .filter(|m| matches!(*m, "native" | "convert" | "reject"))
+                .unwrap_or("reject");
+            let en = prop(Some(v), "enabled") != Some(&Value::Bool(false)) && mode != "reject";
+            protocols.insert(k.clone(), json!({ "mode": mode, "enabled": en }));
+        }
+    }
+
+    let mut clients = Obj::new();
+    for (k, def) in [
+        ("official_codex", "allow"),
+        ("openai_compatible", "allow"),
+        ("claude_code", "reject"),
+        ("unknown", "allow"),
+    ] {
+        let val = prop(g("clients"), k).and_then(Value::as_str).unwrap_or(def);
+        clients.insert(
+            k.into(),
+            json!(if val == "allow" { "allow" } else { "reject" }),
+        );
+    }
+    if let Some(cm) = plain_object(g("clients")) {
+        for (k, v) in cm {
+            if clients.contains_key(k) {
+                continue;
+            }
+            let allow = v.as_str() == Some("allow");
+            clients.insert(k.clone(), json!(if allow { "allow" } else { "reject" }));
+        }
+    }
+
+    let conv = g("convert");
+    let quota = crate::handlers::slots::summary::normalize_openai_quota_policy(g("quota"));
+    let model_mappings = g("model_mappings")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    json!({
+        "enabled": g("enabled") != Some(&Value::Bool(false)),
+        "skip_session_gate": g("skip_session_gate") == Some(&Value::Bool(true)),
+        "official_passthrough": g("official_passthrough") != Some(&Value::Bool(false)),
+        "catalog_client_version": catalog_ver,
+        "user_agent": ua,
+        "upstream_transport": transport,
+        "websocket": norm_toggle(g("websocket"), true),
+        "client_features": norm_toggle(g("client_features"), false),
+        "analytics": norm_toggle(g("analytics"), false),
+        "protocols": Value::Object(protocols),
+        "convert": {
+            "chat_to_codex": prop(conv, "chat_to_codex") != Some(&Value::Bool(false)),
+            "completions_to_codex": prop(conv, "completions_to_codex") != Some(&Value::Bool(false)),
+            "anthropic_to_codex": prop(conv, "anthropic_to_codex") == Some(&Value::Bool(true)),
+        },
+        "clients": Value::Object(clients),
+        "pool": { "strategy": strategy },
+        "quota": quota,
+        "model_mappings": model_mappings,
+    })
+}
+
+/// Merge a validated `codex` routing patch into the existing `codex` section.
+pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
+    let base = normalize_codex_routing(prev);
+    let Some(pm) = plain_object(patch) else {
+        return base;
+    };
+    let mut next = spread(Some(&base));
+    for (k, v) in pm {
+        if matches!(
+            k.as_str(),
+            "websocket"
+                | "client_features"
+                | "analytics"
+                | "protocols"
+                | "convert"
+                | "clients"
+                | "pool"
+                | "quota"
+        ) && plain_object(Some(v)).is_some()
+        {
+            let merged = merge2(base.get(k), Some(v));
+            set(&mut next, k, Value::Object(merged));
+        } else {
+            set(&mut next, k, v.clone());
+        }
+    }
+    normalize_codex_routing(Some(&Value::Object(next)))
+}
+
 /// account-warmup.mjs:30 `clampNum` (no rounding).
 fn clamp_num(v: Js<'_>, min: f64, max: f64, fb: f64) -> f64 {
     let n = to_number(v);

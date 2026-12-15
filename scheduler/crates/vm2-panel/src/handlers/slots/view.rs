@@ -2,8 +2,6 @@
 //! `buildVmList` (:1126) that shape the response, fed by a [`ListInputs`] snapshot that the service
 //! layer fills from its live sources (slot records, account snapshot, runtime states, pool seats,
 //! proxy pool, supplier tags, slot identities, credential lifecycles, billing).
-//!
-//! Only Claude slots are projected (Codex/GPT is not part of the Rust rewrite; plan §6.1).
 
 use super::availability::{
     EvalInput, SlotStateIn, cred_status_from_availability, evaluate_account,
@@ -1319,6 +1317,17 @@ pub fn enrich_vm_with(
         }
     }
     let vid = string(v.get("id"));
+    let is_codex = super::summary::is_codex_vm_val(&v);
+    let open_ai_global =
+        super::summary::normalize_openai_quota_policy(path(Some(routing), &["codex", "quota"]));
+    let open_ai_eff = if is_codex {
+        Some(super::summary::effective_openai_policy(
+            &v,
+            Some(&open_ai_global),
+        ))
+    } else {
+        None
+    };
     let accs = accounts(i);
     let acc = find_account(accs, &v);
     let runtime = find_runtime(i, &v, acc, now);
@@ -1327,7 +1336,11 @@ pub fn enrich_vm_with(
     let live_cred = live_owned.as_ref();
     let worker_cred = live_cred
         .or_else(|| path(rt, &["worker_status", "credential"]).filter(|x| truthy(Some(x))));
-    let quota_override = v.get("quota_override").filter(|x| truthy(Some(x))).cloned();
+    let quota_override = if is_codex {
+        super::summary::codex_window_override(&v)
+    } else {
+        v.get("quota_override").filter(|x| truthy(Some(x))).cloned()
+    };
     let global_quota = path(Some(routing), &["quota"])
         .filter(|x| truthy(Some(x)))
         .cloned()
@@ -1340,10 +1353,11 @@ pub fn enrich_vm_with(
     );
     let q = quota_from_account(Some(&Value::Object(acc_for_q)), Some(&vm_quota_config), now);
     let fable_pool = fable_pool_fields(acc, rt, &i.pool, routing, &v, now);
+    let expected_node_type = if is_codex { "codex_vm" } else { "claude_vm" };
     let raw_penalty = i.node_penalties.get(&vid);
     let node_penalty = raw_penalty.filter(|p| {
         !truthy(p.get("node_type"))
-            || p.get("node_type").and_then(Value::as_str) == Some("claude_vm")
+            || p.get("node_type").and_then(Value::as_str) == Some(expected_node_type)
     });
     let reset_priority =
         path(Some(routing), &["pool", "reset_priority"]) != Some(&Value::Bool(false));
@@ -1355,8 +1369,22 @@ pub fn enrich_vm_with(
         reset_priority,
         now,
     );
-    let u5 = q.get("utilization_5h").cloned().unwrap_or(Value::Null);
-    let u7 = q.get("utilization_7d").cloned().unwrap_or(Value::Null);
+    let codex_q = path(Some(&v), &["codex_usage", "quota"])
+        .or_else(|| path(Some(&v), &["codex", "usage", "quota"]));
+    let u5 = if is_codex {
+        coalesce(&[v.get("utilization_5h"), at(codex_q, "utilization_5h")])
+            .cloned()
+            .unwrap_or(Value::Null)
+    } else {
+        q.get("utilization_5h").cloned().unwrap_or(Value::Null)
+    };
+    let u7 = if is_codex {
+        coalesce(&[v.get("utilization_7d"), at(codex_q, "utilization_7d")])
+            .cloned()
+            .unwrap_or(Value::Null)
+    } else {
+        q.get("utilization_7d").cloned().unwrap_or(Value::Null)
+    };
     let (proxy, proxy_configured, can_import) = merge_vm_proxy(&v, i, role);
     let expires_at = normalize_panel_expires_at(v.get("expires_at"), at(worker_cred, "expires_at"));
     let has_token = truthy(v.get("has_token")) || truthy(at(worker_cred, "has_access"));
@@ -1371,7 +1399,11 @@ pub fn enrich_vm_with(
         .opt("reset_7d_oi", q.get("reset_7d_oi").cloned())
         .opt("status_7d_oi", q.get("status_7d_oi").cloned())
         .opt("usage_has_fable", q.get("usage_has_fable").cloned());
-    let tier_key = infer_claude_tier(&tier_vm.build(), &q);
+    let tier_key = if is_codex {
+        "codex"
+    } else {
+        infer_claude_tier(&tier_vm.build(), &q)
+    };
     let tiers_src = or(&[routing.get("tiers"), i.tiers.as_ref()]).cloned();
     let inherited_policy = resolve_tier_policy(tiers_src.as_ref(), tier_key);
     let mut policy_m = super::js::clone_obj(Some(&apply_vm_quota_policy(
@@ -1540,7 +1572,7 @@ pub fn enrich_vm_with(
     let node_key = if vid.trim().is_empty() {
         String::new()
     } else {
-        format!("claude_vm:{}", trim(&vid))
+        format!("{expected_node_type}:{}", trim(&vid))
     };
     let live_node = i.live_nodes.get(&node_key).or(seat_row);
     let two = project_two_state_status(&triad, live_node);
@@ -1648,7 +1680,14 @@ pub fn enrich_vm_with(
         .set("dataplane", or_null(&[v.get("dataplane")]))
         .set("resolved_inference_engine", resolved_engine)
         .set("resolved_persona_preset", persona)
-        .set("resolved_crag_print_persona", print_persona)
+        .set(
+            "resolved_crag_print_persona",
+            if is_codex {
+                Value::Null
+            } else {
+                json!(print_persona)
+            },
+        )
         .set(
             "resolved_dataplane",
             vm2_slot::engine::resolve_kernel_dataplane(&jv, &jr)
@@ -1661,9 +1700,13 @@ pub fn enrich_vm_with(
         )
         .set(
             "resolved_crag_kernel_version",
-            vm2_slot::engine::resolve_crag_kernel_version(&jv, &jr)
-                .map(|s| json!(s))
-                .unwrap_or(Value::Null),
+            if is_codex {
+                Value::Null
+            } else {
+                vm2_slot::engine::resolve_crag_kernel_version(&jv, &jr)
+                    .map(|s| json!(s))
+                    .unwrap_or(Value::Null)
+            },
         )
         .set("note", or_null(&[v.get("note")]))
         .set("region", or_null(&[v.get("region")]))
@@ -1709,20 +1752,28 @@ pub fn enrich_vm_with(
         .set("locale", or_null(&[v.get("locale")]))
         .set(
             "platform",
-            or(&[v.get("platform")])
-                .filter(|x| truthy(Some(x)))
-                .cloned()
-                .unwrap_or(json!("anthropic")),
+            if is_codex {
+                json!("openai")
+            } else {
+                or(&[v.get("platform")])
+                    .filter(|x| truthy(Some(x)))
+                    .cloned()
+                    .unwrap_or(json!("anthropic"))
+            },
         )
-        .set("main_pool", "anthropic")
+        .set("main_pool", if is_codex { "openai" } else { "anthropic" })
         .set(
             "family",
-            or(&[v.get("family")])
-                .filter(|x| truthy(Some(x)))
-                .cloned()
-                .unwrap_or(json!("claude")),
+            if is_codex {
+                json!("codex")
+            } else {
+                or(&[v.get("family")])
+                    .filter(|x| truthy(Some(x)))
+                    .cloned()
+                    .unwrap_or(json!("claude"))
+            },
         )
-        .set("codex_kernel", false)
+        .set("codex_kernel", is_codex)
         .set(
             "email",
             or_null(&[
@@ -1767,7 +1818,7 @@ pub fn enrich_vm_with(
         .set("oauth_registration", or_null(&[v.get("oauth_registration")]))
         .set("credential_mode", or(&[v.get("credential_mode"), path(Some(&v), &["claude", "mode"])]).filter(|x| truthy(Some(x))).cloned().unwrap_or(json!("oauth")))
         .set("auth_scheme", or_null(&[v.get("auth_scheme"), path(Some(&v), &["claude", "auth_scheme"])]))
-        .set("can_claude_reset", v.get("can_claude_reset") == Some(&Value::Bool(true)))
+        .set("can_claude_reset", !is_codex && v.get("can_claude_reset") == Some(&Value::Bool(true)))
         .set("has_refresh", has_refresh)
         .set("has_session_key", truthy(v.get("has_session_key")))
         .set("proxy", proxy.clone())
@@ -1776,79 +1827,324 @@ pub fn enrich_vm_with(
         .set("can_import_credential", can_import)
         .set("proxy_cli_enabled", truthy(v.get("proxy_cli_enabled")))
         .set("seed_policy", or_null(&[v.get("seed_policy")]))
-        .opt("max_concurrency", v.get("max_concurrency").cloned())
-        .set("max_rpm", coalesce(&[at(acc, "max_rpm"), v.get("max_rpm")]).cloned().unwrap_or(json!(0)))
-        .set("max_sessions", Value::Null)
-        .set("concurrency_override", truthy(at(acc, "concurrency_override")) || truthy(v.get("max_concurrency_override")))
-        .set("rpm_override", truthy(at(acc, "rpm_override")) || truthy(v.get("max_rpm_override")))
-        .set("max_sessions_override", false)
-        .set("session_slots", num(resolve_session_slots(&v, routing)))
-        .set("session_slots_override", v.get("session_slots_override") == Some(&Value::Bool(true)))
-        .set("max_primary_sessions", lim_primary.map(num).unwrap_or(Value::Null))
-        .set("max_primary_sessions_override", v.get("max_primary_sessions_override") == Some(&Value::Bool(true)))
-        .set("max_subagents_per_session", lim_sub.map(num).unwrap_or(Value::Null))
-        .set("max_subagents_per_session_override", v.get("max_subagents_per_session_override") == Some(&Value::Bool(true)))
-        .set("scheduling_inherited", json!({
-            "max_concurrency": num(number(coalesce(&[inherited_policy.get("max_concurrency")]).or(Some(&json!(2))))),
-            "max_rpm": num(number(coalesce(&[inherited_policy.get("max_rpm")]).or(Some(&json!(0))))),
-            "max_sessions": null,
-            "session_slots": num(normalize_session_slots(path(Some(routing), &["inference", "session_slots"]), None)),
-            "max_primary_sessions": inh_primary.map(num).unwrap_or(Value::Null),
-            "max_subagents_per_session": inh_sub.map(num).unwrap_or(Value::Null),
-        }))
-        .set("warmup", warmup_summary(&policy, v.get("schedulable") != Some(&Value::Bool(false)), number(coalesce(&[path(Some(routing), &["warmup", "fatal_window_hours"])]).or(Some(&json!(0)))), now))
-        .set("quota_override", quota_override.clone().unwrap_or(Value::Null))
-        .set("quota_policy", vm_quota_view(&policy, &vm_quota_config, inherited_dsl))
-        .set("quota_inherited", vm_quota_view(&inherited_policy, &global_quota, inherited_dsl))
-        .set("daily_sessions", daily_sessions.clone())
-        .set("openai_quota_policy", Value::Null)
-        .set("rpm", coalesce(&[at(acc, "rpm")]).cloned().unwrap_or(json!(0)))
-        .set("allowed_models", match v.get("allowed_models") {
+        .opt(
+            "max_concurrency",
+            if let Some(ref eff) = open_ai_eff {
+                eff.get("max_concurrency").cloned()
+            } else {
+                v.get("max_concurrency").cloned()
+            },
+        )
+        .set(
+            "max_rpm",
+            if let Some(ref eff) = open_ai_eff {
+                eff.get("max_rpm").cloned().unwrap_or(json!(0))
+            } else {
+                coalesce(&[at(acc, "max_rpm"), v.get("max_rpm")])
+                    .cloned()
+                    .unwrap_or(json!(0))
+            },
+        )
+        .set(
+            "max_sessions",
+            if let Some(ref eff) = open_ai_eff {
+                eff.get("max_sessions").cloned().unwrap_or(json!(0))
+            } else {
+                Value::Null
+            },
+        )
+        .set(
+            "concurrency_override",
+            if let Some(ref eff) = open_ai_eff {
+                eff.get("concurrency_override") == Some(&Value::Bool(true))
+            } else {
+                truthy(at(acc, "concurrency_override")) || truthy(v.get("max_concurrency_override"))
+            },
+        )
+        .set(
+            "rpm_override",
+            if let Some(ref eff) = open_ai_eff {
+                eff.get("rpm_override") == Some(&Value::Bool(true))
+            } else {
+                truthy(at(acc, "rpm_override")) || truthy(v.get("max_rpm_override"))
+            },
+        )
+        .set(
+            "max_sessions_override",
+            open_ai_eff
+                .as_ref()
+                .is_some_and(|eff| eff.get("sessions_override") == Some(&Value::Bool(true))),
+        )
+        .set(
+            "session_slots",
+            if is_codex {
+                Value::Null
+            } else {
+                num(resolve_session_slots(&v, routing))
+            },
+        )
+        .set(
+            "session_slots_override",
+            !is_codex && v.get("session_slots_override") == Some(&Value::Bool(true)),
+        )
+        .set(
+            "max_primary_sessions",
+            if is_codex {
+                Value::Null
+            } else {
+                lim_primary.map(num).unwrap_or(Value::Null)
+            },
+        )
+        .set(
+            "max_primary_sessions_override",
+            !is_codex && v.get("max_primary_sessions_override") == Some(&Value::Bool(true)),
+        )
+        .set(
+            "max_subagents_per_session",
+            if is_codex {
+                Value::Null
+            } else {
+                lim_sub.map(num).unwrap_or(Value::Null)
+            },
+        )
+        .set(
+            "max_subagents_per_session_override",
+            !is_codex && v.get("max_subagents_per_session_override") == Some(&Value::Bool(true)),
+        )
+        .set(
+            "scheduling_inherited",
+            if is_codex {
+                json!({
+                    "max_concurrency": open_ai_global["max_concurrency"],
+                    "max_rpm": open_ai_global["max_rpm"],
+                    "max_sessions": open_ai_global["max_sessions"],
+                    "session_slots": null,
+                    "max_primary_sessions": null,
+                    "max_subagents_per_session": null,
+                })
+            } else {
+                json!({
+                    "max_concurrency": num(number(coalesce(&[inherited_policy.get("max_concurrency")]).or(Some(&json!(2))))),
+                    "max_rpm": num(number(coalesce(&[inherited_policy.get("max_rpm")]).or(Some(&json!(0))))),
+                    "max_sessions": null,
+                    "session_slots": num(normalize_session_slots(path(Some(routing), &["inference", "session_slots"]), None)),
+                    "max_primary_sessions": inh_primary.map(num).unwrap_or(Value::Null),
+                    "max_subagents_per_session": inh_sub.map(num).unwrap_or(Value::Null),
+                })
+            },
+        )
+        .set(
+            "warmup",
+            if is_codex {
+                Value::Null
+            } else {
+                warmup_summary(
+                    &policy,
+                    v.get("schedulable") != Some(&Value::Bool(false)),
+                    number(coalesce(&[path(Some(routing), &["warmup", "fatal_window_hours"])]).or(Some(&json!(0)))),
+                    now,
+                )
+            },
+        )
+        .set("quota_override", quota_override.clone().unwrap_or(Value::Null));
+    if is_codex {
+        o.set(
+            "openai_quota_inherited",
+            json!({
+                "limit_5h": open_ai_global["limit_5h"],
+                "limit_7d": open_ai_global["limit_7d"],
+            }),
+        );
+    }
+    o.set(
+        "quota_policy",
+        if is_codex {
+            Value::Null
+        } else {
+            vm_quota_view(&policy, &vm_quota_config, inherited_dsl)
+        },
+    )
+    .set(
+        "quota_inherited",
+        if is_codex {
+            Value::Null
+        } else {
+            vm_quota_view(&inherited_policy, &global_quota, inherited_dsl)
+        },
+    )
+    .set("daily_sessions", daily_sessions.clone())
+    .set(
+        "openai_quota_policy",
+        if is_codex {
+            or_null(&[v.get("quota_policy")])
+        } else {
+            Value::Null
+        },
+    )
+    .set(
+        "rpm",
+        coalesce(&[at(acc, "rpm")]).cloned().unwrap_or(json!(0)),
+    )
+    .set(
+        "allowed_models",
+        match v.get("allowed_models") {
             Some(a @ Value::Array(_)) => a.clone(),
             _ => Value::Null,
-        })
-        .set(
-            "prompt_mask_override",
-            v.get("prompt_mask_override").cloned().unwrap_or(Value::Null),
-        )
-        .set("weight", coalesce(&[v.get("weight")]).cloned().unwrap_or(json!(10)))
-        .set("schedule_level", num(level))
-        .set("schedule_level_mode", level_mode)
-        .set("active_hours", active_hours.clone().unwrap_or(Value::Null))
-        .set("active_hours_timezone", match &active_hours {
+        },
+    )
+    .set(
+        "prompt_mask_override",
+        v.get("prompt_mask_override")
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+    .set(
+        "weight",
+        coalesce(&[v.get("weight")]).cloned().unwrap_or(json!(10)),
+    )
+    .set("schedule_level", num(level))
+    .set("schedule_level_mode", level_mode)
+    .set("active_hours", active_hours.clone().unwrap_or(Value::Null))
+    .set(
+        "active_hours_timezone",
+        match &active_hours {
             Some(ah) => json!(active_hours_zone_of(ah, &v)),
             None => Value::Null,
-        })
-        .set("active_hours_active", if active_hours.is_some() { json!(ah_active) } else { Value::Null })
-        .opt("claude_code_version", v.get("claude_code_version").cloned())
-        .set("quota_observations", quota_observations)
-        .set("utilization_5h", u5.clone())
-        .set("utilization_7d", u7.clone());
+        },
+    )
+    .set(
+        "active_hours_active",
+        if active_hours.is_some() {
+            json!(ah_active)
+        } else {
+            Value::Null
+        },
+    )
+    .opt("claude_code_version", v.get("claude_code_version").cloned())
+    .set("quota_observations", quota_observations)
+    .set("utilization_5h", u5.clone())
+    .set("utilization_7d", u7.clone());
     for k in ["utilization_7d_sonnet", "utilization_7d_oi"] {
-        o.set(k, q.get(k).cloned().unwrap_or(Value::Null));
+        o.set(
+            k,
+            if is_codex {
+                Value::Null
+            } else {
+                q.get(k).cloned().unwrap_or(Value::Null)
+            },
+        );
     }
     for k in ["reset_5h", "reset_7d"] {
-        o.set(k, coalesce(&[q.get(k)]).cloned().unwrap_or(Value::Null));
+        o.set(
+            k,
+            if is_codex {
+                coalesce(&[v.get(k), at(codex_q, k)])
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                coalesce(&[q.get(k)]).cloned().unwrap_or(Value::Null)
+            },
+        );
     }
     for k in ["reset_7d_sonnet", "reset_7d_oi"] {
-        o.set(k, q.get(k).cloned().unwrap_or(Value::Null));
+        o.set(
+            k,
+            if is_codex {
+                Value::Null
+            } else {
+                q.get(k).cloned().unwrap_or(Value::Null)
+            },
+        );
     }
     for k in ["status_5h", "status_7d"] {
-        o.set(k, coalesce(&[q.get(k)]).cloned().unwrap_or(Value::Null));
+        o.set(
+            k,
+            if is_codex {
+                coalesce(&[v.get(k), at(codex_q, k)])
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                coalesce(&[q.get(k)]).cloned().unwrap_or(Value::Null)
+            },
+        );
     }
     for k in ["status_7d_sonnet", "status_7d_oi"] {
-        o.set(k, q.get(k).cloned().unwrap_or(Value::Null));
+        o.set(
+            k,
+            if is_codex {
+                Value::Null
+            } else {
+                q.get(k).cloned().unwrap_or(Value::Null)
+            },
+        );
     }
     o.set("codex_usage", or_null(&[v.get("codex_usage")]))
-        .set("reset_credits", Value::Null)
-        .set("codex_credits", Value::Null)
+        .set(
+            "reset_credits",
+            if is_codex {
+                or_null(&[
+                    v.get("reset_credits"),
+                    path(Some(&v), &["codex", "reset_credits"]),
+                ])
+            } else {
+                Value::Null
+            },
+        )
+        .set(
+            "codex_credits",
+            if is_codex {
+                or_null(&[
+                    v.get("codex_credits"),
+                    path(Some(&v), &["codex", "credits"]),
+                ])
+            } else {
+                Value::Null
+            },
+        )
         .set(
             "claude_reset_credits",
-            or_null(&[v.get("claude_reset_credits")]),
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[v.get("claude_reset_credits")])
+            },
         )
-        .set("plan_type", Value::Null)
-        .set("chatgpt_plan_type", Value::Null)
-        .set("chatgpt_subscription_active_until", Value::Null)
+        .set(
+            "plan_type",
+            if is_codex {
+                or_null(&[
+                    v.get("plan_type"),
+                    v.get("chatgpt_plan_type"),
+                    path(Some(&v), &["codex", "plan_type"]),
+                    path(Some(&v), &["codex", "chatgpt_plan_type"]),
+                    path(Some(&v), &["codex_usage", "plan_type"]),
+                ])
+            } else {
+                Value::Null
+            },
+        )
+        .set(
+            "chatgpt_plan_type",
+            if is_codex {
+                or_null(&[
+                    v.get("chatgpt_plan_type"),
+                    v.get("plan_type"),
+                    path(Some(&v), &["codex", "chatgpt_plan_type"]),
+                    path(Some(&v), &["codex", "plan_type"]),
+                    path(Some(&v), &["codex_usage", "plan_type"]),
+                ])
+            } else {
+                Value::Null
+            },
+        )
+        .set(
+            "chatgpt_subscription_active_until",
+            if is_codex {
+                or_null(&[v.get("chatgpt_subscription_active_until")])
+            } else {
+                Value::Null
+            },
+        )
         .set(
             "subscription_expires_at",
             or_null(&[v.get("subscription_expires_at")]),
@@ -1896,12 +2192,60 @@ pub fn enrich_vm_with(
             _ => Value::Null,
         })
         .set("account_tier", tier_key)
-        .set("account_tier_source", account_tier_source)
-        .set("verified_subscription", or_null(&[v.get("verified_subscription")]))
-        .set("subscription_type", or_null(&[path(Some(&v), &["verified_subscription", "subscription_type"]), v.get("subscription_type")]))
-        .set("rate_limit_tier", or_null(&[path(Some(&v), &["verified_subscription", "rate_limit_tier"]), v.get("rate_limit_tier")]))
-        .set("usage_has_fable", q.get("usage_has_fable").cloned().unwrap_or(Value::Null))
-        .set("fable_credits_required", or_null(&[q.get("fable_credits_required")]))
+        .set(
+            "account_tier_source",
+            if is_codex {
+                Value::Null
+            } else {
+                account_tier_source
+            },
+        )
+        .set(
+            "verified_subscription",
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[v.get("verified_subscription")])
+            },
+        )
+        .set(
+            "subscription_type",
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[
+                    path(Some(&v), &["verified_subscription", "subscription_type"]),
+                    v.get("subscription_type"),
+                ])
+            },
+        )
+        .set(
+            "rate_limit_tier",
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[
+                    path(Some(&v), &["verified_subscription", "rate_limit_tier"]),
+                    v.get("rate_limit_tier"),
+                ])
+            },
+        )
+        .set(
+            "usage_has_fable",
+            if is_codex {
+                Value::Null
+            } else {
+                q.get("usage_has_fable").cloned().unwrap_or(Value::Null)
+            },
+        )
+        .set(
+            "fable_credits_required",
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[q.get("fable_credits_required")])
+            },
+        )
         .set("fable_requires_max", slot_denies_fable_for_plan(&v, acc, routing))
         .set("availability", availability.clone())
         .set("cred_status", cred_status_from_availability(&availability))

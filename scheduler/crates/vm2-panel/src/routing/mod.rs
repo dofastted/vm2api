@@ -58,6 +58,8 @@ pub trait RoutingHooks: Send + Sync {
     fn health_probe(&self, _cfg: &Value) {}
     /// `getUsage()?.setConfig(usage_probe)`.
     fn usage_probe(&self, _cfg: &Value) {}
+    /// `getQuotaCooldownRevalidation()?.setConfig(quota_cooldown_revalidation)` (#4190).
+    fn quota_cooldown_revalidation(&self, _cfg: &Value) {}
     /// `getWarmup()?.setConfig(warmup)`.
     fn warmup(&self, _cfg: &Value) {}
     /// `getCragZombieGuard()?.setConfig(crag_zombie_guard)`.
@@ -293,6 +295,7 @@ impl RoutingRuntime {
             "oauth": { "captcha_solver": config::public_captcha_solver(prop(g("oauth"), "captcha_solver")) },
             "health_probe": config::normalize_health_probe(g("health_probe")),
             "usage_probe": config::normalize_usage_probe(g("usage_probe")),
+            "quota_cooldown_revalidation": config::normalize_quota_cooldown_revalidation(g("quota_cooldown_revalidation")),
             "warmup": config::normalize_warmup(g("warmup")),
             "dead_slot_reap": vm2_core::routing::normalize::normalize_dead_slot_reap_config(g("dead_slot_reap")),
             "notify": config::public_notify(g("notify")),
@@ -303,9 +306,8 @@ impl RoutingRuntime {
             "redaction_runtime": self.hooks.redaction_status(),
             "sessions": sessions,
         });
-        // Codex dropped (DIFFERENCES.md P5-R1): `codex` mirrors the stored block.
         if let Some(o) = data.as_object_mut() {
-            let codex = g("codex").cloned().unwrap_or(json!({}));
+            let codex = config::normalize_codex_routing(g("codex"));
             let mut ordered = serde_json::Map::new();
             for (k, v) in std::mem::take(o) {
                 if k == "gemini" {
@@ -432,6 +434,10 @@ impl RoutingRuntime {
         self.record("health_probe", g("health_probe"));
         self.hooks.usage_probe(&g("usage_probe"));
         self.record("usage_probe", g("usage_probe"));
+        let qcr =
+            config::normalize_quota_cooldown_revalidation(r.get("quota_cooldown_revalidation"));
+        self.hooks.quota_cooldown_revalidation(&qcr);
+        self.record("quota_cooldown_revalidation", qcr);
         self.hooks.warmup(&g("warmup"));
         self.record("warmup", g("warmup"));
         self.hooks.crag_zombie_guard(&g("crag_zombie_guard"));
@@ -533,6 +539,7 @@ impl RoutingRuntime {
         let prev_official = dv(&draft, "official_cc");
         let prev_health = dv(&draft, "health_probe");
         let prev_usage = dv(&draft, "usage_probe");
+        let prev_qcr = dv(&draft, "quota_cooldown_revalidation");
         let prev_warmup = dv(&draft, "warmup");
         let prev_zombie = dv(&draft, "crag_zombie_guard");
         let prev_reap = dv(&draft, "dead_slot_reap");
@@ -677,10 +684,9 @@ impl RoutingRuntime {
                 ))),
             );
         }
-        // `codex`: Codex dropped — a body `codex` block is merged verbatim (DIFFERENCES.md P5-R1).
         if let Some(v) = prop(b, "codex").filter(|v| truthy(Some(v))) {
-            let m = merge2(draft.get("codex").filter(|v| truthy(Some(v))), Some(v));
-            draft.insert("codex".into(), Value::Object(m));
+            let m = config::merge_codex_routing(draft.get("codex"), Some(v));
+            draft.insert("codex".into(), m);
         }
         if let Some(v) = prop(b, "gemini").filter(|v| truthy(Some(v))) {
             let m = config::merge_gemini_routing(draft.get("gemini"), Some(v));
@@ -776,6 +782,12 @@ impl RoutingRuntime {
             draft.insert(
                 "usage_probe".into(),
                 config::normalize_usage_probe(Some(&m)),
+            );
+        }
+        if let Some(m) = shallow(&prev_qcr, "quota_cooldown_revalidation") {
+            draft.insert(
+                "quota_cooldown_revalidation".into(),
+                config::normalize_quota_cooldown_revalidation(Some(&m)),
             );
         }
         if let Some(m) = shallow(&prev_warmup, "warmup") {
@@ -880,6 +892,13 @@ impl RoutingRuntime {
         if present("usage_probe") {
             h.usage_probe(&r["usage_probe"]);
             self.record("usage_probe", r["usage_probe"].clone());
+        }
+        if present("quota_cooldown_revalidation") {
+            h.quota_cooldown_revalidation(&r["quota_cooldown_revalidation"]);
+            self.record(
+                "quota_cooldown_revalidation",
+                r["quota_cooldown_revalidation"].clone(),
+            );
         }
         if present("warmup") {
             h.warmup(&r["warmup"]);

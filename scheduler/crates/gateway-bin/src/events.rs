@@ -143,10 +143,16 @@ pub fn handover_wrap_sync(ok: bool, error: Option<&str>, failed: Vec<Value>) -> 
     json!({ "event": "handover-wrap-sync", "ok": ok, "error": error, "failed": failed })
 }
 
+/// Empty `codexRecycled` payload (`{ "recycled": [], "deferred": [], "failed": [] }`).
+pub fn empty_codex_recycled() -> Value {
+    json!({ "recycled": [], "deferred": [], "failed": [] })
+}
+
 /// `server.mjs:3328`.
 pub fn handover_exclusive(
     synced: bool,
     wrap_changed: bool,
+    codex_recycled: Value,
     deferred: &[String],
     done: &[String],
 ) -> Value {
@@ -154,7 +160,7 @@ pub fn handover_exclusive(
         "event": "handover-exclusive",
         "synced": synced,
         "wrapChanged": wrap_changed,
-        "codexRecycled": { "recycled": [], "deferred": [], "failed": [] },
+        "codexRecycled": codex_recycled,
         "deferred": deferred,
         "done": done,
     })

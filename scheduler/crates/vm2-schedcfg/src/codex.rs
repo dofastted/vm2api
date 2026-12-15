@@ -1030,6 +1030,9 @@ pub fn build_codex_node(
     );
     node.insert("sub_weight".into(), n(sub_weight));
     node.insert("supported_models".into(), json!([]));
+    if let Some(q) = vm2_sched_helpers::panel::slots::summary::codex_window_override(vm) {
+        node.insert("quota_override".into(), q);
+    }
     if !allowlist.is_empty() {
         node.insert("model_allowlist".into(), json!(allowlist));
     }
@@ -1222,6 +1225,10 @@ pub fn codex_telemetry_update(
             m.insert("quota_util_7d_pct".into(), n(u7));
         }
     }
+    m.insert(
+        "quota_override".into(),
+        vm2_sched_helpers::panel::slots::summary::codex_window_override(vm).unwrap_or(Value::Null),
+    );
     // tempUnschedulableTelemetryFields (:930): soft quota parks and cleared parks send 0 / null.
     if hard_park {
         m.insert("temp_unschedulable_until_ms".into(), opt_num(park_until));

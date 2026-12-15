@@ -1,5 +1,7 @@
 pub mod cache_bridge;
 pub mod cluster_ready;
+pub mod codex_cooldown_revalidation;
+pub mod codex_supervisor;
 pub mod config;
 pub mod control_plane;
 pub mod cp_routes;
@@ -18,6 +20,8 @@ pub mod telemetry;
 pub mod wiring;
 
 pub use cache_bridge::*;
+pub use codex_cooldown_revalidation::*;
+pub use codex_supervisor::*;
 pub use config::*;
 pub use control_plane::*;
 pub use decompress::*;
