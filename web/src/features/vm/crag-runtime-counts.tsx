@@ -64,7 +64,7 @@ function expiry(status?: CragHostStatus) {
  * 读 `runtime.host_running_vms`，不从绑定数反推。这不是风格选择：
  * `crag-runtime-inventory.mjs:430-435` 把同一个 `hostRunning` 既喂给该字段、
  * 又喂给 `hostQuota` 算出 `host_over_limit: running > limit`，所以运行数**就是**
- * 准入强制所依据的真值。而 `available_seats` / `used_slots` 走的是席位与绑定
+ * 准入强制所依据的真值。而 `available_seats` / `used_slots` 走的是授权名额与绑定
  * （roster 长度），与强制逻辑不同源 —— 拿它反推会让「显示的数」和「真正卡住
  * 用户的数」对不上，用户照着它充值可能白充。
  *

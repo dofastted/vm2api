@@ -181,7 +181,7 @@ export function geminiProxyHasSeat(
 
 /** Shown when every usable row's Gemini seats are taken. */
 export function geminiSeatsFullText(limit: number) {
-  return `每条代理的 Gemini 席位都已占用（每条 ${limit} 个）。`
+  return `每条代理的 Gemini 环境名额都已占用（每条 ${limit} 个）。`
 }
 
 /**
@@ -537,7 +537,7 @@ export async function importGeminiProxyText({
       )
     }
     if (!geminiProxyHasSeat(resolved.id, seats, createdId)) {
-      throw new Error('该代理的 Gemini 席位已满，请更换代理。')
+      throw new Error('该代理的 Gemini 环境名额已满，请更换代理。')
     }
     return { proxy: resolved, reused: false }
   }
@@ -560,7 +560,7 @@ export async function importGeminiProxyText({
       )
     }
     if (!geminiProxyHasSeat(existing.id, seats, createdId)) {
-      throw new Error('该代理已在池中，但 Gemini 席位已满。')
+      throw new Error('该代理已在池中，但 Gemini 环境名额已满。')
     }
     return { proxy: existing, reused: true }
   }

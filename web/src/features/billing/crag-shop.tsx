@@ -528,7 +528,7 @@ function formatGeminiRedeemSuccess(result: GeminiSubscriptionRedeemResult) {
     result.quota_grants && result.quota_grants.length > 1
       ? `，当前已叠加 ${result.quota_grants.length} 张有效兑换码`
       : ''
-  return `已自动识别为 CRAGGemini 兑换码：宿主订阅已激活（席位额度 ${limitLabel}，可用席位 ${availableLabel}${stackedSuffix}），不占用 Claude CRAG 槽位。请为需要的 Google OAuth 环境绑定席位。`
+  return `已自动识别为 CRAGGemini 兑换码：宿主订阅已激活（授权额度 ${limitLabel}，可用授权名额 ${availableLabel}${stackedSuffix}），不占用 Claude CRAG 槽位。请为需要的 Google OAuth 环境绑定授权名额。`
 }
 
 function HostOverview({
@@ -1153,9 +1153,9 @@ function GeminiHostSummary({ status }: { status?: GeminiHostStatus }) {
           : 'secondary'
   const fields: Array<[string, ReactNode]> = [
     ['订阅状态', <Badge variant={badgeVariant}>{badgeText}</Badge>],
-    ['席位额度', quotaLabel(status?.slot_limit)],
-    ['已占用席位', quotaLabel(status?.used_slots)],
-    ['可用席位', quotaLabel(status?.available_slots)],
+    ['授权额度', quotaLabel(status?.slot_limit)],
+    ['已占用授权名额', quotaLabel(status?.used_slots)],
+    ['可用授权名额', quotaLabel(status?.available_slots)],
     [
       '到期',
       status?.expires_at == null ? (
@@ -1167,7 +1167,7 @@ function GeminiHostSummary({ status }: { status?: GeminiHostStatus }) {
   ]
   return (
     <section
-      aria-label='CRAGGemini 订阅与席位概况'
+      aria-label='CRAGGemini 订阅与授权名额概况'
       className='overflow-hidden rounded-xl border bg-card'
     >
       <dl className='grid grid-cols-2 gap-px bg-border/70 sm:grid-cols-3 lg:grid-cols-5'>
@@ -1185,11 +1185,11 @@ function GeminiHostSummary({ status }: { status?: GeminiHostStatus }) {
       <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t bg-muted/20 px-3.5 py-1.5 text-xs'>
         <p className='min-w-0 text-muted-foreground'>
           CRAGGemini 订阅与 Claude CRAG 互相独立，仅用于本机 Google OAuth Gemini
-          环境席位，不占用 Claude 槽位。
+          环境授权名额，不占用 Claude 槽位。
         </p>
         <Button size='sm' variant='link' className='h-6 px-0 text-xs' asChild>
           <Link to='/import' search={{ tab: 'gemini' }}>
-            前往 Gemini 宿主环境管理席位
+            前往 Gemini 宿主环境管理授权名额
           </Link>
         </Button>
       </div>
@@ -1318,7 +1318,7 @@ function GeminiHostOverview({
         const availLabel =
           result.available_slots != null ? String(result.available_slots) : '—'
         setNotice({
-          text: `CRAGGemini 兑换成功（席位额度 ${limitLabel}，可用席位 ${availLabel}）。`,
+          text: `CRAGGemini 兑换成功（授权额度 ${limitLabel}，可用授权名额 ${availLabel}）。`,
         })
       }
       await qc.invalidateQueries({
@@ -1474,7 +1474,7 @@ function GeminiHostOverview({
             </Button>
           </div>
           <p className='text-[11px] text-muted-foreground'>
-            支持一次性使用权券、月度席位券（CRAGR1.…，可多码叠加）与旧版内核授权码（CGG1-…）。
+            支持一次性使用权券、月度授权名额券（CRAGR1.…，可多码叠加）与旧版内核授权码（CGG1-…）。
           </p>
         </form>
 
@@ -1515,7 +1515,7 @@ function GeminiHostOverview({
           </div>
           <p className='text-[11px] text-muted-foreground'>
             旧服务器重装或损毁时，凭原订单号即可取回对应 CRAGGemini
-            剩余时长与席位。
+            剩余时长与授权名额。
           </p>
         </form>
       </div>
@@ -1550,7 +1550,7 @@ function GeminiHostOverview({
             </dd>
           </div>
           <div>
-            <dt>席位总额度 / 已占用 / 可用</dt>
+            <dt>授权总额度 / 已占用 / 可用</dt>
             <dd>
               {quotaLabel(status.slot_limit)} / {quotaLabel(status.used_slots)}{' '}
               / {quotaLabel(status.available_slots)}
@@ -2379,7 +2379,7 @@ function ShopOrders({
   ) {
     const next = resolveOrderIntent(selection, paymentMethod, price)
     if (!next) return
-    const unitLabel = isGemini ? '席位' : '槽位'
+    const unitLabel = isGemini ? '授权名额' : '槽位'
     const matchedPlan = allPlans.find((plan) => plan.sku === selection.sku)
     const accessPassBonus = commerce?.access_pass?.bonus_slots ?? 2
     const accessPassDays = commerce?.access_pass?.bonus_days ?? 30
@@ -2601,7 +2601,7 @@ function ShopOrders({
             {productSwitcher}
             <p className='text-xs text-muted-foreground'>
               {isGemini
-                ? 'CRAGGemini 独立订阅 · Google OAuth 席位计费'
+                ? 'CRAGGemini 独立订阅 · Google OAuth 授权名额计费'
                 : 'Claude CRAG 宿主订阅 · Docker / KVM 槽位共享额度'}
             </p>
           </div>

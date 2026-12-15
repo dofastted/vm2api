@@ -346,7 +346,7 @@ describe('CragGeminiKernelRow', () => {
     const html = renderRow()
     expect(html).toContain('当前：0.4.4 · CLI 1.5.9')
     expect(html).toContain('服务：运行中')
-    expect(html).toContain('宿主订阅：已绑 4 / 10 席位')
+    expect(html).toContain('宿主订阅：已绑 4 / 10 授权名额')
     expect(html).toContain('升级到锁定版本 0.4.6')
     const upgradeButton = state.buttons.find(
       (btn) =>

@@ -341,16 +341,16 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
     </QueryClientProvider>
   )
   expect(unboundHtml).toContain('CRAGGemini 宿主订阅已激活')
-  expect(unboundHtml).toContain('未绑定 CRAGGemini 订阅席位')
-  expect(unboundHtml).toContain('绑定 CRAG 席位')
+  expect(unboundHtml).toContain('未绑定 CRAGGemini 订阅授权名额')
+  expect(unboundHtml).toContain('绑定 CRAG 授权名额')
 
   const boundHtml = renderToStaticMarkup(
     <QueryClientProvider client={unboundClient}>
       <GeminiEnvironments environmentId='gemini-bound' />
     </QueryClientProvider>
   )
-  expect(boundHtml).toContain('已绑定席位 #1')
-  expect(boundHtml).toContain('释放 CRAG 席位')
+  expect(boundHtml).toContain('已绑定授权名额 #1')
+  expect(boundHtml).toContain('释放 CRAG 授权名额')
 
   const syncPendingClient = new QueryClient()
   syncPendingClient.setQueryData(['panel', 'me'], { role: 'admin' })
@@ -405,7 +405,7 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
   expect(syncPendingHtml).toContain('CRAGGemini 宿主订阅正在同步上次变更')
   expect(syncPendingHtml).toContain('继续同步订阅')
   expect(syncPendingHtml).toContain('CRAGGemini 许可与当前载荷版本不匹配')
-  expect(syncPendingHtml).toContain('重新绑定 CRAG 席位')
+  expect(syncPendingHtml).toContain('重新绑定 CRAG 授权名额')
   expect(syncPendingHtml).not.toContain('CRAGGemini 宿主订阅未激活')
 })
 
@@ -461,8 +461,8 @@ test('CRAG host resource exhaustion does not offer seat rebind', () => {
     </QueryClientProvider>
   )
   expect(html).toContain('宿主机文件描述符耗尽')
-  expect(html).not.toContain('重新绑定 CRAG 席位')
-  expect(html).not.toContain('绑定 CRAG 席位')
+  expect(html).not.toContain('重新绑定 CRAG 授权名额')
+  expect(html).not.toContain('绑定 CRAG 授权名额')
 })
 
 test('GeminiLogin exposes terminal OAuth instructions, backfill code form, and copyable link alongside open action', () => {
@@ -1285,7 +1285,7 @@ test('Gemini import helpers generate default names, parse proxy hints, import/de
         text: '203.0.113.10:1080:user:pass',
         seats: geminiSeats(1, [{ id: 'gemini-existing', proxy_id: 'px-new' }]),
       })
-    ).rejects.toThrow('Gemini 席位已满')
+    ).rejects.toThrow('Gemini 环境名额已满')
 
     // 3. Direct OAuth flow: creates env with default name & telemetry_enabled=null
     //    and hands back the draft (the login itself runs in the agy CLI terminal),

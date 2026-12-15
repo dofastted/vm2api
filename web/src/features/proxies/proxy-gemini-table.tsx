@@ -12,11 +12,11 @@ import { proxyHealthKey, proxyHostText } from './proxy-sort'
 import { PROXY_HEALTH_SOLID, proxyStatusTone } from './proxy-tone'
 
 /** Same columns as the main table; this table has no Anthropic reading and no row actions. */
-const COLUMNS = ['节点', '地区', '状态', '延迟', '', '席位', '已绑 Gemini', '']
+const COLUMNS = ['节点', '地区', '状态', '延迟', '', '环境名额', '已绑 Gemini', '']
 
 /**
- * Gemini 表：同一批代理，每条只看它的 Gemini 席位和绑在上面的 Gemini 环境。
- * 席位在「导入 → Gemini」新建环境或换代理时占用，这里只读；Claude 表的拖拽和批量操作不涉及它。
+ * Gemini 表：同一批代理，每条只看它的 Gemini 环境名额和绑在上面的 Gemini 环境。
+ * 环境名额在「导入 → Gemini」新建环境或换代理时占用，这里只读；Claude 表的拖拽和批量操作不涉及它。
  */
 export function GeminiProxyTable({
   rows,
@@ -37,13 +37,13 @@ export function GeminiProxyTable({
     { used: 0, cap: 0 }
   )
   return (
-    <section aria-label='Gemini 代理席位' className='border-t'>
+    <section aria-label='Gemini 代理环境名额' className='border-t'>
       <div className='flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b bg-muted/40 px-4 py-2 text-xs'>
         <h3 className='font-medium text-foreground'>
-          Gemini · 席位 {totals.used}/{totals.cap}
+          Gemini · 环境名额 {totals.used}/{totals.cap}
         </h3>
         <span className='text-muted-foreground'>
-          每条代理 {seats.limit} 个 Gemini 席位，在「导入 →
+          每条代理 {seats.limit} 个 Gemini 环境名额，在「导入 →
           Gemini」新建或换代理时占用
         </span>
       </div>
@@ -122,7 +122,7 @@ function GeminiProxyRow({
         <span aria-hidden='true' />
         <div
           role='meter'
-          aria-label='Gemini 席位'
+          aria-label='Gemini 环境名额'
           aria-valuemin={0}
           aria-valuemax={limit}
           aria-valuenow={used}

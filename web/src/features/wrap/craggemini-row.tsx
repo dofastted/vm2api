@@ -552,7 +552,7 @@ export function CragGeminiKernelRow({
               <span>
                 宿主订阅：
                 {sub.active
-                  ? `已绑 ${sub.used_slots ?? 0} / ${sub.slot_limit === 'unlimited' ? '不限' : sub.slot_limit} 席位`
+                  ? `已绑 ${sub.used_slots ?? 0} / ${sub.slot_limit === 'unlimited' ? '不限' : sub.slot_limit} 授权名额`
                   : '未激活'}
               </span>
             ) : null}

@@ -37,7 +37,7 @@ export function ProxyBindPicker({
   boundHere: string[]
   /** 槽位 → 当前所在代理。 */
   ownerOf: Map<string, VmProxySnap>
-  /** 剩余席位数。 */
+  /** 剩余可绑槽位数。 */
   free: number
   disabled: boolean
   /** 表格行内用：只留「+ 空 n」。 */

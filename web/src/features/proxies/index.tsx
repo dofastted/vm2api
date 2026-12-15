@@ -168,7 +168,7 @@ export function ProxiesPage() {
   const total = Number(tot.total ?? list.length)
   const slotsUsed = Number(tot.slots_used ?? tot.bound ?? 0)
   const slotsCap = Number(tot.slots_cap ?? total * bindLimit)
-  // Gemini 席位：上限来自池配置（旧后端没有 `bind_limit_gemini` 就不显示 Gemini 表），
+  // Gemini 环境名额：上限来自池配置（旧后端没有 `bind_limit_gemini` 就不显示 Gemini 表），
   // 占用从 Gemini 环境列表现算、不写在代理上；环境列表只有管理员读得到。
   const geminiInventory = useQuery({
     ...geminiInventoryOptions(),
