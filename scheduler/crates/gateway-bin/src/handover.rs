@@ -1,17 +1,32 @@
+use crate::events::{self, EventSink, StdEvents};
+use crate::foreign_load::{
+    ForeignLoad, LiveLoad, LoadReader, LoadSink, LoadWriter, NoLoadSink, ReaderTimings, empty_load,
+    foreign_load_path,
+};
 use crate::node_supervisor::NodeSupervisor;
 use gateway_store::{
     GatewayAuthStore, GatewayObservabilityStore, LogSink, SchedulerPersistenceStore,
     SidebandObservabilitySink,
 };
+use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{DrainRequest, Role};
 use serde::Serialize;
+use serde_json::Value;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
-use tracing::{info, warn};
+use tokio::sync::{Notify, OnceCell};
+use tracing::{error, info, warn};
+
+/// Upper bound for waiting on must-finish leader runs during `SIGUSR1` (ported from `vm2d`).
+pub const MUST_FINISH_WAIT: Duration = Duration::from_secs(15);
+/// `handover-released` is emitted no later than this after `SIGUSR1` (`bg-deploy.sh` waits 20 s).
+pub const HANDOVER_RELEASE_DEADLINE: Duration = Duration::from_secs(17);
+/// Default path to the blue/green entrypoint sync helper.
+pub const DEFAULT_ENTRYPOINT_BIN: &str = "/usr/local/bin/vm2api-entrypoint";
 
 /// Hydrate active sticky bindings, node penalties, reset watermarks, and 7-day daily session
 /// creations directly from PostgreSQL into `SchedulerEngine` without marking `DirtyDeltaRing`
@@ -232,8 +247,9 @@ impl Drop for InflightGuard {
     }
 }
 
-/// PID 1 Blue-Green Handover Coordinator aligning 1:1 with `scripts/docker-entrypoint.sh`
-/// and `deploy/bluegreen/bg-deploy.sh` (`FD=9` flock + `SIGUSR1/2/TERM/HUP` + stdout JSON events).
+/// PID 1 Blue-Green Handover Coordinator aligning 1:1 with `scripts/docker-entrypoint.sh`,
+/// `deploy/bluegreen/bg-deploy.sh`, and `vm2d` (`FD=9` flock + `SIGUSR1/2/TERM/HUP` +
+/// `MUST_FINISH_WAIT` + `LoadWriter`/`LoadReader` + `run_exclusive_pass` + stdout JSON events).
 pub struct HandoverCoordinator {
     role: AtomicU8,
     shutting_down: AtomicBool,
@@ -244,6 +260,25 @@ pub struct HandoverCoordinator {
     data_dir: PathBuf,
     bluegreen_enabled: bool,
     shutdown_drain_timeout_ms: u64,
+    entrypoint_bin: PathBuf,
+    auto_sync_wrap: bool,
+    events: Arc<dyn EventSink>,
+    load_sink: Mutex<Arc<dyn LoadSink>>,
+    load_writer: Mutex<Option<LoadWriter>>,
+    load_reader: Mutex<Option<LoadReader>>,
+    exclusive_pass: OnceCell<()>,
+}
+
+fn resolve_entrypoint_bin() -> PathBuf {
+    for var in ["VM2D_ENTRYPOINT_BIN", "KIN_ENTRYPOINT_BIN"] {
+        if let Ok(v) = std::env::var(var) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return PathBuf::from(t);
+            }
+        }
+    }
+    PathBuf::from(DEFAULT_ENTRYPOINT_BIN)
 }
 
 impl HandoverCoordinator {
@@ -275,6 +310,7 @@ impl HandoverCoordinator {
                 }
             }
         }
+        let auto_sync_wrap = std::env::var("KIN_AUTO_SYNC_WRAP").ok().as_deref() == Some("1");
         Self {
             role: AtomicU8::new(initial_role as u8),
             shutting_down: AtomicBool::new(false),
@@ -285,6 +321,100 @@ impl HandoverCoordinator {
             data_dir,
             bluegreen_enabled,
             shutdown_drain_timeout_ms,
+            entrypoint_bin: resolve_entrypoint_bin(),
+            auto_sync_wrap,
+            events: Arc::new(StdEvents),
+            load_sink: Mutex::new(Arc::new(NoLoadSink)),
+            load_writer: Mutex::new(None),
+            load_reader: Mutex::new(None),
+            exclusive_pass: OnceCell::new(),
+        }
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    pub fn bluegreen_enabled(&self) -> bool {
+        self.bluegreen_enabled
+    }
+
+    /// The draining peer's applied load while `LoadReader` runs (`None` otherwise).
+    pub fn foreign_load(&self) -> Option<Value> {
+        self.load_reader.lock().as_ref().map(LoadReader::snapshot)
+    }
+
+    /// Attach a custom `LoadSink` folded by `LoadReader` during blue/green overlap.
+    pub fn set_load_sink(&self, sink: Arc<dyn LoadSink>) {
+        *self.load_sink.lock() = sink;
+    }
+
+    /// Non-blocking exclusive `flock(2)` on `data_dir` for a blue/green leader booted without an
+    /// inherited `VM2API_BOOTSTRAP_LOCK_FD`. Returns `Ok(false)` when another leader holds it.
+    #[cfg(unix)]
+    pub fn try_acquire_leader_lock(&self) -> std::io::Result<bool> {
+        let fd = self.ensure_lock_fd()?;
+        match Self::flock_retry_eintr(fd, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Start publishing draining load to `<data_dir>/run/handover-load.json` every 1s (5s heartbeat).
+    pub fn start_load_writer(&self, engine: Option<&Arc<SchedulerEngine>>) {
+        let read: Arc<dyn Fn() -> Value + Send + Sync> = match engine {
+            Some(eng) => {
+                let eng = Arc::clone(eng);
+                Arc::new(move || LiveLoad::from_scheduler_engine(&eng).to_value())
+            }
+            None => Arc::new(empty_load),
+        };
+        let writer = LoadWriter::start(
+            foreign_load_path(&self.data_dir),
+            read,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        );
+        if let Some(prev) = self.load_writer.lock().replace(writer) {
+            prev.stop(false);
+        }
+    }
+
+    /// Stop the draining `LoadWriter`, removing `data/run/handover-load.json` when `remove` is true.
+    pub fn stop_load_writer(&self, remove: bool) {
+        if let Some(w) = self.load_writer.lock().take() {
+            w.stop(remove);
+        }
+    }
+
+    /// Start watching `<data_dir>/run/handover-load.json` from the outgoing draining leader.
+    pub fn start_load_reader(&self, on_peer_gone: Option<Box<dyn FnOnce() + Send>>) {
+        let sink = Arc::clone(&self.events);
+        let load_sink = Arc::clone(&self.load_sink.lock());
+        let foreign = Arc::new(ForeignLoad::new(load_sink));
+        let on_gone: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(move || {
+            sink.stdout(&events::handover_peer_gone());
+            if let Some(cb) = on_peer_gone {
+                cb();
+            }
+        }));
+        let reader = LoadReader::start(
+            foreign_load_path(&self.data_dir),
+            foreign,
+            ReaderTimings::default(),
+            on_gone,
+            Arc::clone(&self.events),
+        );
+        if let Some(prev) = self.load_reader.lock().replace(reader) {
+            prev.stop();
+        }
+    }
+
+    /// Stop `LoadReader` and clear any applied foreign load.
+    pub fn stop_load_reader(&self) {
+        if let Some(r) = self.load_reader.lock().take() {
+            r.stop();
         }
     }
 
@@ -498,6 +628,42 @@ impl HandoverCoordinator {
         scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
         observability: Option<&Arc<GatewayObservabilityStore>>,
     ) -> bool {
+        self.handle_sigusr1_bluegreen(
+            node,
+            log_sink,
+            billing_auth,
+            engine,
+            scheduler_store,
+            observability,
+            async { (true, Vec::new()) },
+            async {},
+        )
+        .await
+    }
+
+    /// Full pure-Rust blue-green `SIGUSR1` handover (`vm2d` `handover_leadership` parity):
+    /// - Emits `handover-jobs-stopped`;
+    /// - Runs persistence flushes in parallel with bounded `MUST_FINISH_WAIT` (15 s) for in-flight
+    ///   must-finish leader jobs, all within `HANDOVER_RELEASE_DEADLINE` (17 s);
+    /// - Demotes scheduler engine & control-plane relays/streams;
+    /// - Switches role to `Draining`, starts `LoadWriter` (`data/run/handover-load.json`),
+    ///   unlocks `FD=9` `flock`, and emits `handover-released`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_sigusr1_bluegreen<MFut, DFut>(
+        &self,
+        node: Option<&NodeSupervisor>,
+        log_sink: Option<&Arc<dyn LogSink>>,
+        billing_auth: Option<&Arc<GatewayAuthStore>>,
+        engine: Option<&Arc<SchedulerEngine>>,
+        scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
+        observability: Option<&Arc<GatewayObservabilityStore>>,
+        wait_must_finish: MFut,
+        demote_control_plane: DFut,
+    ) -> bool
+    where
+        MFut: Future<Output = (bool, Vec<&'static str>)>,
+        DFut: Future<Output = ()>,
+    {
         if !self.can_accept_sigusr1() {
             warn!(
                 bluegreen = self.bluegreen_enabled,
@@ -506,63 +672,99 @@ impl HandoverCoordinator {
             );
             return false;
         }
-        Self::emit_event("handover-jobs-stopped", false);
+        let t0 = tokio::time::Instant::now();
+        let deadline = t0 + HANDOVER_RELEASE_DEADLINE;
+        self.events.stdout(&events::handover_jobs_stopped());
 
-        if let Some(sup) = node {
-            let mut rx = sup.subscribe_events();
-            #[cfg(unix)]
-            {
-                let _ = sup.send_signal(libc::SIGUSR1);
-            }
-            if NodeSupervisor::wait_for_event_on(
-                &mut rx,
-                "handover-released",
-                Duration::from_secs(10),
-            )
-            .await
-            .is_none()
-            {
-                warn!("timed out waiting for hosted Node handover-released after SIGUSR1");
-            }
-        }
-
-        // Give short in-flight HTTP/SSE requests a bounded settle window before flushing
-        // billing/logs, without risking bg-deploy.sh's 20s handover timeout on long streams.
-        let settle_budget = Duration::from_secs(2).min(self.shutdown_drain_timeout());
-        let settled = self.wait_inflight_drain(settle_budget).await;
-        info!(
-            settled,
-            inflight = self.in_flight_count(),
-            "SIGUSR1 in-flight settle barrier finished"
-        );
-
-        if let Some(auth) = billing_auth {
-            if let Err(e) = auth
-                .drain_billing_with_timeout(Duration::from_secs(5))
+        let flush_deadline = deadline
+            .checked_sub(Duration::from_millis(500))
+            .unwrap_or(deadline);
+        let flush_fut = tokio::time::timeout_at(flush_deadline, async {
+            if let Some(sup) = node {
+                let mut rx = sup.subscribe_events();
+                #[cfg(unix)]
+                {
+                    let _ = sup.send_signal(libc::SIGUSR1);
+                }
+                if NodeSupervisor::wait_for_event_on(
+                    &mut rx,
+                    "handover-released",
+                    Duration::from_secs(10),
+                )
                 .await
-            {
-                warn!(error = %e, "billing drain error during SIGUSR1 handover");
+                .is_none()
+                {
+                    warn!("timed out waiting for hosted Node handover-released after SIGUSR1");
+                }
             }
-        }
-        // Flush, don't close: after the handover this instance keeps serving in-flight streams
-        // (and whatever haproxy still sends before the switch) until SIGTERM's drain, and their
-        // usage_logs / request_attempts / request_log_debug rows must still be written.
-        if let Some(sink) = log_sink {
-            if let Err(e) = sink.flush_pending(Duration::from_secs(5)).await {
-                warn!(error = %e, "LogSink flush error during SIGUSR1 handover");
+
+            // Give short in-flight HTTP/SSE requests a bounded settle window before flushing
+            // billing/logs, without risking bg-deploy.sh's 20s handover timeout on long streams.
+            let settle_budget = Duration::from_secs(2).min(self.shutdown_drain_timeout());
+            let settled = self.wait_inflight_drain(settle_budget).await;
+            info!(
+                settled,
+                inflight = self.in_flight_count(),
+                "SIGUSR1 in-flight settle barrier finished"
+            );
+
+            if let Some(auth) = billing_auth {
+                if let Err(e) = auth
+                    .drain_billing_with_timeout(Duration::from_secs(5))
+                    .await
+                {
+                    warn!(error = %e, "billing drain error during SIGUSR1 handover");
+                }
             }
+            // Flush, don't close: after the handover this instance keeps serving in-flight streams
+            // (and whatever haproxy still sends before the switch) until SIGTERM's drain, and their
+            // usage_logs / request_attempts / request_log_debug rows must still be written.
+            if let Some(sink) = log_sink {
+                if let Err(e) = sink.flush_pending(Duration::from_secs(5)).await {
+                    warn!(error = %e, "LogSink flush error during SIGUSR1 handover");
+                }
+            }
+            if let Some(obs) = observability {
+                let _ = tokio::time::timeout(Duration::from_secs(5), obs.flush()).await;
+            }
+            if let Some(eng) = engine {
+                let _ = drain_and_persist_scheduler_state(
+                    eng,
+                    scheduler_store.map(Arc::as_ref),
+                    "SIGUSR1",
+                )
+                .await;
+            }
+        });
+
+        let (flushed, (must_finished, still_running)) = tokio::join!(flush_fut, wait_must_finish);
+        if flushed.is_err() {
+            warn!("[handover] flush did not finish before the release deadline");
         }
-        if let Some(obs) = observability {
-            let _ = tokio::time::timeout(Duration::from_secs(5), obs.flush()).await;
+        if !must_finished {
+            warn!(
+                jobs = ?still_running,
+                "[handover] must-finish jobs still running after {}s; releasing",
+                MUST_FINISH_WAIT.as_secs()
+            );
         }
-        if let Some(eng) = engine {
-            let _ =
-                drain_and_persist_scheduler_state(eng, scheduler_store.map(Arc::as_ref), "SIGUSR1")
-                    .await;
-            eng.set_role(Role::Standby);
+
+        if tokio::time::timeout_at(deadline, async {
+            demote_control_plane.await;
+            if let Some(eng) = engine {
+                eng.set_role(Role::Standby);
+            }
+        })
+        .await
+        .is_err()
+        {
+            warn!("[handover] demote did not finish before the release deadline");
         }
 
         self.set_role(GatewayRole::Draining);
+        if self.bluegreen_enabled {
+            self.start_load_writer(engine);
+        }
         #[cfg(unix)]
         let unlock_ok = match self.unlock_bootstrap_fd() {
             Ok(()) => true,
@@ -575,7 +777,8 @@ impl HandoverCoordinator {
         let unlock_ok = true;
 
         let inflight = self.in_flight_count();
-        println!(r#"{{"event":"handover-released","ok":{unlock_ok},"inflight":{inflight}}}"#);
+        self.events
+            .stdout(&events::handover_released(unlock_ok, inflight));
         unlock_ok
     }
 
@@ -591,6 +794,26 @@ impl HandoverCoordinator {
         engine: Option<&Arc<SchedulerEngine>>,
         scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
     ) -> bool {
+        self.handle_sigusr2_bluegreen(node, engine, scheduler_store, &[], None, async {})
+            .await
+    }
+
+    /// Full pure-Rust blue-green `SIGUSR2` activation (`vm2d` `activate_standby` parity):
+    /// acquires `data_dir` `flock`, re-hydrates persisted scheduler state, promotes engine &
+    /// control plane, starts `LoadReader` (`handover-peer-gone` hook), and emits
+    /// `standby-activate` + `standby-activated` (or stderr `standby-activate-failed`).
+    pub async fn handle_sigusr2_bluegreen<PFut>(
+        &self,
+        node: Option<&NodeSupervisor>,
+        engine: Option<&Arc<SchedulerEngine>>,
+        scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
+        activation_tasks: &[String],
+        on_peer_gone: Option<Box<dyn FnOnce() + Send>>,
+        promote_control_plane: PFut,
+    ) -> bool
+    where
+        PFut: Future<Output = ()>,
+    {
         if self.role() != GatewayRole::Standby {
             return false;
         }
@@ -600,12 +823,14 @@ impl HandoverCoordinator {
                 Ok(fd) => fd,
                 Err(e) => {
                     warn!(error = %e, "failed to prepare data_dir lock fd on SIGUSR2");
+                    self.events
+                        .stderr(&events::standby_activate_failed(&e.to_string()));
                     return false;
                 }
             };
             let lock_res = tokio::task::spawn_blocking(move || {
                 let res = Self::flock_retry_eintr(fd, libc::LOCK_EX);
-                // SAFETY: `fd` was created by `dup_lock_fd_cloEXEC` above and shares the coordinator's OFD,
+                // SAFETY: `fd` was created by `dup_lock_fd_cloexec` above and shares the coordinator's OFD,
                 // so closing `fd` keeps the `flock` held on `self.lock_fd` until `unlock_bootstrap_fd`/Drop.
                 unsafe {
                     let _ = libc::close(fd);
@@ -617,10 +842,14 @@ impl HandoverCoordinator {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     warn!(error = %e, "failed to acquire exclusive data_dir flock on SIGUSR2");
+                    self.events
+                        .stderr(&events::standby_activate_failed(&e.to_string()));
                     return false;
                 }
                 Err(e) => {
                     warn!(error = %e, "join error acquiring exclusive data_dir flock on SIGUSR2");
+                    self.events
+                        .stderr(&events::standby_activate_failed(&e.to_string()));
                     return false;
                 }
             }
@@ -650,6 +879,8 @@ impl HandoverCoordinator {
                             );
                             #[cfg(unix)]
                             let _ = self.unlock_bootstrap_fd();
+                            self.events
+                                .stderr(&events::standby_activate_failed(&e.to_string()));
                             return false;
                         }
                     }
@@ -675,12 +906,103 @@ impl HandoverCoordinator {
             }
         }
         self.set_role(GatewayRole::Leader);
-        Self::emit_event("standby-activated", false);
+        if self.bluegreen_enabled && node.is_none() {
+            self.start_load_reader(on_peer_gone);
+            self.events
+                .stdout(&events::standby_activate("SIGUSR2", activation_tasks));
+        }
+        promote_control_plane.await;
+        self.events.stdout(&events::standby_activated());
         true
     }
 
-    /// Blue-green Step 6 (`SIGHUP`): forward `SIGHUP` to Node and emit `handover-exclusive`.
+    /// `runCapture('/usr/local/bin/vm2api-entrypoint', ['sync'], { timeoutMs: 120_000 })`
+    /// (`vm2d/src/app.rs:539-572`).
+    pub async fn entrypoint_sync(&self) -> (bool, bool) {
+        let mut cmd = tokio::process::Command::new(&self.entrypoint_bin);
+        cmd.arg("sync")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let wrap_changed = stdout.contains("WRAP_CHANGED=1");
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let tail: String = err
+                        .trim()
+                        .chars()
+                        .rev()
+                        .take(300)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    error!("[handover] shared sync failed: {tail}");
+                }
+                (out.status.success(), wrap_changed)
+            }
+            Ok(Err(e)) => {
+                error!("[handover] shared sync failed: {e}");
+                (false, false)
+            }
+            Err(_) => {
+                error!("[handover] shared sync failed: timed out after 120000ms");
+                (false, false)
+            }
+        }
+    }
+
+    /// `SIGHUP` or `handover-peer-gone`: `run_exclusive_pass()` — runs at most once per process
+    /// (`vm2d/src/app.rs:506-536`).
+    pub async fn run_exclusive_pass<MFut>(
+        &self,
+        deferred_keys: Vec<String>,
+        mark_exclusive: MFut,
+        wrap_sync: Option<(bool, Option<String>, Vec<Value>)>,
+    ) where
+        MFut: Future<Output = Vec<String>>,
+    {
+        if self.role() != GatewayRole::Leader && !self.exclusive_pass.initialized() {
+            return;
+        }
+        self.exclusive_pass
+            .get_or_init(|| async move {
+                self.stop_load_reader();
+                let (synced, wrap_changed) = self.entrypoint_sync().await;
+                let done = mark_exclusive.await;
+                if wrap_changed && self.auto_sync_wrap {
+                    if let Some((ok, err, failed)) = wrap_sync {
+                        let failed: Vec<Value> = failed.into_iter().take(20).collect();
+                        self.events
+                            .stdout(&events::handover_wrap_sync(ok, err.as_deref(), failed));
+                    }
+                }
+                self.events.stdout(&events::handover_exclusive(
+                    synced,
+                    wrap_changed,
+                    &deferred_keys,
+                    &done,
+                ));
+            })
+            .await;
+    }
+
+    /// Blue-green Step 6 (`SIGHUP`): forward `SIGHUP` to Node (when hosted) or run the pure-Rust
+    /// exclusive pass (`entrypoint_sync` + deferred tasks) and emit `handover-exclusive`.
     pub async fn handle_sighup(&self, node: Option<&NodeSupervisor>) {
+        self.handle_sighup_bluegreen(node, Vec::new(), async { Vec::new() })
+            .await;
+    }
+
+    pub async fn handle_sighup_bluegreen<MFut>(
+        &self,
+        node: Option<&NodeSupervisor>,
+        deferred_keys: Vec<String>,
+        mark_exclusive: MFut,
+    ) where
+        MFut: Future<Output = Vec<String>>,
+    {
         if let Some(sup) = node {
             let mut rx = sup.subscribe_events();
             #[cfg(unix)]
@@ -693,13 +1015,18 @@ impl HandoverCoordinator {
                 Duration::from_secs(15),
             )
             .await;
+            self.events
+                .stdout(&events::handover_exclusive(true, false, &[], &[]));
+            return;
         }
-        Self::emit_event("handover-exclusive", false);
+        self.run_exclusive_pass(deferred_keys, mark_exclusive, None)
+            .await;
     }
 
     /// Post-drain shutdown finalizer called after in-flight streams and background jobs have stopped:
-    /// drain Billing -> drain `LogSink` (including Redis `live:inflight`) -> flush observability ->
-    /// shut down hosted Node child -> durably persist `DirtyDeltaRing` -> release `FD=9` flock.
+    /// stop `LoadWriter` (removing `handover-load.json`) & `LoadReader` -> drain Billing -> drain
+    /// `LogSink` (including Redis `live:inflight`) -> flush observability -> shut down hosted Node
+    /// child -> durably persist `DirtyDeltaRing` -> release `FD=9` flock.
     pub async fn finalize_sigterm(
         &self,
         node: Option<NodeSupervisor>,
@@ -720,6 +1047,8 @@ impl HandoverCoordinator {
         scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
         observability: Option<&Arc<GatewayObservabilityStore>>,
     ) {
+        self.stop_load_writer(true);
+        self.stop_load_reader();
         if let Some(auth) = billing_auth {
             if let Err(e) = auth
                 .drain_billing_with_timeout(Duration::from_secs(10))
@@ -772,9 +1101,15 @@ impl HandoverCoordinator {
     }
 }
 
-#[cfg(unix)]
 impl Drop for HandoverCoordinator {
     fn drop(&mut self) {
+        if let Some(w) = self.load_writer.get_mut().take() {
+            w.stop(true);
+        }
+        if let Some(r) = self.load_reader.get_mut().take() {
+            r.stop();
+        }
+        #[cfg(unix)]
         if self.owns_lock_fd.load(Ordering::Acquire) {
             let fd = self.lock_fd.swap(-1, Ordering::AcqRel);
             if fd >= 0 {

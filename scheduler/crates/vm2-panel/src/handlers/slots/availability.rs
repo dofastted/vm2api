@@ -1048,6 +1048,7 @@ static RESTRICTED_SLOT: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
         (re(r"^worker_unhealthy$"), "槽服务异常"),
         (re(r"^maintenance$"), "维护中"),
         (re(r"^rest_period$"), "休息时段"),
+        (re(r"^concurrency_full$"), "同时请求数已满"),
         (re(r"^(cooldown|account_cooldown|restricted)$"), "冷却中"),
     ]
 });
@@ -1144,6 +1145,7 @@ pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Opt
     if matches!(
         code.as_str(),
         "seats_full"
+            | "concurrency_full"
             | "rate_limited_429"
             | "quota_gate_reached"
             | "new_sessions_blocked"
@@ -1553,14 +1555,9 @@ pub fn project_two_state_status(triad: &Value, live: Option<&Value>) -> Value {
         });
     }
     let mut r: Vec<String> = Vec::new();
-    if let Some(Value::Array(a)) = at(live, "restrict_reasons") {
-        for x in a {
-            if truthy(Some(x)) {
-                let s = string(Some(x));
-                if !r.contains(&s) {
-                    r.push(s);
-                }
-            }
+    for s in crate::p10::pools::attribute_saturation(at(live, "restrict_reasons"), live) {
+        if !s.is_empty() && !r.contains(&s) {
+            r.push(s);
         }
     }
     if local_restricted {

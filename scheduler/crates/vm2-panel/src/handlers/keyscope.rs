@@ -671,10 +671,10 @@ fn owner_matches(owner: Option<&str>, scope: &OwnerScope) -> bool {
     }
 }
 
-/// `assertKeyResourceOwnership({ vms, endpoints: [], geminiOwnerMap, policy, ownerScope })`.
-/// The Rust build has no API endpoints, so any endpoint id is unknown.
+/// `assertKeyResourceOwnership({ vms, endpoints, geminiOwnerMap, policy, ownerScope })`.
 pub fn assert_key_resource_ownership(
     vms: &[Value],
+    endpoints: &[Value],
     gemini_owner_map: &BTreeMap<String, String>,
     policy: &TierPolicy,
     default_pool_id: Option<&str>,
@@ -721,12 +721,25 @@ pub fn assert_key_resource_ownership(
             ep_ids.push(ep);
         }
     }
-    if let Some(id) = ep_ids.first() {
-        return Err(KeyError::new(
-            "api_endpoint_unavailable",
-            format!("所选 API 渠道不存在: {id}"),
-        )
-        .with_status(400));
+    for id in ep_ids {
+        let Some(ep) = endpoints
+            .iter()
+            .find(|e| get(e, "id").and_then(Value::as_str) == Some(id.as_str()))
+        else {
+            return Err(KeyError::new(
+                "api_endpoint_unavailable",
+                format!("所选 API 渠道不存在: {id}"),
+            )
+            .with_status(400));
+        };
+        let owner = normalize_owner_id(get(ep, "owner_user_id"));
+        if !owner_matches(owner.as_deref(), scope) {
+            return Err(KeyError::new(
+                "scope_owner_mismatch",
+                format!("无权绑定非本归属域的 API 渠道: {id}"),
+            )
+            .with_status(403));
+        }
     }
     for env in &policy.allowed_gemini_envs {
         let owner = gemini_owner_map.get(env).map(String::as_str);

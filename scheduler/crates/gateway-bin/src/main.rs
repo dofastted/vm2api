@@ -2,18 +2,30 @@
 use gateway_bin::start_embedded_scheduler_uds_with_all_services;
 use gateway_bin::{
     ControlPlaneRuntime, DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter,
-    GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, NodeSupervisor,
-    RouteOwnership, SpecReloadCoordinator, WiredGatewayRuntime, build_gateway_router,
+    GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, MUST_FINISH_WAIT,
+    NodeSupervisor, RouteOwnership, SpecReloadCoordinator, WiredGatewayRuntime,
+    build_gateway_router, cluster_ready, events,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::SchedulerEngine;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+fn active_vm_id(project_root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(project_root.join("vms").join("active.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("active_vm")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -94,6 +106,20 @@ async fn run_gateway(
         cfg.bluegreen_enabled,
         cfg.shutdown_drain_timeout_ms,
     ));
+    #[cfg(unix)]
+    if !cfg.standby_start && cfg.bluegreen_enabled && cfg.bootstrap_lock_fd.is_none() {
+        match handover.try_acquire_leader_lock() {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "vm2api_control_plane_already_running: stop the other controller first",
+                )
+                .into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 
     // 0. PostgreSQL schema migrations when no Node control plane runs them first (Node's
     //    `database.mjs` applies them on boot). Before any store hydration, background job or
@@ -212,6 +238,23 @@ async fn run_gateway(
         None
     };
 
+    let runtime_meta = GatewayRuntimeMeta::from_config(&cfg);
+    let public_base_url = runtime_meta.base_url.clone();
+
+    // 4a. Bounded cluster SSH readiness wait (`KIN_CLUSTER_READY_WAIT_MS`) before binding the
+    //     public port (leader only; standby never delays its port).
+    if !cfg.standby_start {
+        let wait_ms = cluster_ready::cluster_ready_wait_ms_from_process();
+        if wait_ms > 0 {
+            if let Some(cp) = control_plane.as_ref() {
+                let t0 = Instant::now();
+                let links = cp.wait_cluster_ready(Duration::from_millis(wait_ms)).await;
+                let elapsed = t0.elapsed().as_millis() as u64;
+                events::emit(&cluster_ready::line(elapsed, wait_ms, links));
+            }
+        }
+    }
+
     // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
     let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
     let mut http_state = GatewayHttpState::new(
@@ -230,7 +273,7 @@ async fn run_gateway(
     .with_internal_stats(cfg.internal_token.clone(), stats_collector)
     .with_spec_reload(cfg.internal_token.clone(), spec_reload)
     .with_restoring(restoring_flag)
-    .with_runtime_meta(GatewayRuntimeMeta::from_config(&cfg))
+    .with_runtime_meta(runtime_meta)
     .with_route_ownership(Arc::clone(&route_ownership));
     if let Some(cp) = control_plane.as_ref() {
         http_state = http_state.with_control_plane(Arc::clone(cp));
@@ -259,9 +302,35 @@ async fn run_gateway(
         "kin-gateway listening"
     );
 
-    HandoverCoordinator::emit_event("vm2api-started", false);
+    let caps = events::capabilities();
+    let active_vm = active_vm_id(&cfg.project_root);
+    let cache_mode = if cfg.redis_url.is_some() {
+        "redis"
+    } else {
+        "l1"
+    };
+    events::emit(&events::vm2api_started(&events::Started {
+        port: cfg.listen_port,
+        base_url: public_base_url.as_deref(),
+        db_engine: "postgres",
+        cache_mode,
+        active_vm: active_vm.as_deref(),
+        features: &events::FEATURES,
+        capabilities: &caps,
+        rewrite: false,
+        standby: cfg.standby_start,
+    }));
     if cfg.standby_start && !spawn_node {
-        HandoverCoordinator::emit_event("standby-warm", false);
+        let cp_warm = control_plane.clone();
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let links = match cp_warm {
+                Some(cp) => cp.wait_cluster_ready(Duration::from_secs(30)).await,
+                None => serde_json::json!({ "ready": 0, "total": 0 }),
+            };
+            let elapsed = t0.elapsed().as_millis() as u64;
+            events::emit(&events::standby_warm(elapsed, links));
+        });
     }
 
     let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel::<()>();
@@ -294,20 +363,33 @@ async fn run_gateway(
                 _ = sigusr1.recv() => {
                     if handover.can_accept_sigusr1() {
                         if let Some(cp) = control_plane.as_ref() {
-                            cp.begin_handover_demote(Duration::from_secs(3)).await;
+                            let _ = cp.stop_leader_jobs_for_handover();
                         }
                         if let Some(w) = wired.as_mut() {
                             w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
                         }
                     }
+                    let cp_wait = control_plane.clone();
+                    let cp_demote = control_plane.clone();
                     handover
-                        .handle_sigusr1_with_persistence(
+                        .handle_sigusr1_bluegreen(
                             node_supervisor.as_ref(),
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
                             scheduler_store.as_ref(),
                             observability.as_ref(),
+                            async move {
+                                match cp_wait {
+                                    Some(cp) => cp.wait_must_finish_jobs(MUST_FINISH_WAIT).await,
+                                    None => (true, Vec::new()),
+                                }
+                            },
+                            async move {
+                                if let Some(cp) = cp_demote {
+                                    cp.finish_handover_demote();
+                                }
+                            },
                         )
                         .await;
                 }
@@ -317,24 +399,72 @@ async fn run_gateway(
                             w.sync_topology_now("sigusr2_pre_hydrate").await;
                         }
                     }
+                    let handover_gone = Arc::clone(&handover);
+                    let cp_gone = control_plane.clone();
+                    let on_peer_gone: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(move || {
+                        tokio::spawn(async move {
+                            let deferred = cp_gone
+                                .as_ref()
+                                .map(|cp| cp.deferred_keys())
+                                .unwrap_or_default();
+                            handover_gone
+                                .run_exclusive_pass(
+                                    deferred,
+                                    async move {
+                                        match cp_gone {
+                                            Some(cp) => cp.mark_exclusive_pass().await,
+                                            None => Vec::new(),
+                                        }
+                                    },
+                                    None,
+                                )
+                                .await;
+                        });
+                    }));
+                    let cp_promote = control_plane.clone();
+                    let tasks: Vec<String> = if control_plane.is_some() {
+                        vec!["cluster".to_owned(), "control-plane".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
                     let promoted = handover
-                        .handle_sigusr2_with_persistence(
+                        .handle_sigusr2_bluegreen(
                             node_supervisor.as_ref(),
                             Some(&engine),
                             scheduler_store.as_ref(),
+                            &tasks,
+                            on_peer_gone,
+                            async move {
+                                if let Some(cp) = cp_promote {
+                                    cp.promote_to_leader().await;
+                                }
+                            },
                         )
                         .await;
                     if promoted {
-                        if let Some(cp) = control_plane.as_ref() {
-                            cp.promote_to_leader().await;
-                        }
                         if let Some(w) = wired.as_ref() {
                             w.notify_topology_resync();
                         }
                     }
                 }
                 _ = sighup.recv() => {
-                    handover.handle_sighup(node_supervisor.as_ref()).await;
+                    let deferred = control_plane
+                        .as_ref()
+                        .map(|cp| cp.deferred_keys())
+                        .unwrap_or_default();
+                    let cp_excl = control_plane.clone();
+                    handover
+                        .handle_sighup_bluegreen(
+                            node_supervisor.as_ref(),
+                            deferred,
+                            async move {
+                                match cp_excl {
+                                    Some(cp) => cp.mark_exclusive_pass().await,
+                                    None => Vec::new(),
+                                }
+                            },
+                        )
+                        .await;
                 }
                 _ = sigterm.recv() => {
                     let _ = http_shutdown_tx.send(());
