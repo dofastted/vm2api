@@ -1,12 +1,12 @@
 //! Three-tier fail-closed SSOT loader & hot-reloadable registry for the Claude Code
-//! wire protocol specification (`src/config/claude-code-spec.json`, synced byte-identically
+//! wire protocol specification (`config/claude-code-spec.json`, synced byte-identically
 //! with CRAG `crates/crag-runtime/src/protocol_spec.json`).
 //!
 //! Priority order (fail-closed with automatic fallback to next tier on missing/invalid file):
 //!   1. Manual local override: `KIN_CLAUDE_CODE_SPEC_PATH` env var OR
 //!      `<project_root>/data/claude-code-spec.override.json`
 //!   2. Cloud CRAG-derived spec: `<project_root>/share/crag/kernels/v2/current-spec.json`
-//!   3. Compiled embedded baseline: `include_str!("../../../../src/config/claude-code-spec.json")`
+//!   3. Compiled embedded baseline: `include_str!("../../../../config/claude-code-spec.json")`
 //!
 //! Security guarantee: error messages and fallback warnings NEVER echo file contents.
 
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 
 pub const EMBEDDED_CLAUDE_CODE_SPEC_JSON: &str =
-    include_str!("../../../../src/config/claude-code-spec.json");
+    include_str!("../../../../config/claude-code-spec.json");
 pub const SPEC_OVERRIDE_ENV: &str = "KIN_CLAUDE_CODE_SPEC_PATH";
 pub const OVERRIDE_SPEC_REL_PATH: &str = "data/claude-code-spec.override.json";
 pub const CLOUD_SPEC_REL_PATH: &str = "share/crag/kernels/v2/protocol-spec.json";
@@ -783,7 +783,7 @@ impl ClaudeCodeSpec {
 
     pub fn embedded() -> Self {
         Self::parse_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON)
-            .expect("embedded src/config/claude-code-spec.json must be valid")
+            .expect("embedded config/claude-code-spec.json must be valid")
     }
 
     pub fn is_official_builtin_tool(&self, name: &str) -> bool {

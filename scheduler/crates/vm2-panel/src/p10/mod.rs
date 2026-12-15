@@ -348,8 +348,15 @@ pub struct FileInterceptRules {
 
 impl FileInterceptRules {
     pub fn new(root: &std::path::Path) -> Self {
+        let primary = root.join("config").join("intercept-rules.json");
+        let legacy = root.join("src").join("config").join("intercept-rules.json");
+        let path = if primary.exists() || !legacy.exists() {
+            primary
+        } else {
+            legacy
+        };
         Self {
-            path: root.join("config").join("intercept-rules.json"),
+            path,
             current: Arc::new(parking_lot::RwLock::new(Value::Array(Vec::new()))),
         }
     }

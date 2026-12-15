@@ -437,7 +437,10 @@ async function main() {
   const maxTokens = Number(arg('--max-tokens', String(DEFAULT_MAX_TOKENS))) || DEFAULT_MAX_TOKENS
   const outDir = String(arg('--out', path.join(projectRoot, 'data', 'shots')))
   const via = String(arg('--via', 'worker'))
-  const routingFile = path.join(projectRoot, 'src', 'config', 'routing.json')
+  const primaryRoutingFile = path.join(projectRoot, 'config', 'routing.json')
+  const routingFile = fs.existsSync(primaryRoutingFile)
+    ? primaryRoutingFile
+    : path.join(projectRoot, 'src', 'config', 'routing.json')
   const callerSystem = readCallerSystemArg()
 
   const vm = getVm(projectRoot, vmId)

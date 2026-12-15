@@ -1086,7 +1086,7 @@ fn read_intercept_rules_count(project_root: Option<&PathBuf>) -> usize {
     let Some(root) = project_root else {
         return 0;
     };
-    let rules_path = root.join("src").join("config").join("intercept-rules.json");
+    let rules_path = crate::config::resolve_project_config_file(root, "intercept-rules.json");
     let Ok(raw) = std::fs::read_to_string(rules_path) else {
         return 0;
     };

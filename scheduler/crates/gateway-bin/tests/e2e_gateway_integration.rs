@@ -2472,7 +2472,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         );
     }
 
-    // Under Wave 2 `#75` (`src/config/agy-acp-spec.json` parity), `prompt_overflow_policy` defaults
+    // Under Wave 2 `#75` (`config/agy-acp-spec.json` parity), `prompt_overflow_policy` defaults
     // to `"truncate"`, so a 200KB prompt (>190KB `max_acp`, <4MiB `max_oom`) passes `PlatformBuilder`
     // (`200 OK`, delegated to CRAGGemini layered truncation), whereas >4MiB (`4_300_000` bytes)
     // triggers `PlatformBuilder` `InvalidDraft` post-acquire (`400 BAD_REQUEST`) WITHOUT cooling

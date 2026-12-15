@@ -1,13 +1,13 @@
 //! Keeps the embedded migration list (`src/embedded_migrations.rs`) and the single SQL source
-//! (`src/lib/db/pg/pg-migrations/`, `/^\d+.*\.sql$/` like `listPgMigrationFiles`) identical: a file
+//! (`migrations/`, `/^\d+.*\.sql$/` like `listPgMigrationFiles`) identical: a file
 //! added there but not registered here (or registered with another path) fails the build.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const MIGRATIONS_DIR: &str = "../../../src/lib/db/pg/pg-migrations";
+const MIGRATIONS_DIR: &str = "../../../migrations";
 const LIST: &str = "src/embedded_migrations.rs";
-const INCLUDE_PREFIX: &str = "../../../../src/lib/db/pg/pg-migrations/";
+const INCLUDE_PREFIX: &str = "../../../../migrations/";
 
 fn is_migration_name(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_digit()) && name.ends_with(".sql")

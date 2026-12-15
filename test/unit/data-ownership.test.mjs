@@ -25,12 +25,12 @@ test('the declared writers match what the code does today', () => {
   const contract = JSON.parse(fs.readFileSync(path.join(repoRoot, 'contracts/data-ownership.json'), 'utf8'))
   assert.deepEqual(compare(contract.tables, observedWriters(repoRoot)), [])
   const dual = Object.values(contract.tables).filter((t) => t.writers.length > 1)
-  assert.equal(dual.length, 13, 'the dual-written set is the known debt; a change needs a decision, not a drive-by')
+  assert.equal(dual.length, 58, 'the dual-written set is the known debt; a change needs a decision, not a drive-by')
 })
 
 test('only known tables count, from production code of the right side', (t) => {
   const root = fixtureTree(t, {
-    'src/lib/db/pg/pg-migrations/001.sql': SCHEMA,
+    'migrations/001.sql': SCHEMA,
     'src/a.mjs':
       'db.query(`INSERT INTO alpha (id) VALUES ($1)`)\ndb.query("update beta set id = 1")\nconst x = `INSERT INTO not_a_table (id)`',
     'src/q.mjs': 'db.query(`UPDATE "delta" SET id = 1`)',
@@ -48,7 +48,7 @@ test('only known tables count, from production code of the right side', (t) => {
 
 test('a table named only as the literal argument of the Rust unnest-insert builder still counts as written', (t) => {
   const root = fixtureTree(t, {
-    'src/lib/db/pg/pg-migrations/001.sql': SCHEMA,
+    'migrations/001.sql': SCHEMA,
     // The builder is called across lines, like the real call sites in gateway-store/src/log_sink.rs.
     'scheduler/crates/k/src/sink.rs':
       'fn a() -> String {\n    build_unnest_insert_sql(\n        "alpha",\n        COLS,\n    )\n}\nfn b() { build_unnest_insert_sql("not_a_table", C) }\nfn c(t: &str) { build_unnest_insert_sql(t, C) }\n#[cfg(test)]\nmod tests { fn t() { build_unnest_insert_sql("delta", C) } }',

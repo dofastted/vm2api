@@ -2068,7 +2068,8 @@ async fn handle_panel_put_config(
     let patch = body.get("config").unwrap_or(&body);
 
     // Serialize routing.json read-modify-write and target the authoritative `routing.json`
-    // (`RuntimeViewStore::routing_file_path()` -> `KIN_ROUTING_FILE` -> `<project_root>/src/config/routing.json`).
+    // (`RuntimeViewStore::routing_file_path()` -> `KIN_ROUTING_FILE` -> `<project_root>/config/routing.json`,
+    // falling back to legacy `<project_root>/src/config/routing.json` when only the legacy file exists).
     let _write_guard = ROUTING_FILE_WRITE_LOCK.lock().await;
     let routing_path = resolve_routing_file_path(state, dp);
     let mut root = if routing_path.is_file() {
@@ -2196,9 +2197,9 @@ fn resolve_routing_file_path(state: &GatewayHttpState, dp: &GatewayDataPlane) ->
         }
     }
     if let Some(root) = &state.runtime_meta.project_root {
-        return root.join("src").join("config").join("routing.json");
+        return crate::config::resolve_project_config_file(root, "routing.json");
     }
-    PathBuf::from("src").join("config").join("routing.json")
+    crate::config::resolve_project_config_file(Path::new("."), "routing.json")
 }
 
 async fn handle_panel_create_standalone_env(

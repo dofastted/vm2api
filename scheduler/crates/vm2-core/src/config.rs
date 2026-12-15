@@ -256,7 +256,13 @@ impl CoreConfig {
         };
         let routing_override = js_trim(env.get("KIN_ROUTING_FILE").unwrap_or(""));
         let routing_file = if routing_override.is_empty() {
-            project.join("src").join("config").join("routing.json")
+            let primary = project.join("config").join("routing.json");
+            if primary.exists() {
+                primary
+            } else {
+                let legacy = project.join("src").join("config").join("routing.json");
+                if legacy.exists() { legacy } else { primary }
+            }
         } else {
             PathBuf::from(routing_override)
         };
