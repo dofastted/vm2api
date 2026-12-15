@@ -35,6 +35,7 @@ WORKDIR /src/scheduler
 COPY scheduler/ ./
 COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
 COPY src/lib/db/pg/pg-migrations/ /src/src/lib/db/pg/pg-migrations/
+COPY src/lib/admin/codex-kernel-updates.json /src/src/lib/admin/codex-kernel-updates.json
 # Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`;
 # cluster-bin-amd64 keeps static Go kin-egress as fallback unless the kin-proxy-linux-amd64
 # release asset is staged at /opt/vm2api/cluster-bin-amd64/kin-proxy.
