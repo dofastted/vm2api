@@ -18,21 +18,24 @@
 //!     and triggers an immediate topology resync.
 
 use crate::config::GatewayConfig;
+use crate::cp_routes::CpRoutesState;
+use crate::cp_routes::jev_ops::{GatewayJevModelLister, GatewayJevRuntime};
+use crate::cp_routes::other_routes::WebDistServer;
 use crate::handover::{GatewayRole, HandoverCoordinator};
+use crate::proxy::GatewayRuntimeMeta;
 use crate::wiring::WiredGatewayRuntime;
 use async_trait::async_trait;
 use axum::Router;
-use axum::body::Body;
 use axum::extract::Request;
-use axum::http::StatusCode;
-use axum::http::header::{self, HeaderValue};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
+use reqwest::Client as ReqwestClient;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{AcquireRequest, NodeKey, UnrestRequest};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
@@ -67,6 +70,7 @@ use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
 use vm2_panel::streams::{SchedulerEvent as PanelSchedulerEvent, SchedulerEventHub};
 use vm2_panel::usage::UsageDeps;
 use vm2_panel::{Env as PanelEnv, PanelConfig, PanelState, PanelStateBuilder};
+use vm2_review::jev::health::JudgeHealth;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::to_serde;
 use vm2_slot::util::SystemClock;
@@ -677,99 +681,6 @@ impl ModelCatalog for CatalogPort {
 }
 
 // ---------------------------------------------------------------------------
-// Static Console File Server (`web/dist`) with Host-safe path handling
-
-struct StaticConsole {
-    dist_dir: PathBuf,
-}
-
-impl StaticConsole {
-    fn new(project_root: &Path) -> Self {
-        Self {
-            dist_dir: project_root.join("web").join("dist"),
-        }
-    }
-
-    fn content_type(path: &Path) -> &'static str {
-        match path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "html" => "text/html; charset=utf-8",
-            "js" | "mjs" => "application/javascript; charset=utf-8",
-            "css" => "text/css; charset=utf-8",
-            "json" => "application/json; charset=utf-8",
-            "svg" => "image/svg+xml",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            "ico" => "image/x-icon",
-            "woff2" => "font/woff2",
-            "woff" => "font/woff",
-            "txt" => "text/plain; charset=utf-8",
-            _ => "application/octet-stream",
-        }
-    }
-
-    async fn serve(&self, method: &http::Method, raw_path: &str) -> Option<Response> {
-        if !self.dist_dir.exists() {
-            return None;
-        }
-        let trimmed = raw_path.trim_start_matches('/');
-        let mut safe_rel = PathBuf::new();
-        for comp in Path::new(trimmed).components() {
-            match comp {
-                Component::Normal(seg) => safe_rel.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-            }
-        }
-        let candidate = if safe_rel.as_os_str().is_empty() {
-            self.dist_dir.join("index.html")
-        } else {
-            let direct = self.dist_dir.join(&safe_rel);
-            if direct.is_file() {
-                direct
-            } else if !raw_path.starts_with("/assets/") {
-                self.dist_dir.join("index.html")
-            } else {
-                return None;
-            }
-        };
-        let bytes = tokio::fs::read(&candidate).await.ok()?;
-        let is_hashed_asset = raw_path.starts_with("/assets/");
-        let mut resp = Response::new(if *method == http::Method::HEAD {
-            Body::empty()
-        } else {
-            Body::from(bytes)
-        });
-        *resp.status_mut() = StatusCode::OK;
-        let headers = resp.headers_mut();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(Self::content_type(&candidate)),
-        );
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(if is_hashed_asset {
-                "public, max-age=31536000, immutable"
-            } else {
-                "no-cache"
-            }),
-        );
-        headers.insert(
-            "x-content-type-options",
-            HeaderValue::from_static("nosniff"),
-        );
-        headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
-        Some(resp)
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ControlPlaneRuntime
 
 /// Fully wired in-process Rust control-plane runtime mounted inside `kin-gateway`.
@@ -781,7 +692,7 @@ pub struct ControlPlaneRuntime {
     cluster: Arc<ClusterManager>,
     credentials: Arc<HostCredentialsService>,
     gemini_terminal: Arc<TerminalBridge>,
-    static_console: StaticConsole,
+    web_dist: WebDistServer,
     event_bridge: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -885,12 +796,18 @@ impl ControlPlaneRuntime {
 
         let jev_builtins =
             gateway_risk::load_jev_builtins_graceful(&cfg.project_root, &cfg.data_dir);
+        let jev_health = Arc::new(JudgeHealth::new());
+        let http_direct = ReqwestClient::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| ReqwestClient::new());
         let p5_deps = Arc::new(P5Deps {
             store: vm2_store.clone(),
             risk: Arc::clone(wired.vm2_risk_engine().writer()),
-            jev_builtins,
-            jev: None,
-            jev_models: Arc::new(vm2_panel::p5::NoModelLister),
+            jev_builtins: Arc::clone(&jev_builtins),
+            jev: Some(Arc::new(GatewayJevRuntime::new(Arc::clone(&jev_health)))),
+            jev_models: Arc::new(GatewayJevModelLister::new(http_direct.clone())),
             scope_vms: Arc::new(vm2_panel::p5::NoScopeVms),
             refusal_env_flag: std::env::var("VM2API_REFUSAL_GUARD")
                 .ok()
@@ -996,11 +913,34 @@ impl ControlPlaneRuntime {
             .lifecycle
             .set_role(panel_role_from_gateway(initial_gw_role));
 
+        let runtime_meta = GatewayRuntimeMeta::from_config(cfg);
+        let public_base_url = runtime_meta.base_url.clone();
+        let cp_routes_state = Arc::new(CpRoutesState {
+            project_root: cfg.project_root.clone(),
+            data_dir: cfg.data_dir.clone(),
+            public_base_url: public_base_url.clone(),
+            vm2_store: vm2_store.clone(),
+            gateway_store: Arc::clone(&wired.store),
+            vm_store: Arc::clone(&vm_store),
+            routing: Arc::clone(&routing),
+            policy_store: Arc::clone(&policy_store),
+            credentials: Arc::clone(&credentials),
+            cluster: Arc::clone(&cluster),
+            engine: Arc::clone(&engine),
+            jev_builtins,
+            jev_health,
+            resync_wake: wired.topology_resync_wake(),
+            http_direct,
+        });
+
         let mut extra_routes = gemini_axum_routes::handlers();
         extra_routes.extend(gemini_axum_routes::crag_handlers());
+        extra_routes.extend(crate::cp_routes::all_extra_routes());
         let gemini_ext = Arc::clone(&gemini_panel);
+        let cp_ext = Arc::clone(&cp_routes_state);
         let router = vm2_panel::app::panel_app_with(panel_state.clone(), extra_routes, move |r| {
             r.layer(axum::Extension(gemini_ext))
+                .layer(axum::Extension(cp_ext))
         });
 
         // 10. Leader-gated background job runner (`vm2-jobs`).
@@ -1041,7 +981,7 @@ impl ControlPlaneRuntime {
             cluster,
             credentials,
             gemini_terminal,
-            static_console: StaticConsole::new(&cfg.project_root),
+            web_dist: WebDistServer::new(&cfg.project_root, public_base_url),
             event_bridge: parking_lot::Mutex::new(Some(event_bridge)),
         })
     }
@@ -1050,6 +990,18 @@ impl ControlPlaneRuntime {
     /// local/remote `KvmSlotAgentClient` + real `wipe_credentials`).
     pub fn credentials(&self) -> &Arc<HostCredentialsService> {
         &self.credentials
+    }
+
+    /// Try serving a static `web/dist` asset or console entry (`/cc`, `/console`).
+    /// Returns `None` when skipped or no asset exists on disk so inference routes (`GET /models`)
+    /// are never preempted.
+    pub async fn try_serve_web_dist(
+        &self,
+        method: &http::Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Option<Response> {
+        self.web_dist.try_serve(method, path, headers).await
     }
 
     /// Dispatch a control-plane HTTP request (`/api/panel/*`, `/admin/*`, or static `web/dist`
@@ -1063,19 +1015,15 @@ impl ControlPlaneRuntime {
             };
         }
         let method = req.method().clone();
+        let headers = req.headers().clone();
         drop(req);
-        if let Some(resp) = self.static_console.serve(&method, &path).await {
+        if let Some(resp) = self.web_dist.try_serve(&method, &path, &headers).await {
             return resp;
         }
         (
             StatusCode::NOT_FOUND,
             axum::Json(json!({
-                "ok": false,
-                "error": {
-                    "type": "not_found_error",
-                    "code": "not_found",
-                    "message": format!("console asset not found for {path}"),
-                }
+                "error": { "message": format!("not found: {path}") }
             })),
         )
             .into_response()

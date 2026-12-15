@@ -37,6 +37,7 @@
 //! - Jobs: [`shop::jobs::register`] (activation 2 s, expiry 60 s, catalog warm 5 min) and
 //!   [`shop::jobs::register_subscription_refresh`] (15 s), all leader-only.
 
+pub mod artifacts;
 pub mod authority;
 pub mod env;
 pub mod error;

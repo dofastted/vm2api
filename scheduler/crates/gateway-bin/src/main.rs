@@ -156,9 +156,9 @@ async fn run_gateway(
         }
     }
 
-    // 3b. Mount in-process Rust control plane ONLY when at least one control-plane route group
-    //     is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
-    let control_plane = if route_ownership.any_control_plane_rust() {
+    // 3b. Mount in-process Rust control plane ONLY when at least one control-plane or `other`
+    //     route group is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
+    let control_plane = if route_ownership.any_rust_mounted() {
         if let Some(w) = wired.as_ref() {
             Some(
                 ControlPlaneRuntime::start(&cfg, Arc::clone(&engine), w, Arc::clone(&handover))

@@ -427,6 +427,14 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         return handle_internal_gateway_restoring(&state, req).await;
     }
 
+    // 1e. CORS preflight `OPTIONS *` (`src/server.mjs:2759`, before Standby/Draining guards)
+    if method == Method::OPTIONS && state.route_ownership.other_owned_by_rust() {
+        return crate::cp_routes::other_routes::handle_options_preflight(
+            req.headers(),
+            state.runtime_meta.base_url.as_deref(),
+        );
+    }
+
     // 2. Blue-green Standby / Draining / Shutting-down guards matching `src/server.mjs:2575-2633`
     let role = state.handover.role();
     if role != GatewayRole::Leader
@@ -492,8 +500,12 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         return restore_in_progress_429_response();
     }
 
-    // 3c. Native Leader `GET /health` & `GET /v1/meta` (`src/server.mjs:2705-2744`)
+    // 3c. Native Leader `GET /health`, `GET /` (when `other` is rust-owned), & `GET /v1/meta`
+    //     (`src/server.mjs:2870-2911`)
     if method == Method::GET && path == "/health" {
+        return handle_leader_health(&state);
+    }
+    if method == Method::GET && path == "/" && state.route_ownership.other_owned_by_rust() {
         return handle_leader_health(&state);
     }
     if method == Method::GET && path == "/v1/meta" {
@@ -553,10 +565,20 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
             .should_serve_control_plane_http_in_rust(method.as_str(), &path)
             || state
                 .route_ownership
-                .should_serve_static_console_in_rust(method.as_str(), &path)
+                .should_serve_other_admin_in_rust(method.as_str(), &path)
         {
             let _inflight = inflight;
             return cp.dispatch_http(req).await;
+        }
+        if state
+            .route_ownership
+            .should_serve_static_console_in_rust(method.as_str(), &path)
+        {
+            let req_headers = req.headers().clone();
+            if let Some(resp) = cp.try_serve_web_dist(&method, &path, &req_headers).await {
+                let _inflight = inflight;
+                return resp;
+            }
         }
     }
 
@@ -712,8 +734,20 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         }
     }
 
-    // 7. All remaining routes (`/api/panel/*`, `/api/integration/*`, `/health`, `/v1/meta`, etc.)
-    //    transparently stream-proxy to hosted Node `127.0.0.1:8788`.
+    // 7. Catch-all `GET /**` 404 when `other` is owned by Rust (after static disk lookup and
+    //    every API/panel/inference route had its turn), otherwise transparently stream-proxy to
+    //    hosted Node `127.0.0.1:8788`.
+    if state
+        .route_ownership
+        .should_serve_catchall_in_rust(method.as_str(), &path)
+    {
+        return crate::cp_routes::other_routes::server_not_found_response(
+            &path,
+            req.headers(),
+            state.runtime_meta.base_url.as_deref(),
+        );
+    }
+
     proxy_http_streaming(&state, req, inflight).await
 }
 

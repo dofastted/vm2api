@@ -7,6 +7,7 @@ pub const ROUTES: &[RouteSpec] = &[
     get("/admin/intercept/rules").done(),
     put("/admin/intercept/rules").done(),
     delete("/admin/intercept/rules").done(),
+    post("/admin/models/refresh").done(),
     get("/admin/quota").done(),
     get("/admin/routing").done(),
     post("/admin/routing").done(),
