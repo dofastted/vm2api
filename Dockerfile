@@ -30,6 +30,7 @@ RUN apt-get update \
 WORKDIR /src/scheduler
 COPY scheduler/ ./
 COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
+COPY src/lib/db/pg/pg-migrations/ /src/src/lib/db/pg/pg-migrations/
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
