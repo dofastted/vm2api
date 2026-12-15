@@ -7,6 +7,7 @@ import { sealClaudeCodeCch } from '../../src/lib/identity/cch.mjs'
 import { claudeCodeOnlyError, isClaudeCodeFamilyRequest } from '../../src/lib/identity/claude-code-only.mjs'
 import {
   computeFingerprintFromTextUtf16,
+  isOfficialClaudeToolName,
   verifyOfficialClaudeCode,
 } from '../../src/lib/identity/official-cc-verifier.mjs'
 
@@ -234,6 +235,105 @@ describe('Agent SDK web_search side-query verification (#4038, #4113)', () => {
       } else {
         assert.deepEqual(verdict.failReasons, [], c.name)
       }
+    }
+  })
+})
+
+describe('CLI 2.1.346 Fable naming suffix, Haiku subagent, and 2-block zero-tool fail-closed (#4224)', () => {
+  it('verifies shared cliNaming and tools golden fixtures on Node', () => {
+    const naming = COMPAT_FIXTURE.cliNaming
+    const userId = JSON.stringify({
+      device_id: DEVICE_ID,
+      account_uuid: '',
+      session_id: SESSION_ID,
+    })
+    for (const c of naming.cases) {
+      const headers = makeDesktop21345Headers({
+        'user-agent': naming.userAgent,
+        ...(c.headers || {}),
+      })
+      const body = structuredClone(naming.body)
+      body.metadata = { user_id: userId }
+      if (c.tools) body.tools = c.tools
+      if (c.omitTools) delete body.tools
+      if (c.seal) body.system[0].text = `${body.system[0].text} cch=00000;`
+      if (c.prompt) body.system[2].text = c.prompt
+      if (c.repeatPrompt) body.system[2].text = body.system[2].text.repeat(c.repeatPrompt)
+      if (c.omitIdentity) body.system.splice(1, 1)
+      if (c.extraBlock) body.system.push({ type: 'text', text: c.extraBlock })
+      if (c.append) body.system[2].text = `${body.system[2].text}${c.append}`
+
+      const rawBodyBytes = sealClaudeCodeCch(JSON.stringify(body))
+      const sealedBody = JSON.parse(rawBodyBytes)
+      const verdict = verifyOfficialClaudeCode(headers, sealedBody, {
+        rawBodyBytes,
+        detectProxiedOfficialCc: true,
+      })
+      const expectedTier = c.tier || 'spoofed_cc'
+      assert.equal(verdict.tier, expectedTier, c.name)
+      assert.equal(verdict.official, !c.failure, c.name)
+      assert.equal(verdict.auxiliary, expectedTier === 'official_auxiliary', c.name)
+      assert.equal(verdict.allowPassthrough, !c.failure, c.name)
+      assert.deepEqual(verdict.failReasons, c.failure ? [c.failure] : [], c.name)
+    }
+
+    for (const tool of COMPAT_FIXTURE.tools) {
+      assert.equal(isOfficialClaudeToolName(tool.name), tool.valid, tool.name)
+    }
+  })
+
+  it('verifies shared cli21346Subagent golden matrix (B1, B2, B3, and C fail-closed)', () => {
+    const spec = COMPAT_FIXTURE.cli21346Subagent
+    const routing = { compatibility: { claude_code_only: true, detect_proxied_official_cc: true } }
+    const userId = JSON.stringify({
+      device_id: DEVICE_ID,
+      account_uuid: '',
+      session_id: SESSION_ID,
+    })
+    const fp3 = computeFingerprintFromTextUtf16(spec.prompt, spec.version)
+
+    for (const c of spec.cases) {
+      const headers = makeDesktop21345Headers({
+        'user-agent': spec.userAgent,
+        'anthropic-beta': 'claude-code-20250219',
+        ...(c.agentId ? { 'x-claude-code-agent-id': spec.agentId } : {}),
+        ...(c.headers || {}),
+      })
+      const subagentSeg = c.subagentFlag ? ' cc_is_subagent=true;' : ''
+      const tools = structuredClone(c.tools ?? spec.tools)
+      if (c.extraTool) tools.push(c.extraTool)
+      const body = {
+        model: c.model,
+        max_tokens: 4096,
+        stream: true,
+        system: [
+          {
+            type: 'text',
+            text: `x-anthropic-billing-header: cc_version=${spec.version}.${fp3}; cc_entrypoint=${spec.entrypoint}; cch=00000;${subagentSeg}`,
+          },
+          {
+            type: 'text',
+            text: c.systemIdentity,
+          },
+        ],
+        tools,
+        metadata: { user_id: userId },
+        messages: [{ role: 'user', content: [{ type: 'text', text: spec.prompt }] }],
+      }
+      const rawBodyBytes = sealClaudeCodeCch(JSON.stringify(body))
+      const sealedBody = JSON.parse(rawBodyBytes)
+
+      const verdict = verifyOfficialClaudeCode(headers, sealedBody, {
+        rawBodyBytes,
+        detectProxiedOfficialCc: true,
+      })
+      const allowed = isClaudeCodeFamilyRequest(headers, sealedBody, { routing, rawBodyBytes })
+      const expectedTier = c.tier || 'spoofed_cc'
+      assert.equal(verdict.tier, expectedTier, c.name)
+      assert.equal(verdict.official, !c.failure, c.name)
+      assert.equal(verdict.allowPassthrough, !c.failure, c.name)
+      assert.equal(allowed, !c.failure, c.name)
+      assert.deepEqual(verdict.failReasons, c.failure ? [c.failure] : [], c.name)
     }
   })
 })
