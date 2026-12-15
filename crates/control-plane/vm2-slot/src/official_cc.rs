@@ -651,6 +651,11 @@ pub trait OfficialCcExec: Send + Sync {
     fn collect_identity<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()>;
     /// `keepOfficialCcResidentAfterHello` → `{ ok, guest_pid, bridge_port }`.
     fn keep_resident<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, JsObject>;
+    /// `finalizeOfficialCcTelemetry(projectRoot, vmId, { publish: true, routing })` when
+    /// `routing.official_cc.sync_telemetry == true`. Returns `None` when not wired.
+    fn finalize_telemetry<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Option<JsObject>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Running bootstraps (`running` map of the Node module).
@@ -1180,6 +1185,12 @@ impl crate::lifecycle::SlotLifecycle {
                     ("step", "telemetry".into()),
                 ]),
             );
+            let telemetry = if cfg.sync_telemetry && hello_ok {
+                let cur = self.read(id).unwrap_or_else(|| vm.clone());
+                exec.finalize_telemetry(&cur).await
+            } else {
+                None
+            };
             let official = read_official_identity(&home);
             let home_after = official_home_summary(&home);
             let ok = hello_ok && usage_ok;
@@ -1263,22 +1274,53 @@ impl crate::lifecycle::SlotLifecycle {
                     "hello"
                 },
             );
-            fin.set("telemetry_wrote", false);
-            fin.set(
-                "telemetry_enabled",
-                vm.get("seed_policy")
-                    .and_then(|s| s.get("telemetry_disabled"))
-                    == Some(&JsValue::Bool(false)),
-            );
-            fin.set(
-                "telemetry_official",
-                official.get("user_id").is_some_and(JsValue::truthy),
-            );
+            if let Some(tel) = telemetry.as_ref() {
+                fin.set(
+                    "telemetry_wrote",
+                    tel.get("wrote").is_some_and(JsValue::truthy),
+                );
+                fin.set(
+                    "telemetry_enabled",
+                    tel.get("enabled").is_some_and(JsValue::truthy),
+                );
+                fin.set(
+                    "telemetry_official",
+                    tel.get("official").is_some_and(JsValue::truthy),
+                );
+                fin.set(
+                    "telemetry_published",
+                    tel.get("published") == Some(&JsValue::Bool(true)),
+                );
+                fin.set(
+                    "telemetry_applied",
+                    tel.get("applied") == Some(&JsValue::Bool(true)),
+                );
+                fin.set(
+                    "telemetry_error",
+                    tel.get("error").cloned().unwrap_or(JsValue::Null),
+                );
+                fin.set(
+                    "seed_aligned",
+                    tel.get("seed_aligned") == Some(&JsValue::Bool(true)),
+                );
+            } else {
+                fin.set("telemetry_wrote", false);
+                fin.set(
+                    "telemetry_enabled",
+                    vm.get("seed_policy")
+                        .and_then(|s| s.get("telemetry_disabled"))
+                        == Some(&JsValue::Bool(false)),
+                );
+                fin.set(
+                    "telemetry_official",
+                    official.get("user_id").is_some_and(JsValue::truthy),
+                );
+                fin.set("seed_aligned", seed_ok);
+            }
             // Node reads `fingerprint?.identity_wrote`, a key
             // applyOfficialFingerprintToVm never returns: always false (S6-16).
             let _ = identity_wrote;
             fin.set("identity_wrote", false);
-            fin.set("seed_aligned", seed_ok);
             fin.assign(&home_after);
             fin.set("memory_init", cfg.memory.as_str());
             fin.set("memory_idle", idle.as_str());

@@ -54,6 +54,7 @@ pub type InstallFn = Arc<dyn Fn(Vec<Value>) -> BoxFut<'static, Value> + Send + S
 pub type KernelSyncFn = Arc<dyn Fn(Vec<String>, Value) -> BoxFut<'static, Value> + Send + Sync>;
 
 /// Everything the execution layer reads (vm2d builds one).
+#[derive(Clone)]
 pub struct ExecDeps {
     pub project_root: std::path::PathBuf,
     pub env: vm2_slot::env::SlotEnv,
@@ -84,6 +85,11 @@ pub struct ExecDeps {
     /// `modelEffortTable`). vm2d passes the live model policy store (CATALOG); `None` keeps the
     /// table empty like a process without a policy.
     pub model_policy_models: ModelPolicyModels,
+    /// Late-bound hooks for native telemetry (`kernel_telemetry_apply`, proxy geo lookup,
+    /// inflight counter, darwin host check).
+    pub telemetry_hooks: Arc<std::sync::OnceLock<crate::telemetry::TelemetryHooks>>,
+    /// Late-bound hooks for Official CC bootstrap (`RefreshCoordinator` OAuth ops + `on_stats`).
+    pub official_cc_hooks: Arc<std::sync::OnceLock<crate::official_cc::OfficialCcHooks>>,
 }
 
 /// The live `getModelPolicy().models` (`None` = no policy).
@@ -128,9 +134,24 @@ impl ExecDeps {
         materialize_dataplane(&ctx, vm, dataplane, uid, gid)
     }
 
-    fn kernel_ctx_write(&self, vm: &Value) -> Result<(String, String), String> {
+    pub fn telemetry_hooks(&self) -> crate::telemetry::TelemetryHooks {
+        self.telemetry_hooks.get().cloned().unwrap_or_default()
+    }
+
+    pub fn official_cc_hooks(&self) -> crate::official_cc::OfficialCcHooks {
+        self.official_cc_hooks.get().cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn clone_for_task(&self) -> Self {
+        self.clone()
+    }
+
+    fn kernel_ctx_write_routing(
+        &self,
+        vm: &Value,
+        routing: JsValue,
+    ) -> Result<(String, String, bool), String> {
         let root = self.project_root.to_string_lossy().to_string();
-        let routing = self.routing_js();
         let models = self.model_policy_models.get();
         let ctx = vm2_slot::kernel_config::KernelCtx {
             project_root: &root,
@@ -171,8 +192,22 @@ impl ExecDeps {
             owner,
             &vm2_slot::util::SystemClock,
         )
-        .map(|k| (k.config_path, k.run_dir))
+        .map(|k| (k.config_path, k.run_dir, k.changed))
         .map_err(|e| e.to_string())
+    }
+
+    pub fn write_kernel_config_with_routing(
+        &self,
+        vm: &Value,
+        routing: &Value,
+    ) -> Result<bool, String> {
+        self.kernel_ctx_write_routing(vm, from_serde(routing))
+            .map(|(_, _, changed)| changed)
+    }
+
+    fn kernel_ctx_write(&self, vm: &Value) -> Result<(String, String), String> {
+        self.kernel_ctx_write_routing(vm, self.routing_js())
+            .map(|(cfg, run, _)| (cfg, run))
     }
 
     /// `initializeSlotSeedFiles(projectRoot, vm, slotHost(vm), { routing, cragNativeTelemetry })`.
@@ -965,12 +1000,15 @@ impl vm2_slot::fleet::FleetOps for HostFleetOps {
     fn collect<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
         Box::pin(async move { obj(&self.deps.collect_identity(&val(vm)).await) })
     }
-    fn telemetry<'a>(&'a self, _vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
-        Box::pin(async {
-            JsObject::new()
-                .with("ok", true)
-                .with("skipped", true)
-                .with("reason", "telemetry_unported")
+    fn telemetry<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
+        Box::pin(async move {
+            let v = val(vm);
+            let routing = (self.deps.routing)();
+            let res = crate::telemetry::apply_native_telemetry(
+                &self.deps, &v, &routing, false, 6000, true,
+            )
+            .await;
+            obj(&res)
         })
     }
     fn inspect(&self, vm: &JsObject) -> Option<vm2_slot::naming::InspectInfo> {
@@ -1181,8 +1219,7 @@ impl HostOfficialCc {
     }
 }
 
-/// The official-CC bootstrap's in-slot side. Memory moves go through the slot's Engine; the
-/// in-slot turns (hello, `/usage`, account, native CLI staging) are refused (DIFFERENCES H-7).
+/// The official-CC bootstrap's in-slot execution layer (`official-cc-bootstrap.mjs` H-20).
 pub struct HostOfficialCc {
     pub deps: Arc<ExecDeps>,
 }
@@ -1191,8 +1228,13 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
     fn supported(&self, vm: &JsObject) -> bool {
         node_id(&val(vm)).is_none()
     }
-    fn arch_mismatch(&self, _vm: &JsObject) -> Option<(String, String)> {
-        None
+    fn arch_mismatch(&self, vm: &JsObject) -> Option<(String, String)> {
+        crate::official_cc::official_cc_arch_mismatch(
+            &self.deps.project_root,
+            &val(vm),
+            &self.deps.env,
+            &self.deps.package,
+        )
     }
     fn idle_memory<'a>(
         &'a self,
@@ -1258,41 +1300,149 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
             self.apply_memory(&v, &mem).await
         })
     }
-    fn reload_if_desynced<'a>(&'a self, _vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, ()> {
-        Box::pin(async {})
+    fn reload_if_desynced<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, ()> {
+        Box::pin(async move {
+            let v = val(vm);
+            if crate::official_cc::is_slot_proxy_desynced(
+                &self.deps.project_root,
+                &v,
+                &self.deps.env,
+            ) {
+                let _ = self.deps.lifecycle.deps.runtime.reload(vm).await;
+            }
+        })
     }
     fn force_refresh<'a>(
         &'a self,
-        _vm: &'a JsObject,
+        vm: &'a JsObject,
     ) -> vm2_slot::lifecycle::BoxFut<'a, Result<(), String>> {
-        Box::pin(async { Err("official_cc_refresh_unported".to_owned()) })
+        Box::pin(async move {
+            let hooks = self.deps.official_cc_hooks();
+            let Some(refresh) = hooks.force_refresh else {
+                return Err("official_cc_refresh_unwired".to_owned());
+            };
+            refresh(val(vm), 60_000).await
+        })
     }
-    fn stage_native_cli<'a>(&'a self, _vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, bool> {
-        Box::pin(async { false })
+    fn stage_native_cli<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, bool> {
+        Box::pin(async move {
+            let v = val(vm);
+            if node_id(&v).is_some() {
+                return true;
+            }
+            let mut staged = crate::official_cc::official_cc_native_cli(
+                &self.deps.project_root,
+                &v,
+                &self.deps.env,
+            );
+            if !staged.exists() {
+                let (u, g) = self.deps.owner_of(&v);
+                let lic = self.deps.license.clone();
+                let check = move |r: &Value| lic.check_license(r, "crag", false);
+                let ctx = LayoutCtx {
+                    project_root: &self.deps.project_root,
+                    wrap: &self.deps.wrap,
+                    package: &self.deps.package,
+                    check_license: &check,
+                };
+                let _ = crate::materialize::materialize_crag_v2(&ctx, &v, u, g, false);
+                staged = crate::official_cc::official_cc_native_cli(
+                    &self.deps.project_root,
+                    &v,
+                    &self.deps.env,
+                );
+            }
+            staged.exists()
+        })
     }
-    fn version<'a>(&'a self, _vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, Option<String>> {
-        Box::pin(async { None })
+    fn version<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            crate::official_cc::run_official_cc_version(
+                &self.deps.project_root,
+                &val(vm),
+                &self.deps.env,
+            )
+            .await
+        })
     }
     fn hello<'a>(
         &'a self,
-        _vm: &'a JsObject,
-        _prompt: &'a str,
-        _timeout_ms: f64,
+        vm: &'a JsObject,
+        prompt: &'a str,
+        timeout_ms: f64,
     ) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
-        Box::pin(async { js_fail("official_cc_hello_unported") })
+        Box::pin(async move {
+            let ms = if timeout_ms.is_finite() && timeout_ms > 0.0 {
+                timeout_ms as u64
+            } else {
+                240_000
+            };
+            let res = crate::official_cc::run_official_cc_turn(
+                &self.deps.project_root,
+                &val(vm),
+                &self.deps.env,
+                prompt,
+                ms,
+            )
+            .await;
+            obj(&res)
+        })
     }
-    fn usage<'a>(&'a self, _vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
-        Box::pin(async { js_fail("official_cc_usage_unported") })
+    fn usage<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
+        Box::pin(async move {
+            let hooks = self.deps.official_cc_hooks();
+            let Some(oauth_op) = hooks.oauth_op else {
+                return obj(&json!({
+                    "ok": false,
+                    "code": 1,
+                    "timed_out": false,
+                    "error": "official_cc_oauth_unwired",
+                    "stats": null,
+                    "attempts": 0,
+                }));
+            };
+            let res = crate::official_cc::run_official_cc_usage(&val(vm), &oauth_op, 60_000).await;
+            obj(&res)
+        })
     }
-    fn account<'a>(&'a self, _vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
-        Box::pin(async { js_fail("official_cc_account_unported") })
+    fn account<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
+        Box::pin(async move {
+            let hooks = self.deps.official_cc_hooks();
+            let Some(oauth_op) = hooks.oauth_op else {
+                return obj(&json!({
+                    "account_tier": null,
+                    "subscription_type": null,
+                    "rate_limit_tier": null,
+                    "subscription_profile": null,
+                    "email": null,
+                    "account_uuid": null,
+                    "org_uuid": null,
+                    "profile_ok": false,
+                    "profile_error": "official_cc_oauth_unwired",
+                    "available_models": null,
+                    "models_error": "official_cc_oauth_unwired",
+                }));
+            };
+            let res = crate::official_cc::collect_official_cc_account(
+                &val(vm),
+                &oauth_op,
+                (self.deps.now_ms)(),
+            )
+            .await;
+            obj(&res)
+        })
     }
     fn on_stats<'a>(
         &'a self,
-        _vm_id: &'a str,
-        _stats: &'a JsObject,
+        vm_id: &'a str,
+        stats: &'a JsObject,
     ) -> vm2_slot::lifecycle::BoxFut<'a, ()> {
-        Box::pin(async {})
+        Box::pin(async move {
+            let hooks = self.deps.official_cc_hooks();
+            if let Some(cb) = hooks.on_stats {
+                cb(vm_id.to_owned(), val(stats)).await;
+            }
+        })
     }
     fn apply_seed<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, bool> {
         // `applySeedAfterOfficialInit(homeDir, vm, null, projectRoot)` →
@@ -1320,8 +1470,71 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
             let _ = self.deps.collect_identity(&val(vm)).await;
         })
     }
-    fn keep_resident<'a>(&'a self, _vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
-        Box::pin(async { js_fail("official_cc_resident_unported") })
+    fn keep_resident<'a>(&'a self, vm: &'a JsObject) -> vm2_slot::lifecycle::BoxFut<'a, JsObject> {
+        Box::pin(async move {
+            let v = val(vm);
+            let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let idle = vm2_slot::capacity::slot_memory(&from_serde(&v), &self.deps.routing_js());
+            // `restoreSlotMemoryAfterOfficialCc(vmId, idleMemory, { keepCli: true, vm })`
+            let _ = self.apply_memory(&v, &idle).await;
+            // `persistSlotRuntimeMemory(projectRoot, vmId, idleMemory)`
+            if !id.is_empty() && !idle.is_empty() {
+                let mem = idle.clone();
+                let now_iso = vm2_slot::util::iso_from_ms((self.deps.now_ms)());
+                let _ = self
+                    .deps
+                    .lifecycle
+                    .patch_record(&id, move |rec| {
+                        let mut rt = rec
+                            .get("runtime")
+                            .and_then(JsValue::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        rt.set("memory", mem.as_str());
+                        rec.set("runtime", JsValue::Object(rt));
+                        rec.set("updated_at", now_iso.as_str());
+                        vm2_slot::vm_file::Patch::Mutated
+                    })
+                    .await;
+            }
+            let host_pid = match crate::official_cc::start_official_cc_resident_process(
+                &self.deps.project_root,
+                &v,
+                &self.deps.env,
+            ) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    return obj(&json!({
+                        "ok": false,
+                        "host_pid": null,
+                        "guest_pid": null,
+                        "error": e,
+                    }));
+                }
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let (running, guest_pid) = crate::official_cc::inspect_official_cc_resident(&v).await;
+            obj(&json!({
+                "ok": running,
+                "host_pid": host_pid,
+                "guest_pid": guest_pid,
+                "error": if running { Value::Null } else { json!("resident claude failed to stay running") },
+            }))
+        })
+    }
+    fn finalize_telemetry<'a>(
+        &'a self,
+        vm: &'a JsObject,
+    ) -> vm2_slot::lifecycle::BoxFut<'a, Option<JsObject>> {
+        Box::pin(async move {
+            let v = val(vm);
+            let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() {
+                return None;
+            }
+            let res = crate::official_cc::finalize_official_cc_telemetry(&self.deps, id).await;
+            Some(obj(&res))
+        })
     }
 }
 

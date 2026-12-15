@@ -523,6 +523,44 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
     let cred_root = root.clone();
     let engine = plane.engine.clone();
     let img_env = senv.clone();
+    let sched3 = i.sched.clone();
+    let proxies_for_tel = plane.proxies.clone();
+    let store_for_tel = i.store.clone();
+    let cluster_for_tel = plane.cluster.clone();
+    let telemetry_hooks = Arc::new(OnceLock::new());
+    let _ = telemetry_hooks.set(vm2_hostports::telemetry::TelemetryHooks {
+        apply_fn: Some(Arc::new(
+            |root: PathBuf, vm: Value, body: Value, timeout_ms: u64| {
+                Box::pin(async move {
+                    crate::cp_wire::panel::kernel_telemetry_apply(&root, &vm, &body, timeout_ms)
+                        .await
+                })
+            },
+        )),
+        geo_lookup: Some(Arc::new(move |vm: Value| {
+            let proxies = proxies_for_tel.clone();
+            let store = store_for_tel.clone();
+            Box::pin(async move {
+                crate::cp_wire::p6r::lookup_recorded_proxy_geo(&proxies, &store, &vm).await
+            })
+        })),
+        inflight_fn: Some(Arc::new(move |vm: &Value| {
+            let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+            let key = if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
+                format!("codex_vm:{id}")
+            } else {
+                format!("claude_vm:{id}")
+            };
+            f64::from(sched3.node_inflight(&key))
+        })),
+        host_native: Some(Arc::new(move |vm: &Value| {
+            vm2_hostports::host::node_id(vm).is_some_and(|nid| {
+                cluster_for_tel
+                    .node_host_facts(&nid)
+                    .is_some_and(|f| f.platform == "darwin")
+            })
+        })),
+    });
     let exec_deps = Arc::new(vm2_hostports::execution::ExecDeps {
         project_root: root.clone(),
         env: senv.clone(),
@@ -550,6 +588,8 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         now_ms: Arc::new(now_ms),
         seed_hosts: Arc::new(vm2_hostports::seed::SeedHosts::default()),
         model_policy_models: i.model_policy_models.clone(),
+        telemetry_hooks,
+        official_cc_hooks: Arc::new(OnceLock::new()),
     });
     let registry = vm2_kernelops::install::InstallRegistry::new();
     let installer_cell: Arc<OnceLock<Arc<SlotKernelInstaller>>> = Arc::new(OnceLock::new());
