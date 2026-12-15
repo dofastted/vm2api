@@ -3,13 +3,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { createCwdMapper } from '../../src/lib/identity/cwd-mapping.mjs'
+import { createCwdMapper, detectCallerCwdFromBody, validateCallerCwd } from '../../src/lib/identity/cwd-mapping.mjs'
 import { resolveVmCharacteristicHeaders } from '../../src/lib/identity/crs-headers.mjs'
 import { applyCrsUnofficialPersona, officialSystemEnvFromIdentity } from '../../src/lib/identity/crs-persona.mjs'
 import { createGitPersonaRewriter, feistelHex } from '../../src/lib/identity/git-persona.mjs'
 import { buildOfficialContinuationText } from '../../src/lib/identity/official-cc-system-2.1.241.mjs'
 import { rememberComputer, syncSlotIdentityTimezoneAndPreset } from '../../src/lib/identity/slot-computer.mjs'
-import { resolveSystemPromptSpec } from '../../src/lib/identity/system-prompt-spec.mjs'
+import { resolveSystemPromptSpec, sanitizePromptSpec } from '../../src/lib/identity/system-prompt-spec.mjs'
+import { validateCallerCwd as validateCallerCwdFromCragPrompt } from '../../src/lib/protocol/crag-print-prompt.mjs'
+import { resolveSlotMachineProfileForVm } from '../../src/lib/protocol/slot-boundary.mjs'
+import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
 import {
   DARWIN_HARDWARE_CATALOG,
   DISALLOWED_PERSONA_USERNAMES,
@@ -1838,5 +1841,280 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
       { forceReseed: true },
     )
     assert.ok(dockerEnsured.profile)
+  })
+})
+
+describe('caller_cwd parity (shared golden fixture, prompt_spec, workerEnvelope, count_tokens)', () => {
+  it('matches test/fixtures/caller-cwd-parity.json 1:1 on validateCallerCwd and detectCallerCwdFromBody', () => {
+    const fixturePath = path.resolve(import.meta.dirname, '../../../../test/fixtures/caller-cwd-parity.json')
+    const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'))
+
+    assert.ok(Array.isArray(fixture.validate_cases) && fixture.validate_cases.length >= 30)
+    for (const tc of fixture.validate_cases) {
+      assert.equal(validateCallerCwd(tc.input), tc.expected, `validateCallerCwd failed on ${tc.name}`)
+      assert.equal(
+        validateCallerCwdFromCragPrompt(tc.input),
+        tc.expected,
+        `re-exported validateCallerCwd failed on ${tc.name}`,
+      )
+    }
+
+    assert.ok(Array.isArray(fixture.extract_cases) && fixture.extract_cases.length >= 12)
+    for (const tc of fixture.extract_cases) {
+      assert.equal(detectCallerCwdFromBody(tc.body), tc.expected, `detectCallerCwdFromBody failed on ${tc.name}`)
+    }
+  })
+
+  it('sanitizePromptSpec retains valid sections.environment.cwd and strips invalid/disabled cwd', () => {
+    const baseSpec = {
+      version: 1,
+      mode: 'official_full',
+      identity: {
+        text: "You are Claude Code, Anthropic's official CLI for Claude.",
+        in_system: true,
+        in_billing: false,
+      },
+      sections: {
+        core_prompt: true,
+        behavior_guidance: true,
+        environment: {
+          enabled: true,
+          instructions: false,
+          timezone: false,
+          locale: false,
+          model_extra: false,
+          timezone_value: null,
+          locale_value: null,
+          cwd: '/Users/alice/my-repo/',
+        },
+      },
+      caller_system: { policy: 'replace', strip_official_identity: true },
+      custom_blocks: null,
+      passthrough: false,
+    }
+    const clean = sanitizePromptSpec(baseSpec)
+    assert.equal(clean.sections.environment.cwd, '/Users/alice/my-repo')
+
+    const probeSpec = structuredClone(baseSpec)
+    probeSpec.sections.environment.cwd = '/run/kin/work'
+    const cleanProbe = sanitizePromptSpec(probeSpec)
+    assert.equal(Object.hasOwn(cleanProbe.sections.environment, 'cwd'), false)
+
+    const disabledSpec = structuredClone(baseSpec)
+    disabledSpec.sections.environment.enabled = false
+    const cleanDisabled = sanitizePromptSpec(disabledSpec)
+    assert.equal(Object.hasOwn(cleanDisabled.sections.environment, 'cwd'), false)
+
+    const missingSpec = structuredClone(baseSpec)
+    delete missingSpec.sections.environment.cwd
+    const cleanMissing = sanitizePromptSpec(missingSpec)
+    assert.equal(Object.hasOwn(cleanMissing.sections.environment, 'cwd'), false)
+  })
+
+  it('workerEnvelope gates caller_cwd on caller_cwd/caller_cwd_env_passthrough_v1 and syncs crag_prompt_spec.sections.environment.cwd', async () => {
+    const baseBody = {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 1024,
+      messages: [{ role: 'user', content: 'hi' }],
+      crag_prompt_spec: {
+        version: 1,
+        mode: 'official_full',
+        identity: {
+          text: "You are Claude Code, Anthropic's official CLI for Claude.",
+          in_system: true,
+          in_billing: false,
+        },
+        sections: {
+          core_prompt: true,
+          behavior_guidance: true,
+          environment: {
+            enabled: true,
+            instructions: false,
+            timezone: false,
+            locale: false,
+            model_extra: false,
+            timezone_value: null,
+            locale_value: null,
+          },
+        },
+        caller_system: { policy: 'replace', strip_official_identity: true },
+        custom_blocks: null,
+        passthrough: false,
+      },
+    }
+
+    const runEnvelope = async ({ capabilities, callerCwd }) =>
+      workerEnvelope({
+        body: structuredClone(baseBody),
+        reqHeaders: {},
+        exec: {
+          vm: { id: 'vm-kvm-1', dataplane: 'crag', machine_profile: null },
+          workerStatus: { runtime_variant: 'crag-v2', transport: 'headless_bridge', capabilities },
+        },
+        identity: { accountUuid: '11111111-1111-4111-8111-111111111111', deviceId: 'a'.repeat(64) },
+        routing: {},
+        stream: true,
+        cliHop: true,
+        cragPrint: true,
+        callerCwd,
+      })
+
+    // 1. New capability `caller_cwd_env_passthrough_v1` accepted on KVM (no machine_profile)
+    const envV1 = (
+      await runEnvelope({
+        capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1', 'caller_cwd_env_passthrough_v1'],
+        callerCwd: '/Users/alice/kvm-repo/',
+      })
+    ).envelope
+    assert.equal(envV1.caller_cwd, '/Users/alice/kvm-repo')
+    assert.equal(envV1.body.crag_prompt_spec.sections.environment.cwd, '/Users/alice/kvm-repo')
+
+    // 2. Legacy capability `caller_cwd` still accepted
+    const envLegacy = (
+      await runEnvelope({
+        capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1', 'caller_cwd'],
+        callerCwd: 'C:\\Users\\bob\\proj\\',
+      })
+    ).envelope
+    assert.equal(envLegacy.caller_cwd, 'C:\\Users\\bob\\proj')
+    assert.equal(envLegacy.body.crag_prompt_spec.sections.environment.cwd, 'C:\\Users\\bob\\proj')
+
+    // 3. Missing callerCwd omits both envelope.caller_cwd and crag_prompt_spec.sections.environment.cwd
+    const envAbsent = (
+      await runEnvelope({
+        capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1', 'caller_cwd_env_passthrough_v1'],
+        callerCwd: null,
+      })
+    ).envelope
+    assert.equal(Object.hasOwn(envAbsent, 'caller_cwd'), false)
+    assert.equal(Object.hasOwn(envAbsent.body.crag_prompt_spec.sections.environment, 'cwd'), false)
+
+    // 4. Internal probe path rejected
+    const envProbe = (
+      await runEnvelope({
+        capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1', 'caller_cwd_env_passthrough_v1'],
+        callerCwd: '/run/kin/work',
+      })
+    ).envelope
+    assert.equal(Object.hasOwn(envProbe, 'caller_cwd'), false)
+    assert.equal(Object.hasOwn(envProbe.body.crag_prompt_spec.sections.environment, 'cwd'), false)
+
+    // 5. Kernel without caller_cwd capability omits both
+    const envNoCap = (
+      await runEnvelope({
+        capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1'],
+        callerCwd: '/Users/alice/kvm-repo',
+      })
+    ).envelope
+    assert.equal(Object.hasOwn(envNoCap, 'caller_cwd'), false)
+    assert.equal(Object.hasOwn(envNoCap.body.crag_prompt_spec.sections.environment, 'cwd'), false)
+
+    // 6. Real KVM VM with stale/deprecated 3-OS `machine_profile` never enables 3-OS profile
+    //    rewriting in resolveSlotMachineProfileForVm or workerEnvelope; real pwd passes verbatim.
+    const staleKvmVm = {
+      id: 'vm-kvm-stale-3os',
+      dataplane: 'crag',
+      runtime: { type: 'kvm' },
+      machine_profile: {
+        os_family: 'darwin',
+        work_root: '/Users/stale3os/work',
+        timezone: 'America/Los_Angeles',
+        locale: 'en_US.UTF-8',
+        session_id_seed: 'a'.repeat(64),
+        tool_id_seed: 'b'.repeat(64),
+      },
+    }
+    assert.equal(resolveSlotMachineProfileForVm(staleKvmVm, { mutateVm: false }), null)
+    const envStaleKvm = (
+      await workerEnvelope({
+        body: structuredClone(baseBody),
+        reqHeaders: {},
+        exec: {
+          vm: staleKvmVm,
+          workerStatus: {
+            runtime_variant: 'crag-v2',
+            transport: 'headless_bridge',
+            capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1', 'caller_cwd_env_passthrough_v1'],
+          },
+        },
+        identity: { accountUuid: '11111111-1111-4111-8111-111111111111', deviceId: 'a'.repeat(64) },
+        routing: {},
+        stream: true,
+        cliHop: true,
+        cragPrint: true,
+        callerCwd: '/Users/alice/kvm-repo',
+      })
+    ).envelope
+    assert.equal(envStaleKvm.caller_cwd, '/Users/alice/kvm-repo')
+    assert.equal(envStaleKvm.body.crag_prompt_spec.sections.environment.cwd, '/Users/alice/kvm-repo')
+    assert.equal(envStaleKvm.body.crag_prompt_spec.sections.environment.timezone_value, null)
+  })
+
+  it('handleUserCountTokens forwards mapped callerCwd to countTokensViaKernel and omits when absent', async () => {
+    const calls = []
+    const makeRes = () => {
+      let status = 0
+      let payload = null
+      return {
+        destroyed: false,
+        writableEnded: false,
+        setHeader() {},
+        getResult: () => ({ status, body: payload }),
+        _capture(code, body) {
+          status = code
+          payload = body
+          this.writableEnded = true
+        },
+      }
+    }
+    const makeDeps = (inboundBody) => ({
+      requireAuth: async () => true,
+      json: (res, code, body) => res._capture(code, body),
+      readBody: async () => inboundBody,
+      cfg: { limits: { max_body_bytes: 1024 * 1024 } },
+      getRouting: () => ({ compatibility: { count_tokens: true } }),
+      poolScheduler: {
+        peekAccount: async () => ({
+          ok: true,
+          vmId: 'vm-ct-1',
+          vm: { id: 'vm-ct-1', dataplane: 'crag', runtime: { type: 'kvm' } },
+          exec: {
+            vm: { id: 'vm-ct-1', dataplane: 'crag', runtime: { type: 'kvm' } },
+            workerStatus: { capabilities: ['count_tokens_v1', 'caller_cwd_env_passthrough_v1'] },
+          },
+        }),
+      },
+      countTokensViaKernel: async (_exec, opts) => {
+        calls.push(opts)
+        return { ok: true, status: 200, body: { input_tokens: 123 }, headers: {} }
+      },
+    })
+
+    const res1 = makeRes()
+    await handleUserCountTokens(
+      { headers: { 'content-type': 'application/json' }, apiKeyRecord: { id: 'ak-1', status: 'active' } },
+      res1,
+      makeDeps({
+        model: 'claude-sonnet-4-6',
+        system: [{ type: 'text', text: '# Environment\nPrimary working directory: /Users/alice/ct-repo/\n' }],
+        messages: [{ role: 'user', content: 'count' }],
+      }),
+    )
+    assert.equal(res1.getResult().status, 200)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].callerCwd, '/Users/alice/ct-repo')
+
+    const res2 = makeRes()
+    await handleUserCountTokens(
+      { headers: { 'content-type': 'application/json' }, apiKeyRecord: { id: 'ak-1', status: 'active' } },
+      res2,
+      makeDeps({
+        model: 'claude-sonnet-4-6',
+        messages: [{ role: 'user', content: 'count without pwd' }],
+      }),
+    )
+    assert.equal(res2.getResult().status, 200)
+    assert.equal(calls.length, 2)
+    assert.equal(Object.hasOwn(calls[1], 'callerCwd'), false)
   })
 })

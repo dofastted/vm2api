@@ -14730,13 +14730,20 @@ impl FailoverRunner {
                         slot_ctx.slot_id
                     ))
                 })?;
+                let accepts_caller_cwd = vm_accepts_caller_cwd(self.engine(), vm);
                 let clean_prompt_spec: Option<CragPromptSpec> = match outbound
                     .transport_envelope
                     .as_ref()
                     .and_then(|env| env.get("crag_prompt_spec"))
                 {
                     Some(v) => match serde_json::from_value::<CragPromptSpec>(v.clone()) {
-                        Ok(spec) => Some(spec.sanitized()),
+                        Ok(spec) => {
+                            let mut clean = spec.sanitized();
+                            if !accepts_caller_cwd {
+                                clean.sections.environment.cwd = None;
+                            }
+                            Some(clean)
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 slot_id = %slot_ctx.slot_id,
@@ -14809,16 +14816,18 @@ impl FailoverRunner {
                     env_str("cache_ttl").unwrap_or_else(|| sent_cache_ttl.as_str().to_owned());
                 let uds_preserve_breakpoints =
                     env_bool("preserve_cache_breakpoints").unwrap_or(true);
-                let uds_virtual_cwd = env_str("virtual_cwd")
-                    .or_else(|| env_str("caller_cwd"))
-                    .or_else(|| {
-                        slot_ctx
-                            .virtual_cwd
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
+                let uds_caller_cwd = if accepts_caller_cwd {
+                    env_str("caller_cwd")
+                        .or_else(|| env_str("virtual_cwd"))
+                        .and_then(|s| gateway_ir::validate_caller_cwd(&s))
+                } else {
+                    None
+                };
+                let uds_virtual_cwd = if accepts_caller_cwd {
+                    env_str("virtual_cwd").and_then(|s| gateway_ir::validate_caller_cwd(&s))
+                } else {
+                    None
+                };
                 let uds_first_user_prefix = env_str("first_user_prefix");
                 let uds_slot_switched = env_bool("slot_switched").unwrap_or(slot_ctx.slot_switched);
                 let uds_is_tool_continuation = env_bool("is_tool_continuation").unwrap_or(false);
@@ -14845,6 +14854,7 @@ impl FailoverRunner {
                     cache_ttl: Some(uds_cache_ttl),
                     preserve_cache_breakpoints: Some(uds_preserve_breakpoints),
                     virtual_cwd: uds_virtual_cwd,
+                    caller_cwd: uds_caller_cwd,
                     first_user_prefix: uds_first_user_prefix,
                     slot_switched: Some(uds_slot_switched),
                     is_tool_continuation: Some(uds_is_tool_continuation),
@@ -16228,6 +16238,22 @@ pub(crate) fn vm_crag_body_caps(
     match snap.get_node_rt(vm.node_key.as_str()) {
         Some(rt) => vm.crag_body_caps_with_runtime(&rt.inner.lock().runtime_capabilities),
         None => vm.crag_body_caps(),
+    }
+}
+
+/// True when this slot is a CRAG kernel advertising `caller_cwd` or
+/// `caller_cwd_env_passthrough_v1` in record or live scheduler runtime capabilities.
+pub(crate) fn vm_accepts_caller_cwd(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => vm.accepts_caller_cwd_with_runtime(&rt.inner.lock().runtime_capabilities),
+        None => vm.accepts_caller_cwd(),
     }
 }
 
@@ -25377,6 +25403,245 @@ mod tests {
                 !String::from_utf8_lossy(&log[before].1).contains("FORGED"),
                 "inbound crag_prompt_version must never reach the kernel"
             );
+        }
+
+        // 6. Inbound `pwd` -> CRAG UDS `caller_cwd` + `prompt_spec.sections.environment.cwd` matrix:
+        //    - CRAG with `caller_cwd_env_passthrough_v1` (or legacy `caller_cwd`) & `virtual_cwd == None`:
+        //      forwards exact user `pwd` in `envelope.caller_cwd` + `prompt_spec.sections.environment.cwd`,
+        //      omits `virtual_cwd`.
+        //    - No inbound `pwd` (both `virtual_cwd == None` and `Some(...)`):
+        //      omits `caller_cwd`, `virtual_cwd`, `sections.environment.cwd`; NEVER sends `/tmp/workspace`.
+        //    - Virtualized slot (`virtual_cwd == Some("/workspace/slot-1")`) with inbound `pwd`:
+        //      rewrites body to `/workspace/slot-1` and sends `caller_cwd` + `virtual_cwd` = `/workspace/slot-1`.
+        //    - `wrap` / CRAG without `caller_cwd` caps: gates off `caller_cwd` and `sections.environment.cwd`.
+        //    - Internal probe path `/run/kin/work`: rejected fail-closed.
+        let cc_pwd_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 256,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /Users/alice/my-repo/\n - Platform: darwin"
+                    }
+                ],
+                "messages": [{"role": "user", "content": "Inspect /Users/alice/my-repo/Cargo.toml"}],
+            }))
+            .unwrap(),
+        );
+        let cc_no_pwd_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": "hello without pwd"}],
+            }))
+            .unwrap(),
+        );
+        let cc_probe_pwd_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 256,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "# Environment\n - Primary working directory: /run/kin/work\n - Platform: linux"
+                    }
+                ],
+                "messages": [{"role": "user", "content": "probe test"}],
+            }))
+            .unwrap(),
+        );
+
+        struct CwdCase<'a> {
+            label: &'a str,
+            dataplane: &'a str,
+            caps: &'a [&'a str],
+            vcwd: Option<&'a str>,
+            body: &'a Bytes,
+            exp_caller_cwd: Option<&'a str>,
+            exp_virtual_cwd: Option<&'a str>,
+        }
+
+        let cwd_cases = [
+            CwdCase {
+                label: "crag-v6-kvm-real-pwd",
+                dataplane: "crag",
+                caps: &[
+                    "headless_claude_bridge_v1",
+                    "prompt_spec_v1",
+                    "caller_cwd_env_passthrough_v1",
+                ],
+                vcwd: None,
+                body: &cc_pwd_body,
+                exp_caller_cwd: Some("/Users/alice/my-repo"),
+                exp_virtual_cwd: None,
+            },
+            CwdCase {
+                label: "crag-legacy-cap-real-pwd",
+                dataplane: "crag",
+                caps: &["headless_claude_bridge_v1", "prompt_spec_v1", "caller_cwd"],
+                vcwd: None,
+                body: &cc_pwd_body,
+                exp_caller_cwd: Some("/Users/alice/my-repo"),
+                exp_virtual_cwd: None,
+            },
+            CwdCase {
+                label: "crag-no-pwd-omits-caller-cwd",
+                dataplane: "crag",
+                caps: &[
+                    "headless_claude_bridge_v1",
+                    "prompt_spec_v1",
+                    "caller_cwd_env_passthrough_v1",
+                ],
+                vcwd: None,
+                body: &cc_no_pwd_body,
+                exp_caller_cwd: None,
+                exp_virtual_cwd: None,
+            },
+            CwdCase {
+                label: "crag-virtualized-with-pwd",
+                dataplane: "crag",
+                caps: &[
+                    "headless_claude_bridge_v1",
+                    "prompt_spec_v1",
+                    "caller_cwd_env_passthrough_v1",
+                ],
+                vcwd: Some("/workspace/slot-1"),
+                body: &cc_pwd_body,
+                exp_caller_cwd: Some("/workspace/slot-1"),
+                exp_virtual_cwd: Some("/workspace/slot-1"),
+            },
+            CwdCase {
+                label: "crag-virtualized-without-pwd-no-fabrication",
+                dataplane: "crag",
+                caps: &[
+                    "headless_claude_bridge_v1",
+                    "prompt_spec_v1",
+                    "caller_cwd_env_passthrough_v1",
+                ],
+                vcwd: Some("/workspace/slot-1"),
+                body: &cc_no_pwd_body,
+                exp_caller_cwd: None,
+                exp_virtual_cwd: None,
+            },
+            CwdCase {
+                label: "crag-missing-caller-cwd-cap-gated",
+                dataplane: "crag",
+                caps: &["headless_claude_bridge_v1", "prompt_spec_v1"],
+                vcwd: None,
+                body: &cc_pwd_body,
+                exp_caller_cwd: None,
+                exp_virtual_cwd: None,
+            },
+            CwdCase {
+                label: "crag-rejects-internal-probe-pwd",
+                dataplane: "crag",
+                caps: &[
+                    "headless_claude_bridge_v1",
+                    "prompt_spec_v1",
+                    "caller_cwd_env_passthrough_v1",
+                ],
+                vcwd: None,
+                body: &cc_probe_pwd_body,
+                exp_caller_cwd: None,
+                exp_virtual_cwd: None,
+            },
+            CwdCase {
+                label: "wrap-slot-gates-off-caller-cwd",
+                dataplane: "wrap",
+                caps: &[
+                    "headless_claude_bridge_v1",
+                    "prompt_spec_v1",
+                    "caller_cwd_env_passthrough_v1",
+                ],
+                vcwd: None,
+                body: &cc_pwd_body,
+                exp_caller_cwd: None,
+                exp_virtual_cwd: None,
+            },
+        ];
+
+        for CwdCase {
+            label,
+            dataplane,
+            caps,
+            vcwd,
+            body,
+            exp_caller_cwd,
+            exp_virtual_cwd,
+        } in cwd_cases
+        {
+            {
+                let mut vms = fleet.vms.lock().unwrap();
+                vms[0].dataplane = CompactString::from(dataplane);
+                vms[0].proxy_url = None;
+                vms[0].persona_preset = Some("official_full".to_owned());
+                vms[0].virtual_cwd = vcwd.map(str::to_owned);
+                vms[0].kernel_capabilities = caps.iter().map(|c| CompactString::from(*c)).collect();
+            }
+            let before = captured_uds.lock().unwrap().len();
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req-cwd-{label}")),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers: HeaderMap::new(),
+                    raw_body: body.clone(),
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+                "{label}: execute_unified must succeed"
+            );
+            let log = captured_uds.lock().unwrap();
+            let raw_wire = String::from_utf8_lossy(&log[before].1);
+            assert!(
+                !raw_wire.contains("/tmp/workspace"),
+                "{label}: UDS envelope must never contain fabricated /tmp/workspace"
+            );
+            let env: Value = serde_json::from_slice(&log[before].1).unwrap();
+            assert_eq!(
+                env.get("caller_cwd").and_then(Value::as_str),
+                exp_caller_cwd,
+                "{label}: envelope.caller_cwd mismatch"
+            );
+            assert_eq!(
+                env.get("virtual_cwd").and_then(Value::as_str),
+                exp_virtual_cwd,
+                "{label}: envelope.virtual_cwd mismatch"
+            );
+            assert_eq!(
+                env["prompt_spec"]["sections"]["environment"]
+                    .get("cwd")
+                    .and_then(Value::as_str),
+                exp_caller_cwd,
+                "{label}: envelope.prompt_spec.sections.environment.cwd mismatch"
+            );
+            if let Some(body_spec) = env["body"].get("crag_prompt_spec") {
+                assert_eq!(
+                    body_spec["sections"]["environment"]
+                        .get("cwd")
+                        .and_then(Value::as_str),
+                    exp_caller_cwd,
+                    "{label}: body.crag_prompt_spec.sections.environment.cwd mismatch"
+                );
+            }
+            if label == "crag-virtualized-with-pwd" {
+                let msg0 = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
+                assert!(
+                    msg0.contains("/workspace/slot-1/Cargo.toml"),
+                    "{label}: virtualized request body must rewrite path to /workspace/slot-1"
+                );
+            }
         }
         uds_handle.abort();
         mock_handle.abort();

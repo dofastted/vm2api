@@ -494,11 +494,6 @@ static RE_ANCHOR_OPEN_TAG: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-static RE_ENV_PRIMARY_CWD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*(?:-\s*)?(?:Primary working directory|Working directory):\s*([^\r\n<]+)$")
-        .unwrap()
-});
-
 static RE_ENV_PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?im)^([ \t]*(?:-\s*)?Platform:[ \t]*)(darwin|win32|windows|macos)([ \t]*(?:$|</|\r|\n))",
@@ -1827,37 +1822,7 @@ fn to_file_uri(path: &str) -> String {
 }
 
 fn detect_caller_cwd(draft: &AttemptDraft) -> Option<String> {
-    if let Some(explicit) = draft
-        .passthrough()
-        .extra_fields
-        .get("caller_cwd")
-        .and_then(Value::as_str)
-    {
-        let trimmed = trim_trailing_sep(explicit);
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-    for dir in draft.directives() {
-        if let Some(caps) = RE_ENV_PRIMARY_CWD.captures(&dir.text) {
-            let cand = trim_trailing_sep(&caps[1]);
-            if !cand.is_empty() {
-                return Some(cand.to_owned());
-            }
-        }
-    }
-    let bound = draft.first_assistant_index().unwrap_or(draft.items().len());
-    for item in &draft.items()[..bound] {
-        if let FlatBlock::Text { text, .. } = &item.block {
-            if let Some(caps) = RE_ENV_PRIMARY_CWD.captures(text) {
-                let cand = trim_trailing_sep(&caps[1]);
-                if !cand.is_empty() {
-                    return Some(cand.to_owned());
-                }
-            }
-        }
-    }
-    None
+    gateway_ir::extract_caller_cwd_from_draft(draft)
 }
 
 fn replace_path_outside_urls(text: &str, from: &str, to: &str) -> Option<String> {
@@ -2150,6 +2115,10 @@ impl AnthropicPreSanitizer {
             }
             return Ok(());
         }
+
+        // Capture real inbound `pwd` BEFORE purification / brand scrubbing / downstream
+        // `# Environment` stripping can alter or drop the caller's environment block.
+        draft.detected_caller_cwd = detect_caller_cwd(draft);
 
         // Step 2: Session-switch purification (`c09a05fc2` / C1).
         // Even verified official CC passthrough MUST run this when `slot_switched`, `session_purified`, or `attempt > 1`!
@@ -2703,13 +2672,39 @@ impl AnthropicPreSanitizer {
             self.apply_feistel_tool_ids(draft, seed);
         }
 
-        // 2. Virtual CWD path mapping
+        // 2. Virtual CWD path mapping & outbound `caller_cwd` resolution.
+        //    - Virtualization active (`ctx.virtual_cwd` non-empty) + caller supplied valid `pwd`:
+        //      rewrite request paths to `trimmed_vcwd` (recording reverse mappings in `draft.id_map`)
+        //      and emit `outbound_caller_cwd = Some(trimmed_vcwd)`.
+        //    - Virtualization off (`ctx.virtual_cwd == None`) + caller supplied valid `pwd`:
+        //      emit `outbound_caller_cwd = Some(detected_cwd)`.
+        //    - Caller did NOT supply a valid `pwd` (regardless of `ctx.virtual_cwd`):
+        //      emit `outbound_caller_cwd = None` so CRAG uses the VM's current system path.
+        let detected_cwd = draft
+            .detected_caller_cwd
+            .clone()
+            .or_else(|| detect_caller_cwd(draft));
+        draft.detected_caller_cwd = detected_cwd.clone();
+        let mut outbound_cwd = detected_cwd.clone();
         if let Some(ref vcwd) = ctx.virtual_cwd {
             let trimmed_vcwd = trim_trailing_sep(vcwd);
             if !trimmed_vcwd.is_empty() {
-                self.apply_virtual_cwd_rewrite(draft, trimmed_vcwd);
+                let rewrote =
+                    self.apply_virtual_cwd_rewrite(draft, trimmed_vcwd, detected_cwd.as_deref());
+                if detected_cwd.is_some() {
+                    outbound_cwd = if rewrote {
+                        gateway_ir::validate_caller_cwd(trimmed_vcwd)
+                            .or_else(|| Some(trimmed_vcwd.to_owned()))
+                    } else {
+                        detected_cwd.clone()
+                    };
+                } else {
+                    outbound_cwd = None;
+                }
             }
         }
+        draft.outbound_caller_cwd = outbound_cwd;
+        draft.caller_cwd_resolved = true;
 
         // 3. Git SHA masking (40-hex & git-context 7..40-hex)
         if ctx.slot_rewrite_required {
@@ -2804,9 +2799,16 @@ impl AnthropicPreSanitizer {
         }
     }
 
-    fn apply_virtual_cwd_rewrite(&self, draft: &mut AttemptDraft, slot_cwd: &str) {
-        let caller_cwd =
-            detect_caller_cwd(draft).filter(|c| c != slot_cwd && !is_protected_system_root(c));
+    fn apply_virtual_cwd_rewrite(
+        &self,
+        draft: &mut AttemptDraft,
+        slot_cwd: &str,
+        pre_detected_cwd: Option<&str>,
+    ) -> bool {
+        let caller_cwd = pre_detected_cwd
+            .map(str::to_owned)
+            .or_else(|| detect_caller_cwd(draft))
+            .filter(|c| c != slot_cwd && !is_protected_system_root(c));
 
         let slot_fwd = trim_trailing_sep(&slot_cwd.replace('\\', "/")).to_owned();
         let slot_home_user = slot_fwd
@@ -2848,6 +2850,14 @@ impl AnthropicPreSanitizer {
                     .id_map
                     .record_path_mapping(c_var.clone(), s_var.clone());
             }
+            // Re-assert native `caller_cwd -> slot_fwd` last so same-length variants (e.g.
+            // Windows forward-slash `C:/Users/bob/proj`) never clobber the authoritative native
+            // reverse-mapping target (`C:\Users\bob\proj`) in `upstream_to_client`.
+            if caller_cwd != &slot_fwd {
+                draft
+                    .id_map
+                    .record_path_mapping(caller_cwd.clone(), slot_fwd.clone());
+            }
         }
 
         let scope = TextVisitorScope::all_mutable()
@@ -2880,8 +2890,14 @@ impl AnthropicPreSanitizer {
             }
         });
         for (c_var, s_var) in extra_mappings {
-            draft.id_map.record_path_mapping(c_var, s_var);
+            // Preserve any authoritative reverse mapping already recorded for `s_var` (for
+            // example `caller_cwd -> slot_fwd` must not be clobbered by a secondary home-dir
+            // scrub such as `("/Users/alice", slot_fwd)` from `/Users/alice/.claude/CLAUDE.md`).
+            if draft.id_map.to_client_path(&s_var) == s_var {
+                draft.id_map.record_path_mapping(c_var, s_var);
+            }
         }
+        caller_cwd.is_some()
     }
 
     fn apply_git_sha_masking(&self, draft: &mut AttemptDraft, seed: &str) {
@@ -5347,5 +5363,126 @@ mod tests {
             }
             other => panic!("expected advisor ToolRemoval, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn anthropic_sanitizer_resolves_outbound_caller_cwd_for_virtualized_raw_and_absent_pwd() {
+        let make_req = |env_text: Option<&str>, user_text: &str| {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                true,
+            ));
+            if let Some(env) = env_text {
+                req.directives.push(SystemDirective {
+                    origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                    role_hint: DirectiveRole::System,
+                    position: DirectivePos::Leading,
+                    wrapper: ReminderWrapper::Plain,
+                    text: env.to_owned(),
+                    cache_control: None,
+                    turn_controls: None,
+                });
+            }
+            req.items.push(FlatItem::user_text(0, user_text));
+            req
+        };
+
+        // 1. Non-virtualized slot (`virtual_cwd == None`) preserves caller's real `pwd` verbatim.
+        let mut draft_raw = AttemptDraft::from_shared(Arc::new(make_req(
+            Some(
+                "# Environment\nPrimary working directory: /Users/alice/my-repo/\nPlatform: darwin",
+            ),
+            "Check /Users/alice/my-repo/src/main.rs",
+        )));
+        let ctx_kvm = SlotContext::new(TargetChannel::CcNativeCrag, "slot-kvm");
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_raw, &ctx_kvm)
+            .unwrap();
+        assert!(draft_raw.caller_cwd_resolved);
+        assert_eq!(
+            draft_raw.detected_caller_cwd.as_deref(),
+            Some("/Users/alice/my-repo")
+        );
+        assert_eq!(
+            draft_raw.outbound_caller_cwd.as_deref(),
+            Some("/Users/alice/my-repo")
+        );
+
+        // 2. Virtualized slot (`virtual_cwd == Some(...)`) rewrites paths + records reverse map
+        //    and emits `outbound_caller_cwd = Some(trimmed_vcwd)`, keeping native Windows
+        //    backslashes authoritative in `upstream_to_client` even when home-dir paths also appear.
+        let mut draft_virt = AttemptDraft::from_shared(Arc::new(make_req(
+            Some("# Environment\n - Current working directory: C:\\Users\\bob\\proj\\\n"),
+            "Inspect C:\\Users\\bob\\proj\\Cargo.toml and C:\\Users\\bob\\.claude\\CLAUDE.md",
+        )));
+        let mut ctx_virt = SlotContext::new(TargetChannel::CcNativeCrag, "slot-docker");
+        ctx_virt.virtual_cwd = Some("/workspace/slot-1/".to_owned());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_virt, &ctx_virt)
+            .unwrap();
+        assert_eq!(
+            draft_virt.detected_caller_cwd.as_deref(),
+            Some(r"C:\Users\bob\proj")
+        );
+        assert_eq!(
+            draft_virt.outbound_caller_cwd.as_deref(),
+            Some("/workspace/slot-1")
+        );
+        assert_eq!(
+            draft_virt
+                .id_map
+                .restore_virtual_paths_in_text("Opened /workspace/slot-1/Cargo.toml"),
+            r"Opened C:\Users\bob\proj/Cargo.toml"
+        );
+
+        // 2b. P1 regression: macOS caller with both `Primary working directory: /Users/alice/my-repo`
+        //     and `/Users/alice/.claude/CLAUDE.md` MUST NOT let home-dir `extra_mappings` clobber
+        //     `upstream_to_client["/home/slot/work"]` and drop `/my-repo` on response restoration!
+        let mut draft_mac_home = AttemptDraft::from_shared(Arc::new(make_req(
+            Some(
+                "# Environment\n - Primary working directory: /Users/alice/my-repo\n - Platform: darwin",
+            ),
+            "Read /Users/alice/my-repo/src/main.rs and /Users/alice/.claude/CLAUDE.md",
+        )));
+        let mut ctx_mac_virt = SlotContext::new(TargetChannel::CcNativeCrag, "slot-mac-virt");
+        ctx_mac_virt.virtual_cwd = Some("/home/slot/work".to_owned());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_mac_home, &ctx_mac_virt)
+            .unwrap();
+        assert_eq!(
+            draft_mac_home.detected_caller_cwd.as_deref(),
+            Some("/Users/alice/my-repo")
+        );
+        assert_eq!(
+            draft_mac_home.outbound_caller_cwd.as_deref(),
+            Some("/home/slot/work")
+        );
+        assert_eq!(
+            draft_mac_home
+                .id_map
+                .restore_virtual_paths_in_text("/home/slot/work/src/main.rs"),
+            "/Users/alice/my-repo/src/main.rs"
+        );
+
+        // 3. Virtualized slot WITHOUT inbound `pwd` MUST NOT fabricate `outbound_caller_cwd`.
+        let mut draft_none = AttemptDraft::from_shared(Arc::new(make_req(None, "Hello world")));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_none, &ctx_virt)
+            .unwrap();
+        assert!(draft_none.caller_cwd_resolved);
+        assert_eq!(draft_none.detected_caller_cwd, None);
+        assert_eq!(draft_none.outbound_caller_cwd, None);
+
+        // 4. Internal probe path in `# Environment` is rejected fail-closed.
+        let mut draft_probe = AttemptDraft::from_shared(Arc::new(make_req(
+            Some("# Environment\n - Primary working directory: /run/kin/work\n"),
+            "hello",
+        )));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_probe, &ctx_kvm)
+            .unwrap();
+        assert_eq!(draft_probe.detected_caller_cwd, None);
+        assert_eq!(draft_probe.outbound_caller_cwd, None);
     }
 }

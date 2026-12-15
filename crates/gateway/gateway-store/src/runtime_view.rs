@@ -1046,24 +1046,30 @@ pub fn parse_vm_runtime_record(
             .map(CompactString::from)
     });
 
-    let virtual_cwd = obj
-        .get("virtual_cwd")
-        .or_else(|| obj.get("workspace_cwd"))
-        .or_else(|| obj.get("cwd"))
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            obj.get("fingerprint")
-                .and_then(|f| f.get("cwd").or_else(|| f.get("virtual_cwd")))
-                .and_then(|v| v.as_str())
-        })
-        .or_else(|| {
-            obj.get("machine_profile")
-                .and_then(|m| m.get("cwd").or_else(|| m.get("virtual_cwd")))
-                .and_then(|v| v.as_str())
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    // 3-OS virtual CWD mapping is deprecated on KVM slots: real KVM VMs always forward
+    // the caller's real `pwd` verbatim (or fall back to the guest VM's own system path
+    // when absent), never a residual 3-OS `machine_profile` virtual CWD.
+    let virtual_cwd = if is_kvm {
+        None
+    } else {
+        obj.get("virtual_cwd")
+            .or_else(|| obj.get("workspace_cwd"))
+            .or_else(|| obj.get("cwd"))
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                obj.get("fingerprint")
+                    .and_then(|f| f.get("cwd").or_else(|| f.get("virtual_cwd")))
+                    .and_then(|v| v.as_str())
+            })
+            .or_else(|| {
+                obj.get("machine_profile")
+                    .and_then(|m| m.get("cwd").or_else(|| m.get("virtual_cwd")))
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
 
     let persona_preset = obj
         .get("persona_preset")
@@ -1908,6 +1914,22 @@ mod tests {
         assert!(genv.has_kernel_capability("acp_custom_agent_v1"));
         assert!(genv.has_kernel_capability("acp_admission_v1"));
         assert!(!genv.has_kernel_capability("per_session_mcp"));
+
+        // KVM slots ignore deprecated residual 3-OS `virtual_cwd` / `machine_profile.virtual_cwd`
+        // so real KVM VM paths and caller `pwd` pass through untouched.
+        let kvm_stale = parse(
+            json!({
+                "id": "vm-kvm-stale-3os",
+                "dataplane": "crag",
+                "runtime": { "type": "kvm" },
+                "virtual_cwd": "/Users/stale3os/work",
+                "machine_profile": { "virtual_cwd": "/Users/stale3os/work" },
+                "capabilities": ["caller_cwd_env_passthrough_v1"]
+            }),
+            json!({}),
+        );
+        assert_eq!(kvm_stale.virtual_cwd, None);
+        assert!(kvm_stale.accepts_caller_cwd());
     }
 
     #[test]

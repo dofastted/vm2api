@@ -1014,3 +1014,130 @@ fn reverse_mappings_restore_git_shas_without_cyclic_double_rewrite_and_collector
         other => panic!("expected ToolCall block, got {other:?}"),
     }
 }
+
+#[test]
+fn caller_cwd_validate_and_extract_match_shared_golden_fixture() {
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../test/fixtures/caller-cwd-parity.json");
+    let raw = std::fs::read_to_string(&fixture_path).unwrap_or_else(|e| {
+        panic!(
+            "failed to read golden fixture {}: {e}",
+            fixture_path.display()
+        )
+    });
+    let fixture: serde_json::Value = serde_json::from_str(&raw).expect("valid fixture json");
+
+    let validate_cases = fixture["validate_cases"]
+        .as_array()
+        .expect("validate_cases array");
+    assert!(
+        validate_cases.len() >= 30,
+        "expected comprehensive validate_cases"
+    );
+    for case in validate_cases {
+        let name = case["name"].as_str().unwrap();
+        let input = case["input"].as_str().unwrap();
+        let expected = case["expected"].as_str().map(str::to_owned);
+        assert_eq!(
+            validate_caller_cwd(input),
+            expected,
+            "validate_caller_cwd mismatch on golden case `{name}` (input={input:?})"
+        );
+    }
+
+    let extract_cases = fixture["extract_cases"]
+        .as_array()
+        .expect("extract_cases array");
+    assert!(
+        extract_cases.len() >= 12,
+        "expected comprehensive extract_cases"
+    );
+    for case in extract_cases {
+        let name = case["name"].as_str().unwrap();
+        let body = &case["body"];
+        let expected = case["expected"].as_str().map(str::to_owned);
+        assert_eq!(
+            extract_caller_cwd_from_json_body(body),
+            expected,
+            "extract_caller_cwd_from_json_body mismatch on golden case `{name}`"
+        );
+
+        // Mirror the JSON body into an AttemptDraft to prove 100% parity between
+        // JSON-body extraction and IR AttemptDraft extraction.
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        if let Some(sys) = body.get("system") {
+            match sys {
+                serde_json::Value::String(s) => {
+                    req.directives.push(SystemDirective::custom_leading(s));
+                }
+                serde_json::Value::Array(arr) => {
+                    for b in arr {
+                        if let Some(s) = b
+                            .as_str()
+                            .or_else(|| b.get("text").and_then(serde_json::Value::as_str))
+                        {
+                            req.directives.push(SystemDirective::custom_leading(s));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(msgs) = body.get("messages").and_then(serde_json::Value::as_array) {
+            for (idx, msg) in msgs.iter().enumerate() {
+                let role = msg
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("user");
+                let mut chunks: Vec<&str> = Vec::new();
+                if let Some(c) = msg.get("content") {
+                    match c {
+                        serde_json::Value::String(s) => chunks.push(s.as_str()),
+                        serde_json::Value::Array(arr) => {
+                            for b in arr {
+                                if let Some(s) = b
+                                    .as_str()
+                                    .or_else(|| b.get("text").and_then(serde_json::Value::as_str))
+                                {
+                                    chunks.push(s);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for text in chunks {
+                    match role {
+                        "system" | "developer" => req.directives.push(SystemDirective {
+                            origin: DirectiveOrigin::OfficialHarness(
+                                OfficialHarnessKind::OfficialEnvBlock,
+                            ),
+                            role_hint: DirectiveRole::System,
+                            position: DirectivePos::AfterItem(req.items.len()),
+                            wrapper: ReminderWrapper::Plain,
+                            text: text.to_owned(),
+                            cache_control: None,
+                            turn_controls: None,
+                        }),
+                        "assistant" => {
+                            req.items.push(FlatItem::assistant_text(idx as u32, text));
+                        }
+                        _ => {
+                            req.items.push(FlatItem::user_text(idx as u32, text));
+                        }
+                    }
+                }
+            }
+        }
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        assert_eq!(
+            extract_caller_cwd_from_draft(&draft),
+            expected,
+            "extract_caller_cwd_from_draft mismatch on golden case `{name}`"
+        );
+    }
+}

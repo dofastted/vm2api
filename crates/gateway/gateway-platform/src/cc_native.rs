@@ -701,12 +701,31 @@ impl CcNativeBuilder {
         };
 
         // 8. Assemble `messages[]` & relocate/strip directives according to `prompt_mode`.
-        let slot_cwd = ctx
-            .virtual_cwd
+        // Resolve real outbound `caller_cwd` BEFORE `assemble_cc_messages` strips `OfficialEnvBlock`:
+        // - Prefer sanitizer-resolved `draft.outbound_caller_cwd` (virtualized `virtual_cwd` when
+        //   slot path virtualization rewrote a caller-supplied `pwd`, raw `detected_caller_cwd`
+        //   when virtualization is off, or `None` when caller supplied no `pwd`).
+        // - Fallback to direct draft extraction when builder is called without sanitizer.
+        // - NEVER fabricate `"/tmp/workspace"` for CRAG transport envelopes!
+        let outbound_caller_cwd: Option<String> = if draft.caller_cwd_resolved {
+            draft
+                .outbound_caller_cwd
+                .as_deref()
+                .and_then(gateway_ir::validate_caller_cwd)
+        } else {
+            gateway_ir::extract_caller_cwd_from_draft(draft)
+        };
+        // Local-only CWD for `is_count_tokens` / `emit_fixed_opt` `system[]` rendering;
+        // never written into the CRAG transport envelope.
+        let local_render_cwd = outbound_caller_cwd
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("/tmp/workspace");
+            .or_else(|| {
+                ctx.virtual_cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("/workspace");
 
         let (mut messages, used_synthetic_continue_for_fp3) = assemble_cc_messages(
             draft,
@@ -787,7 +806,7 @@ impl CcNativeBuilder {
                         Some(build_cc_2_1_337_fixed_system_blocks_with_options(
                             &fp3,
                             &model_lower,
-                            slot_cwd,
+                            local_render_cwd,
                             allow_caching_scope,
                             default_ttl,
                             entrypoint,
@@ -1108,7 +1127,7 @@ impl CcNativeBuilder {
             prompt_mode,
             opts,
             default_ttl,
-            slot_cwd,
+            outbound_caller_cwd.as_deref(),
             first_user_prefix_arg,
             tool_telemetry.is_tool_continuation,
             &ordered_wire_headers,
@@ -4812,7 +4831,7 @@ fn build_cc_transport_envelope(
     prompt_mode: CcPromptMode,
     opts: &CcNativeBuildOptions,
     default_ttl: CacheTtl,
-    slot_cwd: &str,
+    outbound_caller_cwd: Option<&str>,
     first_user_prefix: Option<&str>,
     is_tool_continuation: bool,
     ordered_wire_headers: &[(String, String)],
@@ -4837,8 +4856,18 @@ fn build_cc_transport_envelope(
             .to_owned(),
         ),
     );
-    env_obj.insert("caller_cwd".to_owned(), Value::String(slot_cwd.to_owned()));
-    env_obj.insert("virtual_cwd".to_owned(), Value::String(slot_cwd.to_owned()));
+    let validated_outbound_cwd = outbound_caller_cwd.and_then(gateway_ir::validate_caller_cwd);
+    if let Some(ref cwd) = validated_outbound_cwd {
+        env_obj.insert("caller_cwd".to_owned(), Value::String(cwd.clone()));
+        if ctx
+            .virtual_cwd
+            .as_deref()
+            .and_then(gateway_ir::validate_caller_cwd)
+            .is_some_and(|vcwd| vcwd == *cwd)
+        {
+            env_obj.insert("virtual_cwd".to_owned(), Value::String(cwd.clone()));
+        }
+    }
     env_obj.insert(
         "cache_ttl".to_owned(),
         Value::String(default_ttl.as_str().to_owned()),
@@ -4965,6 +4994,11 @@ fn build_cc_transport_envelope(
                 .map(Value::String)
                 .unwrap_or(Value::Null),
         );
+        if sections.environment.enabled {
+            if let Some(ref cwd) = validated_outbound_cwd {
+                env_sec.insert("cwd".to_owned(), Value::String(cwd.clone()));
+            }
+        }
 
         env_obj.insert(
             "crag_persona_preset".to_owned(),
@@ -11402,5 +11436,109 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(beta_hdr.contains(BETA_TASK_BUDGETS));
+    }
+
+    #[test]
+    fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_forges_tmp_workspace() {
+        // 1. Native CC request with `# Environment` on non-virtualized slot (`virtual_cwd == None`):
+        //    `OfficialEnvBlock` is stripped from wire `system[]`, while `transport_envelope` carries
+        //    real `caller_cwd` AND `crag_prompt_spec.sections.environment.cwd` (never `/tmp/workspace`).
+        let mut req_with_pwd = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req_with_pwd.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: "# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /Users/alice/real-repo/\n - Platform: darwin".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req_with_pwd
+            .items
+            .push(FlatItem::user_text(0, "inspect repo"));
+        req_with_pwd.after_parse();
+
+        let draft_with_pwd = AttemptDraft::from_shared(Arc::new(req_with_pwd));
+        let ctx_kvm = SlotContext::new(TargetChannel::CcNativeCrag, "vm-kvm-1");
+        let out_with_pwd = CcNativeBuilder
+            .fill_with_options(&draft_with_pwd, &ctx_kvm, &CcNativeBuildOptions::default())
+            .unwrap();
+        let env_with_pwd = out_with_pwd.transport_envelope.as_ref().unwrap();
+        assert_eq!(env_with_pwd["caller_cwd"], "/Users/alice/real-repo");
+        assert!(env_with_pwd.get("virtual_cwd").is_none());
+        assert_eq!(
+            env_with_pwd["crag_prompt_spec"]["sections"]["environment"]["cwd"],
+            "/Users/alice/real-repo"
+        );
+
+        // 2. Request with NO `pwd` (both `virtual_cwd == None` and `virtual_cwd == Some(...)`):
+        //    omits `caller_cwd`, `virtual_cwd`, and `sections.environment.cwd`; NEVER emits `/tmp/workspace`!
+        let mut req_no_pwd = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req_no_pwd.items.push(FlatItem::user_text(0, "hello"));
+        req_no_pwd.after_parse();
+
+        let mut draft_no_pwd = AttemptDraft::from_shared(Arc::new(req_no_pwd));
+        draft_no_pwd.caller_cwd_resolved = true;
+        draft_no_pwd.outbound_caller_cwd = None;
+
+        for vcwd in [None, Some("/workspace/slot-1".to_owned())] {
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-nopwd");
+            ctx.virtual_cwd = vcwd;
+            let out = CcNativeBuilder
+                .fill_with_options(&draft_no_pwd, &ctx, &CcNativeBuildOptions::default())
+                .unwrap();
+            let env = out.transport_envelope.as_ref().unwrap();
+            assert!(
+                env.get("caller_cwd").is_none(),
+                "must omit caller_cwd when user sent no pwd: {env}"
+            );
+            assert!(
+                env.get("virtual_cwd").is_none(),
+                "must omit virtual_cwd when user sent no pwd: {env}"
+            );
+            assert!(
+                env["crag_prompt_spec"]["sections"]["environment"]
+                    .get("cwd")
+                    .is_none(),
+                "must omit prompt_spec.sections.environment.cwd when user sent no pwd"
+            );
+            assert!(
+                !serde_json::to_string(env)
+                    .unwrap()
+                    .contains("/tmp/workspace"),
+                "must never forge /tmp/workspace in transport_envelope"
+            );
+        }
+
+        // 3. Local `emit_fixed_system_on_crag` fallback uses `/workspace` (not `/tmp/workspace`)
+        //    when neither `outbound_caller_cwd` nor `ctx.virtual_cwd` is set, without polluting envelope.
+        let out_local = CcNativeBuilder
+            .fill_with_options(
+                &draft_no_pwd,
+                &ctx_kvm,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sys_str = serde_json::to_string(&out_local.payload.system).unwrap();
+        assert!(sys_str.contains("/-workspace/memory/"));
+        assert!(
+            out_local
+                .transport_envelope
+                .as_ref()
+                .unwrap()
+                .get("caller_cwd")
+                .is_none()
+        );
     }
 }

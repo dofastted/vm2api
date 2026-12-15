@@ -622,6 +622,16 @@ impl PlatformPreSanitizer for NativeRedactor {
             }
         });
 
+        if slice_overflow_err.is_none() {
+            if let Some(ref cwd) = draft.outbound_caller_cwd {
+                if let Cow::Owned(masked_cwd) =
+                    self.mask_plain_slice(cwd, &mut working_id_map, &mut counter)
+                {
+                    draft.outbound_caller_cwd = gateway_ir::validate_caller_cwd(&masked_cwd);
+                }
+            }
+        }
+
         draft.id_map = working_id_map;
 
         if let Some(err) = slice_overflow_err {

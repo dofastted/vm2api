@@ -994,15 +994,20 @@ export async function handleUserCountTokens(req, res, deps) {
           })
         : 0
     const callerCwd = detectCallerCwdFromBody(parsed.body)
-    const forwardBody =
+    const slotForward =
       slotProfile && outboundBody && typeof outboundBody === 'object'
         ? applySlotForwardPipeline(outboundBody, {
             profile: slotProfile,
             callerCwd,
             routing,
             vm: slotVm,
-          }).body
-        : outboundBody
+          })
+        : { body: outboundBody, mappedCallerCwd: callerCwd }
+    const forwardBody = slotForward.body
+    const mappedCallerCwd =
+      (caps.includes('caller_cwd') || caps.includes('caller_cwd_env_passthrough_v1')) && slotForward.mappedCallerCwd
+        ? slotForward.mappedCallerCwd
+        : null
     const kernelHeaders = {}
     if (officialTraffic) {
       const callerHeaders = extractCragCallerHeaders(req?.headers, {
@@ -1024,6 +1029,7 @@ export async function handleUserCountTokens(req, res, deps) {
       (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
         body: rectifiedBody,
         headers,
+        ...(mappedCallerCwd ? { callerCwd: mappedCallerCwd } : {}),
         timeoutMs: 45000,
       })
     let hop = await callCountTokens()

@@ -1253,7 +1253,10 @@ export function prepareWorkerPayload({
     cliHop,
     routing,
     strictPassthrough: strictCrag,
-    acceptsCallerCwd: print && Array.isArray(health?.capabilities) && health.capabilities.includes('caller_cwd'),
+    acceptsCallerCwd:
+      print &&
+      Array.isArray(health?.capabilities) &&
+      (health.capabilities.includes('caller_cwd') || health.capabilities.includes('caller_cwd_env_passthrough_v1')),
     thread: turn,
     specStrippedFields,
     specVersion: CLAUDE_CODE_SPEC_VERSION,
@@ -1371,29 +1374,61 @@ export async function workerEnvelope({
   const finalized = sealPreparedPayload(prepared, gated)
   const print = nativeCragRequest(exec, cragPrint)
   const nativeV3 = print && exec?.workerStatus?.capabilities?.includes('generation_controls_v3')
+  const isKvmVm =
+    String(exec?.vm?.runtime?.type || '')
+      .trim()
+      .toLowerCase() === 'kvm'
   const slotProfile =
-    !prepared.strictPassthrough && exec?.vm?.machine_profile && typeof exec.vm.machine_profile === 'object'
+    !prepared.strictPassthrough && !isKvmVm && exec?.vm?.machine_profile && typeof exec.vm.machine_profile === 'object'
       ? exec.vm.machine_profile
       : null
   let finalBody = finalized.body
-  if (print && slotProfile && finalBody && typeof finalBody === 'object') {
+  if (print && finalBody && typeof finalBody === 'object') {
     const rawCragSpec = finalBody.crag_prompt_spec
-    const alignedCragSpec = rawCragSpec ? alignPromptSpecEnvWithMachineProfile(rawCragSpec, slotProfile) : null
-    if (alignedCragSpec && alignedCragSpec !== rawCragSpec) {
-      finalBody = { ...finalBody, crag_prompt_spec: alignedCragSpec }
+    let nextCragSpec = rawCragSpec
+      ? slotProfile
+        ? alignPromptSpecEnvWithMachineProfile(rawCragSpec, slotProfile)
+        : rawCragSpec
+      : null
+    if (typeof outgoingCwd === 'string' && nextCragSpec?.sections?.environment?.enabled === true) {
+      nextCragSpec = {
+        ...nextCragSpec,
+        sections: {
+          ...nextCragSpec.sections,
+          environment: {
+            ...nextCragSpec.sections.environment,
+            cwd: outgoingCwd,
+          },
+        },
+      }
     }
-    if (alignedCragSpec?.sections?.environment?.enabled) {
-      const derivedEnv = sanitizeCragEnv(cragEnvFromSpec(alignedCragSpec))
+    if (nextCragSpec && nextCragSpec !== rawCragSpec) {
+      finalBody = { ...finalBody, crag_prompt_spec: nextCragSpec }
+    }
+    if (slotProfile && nextCragSpec?.sections?.environment?.enabled) {
+      const derivedEnv = sanitizeCragEnv(cragEnvFromSpec(nextCragSpec))
       if (derivedEnv && !finalBody.crag_env && isHeadlessBridgeCaps(exec?.workerStatus?.capabilities)) {
         finalBody = { ...finalBody, crag_env: derivedEnv }
       }
     }
   }
   // Top-level `prompt_spec` rides on the worker envelope for cli-node (never inside `envelope.body`).
-  const cleanPromptSpec =
+  let cleanPromptSpec =
     !print && promptSpec
       ? alignPromptSpecEnvWithMachineProfile(sanitizePromptSpec(promptSpec), strictPassthrough ? null : slotProfile)
       : null
+  if (typeof outgoingCwd === 'string' && cleanPromptSpec?.sections?.environment?.enabled === true) {
+    cleanPromptSpec = {
+      ...cleanPromptSpec,
+      sections: {
+        ...cleanPromptSpec.sections,
+        environment: {
+          ...cleanPromptSpec.sections.environment,
+          cwd: outgoingCwd,
+        },
+      },
+    }
+  }
   // Resolve execution defaults even when cacheTtl is null for mixed-TTL accounting.
   const defaultCacheTtl = prepared.strictPassthrough
     ? (cacheTtl ?? null)
@@ -3213,7 +3248,10 @@ export async function countTokensViaWorker(exec, { body, headers = {}, timeoutMs
  * upstream response headers and error envelopes cleanly across OAuth, Setup
  * Token, and API Key slots.
  */
-export async function countTokensViaKernel(exec, { body, headers = {}, timeoutMs = 45000, signal } = {}) {
+export async function countTokensViaKernel(
+  exec,
+  { body, headers = {}, callerCwd = null, timeoutMs = 45000, signal } = {},
+) {
   if (isCrsMock()) {
     return { ok: true, status: 200, body: { input_tokens: 8 }, headers: {}, via: 'rust-kernel-mock' }
   }
@@ -3235,11 +3273,13 @@ export async function countTokensViaKernel(exec, { body, headers = {}, timeoutMs
   const outboundBody = rectifyAnthropicToolReferences(
     rectifyCrag321Request(body, { strictPassthrough: true, countTokens: true }),
   )
+  const validCallerCwd = validateCallerCwd(callerCwd)
+  const requestBody = validCallerCwd ? { body: outboundBody, headers, caller_cwd: validCallerCwd } : outboundBody
   try {
     const response = await workerRequest(kernelExec, {
       method: 'POST',
       requestPath: '/internal/v1/messages/count_tokens',
-      body: outboundBody,
+      body: requestBody,
       headers,
       timeoutMs,
       signal,

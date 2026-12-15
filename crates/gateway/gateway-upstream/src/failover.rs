@@ -2622,12 +2622,23 @@ impl FailoverRunner {
                     .to_owned();
                 let sticky_betas =
                     merge_sticky_rejected_betas(&target_acct, selected.node_key.as_str());
-                let (crag_fixed_official, prompt_spec) = resolve_crag_prompt_spec_for_dispatch(
+                let (crag_fixed_official, mut prompt_spec) = resolve_crag_prompt_spec_for_dispatch(
                     ctx,
                     vm.vm_id.as_str(),
                     &routing.raw,
                     &active_spec,
                 );
+                let accepts_caller_cwd = crate::unified::vm_accepts_caller_cwd(&self.engine, &vm);
+                let detected_caller_cwd = if accepts_caller_cwd {
+                    gateway_ir::extract_caller_cwd_from_json_body(&req.body_json)
+                } else {
+                    None
+                };
+                if prompt_spec.sections.environment.enabled {
+                    prompt_spec.sections.environment.cwd = detected_caller_cwd.clone();
+                } else {
+                    prompt_spec.sections.environment.cwd = None;
+                }
                 let sticky_switched = acquired
                     .prior_node_key
                     .as_ref()
@@ -2688,7 +2699,8 @@ impl FailoverRunner {
                     provider_result_v2: self.config.provider_result_v2,
                     cache_ttl: None,
                     preserve_cache_breakpoints: None,
-                    virtual_cwd: vm.virtual_cwd.clone(),
+                    virtual_cwd: None,
+                    caller_cwd: detected_caller_cwd,
                     first_user_prefix: None,
                     slot_switched: Some(sticky_switched),
                     is_tool_continuation: None,
@@ -4250,6 +4262,7 @@ fn resolve_crag_prompt_sections(
             model_extra: resolved.environment.model_extra,
             timezone_value: resolved.environment.timezone_value,
             locale_value: resolved.environment.locale_value,
+            cwd: None,
         },
     }
 }
