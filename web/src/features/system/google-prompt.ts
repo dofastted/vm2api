@@ -336,8 +336,8 @@ export function buildGoogleRawJsonPayload(
       ? {
           contents_attachment: {
             placement: 'first_user_message',
-            wrapper: '<attached_system_prompt>',
-            text: `<attached_system_prompt>\n${callerSystem}\n</attached_system_prompt>`,
+            wrapper: '<system_prompt>',
+            text: `<system_prompt>\n${callerSystem}\n</system_prompt>`,
           },
         }
       : {}),

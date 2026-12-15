@@ -233,7 +233,7 @@ pub(crate) fn is_agy_cli_identity_text(text: &str) -> bool {
 /// `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, or trailing user prose).
 /// Prevents headerless user-only payloads containing leaked `<identity>...</identity><USER_REQUEST>...`
 /// from being promoted into `DirectivePos::Leading` (which would falsely wrap user text in
-/// `<attached_system_prompt>` or trigger `ClientOrigin::AgyCli` WAF bypass).
+/// `<system_prompt>` or trigger `ClientOrigin::AgyCli` WAF bypass).
 pub(crate) fn is_pure_agy_cli_header_block(text: &str) -> bool {
     if !is_agy_cli_identity_text(text) {
         return false;

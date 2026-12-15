@@ -105,7 +105,7 @@ const SYSTEM_PLACEMENT_OPTIONS: readonly {
     label: '首条用户消息内嵌（contents · 默认）',
     shortLabel: 'contents 内嵌',
     description:
-      '默认策略：经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部，保持官方 systemInstruction 纯净；首轮超 190 KB 或 compact 自动回退 .systemPrompt.append。',
+      '默认策略：经 WAF 净化后以内嵌 <system_prompt> 放入首条用户消息前部，保持官方 systemInstruction 纯净；首轮超 190 KB 或 compact 自动回退 .systemPrompt.append。',
   },
   {
     value: 'system_prompt_append',
@@ -200,7 +200,7 @@ function GooglePromptPreview({
             : 'system · 直通',
       tone: 'bg-caution-1 text-caution-5 border-caution-2/60 dark:bg-caution-1/75',
       text: effectiveContents
-        ? `<attached_system_prompt>\n${filteredCaller}\n</attached_system_prompt>`
+        ? `<system_prompt>\n${filteredCaller}\n</system_prompt>`
         : filteredCaller,
       highlighted: true,
     })
@@ -337,7 +337,7 @@ function GooglePromptPreview({
               严格纯净模式已开启：所有 CLI
               入站系统提示词将被直接移除，不会改写用户消息。
               {placement === 'contents'
-                ? '（已配置的 contents 落位通道当前被严格纯净模式覆盖，不会生成空的 <attached_system_prompt> 块。）'
+                ? '（已配置的 contents 落位通道当前被严格纯净模式覆盖，不会生成空的 <system_prompt> 块。）'
                 : ''}
             </span>
           </div>
@@ -1038,8 +1038,8 @@ export function CragGeminiPanel({
                     ? '当前启用严格纯净模式：所有调用方传入的 system / systemInstruction / developer 消息均被剥离，仅保留官方基础策略或全局系统提示词。'
                     : placement === 'contents'
                       ? active === 'official_full'
-                        ? '保留 Google 官方系统提示词（systemInstruction）纯净；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。'
-                        : '不注入 Google 官方系统提示词；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。'
+                        ? '保留 Google 官方系统提示词（systemInstruction）纯净；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <system_prompt> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。'
+                        : '不注入 Google 官方系统提示词；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <system_prompt> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。'
                       : active === 'official_full'
                         ? '保留 Google 官方系统提示词不作改动；调用方传入的 system / systemInstruction 经安全清洗后追加到末尾。'
                         : '不注入 Google 官方系统提示词；调用方传入的 system / systemInstruction 直接作为系统提示词出站，均为空时发送空串。'}

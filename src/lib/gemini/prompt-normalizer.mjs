@@ -150,11 +150,24 @@ const HOST_RESERVED_OPEN_CLOSE_RE =
   /<(\/?)(identity|USER_REQUEST|user_rules|user_information|ADDITIONAL_METADATA|antigravity|agy_internal|system_prompt_boundary|skills|artifacts|guidelines|work_efficiently|communication_style|slash_commands|messaging|subagents|terminal_sandbox|conversation_transcript|mcp_servers|workflows|cli_overrides)(\b[^>]*)>/gi
 
 const DEFAULT_ATTACHED_SYSTEM_PROMPT_LIMIT_BYTES = 190_000
+const DEFAULT_ATTACHED_SYSTEM_PROMPT_LIMIT_BYTES = 190_000
 let ATTACHED_SYSTEM_PROMPT_OPEN = '<system_prompt>'
 let ATTACHED_SYSTEM_PROMPT_CLOSE = '</system_prompt>'
 let ATTACHED_SYSTEM_TAG_RE = /<(\/?)(system_prompt)(\b[^>]*)>/gi
 
-// Removed configuration of attached_system_prompt tag
+export function configureSystemPromptTag(tag) {
+  const safeTag = tag.replace(/[^a-zA-Z0-9_-]/g, '') || 'system_prompt'
+  ATTACHED_SYSTEM_PROMPT_OPEN = `<${safeTag}>`
+  ATTACHED_SYSTEM_PROMPT_CLOSE = `</${safeTag}>`
+  ATTACHED_SYSTEM_TAG_RE = new RegExp(`<(\/?)(` + safeTag + `)(\\b[^>]*)>`, 'gi')
+}
+
+export function initializeSystemPromptTag(config) {
+  const tag = config?.craggemini_system_prompt_tag || 'system_prompt'
+  configureSystemPromptTag(tag)
+}
+
+const ATTACHED_SYSTEM_ENVELOPE_INLINE_RE = /<(system_prompt)\b[^>]*>([\s\S]*?)<\/\1>/gi
 
 
 const SECURITY_POLICY_ANCHOR_RE =

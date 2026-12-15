@@ -9,6 +9,8 @@
  * ~/.claude.json and complete a plan turn.
  */
 import { spawn, spawnSync } from 'node:child_process'
+import { createGeminiInferenceEvidence } from './lib/gemini/inference-evidence.mjs'
+import { initializeSystemPromptTag } from './lib/gemini/prompt-normalizer.mjs'
 import {
   CONTROLLER_DRAINING,
   CONTROLLER_STANDBY,
@@ -315,6 +317,8 @@ const LIMITATIONS = {
 }
 
 const cfg = loadConfig()
+initializeSystemPromptTag(readRoutingConfigFile(cfg.paths.project)?.compatibility)
+
 if (!getPanelAdmin().password) {
   throw new Error('VM2API_ADMIN_PASSWORD must be set; insecure default panel credentials are disabled')
 }

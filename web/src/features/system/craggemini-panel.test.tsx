@@ -147,8 +147,8 @@ describe('Google system prompt panel', () => {
       },
       contents_attachment: {
         placement: 'first_user_message',
-        wrapper: '<attached_system_prompt>',
-        text: '<attached_system_prompt>\n‹调用方 system›\n</attached_system_prompt>',
+        wrapper: '<system_prompt>',
+        text: '<system_prompt>\n‹调用方 system›\n</system_prompt>',
       },
     })
     expect(JSON.stringify(payload)).not.toMatch(/crag|antigravity|\bagy\b/i)
@@ -480,7 +480,7 @@ describe('Google system prompt panel', () => {
       craggemini_system_placement: 'system_prompt_append',
     })
 
-    // Contents preview keeps globalPrompt in .systemPrompt.append and wraps caller in <attached_system_prompt>
+    // Contents preview keeps globalPrompt in .systemPrompt.append and wraps caller in <system_prompt>
     const contentsHtml = renderToStaticMarkup(
       <CragGeminiPanel
         compat={{
@@ -561,7 +561,7 @@ describe('Google system prompt panel', () => {
       craggemini_system_placement: 'contents',
     })
 
-    // Raw JSON reflects contents placement and omits empty <attached_system_prompt> shell under strict_pure
+    // Raw JSON reflects contents placement and omits empty <system_prompt> shell under strict_pure
     const contentsJson = buildGoogleRawJsonPayload(
       'official_full',
       'Global note.',
@@ -580,8 +580,8 @@ describe('Google system prompt panel', () => {
       },
       contents_attachment: {
         placement: 'first_user_message',
-        wrapper: '<attached_system_prompt>',
-        text: '<attached_system_prompt>\n‹调用方 system›\n</attached_system_prompt>',
+        wrapper: '<system_prompt>',
+        text: '<system_prompt>\n‹调用方 system›\n</system_prompt>',
       },
     })
 

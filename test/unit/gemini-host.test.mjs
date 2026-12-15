@@ -3421,10 +3421,10 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
   assert.match(sentText, /<caller_request>hello<\/caller_request>/)
   assert.equal(Object.hasOwn(directCalls[0].body, 'system_prompt_mode'), false)
   // Full call contract: test-chat carries the system prompt + tools + toolConfig through to CRAGGemini.
-  // In the default 'contents' placement the system prompt is the leading `<attached_system_prompt>` part.
+  // In the default 'contents' placement the system prompt is the leading `<system_prompt>` part.
   assert.match(
     directCalls[0].body.contents[0].parts[0].text,
-    /^<attached_system_prompt>\n[\s\S]+\n<\/attached_system_prompt>$/,
+    /^<system_prompt>\n[\s\S]+\n<\/attached_system_prompt>$/,
     'panel test-chat must carry the system prompt through full pipeline',
   )
   assert.ok(
