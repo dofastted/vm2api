@@ -8,6 +8,26 @@
 //!
 //! Skips (tests/skip_rules.rs): migrating / `needs_attention`, held by the watchdog, queued for PG
 //! deletion (Rust addition, DIFFERENCES S9-1), hard-down status, non-rust engine, unlicensed CRAG.
+//! A kernel restart runs inside the CRAG start admission ([`CragGate::admitted`]: refused while the
+//! slot's own start holds it) and never launches over a kernel start already in flight
+//! ([`KernelPort::starting`], Node's `ensureRustKernel` joins it).
+//!
+//! H12-KVMREBOOT (deliberate difference from Node): a local KVM slot (no
+//! `node_id`) recorded `running` whose container is Running but whose guest kernel restart fails
+//! with [`REBOOT_REASONS`] (`health_timeout`, `guest_apparmor_failed`,
+//! `crag_guest_license_sync_failed`) gets a full VM reboot ([`BootPort::reboot`]: runtime stop, then
+//! the same exit-safe boot as a revive). Node only boots a slot whose container is gone, so a guest
+//! whose kernel died while qemu kept running stayed down until an operator stopped and started it.
+//! The reboot runs after the CRAG admission is released (its boot takes
+//! the start admission itself), only while no hold appeared and the container is still Running (a
+//! container that went down meanwhile gets the plain revive boot instead). It is not counted again:
+//! the failed kernel restart already took one slot of the 60/300/900 s back-off and the hourly
+//! budget, which bound any reboot loop (then the slot is faulted). Config failures
+//! (`config_missing`, `socket_missing`, `slot_sync_failed`, …), licence refusals, cancelled starts,
+//! node slots and docker slots never reboot.
+//!
+//! Logging: every failed `ensure`, boot and reboot is a `tracing::warn!` with its reason / code (the
+//! action log itself is debug only); successes stay at info / debug.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +35,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::Value;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
-use vm2_slot::kind::is_codex_vm;
+use vm2_slot::kind::{is_codex_vm, is_kvm_runtime};
 use vm2_slot::schedule_state::{
     apply_clear_hold, apply_clear_unschedulable, migrate_schedule_record,
 };
@@ -39,6 +59,47 @@ pub const STALE_RUNTIME_LOCK_MS: i64 = 10 * 60_000;
 pub const NODE_SLOT_FAILURES_BEFORE_RESTART: u32 = 3;
 /// `TIMEOUT_FAULT_PREFIX` (pool/failover-runner.mjs:116).
 pub const TIMEOUT_FAULT_PREFIX: &str = "consecutive_timeouts:";
+/// H12-KVMREBOOT: failed-`ensure` reasons after which a local KVM slot whose container still runs
+/// is rebooted (the guest itself is wedged: its kernel never answered, its guest ssh / AppArmor
+/// preparation failed, or the CRAG licence could not be published into it). Allow-list: anything
+/// else (config / socket / sync failures, licence refusals, a cancelled start) is not cured by a
+/// reboot.
+pub const REBOOT_REASONS: [&str; 3] = [
+    "health_timeout",
+    "guest_apparmor_failed",
+    "crag_guest_license_sync_failed",
+];
+
+/// What follows a kernel restart, once the CRAG admission is released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FollowUp {
+    None,
+    /// `container_unavailable` on a slot recorded running: a full boot ([`BootPort::boot`]).
+    Boot,
+    /// H12-KVMREBOOT: the local KVM guest's kernel did not come back ([`BootPort::reboot`]).
+    Reboot,
+}
+
+/// H12-KVMREBOOT: a failed kernel restart of this slot escalates to a VM reboot.
+fn reboot_eligible(vm: &JsObject, r: &crate::world::Ensured) -> bool {
+    !r.ok
+        && r.reason
+            .as_deref()
+            .is_some_and(|x| REBOOT_REASONS.contains(&x))
+        && node_id(vm).is_none()
+        && is_kvm_runtime(&JsValue::Object(vm.clone()))
+        && crate::common::status_of(vm) == "running"
+}
+
+/// An error text for a WARN line: first line only, at most 240 characters (kernel / guest
+/// failure messages; never a credential or a request body).
+fn brief(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    match line.char_indices().nth(240) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_owned(),
+    }
+}
 
 /// `normalizeKernelWatchdogConfig(routing.kernel_watchdog)`.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,10 +315,25 @@ impl KernelWatchdog {
         let id = vm_id(vm);
         let r = self.d.boot.boot(&id).await;
         match &r {
-            Ok(()) => self.d.log.log(format!("revive {id} -> ok")),
+            Ok(()) => {
+                self.d.log.log(format!("revive {id} -> ok"));
+                tracing::info!(vm = %id, "kernel-watchdog boot ok");
+            }
+            // H11-WDSTALE: the slot's queue found it stopped since this tick's snapshot.
+            Err(e) if e.code == "revive_not_running" => {
+                self.d
+                    .log
+                    .log(format!("revive {id} -> skipped ({})", e.message));
+                tracing::info!(vm = %id, "kernel-watchdog boot skipped: {}", e.message);
+            }
             Err(e) => {
                 self.d.log.log(format!("revive {id} -> {}", e.code));
-                tracing::warn!(vm = %id, code = %e.code, "kernel-watchdog boot failed");
+                tracing::warn!(
+                    vm = %id,
+                    code = %e.code,
+                    error = %brief(&e.message),
+                    "kernel-watchdog boot failed"
+                );
             }
         }
         r.is_ok()
@@ -276,9 +352,10 @@ impl KernelWatchdog {
         ) {
             return;
         }
-        let Ok(_guard) = self.d.crag.admit(vm).await else {
-            return;
-        };
+        // Node runs this boot inside `admit` and the boot re-enters it (one async chain). Here the
+        // boot ([`BootPort`]) runs on the slot's queue task and takes the CRAG start admission
+        // itself (`EngineSlotRuntime::start_ready`), so wrapping it here would refuse it with
+        // its own reservation (`crag_slot_start_busy`): the boot's own admission is the gate.
         if self.d.holds.is_held(&vm_id(vm)) {
             return;
         }
@@ -291,8 +368,22 @@ impl KernelWatchdog {
         vm: &JsObject,
         opts: EnsureOpts,
     ) -> Result<crate::world::Ensured, String> {
-        let r = self.d.kernel.ensure(vm, opts).await;
         let id = vm_id(vm);
+        // `ensureRustKernel` without `force` (:529-535) joins a start already in flight for the
+        // slot (create / credential import / kernel install) instead of launching over it. The
+        // supervisor here cancels the earlier start when a new one begins, so the watchdog never
+        // starts one then: it reports `busy` and looks again at the next interval.
+        if !opts.force && self.d.kernel.starting(&id) {
+            self.d
+                .log
+                .log(format!("ensure {id} -> busy (start in flight)"));
+            return Ok(crate::world::Ensured {
+                ok: true,
+                reason: Some("busy".into()),
+                ..Default::default()
+            });
+        }
+        let r = self.d.kernel.ensure(vm, opts).await;
         let force = if opts.force { " force" } else { "" };
         match &r {
             Ok(e) => {
@@ -301,8 +392,27 @@ impl KernelWatchdog {
                     .clone()
                     .unwrap_or_else(|| if e.ok { "ok".into() } else { "failed".into() });
                 self.d.log.log(format!("ensure {id}{force} -> {what}"));
+                if !e.ok {
+                    tracing::warn!(
+                        vm = %id,
+                        reason = %what,
+                        code = %e.code.as_deref().unwrap_or(""),
+                        error = %brief(e.error.as_deref().unwrap_or("")),
+                        force = opts.force,
+                        "kernel-watchdog ensure failed"
+                    );
+                }
             }
-            Err(e) => self.d.log.log(format!("ensure {id}{force} -> threw {e}")),
+            Err(e) => {
+                self.d.log.log(format!("ensure {id}{force} -> threw {e}"));
+                tracing::warn!(
+                    vm = %id,
+                    reason = "threw",
+                    error = %brief(e),
+                    force = opts.force,
+                    "kernel-watchdog ensure failed"
+                );
+            }
         }
         r
     }
@@ -395,13 +505,31 @@ impl KernelWatchdog {
         if !self.restart_budget(cfg, &fresh, &reason, at) {
             return;
         }
-        let Ok(_guard) = self.d.crag.admit(&fresh).await else {
-            return;
-        };
-        if self.d.holds.is_held(&id) {
-            return;
+        // `admit(() => restartKernel(...))`: the restart runs inside the CRAG runtime admission
+        // (refused while the slot's own start holds its reservation, e.g. a credential import
+        // booting the kernel), and only while no operator hold appeared meanwhile.
+        let follow = Mutex::new(FollowUp::None);
+        let run = Box::pin(async {
+            if self.d.holds.is_held(&id) {
+                return;
+            }
+            let next = self.restart_kernel(cfg, &fresh, &reason, drift).await;
+            *follow.lock() = next;
+        });
+        let admitted = self.d.crag.admitted(&fresh, run).await;
+        let next = *follow.lock();
+        match admitted {
+            Err(code) => {
+                self.d.log.log(format!("refused {id} {code}"));
+                tracing::warn!(vm = %id, code = %code, "kernel-watchdog recovery refused");
+            }
+            // Both run outside the admission: their boot takes the start admission itself.
+            Ok(()) => match next {
+                FollowUp::Boot => self.revive_unavailable(&fresh).await,
+                FollowUp::Reboot => self.reboot_dead_kernel(&fresh).await,
+                FollowUp::None => {}
+            },
         }
-        self.restart_kernel(cfg, &fresh, &reason, drift).await;
     }
 
     /// The healthy branch: lift stale locks, clear a fault, converge the slot count.
@@ -495,7 +623,10 @@ impl KernelWatchdog {
             if self.d.kernel.slot_mismatch(vm, h, routing) {
                 let observed = self.observe(vm).await;
                 if !self.d.holds.is_held(&id) && observed == ContainerState::Running {
-                    if let Ok(_g) = self.d.crag.admit(vm).await {
+                    let run = Box::pin(async {
+                        if self.d.holds.is_held(&id) {
+                            return;
+                        }
                         let _ = self
                             .ensure(
                                 vm,
@@ -506,13 +637,25 @@ impl KernelWatchdog {
                                 },
                             )
                             .await;
-                    }
+                    });
+                    let _ = self.d.crag.admitted(vm, run).await;
                 }
             }
         }
     }
 
-    async fn restart_kernel(&self, cfg: &WatchdogConfig, vm: &JsObject, reason: &str, force: bool) {
+    /// `restartKernel(vm, exec, reason, { force })` up to its boot. What follows, run by the caller
+    /// once the CRAG admission is released: [`FollowUp::Boot`] = the container is gone
+    /// (`container_unavailable` on a slot recorded running, [`Self::revive_unavailable`]);
+    /// [`FollowUp::Reboot`] = H12-KVMREBOOT, the local KVM guest's kernel did not come back
+    /// ([`reboot_eligible`], [`Self::reboot_dead_kernel`]). Node has only the first.
+    async fn restart_kernel(
+        &self,
+        cfg: &WatchdogConfig,
+        vm: &JsObject,
+        reason: &str,
+        force: bool,
+    ) -> FollowUp {
         let id = vm_id(vm);
         let node = node_id(vm).is_some();
         let opts = EnsureOpts {
@@ -528,7 +671,7 @@ impl KernelWatchdog {
             Ok(r) => r,
             Err(_) => {
                 self.record_restart(cfg, &id, self.now());
-                return;
+                return FollowUp::None;
             }
         };
         let at = self.now();
@@ -538,21 +681,86 @@ impl KernelWatchdog {
             if let Some(b) = st.restarts.get_mut(&id) {
                 b.next_at = at + cfg.interval_sec as i64 * 1000;
             }
-            return;
+            return FollowUp::None;
         }
+        // Counted once here; a boot / reboot that follows is not counted again.
         self.record_restart(cfg, &id, at);
         tracing::warn!(vm = %id, "kernel-watchdog recovery attempt: {reason}");
         if self.d.holds.is_held(&id) {
-            return;
+            return FollowUp::None;
         }
         if result.reason.as_deref() == Some("container_unavailable")
             && crate::common::status_of(vm) == "running"
         {
-            let latest = self.observe(vm).await;
-            if self.d.holds.is_held(&id) || !latest.down() {
-                return;
-            }
+            return FollowUp::Boot;
+        }
+        if reboot_eligible(vm, &result) {
+            return FollowUp::Reboot;
+        }
+        FollowUp::None
+    }
+
+    /// The tail of `restartKernel`: the container itself is gone, so a full boot (not a kernel
+    /// restart) — only when it is really down and no hold appeared. Outside the CRAG admission:
+    /// the boot takes the start admission itself (see [`Self::revive_down`]).
+    async fn revive_unavailable(&self, vm: &JsObject) {
+        let id = vm_id(vm);
+        if self.d.holds.is_held(&id) {
+            return;
+        }
+        let latest = self.observe(vm).await;
+        if self.d.holds.is_held(&id) || !latest.down() {
+            return;
+        }
+        self.revive(vm).await;
+    }
+
+    /// H12-KVMREBOOT: the guest kernel of a local KVM slot whose container runs did not come back
+    /// from a kernel restart, so the VM itself is rebooted ([`BootPort::reboot`]: on the slot's
+    /// queue, only while it is still recorded `running`; the bound exit is kept or the boot refused,
+    /// never rebound). Outside the CRAG admission, like [`Self::revive_unavailable`]. Holds are
+    /// checked again and the container observed again: down by now → the plain revive boot; not
+    /// Running (paused / unknown) → nothing.
+    async fn reboot_dead_kernel(&self, vm: &JsObject) {
+        let id = vm_id(vm);
+        if self.d.holds.is_held(&id) {
+            return;
+        }
+        let latest = self.observe(vm).await;
+        if self.d.holds.is_held(&id) {
+            return;
+        }
+        if latest.down() {
             self.revive(vm).await;
+            return;
+        }
+        if latest != ContainerState::Running {
+            return;
+        }
+        tracing::warn!(
+            vm = %id,
+            "kernel-watchdog: guest kernel did not come back after a kernel restart; rebooting the VM"
+        );
+        let r = self.d.boot.reboot(&id).await;
+        match &r {
+            Ok(()) => {
+                self.d.log.log(format!("reboot {id} -> ok"));
+                tracing::info!(vm = %id, "kernel-watchdog reboot ok");
+            }
+            // The slot's queue found it no longer recorded running (an operator stop).
+            Err(e) if e.code == "revive_not_running" => {
+                self.d.log.log(format!("reboot {id} -> {}", e.code));
+                tracing::info!(vm = %id, "kernel-watchdog reboot skipped: {}", e.message);
+            }
+            Err(e) => {
+                self.d.log.log(format!("reboot {id} -> {}", e.code));
+                tracing::warn!(
+                    vm = %id,
+                    code = %e.code,
+                    error = %brief(&e.message),
+                    "kernel-watchdog reboot failed"
+                );
+            }
         }
     }
 

@@ -179,6 +179,30 @@ pub struct LocalSlots {
     pub clock: Arc<dyn vm2_slot::util::Clock>,
 }
 
+/// Guest logs `kin-kvm-entry` writes into the slot's `kvm/` directory: the qemu serial console
+/// (truncated by every container start) and the entry script's own log.
+pub const KVM_GUEST_LOGS: [&str; 2] = ["console.log", "entry.log"];
+
+/// H12-GUESTLOG: keep the previous run's guest logs across a boot of a local KVM slot.
+/// `kin-kvm-entry` truncates `console.log` on every container start, so the console of a guest
+/// whose kernel died was lost by the reboot that recovered it. Right before the container is
+/// started, `kvm/console.log` → `console.log.prev` and `kvm/entry.log` → `entry.log.prev` (an
+/// older `.prev` is replaced). Best effort: a missing log is skipped, any other failure is a
+/// WARN line, and nothing here can fail the boot.
+pub fn keep_previous_guest_logs(kvm_dir: &Path, vm_id: &str) {
+    for name in KVM_GUEST_LOGS {
+        let from = kvm_dir.join(name);
+        let to = kvm_dir.join(format!("{name}.prev"));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(vm = %vm_id, file = name, "could not keep the previous guest log: {e}");
+            }
+        }
+    }
+}
+
 fn merge(a: Value, b: Value) -> Value {
     let mut a = a;
     if let (Value::Object(x), Value::Object(y)) = (&mut a, b) {
@@ -471,6 +495,16 @@ impl LocalSlots {
             "worker_token_file": p.token,
             "kernel_socket": p.kernel_socket,
         }))
+    }
+
+    /// The one place a local slot's container is started (an existing stopped runner, or the one
+    /// just created). A local KVM runner first keeps its previous guest logs
+    /// ([`keep_previous_guest_logs`]); node slots never start here and Docker slots have none.
+    async fn start_container(&self, target: &str, id: &str, local_kvm: bool) -> Result<(), String> {
+        if local_kvm {
+            keep_previous_guest_logs(&self.project_root.join("vms").join(id).join("kvm"), id);
+        }
+        self.engine.start(target).await.map_err(|e| e.to_string())
     }
 
     /// `applyKvmBindChown(name, vm)` (vm-runtime.mjs:822): the runner is root, the guest's user
@@ -794,8 +828,8 @@ impl LocalSlots {
         }
         // :2145 start the stopped container.
         if existing.is_some() {
-            if let Err(e) = self.engine.start(&name).await {
-                return refuse(e.to_string());
+            if let Err(e) = self.start_container(&name, &id, kvm && !node).await {
+                return refuse(e);
             }
             let info = self
                 .inspect(&name)
@@ -937,8 +971,8 @@ impl LocalSlots {
             Ok(id) => id,
             Err(e) => return refuse(e.to_string()),
         };
-        if let Err(e) = self.engine.start(&cid).await {
-            return refuse(e.to_string());
+        if let Err(e) = self.start_container(&cid, &id, kvm && !node).await {
+            return refuse(e);
         }
         let info = self
             .inspect(&name)

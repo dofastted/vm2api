@@ -203,6 +203,24 @@ struct Start {
     cancelled: Arc<AtomicBool>,
 }
 
+/// Removes this start's own `starts` entry when the start ends — finished, failed or dropped.
+struct StartMark<'a> {
+    starts: &'a Mutex<HashMap<String, Start>>,
+    id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for StartMark<'_> {
+    fn drop(&mut self) {
+        let mut m = self.starts.lock();
+        if m.get(&self.id)
+            .is_some_and(|s| Arc::ptr_eq(&s.cancelled, &self.cancelled))
+        {
+            m.remove(&self.id);
+        }
+    }
+}
+
 /// The process's kernel starts (`starts` map): one control per slot.
 pub struct KernelSupervisor {
     pub project_root: PathBuf,
@@ -269,6 +287,11 @@ impl KernelSupervisor {
             self.hooks.now_ms() as f64,
         )
         .await
+    }
+
+    /// `starts.has(vmId)`: a kernel start of this process is in flight for the slot.
+    pub fn starting(&self, id: &str) -> bool {
+        self.starts.lock().contains_key(id)
     }
 
     /// `cancelRustKernelStart(vmId)`.
@@ -490,14 +513,15 @@ impl KernelSupervisor {
                 },
             );
         }
-        let out = self.launch(vm, o, &cancelled).await;
-        let mut m = self.starts.lock();
-        if m.get(&id)
-            .is_some_and(|s| Arc::ptr_eq(&s.cancelled, &cancelled))
-        {
-            m.remove(&id);
-        }
-        out
+        // `finally { if (starts.get(vmId) === start) starts.delete(vmId) }` (:558-562): also when
+        // this future is dropped mid-launch (a request whose client went away), or the slot would
+        // read as "start in flight" for good (the watchdog keeps handing it off).
+        let _mark = StartMark {
+            starts: &self.starts,
+            id,
+            cancelled: cancelled.clone(),
+        };
+        self.launch(vm, o, &cancelled).await
     }
 
     /// `reconcileCliHopRuntime(exec)` on its own (an already-up or busy kernel): reap zombies, the

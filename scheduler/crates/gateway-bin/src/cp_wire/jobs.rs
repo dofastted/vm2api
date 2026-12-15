@@ -247,6 +247,76 @@ impl KernelPort for UdsKernel {
             self.host.supervisor.restart(&v, 30_000, false).await
         })
     }
+
+    /// The supervisor's start control (`starts`): a create / credential import / install boot of
+    /// this slot is launching its kernel right now (the watchdog must not launch over it).
+    fn starting(&self, vm_id: &str) -> bool {
+        self.host.supervisor.starting(vm_id)
+    }
+}
+
+/// The watchdog's CRAG gates (kernel-watchdog.mjs:286-292): `checkCragLicense(root, vm, routing)`
+/// first (an unlicensed CRAG slot is repaired by activation, never by a container restart), then
+/// the restart inside `withCragRuntimeAdmission(vm, root, { routing, action: 'recovery' })` — the
+/// subscription's start admission (`HostSubscription::with_runtime_admission`, install and bind
+/// off): a host-bound slot whose own start holds its reservation (a credential import booting the
+/// kernel, a panel start, an install) is refused with `crag_slot_start_busy`, and the seat stays
+/// reserved while the restart runs.
+pub struct WatchdogCragGate {
+    pub host: Arc<HostPlane>,
+}
+
+impl WatchdogCragGate {
+    fn crag(&self, vm: &JsObject, routing: &JsValue) -> bool {
+        vm2_slot::engine::resolve_kernel_dataplane(&JsValue::Object(vm.clone()), routing)
+            == Some("crag")
+    }
+}
+
+impl vm2_slotjobs::world::CragGate for WatchdogCragGate {
+    fn license_ok(&self, vm: &JsObject, routing: &JsValue) -> bool {
+        if !self.crag(vm, routing) {
+            return true;
+        }
+        let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+        self.host.license.check_license(&v, "crag", true).get("ok") == Some(&Value::Bool(true))
+    }
+
+    fn admitted<'a>(
+        &'a self,
+        vm: &'a JsObject,
+        run: BoxFut<'a, ()>,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let routing = vm2_slot::json_bridge::from_serde(&(self.host.routing)());
+            let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+            if id.is_empty() || !self.crag(vm, &routing) {
+                run.await;
+                return Ok(());
+            }
+            let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+            let ran = std::sync::atomic::AtomicBool::new(false);
+            let flag = &ran;
+            let out = self
+                .host
+                .subscription
+                .with_runtime_admission(&v, false, false, move || async move {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    run.await;
+                    serde_json::json!({ "ok": true })
+                })
+                .await;
+            if ran.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(out
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("crag_runtime_refused")
+                    .to_owned())
+            }
+        })
+    }
 }
 
 /// Container state over the local Docker Engine or the remote node's Engine via `ClusterManager`.
@@ -437,6 +507,13 @@ impl BootPort for LifecycleBoot {
                 .await
                 .map(|_| ())
         })
+    }
+
+    /// H12-KVMREBOOT: the watchdog's VM reboot of a local KVM slot whose guest kernel did not come
+    /// back, as one command on the slot's queue (`SlotCmd::Reboot`: still recorded running →
+    /// runtime stop → `power_on(StartBy::Auto)`, the bound exit kept or the boot refused).
+    fn reboot<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), StepError>> {
+        Box::pin(async move { self.0.execute(vm_id, SlotCmd::Reboot).await.map(|_| ()) })
     }
 }
 
@@ -842,7 +919,9 @@ pub fn register(
             kernel: Arc::clone(&kernel),
             containers: Arc::clone(&containers),
             boot: Arc::clone(&boot),
-            crag: Arc::new(vm2_slotjobs::world::Noop),
+            crag: Arc::new(WatchdogCragGate {
+                host: Arc::clone(&i.host),
+            }),
             nodes: Arc::clone(&nodes),
             scheduler: Arc::clone(&sched_hooks),
             holds: Arc::clone(&slots.holds),
