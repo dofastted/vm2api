@@ -54,8 +54,8 @@ test('validateRegistry catches unclassified src/script files, missing crates/fea
   writeFile(root, 'scripts/known.sh')
   fs.mkdirSync(path.join(root, 'web/src/features/home'), { recursive: true })
   fs.mkdirSync(path.join(root, 'web/src/features/unclaimed'), { recursive: true })
-  fs.mkdirSync(path.join(root, 'scheduler/crates/crate-a'), { recursive: true })
-  fs.mkdirSync(path.join(root, 'scheduler/crates/crate-unclaimed'), { recursive: true })
+  writeFile(root, 'crates/gateway/crate-a/Cargo.toml', '[package]\nname = "crate-a"\n')
+  writeFile(root, 'crates/gateway/crate-unclaimed/Cargo.toml', '[package]\nname = "crate-unclaimed"\n')
   fs.mkdirSync(path.join(root, 'worker'), { recursive: true })
 
   writeJson(root, 'contracts/routes.json', {
@@ -107,7 +107,7 @@ test('validateRegistry catches unclassified src/script files, missing crates/fea
   assert.match(errors, /route group "grp_missing"/)
   assert.match(errors, /table "tbl_missing"/)
   assert.match(errors, /web feature "web\/src\/features\/unclaimed"/)
-  assert.match(errors, /Rust crate "scheduler\/crates\/crate-unclaimed"/)
+  assert.match(errors, /Rust crate "crates\/gateway\/crate-unclaimed"/)
   assert.match(errors, /unclassified src file: src\/lib\/orphan\/b\.mjs/)
   assert.match(errors, /unclassified scripts file: scripts\/unclassified\.mjs/)
 })
@@ -159,8 +159,8 @@ test('the registry never claims a Rust crate that is not on disk: each rule has 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
 
   writeFile(root, 'src/lib/alpha/a.mjs')
-  fs.mkdirSync(path.join(root, 'scheduler/crates/real-a'), { recursive: true })
-  fs.mkdirSync(path.join(root, 'scheduler/crates/real-b'), { recursive: true })
+  writeFile(root, 'crates/gateway/real-a/Cargo.toml', '[package]\nname = "real-a"\n')
+  writeFile(root, 'crates/control-plane/real-b/Cargo.toml', '[package]\nname = "real-b"\n')
   writeJson(root, 'contracts/routes.json', { routes: [{ method: 'GET', path: '/a', group: 'grp_a' }] })
   writeJson(root, 'contracts/data-ownership.json', { tables: { tbl_a: { writers: ['node'] } } })
   const surface = (id, extra = {}) => ({

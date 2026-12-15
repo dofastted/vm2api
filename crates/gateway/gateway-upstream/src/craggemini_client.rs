@@ -407,6 +407,12 @@ impl CragGeminiClient {
         caps
     }
 
+    /// Test hook: forget every TTL-cached worker capability probe result.
+    #[cfg(test)]
+    pub(crate) fn clear_worker_caps_cache(&self) {
+        self.worker_caps_cache.lock().clear();
+    }
+
     pub fn invalidate_target_cache(&self, env_id: Option<&str>) {
         let mut cache = self.direct_target_cache.lock();
         match env_id {

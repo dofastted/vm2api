@@ -68,7 +68,11 @@ jobs:
               - 'biome.json'
               - '.github/workflows/test.yml'
             rust_scheduler:
-              - 'scheduler/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'mise.toml'
+              - 'crates/**'
               - 'config/**'
               - 'migrations/**'
               - 'contracts/**'
@@ -178,7 +182,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
         with:
-          workspaces: scheduler
+          workspaces: .
       - name: pinned payload
         if: needs.changes.outputs.packaging == 'true'
         run: |
@@ -229,7 +233,7 @@ jobs:
           # Only build Rust helper binaries when full sweep or changed Node tests actually spawn them.
           # Debug profile avoids release LTO/codegen-units=1 overhead in PR CI.
           if [ "$FULL" = true ] || jq -e 'any(.[]; . == "test/unit/scheduler-client.test.mjs" or . == "test/unit/rust-kernel-health.test.mjs")' <<< "$CHANGED_TESTS" >/dev/null; then
-            (cd scheduler && RUSTUP_TOOLCHAIN=1.98.0 cargo build --locked --bin kin-scheduler --bin kin-gateway && mkdir -p ../bin && cp target/debug/kin-scheduler ../bin/kin-scheduler && cp target/debug/kin-gateway ../bin/kin-gateway)
+            RUSTUP_TOOLCHAIN=1.98.0 cargo build --locked --bin kin-scheduler --bin kin-gateway && mkdir -p bin && cp target/debug/kin-scheduler bin/kin-scheduler && cp target/debug/kin-gateway bin/kin-gateway
           fi
           if [ "$FULL" = true ]; then
             # Four workers for the four vCPUs a standard runner has.
@@ -269,9 +273,8 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
         with:
-          workspaces: scheduler
+          workspaces: .
       - name: Rust workspace checks & build
-        working-directory: scheduler
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
           FULL: ${{ inputs.full }}
@@ -291,7 +294,7 @@ jobs:
       - run: npm ci
       - name: contract & route-ownership gates
         env:
-          GATEWAY_BIN: ${{ github.workspace }}/scheduler/target/debug/kin-gateway
+          GATEWAY_BIN: ${{ github.workspace }}/target/debug/kin-gateway
         run: |
           node scripts/ci/check-contracts.mjs
           node scripts/ci/check-data-ownership.mjs

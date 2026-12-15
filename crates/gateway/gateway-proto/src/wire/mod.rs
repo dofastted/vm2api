@@ -137,6 +137,10 @@ pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
                 | "api_key_id"
                 | "owner_scope"
                 | "crag_prompt"
+                | "crag_persona_preset"
+                | "crag_prompt_spec"
+                | "crag_prompt_version"
+                | "crag_env"
                 | "system_prompt_mode"
                 | "restart_resume"
                 | "system"
@@ -207,6 +211,13 @@ mod tests {
         ("api_key_id", r#""key_spoofed""#),
         ("owner_scope", r#""tenant:spoofed""#),
         ("crag_prompt", r#"{"mode":"zero","text":"SPOOF"}"#),
+        ("crag_persona_preset", r#""zero""#),
+        ("crag_prompt_spec", r#"{"version":1,"mode":"zero"}"#),
+        ("crag_prompt_version", r#""SPOOF_VERSION""#),
+        (
+            "crag_env",
+            r#"{"timezone":"Etc/UTC","inject_if_missing":true}"#,
+        ),
         ("system_prompt_mode", r#""zero""#),
         ("restart_resume", "true"),
         ("model_map", r#"{"*":"claude-opus-4-6"}"#),

@@ -30,9 +30,7 @@ hypervisor/*.env
 !/share/wrap-cli/SAMPLE.json
 .workflow/
 __pycache__/
-crates/
-!/scheduler/crates/
-/scheduler/target
+/target
 patches/*
 !/patches/kernel-6.12/
 .local/

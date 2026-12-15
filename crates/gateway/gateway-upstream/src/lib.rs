@@ -3134,6 +3134,11 @@ mod tests {
                 node_key: CompactString::const_new("claude_vm:vm1"),
                 account_id: Some(CompactString::const_new("acc-crag")),
                 dataplane: CompactString::const_new("crag"),
+                // CRAG 6.0.x kernel: `body.crag_*` rolling-compat fields are gated on these.
+                kernel_capabilities: vec![
+                    CompactString::const_new(gateway_store::CAP_HEADLESS_CLAUDE_BRIDGE_V1),
+                    CompactString::const_new(gateway_store::CAP_PROMPT_SPEC_V1),
+                ],
                 kernel_socket: Some(sock_guard.0.clone()),
                 worker_token_file: Some(token_path),
                 ..Default::default()
@@ -7250,6 +7255,7 @@ mod tests {
                     "url": "socks5://alice:s3cr3t@10.1.2.3:1080/x?y=1"
                 }
             }),
+            &json!({}),
         )
         .expect("vm record parses");
         assert_eq!(parsed.proxy_id.as_deref(), Some("px-managed"));
@@ -7892,7 +7898,8 @@ mod tests {
                 "kernel_socket": expected_sock.to_string_lossy()
             }
         });
-        let vm = gateway_store::parse_vm_runtime_record(&tmp, &raw).expect("parsed vm");
+        let vm = gateway_store::parse_vm_runtime_record(&tmp, &raw, &serde_json::json!({}))
+            .expect("parsed vm");
         assert_eq!(vm.worker_token_file, None);
 
         let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore::default());
@@ -10868,6 +10875,303 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health_hits.load(Ordering::SeqCst), before);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes() {
+        use serde_json::{Value, json};
+
+        // Mock CRAGGemini HTTP dataplane worker whose `/internal/health` changes over time:
+        // mode 0 = probe fails (503), 1 = 0.6.40 (custom agent), 2 = admission only.
+        let health_mode = Arc::new(AtomicUsize::new(0));
+        let health_hits = Arc::new(AtomicUsize::new(0));
+        let envelopes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hh, env_srv, mode_srv) = (
+            Arc::clone(&health_hits),
+            Arc::clone(&envelopes),
+            Arc::clone(&health_mode),
+        );
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (hh, env_c, mode_c) =
+                    (Arc::clone(&hh), Arc::clone(&env_srv), Arc::clone(&mode_srv));
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let (hh, env_c) = (Arc::clone(&hh), Arc::clone(&env_c));
+                                let mode = mode_c.load(Ordering::SeqCst);
+                                async move {
+                                    let path = req.uri().path().to_owned();
+                                    let authed = req
+                                        .headers()
+                                        .get("x-kin-internal-token")
+                                        .and_then(|v| v.to_str().ok())
+                                        == Some("tok-auto-caps");
+                                    let raw = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|b| b.to_bytes())
+                                        .unwrap_or_default();
+                                    let (status, ctype, body) = if path == "/internal/health" {
+                                        hh.fetch_add(1, Ordering::SeqCst);
+                                        if authed && mode != 0 {
+                                            let caps = if mode == 1 {
+                                                json!(["streaming", "acp_custom_agent_v1"])
+                                            } else {
+                                                json!(["streaming"])
+                                            };
+                                            (
+                                                StatusCode::OK,
+                                                "application/json",
+                                                Bytes::from(
+                                                    json!({
+                                                        "capabilities": caps,
+                                                        "protocol_capabilities": { "acp_admission_v1": true }
+                                                    })
+                                                    .to_string(),
+                                                ),
+                                            )
+                                        } else if authed {
+                                            (StatusCode::SERVICE_UNAVAILABLE, "application/json", Bytes::from_static(b"{}"))
+                                        } else {
+                                            (StatusCode::UNAUTHORIZED, "application/json", Bytes::from_static(b"{}"))
+                                        }
+                                    } else {
+                                        env_c.lock().unwrap().push(
+                                            serde_json::from_slice(&raw).unwrap_or(Value::Null),
+                                        );
+                                        (
+                                            StatusCode::OK,
+                                            "text/event-stream",
+                                            Bytes::from_static(
+                                                b"data: {\"responseId\":\"resp_auto\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"AUTO_OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}}\n\n",
+                                            ),
+                                        )
+                                    };
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .header("content-type", ctype)
+                                            .body(StreamBody::new(futures_util::stream::once(
+                                                async move { Ok::<_, Infallible>(Frame::data(body)) },
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let make_runner = |routing_raw: Value| {
+            let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-auto-caps"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: ConfigSnapshot {
+                    config_version: 1,
+                    nodes: vec![BackendNodeConfig {
+                        node_key: CompactString::const_new("gemini_env:genv-auto"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("genv-auto"),
+                        provider: Provider::Google,
+                        protocol: None,
+                        owner_id: None,
+                        plan_tier: None,
+                        weight_tier_mode: WeightTierMode::Manual,
+                        weight_tier: 10,
+                        auto_weight_tier: None,
+                        sub_weight: 10,
+                        supported_models: vec![],
+                        capacity: NodeCapacityConfig {
+                            max_concurrency: 4,
+                            ..Default::default()
+                        },
+                        enabled: true,
+                        temp_unschedulable_until_ms: None,
+                        temp_unschedulable_reason: None,
+                        quota_override: None,
+                        model_allowlist: vec![],
+                        active_hours_window: None,
+                        account_session_key: None,
+                    }],
+                    pools: vec![PoolConfig {
+                        id: CompactString::const_new("__virtual_gemini__"),
+                        members: vec![PoolMemberConfig {
+                            node_key: CompactString::const_new("gemini_env:genv-auto"),
+                            node_type: NodeType::GeminiEnv,
+                            node_id: CompactString::const_new("genv-auto"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: Some(10),
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 1,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                active_sticky_bindings: vec![],
+                active_penalties: vec![],
+                initial_telemetry: vec![],
+                sticky_reset_watermarks: vec![],
+                ..Default::default()
+            });
+            let mut fleet = MockFleetStore {
+                routing_raw,
+                ..MockFleetStore::default()
+            };
+            let token_path = PathBuf::from("/virtual/genv-auto/token");
+            fleet
+                .tokens
+                .insert(token_path.clone(), Arc::from("tok-auto-caps"));
+            fleet.vms.insert(
+                "genv-auto".to_owned(),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: CompactString::const_new("genv-auto"),
+                    node_key: CompactString::const_new("gemini_env:genv-auto"),
+                    dataplane: CompactString::const_new("http_mock"),
+                    account_id: Some(CompactString::const_new("genv-auto")),
+                    proxy_url: Some(format!("http://{addr}")),
+                    worker_token_file: Some(token_path),
+                    schedulable: true,
+                    ..VmRuntimeRecord::default()
+                }),
+            );
+            let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+            FailoverRunner::new(
+                Arc::clone(&engine),
+                Arc::new(MockAuthStore::default()),
+                Arc::clone(&fleet_arc),
+                Arc::new(MockLogSink::default()),
+                Arc::new(NoopPreDispatchGate),
+                Arc::new(CragUdsClient::new(
+                    PathBuf::from("/virtual"),
+                    Arc::clone(&fleet_arc),
+                    Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+                )),
+                Arc::new(ApiDirectClient::default()),
+            )
+        };
+        let key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_freeze_caps"),
+            tier_policy: Some(json!({ "group_type": "gemini" })),
+            rate_multiplier: 1.0,
+            ..ApiKeyAuthRecord::default()
+        };
+        let make_ctx = |req_id: &str, session: &str| {
+            // Multi-turn history so the turn is never classified as an ephemeral one-shot probe
+            // (probes are never frozen).
+            let body = json!({
+                "model": "gemini-4-neon",
+                "max_tokens": 64,
+                "system": "SYS_AUTO: be terse.",
+                "messages": [
+                    { "role": "user", "content": "Remember the word AUTO." },
+                    { "role": "assistant", "content": "Noted." },
+                    { "role": "user", "content": "Reply with exactly: AUTO_OK" }
+                ]
+            });
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-claude-code-session-id",
+                HeaderValue::from_str(session).unwrap(),
+            );
+            UnifiedRequestContext {
+                request_id: CompactString::new(req_id),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers,
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }
+        };
+        // (`system_prompt_mode`, `custom_agent_profile`) of the last dispatched envelope.
+        let last_env = || {
+            let envs = envelopes.lock().unwrap();
+            let env = envs.last().expect("captured envelope").clone();
+            let field = |k: &str| env.get(k).and_then(Value::as_str).map(str::to_owned);
+            (field("system_prompt_mode"), field("custom_agent_profile"))
+        };
+        let legacy_zero = (Some("zero".to_owned()), None);
+        let custom_agent = (Some("zero".to_owned()), Some("coding-agent".to_owned()));
+        let admission_only = (None, None);
+        let runner = make_runner(json!({
+            "compatibility": { "craggemini_persona_preset": "zero" },
+            "gemini": { "waf_sanitizer": { "enabled": true } }
+        }));
+        let send = |req_id: &'static str, session: &'static str| {
+            let ctx = make_ctx(req_id, session);
+            let runner = &runner;
+            async move {
+                let out = runner.execute_unified(ctx).await.unwrap();
+                let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                    panic!("expected immediate non-stream response");
+                };
+                assert_eq!(resp.status, StatusCode::OK);
+            }
+        };
+
+        // 1. Session A turn 1 while the worker probe fails -> legacy zero, no custom agent.
+        send("req_a1", "sess-freeze-a").await;
+        assert_eq!(last_env(), legacy_zero);
+        assert_eq!(health_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Worker recovers and advertises acp_custom_agent_v1 (fresh probe, cache dropped).
+        health_mode.store(1, Ordering::SeqCst);
+        runner.gemini_client().clear_worker_caps_cache();
+        // Session A keeps its turn-1 decision: no mid-session switch onto the custom agent,
+        // and the frozen session never re-probes the worker.
+        send("req_a2", "sess-freeze-a").await;
+        assert_eq!(last_env(), legacy_zero);
+        assert_eq!(health_hits.load(Ordering::SeqCst), 1);
+        // A brand-new session B adopts the latest probe result.
+        send("req_b1", "sess-freeze-b").await;
+        assert_eq!(last_env(), custom_agent);
+        assert_eq!(health_hits.load(Ordering::SeqCst), 2);
+
+        // 3. Worker drops the capability (admission only): session B stays on the custom agent,
+        //    session A stays legacy, session C (new) follows the worker (ACP, no profile).
+        health_mode.store(2, Ordering::SeqCst);
+        runner.gemini_client().clear_worker_caps_cache();
+        send("req_b2", "sess-freeze-b").await;
+        assert_eq!(last_env(), custom_agent);
+        send("req_c1", "sess-freeze-c").await;
+        assert_eq!(last_env(), admission_only);
+        send("req_a3", "sess-freeze-a").await;
+        assert_eq!(last_env(), legacy_zero);
+
+        // 4. Explicit `routing.json` opt-out keeps precedence over negotiated worker caps.
+        health_mode.store(1, Ordering::SeqCst);
+        envelopes.lock().unwrap().clear();
+        let runner_off = make_runner(json!({
+            "compatibility": { "craggemini_persona_preset": "zero" },
+            "gemini": {
+                "waf_sanitizer": { "enabled": true },
+                "target_protocol_capabilities": { "acp_custom_agent_v1": false }
+            }
+        }));
+        let out = runner_off
+            .execute_unified(make_ctx("req_off", "sess-freeze-b"))
+            .await
+            .unwrap();
+        assert!(matches!(out, UnifiedExecutionOutcome::Immediate(_)));
+        assert_eq!(last_env().1, None);
 
         srv.abort();
     }

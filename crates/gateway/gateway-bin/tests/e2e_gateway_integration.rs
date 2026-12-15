@@ -12054,6 +12054,7 @@ async fn agent_session_never_blindly_replays_post_send_or_post_2xx_errors_and_sw
             bypass_model_group_quota: false,
             session_id_seed: None,
             slot_epoch: 0,
+            kernel_capabilities: Vec::new(),
         }
     }
 
@@ -12916,6 +12917,7 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
             bypass_model_group_quota: false,
             session_id_seed: None,
             slot_epoch: 0,
+            kernel_capabilities: Vec::new(),
         }
     }
 

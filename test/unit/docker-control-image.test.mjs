@@ -103,14 +103,14 @@ test('control-plane Dockerfiles cover every cross-directory Rust include_str!/in
 test('findUncoveredRustIncludes flags missing Dockerfile COPY and ignores #[cfg(test)] includes', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-docker-includes-'))
   try {
-    fs.mkdirSync(path.join(tmp, 'scheduler/crates/demo/src'), { recursive: true })
+    fs.mkdirSync(path.join(tmp, 'crates/gateway/demo/src'), { recursive: true })
     fs.mkdirSync(path.join(tmp, 'src/lib/admin'), { recursive: true })
     fs.mkdirSync(path.join(tmp, 'test/fixtures'), { recursive: true })
     fs.writeFileSync(path.join(tmp, 'src/lib/admin/a.json'), '{}')
     fs.writeFileSync(path.join(tmp, 'src/lib/admin/b.json'), '{}')
     fs.writeFileSync(path.join(tmp, 'test/fixtures/only-test.json'), '{}')
     fs.writeFileSync(
-      path.join(tmp, 'scheduler/crates/demo/src/lib.rs'),
+      path.join(tmp, 'crates/gateway/demo/src/lib.rs'),
       [
         'const A: &str = include_str!("../../../../src/lib/admin/a.json");',
         'const B: &[u8] = include_bytes!("../../../../src/lib/admin/b.json");',
@@ -124,16 +124,16 @@ test('findUncoveredRustIncludes flags missing Dockerfile COPY and ignores #[cfg(
       path.join(tmp, 'Dockerfile'),
       [
         'FROM rust:1.98-bookworm AS scheduler',
-        'WORKDIR /src/scheduler',
-        'COPY scheduler/ ./',
-        'COPY src/lib/admin/a.json /src/src/lib/admin/a.json',
+        'WORKDIR /src',
+        'COPY crates/ ./crates/',
+        'COPY src/lib/admin/a.json ./src/lib/admin/a.json',
       ].join('\n'),
     )
     const missing = findUncoveredRustIncludes(tmp, ['Dockerfile'])
     assert.deepEqual(missing, [
       {
         dockerfile: 'Dockerfile',
-        rsFile: 'scheduler/crates/demo/src/lib.rs',
+        rsFile: 'crates/gateway/demo/src/lib.rs',
         repoRel: 'src/lib/admin/b.json',
       },
     ])

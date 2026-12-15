@@ -1,44 +1,44 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/credential-health",
-    "crates/scheduler-proto",
-    "crates/scheduler-core",
-    "crates/scheduler-daemon",
-    "crates/gateway-store",
-    "crates/gateway-risk",
-    "crates/gateway-ir",
-    "crates/gateway-proto",
-    "crates/gateway-sanitize",
-    "crates/gateway-platform",
-    "crates/gateway-upstream",
-    "crates/gateway-bin",
-    "crates/proxy-core",
-    "crates/proxy-daemon",
-    "crates/vm2-jscompat",
-    "crates/vm2-core",
-    "crates/vm2-sched-helpers",
-    "crates/vm2-schedcfg",
-    "crates/vm2-admission",
-    "crates/vm2-review",
-    "crates/vm2-risk",
-    "crates/vm2-gate",
-    "crates/vm2-jobs",
-    "crates/vm2-store",
-    "crates/vm2-oauth",
-    "crates/vm2-crag",
-    "crates/vm2-slot",
-    "crates/vm2-slotjobs",
-    "crates/vm2-cluster",
-    "crates/vm2-catalog",
-    "crates/vm2-panel",
-    "crates/vm2-gemini-admin",
-    "crates/vm2-kernelops",
-    "crates/vm2-hostports",
-    "crates/vm2-jobports",
-    "crates/vm2-monitors",
-    "crates/vm2-notify",
-    "crates/vm2-proxyprobe",
+    "crates/scheduler/credential-health",
+    "crates/scheduler/scheduler-proto",
+    "crates/scheduler/scheduler-core",
+    "crates/scheduler/scheduler-daemon",
+    "crates/gateway/gateway-store",
+    "crates/gateway/gateway-risk",
+    "crates/gateway/gateway-ir",
+    "crates/gateway/gateway-proto",
+    "crates/gateway/gateway-sanitize",
+    "crates/gateway/gateway-platform",
+    "crates/gateway/gateway-upstream",
+    "crates/gateway/gateway-bin",
+    "crates/proxy/proxy-core",
+    "crates/proxy/proxy-daemon",
+    "crates/control-plane/vm2-jscompat",
+    "crates/control-plane/vm2-core",
+    "crates/control-plane/vm2-sched-helpers",
+    "crates/control-plane/vm2-schedcfg",
+    "crates/control-plane/vm2-admission",
+    "crates/control-plane/vm2-review",
+    "crates/control-plane/vm2-risk",
+    "crates/control-plane/vm2-gate",
+    "crates/control-plane/vm2-jobs",
+    "crates/control-plane/vm2-store",
+    "crates/control-plane/vm2-oauth",
+    "crates/control-plane/vm2-crag",
+    "crates/control-plane/vm2-slot",
+    "crates/control-plane/vm2-slotjobs",
+    "crates/control-plane/vm2-cluster",
+    "crates/control-plane/vm2-catalog",
+    "crates/control-plane/vm2-panel",
+    "crates/control-plane/vm2-gemini-admin",
+    "crates/control-plane/vm2-kernelops",
+    "crates/control-plane/vm2-hostports",
+    "crates/control-plane/vm2-jobports",
+    "crates/control-plane/vm2-monitors",
+    "crates/control-plane/vm2-notify",
+    "crates/control-plane/vm2-proxyprobe",
 ]
 
 [workspace.package]
@@ -50,42 +50,42 @@ publish = false
 
 [workspace.dependencies]
 # Internal workspace crates
-credential-health = { path = "crates/credential-health" }
-scheduler-proto = { path = "crates/scheduler-proto" }
-scheduler-core = { path = "crates/scheduler-core" }
-scheduler-daemon = { path = "crates/scheduler-daemon" }
-gateway-store = { path = "crates/gateway-store" }
-gateway-risk = { path = "crates/gateway-risk" }
-gateway-ir = { path = "crates/gateway-ir" }
-gateway-proto = { path = "crates/gateway-proto" }
-gateway-sanitize = { path = "crates/gateway-sanitize" }
-gateway-platform = { path = "crates/gateway-platform" }
-gateway-upstream = { path = "crates/gateway-upstream" }
-proxy-core = { path = "crates/proxy-core" }
-vm2-jscompat = { path = "crates/vm2-jscompat" }
-vm2-core = { path = "crates/vm2-core" }
-vm2-sched-helpers = { path = "crates/vm2-sched-helpers" }
-vm2-schedcfg = { path = "crates/vm2-schedcfg" }
-vm2-admission = { path = "crates/vm2-admission" }
-vm2-review = { path = "crates/vm2-review" }
-vm2-risk = { path = "crates/vm2-risk" }
-vm2-gate = { path = "crates/vm2-gate" }
-vm2-jobs = { path = "crates/vm2-jobs" }
-vm2-store = { path = "crates/vm2-store" }
-vm2-oauth = { path = "crates/vm2-oauth" }
-vm2-crag = { path = "crates/vm2-crag" }
-vm2-slot = { path = "crates/vm2-slot" }
-vm2-slotjobs = { path = "crates/vm2-slotjobs" }
-vm2-cluster = { path = "crates/vm2-cluster" }
-vm2-catalog = { path = "crates/vm2-catalog" }
-vm2-panel = { path = "crates/vm2-panel" }
-vm2-gemini-admin = { path = "crates/vm2-gemini-admin" }
-vm2-kernelops = { path = "crates/vm2-kernelops" }
-vm2-hostports = { path = "crates/vm2-hostports" }
-vm2-jobports = { path = "crates/vm2-jobports" }
-vm2-monitors = { path = "crates/vm2-monitors" }
-vm2-notify = { path = "crates/vm2-notify" }
-vm2-proxyprobe = { path = "crates/vm2-proxyprobe" }
+credential-health = { path = "crates/scheduler/credential-health" }
+scheduler-proto = { path = "crates/scheduler/scheduler-proto" }
+scheduler-core = { path = "crates/scheduler/scheduler-core" }
+scheduler-daemon = { path = "crates/scheduler/scheduler-daemon" }
+gateway-store = { path = "crates/gateway/gateway-store" }
+gateway-risk = { path = "crates/gateway/gateway-risk" }
+gateway-ir = { path = "crates/gateway/gateway-ir" }
+gateway-proto = { path = "crates/gateway/gateway-proto" }
+gateway-sanitize = { path = "crates/gateway/gateway-sanitize" }
+gateway-platform = { path = "crates/gateway/gateway-platform" }
+gateway-upstream = { path = "crates/gateway/gateway-upstream" }
+proxy-core = { path = "crates/proxy/proxy-core" }
+vm2-jscompat = { path = "crates/control-plane/vm2-jscompat" }
+vm2-core = { path = "crates/control-plane/vm2-core" }
+vm2-sched-helpers = { path = "crates/control-plane/vm2-sched-helpers" }
+vm2-schedcfg = { path = "crates/control-plane/vm2-schedcfg" }
+vm2-admission = { path = "crates/control-plane/vm2-admission" }
+vm2-review = { path = "crates/control-plane/vm2-review" }
+vm2-risk = { path = "crates/control-plane/vm2-risk" }
+vm2-gate = { path = "crates/control-plane/vm2-gate" }
+vm2-jobs = { path = "crates/control-plane/vm2-jobs" }
+vm2-store = { path = "crates/control-plane/vm2-store" }
+vm2-oauth = { path = "crates/control-plane/vm2-oauth" }
+vm2-crag = { path = "crates/control-plane/vm2-crag" }
+vm2-slot = { path = "crates/control-plane/vm2-slot" }
+vm2-slotjobs = { path = "crates/control-plane/vm2-slotjobs" }
+vm2-cluster = { path = "crates/control-plane/vm2-cluster" }
+vm2-catalog = { path = "crates/control-plane/vm2-catalog" }
+vm2-panel = { path = "crates/control-plane/vm2-panel" }
+vm2-gemini-admin = { path = "crates/control-plane/vm2-gemini-admin" }
+vm2-kernelops = { path = "crates/control-plane/vm2-kernelops" }
+vm2-hostports = { path = "crates/control-plane/vm2-hostports" }
+vm2-jobports = { path = "crates/control-plane/vm2-jobports" }
+vm2-monitors = { path = "crates/control-plane/vm2-monitors" }
+vm2-notify = { path = "crates/control-plane/vm2-notify" }
+vm2-proxyprobe = { path = "crates/control-plane/vm2-proxyprobe" }
 
 # Existing shared dependencies
 arc-swap = "1.7"

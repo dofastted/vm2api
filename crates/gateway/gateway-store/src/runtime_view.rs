@@ -401,10 +401,12 @@ impl RuntimeViewStore {
                 apply_vm_db_overlay(&mut rec, overlay);
                 *existing = Arc::new(rec);
             } else if overlay.has_account_row {
+                let routing = self.inner.routing.load();
                 let rec = synthesize_vm_record_from_overlay(
                     &self.inner.project_root,
                     vm_id.as_str(),
                     overlay,
+                    &routing.raw,
                 );
                 self.inner.vms.insert(vm_id.clone(), Arc::new(rec));
             }
@@ -586,11 +588,18 @@ impl RuntimeViewInner {
         };
         let version = self.routing_version.fetch_add(1, Ordering::AcqRel) + 1;
         *self.routing_sig.lock() = Some(sig);
+        let inherited_dataplane_changed = inherited_kernel_dataplane(&self.routing.load().raw)
+            != inherited_kernel_dataplane(&parsed);
         self.routing.store(Arc::new(RoutingSnapshot {
             version,
             loaded_at_ms: current_time_ms(),
             raw: parsed,
         }));
+        if inherited_dataplane_changed {
+            // VM records that omit `dataplane` inherit `routing.inference.dataplane`: re-parse them.
+            self.vm_sigs.clear();
+            self.reload_all_vms();
+        }
     }
 
     fn reload_all_vms(&self) {
@@ -635,7 +644,8 @@ impl RuntimeViewInner {
         }
         let text = fs::read_to_string(path).ok()?;
         let val: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let mut rec = parse_vm_runtime_record(&self.project_root, &val)?;
+        let routing = self.routing.load();
+        let mut rec = parse_vm_runtime_record(&self.project_root, &val, &routing.raw)?;
         let id = rec.vm_id.clone();
         if let Some(overlay) = self.vm_db_states.get(&id) {
             apply_vm_db_overlay(&mut rec, overlay.value());
@@ -684,9 +694,92 @@ fn is_kvm_runtime_type(raw: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("libvirt")
 }
 
+/// `normalizeKernelDataplane(raw)` (`vm2_slot::engine`): canonical Claude kernel dataplane, or
+/// `None` for an inherit word (`""` / `inherit` / `global` / `default` / `auto`) or unknown value.
+fn normalize_kernel_dataplane_word(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "wrap" | "cli-node" | "native-messages" | "nativemessages" => Some("wrap"),
+        "cc" | "cc-node" => Some("cc"),
+        "crag" | "official-cli" | "official-cc" | "claude-code" => Some("crag"),
+        _ => None,
+    }
+}
+
+/// Global kernel dataplane inherited by VM records without an explicit one:
+/// `routing.inference.dataplane`, falling back to `"wrap"` (`resolveKernelDataplane`).
+fn inherited_kernel_dataplane(routing: &serde_json::Value) -> &'static str {
+    routing
+        .get("inference")
+        .and_then(|i| i.get("dataplane"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_kernel_dataplane_word)
+        .unwrap_or("wrap")
+}
+
+/// Resolve a VM record's `dataplane` with `vm2_slot::engine::resolve_kernel_dataplane` parity:
+/// canonical kernel names are normalized; gateway-local transports (`shm`, `http`, `http_mock`,
+/// `acp_http`, ...) are kept verbatim; a missing or inherit value inherits the routing default.
+fn resolve_vm_dataplane(raw: Option<&str>, routing: &serde_json::Value) -> CompactString {
+    let raw = raw.map(str::trim).unwrap_or("");
+    if let Some(canonical) = normalize_kernel_dataplane_word(raw) {
+        return CompactString::const_new(canonical);
+    }
+    let lowered = raw.to_ascii_lowercase();
+    if matches!(
+        lowered.as_str(),
+        "" | "inherit" | "global" | "default" | "auto"
+    ) {
+        return CompactString::const_new(inherited_kernel_dataplane(routing));
+    }
+    CompactString::from(raw)
+}
+
+/// Kernel capabilities from a slot record (`collectVmHealthCapabilities` record sources):
+/// `kernel_installation` / `workerStatus` / `worker_status` / `runtime` / top-level `capabilities`
+/// (and a `gemini_env` `protocol_capabilities` boolean map), plus `headless_claude_bridge_v1`
+/// implied by a `headless_bridge` transport.
+fn parse_kernel_capabilities(obj: &serde_json::Value) -> Vec<CompactString> {
+    let mut caps: Vec<CompactString> = Vec::new();
+    let mut add = |name: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !caps.iter().any(|c| c.as_str() == name) {
+            caps.push(CompactString::from(name));
+        }
+    };
+    let holders = [
+        Some(obj),
+        obj.get("kernel_installation"),
+        obj.get("workerStatus"),
+        obj.get("worker_status"),
+        obj.get("runtime"),
+    ];
+    for holder in holders.into_iter().flatten() {
+        if let Some(arr) = holder.get("capabilities").and_then(|v| v.as_array()) {
+            for name in arr.iter().filter_map(|v| v.as_str()) {
+                add(name);
+            }
+        }
+        if let Some(map) = holder
+            .get("protocol_capabilities")
+            .and_then(|v| v.as_object())
+        {
+            for (name, on) in map {
+                if on.as_bool() == Some(true) {
+                    add(name);
+                }
+            }
+        }
+        if holder.get("transport").and_then(|v| v.as_str()) == Some("headless_bridge") {
+            add(crate::models::CAP_HEADLESS_CLAUDE_BRIDGE_V1);
+        }
+    }
+    caps
+}
+
 pub fn parse_vm_runtime_record(
     project_root: &Path,
     val: &serde_json::Value,
+    routing: &serde_json::Value,
 ) -> Option<VmRuntimeRecord> {
     let obj = val.as_object()?;
     let id = obj.get("id")?.as_str()?.trim();
@@ -738,11 +831,8 @@ pub fn parse_vm_runtime_record(
             .and_then(|v| v.as_str())
             .unwrap_or("unknown"),
     );
-    let dataplane = CompactString::from(
-        obj.get("dataplane")
-            .and_then(|v| v.as_str())
-            .unwrap_or("crag"),
-    );
+    let dataplane = resolve_vm_dataplane(obj.get("dataplane").and_then(|v| v.as_str()), routing);
+    let kernel_capabilities = parse_kernel_capabilities(val);
     let crag_kernel_version = obj
         .get("crag_kernel_version")
         .and_then(|v| v.as_str())
@@ -1044,6 +1134,7 @@ pub fn parse_vm_runtime_record(
         bypass_model_group_quota,
         session_id_seed,
         slot_epoch,
+        kernel_capabilities,
     })
 }
 
@@ -1256,6 +1347,7 @@ fn synthesize_vm_record_from_overlay(
     project_root: &Path,
     vm_id: &str,
     overlay: &VmDbRuntimeOverlay,
+    routing: &serde_json::Value,
 ) -> VmRuntimeRecord {
     let platform = overlay.platform.as_deref().unwrap_or("claude");
     let is_codex_platform =
@@ -1283,7 +1375,7 @@ fn synthesize_vm_record_from_overlay(
             .status
             .clone()
             .unwrap_or_else(|| CompactString::const_new("active")),
-        dataplane: CompactString::const_new("crag"),
+        dataplane: resolve_vm_dataplane(None, routing),
         kernel_socket: Some(default_sock),
         account_id: overlay.account_id.clone(),
         proxy_ready: true,
@@ -1651,8 +1743,12 @@ mod tests {
             "type": "claude_vm",
             "persona_preset": "official"
         });
-        let rec = parse_vm_runtime_record(Path::new("/tmp/vms/vm-c1.json"), &with_preset)
-            .expect("vm record");
+        let rec = parse_vm_runtime_record(
+            Path::new("/tmp/vms/vm-c1.json"),
+            &with_preset,
+            &serde_json::json!({}),
+        )
+        .expect("vm record");
         assert_eq!(rec.persona_preset.as_deref(), Some("official"));
 
         let without_preset = serde_json::json!({
@@ -1660,9 +1756,158 @@ mod tests {
             "type": "claude_vm",
             "persona_preset": "   "
         });
-        let rec2 = parse_vm_runtime_record(Path::new("/tmp/vms/vm-default.json"), &without_preset)
-            .expect("vm record");
+        let rec2 = parse_vm_runtime_record(
+            Path::new("/tmp/vms/vm-default.json"),
+            &without_preset,
+            &serde_json::json!({}),
+        )
+        .expect("vm record");
         assert_eq!(rec2.persona_preset, None);
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_dataplane_inherits_routing_and_collects_kernel_capabilities() {
+        use serde_json::json;
+        let root = Path::new("/opt/vm2api");
+        let parse = |raw: serde_json::Value, routing: serde_json::Value| {
+            parse_vm_runtime_record(root, &raw, &routing).expect("vm record")
+        };
+
+        // 1. Omitted / inherit-word `dataplane` follows `routing.inference.dataplane`, then `wrap`
+        //    (`vm2_slot::engine::resolve_kernel_dataplane`), never a hard-coded `crag`.
+        let bare = json!({ "id": "vm-bare", "status": "running" });
+        assert_eq!(parse(bare.clone(), json!({})).dataplane, "wrap");
+        assert_eq!(
+            parse(bare.clone(), json!({ "inference": { "engine": "rust" } })).dataplane,
+            "wrap"
+        );
+        assert_eq!(
+            parse(
+                bare.clone(),
+                json!({ "inference": { "dataplane": "crag" } })
+            )
+            .dataplane,
+            "crag"
+        );
+        assert_eq!(
+            parse(bare, json!({ "inference": { "dataplane": "bogus" } })).dataplane,
+            "wrap"
+        );
+        assert_eq!(
+            parse(
+                json!({ "id": "vm-inh", "dataplane": "inherit" }),
+                json!({ "inference": { "dataplane": "official-cli" } })
+            )
+            .dataplane,
+            "crag"
+        );
+        // Explicit values win (canonicalized) and gateway transports are kept verbatim.
+        let explicit = |dp: &str| {
+            parse(
+                json!({ "id": "vm-x", "dataplane": dp }),
+                json!({ "inference": { "dataplane": "crag" } }),
+            )
+            .dataplane
+        };
+        assert_eq!(explicit("wrap"), "wrap");
+        assert_eq!(explicit("cli_node"), "wrap");
+        assert_eq!(explicit("cc"), "cc");
+        assert_eq!(explicit("CRAG"), "crag");
+        assert_eq!(explicit("shm"), "shm");
+        assert_eq!(explicit("http_mock"), "http_mock");
+        // Overlay-synthesized slots inherit the same routing default.
+        let synth = synthesize_vm_record_from_overlay(
+            root,
+            "vm-db-only",
+            &VmDbRuntimeOverlay::default(),
+            &json!({}),
+        );
+        assert_eq!(synth.dataplane, "wrap");
+
+        // 2. Capabilities: union of record lists + `headless_bridge` transport; none => fail-safe.
+        let crag_6 = parse(
+            json!({
+                "id": "vm-crag6",
+                "dataplane": "crag",
+                "kernel_installation": {
+                    "kernel": "crag",
+                    "capabilities": ["headless_claude_bridge_v1", "prompt_spec_v1"],
+                    "transport": "headless_bridge"
+                },
+                "workerStatus": { "capabilities": ["native_multisession_v51"] }
+            }),
+            json!({}),
+        );
+        assert_eq!(
+            crag_6.kernel_capabilities,
+            vec![
+                "headless_claude_bridge_v1",
+                "prompt_spec_v1",
+                "native_multisession_v51"
+            ]
+        );
+        assert_eq!(crag_6.crag_body_caps(), crate::CragBodyCaps::ALL);
+
+        let transport_only = parse(
+            json!({
+                "id": "vm-crag-transport",
+                "dataplane": "crag",
+                "runtime": { "transport": "headless_bridge" }
+            }),
+            json!({}),
+        );
+        assert_eq!(
+            transport_only.crag_body_caps(),
+            crate::CragBodyCaps {
+                headless_bridge: true,
+                prompt_spec_v1: false
+            }
+        );
+
+        let legacy_crag = parse(
+            json!({ "id": "vm-crag-v3", "dataplane": "crag" }),
+            json!({}),
+        );
+        assert!(legacy_crag.kernel_capabilities.is_empty());
+        assert_eq!(legacy_crag.crag_body_caps(), crate::CragBodyCaps::default());
+
+        // Non-CRAG kernels never get `body.crag_*`, even when caps are (mis)reported.
+        let wrap = parse(
+            json!({
+                "id": "vm-wrap",
+                "dataplane": "wrap",
+                "capabilities": ["headless_claude_bridge_v1", "prompt_spec_v1"]
+            }),
+            json!({}),
+        );
+        assert_eq!(wrap.crag_body_caps(), crate::CragBodyCaps::default());
+
+        // Live scheduler `runtime_capabilities` (kernel `/health`, installed manifest) also count.
+        let mut live = BTreeMap::new();
+        live.insert("headless_claude_bridge_v1".to_owned(), true);
+        live.insert("prompt_spec_v1".to_owned(), true);
+        assert_eq!(
+            legacy_crag.crag_body_caps_with_runtime(&live),
+            crate::CragBodyCaps::ALL
+        );
+        assert_eq!(
+            wrap.crag_body_caps_with_runtime(&live),
+            crate::CragBodyCaps::default()
+        );
+
+        // `gemini_env` host records may carry `protocol_capabilities` as a boolean map.
+        let genv = parse(
+            json!({
+                "id": "genv-1",
+                "node_type": "gemini_env",
+                "capabilities": ["acp_custom_agent_v1"],
+                "protocol_capabilities": { "acp_admission_v1": true, "per_session_mcp": false }
+            }),
+            json!({}),
+        );
+        assert!(genv.has_kernel_capability("acp_custom_agent_v1"));
+        assert!(genv.has_kernel_capability("acp_admission_v1"));
+        assert!(!genv.has_kernel_capability("per_session_mcp"));
     }
 
     #[test]
@@ -1673,7 +1918,8 @@ mod tests {
             "status": "running",
             "codex_kernel": true
         });
-        let rec = parse_vm_runtime_record(root, &raw).expect("codex vm record");
+        let rec =
+            parse_vm_runtime_record(root, &raw, &serde_json::json!({})).expect("codex vm record");
         assert_eq!(rec.node_key.as_str(), "codex_vm:vm-codex-01");
         assert_eq!(
             rec.kernel_socket.as_deref(),
@@ -1686,7 +1932,8 @@ mod tests {
             platform: Some(CompactString::const_new("openai")),
             ..Default::default()
         };
-        let synth = synthesize_vm_record_from_overlay(root, "vm-codex-02", &ov);
+        let synth =
+            synthesize_vm_record_from_overlay(root, "vm-codex-02", &ov, &serde_json::json!({}));
         assert_eq!(synth.node_key.as_str(), "codex_vm:vm-codex-02");
         assert_eq!(
             synth.kernel_socket.as_deref(),
@@ -1707,7 +1954,7 @@ mod tests {
                 "guest_machine_id": "91a02985000000000000000000000000"
             }
         });
-        let rec = parse_vm_runtime_record(root, &raw).expect("vm record");
+        let rec = parse_vm_runtime_record(root, &raw, &serde_json::json!({})).expect("vm record");
         assert_eq!(
             rec.fingerprint_machine_id.as_deref(),
             Some("91a02985000000000000000000000000")
@@ -1720,7 +1967,8 @@ mod tests {
                 "machine_id": "86a3d364000000000000000000000000"
             }
         });
-        let rec2 = parse_vm_runtime_record(root, &legacy_only).expect("legacy vm record");
+        let rec2 = parse_vm_runtime_record(root, &legacy_only, &serde_json::json!({}))
+            .expect("legacy vm record");
         assert_eq!(
             rec2.fingerprint_machine_id.as_deref(),
             Some("86a3d364000000000000000000000000")
@@ -1758,7 +2006,8 @@ mod tests {
                 "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
             }
         });
-        let rec = parse_vm_runtime_record(&tmp, &raw_nested).expect("nested vm record");
+        let rec = parse_vm_runtime_record(&tmp, &raw_nested, &serde_json::json!({}))
+            .expect("nested vm record");
         assert_eq!(rec.kernel_socket.as_deref(), Some(nested_sock.as_path()));
         assert_eq!(rec.worker_token_file.as_deref(), Some(nested_tok.as_path()));
         assert!(rec.is_kvm);
@@ -1779,7 +2028,8 @@ mod tests {
             },
             "runtime_type": "kvm"
         });
-        let rec_no_tok = parse_vm_runtime_record(&tmp, &raw_no_tok).expect("docker vm record");
+        let rec_no_tok = parse_vm_runtime_record(&tmp, &raw_no_tok, &serde_json::json!({}))
+            .expect("docker vm record");
         assert_eq!(
             rec_no_tok.kernel_socket.as_deref(),
             Some(nested_sock.as_path())
@@ -1790,8 +2040,8 @@ mod tests {
 
         // 3. Once `internal.token` exists beside `runtime.kernel_socket`, auto-discovery picks it up.
         fs::write(&nested_tok, "secret-internal-token\n").unwrap();
-        let rec_with_tok =
-            parse_vm_runtime_record(&tmp, &raw_no_tok).expect("docker vm with internal.token");
+        let rec_with_tok = parse_vm_runtime_record(&tmp, &raw_no_tok, &serde_json::json!({}))
+            .expect("docker vm with internal.token");
         assert_eq!(
             rec_with_tok.worker_token_file.as_deref(),
             Some(nested_tok.as_path())
@@ -1801,12 +2051,18 @@ mod tests {
         for rt in ["kvm", "qemu", "libvirt", "KVM"] {
             let v = serde_json::json!({ "id": "vm-kvm-alias", "runtime_type": rt });
             assert!(
-                parse_vm_runtime_record(&tmp, &v).unwrap().is_kvm,
+                parse_vm_runtime_record(&tmp, &v, &serde_json::json!({}))
+                    .unwrap()
+                    .is_kvm,
                 "expected is_kvm=true for runtime_type={rt}"
             );
         }
         let v_default = serde_json::json!({ "id": "vm-default-docker" });
-        assert!(!parse_vm_runtime_record(&tmp, &v_default).unwrap().is_kvm);
+        assert!(
+            !parse_vm_runtime_record(&tmp, &v_default, &serde_json::json!({}))
+                .unwrap()
+                .is_kvm
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

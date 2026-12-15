@@ -750,7 +750,9 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         key: /draining|new_sessions_blocked/.test(reason) ? 'drain' : 'seats',
         text: restrictionLabel(
           vm,
-          reasons.includes('new_sessions_blocked') ? '只接老会话，不开新会话' : '会话占位已满'
+          reasons.includes('new_sessions_blocked')
+            ? '只接老会话，不开新会话'
+            : '会话占位已满'
         ),
         cls: 'caution',
       }
@@ -954,7 +956,7 @@ export function vmRunning(vm: Vm | undefined): boolean {
   )
 }
 
-/** Same mapping as codex-proxy-rs `plan_type_display`; unknown raw values pass through. */
+/** Distinguish individual Pro plans as in the Codex CLI; preserve unknown ids. */
 export function openaiPlanLabel(planType: unknown): string {
   const raw = String(planType || '').trim()
   switch (raw.toLowerCase()) {
@@ -968,9 +970,12 @@ export function openaiPlanLabel(planType: unknown): string {
       return 'Go'
     case 'plus':
       return 'Plus'
-    case 'pro':
     case 'prolite':
-      return 'Pro'
+      return 'Pro 100'
+    case 'pro':
+      return 'Pro 200'
+    case 'promax':
+      return 'Pro 500'
     case 'team':
     case 'self_serve_business_prolite':
     case 'self_serve_business_usage_based':
