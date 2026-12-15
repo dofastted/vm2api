@@ -914,3 +914,18 @@ pub fn trusted_downgrade_ids(
     }
     out
 }
+
+#[test]
+fn codex_new_session_ratio_survives_panel_normalization_and_snapshot_projection() {
+    use vm2_sched_helpers::panel::slots::summary::normalize_openai_quota_policy;
+    for (input, expected) in [
+        (json!(0.9), Some(json!(0.9))),
+        (json!(0), None),
+        (json!(0.1), None),
+        (json!("1"), None),
+    ] {
+        let quota = normalize_openai_quota_policy(Some(&json!({"new_session_ratio":input})));
+        let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
+        assert_eq!(snapshot.get("new_session_ratio"), expected.as_ref());
+    }
+}
