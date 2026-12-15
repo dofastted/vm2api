@@ -733,7 +733,10 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
             cache_read_input_tokens: Some(100),
             ..FlatUsage::default()
         }),
-        FlatStreamEvent::ThinkingStart { index: 0 },
+        FlatStreamEvent::ThinkingStart {
+            index: 0,
+            item_id: None,
+        },
         FlatStreamEvent::ThinkingDelta {
             index: 0,
             text: "Checking repo...".to_owned(),
@@ -752,6 +755,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
         FlatStreamEvent::TextDelta {
             index: 2,
             text: "Running status.".to_owned(),
+            phase: None,
         },
         FlatStreamEvent::TextSignature {
             index: 2,
@@ -764,6 +768,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
             name: "git_status".to_owned(),
             signature: None,
             is_custom: false,
+            namespace: None,
         },
         FlatStreamEvent::ToolCallArgsDelta {
             index: 3,
@@ -781,6 +786,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
             name: String::new(),
             signature: None,
             is_custom: false,
+            namespace: None,
         },
         FlatStreamEvent::ToolCallEnd {
             index: 4,
@@ -855,6 +861,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
         name: "Read".to_owned(),
         signature: None,
         is_custom: false,
+        namespace: None,
     });
     truncated.push(FlatStreamEvent::Stop {
         reason: FlatStopReason::ToolUse,
@@ -916,7 +923,10 @@ fn reverse_mappings_restore_git_shas_without_cyclic_double_rewrite_and_collector
             model: "claude-sonnet-4-6".to_owned(),
             role: FlatRole::Assistant,
         },
-        FlatStreamEvent::ThinkingStart { index: 0 },
+        FlatStreamEvent::ThinkingStart {
+            index: 0,
+            item_id: None,
+        },
         FlatStreamEvent::ThinkingDelta {
             index: 0,
             text: "Inspecting /srv/slot/workspace/lib.rs at aaaa1111".to_owned(),
@@ -939,6 +949,7 @@ fn reverse_mappings_restore_git_shas_without_cyclic_double_rewrite_and_collector
         FlatStreamEvent::TextDelta {
             index: 1,
             text: "Commits aaaa1111 -> bbbb2222, secret=[REDACTED_OUTER_1]".to_owned(),
+            phase: None,
         },
         FlatStreamEvent::ToolCallStart {
             index: 2,
@@ -946,6 +957,7 @@ fn reverse_mappings_restore_git_shas_without_cyclic_double_rewrite_and_collector
             name: "git_show".to_owned(),
             signature: None,
             is_custom: false,
+            namespace: None,
         },
         FlatStreamEvent::ToolCallArgsDelta {
             index: 2,

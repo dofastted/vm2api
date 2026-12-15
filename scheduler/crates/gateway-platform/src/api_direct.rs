@@ -15,7 +15,7 @@
 
 use crate::codex_oauth::{
     build_codex_function_tools, build_responses_instructions_and_input_for_slot,
-    build_responses_tool_choice, strip_billing_header_lines,
+    build_responses_text_config, build_responses_tool_choice, strip_billing_header_lines,
 };
 use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
 use compact_str::CompactString;
@@ -1686,8 +1686,7 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 let tools = build_codex_function_tools(draft, None, "openai_api_direct", false);
                 let tool_choice = build_responses_tool_choice(draft, !tools.is_empty());
                 let reasoning = build_standard_responses_reasoning(draft);
-                let text =
-                    response_format_to_responses_text(draft.params().response_format.as_ref());
+                let text = build_responses_text_config(draft);
                 let store = draft
                     .passthrough()
                     .extra_fields
@@ -1813,38 +1812,6 @@ fn build_standard_responses_reasoning(draft: &AttemptDraft) -> Option<Value> {
         obj.insert("summary".to_owned(), Value::String("auto".to_owned()));
     }
     (!obj.is_empty()).then_some(Value::Object(obj))
-}
-
-fn response_format_to_responses_text(rf: Option<&Value>) -> Option<Value> {
-    let fmt = rf?.as_object()?;
-    let fmt_type = fmt.get("type").and_then(Value::as_str).unwrap_or("");
-    match fmt_type {
-        "json_object" => Some(json!({
-            "format": { "type": "json_object" }
-        })),
-        "json_schema" => {
-            if let Some(js) = fmt.get("json_schema").and_then(Value::as_object) {
-                let mut inner = Map::new();
-                inner.insert("type".to_owned(), Value::String("json_schema".to_owned()));
-                if let Some(name) = js.get("name") {
-                    inner.insert("name".to_owned(), name.clone());
-                }
-                if let Some(schema) = js.get("schema") {
-                    inner.insert("schema".to_owned(), schema.clone());
-                }
-                if let Some(strict) = js.get("strict") {
-                    inner.insert("strict".to_owned(), strict.clone());
-                }
-                Some(json!({ "format": Value::Object(inner) }))
-            } else {
-                Some(json!({ "format": fmt }))
-            }
-        }
-        "text" => Some(json!({
-            "format": { "type": "text" }
-        })),
-        _ => Some(json!({ "format": fmt })),
-    }
 }
 
 fn build_openai_chat_tools(draft: &AttemptDraft) -> Vec<Value> {
@@ -2030,7 +1997,9 @@ fn build_openai_chat_messages(draft: &AttemptDraft) -> Vec<Value> {
                                 promoted_media_parts.push(flat_media_to_chat_part(media));
                             }
                         }
-                        FlatBlock::Text { text, signature } => {
+                        FlatBlock::Text {
+                            text, signature, ..
+                        } => {
                             if text.is_empty() && signature.is_some() {
                                 continue;
                             }
@@ -2516,7 +2485,10 @@ impl OpenAiChatUpstreamEventDecoder {
         };
         if !self.thinking_started {
             self.thinking_started = true;
-            out.push(FlatStreamEvent::ThinkingStart { index: idx });
+            out.push(FlatStreamEvent::ThinkingStart {
+                index: idx,
+                item_id: None,
+            });
         }
         out.push(FlatStreamEvent::ThinkingDelta {
             index: idx,
@@ -2540,6 +2512,7 @@ impl OpenAiChatUpstreamEventDecoder {
         out.push(FlatStreamEvent::TextDelta {
             index: idx,
             text: piece.to_owned(),
+            phase: None,
         });
     }
 
@@ -2750,6 +2723,7 @@ impl OpenAiChatUpstreamEventDecoder {
             name: raw_name.to_owned(),
             signature: google_sig,
             is_custom: false,
+            namespace: None,
         });
         if !args_piece.is_empty() {
             out.push(FlatStreamEvent::ToolCallArgsDelta {
@@ -2792,6 +2766,7 @@ impl OpenAiChatUpstreamEventDecoder {
                 name: h.name,
                 signature: h.signature,
                 is_custom: false,
+                namespace: None,
             });
             if !h.args_buf.is_empty() {
                 out.push(FlatStreamEvent::ToolCallArgsDelta {
@@ -3440,7 +3415,9 @@ fn build_gemini_direct_contents(
                         );
                     }
                 }
-                FlatBlock::Text { text, signature } => {
+                FlatBlock::Text {
+                    text, signature, ..
+                } => {
                     let valid_sig = gemini_valid_signature(signature.as_ref(), ctx);
                     if !text.is_empty() || valid_sig.is_some() {
                         let mut p = Map::new();
@@ -5196,6 +5173,9 @@ mod tests {
         };
         req.tools.push(FlatToolDef {
             custom_tool: false,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
             name: "search".to_owned(),
             description: Some("Search docs".to_owned()),
             input_schema: json!({
@@ -5258,6 +5238,9 @@ mod tests {
         );
         req.tools.push(FlatToolDef {
             custom_tool: false,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
             name: "lookup".to_owned(),
             description: Some("Lookup".to_owned()),
             input_schema: json!({ "type": "object", "properties": {} }),

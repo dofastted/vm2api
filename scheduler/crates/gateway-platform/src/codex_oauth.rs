@@ -87,6 +87,8 @@ pub struct CodexOAuthPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
@@ -354,6 +356,7 @@ impl PlatformBuilder for CodexOAuthBuilder {
             target_scope,
             &resolved_model,
         );
+        let text = build_responses_text_config(draft);
 
         let include = filter_codex_includes(&draft.passthrough().responses_include, &reasoning);
 
@@ -365,6 +368,7 @@ impl PlatformBuilder for CodexOAuthBuilder {
             tool_choice,
             parallel_tool_calls,
             reasoning,
+            text,
             service_tier,
             prompt_cache_key: draft.passthrough().prompt_cache_key.clone(),
             include,
@@ -742,13 +746,121 @@ fn filter_codex_includes(raw_include: &[String], reasoning: &Option<Value>) -> V
     out
 }
 
+fn normalize_responses_text_format(rf: &Value) -> Option<Value> {
+    let fmt = rf.as_object()?;
+    let fmt_type = fmt.get("type").and_then(Value::as_str).unwrap_or("");
+    match fmt_type {
+        "json_object" => Some(json!({ "type": "json_object" })),
+        "json_schema" => {
+            if let Some(js) = fmt.get("json_schema").and_then(Value::as_object) {
+                let mut inner = Map::new();
+                inner.insert("type".to_owned(), Value::String("json_schema".to_owned()));
+                for key in ["name", "description", "schema", "strict"] {
+                    if let Some(v) = js.get(key) {
+                        inner.insert(key.to_owned(), v.clone());
+                    }
+                }
+                Some(Value::Object(inner))
+            } else {
+                Some(Value::Object(fmt.clone()))
+            }
+        }
+        "text" => Some(json!({ "type": "text" })),
+        _ => Some(Value::Object(fmt.clone())),
+    }
+}
+
+/// Builds the OpenAI Responses `text` configuration object (`verbosity` and/or `format`)
+/// shared by [`CodexOAuthBuilder`] and [`crate::api_direct::OpenAiApiDirectBuilder`].
+pub(crate) fn build_responses_text_config(draft: &AttemptDraft) -> Option<Value> {
+    let mut out = Map::new();
+    if let Some(raw_text) = draft
+        .passthrough()
+        .extra_fields
+        .get("text")
+        .and_then(Value::as_object)
+    {
+        if let Some(verbosity) = raw_text
+            .get("verbosity")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert("verbosity".to_owned(), Value::String(verbosity.to_owned()));
+        }
+        if let Some(fmt_val) = raw_text.get("format").filter(|v| !v.is_null()) {
+            if let Some(norm_fmt) = normalize_responses_text_format(fmt_val) {
+                out.insert("format".to_owned(), norm_fmt);
+            }
+        }
+    }
+    if !out.contains_key("format") {
+        if let Some(rf) = draft.params().response_format.as_ref() {
+            if let Some(norm_fmt) = normalize_responses_text_format(rf) {
+                out.insert("format".to_owned(), norm_fmt);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn resolve_draft_namespaced_tool(
+    draft: &AttemptDraft,
+    name: &str,
+) -> Option<(CompactString, String)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Only emit native namespace split when the tool name was not remapped by `id_map`.
+    if draft.id_map.to_upstream_tool_name(trimmed) != trimmed {
+        return None;
+    }
+    if let Some((ns, raw)) = draft.passthrough().namespaced_tools.get(trimmed) {
+        if !ns.trim().is_empty() && !raw.trim().is_empty() {
+            return Some((ns.clone(), raw.clone()));
+        }
+    }
+    let client_target = draft.id_map.to_client_tool_name(trimmed);
+    if client_target != trimmed {
+        if let Some((ns, raw)) = draft.passthrough().namespaced_tools.get(client_target) {
+            if !ns.trim().is_empty() && !raw.trim().is_empty() {
+                return Some((ns.clone(), raw.clone()));
+            }
+        }
+    }
+    for tool in draft.tools() {
+        let tn = tool.name.trim();
+        if tn != trimmed && tn != client_target {
+            continue;
+        }
+        if let Some(ns) = tool.namespace.as_ref().filter(|s| !s.trim().is_empty()) {
+            let raw = tool
+                .namespace_raw_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let prefix = format!("{ns}__");
+                    tn.strip_prefix(&prefix).unwrap_or(tn).to_owned()
+                });
+            if !raw.is_empty() {
+                return Some((ns.clone(), raw));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn build_codex_function_tools(
     draft: &AttemptDraft,
     unfit_cache: Option<&UnfitFeatureCache>,
     target_scope: &str,
     force_strict_false: bool,
 ) -> Vec<Value> {
-    let mut out = Vec::with_capacity(draft.tools().len());
+    let mut out: Vec<Value> = Vec::with_capacity(draft.tools().len());
+    let mut ns_positions: HashMap<CompactString, usize> = HashMap::new();
     for tool in draft.tools() {
         if let Some(srv_ty) = tool.server_tool_type.as_deref() {
             if srv_ty.starts_with("web_search") {
@@ -768,27 +880,85 @@ pub(crate) fn build_codex_function_tools(
             continue;
         }
 
-        if let Some(fn_val) =
-            flat_tool_to_responses_value(tool, draft, unfit_cache, target_scope, force_strict_false)
+        let trimmed_name = tool.name.trim();
+        if trimmed_name.is_empty() {
+            continue;
+        }
+        let upstream_name = draft.id_map.to_upstream_tool_name(trimmed_name);
+        if let Some(ns) = tool
+            .namespace
+            .as_ref()
+            .filter(|s| !s.trim().is_empty() && upstream_name == trimmed_name)
         {
+            let raw_name = tool
+                .namespace_raw_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let prefix = format!("{ns}__");
+                    trimmed_name.strip_prefix(&prefix).unwrap_or(trimmed_name)
+                });
+            if let Some(inner_val) = flat_tool_to_responses_value_inner(
+                tool,
+                raw_name,
+                upstream_name,
+                unfit_cache,
+                target_scope,
+                force_strict_false,
+                true,
+            ) {
+                if let Some(&pos) = ns_positions.get(ns) {
+                    if let Some(arr) = out
+                        .get_mut(pos)
+                        .and_then(|v| v.get_mut("tools"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        arr.push(inner_val);
+                    }
+                } else {
+                    let mut ns_obj = Map::new();
+                    ns_obj.insert("type".to_owned(), Value::String("namespace".to_owned()));
+                    ns_obj.insert("name".to_owned(), Value::String(ns.to_string()));
+                    if let Some(desc) = &tool.namespace_description {
+                        ns_obj.insert("description".to_owned(), Value::String(desc.clone()));
+                    }
+                    ns_obj.insert("tools".to_owned(), Value::Array(vec![inner_val]));
+                    let pos = out.len();
+                    out.push(Value::Object(ns_obj));
+                    ns_positions.insert(ns.clone(), pos);
+                }
+            }
+            continue;
+        }
+
+        if let Some(fn_val) = flat_tool_to_responses_value_inner(
+            tool,
+            upstream_name,
+            upstream_name,
+            unfit_cache,
+            target_scope,
+            force_strict_false,
+            false,
+        ) {
             out.push(fn_val);
         }
     }
     out
 }
 
-fn flat_tool_to_responses_value(
+fn flat_tool_to_responses_value_inner(
     tool: &FlatToolDef,
-    draft: &AttemptDraft,
+    wire_name: &str,
+    qualified_upstream_name: &str,
     unfit_cache: Option<&UnfitFeatureCache>,
     target_scope: &str,
     force_strict_false: bool,
+    inside_namespace: bool,
 ) -> Option<Value> {
-    let trimmed_name = tool.name.trim();
-    if trimmed_name.is_empty() {
+    if wire_name.trim().is_empty() {
         return None;
     }
-    let upstream_name = draft.id_map.to_upstream_tool_name(trimmed_name);
     if tool.custom_tool {
         if let Some(Value::Object(raw)) = &tool.raw_server_spec {
             if raw.get("type").and_then(Value::as_str) == Some("custom")
@@ -796,8 +966,8 @@ fn flat_tool_to_responses_value(
             {
                 let mut obj = raw.clone();
                 obj.insert("type".to_owned(), Value::String("custom".to_owned()));
-                obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
-                if upstream_name.contains("__") {
+                obj.insert("name".to_owned(), Value::String(wire_name.to_owned()));
+                if inside_namespace || wire_name.contains("__") {
                     obj.remove("namespace");
                 }
                 if let Some(desc) = &tool.description {
@@ -810,7 +980,7 @@ fn flat_tool_to_responses_value(
         }
         let mut obj = Map::new();
         obj.insert("type".to_owned(), Value::String("custom".to_owned()));
-        obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+        obj.insert("name".to_owned(), Value::String(wire_name.to_owned()));
         if let Some(desc) = &tool.description {
             obj.insert("description".to_owned(), Value::String(desc.clone()));
         }
@@ -831,13 +1001,20 @@ fn flat_tool_to_responses_value(
 
     let downgraded = force_strict_false
         || unfit_cache.is_some_and(|cache| {
-            let sig_hash = codex_tool_signature_hash(upstream_name, &parameters);
+            let sig_wire = codex_tool_signature_hash(wire_name, &parameters);
+            let sig_qual = (qualified_upstream_name != wire_name)
+                .then(|| codex_tool_signature_hash(qualified_upstream_name, &parameters));
             [target_scope, "codex_vm", "codex_oauth"]
                 .iter()
                 .any(|scope| {
                     cache.is_unfit(&UnfitFeatureKey::UnsatisfiableToolSchema {
                         target_scope: CompactString::new(scope),
-                        tool_signature_hash: sig_hash.clone(),
+                        tool_signature_hash: sig_wire.clone(),
+                    }) || sig_qual.as_ref().is_some_and(|qhash| {
+                        cache.is_unfit(&UnfitFeatureKey::UnsatisfiableToolSchema {
+                            target_scope: CompactString::new(scope),
+                            tool_signature_hash: qhash.clone(),
+                        })
                     })
                 })
         });
@@ -851,7 +1028,7 @@ fn flat_tool_to_responses_value(
 
     let mut obj = Map::new();
     obj.insert("type".to_owned(), Value::String("function".to_owned()));
-    obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+    obj.insert("name".to_owned(), Value::String(wire_name.to_owned()));
     obj.insert(
         "description".to_owned(),
         Value::String(tool.description.clone().unwrap_or_default()),
@@ -908,16 +1085,24 @@ pub(crate) fn build_responses_tool_choice(draft: &AttemptDraft, has_tools: bool)
             if trimmed.is_empty() {
                 has_tools.then(|| Value::String("required".to_owned()))
             } else {
-                let upstream_name = draft.id_map.to_upstream_tool_name(trimmed);
                 let choice_type = if is_draft_custom_tool_name(draft, trimmed) {
                     "custom"
                 } else {
                     "function"
                 };
-                Some(json!({
-                    "type": choice_type,
-                    "name": upstream_name,
-                }))
+                if let Some((ns, raw_name)) = resolve_draft_namespaced_tool(draft, trimmed) {
+                    Some(json!({
+                        "type": choice_type,
+                        "name": raw_name,
+                        "namespace": ns.as_str(),
+                    }))
+                } else {
+                    let upstream_name = draft.id_map.to_upstream_tool_name(trimmed);
+                    Some(json!({
+                        "type": choice_type,
+                        "name": upstream_name,
+                    }))
+                }
             }
         }
         ToolChoice::Allowed { submode, tools } => {
@@ -938,10 +1123,18 @@ pub(crate) fn build_responses_tool_choice(draft: &AttemptDraft, has_tools: bool)
                     } else {
                         "function"
                     };
-                    json!({
-                        "type": choice_type,
-                        "name": draft.id_map.to_upstream_tool_name(n),
-                    })
+                    if let Some((ns, raw_name)) = resolve_draft_namespaced_tool(draft, n) {
+                        json!({
+                            "type": choice_type,
+                            "name": raw_name,
+                            "namespace": ns.as_str(),
+                        })
+                    } else {
+                        json!({
+                            "type": choice_type,
+                            "name": draft.id_map.to_upstream_tool_name(n),
+                        })
+                    }
                 })
                 .collect();
             if mapped_tools.is_empty() {
@@ -1054,6 +1247,7 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
     let mut pending_user_parts: Vec<Value> = Vec::new();
     let mut promoted_tool_attachments: Vec<Value> = Vec::new();
     let mut pending_asst_texts: Vec<Value> = Vec::new();
+    let mut pending_asst_phase: Option<CompactString> = None;
 
     let flush_user =
         |input_out: &mut Vec<Value>, user_parts: &mut Vec<Value>, promoted: &mut Vec<Value>| {
@@ -1076,23 +1270,33 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
             }
         };
 
-    let flush_asst = |input_out: &mut Vec<Value>, asst_parts: &mut Vec<Value>| {
+    let flush_asst = |input_out: &mut Vec<Value>,
+                      asst_parts: &mut Vec<Value>,
+                      asst_phase: &mut Option<CompactString>| {
         if !asst_parts.is_empty() {
             let content = std::mem::take(asst_parts);
-            input_out.push(json!({
-                "type": "message",
-                "role": "assistant",
-                "content": content,
-            }));
+            let phase = asst_phase.take();
+            let mut obj = Map::new();
+            obj.insert("type".to_owned(), Value::String("message".to_owned()));
+            obj.insert("role".to_owned(), Value::String("assistant".to_owned()));
+            if let Some(p) = phase.filter(|s| !s.trim().is_empty()) {
+                obj.insert("phase".to_owned(), Value::String(p.to_string()));
+            }
+            obj.insert("content".to_owned(), Value::Array(content));
+            input_out.push(Value::Object(obj));
+        } else {
+            *asst_phase = None;
         }
     };
 
     for (idx, item) in items.iter().enumerate() {
         match item.role {
             FlatRole::User => {
-                flush_asst(&mut input, &mut pending_asst_texts);
+                flush_asst(&mut input, &mut pending_asst_texts, &mut pending_asst_phase);
                 match &item.block {
-                    FlatBlock::Text { text, signature } => {
+                    FlatBlock::Text {
+                        text, signature, ..
+                    } => {
                         if text.is_empty() && signature.is_some() {
                             // Skip empty foreign-signed text stubs.
                         } else if !text.is_empty() || pending_user_parts.is_empty() {
@@ -1161,8 +1365,20 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                     &mut promoted_tool_attachments,
                 );
                 match &item.block {
-                    FlatBlock::Text { text, .. } => {
+                    FlatBlock::Text { text, phase, .. } => {
                         if !text.is_empty() {
+                            let norm_phase =
+                                phase.as_ref().filter(|s| !s.trim().is_empty()).cloned();
+                            if !pending_asst_texts.is_empty() && pending_asst_phase != norm_phase {
+                                flush_asst(
+                                    &mut input,
+                                    &mut pending_asst_texts,
+                                    &mut pending_asst_phase,
+                                );
+                            }
+                            if pending_asst_texts.is_empty() {
+                                pending_asst_phase = norm_phase;
+                            }
                             pending_asst_texts.push(json!({
                                 "type": "output_text",
                                 "text": text,
@@ -1175,7 +1391,11 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                             sealed.as_ref(),
                             slot_ctx,
                         ) {
-                            flush_asst(&mut input, &mut pending_asst_texts);
+                            flush_asst(
+                                &mut input,
+                                &mut pending_asst_texts,
+                                &mut pending_asst_phase,
+                            );
                             input.push(reasoning_val);
                         }
                     }
@@ -1185,30 +1405,56 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                         args_json,
                         ..
                     } => {
-                        flush_asst(&mut input, &mut pending_asst_texts);
+                        flush_asst(&mut input, &mut pending_asst_texts, &mut pending_asst_phase);
                         let upstream_call_id = draft.id_map.to_upstream_tool_id(call_id);
-                        let upstream_name = draft.id_map.to_upstream_tool_name(name);
+                        let (wire_name, wire_ns) =
+                            if let Some((ns, raw)) = resolve_draft_namespaced_tool(draft, name) {
+                                (raw, Some(ns))
+                            } else {
+                                (draft.id_map.to_upstream_tool_name(name).to_owned(), None)
+                            };
                         let is_custom_call = custom_call_ids.contains(call_id.as_str())
                             || is_draft_custom_tool_name(draft, name);
                         if is_custom_call {
-                            input.push(json!({
-                                "type": "custom_tool_call",
-                                "call_id": upstream_call_id,
-                                "name": upstream_name,
-                                "input": extract_custom_tool_raw_input(args_json),
-                            }));
+                            let mut obj = Map::new();
+                            obj.insert(
+                                "type".to_owned(),
+                                Value::String("custom_tool_call".to_owned()),
+                            );
+                            obj.insert(
+                                "call_id".to_owned(),
+                                Value::String(upstream_call_id.to_owned()),
+                            );
+                            obj.insert("name".to_owned(), Value::String(wire_name));
+                            if let Some(ns) = wire_ns {
+                                obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+                            }
+                            obj.insert(
+                                "input".to_owned(),
+                                Value::String(extract_custom_tool_raw_input(args_json)),
+                            );
+                            input.push(Value::Object(obj));
                         } else {
                             let arguments = if args_json.trim().is_empty() {
                                 "{}"
                             } else {
                                 args_json.as_str()
                             };
-                            input.push(json!({
-                                "type": "function_call",
-                                "call_id": upstream_call_id,
-                                "name": upstream_name,
-                                "arguments": arguments,
-                            }));
+                            let mut obj = Map::new();
+                            obj.insert(
+                                "type".to_owned(),
+                                Value::String("function_call".to_owned()),
+                            );
+                            obj.insert(
+                                "call_id".to_owned(),
+                                Value::String(upstream_call_id.to_owned()),
+                            );
+                            obj.insert("name".to_owned(), Value::String(wire_name));
+                            if let Some(ns) = wire_ns {
+                                obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+                            }
+                            obj.insert("arguments".to_owned(), Value::String(arguments.to_owned()));
+                            input.push(Value::Object(obj));
                         }
                     }
                     FlatBlock::Media(_)
@@ -1226,7 +1472,7 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                 &mut pending_user_parts,
                 &mut promoted_tool_attachments,
             );
-            flush_asst(&mut input, &mut pending_asst_texts);
+            flush_asst(&mut input, &mut pending_asst_texts, &mut pending_asst_phase);
             for dir in mid_dirs {
                 let cleaned = strip_billing_header_lines(&dir.text);
                 let trimmed = cleaned.trim();
@@ -1242,7 +1488,7 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
         &mut pending_user_parts,
         &mut promoted_tool_attachments,
     );
-    flush_asst(&mut input, &mut pending_asst_texts);
+    flush_asst(&mut input, &mut pending_asst_texts, &mut pending_asst_phase);
 
     (instructions, input)
 }
@@ -1517,6 +1763,8 @@ struct ReasoningItemState {
 struct TextItemState {
     flat_index: u32,
     streamed_text: String,
+    phase: Option<CompactString>,
+    phase_emitted: bool,
     annotations_sent: usize,
 }
 
@@ -1527,6 +1775,7 @@ struct ToolCallItemState {
     flat_index: u32,
     call_id: String,
     name: String,
+    namespace: Option<CompactString>,
     is_custom: bool,
     started_on_stream: bool,
     closed_on_stream: bool,
@@ -1656,6 +1905,8 @@ impl ResponsesUpstreamEventDecoder {
         self.text_slots.push(TextItemState {
             flat_index,
             streamed_text: String::new(),
+            phase: None,
+            phase_emitted: false,
             annotations_sent: 0,
         });
         for k in keys.iter().flatten() {
@@ -1672,6 +1923,7 @@ impl ResponsesUpstreamEventDecoder {
         output_index: Option<u64>,
         call_id: Option<&str>,
         name: Option<&str>,
+        namespace: Option<&str>,
         is_custom: Option<bool>,
     ) -> usize {
         let existing = keys
@@ -1691,6 +1943,7 @@ impl ResponsesUpstreamEventDecoder {
                 flat_index,
                 call_id: String::new(),
                 name: String::new(),
+                namespace: None,
                 is_custom: false,
                 started_on_stream: false,
                 closed_on_stream: false,
@@ -1708,8 +1961,25 @@ impl ResponsesUpstreamEventDecoder {
         if let Some(cid) = call_id.filter(|s| !s.is_empty()) {
             slot.call_id = cid.to_owned();
         }
-        if let Some(n) = name.filter(|s| !s.is_empty()) {
-            slot.name = n.to_owned();
+        if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
+            slot.namespace = Some(CompactString::from(ns));
+        }
+        if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            let effective_ns = slot.namespace.as_deref();
+            let qualified = match effective_ns {
+                Some(ns) => {
+                    let prefix = format!("{ns}__");
+                    if n.starts_with(&prefix) {
+                        n.to_owned()
+                    } else {
+                        format!("{ns}__{n}")
+                    }
+                }
+                None => n.to_owned(),
+            };
+            if slot.name.is_empty() || namespace.is_some() || slot.namespace.is_none() {
+                slot.name = qualified;
+            }
         }
         if let Some(custom) = is_custom {
             slot.is_custom = custom;
@@ -1739,6 +2009,7 @@ impl ResponsesUpstreamEventDecoder {
             name: slot.name.clone(),
             signature: None,
             is_custom: slot.is_custom,
+            namespace: slot.namespace.clone(),
         });
         if slot.is_custom {
             out.push(FlatStreamEvent::ToolCallArgsDelta {
@@ -1959,7 +2230,11 @@ impl ResponsesUpstreamEventDecoder {
                     if !self.reasoning_slots[r_idx].started {
                         self.reasoning_slots[r_idx].started = true;
                         let flat_index = self.reasoning_slots[r_idx].flat_index;
-                        out.push(FlatStreamEvent::ThinkingStart { index: flat_index });
+                        let slot_item_id = self.reasoning_slots[r_idx].item_id.clone();
+                        out.push(FlatStreamEvent::ThinkingStart {
+                            index: flat_index,
+                            item_id: slot_item_id,
+                        });
                     }
                     return;
                 }
@@ -1988,6 +2263,7 @@ impl ResponsesUpstreamEventDecoder {
                                 slot.started = true;
                                 out.push(FlatStreamEvent::ThinkingStart {
                                     index: slot.flat_index,
+                                    item_id: slot.item_id.clone(),
                                 });
                             }
                             slot.emitted_delta = true;
@@ -2011,13 +2287,7 @@ impl ResponsesUpstreamEventDecoder {
                     if !self.reasoning_slots[r_idx].sealed_emitted {
                         self.ensure_message_started(out);
                         self.reasoning_slots[r_idx].sealed_emitted = true;
-                        // Preserve streamed visible `ThinkingDelta` in `FlatResultCollector` by
-                        // allocating a dedicated sealed slot when visible text was already emitted.
-                        let sealed_index = if self.reasoning_slots[r_idx].emitted_delta {
-                            self.alloc_index()
-                        } else {
-                            self.reasoning_slots[r_idx].flat_index
-                        };
+                        let sealed_index = self.reasoning_slots[r_idx].flat_index;
                         let resolved_id = self.reasoning_slots[r_idx]
                             .item_id
                             .clone()
@@ -2040,14 +2310,28 @@ impl ResponsesUpstreamEventDecoder {
                     .and_then(Value::as_str)
                     .or(item_id)
                     .filter(|s| !s.is_empty());
-                let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                let qualified_name = match item
+                let raw_name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let ns = item
                     .get("namespace")
                     .and_then(Value::as_str)
-                    .filter(|ns| !ns.is_empty())
-                {
-                    Some(ns) if !raw_name.contains("__") => format!("{ns}__{raw_name}"),
-                    _ => raw_name.to_owned(),
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let qualified_name = match ns {
+                    Some(ns_str) => {
+                        let prefix = format!("{ns_str}__");
+                        if raw_name.starts_with(&prefix) {
+                            raw_name.to_owned()
+                        } else if !raw_name.is_empty() {
+                            format!("{ns_str}__{raw_name}")
+                        } else {
+                            String::new()
+                        }
+                    }
+                    None => raw_name.to_owned(),
                 };
                 let cid_key = call_id.map(|c| format!("call:{c}"));
                 let slot_idx = self.bind_tool_slot(
@@ -2055,6 +2339,7 @@ impl ResponsesUpstreamEventDecoder {
                     output_index,
                     call_id,
                     (!qualified_name.is_empty()).then_some(qualified_name.as_str()),
+                    ns,
                     Some(is_custom),
                 );
 
@@ -2069,8 +2354,17 @@ impl ResponsesUpstreamEventDecoder {
             }
             "message" => {
                 let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                if let Some(p) = item
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.text_slots[t_idx].phase = Some(CompactString::from(p));
+                }
                 if is_done {
                     let full_text = extract_message_output_text(item);
+                    let mut emitted = false;
                     if !full_text.is_empty() {
                         let already = self.text_slots[t_idx].streamed_text.clone();
                         if let Some(rem) = full_text.strip_prefix(&already) {
@@ -2078,14 +2372,25 @@ impl ResponsesUpstreamEventDecoder {
                                 self.ensure_message_started(out);
                                 let slot = &mut self.text_slots[t_idx];
                                 slot.streamed_text.push_str(rem);
+                                slot.phase_emitted |= slot.phase.is_some();
                                 out.push(FlatStreamEvent::TextDelta {
                                     index: slot.flat_index,
                                     text: rem.to_owned(),
+                                    phase: slot.phase.clone(),
                                 });
+                                emitted = true;
                             }
                         }
                     }
                     let slot = &mut self.text_slots[t_idx];
+                    if !emitted && !slot.phase_emitted && slot.phase.is_some() {
+                        slot.phase_emitted = true;
+                        out.push(FlatStreamEvent::TextDelta {
+                            index: slot.flat_index,
+                            text: String::new(),
+                            phase: slot.phase.clone(),
+                        });
+                    }
                     let mut offset = 0u64;
                     let mut seen = 0usize;
                     for part in item["content"].as_array().into_iter().flatten() {
@@ -2262,9 +2567,13 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                     let t_idx = self.bind_text_slot(&[idx_key, id_key]);
                     let slot = &mut self.text_slots[t_idx];
                     slot.streamed_text.push_str(delta);
+                    if slot.phase.is_some() {
+                        slot.phase_emitted = true;
+                    }
                     out.push(FlatStreamEvent::TextDelta {
                         index: slot.flat_index,
                         text: delta.to_owned(),
+                        phase: slot.phase.clone(),
                     });
                 }
             }
@@ -2281,9 +2590,13 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                             self.ensure_message_started(out);
                             let slot = &mut self.text_slots[t_idx];
                             slot.streamed_text.push_str(rem);
+                            if slot.phase.is_some() {
+                                slot.phase_emitted = true;
+                            }
                             out.push(FlatStreamEvent::TextDelta {
                                 index: slot.flat_index,
                                 text: rem.to_owned(),
+                                phase: slot.phase.clone(),
                             });
                         }
                     }
@@ -2306,6 +2619,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                         slot.started = true;
                         out.push(FlatStreamEvent::ThinkingStart {
                             index: slot.flat_index,
+                            item_id: slot.item_id.clone(),
                         });
                     }
                     slot.emitted_delta = true;
@@ -2332,6 +2646,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                                 slot.started = true;
                                 out.push(FlatStreamEvent::ThinkingStart {
                                     index: slot.flat_index,
+                                    item_id: slot.item_id.clone(),
                                 });
                             }
                             slot.emitted_delta = true;
@@ -2351,6 +2666,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                     output_index,
                     None,
                     None,
+                    None,
                     Some(is_custom),
                 );
                 let delta = val.get("delta").and_then(Value::as_str).unwrap_or("");
@@ -2367,11 +2683,13 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
             "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
                 let is_custom = ev_type == "response.custom_tool_call_input.done";
                 let done_name = val.get("name").and_then(Value::as_str);
+                let done_ns = val.get("namespace").and_then(Value::as_str);
                 let slot_idx = self.bind_tool_slot(
                     &[idx_key, id_key],
                     output_index,
                     None,
                     done_name,
+                    done_ns,
                     Some(is_custom),
                 );
                 let full_args = if is_custom {
@@ -3082,8 +3400,20 @@ mod tests {
         assert_eq!(collected.usage.cache_read_input_tokens, Some(300));
         assert_eq!(collected.usage.output_tokens, Some(80));
         assert_eq!(collected.usage.reasoning_tokens, Some(30));
-        // Visible thinking, sealed encrypted_content, text, and tool_call all preserved!
-        assert_eq!(collected.blocks.len(), 4);
+        // Visible thinking + sealed encrypted_content merged into one block, plus text and tool_call!
+        assert_eq!(collected.blocks.len(), 3);
+        assert!(matches!(
+            &collected.blocks[0],
+            FlatBlock::Thinking {
+                text: Some(t),
+                sealed: Some(SealedBlob::ResponsesEncryptedContent {
+                    item_id: Some(id),
+                    encrypted_content: enc,
+                    ..
+                }),
+                ..
+            } if t == "Step 1" && id == "rs_1" && enc == "cipher_xyz"
+        ));
 
         // Now test `tool_arguments_mismatch` protocol guard!
         let mut bad_dec = ResponsesUpstreamEventDecoder::new();
@@ -3871,6 +4201,563 @@ mod tests {
         assert_eq!(
             rendered_json["output"][0]["input"],
             "const a = 21;\nconsole.log(a * 2);"
+        );
+    }
+
+    #[test]
+    fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
+        use gateway_proto::wire::anthropic::AnthropicResponseRenderer;
+        use gateway_proto::wire::gemini::GeminiResponseRenderer;
+        use gateway_proto::wire::openai_responses::{
+            OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+            OpenAiResponsesWireParser,
+        };
+        use gateway_proto::wire::{ClientResponseRenderer, InboundParser};
+        use http::HeaderMap;
+        use std::collections::BTreeSet;
+
+        let raw_req = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "instructions": "Coordinate agents carefully.",
+            "text": {
+                "verbosity": "low",
+                "format": {
+                    "type": "json_schema",
+                    "name": "risk_verdict",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": { "allow": { "type": "boolean" } },
+                        "required": ["allow"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "collaboration",
+                    "description": "Sub-agent orchestration tools.",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "spawn_agent",
+                            "description": "Spawn a sub-agent",
+                            "parameters": {
+                                "type": "object",
+                                "properties": { "message": { "type": "string" } },
+                                "required": ["message"]
+                            },
+                            "strict": false
+                        },
+                        {
+                            "type": "function",
+                            "name": "list_agents",
+                            "description": "List active agents",
+                            "parameters": { "type": "object", "properties": {} }
+                        }
+                    ]
+                },
+                {
+                    "type": "namespace",
+                    "name": "clock",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "sleep",
+                            "description": "Sleep N ms",
+                            "parameters": {
+                                "type": "object",
+                                "properties": { "ms": { "type": "integer" } },
+                                "required": ["ms"]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } }
+                    }
+                }
+            ],
+            "tool_choice": {
+                "type": "function",
+                "name": "spawn_agent",
+                "namespace": "collaboration"
+            },
+            "input": [
+                { "type": "message", "role": "user", "content": "Inspect the repo" },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "commentary",
+                    "content": [{ "type": "output_text", "text": "Spawning helper agent." }]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_ns_1",
+                    "name": "spawn_agent",
+                    "namespace": "collaboration",
+                    "arguments": "{\"message\":\"check tests\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_ns_1",
+                    "output": "{\"agent_id\":\"ag_1\"}"
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "commentary",
+                    "content": [{ "type": "output_text", "text": "Checking final status." }]
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "content": [{ "type": "output_text", "text": "All checks passed." }]
+                },
+                { "type": "message", "role": "user", "content": "Continue" }
+            ]
+        }))
+        .unwrap();
+
+        let norm = OpenAiResponsesWireParser
+            .parse_normalized(&raw_req, &HeaderMap::new())
+            .unwrap();
+        // Flat qualified tool names remain intact for cross-protocol upstreams (Anthropic/Chat/Gemini).
+        assert_eq!(norm.tools[0].name, "collaboration__spawn_agent");
+        assert_eq!(norm.tools[1].name, "collaboration__list_agents");
+        assert_eq!(norm.tools[2].name, "clock__sleep");
+        assert_eq!(norm.tools[3].name, "read_file");
+        let ns_map = norm.effective_namespaced_tools();
+        assert_eq!(
+            ns_map.get("collaboration__spawn_agent"),
+            Some(&(
+                CompactString::const_new("collaboration"),
+                "spawn_agent".to_owned()
+            ))
+        );
+        assert_eq!(
+            ns_map.get("clock__sleep"),
+            Some(&(CompactString::const_new("clock"), "sleep".to_owned()))
+        );
+
+        let builder = CodexOAuthBuilder::default();
+        let ctx = SlotContext {
+            slot_id: CompactString::const_new("slot-codex-ns"),
+            account_id: CompactString::const_new("acct-codex-ns"),
+            ..SlotContext::default()
+        };
+        let outbound = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(norm.clone())), &ctx)
+            .unwrap();
+
+        // 1. Outbound `text` config preserves both `verbosity` and `format` (`json_schema`).
+        let text_cfg = outbound
+            .payload
+            .text
+            .as_ref()
+            .expect("text config preserved");
+        assert_eq!(text_cfg["verbosity"], "low");
+        assert_eq!(text_cfg["format"]["type"], "json_schema");
+        assert_eq!(text_cfg["format"]["name"], "risk_verdict");
+        assert_eq!(text_cfg["format"]["strict"], true);
+
+        // 2. Outbound `tools` preserves `type: "namespace"` grouping + `description` + unqualified inner names.
+        assert_eq!(outbound.payload.tools.len(), 3);
+        assert_eq!(outbound.payload.tools[0]["type"], "namespace");
+        assert_eq!(outbound.payload.tools[0]["name"], "collaboration");
+        assert_eq!(
+            outbound.payload.tools[0]["description"],
+            "Sub-agent orchestration tools."
+        );
+        assert_eq!(
+            outbound.payload.tools[0]["tools"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(outbound.payload.tools[0]["tools"][0]["name"], "spawn_agent");
+        assert_eq!(outbound.payload.tools[0]["tools"][1]["name"], "list_agents");
+        assert_eq!(outbound.payload.tools[1]["type"], "namespace");
+        assert_eq!(outbound.payload.tools[1]["name"], "clock");
+        assert!(outbound.payload.tools[1].get("description").is_none());
+        assert_eq!(outbound.payload.tools[1]["tools"][0]["name"], "sleep");
+        assert_eq!(outbound.payload.tools[2]["type"], "function");
+        assert_eq!(outbound.payload.tools[2]["name"], "read_file");
+
+        // 3. Outbound `tool_choice` preserves `namespace` + unqualified `name` (direct and allowed_tools).
+        assert_eq!(
+            outbound.payload.tool_choice,
+            Some(json!({
+                "type": "function",
+                "name": "spawn_agent",
+                "namespace": "collaboration"
+            }))
+        );
+        let mut allowed_req = norm.clone();
+        allowed_req.tool_choice = ToolChoice::Allowed {
+            submode: CompactString::const_new("auto"),
+            tools: vec![
+                "collaboration__spawn_agent".to_owned(),
+                "read_file".to_owned(),
+            ],
+        };
+        let allowed_out = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(allowed_req)), &ctx)
+            .unwrap();
+        assert_eq!(
+            allowed_out.payload.tool_choice,
+            Some(json!({
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [
+                    { "type": "function", "name": "spawn_agent", "namespace": "collaboration" },
+                    { "type": "function", "name": "read_file" }
+                ]
+            }))
+        );
+
+        // 4. Outbound `input` preserves `message.phase`, keeps distinct phases separate, and
+        // preserves `function_call.namespace` even when `tools` is omitted on follow-up turns.
+        assert_eq!(outbound.payload.input[1]["type"], "message");
+        assert_eq!(outbound.payload.input[1]["phase"], "commentary");
+        assert_eq!(outbound.payload.input[2]["type"], "function_call");
+        assert_eq!(outbound.payload.input[2]["name"], "spawn_agent");
+        assert_eq!(outbound.payload.input[2]["namespace"], "collaboration");
+        assert_eq!(outbound.payload.input[4]["type"], "message");
+        assert_eq!(outbound.payload.input[4]["phase"], "commentary");
+        assert_eq!(outbound.payload.input[5]["type"], "message");
+        assert_eq!(outbound.payload.input[5]["phase"], "final_answer");
+
+        let mut toolless_req = norm.clone();
+        toolless_req.tools.clear();
+        toolless_req.tool_choice = ToolChoice::Auto;
+        let toolless_out = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(toolless_req)), &ctx)
+            .unwrap();
+        assert_eq!(toolless_out.payload.input[2]["name"], "spawn_agent");
+        assert_eq!(toolless_out.payload.input[2]["namespace"], "collaboration");
+
+        // 5. Upstream Responses SSE -> decoder -> downstream SSE/WS/JSON + cross-protocol renderers.
+        let real_rs_id = "rs_0a1b2c3d4e5f67890123456789abcdef0123456789abcdef01";
+        let upstream_frames = [
+            json!({
+                "type": "response.created",
+                "response": { "id": "resp_fidelity_1", "model": "gpt-5.4" }
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": real_rs_id, "type": "reasoning", "summary": [] }
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "item_id": real_rs_id,
+                "summary_index": 0,
+                "delta": "Step 1. "
+            }),
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "item_id": real_rs_id,
+                "summary_index": 0,
+                "delta": "Step 2."
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": real_rs_id,
+                    "type": "reasoning",
+                    "summary": [{ "type": "summary_text", "text": "Step 1. Step 2." }],
+                    "encrypted_content": "gAAAAABenc_real_blob"
+                }
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {
+                    "id": "msg_up_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "commentary",
+                    "status": "in_progress",
+                    "content": []
+                }
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 1,
+                "item_id": "msg_up_1",
+                "content_index": 0,
+                "delta": "Calling sub-agent."
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "id": "msg_up_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "commentary",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": "Calling sub-agent." }]
+                }
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 2,
+                "item": {
+                    "id": "fc_up_1",
+                    "type": "function_call",
+                    "call_id": "call_spawn_1",
+                    "name": "spawn_agent",
+                    "namespace": "collaboration",
+                    "arguments": "",
+                    "status": "in_progress"
+                }
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 2,
+                "item_id": "fc_up_1",
+                "delta": "{\"message\":\"run\"}"
+            }),
+            // Intentionally omit `namespace` on `.done` to verify it does not clobber qualified slot name.
+            json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 2,
+                "item_id": "fc_up_1",
+                "name": "spawn_agent",
+                "arguments": "{\"message\":\"run\"}"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 2,
+                "item": {
+                    "id": "fc_up_1",
+                    "type": "function_call",
+                    "call_id": "call_spawn_1",
+                    "name": "spawn_agent",
+                    "namespace": "collaboration",
+                    "arguments": "{\"message\":\"run\"}",
+                    "status": "completed"
+                }
+            }),
+            // Phase delivered only on `output_item.done` (not `output_item.added`).
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 3,
+                "item": {
+                    "id": "msg_up_2",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "in_progress",
+                    "content": []
+                }
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 3,
+                "item_id": "msg_up_2",
+                "content_index": 0,
+                "delta": "Done."
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 3,
+                "item": {
+                    "id": "msg_up_2",
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": "Done." }]
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_fidelity_1",
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "output": [],
+                    "usage": { "input_tokens": 20, "output_tokens": 15, "total_tokens": 35 }
+                }
+            }),
+        ];
+
+        let mut dec = ResponsesUpstreamEventDecoder::new();
+        let mut flat_events = Vec::new();
+        for f in &upstream_frames {
+            dec.decode_chunk(None, &f.to_string(), &mut flat_events)
+                .unwrap();
+        }
+        dec.finish(&mut flat_events).unwrap();
+
+        let mut ws_enc =
+            OpenAiResponsesStreamEncoder::new_websocket().with_namespaced_tools(ns_map.clone());
+        let mut col = FlatResultCollector::new();
+        let mut frames: Vec<Value> = Vec::new();
+        for ev in flat_events {
+            col.push(ev.clone());
+            for line in ws_enc.encode_ws_frames(ev).unwrap() {
+                frames.push(serde_json::from_str(&line).unwrap());
+            }
+        }
+
+        // Single merged reasoning item with real upstream `rs_*` ID on added + done + completed!
+        let reasoning_added: Vec<&Value> = frames
+            .iter()
+            .filter(|f| {
+                f["type"] == "response.output_item.added" && f["item"]["type"] == "reasoning"
+            })
+            .collect();
+        assert_eq!(reasoning_added.len(), 1);
+        assert_eq!(reasoning_added[0]["item"]["id"], real_rs_id);
+
+        let reasoning_done: Vec<&Value> = frames
+            .iter()
+            .filter(|f| {
+                f["type"] == "response.output_item.done" && f["item"]["type"] == "reasoning"
+            })
+            .collect();
+        assert_eq!(reasoning_done.len(), 1);
+        assert_eq!(reasoning_done[0]["item"]["id"], real_rs_id);
+        assert_eq!(
+            reasoning_done[0]["item"]["encrypted_content"],
+            "gAAAAABenc_real_blob"
+        );
+        assert_eq!(
+            reasoning_done[0]["item"]["summary"][0]["text"],
+            "Step 1. Step 2."
+        );
+
+        let completed = frames
+            .iter()
+            .find(|f| f["type"] == "response.completed")
+            .unwrap();
+        let out_items = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(out_items.len(), 4);
+        assert_eq!(out_items[0]["type"], "reasoning");
+        assert_eq!(out_items[0]["id"], real_rs_id);
+        assert_eq!(out_items[0]["encrypted_content"], "gAAAAABenc_real_blob");
+        assert_eq!(out_items[1]["type"], "message");
+        assert_eq!(out_items[1]["phase"], "commentary");
+        assert_eq!(out_items[2]["type"], "function_call");
+        assert_eq!(out_items[2]["name"], "spawn_agent");
+        assert_eq!(out_items[2]["namespace"], "collaboration");
+        assert_eq!(out_items[3]["type"], "message");
+        assert_eq!(out_items[3]["phase"], "final_answer");
+
+        // Commentary phase also present on `output_item.added`.
+        let msg_added: Vec<&Value> = frames
+            .iter()
+            .filter(|f| f["type"] == "response.output_item.added" && f["item"]["type"] == "message")
+            .collect();
+        assert_eq!(msg_added[0]["item"]["phase"], "commentary");
+
+        // Function call namespace also present on `output_item.added`.
+        let fc_added = frames
+            .iter()
+            .find(|f| {
+                f["type"] == "response.output_item.added" && f["item"]["type"] == "function_call"
+            })
+            .unwrap();
+        assert_eq!(fc_added["item"]["name"], "spawn_agent");
+        assert_eq!(fc_added["item"]["namespace"], "collaboration");
+
+        // Non-streaming Responses renderer preserves all 4 items identically.
+        let collected = col.finish().unwrap();
+        let rendered = OpenAiResponsesResponseRenderer
+            .render_with_responses_context(&collected, &BTreeSet::new(), &ns_map)
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        let r_out = body["output"].as_array().unwrap();
+        assert_eq!(r_out.len(), 4);
+        assert_eq!(r_out[0]["type"], "reasoning");
+        assert_eq!(r_out[0]["id"], real_rs_id);
+        assert_eq!(r_out[0]["encrypted_content"], "gAAAAABenc_real_blob");
+        assert_eq!(r_out[0]["summary"][0]["text"], "Step 1. Step 2.");
+        assert_eq!(r_out[1]["type"], "message");
+        assert_eq!(r_out[1]["phase"], "commentary");
+        assert_eq!(r_out[2]["type"], "function_call");
+        assert_eq!(r_out[2]["name"], "spawn_agent");
+        assert_eq!(r_out[2]["namespace"], "collaboration");
+        assert_eq!(r_out[3]["type"], "message");
+        assert_eq!(r_out[3]["phase"], "final_answer");
+
+        // Cross-protocol Anthropic & Gemini non-streaming renderers still keep visible thinking
+        // summary text when `FlatBlock::Thinking` merges `text` + `ResponsesEncryptedContent`.
+        let anth_rendered = AnthropicResponseRenderer.render(&collected).unwrap();
+        let anth_body: Value = serde_json::from_slice(&anth_rendered.body).unwrap();
+        assert_eq!(anth_body["content"][0]["type"], "thinking");
+        assert_eq!(anth_body["content"][0]["thinking"], "Step 1. Step 2.");
+
+        let gem_rendered = GeminiResponseRenderer.render(&collected).unwrap();
+        let gem_body: Value = serde_json::from_slice(&gem_rendered.body).unwrap();
+        assert_eq!(
+            gem_body["candidates"][0]["content"]["parts"][0]["thought"],
+            true
+        );
+        assert_eq!(
+            gem_body["candidates"][0]["content"]["parts"][0]["text"],
+            "Step 1. Step 2."
+        );
+
+        // Cross-protocol upstream (e.g. Claude/Gemini returning flat `collaboration__spawn_agent`
+        // without `namespace`) still restores `name` + `namespace` on Responses downstream!
+        let mut cross_enc =
+            OpenAiResponsesStreamEncoder::new_websocket().with_namespaced_tools(ns_map);
+        let mut cross_frames: Vec<Value> = Vec::new();
+        for ev in [
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_cross_ns".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 0,
+                call_id: "call_cross_ns".to_owned(),
+                name: "collaboration__spawn_agent".to_owned(),
+                signature: None,
+                is_custom: false,
+                namespace: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: None,
+                partial_json: "{\"message\":\"hi\"}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 0,
+                call_id: None,
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ] {
+            for line in cross_enc.encode_ws_frames(ev).unwrap() {
+                cross_frames.push(serde_json::from_str(&line).unwrap());
+            }
+        }
+        let cross_completed = cross_frames
+            .iter()
+            .find(|f| f["type"] == "response.completed")
+            .unwrap();
+        assert_eq!(
+            cross_completed["response"]["output"][0]["name"],
+            "spawn_agent"
+        );
+        assert_eq!(
+            cross_completed["response"]["output"][0]["namespace"],
+            "collaboration"
         );
     }
 }

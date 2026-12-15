@@ -414,7 +414,9 @@ impl PlatformBuilder for GeminiNativeBuilder {
             };
 
             match &item.block {
-                FlatBlock::Text { text, signature } => {
+                FlatBlock::Text {
+                    text, signature, ..
+                } => {
                     let valid_sig = if is_compact {
                         None
                     } else {
@@ -3404,7 +3406,10 @@ impl GeminiUpstreamEventDecoder {
                     let i = self.alloc_block_index();
                     self.active_thinking_idx = Some(i);
                     self.last_thinking_idx = Some(i);
-                    out.push(FlatStreamEvent::ThinkingStart { index: i });
+                    out.push(FlatStreamEvent::ThinkingStart {
+                        index: i,
+                        item_id: None,
+                    });
                     i
                 }
             };
@@ -3506,6 +3511,7 @@ impl GeminiUpstreamEventDecoder {
                 name: clean_name,
                 signature: sig,
                 is_custom: false,
+                namespace: None,
             });
             out.push(FlatStreamEvent::ToolCallArgsDelta {
                 index: idx,
@@ -3575,6 +3581,7 @@ impl GeminiUpstreamEventDecoder {
                 out.push(FlatStreamEvent::TextDelta {
                     index: idx,
                     text: format!("\n```{lang}\n{code}\n```\n"),
+                    phase: None,
                 });
             }
             return;
@@ -3594,6 +3601,7 @@ impl GeminiUpstreamEventDecoder {
                 out.push(FlatStreamEvent::TextDelta {
                     index: idx,
                     text: format!("\n```output\n{output}\n```\n"),
+                    phase: None,
                 });
             }
             return;
@@ -3624,6 +3632,7 @@ impl GeminiUpstreamEventDecoder {
                 out.push(FlatStreamEvent::TextDelta {
                     index: idx,
                     text: text_str.to_owned(),
+                    phase: None,
                 });
             }
             if let Some(vsig) = sig {
@@ -6622,6 +6631,9 @@ mod tests {
                 "size": "1792x1024",
                 "quality": "high"
             })),
+            namespace: None,
+            namespace_description: None,
+            namespace_raw_name: None,
         });
         flat.after_parse();
 

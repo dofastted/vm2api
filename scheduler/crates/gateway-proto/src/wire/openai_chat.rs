@@ -942,6 +942,7 @@ fn parse_chat_messages(
                             block: FlatBlock::Text {
                                 text: text_part,
                                 signature: msg_sig,
+                                phase: None,
                             },
                             block_boundary: true,
                             cache_ttl: None,
@@ -1557,6 +1558,9 @@ fn parse_chat_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), Wir
                 cache_ttl: None,
                 cache_scope: None,
                 custom_tool: false,
+                namespace: None,
+                namespace_raw_name: None,
+                namespace_description: None,
                 server_tool_type: None,
                 raw_server_spec: None,
             });
@@ -1598,6 +1602,9 @@ fn parse_chat_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), Wir
                 cache_ttl: None,
                 cache_scope: None,
                 custom_tool: true,
+                namespace: None,
+                namespace_raw_name: None,
+                namespace_description: None,
                 server_tool_type: None,
                 raw_server_spec: Some(tool_val.clone()),
             });
@@ -1621,6 +1628,9 @@ fn parse_chat_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), Wir
                 cache_ttl: None,
                 cache_scope: None,
                 custom_tool: false,
+                namespace: None,
+                namespace_raw_name: None,
+                namespace_description: None,
                 server_tool_type: Some(CompactString::from(ty)),
                 raw_server_spec: Some(tool_val.clone()),
             });
@@ -2232,7 +2242,9 @@ impl ClientResponseRenderer for OpenAiChatResponseRenderer {
                         pending_gemini_sig = Some(sig);
                     }
                 }
-                FlatBlock::Text { text, signature } => {
+                FlatBlock::Text {
+                    text, signature, ..
+                } => {
                     text_buf.push_str(text);
                     if let Some(sig) = gemini_passthrough_sig(signature.as_ref()) {
                         text_gemini_sig = Some(sig);
@@ -2476,6 +2488,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 1,
                 text: "Answer".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::ToolCallStart {
                 index: 5,
@@ -2483,6 +2496,7 @@ mod tests {
                 name: "run_cmd".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallEnd {
                 index: 5,
@@ -2533,6 +2547,7 @@ mod tests {
                 FlatStreamEvent::TextDelta {
                     index: 0,
                     text: "cut off".to_owned(),
+                    phase: None,
                 },
                 &mut trunc_out,
             )
@@ -2880,6 +2895,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 signature: Some(VendorSignature::new(VendorProto::Gemini, None, tool_sig)),
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,

@@ -583,6 +583,9 @@ pub enum FlatBlock {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<VendorSignature>,
+        /// Optional OpenAI Responses assistant message phase (e.g. `"commentary"` or `"final_answer"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<CompactString>,
     },
     Media(FlatMedia),
     Thinking {
@@ -620,6 +623,7 @@ impl FlatBlock {
         Self::Text {
             text: s.into(),
             signature: None,
+            phase: None,
         }
     }
 
@@ -631,9 +635,9 @@ impl FlatBlock {
             Self::Thinking {
                 signature, sealed, ..
             } => signature.is_some() || sealed.is_some(),
-            Self::Text { text, signature } => {
-                signature.is_some() || is_pure_pasted_content_block(text)
-            }
+            Self::Text {
+                text, signature, ..
+            } => signature.is_some() || is_pure_pasted_content_block(text),
             Self::ToolCall { signature, .. } => signature.is_some(),
             Self::ToolResult { attachments, .. } => !attachments.is_empty(),
         }
@@ -720,6 +724,18 @@ pub struct FlatToolDef {
     /// while Responses builders preserve `"type": "custom"` (and optional `"format"` grammar).
     #[serde(default, skip_serializing_if = "is_false")]
     pub custom_tool: bool,
+    /// Optional OpenAI Responses tool namespace (e.g. `"collaboration"` from
+    /// `{"type": "namespace", "name": "collaboration", "tools": [...]}`).
+    /// `name` stays qualified (`"collaboration__spawn_agent"`) so non-Responses protocols
+    /// keep unique flat tool names unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<CompactString>,
+    /// Unqualified wire name inside [`Self::namespace`] (e.g. `"spawn_agent"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_raw_name: Option<String>,
+    /// Optional description from the enclosing `{"type": "namespace", ...}` wrapper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_description: Option<String>,
     /// Present for Anthropic/OpenAI built-in server tools (e.g. `web_search_20250305`).
     pub server_tool_type: Option<CompactString>,
     pub raw_server_spec: Option<Value>,
@@ -765,6 +781,9 @@ impl FlatToolDef {
             cache_ttl: None,
             cache_scope: None,
             custom_tool: false,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
             server_tool_type: None,
             raw_server_spec: None,
         }
@@ -852,6 +871,12 @@ pub struct PlatformPassthrough {
     /// Tool names declared as `"type": "custom"` or observed in `custom_tool_call` history.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub custom_tool_names: BTreeSet<String>,
+    /// Qualified tool name (`"collaboration__spawn_agent"`) -> `(namespace, raw_name)` observed
+    /// in `tools` or inbound `function_call` / `custom_tool_call` history, so Responses
+    /// outbound history and downstream encoders restore `name` + `namespace` even on
+    /// toolless continuation turns.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub namespaced_tools: BTreeMap<String, (CompactString, String)>,
     pub extra_fields: BTreeMap<String, Value>,
 }
 
@@ -911,6 +936,32 @@ impl NormalizedFlatRequest {
         for tool in &self.tools {
             if tool.custom_tool && !tool.name.trim().is_empty() {
                 out.insert(tool.name.trim().to_owned());
+            }
+        }
+        out
+    }
+
+    /// Qualified client tool name -> `(namespace, raw_name)` for namespaced tools declared on
+    /// `tools` or observed in inbound `function_call` / `custom_tool_call` history.
+    pub fn effective_namespaced_tools(&self) -> BTreeMap<String, (CompactString, String)> {
+        let mut out = self.passthrough.namespaced_tools.clone();
+        for tool in &self.tools {
+            let trimmed = tool.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ns) = tool.namespace.as_ref().filter(|s| !s.trim().is_empty()) {
+                let raw = tool
+                    .namespace_raw_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let prefix = format!("{ns}__");
+                        trimmed.strip_prefix(&prefix).unwrap_or(trimmed).to_owned()
+                    });
+                out.insert(trimmed.to_owned(), (ns.clone(), raw));
             }
         }
         out

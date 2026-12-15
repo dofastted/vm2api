@@ -97,6 +97,10 @@ pub enum FlatStreamEvent {
     // 2
     ThinkingStart {
         index: u32,
+        /// Optional upstream reasoning item ID (e.g. OpenAI Responses `rs_...`) so streaming
+        /// Responses encoders keep the same item ID across `output_item.added`, deltas, and `output_item.done`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
     },
     // 3
     ThinkingDelta {
@@ -117,6 +121,9 @@ pub enum FlatStreamEvent {
     TextDelta {
         index: u32,
         text: String,
+        /// Optional OpenAI Responses assistant message phase (e.g. `"commentary"` or `"final_answer"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<CompactString>,
     },
     // 7
     TextSignature {
@@ -132,6 +139,9 @@ pub enum FlatStreamEvent {
         signature: Option<VendorSignature>,
         #[serde(default, skip_serializing_if = "is_false")]
         is_custom: bool,
+        /// Optional OpenAI Responses tool namespace (e.g. `"collaboration"`, `"clock"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<CompactString>,
     },
     // 9
     ToolCallArgsDelta {
@@ -281,6 +291,9 @@ pub struct CollectedFlatResponse {
     /// Positions in `blocks` whose `FlatBlock::ToolCall` originated from an upstream `custom_tool_call`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub custom_tool_blocks: BTreeSet<usize>,
+    /// Upstream OpenAI Responses tool namespaces keyed by position in `blocks`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_namespaces: BTreeMap<usize, CompactString>,
 }
 
 #[derive(Debug)]
@@ -294,6 +307,7 @@ enum BlockAccumulator {
     Text {
         text: String,
         signature: Option<VendorSignature>,
+        phase: Option<CompactString>,
         citations: Vec<Value>,
     },
     ToolCall {
@@ -302,6 +316,7 @@ enum BlockAccumulator {
         args_buf: String,
         signature: Option<VendorSignature>,
         is_custom: bool,
+        namespace: Option<CompactString>,
         closed: bool,
     },
     Media(FlatMedia),
@@ -360,7 +375,7 @@ impl FlatResultCollector {
                 }
                 self.role = role;
             }
-            FlatStreamEvent::ThinkingStart { index } => {
+            FlatStreamEvent::ThinkingStart { index, .. } => {
                 self.slots
                     .entry(index)
                     .or_insert(BlockAccumulator::Thinking {
@@ -433,13 +448,22 @@ impl FlatResultCollector {
                     };
                 }
             }
-            FlatStreamEvent::TextDelta { index, text } => {
+            FlatStreamEvent::TextDelta { index, text, phase } => {
                 let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
                     text: String::new(),
                     signature: None,
+                    phase: None,
                     citations: Vec::new(),
                 });
-                if let BlockAccumulator::Text { text: buf, .. } = entry {
+                if let BlockAccumulator::Text {
+                    text: buf,
+                    phase: phase_slot,
+                    ..
+                } = entry
+                {
+                    if phase_slot.is_none() && phase.is_some() {
+                        *phase_slot = phase;
+                    }
                     buf.push_str(&text);
                 }
             }
@@ -447,6 +471,7 @@ impl FlatResultCollector {
                 let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
                     text: String::new(),
                     signature: None,
+                    phase: None,
                     citations: Vec::new(),
                 });
                 if let BlockAccumulator::Text { citations, .. } = entry {
@@ -457,6 +482,7 @@ impl FlatResultCollector {
                 let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
                     text: String::new(),
                     signature: None,
+                    phase: None,
                     citations: Vec::new(),
                 });
                 if let BlockAccumulator::Text {
@@ -473,6 +499,7 @@ impl FlatResultCollector {
                 name,
                 signature,
                 is_custom,
+                namespace,
             } => {
                 self.slots.insert(
                     index,
@@ -482,6 +509,7 @@ impl FlatResultCollector {
                         args_buf: String::new(),
                         signature,
                         is_custom,
+                        namespace,
                         closed: false,
                     },
                 );
@@ -557,6 +585,7 @@ impl FlatResultCollector {
         let mut blocks = Vec::with_capacity(self.slots.len());
         let mut text_citations = BTreeMap::new();
         let mut custom_tool_blocks = BTreeSet::new();
+        let mut tool_namespaces = BTreeMap::new();
         let mut has_valid_tool_call = false;
 
         for (idx, slot) in self.slots {
@@ -576,13 +605,18 @@ impl FlatResultCollector {
                 BlockAccumulator::Text {
                     text,
                     signature,
+                    phase,
                     citations,
                 } => {
                     if !text.is_empty() || signature.is_some() {
                         if !citations.is_empty() {
                             text_citations.insert(blocks.len(), citations);
                         }
-                        blocks.push(FlatBlock::Text { text, signature });
+                        blocks.push(FlatBlock::Text {
+                            text,
+                            signature,
+                            phase,
+                        });
                     }
                 }
                 BlockAccumulator::ToolCall {
@@ -591,6 +625,7 @@ impl FlatResultCollector {
                     args_buf,
                     signature,
                     is_custom,
+                    namespace,
                     closed,
                 } => {
                     if !closed {
@@ -611,6 +646,9 @@ impl FlatResultCollector {
                     has_valid_tool_call = true;
                     if is_custom {
                         custom_tool_blocks.insert(blocks.len());
+                    }
+                    if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
+                        tool_namespaces.insert(blocks.len(), ns);
                     }
                     blocks.push(FlatBlock::ToolCall {
                         call_id,
@@ -641,6 +679,7 @@ impl FlatResultCollector {
             usage_iterations: self.usage_iterations,
             text_citations,
             custom_tool_blocks,
+            tool_namespaces,
         })
     }
 }

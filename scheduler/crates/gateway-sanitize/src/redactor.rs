@@ -1017,6 +1017,7 @@ enum StreamBufKey {
 pub struct SseRedactionRestorer {
     pending: String,
     event_buffers: BTreeMap<StreamBufKey, String>,
+    text_phases: BTreeMap<u32, compact_str::CompactString>,
 }
 
 impl SseRedactionRestorer {
@@ -1059,7 +1060,12 @@ impl SseRedactionRestorer {
                 *call_id = restore_tool_id_for_client(id_map, call_id);
                 *name = id_map.to_client_tool_name(name).to_owned();
             }
-            FlatStreamEvent::TextDelta { index, text } => {
+            FlatStreamEvent::TextDelta { index, text, phase } => {
+                if let Some(p) = phase.as_ref().filter(|s| !s.trim().is_empty()) {
+                    self.text_phases.entry(*index).or_insert_with(|| p.clone());
+                } else if let Some(saved) = self.text_phases.get(index) {
+                    *phase = Some(saved.clone());
+                }
                 let buf = self
                     .event_buffers
                     .entry(StreamBufKey::Text(*index))
@@ -1102,15 +1108,23 @@ impl SseRedactionRestorer {
                     }
                 }
             }
-            FlatStreamEvent::SealedThinking {
-                sealed:
-                    gateway_ir::SealedBlob::Opaque {
-                        proto: gateway_ir::VendorProto::Anthropic,
-                        payload,
-                    },
-                ..
-            } => {
-                restore_anthropic_opaque_tool_ids_with_seed(payload, id_map);
+            FlatStreamEvent::SealedThinking { index, sealed } => {
+                if let Some(mut rem) = self.event_buffers.remove(&StreamBufKey::Thinking(*index)) {
+                    let tail = Self::flush_buf(&mut rem, id_map);
+                    if !tail.is_empty() {
+                        flushed_before_terminal.push(FlatStreamEvent::ThinkingDelta {
+                            index: *index,
+                            text: tail,
+                        });
+                    }
+                }
+                if let gateway_ir::SealedBlob::Opaque {
+                    proto: gateway_ir::VendorProto::Anthropic,
+                    payload,
+                } = sealed
+                {
+                    restore_anthropic_opaque_tool_ids_with_seed(payload, id_map);
+                }
             }
             FlatStreamEvent::Stop { .. } | FlatStreamEvent::Error(_) => {
                 self.flush_remaining(id_map, flushed_before_terminal);
@@ -1131,7 +1145,12 @@ impl SseRedactionRestorer {
                 }
                 match key {
                     StreamBufKey::Text(index) => {
-                        out.push(FlatStreamEvent::TextDelta { index, text: tail });
+                        let phase = self.text_phases.remove(&index);
+                        out.push(FlatStreamEvent::TextDelta {
+                            index,
+                            text: tail,
+                            phase,
+                        });
                     }
                     StreamBufKey::Thinking(index) => {
                         out.push(FlatStreamEvent::ThinkingDelta { index, text: tail });
