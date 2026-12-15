@@ -12150,6 +12150,7 @@ impl FailoverRunner {
                         let mut truncated = false;
                         let mut saw_error_event = false;
                         let mut stream_error_code = None;
+                        let mut transport_error = None;
                         let mut saw_refusal = false;
                         let mut first_token_ms: Option<i64> = None;
                         let mut observed_stop_reason: Option<String> = None;
@@ -12373,7 +12374,8 @@ impl FailoverRunner {
                                             break;
                                         }
                                     }
-                                    Some(Err(_)) => {
+                                    Some(Err(err)) => {
+                                        transport_error = Some(err.kind);
                                         // Upstream TCP/UDS truncated mid-stream (#22 Rule 6):
                                         // NEVER fabricate terminal frame!
                                         truncated = true;
@@ -12567,16 +12569,11 @@ impl FailoverRunner {
                             .map(|s| s.to_string())
                             .or(initial_service_tier);
                         let total_ms = started_at.elapsed().as_millis() as i64;
-                        let final_state = if truncated || saw_error_event {
-                            "incomplete"
-                        } else {
-                            "verified"
-                        };
-                        let error_code = if truncated || saw_error_event {
-                            Some("upstream_stream_error".to_owned())
-                        } else {
-                            None
-                        };
+                        let (final_state, error_code) = committed_stream_log_outcome(
+                            truncated || saw_error_event,
+                            transport_error,
+                            stream_error_code.as_deref(),
+                        );
                         let effective_outbound_session = decoder
                             .gemini_provider_result_meta()
                             .and_then(|m| m.conversation_id.as_deref())
@@ -15454,6 +15451,25 @@ struct UnifiedUsageLogMeta {
     response_capture: Option<DebugResponseCapture>,
 }
 
+fn committed_stream_log_outcome(
+    incomplete: bool,
+    transport_error: Option<crate::error::UpstreamTransportKind>,
+    event_code: Option<&str>,
+) -> (&'static str, Option<String>) {
+    use crate::error::UpstreamTransportKind::{IdleTimeout, Timeout};
+    if !incomplete {
+        return ("verified", None);
+    }
+    let code = if matches!(transport_error, Some(Timeout | IdleTimeout))
+        || event_code == Some("stream_timeout")
+    {
+        "stream_timeout"
+    } else {
+        "upstream_stream_error"
+    };
+    ("incomplete", Some(code.to_owned()))
+}
+
 fn observe_stream_events_for_log(
     events: &[FlatStreamEvent],
     started_at: Instant,
@@ -16142,6 +16158,35 @@ mod tests {
                 "{label}: {other:?}"
             );
         }
+    }
+
+    #[test]
+    fn committed_stream_log_distinguishes_timeouts_from_other_truncation() {
+        use crate::error::UpstreamTransportKind::{IdleTimeout, StreamReset, Timeout};
+        for (kind, code) in [
+            (Some(Timeout), None),
+            (Some(IdleTimeout), None),
+            (None, Some("stream_timeout")),
+        ] {
+            assert_eq!(
+                committed_stream_log_outcome(true, kind, code),
+                ("incomplete", Some("stream_timeout".to_owned()))
+            );
+        }
+        for (kind, code) in [
+            (Some(StreamReset), None),
+            (None, None),
+            (None, Some("generic_failure")),
+        ] {
+            assert_eq!(
+                committed_stream_log_outcome(true, kind, code),
+                ("incomplete", Some("upstream_stream_error".to_owned()))
+            );
+        }
+        assert_eq!(
+            committed_stream_log_outcome(false, None, None),
+            ("verified", None)
+        );
     }
 
     struct TailOutput {
