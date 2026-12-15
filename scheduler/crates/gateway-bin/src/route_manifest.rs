@@ -1,11 +1,12 @@
 //! Route ownership manifest (`contracts/routes.json`).
 //!
-//! The gateway answers some routes itself and forwards every other path to the hosted Node child.
-//! The manifest says which is which, per route, so the split is explicit instead of "whatever Rust
-//! does not recognise goes to Node". This module only *observes* and *validates*; it never changes
-//! where a request goes:
-//! - [`RouteOwnership::observe_forward`] classifies a forwarded request as registered, covered by
-//!   the static-file catch-all, or unregistered (a path Node answers that nobody wrote down);
+//! By default every route group is owned by Rust and no Node child runs (zero-Node mode): a request
+//! Rust does not answer gets a 404. `KIN_CONTROL_PLANE=node`, `KIN_ROUTE_OWNER_<GROUP>=node` or a
+//! narrowed dataplane hand groups back to the hosted Node child, and the gateway then forwards every
+//! path it does not answer to that child. The manifest says which route belongs to which group, so
+//! the split is explicit instead of "whatever Rust does not recognise goes to Node":
+//! - [`RouteOwnership::observe_forward`] classifies a request that reached the Node fallback as
+//!   registered, covered by the static-file catch-all, or unregistered (a path nobody wrote down);
 //! - [`OwnerConfig`] reads `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>` and refuses to start when
 //!   a group is switched to `rust` while it still has routes that are not ported;
 //! - [`RouteOwnership::needs_node`] says whether any route still needs the Node child.
@@ -266,17 +267,42 @@ impl RouteManifest {
     }
 }
 
-/// Who answers each group. `Default` (no environment) is `node` everywhere; [`Self::from_vars`]
-/// applies the process defaults, where the inference group is `rust` because the Rust dataplane
-/// owns every platform unless `KIN_RUST_DATAPLANE_MODE` / `KIN_RUST_DATAPLANE_PLATFORMS` narrow it.
-#[derive(Debug, Clone, Default)]
+/// Who answers each group. `Default` (no environment, same as [`Self::from_vars`] with nothing set)
+/// is `rust` everywhere. An explicit `KIN_ROUTE_OWNER_<GROUP>` wins; otherwise `inference` is `node`
+/// when `KIN_RUST_DATAPLANE_MODE` / `KIN_RUST_DATAPLANE_PLATFORMS` narrow the dataplane, and the
+/// control-plane groups plus `other` follow `KIN_CONTROL_PLANE`.
+#[derive(Debug, Clone)]
 pub struct OwnerConfig {
     control_plane: Option<Owner>,
     dataplane_all: bool,
     groups: BTreeMap<String, Owner>,
 }
 
+impl Default for OwnerConfig {
+    fn default() -> Self {
+        Self {
+            control_plane: None,
+            dataplane_all: true,
+            groups: BTreeMap::new(),
+        }
+    }
+}
+
 impl OwnerConfig {
+    /// Every group of `manifest` pinned to `node`: the gateway answers only what it serves
+    /// unconditionally and forwards everything else to the Node address it was given.
+    pub fn all_node(manifest: &RouteManifest) -> Self {
+        Self {
+            control_plane: Some(Owner::Node),
+            dataplane_all: false,
+            groups: manifest
+                .groups()
+                .into_iter()
+                .map(|g| (g.to_owned(), Owner::Node))
+                .collect(),
+        }
+    }
+
     /// `vars` is the process environment (or a test double): `KIN_CONTROL_PLANE`,
     /// `KIN_RUST_DATAPLANE_MODE`, `KIN_RUST_DATAPLANE_PLATFORMS` and `KIN_ROUTE_OWNER_<GROUP>` are
     /// read. The dataplane pair is resolved exactly like `GatewayConfig::from_env`
@@ -330,25 +356,26 @@ impl OwnerConfig {
         Self::from_vars(manifest, std::env::vars())
     }
 
-    /// The owner an operator asked for, or `None` when the group was left alone.
+    /// The owner the configuration asks for, or `None` when the group was left alone. `inference`
+    /// always resolves: `rust` with the all-platform dataplane, `node` once it is narrowed.
     fn requested(&self, group: &str) -> Option<Owner> {
         if let Some(owner) = self.groups.get(group).copied() {
             return Some(owner);
         }
-        if group == "inference" && self.dataplane_all {
-            return Some(Owner::Rust);
-        }
-        if group == "other" && self.dataplane_all && self.control_plane == Some(Owner::Rust) {
-            return Some(Owner::Rust);
+        if group == "inference" {
+            return Some(if self.dataplane_all {
+                Owner::Rust
+            } else {
+                Owner::Node
+            });
         }
         self.control_plane
-            .filter(|_| CONTROL_PLANE_GROUPS.contains(&group))
+            .filter(|_| group == "other" || CONTROL_PLANE_GROUPS.contains(&group))
     }
 
-    /// Effective owner: an explicit request (including the default all-platform dataplane for
-    /// `inference`), otherwise `node`.
+    /// Effective owner: the requested owner, otherwise `rust` (the zero-Node default).
     pub fn owner_of(&self, group: &str) -> Owner {
-        self.requested(group).unwrap_or(Owner::Node)
+        self.requested(group).unwrap_or(Owner::Rust)
     }
 }
 
@@ -373,12 +400,17 @@ impl RouteOwnership {
         }
     }
 
-    /// Embedded manifest, every group owned by Node (the behaviour before this existed).
+    /// Embedded manifest with every group pinned to Node ([`OwnerConfig::all_node`]): the library
+    /// default of `GatewayHttpState::new`, which forwards everything it does not answer to the Node
+    /// address it was given. The `kin-gateway` binary always installs [`Self::from_env`] instead.
     pub fn embedded_default() -> Self {
-        Self::new(RouteManifest::embedded(), OwnerConfig::default())
+        let manifest = RouteManifest::embedded();
+        let owners = OwnerConfig::all_node(&manifest);
+        Self::new(manifest, owners)
     }
 
-    /// Embedded manifest plus the operator's `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`; fails when a
+    /// Embedded manifest plus the operator's `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*` /
+    /// dataplane narrowing; nothing set means every group on Rust and no Node child. Fails when a
     /// group asked to be `rust` still has routes Rust cannot serve.
     pub fn from_env() -> Result<Self, String> {
         let manifest = RouteManifest::embedded();
@@ -388,14 +420,12 @@ impl RouteOwnership {
         Ok(me)
     }
 
-    /// Refuse an owner request the code cannot honour: a group that is `rust` must have every
-    /// route `ported` (or `gated` behind a dataplane platform).
+    /// Refuse an owner the code cannot honour: a group that is `rust` (requested or by default)
+    /// must have every route `ported` (or `gated` behind a dataplane platform).
     pub fn validate(&self) -> Result<(), String> {
         let mut problems: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for entry in self.manifest.entries() {
-            if self.owners.requested(&entry.group) == Some(Owner::Rust)
-                && !entry.status.rust_can_serve()
-            {
+            if self.owners.owner_of(&entry.group) == Owner::Rust && !entry.status.rust_can_serve() {
                 problems
                     .entry(entry.group.as_str())
                     .or_default()
@@ -417,8 +447,9 @@ impl RouteOwnership {
         Err(msg)
     }
 
-    /// True while any route is still owned by Node (unported, explicitly pinned to `node`, or a
-    /// default-Node route whose group was not switched to `rust`).
+    /// True while any route is still owned by Node (unported, pinned to `node` by
+    /// `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*` / a narrowed dataplane, or marked `node` in the
+    /// manifest). `false` with no environment: zero-Node mode, no hosted Node child.
     pub fn needs_node(&self) -> bool {
         self.manifest.entries().iter().any(|e| {
             self.owners.owner_of(&e.group) == Owner::Node
@@ -428,14 +459,13 @@ impl RouteOwnership {
         })
     }
 
-    /// Effective owner of a route group (`Owner::Node` unless flipped via env).
+    /// Effective owner of a route group (`Owner::Rust` unless handed back to Node via env).
     pub fn owner_of(&self, group: &str) -> Owner {
         self.owners.owner_of(group)
     }
 
-    /// True when at least one control-plane group has been explicitly assigned to `rust`
-    /// (`KIN_CONTROL_PLANE=rust` or `KIN_ROUTE_OWNER_<GROUP>=rust`). Always `false` in default
-    /// mode: the control plane stays on the hosted Node child unless an operator opts in.
+    /// True when at least one control-plane group is owned by `rust`: the default, unless
+    /// `KIN_CONTROL_PLANE=node` / `KIN_ROUTE_OWNER_<GROUP>=node` hand every one of them to Node.
     pub fn any_control_plane_rust(&self) -> bool {
         CONTROL_PLANE_GROUPS
             .iter()
@@ -531,8 +561,9 @@ impl RouteOwnership {
         &self.manifest
     }
 
-    /// Called for every request the gateway forwards to Node. Counts it and warns once per
-    /// unregistered `(method, path)` (bounded), never changes where the request goes.
+    /// Called for every request that reaches the Node fallback (forwarded while a Node child is
+    /// needed, answered 404 in zero-Node mode). Counts it and warns once per unregistered
+    /// `(method, path)` (bounded), never changes where the request goes.
     pub fn observe_forward(&self, method: &str, path: &str) -> RouteClass {
         let class = self.manifest.classify(method, path);
         match class {
@@ -719,15 +750,44 @@ mod tests {
     }
 
     #[test]
-    fn owners_default_to_node_and_env_overrides_apply_by_group() {
+    fn owners_default_to_rust_and_env_overrides_apply_by_group() {
         let m = RouteManifest::embedded();
         let none = OwnerConfig::from_vars(&m, vars(&[("HOME", "/x")])).unwrap();
-        assert!(m.groups().iter().all(|g| none.owner_of(g)
+        assert!(m.groups().iter().all(|g| none.owner_of(g) == Owner::Rust));
+        assert!(
+            m.groups()
+                .iter()
+                .all(|g| OwnerConfig::default().owner_of(g) == Owner::Rust)
+        );
+        let all_node = OwnerConfig::all_node(&m);
+        assert!(
+            m.groups()
+                .iter()
+                .all(|g| all_node.owner_of(g) == Owner::Node)
+        );
+
+        let node_cp = OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", "node")])).unwrap();
+        assert!(m.groups().iter().all(|g| node_cp.owner_of(g)
             == if *g == "inference" {
                 Owner::Rust
             } else {
                 Owner::Node
             }));
+
+        let narrowed =
+            OwnerConfig::from_vars(&m, vars(&[("KIN_RUST_DATAPLANE_PLATFORMS", "anthropic")]))
+                .unwrap();
+        assert_eq!(narrowed.owner_of("inference"), Owner::Node);
+        assert_eq!(narrowed.owner_of("panel"), Owner::Rust);
+        let narrowed_pinned = OwnerConfig::from_vars(
+            &m,
+            vars(&[
+                ("KIN_RUST_DATAPLANE_MODE", "off"),
+                ("KIN_ROUTE_OWNER_INFERENCE", "rust"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(narrowed_pinned.owner_of("inference"), Owner::Rust);
 
         let cp = OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", "rust")])).unwrap();
         assert_eq!(cp.owner_of("panel"), Owner::Rust);
@@ -827,6 +887,44 @@ mod tests {
         );
 
         assert!(RouteOwnership::embedded_default().needs_node());
+
+        let embedded = RouteManifest::embedded();
+        let zero_node = RouteOwnership::new(
+            RouteManifest::embedded(),
+            OwnerConfig::from_vars(&embedded, vars(&[("HOME", "/x")])).unwrap(),
+        );
+        zero_node.validate().unwrap();
+        assert!(!zero_node.needs_node(), "no environment: zero-Node mode");
+        assert!(zero_node.any_control_plane_rust());
+        for (env, expect) in [
+            (vec![("KIN_CONTROL_PLANE", "node")], true),
+            (vec![("KIN_ROUTE_OWNER_BILLING_SHOP", "node")], true),
+            (vec![("KIN_RUST_DATAPLANE_PLATFORMS", "anthropic")], true),
+            (vec![("KIN_RUST_DATAPLANE_MODE", "off")], true),
+            (
+                vec![
+                    ("KIN_RUST_DATAPLANE_MODE", "off"),
+                    ("KIN_ROUTE_OWNER_INFERENCE", "rust"),
+                ],
+                false,
+            ),
+            (vec![("KIN_CONTROL_PLANE", "rust")], false),
+        ] {
+            let owners = OwnerConfig::from_vars(&embedded, vars(&env)).unwrap();
+            assert_eq!(
+                RouteOwnership::new(RouteManifest::embedded(), owners).needs_node(),
+                expect,
+                "{env:?}"
+            );
+        }
+        let node_cp = RouteOwnership::new(
+            RouteManifest::embedded(),
+            OwnerConfig::from_vars(&embedded, vars(&[("KIN_CONTROL_PLANE", "node")])).unwrap(),
+        );
+        assert!(
+            !node_cp.any_rust_mounted(),
+            "KIN_CONTROL_PLANE=node restores the hosted-Node control plane"
+        );
     }
 
     #[test]
@@ -861,7 +959,7 @@ mod tests {
             snap["unregistered_samples"],
             json!(["DELETE /api/panel/zzz"])
         );
-        assert_eq!(snap["owners"]["panel"], "node");
+        assert_eq!(snap["owners"]["panel"], "rust");
     }
 
     #[test]

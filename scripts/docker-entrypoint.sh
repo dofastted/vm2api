@@ -93,7 +93,36 @@ ensure_bin() {
   mv -f "$tmp" "$dest"
 }
 
+env_lc() {
+  printf '%s' "${1:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
+}
+
+# True when any setting brings Node back (legacy pure Node, or kin-gateway hosting a Node child):
+# KIN_LEGACY_NODE=1, KIN_GATEWAY_ENABLED off (0/false/no), KIN_CONTROL_PLANE=node, any KIN_ROUTE_OWNER_<GROUP>=node,
+# KIN_SCHEDULER_TOPOLOGY_OWNER=node, or a narrowed dataplane (KIN_RUST_DATAPLANE_MODE other than
+# all, e.g. off, or KIN_RUST_DATAPLANE_PLATFORMS other than all), which hands inference to Node.
+node_fallback_requested() {
+  case "$(env_lc "${KIN_LEGACY_NODE:-}")" in 1|true|yes) return 0 ;; esac
+  case "$(env_lc "${KIN_GATEWAY_ENABLED:-}")" in 0|false|no) return 0 ;; esac
+  [ "$(env_lc "${KIN_CONTROL_PLANE:-}")" = node ] && return 0
+  [ "$(env_lc "${KIN_SCHEDULER_TOPOLOGY_OWNER:-}")" = node ] && return 0
+  if env | grep -Eq '^KIN_ROUTE_OWNER_[^=]+=[[:space:]]*[Nn][Oo][Dd][Ee][[:space:]]*$'; then
+    return 0
+  fi
+  dp_platforms="$(env_lc "${KIN_RUST_DATAPLANE_PLATFORMS:-}")"
+  if [ -n "$dp_platforms" ]; then
+    case "$dp_platforms" in all|'*') return 1 ;; esac
+    return 0
+  fi
+  case "$(env_lc "${KIN_RUST_DATAPLANE_MODE:-}")" in ''|all|'*') return 1 ;; esac
+  return 0
+}
+
 sync_shared() {
+  # Every image binary is refreshed, including the Node-only helpers, so a rollback to Node is a
+  # restart away without a rebuild. kin-kernel is always required; kin-api-kernel and kin-scheduler
+  # only when Node is back (the default pure-Rust kin-gateway runs no Node child and embeds the
+  # scheduler).
   ensure_bin kin-kernel
   ensure_bin kin-proxy
   ensure_bin kin-egress
@@ -111,15 +140,17 @@ sync_shared() {
     echo "vm2api: $KERNEL missing or not executable after image-bin copy. Rebuild with docker compose build, or put linux amd64 Release files in $ROOT/bin." >&2
     exit 1
   fi
-  API_KERNEL="${KIN_API_KERNEL_BIN:-$ROOT/bin/kin-api-kernel}"
-  if [ ! -x "$API_KERNEL" ]; then
-    echo "vm2api: $API_KERNEL missing or not executable after image-bin copy. Rebuild the control-plane image so kin-api-kernel is staged in image-bin." >&2
-    exit 1
-  fi
-  SCHEDULER="${KIN_SCHEDULER_BIN:-$ROOT/bin/kin-scheduler}"
-  if [ ! -x "$SCHEDULER" ]; then
-    echo "vm2api: $SCHEDULER missing or not executable after image-bin copy. Rebuild the control-plane image so kin-scheduler is staged in image-bin." >&2
-    exit 1
+  if node_fallback_requested; then
+    API_KERNEL="${KIN_API_KERNEL_BIN:-$ROOT/bin/kin-api-kernel}"
+    if [ ! -x "$API_KERNEL" ]; then
+      echo "vm2api: $API_KERNEL missing or not executable after image-bin copy, and the Node fallback is enabled. Rebuild the control-plane image so kin-api-kernel is staged in image-bin, or unset the Node fallback settings for the default pure-Rust gateway." >&2
+      exit 1
+    fi
+    SCHEDULER="${KIN_SCHEDULER_BIN:-$ROOT/bin/kin-scheduler}"
+    if [ ! -x "$SCHEDULER" ]; then
+      echo "vm2api: $SCHEDULER missing or not executable after image-bin copy, and the Node fallback is enabled. Rebuild the control-plane image so kin-scheduler is staged in image-bin, or unset the Node fallback settings for the default pure-Rust gateway." >&2
+      exit 1
+    fi
   fi
   mkdir -p "$ROOT/share/wrap-cli"
   WRAP_CHANGED=0
@@ -321,11 +352,13 @@ if [ -n "${DATABASE_URL:-}" ] || [ -n "${VM2API_DATABASE_URL:-}" ] || [ -n "${DA
 fi
 
 GATEWAY_ENABLED=0
-# PID 1 defaults to the Rust kin-gateway: it serves the whole inference dataplane
-# (KIN_RUST_DATAPLANE_MODE / KIN_RUST_DATAPLANE_PLATFORMS unset = all), owns the scheduler
-# topology (KIN_SCHEDULER_TOPOLOGY_OWNER unset = rust) and hosts Node for the control plane
-# (KIN_CONTROL_PLANE / KIN_ROUTE_OWNER_* move groups to Rust). The legacy pure-Node escape
-# hatch wins over every other setting: KIN_LEGACY_NODE=1 or an explicit KIN_GATEWAY_ENABLED=0.
+# PID 1 defaults to the Rust kin-gateway as a single pure-Rust process with no Node child: it
+# serves the whole inference dataplane (KIN_RUST_DATAPLANE_MODE / KIN_RUST_DATAPLANE_PLATFORMS
+# unset = all), every control-plane route (KIN_CONTROL_PLANE unset = rust) and owns the scheduler
+# topology; an unknown route gets a 404. Rollback is one restart: KIN_CONTROL_PLANE=node (or
+# KIN_ROUTE_OWNER_<GROUP>=node, or a narrowed dataplane) makes kin-gateway host Node again for those
+# routes, and the legacy pure-Node escape hatch wins over every other setting: KIN_LEGACY_NODE=1 or
+# an explicit KIN_GATEWAY_ENABLED=0.
 LEGACY_NODE=0
 case "${KIN_LEGACY_NODE:-}" in
   1|true|TRUE|yes|YES) LEGACY_NODE=1 ;;

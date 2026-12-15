@@ -764,7 +764,7 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
 
     // 7. Catch-all `GET /**` 404 when `other` is owned by Rust (after static disk lookup and
     //    every API/panel/inference route had its turn), otherwise transparently stream-proxy to
-    //    hosted Node `127.0.0.1:8788`.
+    //    hosted Node `127.0.0.1:8788` (a JSON 404 in zero-Node mode, see `proxy_http_streaming`).
     if state
         .route_ownership
         .should_serve_catchall_in_rust(method.as_str(), &path)
@@ -4864,7 +4864,25 @@ where
     Body::from_stream(s)
 }
 
+/// Standard 404 for a request no Rust handler answered while no hosted Node child runs
+/// (zero-Node mode): there is nothing to forward it to.
+fn zero_node_route_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": {
+                "type": "not_found_error",
+                "code": "not_found",
+                "message": "Route not found",
+            }
+        })),
+    )
+        .into_response()
+}
+
 /// Zero-buffering streaming HTTP/1.1 reverse proxy to hosted Node `127.0.0.1:<node_port>`.
+/// In zero-Node mode (`!needs_node()`) the request is still counted, then answered 404 without
+/// dialing the Node address.
 pub(crate) async fn proxy_http_streaming(
     state: &GatewayHttpState,
     mut req: Request,
@@ -4873,6 +4891,9 @@ pub(crate) async fn proxy_http_streaming(
     state
         .route_ownership
         .observe_forward(req.method().as_str(), req.uri().path());
+    if !state.route_ownership.needs_node() {
+        return zero_node_route_not_found();
+    }
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -4926,6 +4947,7 @@ pub(crate) async fn proxy_http_streaming(
 }
 
 /// Bidirectional WebSocket Upgrade reverse proxy (`101 Switching Protocols` + `copy_bidirectional`).
+/// In zero-Node mode (`!needs_node()`) the upgrade is counted, then refused with a 404.
 async fn proxy_websocket_upgrade(
     state: &GatewayHttpState,
     mut req: Request,
@@ -4934,6 +4956,9 @@ async fn proxy_websocket_upgrade(
     state
         .route_ownership
         .observe_forward("WS", req.uri().path());
+    if !state.route_ownership.needs_node() {
+        return zero_node_route_not_found();
+    }
     let path_and_query = req
         .uri()
         .path_and_query()
