@@ -53,6 +53,8 @@ jobs:
           filters: |
             backend:
               - 'src/**'
+              - 'config/**'
+              - 'migrations/**'
               - 'deploy/payload.json'
               - 'test/unit/**'
               - 'test/fixtures/**'
@@ -67,6 +69,8 @@ jobs:
               - '.github/workflows/test.yml'
             rust_scheduler:
               - 'scheduler/**'
+              - 'config/**'
+              - 'migrations/**'
               - 'contracts/**'
               - 'scripts/ci/**'
               - '.github/workflows/test.yml'
@@ -96,6 +100,7 @@ jobs:
               - '.github/workflows/test.yml'
             pg_redis:
               - 'src/lib/db/**'
+              - 'migrations/**'
               - 'src/lib/cache/**'
               - 'deploy/bluegreen/**'
               - 'scripts/migrate-sqlite-to-pg.mjs'

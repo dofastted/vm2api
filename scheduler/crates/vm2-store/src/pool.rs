@@ -3,7 +3,7 @@
 //! vm2api runs one PostgreSQL pool per process: the `deadpool_postgres::Pool` that
 //! `gateway_store::GatewayStore` builds from `StoreConfig` (`StoreDatabase::Postgres`). This
 //! crate never builds a pool of its own. The only DDL it runs is the schema migration set
-//! (`src/lib/db/pg/pg-migrations/`, see [`crate::migrations`]), over one unpooled session from
+//! (`migrations/`, see [`crate::migrations`]), over one unpooled session from
 //! [`connect_direct`] so the advisory lock and `CREATE INDEX CONCURRENTLY` stay on one connection.
 //!
 //! [`Db`] is a thin, cheap-to-clone wrapper around that shared pool. The four [`PoolRole`]s the

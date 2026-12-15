@@ -43,7 +43,7 @@ export const READONLY_ROUTING_KEYS = new Set([
   'max_body_mib',
 ])
 
-/** 与后端 DEFAULT_POOL_ROUTING 及 src/config/routing.json 预置默认值一致。 */
+/** 与后端 DEFAULT_POOL_ROUTING 及 config/routing.json 预置默认值一致。 */
 export const POOL_DEFAULTS = {
   queue_max: 50,
   fallback_wait_timeout_ms: 30000,

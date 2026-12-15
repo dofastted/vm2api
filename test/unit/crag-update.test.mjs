@@ -25,8 +25,8 @@ function setPackageVersion(dir, version) {
 function fixture(t, { installedVersion, targetVersion } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-update-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'src/config/routing.json'), JSON.stringify({ inference: { dataplane: 'wrap' } }))
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'config/routing.json'), JSON.stringify({ inference: { dataplane: 'wrap' } }))
   fs.mkdirSync(path.join(root, 'vms'))
   const vms = [
     { id: 'vm-live', dataplane: 'crag', crag_kernel_version: 'v2', status: 'running', schedulable: true },
@@ -576,8 +576,8 @@ unixTest(
       fs.rmSync(root, { recursive: true, force: true })
     })
     const authority = fixtureAuthority(root)
-    fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
-    fs.writeFileSync(path.join(root, 'src/config/routing.json'), JSON.stringify({ inference: { dataplane: 'wrap' } }))
+    fs.mkdirSync(path.join(root, 'config'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'config/routing.json'), JSON.stringify({ inference: { dataplane: 'wrap' } }))
     fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
 
     // Seed old 6.0.5 / 2.1.321 slots + existing host store/ on 2.1.321.

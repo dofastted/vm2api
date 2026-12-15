@@ -223,9 +223,9 @@ async function startServer({ port, projectRoot, pgUrl, redisUrl, masterKey }) {
   fs.mkdirSync(path.join(projectRoot, 'data'), { recursive: true })
   fs.mkdirSync(path.join(projectRoot, 'config'), { recursive: true })
   fs.mkdirSync(path.join(projectRoot, 'vms'), { recursive: true })
-  const dstSrcConfig = path.join(projectRoot, 'src', 'config')
-  if (!fs.existsSync(dstSrcConfig)) {
-    fs.cpSync(path.join(REPO_ROOT, 'src', 'config'), dstSrcConfig, { recursive: true })
+  const dstConfig = path.join(projectRoot, 'config')
+  if (!fs.existsSync(path.join(dstConfig, 'routing.json'))) {
+    fs.cpSync(path.join(REPO_ROOT, 'config'), dstConfig, { recursive: true })
   }
 
   const logs = []
@@ -1126,7 +1126,7 @@ async function main() {
       fs.mkdirSync(path.join(cutDir, 'data'), { recursive: true })
       fs.mkdirSync(path.join(cutDir, 'config'), { recursive: true })
       fs.mkdirSync(path.join(cutDir, 'vms'), { recursive: true })
-      fs.cpSync(path.join(REPO_ROOT, 'src', 'config'), path.join(cutDir, 'src', 'config'), { recursive: true })
+      fs.cpSync(path.join(REPO_ROOT, 'config'), path.join(cutDir, 'config'), { recursive: true })
       fs.mkdirSync(shimBin, { recursive: true })
       fs.mkdirSync(dropinDir, { recursive: true })
 

@@ -1,6 +1,6 @@
 /**
  * Single source of truth (SSOT) loader for the Claude Code wire protocol spec
- * (`src/config/claude-code-spec.json`, synced identically into CRAG as
+ * (`config/claude-code-spec.json`, synced identically into CRAG as
  * `src/v2/protocol_spec.json`).
  *
  * Runtime override: set `KIN_CLAUDE_CODE_SPEC_PATH` to load an alternate spec
@@ -10,7 +10,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import embeddedDefaultSpec from '../../config/claude-code-spec.json' with { type: 'json' }
+import embeddedDefaultSpec from '../../../config/claude-code-spec.json' with { type: 'json' }
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -20,7 +20,13 @@ function isBundledVirtualPath(filePath) {
   return normalized.startsWith('/$bunfs/') || normalized.includes('/$bunfs/')
 }
 
-export const DEFAULT_CLAUDE_CODE_SPEC_PATH = path.resolve(__dirname, '..', '..', 'config', 'claude-code-spec.json')
+const ROOT_CLAUDE_CODE_SPEC_PATH = path.resolve(__dirname, '..', '..', '..', 'config', 'claude-code-spec.json')
+const LEGACY_CLAUDE_CODE_SPEC_PATH = path.resolve(__dirname, '..', '..', 'config', 'claude-code-spec.json')
+export const DEFAULT_CLAUDE_CODE_SPEC_PATH = fs.existsSync(ROOT_CLAUDE_CODE_SPEC_PATH)
+  ? ROOT_CLAUDE_CODE_SPEC_PATH
+  : fs.existsSync(LEGACY_CLAUDE_CODE_SPEC_PATH)
+    ? LEGACY_CLAUDE_CODE_SPEC_PATH
+    : ROOT_CLAUDE_CODE_SPEC_PATH
 export const EMBEDDED_CLAUDE_CODE_SPEC_PATH = 'embedded:claude-code-spec.json'
 
 const SAFE_FIELD_RE = /^[A-Za-z0-9_.-]{1,64}$/

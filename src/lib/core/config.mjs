@@ -99,11 +99,21 @@ export function inboundBodyLimit(routing, ceilingBytes) {
   return Math.min(cap, maxRequestBytes(routing))
 }
 
-/** Live routing.json. KIN_ROUTING_FILE wins; otherwise <project>/src/config/routing.json. */
+/** Resolve `<project>/config/<file>`, falling back to `<project>/src/config/<file>` when only the legacy path exists. */
+export function resolveProjectConfigFile(fileName, projectRoot = PROJECT) {
+  const base = projectRoot || PROJECT
+  const primary = path.join(base, 'config', fileName)
+  if (fs.existsSync(primary)) return primary
+  const legacy = path.join(base, 'src', 'config', fileName)
+  if (fs.existsSync(legacy)) return legacy
+  return primary
+}
+
+/** Live routing.json. KIN_ROUTING_FILE wins; otherwise <project>/config/routing.json (fallback <project>/src/config/routing.json). */
 export function routingConfigFile(projectRoot = PROJECT) {
   const override = String(process.env.KIN_ROUTING_FILE || '').trim()
   if (override) return override
-  return path.join(projectRoot || PROJECT, 'src', 'config', 'routing.json')
+  return resolveProjectConfigFile('routing.json', projectRoot)
 }
 
 export function readRoutingConfigFile(projectRoot = PROJECT) {
@@ -240,7 +250,7 @@ function parseNonNegativeEnv(raw, fallback) {
 }
 
 export function loadConfig() {
-  const keyFile = path.join(ROOT, 'config', 'test.key')
+  const keyFile = resolveProjectConfigFile('test.key', PROJECT)
   const apiKey =
     process.env.VM2API_API_KEY ||
     process.env.KIN_API_KEY ||
@@ -268,9 +278,9 @@ export function loadConfig() {
     },
     intercept: {
       // empty rules = no-op; rules can be loaded from config/intercept-rules.json
-      rules: loadInterceptRules(path.join(ROOT, 'config', 'intercept-rules.json')),
+      rules: loadInterceptRules(resolveProjectConfigFile('intercept-rules.json', PROJECT)),
     },
-    distill: loadDistillRules(path.join(ROOT, 'config', 'distill-rules.json')),
+    distill: loadDistillRules(resolveProjectConfigFile('distill-rules.json', PROJECT)),
     limits: {
       max_body_bytes: Number(process.env.KIN_MAX_BODY || 128 * 1024 * 1024),
       // Wait for the worker's HTTP response headers (default 600s).

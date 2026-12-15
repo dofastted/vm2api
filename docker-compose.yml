@@ -211,7 +211,7 @@ services:
       - ./bin:/opt/vm2api/bin
       - ./share:/opt/vm2api/share
       - ./store:/opt/vm2api/store
-      - ./src/config:/opt/vm2api/src/config
+      - ./config:/opt/vm2api/config
 
 volumes:
   postgres_data:

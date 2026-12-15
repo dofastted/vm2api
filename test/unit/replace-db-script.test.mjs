@@ -341,7 +341,7 @@ test('deploy/install-pg.sh provides a unified one-click PG installer and seamles
 
 test('deploy/bluegreen/bg-deploy.sh guards PG migrations, uses --no-deps, and preserves local PG/Redis during --bootstrap', () => {
   const script = fs.readFileSync(path.join(ROOT, 'deploy/bluegreen/bg-deploy.sh'), 'utf8')
-  assert.match(script, /pg-migrations/)
+  assert.match(script, /\/opt\/vm2api\/migrations/)
   assert.match(script, /--no-deps/)
   // Must stop only the single vm2api container during bootstrap, never `docker compose down` (which stops postgres/redis)
   assert.doesNotMatch(script, /docker compose down --timeout 100/)

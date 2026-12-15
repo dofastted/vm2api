@@ -36,9 +36,9 @@
    "src/lib/http/respond.mjs"
   ],
   "shared_schema_and_config": [
-   "src/config/",
-   "src/lib/db/pg/migrations-runner.mjs",
-   "src/lib/db/pg/pg-migrations/"
+   "config/",
+   "migrations/",
+   "src/lib/db/pg/migrations-runner.mjs"
   ],
   "retained_go": [
    "worker/",

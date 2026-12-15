@@ -89,11 +89,11 @@ test('docker entrypoint honors KIN_RUST_DATAPLANE_MODE=all and KIN_RUST_DATAPLAN
 test('control-plane Dockerfiles cover every cross-directory Rust include_str!/include_bytes!', () => {
   const includes = findCrossDirRustIncludes(root)
   const repoRels = new Set(includes.map((entry) => entry.repoRel))
-  assert.ok(repoRels.has('src/config/claude-code-spec.json'), 'expected claude-code-spec.json include')
+  assert.ok(repoRels.has('config/claude-code-spec.json'), 'expected claude-code-spec.json include')
   assert.ok(repoRels.has('src/lib/admin/codex-kernel-updates.json'), 'expected codex-kernel-updates.json include')
   assert.ok(
-    [...repoRels].some((p) => p.startsWith('src/lib/db/pg/pg-migrations/')),
-    'expected pg-migrations include',
+    [...repoRels].some((p) => p.startsWith('migrations/')),
+    'expected migrations include',
   )
 
   const uncovered = findUncoveredRustIncludes(root, SCHEDULER_DOCKERFILES)

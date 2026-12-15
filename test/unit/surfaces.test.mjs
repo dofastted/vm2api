@@ -41,7 +41,7 @@ test('contracts/surfaces.json is self-consistent across crates, web features, ro
   assert.equal(resolveSrcOwner('src/lib/admin/panel-routes.mjs', doc)?.ownerId, 'composition_roots')
   assert.equal(resolveSrcOwner('src/lib/admin/panel-api.mjs', doc)?.ownerId, 'composition_roots')
   assert.equal(resolveSrcOwner('src/lib/admin/panel-tenant.mjs', doc)?.ownerId, 'node_shared_core')
-  assert.equal(resolveSrcOwner('src/config/routing.json', doc)?.ownerId, 'shared_schema_and_config')
+  assert.equal(resolveSrcOwner('config/routing.json', doc)?.ownerId, 'shared_schema_and_config')
 })
 
 test('validateRegistry catches unclassified src/script files, missing crates/features/groups/tables, and duplicates', (t) => {

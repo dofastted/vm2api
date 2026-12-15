@@ -183,7 +183,9 @@ async function fixtureNoIdentity() {
 }
 
 function liveFiles() {
-  const routingFile = path.join(projectRoot, 'src/config/routing.json')
+  const routingFile = fs.existsSync(path.join(projectRoot, 'config/routing.json'))
+    ? path.join(projectRoot, 'config/routing.json')
+    : path.join(projectRoot, 'src/config/routing.json')
   const routing = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
   const occ = normalizeOfficialCcConfig(routing.official_cc)
   record('routing.json telemetry publication is default off', occ.sync_telemetry === false)

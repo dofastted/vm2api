@@ -899,7 +899,19 @@ async fn jev_health(State(state): State<PanelState>) -> Response {
 // ------------------------------------------------------------------------------ distill rules
 
 fn distill_file(d: &P5Deps) -> std::path::PathBuf {
-    d.config_root.join("config").join("distill-rules.json")
+    let primary = d.config_root.join("config").join("distill-rules.json");
+    if primary.exists() {
+        return primary;
+    }
+    let legacy = d
+        .config_root
+        .join("src")
+        .join("config")
+        .join("distill-rules.json");
+    if legacy.exists() {
+        return legacy;
+    }
+    primary
 }
 
 /// distill-detect.mjs:428 `loadDistillRules(file)` (missing / unreadable → factory defaults).

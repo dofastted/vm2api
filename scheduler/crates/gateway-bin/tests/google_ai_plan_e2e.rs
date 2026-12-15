@@ -1082,7 +1082,7 @@ async fn spawn_controllable_google_server(
 async fn regression_ssot_routing_overlay_protocols_errors_and_truncation_e2e() {
     let dir = temp_test_dir("reg");
     let data_dir = dir.join("data");
-    let routing_path = dir.join("src").join("config").join("routing.json");
+    let routing_path = dir.join("config").join("routing.json");
     std::fs::create_dir_all(routing_path.parent().unwrap()).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
 
@@ -1116,7 +1116,7 @@ async fn regression_ssot_routing_overlay_protocols_errors_and_truncation_e2e() {
     )
     .unwrap();
 
-    // Use the REAL RuntimeViewStore watching `<project_root>/src/config/routing.json`!
+    // Use the REAL RuntimeViewStore watching `<project_root>/config/routing.json`!
     let fleet = RuntimeViewStore::new(
         RuntimeViewConfig {
             project_root: dir.clone(),
@@ -1422,7 +1422,7 @@ async fn regression_ssot_routing_overlay_protocols_errors_and_truncation_e2e() {
     );
 
     // ------------------------------------------------------------------------
-    // 2. SSOT routing.json path (`src/config/routing.json`) + forced reload on
+    // 2. SSOT routing.json path (`config/routing.json`) + forced reload on
     //    same-length consecutive PUT /config + Cookie admin auth!
     // ------------------------------------------------------------------------
     let put_cfg_1 = app

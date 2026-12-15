@@ -309,11 +309,12 @@ fn expected_slots(
     vm2_slot::engine::KERNEL_NATIVE_SLOT_COUNT.min(1f64.max(n))
 }
 
-/// `readRoutingConfigFile(projectRoot)` (`KIN_ROUTING_FILE` or `src/config/routing.json`).
+/// `readRoutingConfigFile(projectRoot)` (`KIN_ROUTING_FILE`, else `config/routing.json` with
+/// fallback to legacy `src/config/routing.json`).
 fn routing_file(root: &Path, env: &SlotEnv) -> Option<JsValue> {
     let over = env.trimmed("KIN_ROUTING_FILE");
     let file = if over.is_empty() {
-        root.join("src/config/routing.json")
+        crate::config::resolve_project_config_file(root, "routing.json")
     } else {
         PathBuf::from(over)
     };

@@ -83,13 +83,13 @@ fn generate_gemini_response_id() -> String {
     out
 }
 
-/// Default single-request prompt text byte ceiling on CRAGGemini ACP (`src/config/agy-acp-spec.json`).
+/// Default single-request prompt text byte ceiling on CRAGGemini ACP (`config/agy-acp-spec.json`).
 pub const DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES: usize = 190_000;
 
 /// Hard per-turn OOM text byte ceiling (`4 MiB`) enforced even under `AcpPromptOverflowPolicy::Truncate`.
 pub const DEFAULT_MAX_ACP_OOM_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Overflow policy for CRAGGemini ACP prompt text (`src/config/agy-acp-spec.json`).
+/// Overflow policy for CRAGGemini ACP prompt text (`config/agy-acp-spec.json`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpPromptOverflowPolicy {

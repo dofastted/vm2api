@@ -300,9 +300,9 @@ class SourceUpgradeStateTests(unittest.TestCase):
             "VERSION": "1.2.6\n",
             "CHANGELOG.md": "release history\n",
             "docker-compose.build.yml": "old compose\n",
-            "src/config/routing.json": "old routing\n",
-            "src/config/claude-code-spec.json": "old Claude protocol\n",
-            "src/config/agy-acp-spec.json": "old Gemini protocol\n",
+            "config/routing.json": "old routing\n",
+            "config/claude-code-spec.json": "old Claude protocol\n",
+            "config/agy-acp-spec.json": "old Gemini protocol\n",
         }
         for name, content in files.items():
             file = self.remote / name
@@ -315,8 +315,8 @@ class SourceUpgradeStateTests(unittest.TestCase):
         for name, content in {
             "VERSION": "1.2.7\n",
             "docker-compose.build.yml": "new compose\n",
-            "src/config/claude-code-spec.json": "new Claude protocol\n",
-            "src/config/agy-acp-spec.json": "new Gemini protocol\n",
+            "config/claude-code-spec.json": "new Claude protocol\n",
+            "config/agy-acp-spec.json": "new Gemini protocol\n",
         }.items():
             (self.remote / name).write_text(content)
         self.git(self.remote, "commit", "-qam", "new release")
@@ -378,14 +378,14 @@ compose() {
 
     def test_release_fetch_preserves_local_tags_and_nonconflicting_staged_edits(self):
         self.git(self.root, "tag", "-f", "v1.2.7", self.old)
-        (self.root / "src/config/routing.json").write_text("operator routing\n")
-        self.git(self.root, "add", "src/config/routing.json")
+        (self.root / "config/routing.json").write_text("operator routing\n")
+        self.git(self.root, "add", "config/routing.json")
         res = self.upgrade()
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self.git(self.root, "rev-parse", "HEAD").strip(), self.target)
         self.assertEqual(self.git(self.root, "rev-parse", "v1.2.7").strip(), self.old)
-        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "src/config/routing.json")
-        self.assertEqual((self.root / "src/config/agy-acp-spec.json").read_text(), "new Gemini protocol\n")
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "config/routing.json")
+        self.assertEqual((self.root / "config/agy-acp-spec.json").read_text(), "new Gemini protocol\n")
         self.assertEqual((self.root / ".dockerignore").read_text(), "*.md\n")
         self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
         self.assertEqual(self.calls(), ["build vm2api", "up -d --no-build --no-deps vm2api"])
@@ -401,8 +401,8 @@ compose() {
         self.assertEqual(self.calls(), [])
 
     def test_failed_build_restores_branch_environment_and_staging(self):
-        (self.root / "src/config/routing.json").write_text("operator routing\n")
-        self.git(self.root, "add", "src/config/routing.json")
+        (self.root / "config/routing.json").write_text("operator routing\n")
+        self.git(self.root, "add", "config/routing.json")
         (self.root / ".env").rename(self.root / "operator.env")
         (self.root / ".env").symlink_to("operator.env")
         res = self.upgrade("checkout_tag v1.2.7\nenv_set KEEP prepared\nstart_stack\n", TEST_FAIL_BUILD="1")
@@ -411,7 +411,7 @@ compose() {
         self.assertEqual((self.root / "VERSION").read_text(), "1.2.6\n")
         self.assertTrue((self.root / ".env").is_symlink())
         self.assertEqual((self.root / ".env").read_text(), "KEEP=operator\n")
-        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "src/config/routing.json")
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "config/routing.json")
         self.assertEqual(self.calls(), ["build vm2api"])
         self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
         self.assertEqual(list(self.scratch.iterdir()), [])
@@ -419,35 +419,35 @@ compose() {
     def release_changing_routing(self):
         """Publish v1.2.8, a release that also changes the panel-written routing.json."""
         self.git(self.remote, "checkout", "-q", "--detach", self.target)
-        (self.remote / "src/config/routing.json").write_text("new routing\n")
+        (self.remote / "config/routing.json").write_text("new routing\n")
         self.git(self.remote, "commit", "-qam", "release that changes routing")
         self.git(self.remote, "tag", "v1.2.8")
         self.git(self.remote, "checkout", "-q", "production")
 
     def test_operator_routing_edit_survives_a_release_that_changes_it(self):
         self.release_changing_routing()
-        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        (self.root / "config/routing.json").write_text("operator routing\n")
         res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual((self.root / "src/config/routing.json").read_text(), "operator routing\n")
-        self.assertEqual((self.root / "src/config/agy-acp-spec.json").read_text(), "new Gemini protocol\n")
+        self.assertEqual((self.root / "config/routing.json").read_text(), "operator routing\n")
+        self.assertEqual((self.root / "config/agy-acp-spec.json").read_text(), "new Gemini protocol\n")
         self.assertEqual((self.root / "VERSION").read_text(), "1.2.7\n")
-        self.assertIn("src/config/routing.json", res.stderr + res.stdout)
+        self.assertIn("config/routing.json", res.stderr + res.stdout)
 
     def test_unedited_routing_follows_a_release_that_changes_it(self):
         self.release_changing_routing()
         res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual((self.root / "src/config/routing.json").read_text(), "new routing\n")
+        self.assertEqual((self.root / "config/routing.json").read_text(), "new routing\n")
 
     def test_failed_build_restores_an_operator_routing_edit_the_release_changed(self):
         self.release_changing_routing()
-        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        (self.root / "config/routing.json").write_text("operator routing\n")
         res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n", TEST_FAIL_BUILD="1")
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
         self.assertEqual((self.root / "VERSION").read_text(), "1.2.6\n")
-        self.assertEqual((self.root / "src/config/routing.json").read_text(), "operator routing\n")
+        self.assertEqual((self.root / "config/routing.json").read_text(), "operator routing\n")
         self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_failed_recreation_keeps_target_source(self):
@@ -479,7 +479,7 @@ compose() {
         self.assertEqual(self.calls(), ["build vm2api", "up -d --no-build --no-deps vm2api"])
 
     def test_locally_edited_protocol_specs_are_rejected(self):
-        spec = self.root / "src/config/agy-acp-spec.json"
+        spec = self.root / "config/agy-acp-spec.json"
         spec.write_text("operator protocol\n")
         res = self.upgrade()
         self.assertNotEqual(res.returncode, 0)
@@ -502,7 +502,7 @@ compose() {
 
     def test_release_cannot_replace_the_active_env_symlink_target(self):
         (self.root / ".env").unlink()
-        (self.root / ".env").symlink_to("src/config/agy-acp-spec.json")
+        (self.root / ".env").symlink_to("config/agy-acp-spec.json")
         res = self.upgrade()
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual((self.root / ".env").read_text(), "old Gemini protocol\n")

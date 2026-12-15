@@ -299,7 +299,7 @@ pub enum DataUrlMode {
     Keep,
 }
 
-/// Default single-request Turn-1 UTF-8 byte ceiling on CRAGGemini ACP (`src/config/agy-acp-spec.json`).
+/// Default single-request Turn-1 UTF-8 byte ceiling on CRAGGemini ACP (`config/agy-acp-spec.json`).
 pub const DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES: usize = 190_000;
 
 /// Inbound system prompt placement policy (`routing.compatibility.craggemini_system_placement`).

@@ -234,7 +234,7 @@ pub fn load_jev_builtins_graceful(project_root: &Path, data_dir: &Path) -> Arc<J
 }
 
 fn load_distill_rules_raw(project_root: &Path) -> Option<JsValue> {
-    for rel in ["src/config/distill-rules.json", "config/distill-rules.json"] {
+    for rel in ["config/distill-rules.json", "src/config/distill-rules.json"] {
         let path = project_root.join(rel);
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(parsed) = js_parse(&raw) {

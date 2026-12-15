@@ -118,10 +118,12 @@ fn panel_role_from_gateway(role: GatewayRole) -> HandoverRole {
 }
 
 /// Base directory whose `config/` holds `distill-rules.json` / `intercept-rules.json`.
+/// Prefers `<project_root>/config/` and falls back to legacy `<project_root>/src/config/`.
 fn panel_config_root(project_root: &Path) -> std::path::PathBuf {
-    let src = project_root.join("src");
-    if src.join("config").is_dir() {
-        src
+    if project_root.join("config").is_dir() {
+        project_root.to_path_buf()
+    } else if project_root.join("src").join("config").is_dir() {
+        project_root.join("src")
     } else {
         project_root.to_path_buf()
     }

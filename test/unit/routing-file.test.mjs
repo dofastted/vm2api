@@ -27,11 +27,11 @@ function withEnv(key, value, fn) {
   }
 }
 
-test('routingConfigFile prefers KIN_ROUTING_FILE then src/config/routing.json', () => {
+test('routingConfigFile prefers KIN_ROUTING_FILE then config/routing.json', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-file-'))
   try {
     withEnv('KIN_ROUTING_FILE', '', () => {
-      assert.equal(routingConfigFile(root), path.join(root, 'src', 'config', 'routing.json'))
+      assert.equal(routingConfigFile(root), path.join(root, 'config', 'routing.json'))
     })
     withEnv('KIN_ROUTING_FILE', '/tmp/custom-routing.json', () => {
       assert.equal(routingConfigFile(root), '/tmp/custom-routing.json')
@@ -41,20 +41,25 @@ test('routingConfigFile prefers KIN_ROUTING_FILE then src/config/routing.json', 
   }
 })
 
-test('readRoutingConfigFile reads src/config and ignores project/config', () => {
+test('readRoutingConfigFile prefers config/routing.json and falls back to legacy src/config/routing.json', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-read-'))
   try {
     fs.mkdirSync(path.join(root, 'config'), { recursive: true })
     fs.mkdirSync(path.join(root, 'src', 'config'), { recursive: true })
-    fs.writeFileSync(path.join(root, 'config', 'routing.json'), JSON.stringify({ stale: true }))
+    fs.writeFileSync(path.join(root, 'src', 'config', 'routing.json'), JSON.stringify({ legacy: true }))
     fs.writeFileSync(
-      path.join(root, 'src', 'config', 'routing.json'),
+      path.join(root, 'config', 'routing.json'),
       JSON.stringify({ compatibility: { persona_preset: 'official_full' } }),
     )
     withEnv('KIN_ROUTING_FILE', '', () => {
       const doc = readRoutingConfigFile(root)
-      assert.equal(doc.stale, undefined)
+      assert.equal(doc.legacy, undefined)
       assert.equal(doc.compatibility.persona_preset, 'official_full')
+    })
+    fs.rmSync(path.join(root, 'config', 'routing.json'))
+    withEnv('KIN_ROUTING_FILE', '', () => {
+      const doc = readRoutingConfigFile(root)
+      assert.equal(doc.legacy, true)
     })
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
@@ -148,8 +153,8 @@ test('maxRequestBytes uses the panel MiB value and clamps it', () => {
 test('readRoutingConfigFile identifies invalid JSON', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-invalid-'))
   try {
-    fs.mkdirSync(path.join(root, 'src', 'config'), { recursive: true })
-    fs.writeFileSync(path.join(root, 'src', 'config', 'routing.json'), '{invalid')
+    fs.mkdirSync(path.join(root, 'config'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'config', 'routing.json'), '{invalid')
     withEnv('KIN_ROUTING_FILE', '', () => {
       assert.throws(() => readRoutingConfigFile(root), /Routing config .*invalid JSON/)
     })

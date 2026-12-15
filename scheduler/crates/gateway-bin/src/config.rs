@@ -307,7 +307,7 @@ impl Default for GatewayConfig {
         let run_dir = data_dir.join("run");
         Self {
             node_script: project_root.join("src").join("server.mjs"),
-            routing_file: project_root.join("src").join("config").join("routing.json"),
+            routing_file: resolve_project_config_file(&project_root, "routing.json"),
             project_root,
             data_dir,
             listen_host: "0.0.0.0".to_owned(),
@@ -459,7 +459,7 @@ impl GatewayConfig {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| project_root.join("src").join("config").join("routing.json"));
+            .unwrap_or_else(|| resolve_project_config_file(&project_root, "routing.json"));
 
         let bootstrap_lock_fd = std::env::var("VM2API_BOOTSTRAP_LOCK_FD")
             .ok()
@@ -560,6 +560,22 @@ impl GatewayConfig {
             redis_connect_timeout_ms: self.redis_connect_timeout_ms,
         }
     }
+}
+
+/// Resolve a project config file preferring `<project_root>/config/<file_name>`,
+/// falling back to the legacy `<project_root>/src/config/<file_name>` layout only
+/// when the root file does not exist and the legacy file does (preserves compatibility
+/// with legacy host bind mounts without introducing directory symlinks).
+pub fn resolve_project_config_file(project_root: &std::path::Path, file_name: &str) -> PathBuf {
+    let primary = project_root.join("config").join(file_name);
+    if primary.exists() {
+        return primary;
+    }
+    let legacy = project_root.join("src").join("config").join(file_name);
+    if legacy.exists() {
+        return legacy;
+    }
+    primary
 }
 
 /// Parse `KIN_RATE_CAP` / `KIN_RATE_REFILL` matching `src/lib/core/config.mjs:255-257`.

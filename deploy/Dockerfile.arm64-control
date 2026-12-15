@@ -33,8 +33,8 @@ RUN apt-get update \
     && rustup target add --toolchain "${RUST_VERSION}" aarch64-unknown-linux-musl
 WORKDIR /src/scheduler
 COPY scheduler/ ./
-COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
-COPY src/lib/db/pg/pg-migrations/ /src/src/lib/db/pg/pg-migrations/
+COPY config/claude-code-spec.json /src/config/claude-code-spec.json
+COPY migrations/ /src/migrations/
 COPY src/lib/admin/codex-kernel-updates.json /src/src/lib/admin/codex-kernel-updates.json
 # Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`;
 # cluster-bin-amd64 keeps static Go kin-egress as fallback unless the kin-proxy-linux-amd64
@@ -93,6 +93,8 @@ WORKDIR /opt/vm2api
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY src ./src
+COPY config/ /opt/vm2api/config/
+COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
 COPY deploy/payload.json ./deploy/payload.json
@@ -123,7 +125,9 @@ COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
     /opt/vm2api/image-wrap-cli/cli-node \
     && rm -f /opt/vm2api/src/lib/oauth/auth.js \
-    && cp -a /opt/vm2api/src/config /opt/vm2api/image-config \
+    && cp -a /opt/vm2api/config /opt/vm2api/image-config \
+    && mkdir -p /opt/vm2api/src/lib/db/pg \
+    && ln -s /opt/vm2api/migrations /opt/vm2api/src/lib/db/pg/pg-migrations \
     && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share \
     && python3 /opt/vm2api/deploy/check-x86-deps.py /opt/vm2api/image-bin \
        /opt/vm2api/image-wrap-cli /opt/vm2api/image-crag /opt/vm2api/cluster-bin-amd64

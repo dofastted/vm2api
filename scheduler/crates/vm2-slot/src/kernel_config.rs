@@ -103,7 +103,9 @@ pub const REMOTE_LIVE_DIR: &str = "/opt/kin-live";
 pub const CONTAINER_CLI_NODE_BIN: &str = "/home/kincli/.kin/cli-node";
 pub const CONTAINER_CC_NODE_BIN: &str = "/home/kincli/.kin/cc-node";
 /// `routing.json` under the project when `KIN_ROUTING_FILE` is unset.
-pub const ROUTING_FILE_REL: &str = "src/config/routing.json";
+pub const ROUTING_FILE_REL: &str = "config/routing.json";
+/// Legacy `routing.json` fallback path for older mounts / checkouts.
+pub const LEGACY_ROUTING_FILE_REL: &str = "src/config/routing.json";
 const PANEL_EFFORTS: [&str; 6] = ["off", "low", "medium", "high", "xhigh", "max"];
 const MODE_B_BUILDER_PROFILES: [&str; 4] = ["auto", "eco", "balanced", "performance"];
 
@@ -813,7 +815,7 @@ pub struct KernelCtx<'a> {
     pub project_root: &'a str,
     pub env: &'a SlotEnv,
     /// Parsed routing file, consulted only when the caller passes no routing
-    /// (Node reads `KIN_ROUTING_FILE` / `src/config/routing.json` there).
+    /// (Node reads `KIN_ROUTING_FILE` / `config/routing.json` with legacy `src/config/routing.json` fallback).
     pub routing_file: Option<&'a JsValue>,
     /// `getModelPolicy().models`.
     pub model_policy_models: Option<&'a JsObject>,
@@ -832,12 +834,15 @@ pub struct KernelCtx<'a> {
 /// (`None` on any error, like `routingFor`'s catch).
 pub fn read_routing_file(project_root: &str, env: &SlotEnv) -> Option<JsValue> {
     let over = env.trimmed("KIN_ROUTING_FILE");
-    let file = if over.is_empty() {
-        jspath::join(&[project_root, ROUTING_FILE_REL])
-    } else {
-        over
-    };
-    jsjson::parse(&fs::read_to_string(file).ok()?).ok()
+    if !over.is_empty() {
+        return jsjson::parse(&fs::read_to_string(over).ok()?).ok();
+    }
+    let primary = jspath::join(&[project_root, ROUTING_FILE_REL]);
+    if let Ok(raw) = fs::read_to_string(&primary) {
+        return jsjson::parse(&raw).ok();
+    }
+    let legacy = jspath::join(&[project_root, LEGACY_ROUTING_FILE_REL]);
+    jsjson::parse(&fs::read_to_string(legacy).ok()?).ok()
 }
 
 /// Result of `resolveSlotClaude`.

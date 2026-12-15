@@ -75,7 +75,19 @@ impl RuntimeViewConfig {
         let routing_file = if cfg.routing_file.is_absolute() {
             cfg.routing_file.clone()
         } else {
-            cfg.project_root.join(&cfg.routing_file)
+            let candidate = cfg.project_root.join(&cfg.routing_file);
+            if !candidate.exists()
+                && cfg.routing_file == std::path::Path::new("config/routing.json")
+            {
+                let legacy = cfg
+                    .project_root
+                    .join("src")
+                    .join("config")
+                    .join("routing.json");
+                if legacy.exists() { legacy } else { candidate }
+            } else {
+                candidate
+            }
         };
         Self {
             project_root: cfg.project_root.clone(),

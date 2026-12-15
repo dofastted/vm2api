@@ -142,10 +142,10 @@ exec ${realGit} "$@"
     fs.writeFileSync(path.join(root, 'VERSION'), '1.2.6\n')
     fs.writeFileSync(bootVersion, 'v1.2.6')
     fs.writeFileSync(path.join(root, '.env'), `VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n${dotEnvExtra}`)
-    fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
-    fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'operator config\n')
+    fs.mkdirSync(path.join(root, 'config'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'config/routing.json'), 'operator config\n')
     fs.writeFileSync(
-      path.join(root, 'src/config/claude-code-spec.json'),
+      path.join(root, 'config/claude-code-spec.json'),
       JSON.stringify({ claude_version: '2.1.321' }) + '\n',
     )
     fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'old compose\n')
@@ -163,8 +163,8 @@ exec ${realGit} "$@"
       fs.writeFileSync(path.join(root, '.gitignore'), 'operator.conf\n')
       fs.writeFileSync(path.join(root, '.dockerignore'), '*.md\n')
       fs.writeFileSync(path.join(root, 'Dockerfile'), 'FROM scratch\n')
-      fs.writeFileSync(path.join(root, 'src/config/agy-acp-spec.json'), 'old Gemini protocol\n')
-      fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'old routing\n')
+      fs.writeFileSync(path.join(root, 'config/agy-acp-spec.json'), 'old Gemini protocol\n')
+      fs.writeFileSync(path.join(root, 'config/routing.json'), 'old routing\n')
       if (linkedEnvChange) {
         fs.mkdirSync(path.join(root, 'a'))
         fs.mkdirSync(path.join(root, 'b'))
@@ -175,15 +175,15 @@ exec ${realGit} "$@"
         fs.symlinkSync('active/config.env', path.join(root, '.env'))
         await git('add', '.env', 'active', 'a', 'b')
       }
-      await git('add', 'src/config', 'VERSION', '.gitignore', '.dockerignore', 'Dockerfile', 'docker-compose.build.yml')
+      await git('add', 'config', 'VERSION', '.gitignore', '.dockerignore', 'Dockerfile', 'docker-compose.build.yml')
       await git('commit', '-qm', 'old release')
       await git('checkout', '--detach')
       fs.writeFileSync(path.join(root, 'VERSION'), '1.2.7\n')
-      fs.writeFileSync(path.join(root, 'src/config/agy-acp-spec.json'), 'new Gemini protocol\n')
-      fs.writeFileSync(path.join(root, 'src/config/claude-code-spec.json'), '{"claude_version":"2.1.337"}\n')
+      fs.writeFileSync(path.join(root, 'config/agy-acp-spec.json'), 'new Gemini protocol\n')
+      fs.writeFileSync(path.join(root, 'config/claude-code-spec.json'), '{"claude_version":"2.1.337"}\n')
       fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'new compose\n')
       // Keep the routing file unchanged so an ordinary operator edit can carry.
-      if (cleanRouting || routingConflict) fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'new routing\n')
+      if (cleanRouting || routingConflict) fs.writeFileSync(path.join(root, 'config/routing.json'), 'new routing\n')
       if (linkedEnvChange) {
         fs.unlinkSync(path.join(root, 'active'))
         fs.symlinkSync('b', path.join(root, 'active'))
@@ -197,7 +197,7 @@ exec ${realGit} "$@"
       await git('tag', 'v1.2.7')
       await git('checkout', 'production')
       if (!cleanRouting || routingConflict) {
-        fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'operator config\n')
+        fs.writeFileSync(path.join(root, 'config/routing.json'), 'operator config\n')
       }
       if (conflict === 'ignored') fs.writeFileSync(path.join(root, 'operator.conf'), 'operator secret\n')
       if (conflict === 'staged') {
@@ -256,15 +256,15 @@ exec ${realGit} "$@"
       head: source ? (await git('branch', '--show-current')).stdout.trim() : null,
       composeIndex: source ? (await git('show', ':docker-compose.build.yml')).stdout : null,
       composeWork: fs.readFileSync(path.join(root, 'docker-compose.build.yml'), 'utf8'),
-      agy: source ? fs.readFileSync(path.join(root, 'src/config/agy-acp-spec.json'), 'utf8') : null,
+      agy: source ? fs.readFileSync(path.join(root, 'config/agy-acp-spec.json'), 'utf8') : null,
       ignore: source ? fs.readFileSync(path.join(root, '.dockerignore'), 'utf8') : null,
       temporaryIgnore: fs.existsSync(path.join(root, 'Dockerfile.dockerignore')),
       operatorFile: fs.existsSync(path.join(root, 'operator.conf'))
         ? fs.readFileSync(path.join(root, 'operator.conf'), 'utf8')
         : null,
-      routing: fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'),
-      claudeCodeSpec: fs.existsSync(path.join(root, 'src/config/claude-code-spec.json'))
-        ? fs.readFileSync(path.join(root, 'src/config/claude-code-spec.json'), 'utf8')
+      routing: fs.readFileSync(path.join(root, 'config/routing.json'), 'utf8'),
+      claudeCodeSpec: fs.existsSync(path.join(root, 'config/claude-code-spec.json'))
+        ? fs.readFileSync(path.join(root, 'config/claude-code-spec.json'), 'utf8')
         : '',
       cragOverlays: fs
         .readdirSync(root)
@@ -331,7 +331,7 @@ test('operator-edited routing.json survives a release that also changes it while
   assert.equal(result.routing, 'operator config\n')
   assert.equal(result.agy, 'new Gemini protocol\n')
   assert.equal(JSON.parse(result.claudeCodeSpec).claude_version, '2.1.337')
-  assert.match(result.stderr, /Kept the operator-modified src\/config\/routing\.json/)
+  assert.match(result.stderr, /Kept the operator-modified config\/routing\.json/)
 })
 
 test('failed build restores both the checkout and an operator edit the release also changed', async () => {

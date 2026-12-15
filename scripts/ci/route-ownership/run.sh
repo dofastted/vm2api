@@ -8,7 +8,7 @@ MODE=${1:?default|all|node}; shift || true
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../../.." && pwd)
 : "${GATEWAY_BIN:?path to kin-gateway}" "${DATABASE_URL:?}" "${REDIS_URL:?}" "${PROBE_KEY:?}" "${PROBE_SECRET:?}"
 PORT=${PROBE_PORT:-18787}; NODE_PORT=${PROBE_NODE_PORT:-18788}; INTERNAL_TOKEN=route-ownership-probe
-WORK=$(mktemp -d); mkdir -p "$WORK/src/config" "$WORK/data/run"; cp "$REPO"/src/config/*.json "$WORK/src/config/" 2>/dev/null || true
+WORK=$(mktemp -d); mkdir -p "$WORK/config" "$WORK/data/run"; cp "$REPO"/config/*.json "$WORK/config/" 2>/dev/null || true
 HITS="$WORK/node-stub.hits"
 python3 "$HERE/node-stub.py" "$NODE_PORT" "$HITS" & STUB=$!
 # default = no ownership env at all (the shipped default: pure Rust, zero Node, unknown routes 404);

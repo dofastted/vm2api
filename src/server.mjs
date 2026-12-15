@@ -30,7 +30,7 @@ import {
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
-import { loadConfig, reloadActiveVm, routingConfigFile } from './lib/core/config.mjs'
+import { loadConfig, reloadActiveVm, resolveProjectConfigFile, routingConfigFile } from './lib/core/config.mjs'
 import { createGeminiCragSubscription } from './lib/gemini/subscription.mjs'
 import { createGeminiScheduler } from './lib/gemini/scheduler.mjs'
 import {
@@ -513,7 +513,7 @@ const jevUsageRepo = new JevUsageRepo()
 const refusalDeviceBlocksRepo = new RefusalDeviceBlocksRepo()
 const refusalGuardsRepo = new RefusalGuardsRepo()
 installJevUsageRecorder((event) => jevUsageRepo.record(event))
-const distillRulesFile = path.join(cfg.paths.root, 'config', 'distill-rules.json')
+const distillRulesFile = resolveProjectConfigFile('distill-rules.json', cfg.paths.project)
 try {
   cfg.distill = await loadDistillRulesFromSettings(getDb(), getCacheRuntime(), { file: distillRulesFile })
 } catch (e) {
@@ -3290,7 +3290,9 @@ const pub = {
 }
 // Never persist the raw API key. Public snapshot only.
 runAtActivation('gateway-public-config', () => {
-  atomicWriteJson(path.join(cfg.paths.root, 'config', 'gateway-v2.public.json'), pub)
+  const pubFile = resolveProjectConfigFile('gateway-v2.public.json', cfg.paths.project)
+  fs.mkdirSync(path.dirname(pubFile), { recursive: true })
+  atomicWriteJson(pubFile, pub)
 })
 
 process.on('uncaughtException', (e) => console.error('[uncaught]', e))
