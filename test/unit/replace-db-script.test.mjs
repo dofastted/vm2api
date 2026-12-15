@@ -35,7 +35,7 @@ test('docker-compose.yml sets PG18 shm_size, safe parameterized tuning flags, pg
   assert.match(compose, /pg_stat_statements\.max=5000/)
   assert.match(compose, /pg_stat_statements\.track=top/)
   assert.match(compose, /--maxmemory-policy[\s\S]*\$\{REDIS_MAXMEMORY_POLICY:-volatile-lru\}/)
-  assert.match(compose, /redis-cli -a .*--no-auth-warning ping \| grep -q PONG/)
+  assert.match(compose, /redis-cli (?:--no-auth-warning -a |-a .*--no-auth-warning).*ping \| grep -q PONG/)
 })
 
 test('docker-compose.local.yml mounts local PG and Redis directories cleanly', () => {
