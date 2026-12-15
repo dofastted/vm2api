@@ -5,6 +5,13 @@ services:
     container_name: ${BG_NAME:-vm2api}-${BG_COLOR:?run deploy/bluegreen/bg-deploy.sh}
     # 旧实例在后台排空，宽限要比排空长
     stop_grace_period: 3700s
+    # 槽位数据仍共享；共享 Codex 内核随控制面容器退出，不能跨颜色接管它的 socket。
+    volumes:
+      - type: volume
+        source: codex_run
+        target: /opt/vm2api/vms/run
+        volume:
+          nocopy: true
     environment:
       PORT: "${BG_PORT}"
       # kin-gateway 内嵌 Node 按颜色隔离 loopback 端口（由 bg-deploy.sh 安全计算，防止 5 位端口 u16 溢出及冲突）
@@ -28,3 +35,7 @@ services:
       KIN_REDACT_SOCK: /opt/vm2api/data/redact/kin-redact-${BG_COLOR}.sock
       KIN_REDACT_CAP_FILE: /opt/vm2api/data/redact/capability-${BG_COLOR}
       KIN_REDACT_BIN: /opt/vm2api/image-bin/kin-redact
+
+volumes:
+  # bg-deploy.sh 为每个颜色指定不同的 Compose 项目名。
+  codex_run:
