@@ -33,12 +33,14 @@
   },
   "api_endpoint_models": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "api_endpoints": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "api_key_pool_bindings": {
@@ -79,7 +81,8 @@
   },
   "codex_slot_runtime": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "crag_shop_orders": {

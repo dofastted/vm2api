@@ -427,6 +427,14 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         return handle_internal_gateway_restoring(&state, req).await;
     }
 
+    // 1e. CORS preflight `OPTIONS *` (`src/server.mjs:2759`, before Standby/Draining guards)
+    if method == Method::OPTIONS && state.route_ownership.other_owned_by_rust() {
+        return crate::cp_routes::other_routes::handle_options_preflight(
+            req.headers(),
+            state.runtime_meta.base_url.as_deref(),
+        );
+    }
+
     // 2. Blue-green Standby / Draining / Shutting-down guards matching `src/server.mjs:2575-2633`
     let role = state.handover.role();
     if role != GatewayRole::Leader
@@ -487,13 +495,18 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
             || path.starts_with("/v1beta/")
             || path == "/messages"
             || path == "/chat/completions"
+            || path == "/completions"
             || path == "/responses")
     {
         return restore_in_progress_429_response();
     }
 
-    // 3c. Native Leader `GET /health` & `GET /v1/meta` (`src/server.mjs:2705-2744`)
+    // 3c. Native Leader `GET /health`, `GET /` (when `other` is rust-owned), & `GET /v1/meta`
+    //     (`src/server.mjs:2870-2911`)
     if method == Method::GET && path == "/health" {
+        return handle_leader_health(&state);
+    }
+    if method == Method::GET && path == "/" && state.route_ownership.other_owned_by_rust() {
         return handle_leader_health(&state);
     }
     if method == Method::GET && path == "/v1/meta" {
@@ -545,18 +558,35 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         }
     }
 
-    // 4b'. Native Rust Control Plane (`/api/panel/*`, `/admin/*`, static `web/dist`) dispatched
-    //      strictly according to `RouteOwnership` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`).
+    // 4b'. Native Rust Control Plane (`/api/integration/*`, `/api/panel/*`, `/admin/*`, static
+    //      `web/dist`) dispatched strictly according to `RouteOwnership`
+    //      (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`).
     if let Some(cp) = state.control_plane.as_ref() {
+        if (path == "/api/integration" || path.starts_with("/api/integration/"))
+            && state.route_ownership.owner_of("integration") == crate::route_manifest::Owner::Rust
+        {
+            let _inflight = inflight;
+            return cp.dispatch_integration(req).await;
+        }
         if state
             .route_ownership
             .should_serve_control_plane_http_in_rust(method.as_str(), &path)
             || state
                 .route_ownership
-                .should_serve_static_console_in_rust(method.as_str(), &path)
+                .should_serve_other_admin_in_rust(method.as_str(), &path)
         {
             let _inflight = inflight;
             return cp.dispatch_http(req).await;
+        }
+        if state
+            .route_ownership
+            .should_serve_static_console_in_rust(method.as_str(), &path)
+        {
+            let req_headers = req.headers().clone();
+            if let Some(resp) = cp.try_serve_web_dist(&method, &path, &req_headers).await {
+                let _inflight = inflight;
+                return resp;
+            }
         }
     }
 
@@ -701,8 +731,28 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         }
     }
 
+    // 5e. Wave 4.2 native Rust inference routes:
+    //     - `POST /v1/completions` | `/completions` (OpenAI legacy text completions bridge)
+    //     - `POST /v1/gemini/sessions/:sessionId` (Gemini sticky session turn)
+    if state.dataplane_platforms.any_enabled() && method == Method::POST {
+        if path == "/v1/completions" || path == "/completions" {
+            return crate::cp_routes::inference_extra::handle_openai_completions_http(
+                &state, req, inflight,
+            )
+            .await;
+        }
+        if let Some(session_id) =
+            crate::cp_routes::inference_extra::parse_gemini_session_path(&path)
+        {
+            return crate::cp_routes::inference_extra::handle_gemini_session_post(
+                &state, session_id, req, inflight,
+            )
+            .await;
+        }
+    }
+
     // 6. Full-protocol unified Rust dataplane dispatch across Anthropic, OpenAI Chat,
-    //    OpenAI Responses (+ count_tokens / input_tokens), Gemini `/v1beta/models/*`,
+    //    OpenAI Responses (+ count_tokens / input_tokens), Gemini `/v1beta/models/*` & `/v1/models/*`,
     //    AND standalone `/v1/google-ai-plan/*` (or explicit `x-vm2api-gemini-transport: google_ai_plan`).
     let is_explicit_gap =
         crate::google_ai_plan_routes::is_explicit_google_ai_plan_request(&path, req.headers());
@@ -712,8 +762,20 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         }
     }
 
-    // 7. All remaining routes (`/api/panel/*`, `/api/integration/*`, `/health`, `/v1/meta`, etc.)
-    //    transparently stream-proxy to hosted Node `127.0.0.1:8788`.
+    // 7. Catch-all `GET /**` 404 when `other` is owned by Rust (after static disk lookup and
+    //    every API/panel/inference route had its turn), otherwise transparently stream-proxy to
+    //    hosted Node `127.0.0.1:8788`.
+    if state
+        .route_ownership
+        .should_serve_catchall_in_rust(method.as_str(), &path)
+    {
+        return crate::cp_routes::other_routes::server_not_found_response(
+            &path,
+            req.headers(),
+            state.runtime_meta.base_url.as_deref(),
+        );
+    }
+
     proxy_http_streaming(&state, req, inflight).await
 }
 
@@ -1259,7 +1321,10 @@ fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndp
         "/v1/responses/input_tokens" | "/responses/input_tokens" => {
             Some(InboundEndpointKind::OpenAiResponsesInputTokens)
         }
-        _ if path.starts_with("/v1beta/models/") || path.starts_with("/models/") => {
+        _ if path.starts_with("/v1beta/models/")
+            || path.starts_with("/v1/models/")
+            || path.starts_with("/models/") =>
+        {
             if path.ends_with(":generateContent")
                 || path.ends_with(":streamGenerateContent")
                 || path.ends_with(":countTokens")
@@ -2099,7 +2164,7 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
     }
 }
 
-async fn handle_unified_http(
+pub(crate) async fn handle_unified_http(
     state: &GatewayHttpState,
     endpoint_kind: InboundEndpointKind,
     req: Request,

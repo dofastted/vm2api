@@ -51,8 +51,8 @@
    "group": "inference",
    "node_impl": "server.mjs:3129（handleProtocol openai.completions）",
    "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -258,8 +258,8 @@
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:465,468（正则 `(v1beta\\|v1)`）",
    "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -269,8 +269,8 @@
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:465,468",
    "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -280,8 +280,8 @@
    "group": "inference",
    "node_impl": "server.mjs:3064（isGeminiPublicPath lib/gemini/routes.mjs:494）；lib/gemini/routes.mjs:7757-7759",
    "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -291,8 +291,8 @@
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:7819,7825",
    "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -688,7 +688,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4088",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -699,7 +699,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4114",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -710,7 +710,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4144",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -721,7 +721,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4199",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -732,7 +732,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4213",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -743,7 +743,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4282",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -754,7 +754,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4308",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -765,7 +765,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4322",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -776,7 +776,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4342",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -787,7 +787,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:4342",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1117,7 +1117,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:10875",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1337,7 +1337,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:11311",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1348,7 +1348,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:11311",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1359,7 +1359,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:11337",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2360,7 +2360,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:7014",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2371,7 +2371,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:7020",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2635,7 +2635,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:7907",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2646,7 +2646,7 @@
    "node_impl": "lib/admin/panel-routes.mjs:8005",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4570,7 +4570,7 @@
    "node_impl": "lib/admin/artifact-routes.mjs:44（入口 lib/admin/panel-routes.mjs:3083）",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4581,7 +4581,7 @@
    "node_impl": "lib/admin/artifact-routes.mjs:67",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4592,7 +4592,7 @@
    "node_impl": "lib/admin/artifact-routes.mjs:82",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4603,7 +4603,7 @@
    "node_impl": "lib/admin/artifact-routes.mjs:82,87",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4614,7 +4614,7 @@
    "node_impl": "lib/admin/artifact-routes.mjs:125",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4834,7 +4834,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:395",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4845,7 +4845,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:395",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4856,7 +4856,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:400",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4867,7 +4867,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:400",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4878,7 +4878,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:410",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4889,7 +4889,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:413",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4900,7 +4900,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:421",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4911,7 +4911,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:424",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4922,7 +4922,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:433",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4933,7 +4933,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:433",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4944,7 +4944,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:439",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4955,7 +4955,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:439",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4966,7 +4966,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:445",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4977,7 +4977,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:453",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4988,7 +4988,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:463",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4999,7 +4999,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:472",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5010,7 +5010,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:472",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5021,7 +5021,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:476",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5032,7 +5032,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:476",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5043,7 +5043,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:483",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5054,7 +5054,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:483",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5065,7 +5065,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:493",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5076,7 +5076,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:493",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5087,7 +5087,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:513",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5098,7 +5098,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:513",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5109,7 +5109,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:529",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5120,7 +5120,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:544",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5131,7 +5131,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:554",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5142,7 +5142,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:562",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5153,7 +5153,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:565",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5164,7 +5164,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:565",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5175,7 +5175,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:565",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5186,7 +5186,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:569",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5197,7 +5197,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:575",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5208,7 +5208,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:575",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5219,7 +5219,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:600",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5230,7 +5230,7 @@
    "node_impl": "lib/admin/integration-routes.mjs:600",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5241,7 +5241,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:317",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5252,7 +5252,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:317",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5263,7 +5263,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:317",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5274,7 +5274,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:323",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5285,7 +5285,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:328",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5296,7 +5296,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:332",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5307,7 +5307,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:342",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5318,7 +5318,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:342",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5329,7 +5329,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:352",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5340,7 +5340,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:361",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5351,7 +5351,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:361",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5362,7 +5362,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:361",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5373,7 +5373,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:361",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5384,7 +5384,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:366",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5395,7 +5395,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:371",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5406,7 +5406,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:378",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5417,7 +5417,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:388",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5428,7 +5428,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:398",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5439,7 +5439,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:403",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5450,7 +5450,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:403",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5461,7 +5461,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:413",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5472,7 +5472,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:422",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5483,7 +5483,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:431",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5494,7 +5494,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:440",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5505,7 +5505,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:449",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5516,7 +5516,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:458",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5527,7 +5527,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:458",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5538,7 +5538,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:458",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5549,7 +5549,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:458",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5560,7 +5560,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:458",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5571,7 +5571,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:467",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5582,7 +5582,7 @@
    "node_impl": "lib/afo/integration-ext.mjs:467",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5615,7 +5615,7 @@
    "node_impl": "server.mjs:2792（`p === \"/\"`）",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5650,7 +5650,7 @@
    "node_impl": "server.mjs:2681-2683",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5663,7 +5663,7 @@
    "node_impl": "server.mjs:2777-2781；lib/http/web-dist.mjs:79,282",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5674,7 +5674,7 @@
    "node_impl": "server.mjs:3019-3023（panel-routes.mjs:2718 显式 return false 让给 server.mjs）",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5991,7 +5991,7 @@
    "node_impl": "lib/http/web-dist.mjs（server.mjs 静态文件兜底：web/dist 下任意文件，找不到再 404）",
    "owner_default": "node",
    "owner_all": "node",
-   "status": "todo",
+   "status": "ported",
    "owner_target": "rust"
   }
  ]

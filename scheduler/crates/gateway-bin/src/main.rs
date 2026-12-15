@@ -156,9 +156,9 @@ async fn run_gateway(
         }
     }
 
-    // 3b. Mount in-process Rust control plane ONLY when at least one control-plane route group
-    //     is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
-    let control_plane = if route_ownership.any_control_plane_rust() {
+    // 3b. Mount in-process Rust control plane ONLY when at least one control-plane or `other`
+    //     route group is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
+    let control_plane = if route_ownership.any_rust_mounted() {
         if let Some(w) = wired.as_ref() {
             Some(
                 ControlPlaneRuntime::start(&cfg, Arc::clone(&engine), w, Arc::clone(&handover))
@@ -226,11 +226,14 @@ async fn run_gateway(
 
     let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = http_shutdown_rx.await;
-            })
-            .await
+        if let Err(e) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = http_shutdown_rx.await;
+        })
+        .await
         {
             warn!(error = %e, "kin-gateway HTTP server exited with error");
         }

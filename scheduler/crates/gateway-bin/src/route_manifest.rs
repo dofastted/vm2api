@@ -81,6 +81,8 @@ pub struct RouteEntry {
     pub aliases: Vec<String>,
     pub group: String,
     pub status: RouteStatus,
+    #[serde(default)]
+    pub owner_default: Option<Owner>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,12 +270,13 @@ impl RouteManifest {
 #[derive(Debug, Clone, Default)]
 pub struct OwnerConfig {
     control_plane: Option<Owner>,
+    dataplane_all: bool,
     groups: BTreeMap<String, Owner>,
 }
 
 impl OwnerConfig {
-    /// `vars` is the process environment (or a test double): only `KIN_CONTROL_PLANE` and
-    /// `KIN_ROUTE_OWNER_<GROUP>` are read.
+    /// `vars` is the process environment (or a test double): `KIN_CONTROL_PLANE`,
+    /// `KIN_RUST_DATAPLANE_MODE`, and `KIN_ROUTE_OWNER_<GROUP>` are read.
     pub fn from_vars<I: IntoIterator<Item = (String, String)>>(
         manifest: &RouteManifest,
         vars: I,
@@ -288,6 +291,8 @@ impl OwnerConfig {
                 cfg.control_plane = Some(Owner::parse(&value).ok_or_else(|| {
                     format!("KIN_CONTROL_PLANE must be `rust` or `node`, got `{value}`")
                 })?);
+            } else if key == "KIN_RUST_DATAPLANE_MODE" {
+                cfg.dataplane_all = value.trim().eq_ignore_ascii_case("all");
             } else if let Some(suffix) = key.strip_prefix("KIN_ROUTE_OWNER_") {
                 if value.trim().is_empty() {
                     continue;
@@ -313,10 +318,17 @@ impl OwnerConfig {
 
     /// The owner an operator asked for, or `None` when the group was left alone.
     fn requested(&self, group: &str) -> Option<Owner> {
-        self.groups.get(group).copied().or_else(|| {
-            self.control_plane
-                .filter(|_| CONTROL_PLANE_GROUPS.contains(&group))
-        })
+        if let Some(owner) = self.groups.get(group).copied() {
+            return Some(owner);
+        }
+        if group == "inference" && self.dataplane_all {
+            return Some(Owner::Rust);
+        }
+        if group == "other" && self.dataplane_all && self.control_plane == Some(Owner::Rust) {
+            return Some(Owner::Rust);
+        }
+        self.control_plane
+            .filter(|_| CONTROL_PLANE_GROUPS.contains(&group))
     }
 
     /// Effective owner: an explicit request, otherwise `node` (today's behaviour).
@@ -390,10 +402,14 @@ impl RouteOwnership {
         Err(msg)
     }
 
-    /// True while any route that Rust does not itself serve is owned by Node.
+    /// True while any route is still owned by Node (unported, explicitly pinned to `node`, or a
+    /// default-Node route whose group was not switched to `rust`).
     pub fn needs_node(&self) -> bool {
         self.manifest.entries().iter().any(|e| {
-            self.owners.owner_of(&e.group) == Owner::Node && e.status != RouteStatus::Ported
+            self.owners.owner_of(&e.group) == Owner::Node
+                && (e.status != RouteStatus::Ported
+                    || self.owners.requested(&e.group) == Some(Owner::Node)
+                    || e.owner_default == Some(Owner::Node))
         })
     }
 
@@ -409,6 +425,42 @@ impl RouteOwnership {
         CONTROL_PLANE_GROUPS
             .iter()
             .any(|g| self.owners.owner_of(g) == Owner::Rust)
+    }
+
+    /// True when `ControlPlaneRuntime` should be mounted in `kin-gateway` (either a control-plane
+    /// group or `other` is owned by `rust`, or Node is completely disabled).
+    pub fn any_rust_mounted(&self) -> bool {
+        self.any_control_plane_rust()
+            || self.owners.owner_of("other") == Owner::Rust
+            || !self.needs_node()
+    }
+
+    /// True when the `other` route group (`OPTIONS *`, `GET /`, `GET /cc`, `POST /admin/models/refresh`,
+    /// `GET /**`) is owned by Rust (or Node is completely disabled).
+    pub fn other_owned_by_rust(&self) -> bool {
+        self.owners.owner_of("other") == Owner::Rust || !self.needs_node()
+    }
+
+    /// True when `POST /admin/models/refresh` (in the `other` group) should be handled by Rust.
+    pub fn should_serve_other_admin_in_rust(&self, method: &str, path: &str) -> bool {
+        self.other_owned_by_rust()
+            && method.eq_ignore_ascii_case("POST")
+            && path == "/admin/models/refresh"
+    }
+
+    /// True when a catch-all `GET`/`HEAD` request (`GET /**`) that did not match any static file
+    /// or API/inference route should receive Rust's 404 instead of forwarding to Node.
+    pub fn should_serve_catchall_in_rust(&self, method: &str, path: &str) -> bool {
+        if !self.other_owned_by_rust() {
+            return false;
+        }
+        if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+            return false;
+        }
+        if crate::cp_routes::other_routes::should_skip_web_dist_path(path) {
+            return false;
+        }
+        matches!(self.manifest.classify("GET", path), RouteClass::CatchAll)
     }
 
     /// True when an HTTP `(method, path)` belongs to a control-plane group assigned to `rust`
@@ -445,28 +497,19 @@ impl RouteOwnership {
         }
     }
 
-    /// True when the Rust control plane should serve static `web/dist` console assets & SPA
-    /// entry paths directly (only when `panel` is assigned to `rust` or Node is disabled).
+    /// True when the Rust control plane should try serving static `web/dist` console assets &
+    /// `/cc`/`/console` entries directly (`other=rust`, `panel=rust`, or Node disabled).
     pub fn should_serve_static_console_in_rust(&self, method: &str, path: &str) -> bool {
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
             return false;
         }
-        if self.owners.owner_of("panel") != Owner::Rust && self.needs_node() {
-            return false;
-        }
-        if path.starts_with("/api/")
-            || path.starts_with("/v1/")
-            || path.starts_with("/v1beta/")
-            || path.starts_with("/internal/")
-            || path == "/health"
-            || path == "/healthz"
-            || path == "/messages"
-            || path == "/chat/completions"
-            || path == "/responses"
+        if self.owners.owner_of("other") != Owner::Rust
+            && self.owners.owner_of("panel") != Owner::Rust
+            && self.needs_node()
         {
             return false;
         }
-        true
+        !crate::cp_routes::other_routes::should_skip_web_dist_path(path)
     }
 
     pub fn manifest(&self) -> &RouteManifest {
@@ -712,13 +755,18 @@ mod tests {
 
     #[test]
     fn a_group_cannot_be_flipped_to_rust_while_routes_are_unported() {
-        let m = RouteManifest::embedded();
+        let rows = format!(
+            "{},{}",
+            row("GET", "/api/integration/v1/ping", "integration", "todo"),
+            row("GET", "/api/panel/vms", "vm_cluster", "ported")
+        );
+        let m = manifest(&rows);
         let owners =
-            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_PANEL", "rust")])).unwrap();
-        let err = RouteOwnership::new(RouteManifest::embedded(), owners)
+            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_INTEGRATION", "rust")])).unwrap();
+        let err = RouteOwnership::new(manifest(&rows), owners)
             .validate()
             .unwrap_err();
-        assert!(err.contains("group `panel` is set to rust"), "{err}");
+        assert!(err.contains("group `integration` is set to rust"), "{err}");
         assert!(err.contains("not ported"), "{err}");
         assert!(
             !err.contains("vm_cluster"),

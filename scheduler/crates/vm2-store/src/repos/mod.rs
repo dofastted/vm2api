@@ -4,9 +4,11 @@
 
 pub mod account_runtime;
 pub mod accounts;
+pub mod api_endpoints;
 pub mod api_keys;
 pub mod backup_records;
 pub mod cluster_nodes;
+pub mod codex_slot_runtime;
 pub mod credential_lifecycles;
 pub mod daily_session_gate;
 pub mod evidence_files;

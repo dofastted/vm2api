@@ -3,6 +3,14 @@
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[
+    get("/api/panel/artifacts").done(),
+    get("/api/panel/artifacts/catalog").done(),
+    post("/api/panel/artifacts/link").same_origin().done(),
+    post("/api/panel/artifacts/links").same_origin().done(),
+    post("/api/panel/artifacts/package")
+        .same_origin()
+        .download()
+        .done(),
     get("/api/panel/crag-shop/access-pass").done(),
     get("/api/panel/crag-shop/activation-targets").done(),
     get("/api/panel/crag-shop/device/orders").public().done(),

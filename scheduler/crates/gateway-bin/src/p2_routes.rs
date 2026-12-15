@@ -1059,6 +1059,7 @@ pub async fn handle_me_usage(
 pub enum ModelsEndpointRoute {
     ListOpenAi { v1: bool },
     ListGeminiV1Beta,
+    ListGeminiSessions,
     Single { v1beta: bool },
 }
 
@@ -1067,6 +1068,7 @@ pub fn parse_models_route(path: &str) -> Option<(ModelsEndpointRoute, Option<Str
         "/v1/models" => Some((ModelsEndpointRoute::ListOpenAi { v1: true }, None)),
         "/models" => Some((ModelsEndpointRoute::ListOpenAi { v1: false }, None)),
         "/v1beta/models" => Some((ModelsEndpointRoute::ListGeminiV1Beta, None)),
+        "/v1/gemini/sessions" => Some((ModelsEndpointRoute::ListGeminiSessions, None)),
         _ => {
             if let Some(rest) = path.strip_prefix("/v1beta/models/") {
                 if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
@@ -1759,13 +1761,15 @@ pub async fn handle_models_route(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Response {
-    let err_proto =
-        match route {
-            ModelsEndpointRoute::ListGeminiV1Beta
-            | ModelsEndpointRoute::Single { v1beta: true } => WireProtocol::Gemini,
-            ModelsEndpointRoute::ListOpenAi { .. }
-            | ModelsEndpointRoute::Single { v1beta: false } => WireProtocol::OpenAiChat,
-        };
+    let err_proto = match route {
+        ModelsEndpointRoute::ListGeminiV1Beta | ModelsEndpointRoute::Single { v1beta: true } => {
+            WireProtocol::Gemini
+        }
+        ModelsEndpointRoute::ListOpenAi { .. }
+        | ModelsEndpointRoute::ListGeminiSessions
+        | ModelsEndpointRoute::Single { v1beta: false } => WireProtocol::OpenAiChat,
+    };
+    let is_gemini_sessions = matches!(route, ModelsEndpointRoute::ListGeminiSessions);
     let api_key =
         match authenticate_and_peek_quota(dp, state.rate_limiter.as_ref(), headers, uri, err_proto)
             .await
@@ -1803,6 +1807,40 @@ pub async fn handle_models_route(
                 return localized_error_response(err_proto, status, code, message);
             }
         };
+
+    // `GET /v1/gemini/sessions` requires a Gemini or all-access key (or a bound pool with Gemini envs),
+    // matching `src/lib/gemini/routes.mjs:8469-8496`.
+    if is_gemini_sessions {
+        let group = api_key.effective_group_type();
+        let pool_grants_gemini = pool_bound
+            && bound_pool.is_some_and(|p| {
+                p.members
+                    .iter()
+                    .any(|m| m.enabled && m.node_key.as_str().starts_with("gemini_env:"))
+            });
+        if !api_key.is_master_session()
+            && group != "gemini"
+            && group != "all"
+            && !pool_grants_gemini
+        {
+            let mut resp = (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": {
+                        "type": "permission_error",
+                        "code": "gemini_key_required",
+                        "message": "This endpoint requires a Gemini or all-access API key.",
+                    }
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::header::HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+    }
 
     let (claude_setting, gpt_setting, gemini_setting) = tokio::join!(
         dp.auth_store.read_setting_json("model_policy"),
@@ -1843,7 +1881,11 @@ pub async fn handle_models_route(
         }
     };
 
-    if backend_api {
+    if is_gemini_sessions {
+        for m in gemini_models {
+            push_unique(m);
+        }
+    } else if backend_api {
         for ep in dp.fleet_store.list_api_endpoints() {
             if !ep.enabled {
                 continue;
@@ -1978,15 +2020,29 @@ pub async fn handle_models_route(
         return (StatusCode::OK, Json(json!({ "models": models }))).into_response();
     }
 
-    (
+    let mut resp = (
         StatusCode::OK,
-        Json(json!({
-            "object": "list",
-            "data": catalog,
-            "source": "model-policy",
-        })),
+        Json(if is_gemini_sessions {
+            json!({
+                "object": "list",
+                "data": catalog,
+            })
+        } else {
+            json!({
+                "object": "list",
+                "data": catalog,
+                "source": "model-policy",
+            })
+        }),
     )
-        .into_response()
+        .into_response();
+    if is_gemini_sessions {
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::header::HeaderValue::from_static("no-store"),
+        );
+    }
+    resp
 }
 
 // ============================================================================

@@ -18,22 +18,26 @@
 //!     and triggers an immediate topology resync.
 
 use crate::config::GatewayConfig;
+use crate::cp_routes::CpRoutesState;
+use crate::cp_routes::integration_v1::IntegrationRuntime;
+use crate::cp_routes::jev_ops::{GatewayJevModelLister, GatewayJevRuntime};
+use crate::cp_routes::other_routes::WebDistServer;
 use crate::handover::{GatewayRole, HandoverCoordinator};
+use crate::proxy::GatewayRuntimeMeta;
 use crate::wiring::WiredGatewayRuntime;
 use async_trait::async_trait;
 use axum::Router;
-use axum::body::Body;
 use axum::extract::Request;
-use axum::http::StatusCode;
-use axum::http::header::{self, HeaderValue};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
+use reqwest::Client as ReqwestClient;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{AcquireRequest, NodeKey, UnrestRequest};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
@@ -47,11 +51,24 @@ use vm2_gemini_admin::collab::{NoScheduler, SchedulerView as GeminiSchedulerView
 use vm2_gemini_admin::gemini_host::host::HostClient;
 use vm2_gemini_admin::gemini_host::maintenance::MaintenanceClient;
 use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps};
+use vm2_gemini_admin::request::PanelRequest;
 use vm2_gemini_admin::terminal::TerminalBridge;
 use vm2_gemini_admin::terminal_ws::{GeminiTerminalWs, PanelTerminalTickets};
 use vm2_hostports::credentials::HostCredentialsService;
+use vm2_hostports::p6::P6Host;
+use vm2_hostports::settings::{PgSettingsKv, SettingsKv};
+use vm2_hostports::stores::{
+    AFO_BACKEND_MODE_KEY, AFO_SUPPLIER_TAGS_KEY, AfoBackendModeStore, GeminiSupplierTags,
+    SupplierTagStore,
+};
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
+use vm2_panel::handlers::proxies::{
+    EgressRunner, NodeList, PgProxyPersistence, ProxyService, SharedSlots,
+};
+use vm2_panel::handlers::slots::cache::ListCache;
+use vm2_panel::handlers::slots::detail::DetailFacts;
 use vm2_panel::handlers::slots::list::{SlotDataSource, SlotsService};
+use vm2_panel::handlers::slots::ops::{Answer as OpsAnswer, OpsError, SlotOpsRuntime};
 use vm2_panel::handlers::slots::sched::SlotSchedRuntime;
 use vm2_panel::handlers::slots::view::ListInputs;
 use vm2_panel::lifecycle::HandoverRole;
@@ -67,8 +84,30 @@ use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
 use vm2_panel::streams::{SchedulerEvent as PanelSchedulerEvent, SchedulerEventHub};
 use vm2_panel::usage::UsageDeps;
 use vm2_panel::{Env as PanelEnv, PanelConfig, PanelState, PanelStateBuilder};
+use vm2_proxyprobe::anthropic::Target as AnthropicProbeTarget;
+use vm2_proxyprobe::geo::{GeoEnv, HttpGeo};
+use vm2_proxyprobe::latency::HttpsTtfb;
+use vm2_proxyprobe::nodeio::SystemDialer;
+use vm2_proxyprobe::probe::{NoEgress, NoNodes, ProbeDeps, ProbeLoop};
+use vm2_proxyprobe::tls::Trust as ProbeTrust;
+use vm2_proxyprobe::wiring::LateNet;
+use vm2_review::jev::health::JudgeHealth;
+use vm2_slot::env::SlotEnv;
+use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit};
+use vm2_slot::identity::computer::KinComputer;
+use vm2_slot::identity::source::{EnvPepper, FixedPepper, SlotIdentity};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::to_serde;
+use vm2_slot::lifecycle::exit_adapter::FileSlots;
+use vm2_slot::lifecycle::{
+    Boot, BoxFut, CredentialPort, Deps as LifecycleDeps, Destroy, Diagnosis, ExitPort, Halt,
+    LifecycleSink, PanelPort, Reloaded, SchedulerPort, SlotLifecycle, SlotRuntime, StartOpts,
+    StepError, WatchdogPort,
+};
+use vm2_slot::machine_spec::SystemRandom;
+use vm2_slot::pg_mirror::PgVmMirror;
+use vm2_slot::proxy_pool::Pool as ProxyPool;
+use vm2_slot::trash::SlotTrash;
 use vm2_slot::util::SystemClock;
 use vm2_slot::vm_file::{Patch, VmStore, scan_vm_records};
 use vm2_store::Store as Vm2Store;
@@ -310,6 +349,7 @@ struct FileSlotData {
     project_root: PathBuf,
     routing: Arc<RoutingRuntime>,
     store: Vm2Store,
+    tags: Arc<SupplierTagStore>,
 }
 
 #[async_trait]
@@ -325,6 +365,7 @@ impl SlotDataSource for FileSlotData {
     async fn inputs(&self, records: &[Value], _bypass: bool) -> ListInputs {
         let mut inputs = ListInputs {
             routing: (*self.routing.current()).clone(),
+            supplier_tags: self.tags.map_for("vm").into_iter().collect(),
             ..ListInputs::default()
         };
         let slot_ids: Vec<String> = records
@@ -350,6 +391,21 @@ impl SlotDataSource for FileSlotData {
         inputs
     }
 
+    async fn detail_facts(&self, id: &str, _record: &Value, _bypass: bool) -> DetailFacts {
+        DetailFacts {
+            supplier_tag: self.tags.get("vm", id),
+            ..DetailFacts::default()
+        }
+    }
+
+    async fn supplier_tag(&self, id: &str) -> Option<Value> {
+        self.tags.get("vm", id)
+    }
+
+    fn has_lifecycle_tracker(&self) -> bool {
+        true
+    }
+
     fn project(&self) -> Option<String> {
         Some(self.project_root.to_string_lossy().into_owned())
     }
@@ -359,6 +415,10 @@ struct EmbeddedSlotSchedRuntime {
     engine: Arc<SchedulerEngine>,
     vm_store: Arc<VmStore>,
     trigger: Arc<GatewayTopologyTrigger>,
+    afo: Arc<AfoBackendModeStore>,
+    tags: Arc<SupplierTagStore>,
+    pg_pool: deadpool_postgres::Pool,
+    handle: tokio::runtime::Handle,
 }
 
 #[async_trait]
@@ -401,16 +461,16 @@ impl SlotSchedRuntime for EmbeddedSlotSchedRuntime {
         (0, 0, 0)
     }
 
-    fn user_exists(&self, _id: &str) -> bool {
-        true
+    fn user_exists(&self, id: &str) -> bool {
+        pg_panel_user_exists(&self.pg_pool, &self.handle, id)
     }
 
     fn allow_external_owner_ids(&self) -> bool {
-        false
+        self.afo.get_config()["allow_external_owner_ids"] == json!(true)
     }
 
-    fn supplier_tag(&self, _vm_id: &str) -> Option<Value> {
-        None
+    fn supplier_tag(&self, vm_id: &str) -> Option<Value> {
+        self.tags.get("vm", vm_id)
     }
 
     fn active_changed(&self, _vm_id: Option<&str>) {
@@ -418,6 +478,629 @@ impl SlotSchedRuntime for EmbeddedSlotSchedRuntime {
     }
 
     fn lifecycle_event(&self, _kind: &str, _event: Value) {}
+}
+
+fn pg_panel_user_exists(
+    pool: &deadpool_postgres::Pool,
+    handle: &tokio::runtime::Handle,
+    id: &str,
+) -> bool {
+    let pool = pool.clone();
+    let uid = id.trim().to_owned();
+    if uid.is_empty() {
+        return false;
+    }
+    tokio::task::block_in_place(|| {
+        handle.block_on(async move {
+            let Ok(c) = pool.get().await else {
+                return false;
+            };
+            c.query_opt("SELECT 1 FROM panel_users WHERE id = $1 LIMIT 1", &[&uid])
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ProxyService, SlotLifecycle, and SlotOpsRuntime bridges
+
+struct GatewayEgressRunner;
+
+#[async_trait]
+impl EgressRunner for GatewayEgressRunner {
+    fn live(&self) -> bool {
+        false
+    }
+    async fn ensure(&self, _proxy_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn stop(&self, _proxy_id: &str) {}
+    async fn reload_slot(&self, _vm_id: &str, _hold_tag: &str) -> Value {
+        json!({ "ok": true })
+    }
+    async fn follows(&self, _vm_id: &str, _proxy_id: &str) -> Value {
+        json!({ "ok": true })
+    }
+    async fn slots_still_on(&self, _network: &str) -> Vec<String> {
+        Vec::new()
+    }
+    async fn reload_shared(&self, _dns_primary: &Value) -> Option<Value> {
+        None
+    }
+    async fn sync_ipv6(&self) -> Vec<Value> {
+        Vec::new()
+    }
+}
+
+struct GatewayNodeList;
+
+impl NodeList for GatewayNodeList {
+    fn nodes(&self) -> Vec<Value> {
+        Vec::new()
+    }
+}
+
+struct GatewaySlotExitPort {
+    proxy_service: Arc<ProxyService>,
+    afo: Arc<AfoBackendModeStore>,
+    handle: tokio::runtime::Handle,
+}
+
+impl GatewaySlotExitPort {
+    fn allow_fallback(&self) -> bool {
+        self.afo.get_config()["allow_platform_proxy_fallback"] == json!(true)
+    }
+}
+
+impl ExitPort for GatewaySlotExitPort {
+    fn boot(
+        &self,
+        vm_id: &str,
+        kind: BootKind,
+        owner: Option<&str>,
+    ) -> Result<Option<ExitAudit>, ControlError> {
+        let fallback = self.allow_fallback();
+        let svc = Arc::clone(&self.proxy_service);
+        let id = vm_id.to_owned();
+        let owner_s = owner.map(str::to_owned);
+        tokio::task::block_in_place(|| {
+            self.handle.block_on(async move {
+                let mut ctl = svc.ctl.lock().await;
+                ctl.boot(&id, kind, owner_s.as_deref(), fallback)
+            })
+        })
+    }
+
+    fn create_exit(
+        &self,
+        vm_id: &str,
+        owner: Option<&str>,
+    ) -> Result<Option<ExitAudit>, ControlError> {
+        let fallback = self.allow_fallback();
+        let svc = Arc::clone(&self.proxy_service);
+        let id = vm_id.to_owned();
+        let owner_s = owner.map(str::to_owned);
+        tokio::task::block_in_place(|| {
+            self.handle.block_on(async move {
+                let mut ctl = svc.ctl.lock().await;
+                ctl.create_exit(&id, owner_s.as_deref(), fallback)
+            })
+        })
+    }
+
+    fn slot_deleted(&self, vm_id: &str) {
+        let svc = Arc::clone(&self.proxy_service);
+        let id = vm_id.to_owned();
+        tokio::task::block_in_place(|| {
+            self.handle.block_on(async move {
+                let mut ctl = svc.ctl.lock().await;
+                ctl.pool.pool.unbind_vm(&id);
+            })
+        });
+    }
+
+    fn release_create(&self, vm_id: &str) {
+        self.slot_deleted(vm_id);
+    }
+
+    fn create_bind(&self, vm_id: &str, proxy_id: &str) -> Result<Option<ExitAudit>, ControlError> {
+        let svc = Arc::clone(&self.proxy_service);
+        let id = vm_id.to_owned();
+        let pid = proxy_id.to_owned();
+        tokio::task::block_in_place(|| {
+            self.handle.block_on(async move {
+                let mut ctl = svc.ctl.lock().await;
+                ctl.create_bind(&id, &pid).map(Some)
+            })
+        })
+    }
+}
+
+struct GatewayLifecycleSink;
+
+impl LifecycleSink for GatewayLifecycleSink {
+    fn record_event(&self, _event: JsObject) {}
+    fn credential_state_change(&self, _event: JsObject) {}
+    fn credential_ended(&self, _event: JsObject) {}
+}
+
+struct GatewaySlotSchedulerPort {
+    engine: Arc<SchedulerEngine>,
+    trigger: Arc<GatewayTopologyTrigger>,
+}
+
+impl SchedulerPort for GatewaySlotSchedulerPort {
+    fn unrest_node(&self, node_key: &str) {
+        let _ = self.engine.unrest(UnrestRequest {
+            node_key: NodeKey::from(node_key),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: false,
+            credential_replaced: false,
+        });
+        self.trigger.trigger("slot_lifecycle_unrest", &["vms"]);
+    }
+
+    fn notify_capacity(&self, _key: &str) {
+        self.trigger.trigger("slot_lifecycle_capacity", &["vms"]);
+    }
+
+    fn delete_sticky(&self, _node_type: &str, _node_id: &str) {
+        self.trigger.trigger("slot_lifecycle_sticky", &["vms"]);
+    }
+
+    fn mark_slot_inactive(&self, _vm_id: &str, _provider: &str) {
+        self.trigger.trigger("slot_lifecycle_inactive", &["vms"]);
+    }
+
+    fn reset_session_state(&self, _vm_id: &str, _account_id: Option<&str>, _epoch: Option<f64>) {}
+}
+
+struct GatewayWatchdogPort;
+
+impl WatchdogPort for GatewayWatchdogPort {
+    fn hold(&self, _vm_id: &str, _tag: &str) {}
+    fn release(&self, _vm_id: &str, _tag: &str) {}
+    fn reset(&self, _vm_id: &str) -> bool {
+        false
+    }
+    fn release_install_hold(&self, _vm_id: &str) {}
+}
+
+struct GatewayCredentialPort;
+
+impl CredentialPort for GatewayCredentialPort {
+    fn has_schedulable_credential(&self, vm: &JsObject) -> bool {
+        let v = vm_value(vm);
+        let sum = vm2_panel::handlers::slots::summary::summarize_vm(&v, now_ms() as f64);
+        sum.get("has_oauth")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || sum
+                .get("has_api_key")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || sum
+                .get("has_codex_auth")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    }
+
+    fn invalidate_live_cache(&self) {}
+}
+
+struct GatewaySlotPanelPort {
+    tags: Arc<SupplierTagStore>,
+    trigger: Arc<GatewayTopologyTrigger>,
+}
+
+impl PanelPort for GatewaySlotPanelPort {
+    fn supplier_tag_remove(&self, vm_id: &str) {
+        self.tags.remove("vm", vm_id);
+    }
+
+    fn test_schedule_remove(&self, _vm_id: &str) {}
+
+    fn active_cleared(&self) {
+        self.trigger.trigger("active_vm_cleared", &["vms"]);
+    }
+}
+
+struct GatewaySlotRuntime;
+
+impl SlotRuntime for GatewaySlotRuntime {
+    fn start_ready<'a>(&'a self, _vm: &'a JsObject, _opts: StartOpts) -> BoxFut<'a, Boot> {
+        Box::pin(async {
+            Boot {
+                ok: false,
+                status: Some(503),
+                code: Some("slot_runtime_unavailable".to_owned()),
+                error: Some("local container runtime unavailable".to_owned()),
+                ..Boot::default()
+            }
+        })
+    }
+
+    fn stop<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Halt> {
+        Box::pin(async {
+            Halt {
+                ok: true,
+                action: "absent".to_owned(),
+                ..Halt::default()
+            }
+        })
+    }
+
+    fn reload<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
+        Box::pin(async {
+            Reloaded {
+                ok: false,
+                code: Some("slot_runtime_unavailable".to_owned()),
+                error: Some("local container runtime unavailable".to_owned()),
+                action: "unavailable".to_owned(),
+                runtime: None,
+            }
+        })
+    }
+
+    fn destroy<'a>(&'a self, _vm: &'a JsObject, _reclaim_seat: bool) -> BoxFut<'a, Destroy> {
+        Box::pin(async {
+            Destroy {
+                ok: true,
+                action: "absent".to_owned(),
+                ..Destroy::default()
+            }
+        })
+    }
+
+    fn diagnose<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
+        Box::pin(async {
+            Diagnosis {
+                ok: false,
+                checks: vec![(
+                    "container".to_owned(),
+                    "fail".to_owned(),
+                    Some("slot_runtime_unavailable".to_owned()),
+                )],
+                raw: vm2_slot::json_bridge::from_serde(&json!({
+                    "ok": false,
+                    "checks": [{ "id": "container", "status": "fail", "code": "slot_runtime_unavailable" }]
+                })),
+            }
+        })
+    }
+
+    fn seed_fresh_home<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
+        Ok(())
+    }
+
+    fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct GatewaySlotOpsRuntime {
+    p6: P6Host,
+    project_root: PathBuf,
+    routing: Arc<RoutingRuntime>,
+    store: Vm2Store,
+    pg_pool: deadpool_postgres::Pool,
+    handle: tokio::runtime::Handle,
+    policy_store: Arc<PolicyStore>,
+    gemini_panel: Arc<GeminiPanel>,
+    credentials: Arc<HostCredentialsService>,
+    trigger: Arc<GatewayTopologyTrigger>,
+}
+
+#[async_trait]
+impl SlotOpsRuntime for GatewaySlotOpsRuntime {
+    fn routing(&self) -> Value {
+        (*self.routing.current()).clone()
+    }
+
+    fn afo_view(&self) -> Value {
+        self.p6.afo_view()
+    }
+
+    fn afo_config(&self) -> Value {
+        self.p6.afo_config()
+    }
+
+    fn afo_update(&self, body: &Value) -> Result<Value, OpsError> {
+        let out = self.p6.afo_update(body)?;
+        self.trigger.trigger("afo_mode_updated", &["settings"]);
+        Ok(out)
+    }
+
+    fn supplier_tags(&self, kind: &str) -> Vec<(String, Value)> {
+        self.p6.supplier_tags(kind)
+    }
+
+    async fn gemini_envs(&self) -> Vec<Value> {
+        let req = PanelRequest::new("GET", "/api/panel/gemini");
+        match self.gemini_panel.handle(&req).await {
+            Some(ans) if ans.status == 200 => ans
+                .body
+                .as_ref()
+                .and_then(|b| {
+                    b.get("data")
+                        .and_then(|d| d.get("environments"))
+                        .or_else(|| b.get("environments"))
+                })
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn supplier_apply(
+        &self,
+        vm_id: &str,
+        body: &Value,
+        fallback_owner: Option<&str>,
+        default_source: &str,
+    ) -> Result<Option<Value>, OpsError> {
+        self.p6
+            .supplier_apply(vm_id, body, fallback_owner, default_source)
+    }
+
+    fn supplier_tag(&self, vm_id: &str) -> Option<Value> {
+        self.p6.supplier_tag(vm_id)
+    }
+
+    fn user_exists(&self, id: &str) -> bool {
+        pg_panel_user_exists(&self.pg_pool, &self.handle, id)
+    }
+
+    fn success_count_since(&self, _vm_id: &str, _since: Option<&str>) -> f64 {
+        0.0
+    }
+
+    fn set_max_rpm_for_vm(&self, _vm_id: &str, _rpm: f64) {
+        self.trigger.trigger("slot_rpm_updated", &["vms"]);
+    }
+
+    fn scheduler_config_changed(&self, reason: &str) {
+        self.trigger.trigger(
+            reason,
+            &["scheduler_pools", "scheduler_pool_members", "vms"],
+        );
+    }
+
+    fn account_limits(&self, _vm: &Value, _concurrency: bool, _rpm: bool) {
+        self.trigger.trigger("slot_limits_updated", &["vms"]);
+    }
+
+    fn test_schedule_get(&self, vm_id: &str) -> Value {
+        json!({ "vm_id": vm_id, "enabled": false, "schedule": null })
+    }
+
+    fn test_schedule_save(&self, vm_id: &str, body: &Value) -> Result<Value, OpsError> {
+        Ok(json!({ "vm_id": vm_id, "saved": true, "schedule": body }))
+    }
+
+    fn test_schedule_remove(&self, _vm_id: &str) {}
+
+    fn test_schedule_default(&self) -> Value {
+        json!({ "enabled": false, "schedule": null })
+    }
+
+    fn test_schedule_save_default(&self, schedule: &Value) -> Result<Value, OpsError> {
+        Ok(json!({ "saved": true, "schedule": schedule }))
+    }
+
+    fn test_schedule_clear_default(&self) {}
+
+    fn test_schedule_sync(&self, _body: &Value) -> Result<Value, OpsError> {
+        Ok(json!({ "synced": 0 }))
+    }
+
+    async fn lifecycles(&self, filters: &Value, with_summary: bool) -> Option<Value> {
+        let map = filters.as_object().cloned().unwrap_or_else(Map::new);
+        let repo = self.store.credential_lifecycles();
+        let (rows, total) = repo.list(&map).await.ok()?;
+        let items: Vec<Value> = rows
+            .into_iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        if with_summary {
+            let summary = repo.summarize(&map).await.unwrap_or_else(|_| json!({}));
+            Some(json!({ "items": items, "total": total, "summary": summary }))
+        } else {
+            Some(json!({ "items": items, "total": total }))
+        }
+    }
+
+    fn usage_history(&self) -> Option<Value> {
+        None
+    }
+
+    async fn lifecycle_events(&self, filters: &Value) -> Option<Value> {
+        let map = filters.as_object().cloned().unwrap_or_else(Map::new);
+        let (rows, total, _) = self
+            .store
+            .credential_lifecycles()
+            .query_events(&map)
+            .await
+            .ok()?;
+        let items: Vec<Value> = rows
+            .into_iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        Some(json!({ "items": items, "total": total }))
+    }
+
+    fn health(
+        &self,
+        _vm_id: &str,
+        _now: i64,
+        _slots: u32,
+        _slot_min: u32,
+        _since: &str,
+    ) -> Option<(Value, Value)> {
+        Some((json!([]), json!([])))
+    }
+
+    async fn diagnose(&self, _vm: &Value, _internal: bool) -> Value {
+        json!({ "ok": true, "checks": [] })
+    }
+
+    async fn exit_probe(&self, _vm: &Value) -> Value {
+        json!({ "ok": false, "code": "exit_probe_unavailable", "error": "slot exit probe unavailable" })
+    }
+
+    async fn credentials_sync(&self, vm: &Value) -> Result<(), OpsAnswer> {
+        let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() {
+            return Err(OpsAnswer {
+                status: 400,
+                body: json!({ "ok": false, "error": { "code": "invalid_vm_id", "message": "invalid vm id" } }),
+            });
+        }
+        let slot_dir = self.project_root.join("vms").join(id);
+        match self.credentials.sync_slot_credentials(id, &slot_dir).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(OpsAnswer {
+                status: 502,
+                body: json!({
+                    "ok": false,
+                    "error": {
+                        "code": "credentials_sync_failed",
+                        "message": e,
+                    }
+                }),
+            }),
+        }
+    }
+
+    async fn collect_identity(&self, _vm: &Value) -> Value {
+        json!({ "ok": false, "code": "identity_unavailable", "error": "slot identity collector unavailable" })
+    }
+
+    async fn usage_query(&self, _vm: Option<&Value>, _force_reconcile: bool) -> OpsAnswer {
+        OpsAnswer::ok(json!({ "ok": true, "queried": false }))
+    }
+
+    async fn probe_one(&self, vm_id: &str) -> OpsAnswer {
+        OpsAnswer::ok(json!({ "ok": true, "id": vm_id, "probed": false }))
+    }
+
+    async fn probe_all(&self, _hop: &Value, _force: &Value) -> Value {
+        json!({ "ok": true, "results": [] })
+    }
+
+    async fn claude_reset_query(&self, vm_id: &str) -> OpsAnswer {
+        OpsAnswer {
+            status: 400,
+            body: json!({ "ok": false, "error": { "code": "claude_reset_unavailable", "message": format!("claude reset query unavailable for {vm_id}") } }),
+        }
+    }
+
+    async fn claude_reset_redeem(
+        &self,
+        vm_id: &str,
+        _idempotency_key: Option<&str>,
+        _card: &Value,
+    ) -> OpsAnswer {
+        OpsAnswer {
+            status: 400,
+            body: json!({ "ok": false, "error": { "code": "claude_reset_unavailable", "message": format!("claude reset redeem unavailable for {vm_id}") } }),
+        }
+    }
+
+    async fn test_models(&self, _vm_id: &str, platform: &str, _refresh: bool) -> Value {
+        let models = match platform {
+            "google" | "gemini" => self.policy_store.gemini_catalog_ids(),
+            _ => self.policy_store.claude_catalog_ids(),
+        };
+        json!({ "models": models, "platform": platform })
+    }
+
+    fn health_monitor_config(&self) -> Option<Value> {
+        None
+    }
+
+    fn health_monitor_snapshot(&self) -> Option<Value> {
+        None
+    }
+
+    fn health_monitor_snapshots(&self) -> Option<Value> {
+        None
+    }
+
+    async fn health_monitor_run(&self, platform: &str, _model: Option<&str>) -> Value {
+        json!({ "ok": false, "platform": platform, "error": "health_monitor_unavailable" })
+    }
+
+    async fn platform_catalog(&self) -> Value {
+        json!({
+            "anthropic": self.policy_store.claude_catalog_ids(),
+            "openai": [],
+            "google": self.policy_store.gemini_catalog_ids(),
+        })
+    }
+
+    fn usage_monitor_config(&self) -> Option<Value> {
+        None
+    }
+
+    fn usage_monitor_snapshot(&self) -> Option<Value> {
+        None
+    }
+
+    async fn usage_monitor_run(&self) -> Value {
+        json!({ "ok": false, "error": "usage_monitor_unavailable" })
+    }
+
+    fn inventory(&self) -> (Option<Value>, bool, Value) {
+        (None, false, Value::Null)
+    }
+
+    fn inventory_start(&self) {}
+
+    async fn reconcile_fingerprint(&self, _vm_id: &str) -> Value {
+        json!({ "wrote": false })
+    }
+
+    async fn create_options(&self) -> Value {
+        self.p6.create_options().await
+    }
+
+    async fn test_chat(&self, vm_id: &str, _args: &Value) -> Value {
+        json!({
+            "ok": false,
+            "vm_id": vm_id,
+            "error": { "code": "test_chat_unavailable", "message": "slot test chat unavailable" }
+        })
+    }
+
+    async fn count_tokens(&self, _vm_id: &str, _body: &Value, _timeout_ms: f64) -> Value {
+        json!({
+            "ok": false,
+            "status": 503,
+            "body": { "error": { "code": "count_tokens_unavailable", "message": "count_tokens unavailable" } }
+        })
+    }
+
+    async fn desktop_status(&self, vm: &Value) -> Result<Value, String> {
+        self.p6.desktop_status(vm).await
+    }
+
+    async fn desktop_set(&self, vm_id: &str, enabled: bool) -> Value {
+        self.p6.desktop_set(vm_id, enabled).await
+    }
 }
 
 struct EmbeddedPoolLive {
@@ -677,111 +1360,20 @@ impl ModelCatalog for CatalogPort {
 }
 
 // ---------------------------------------------------------------------------
-// Static Console File Server (`web/dist`) with Host-safe path handling
-
-struct StaticConsole {
-    dist_dir: PathBuf,
-}
-
-impl StaticConsole {
-    fn new(project_root: &Path) -> Self {
-        Self {
-            dist_dir: project_root.join("web").join("dist"),
-        }
-    }
-
-    fn content_type(path: &Path) -> &'static str {
-        match path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "html" => "text/html; charset=utf-8",
-            "js" | "mjs" => "application/javascript; charset=utf-8",
-            "css" => "text/css; charset=utf-8",
-            "json" => "application/json; charset=utf-8",
-            "svg" => "image/svg+xml",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            "ico" => "image/x-icon",
-            "woff2" => "font/woff2",
-            "woff" => "font/woff",
-            "txt" => "text/plain; charset=utf-8",
-            _ => "application/octet-stream",
-        }
-    }
-
-    async fn serve(&self, method: &http::Method, raw_path: &str) -> Option<Response> {
-        if !self.dist_dir.exists() {
-            return None;
-        }
-        let trimmed = raw_path.trim_start_matches('/');
-        let mut safe_rel = PathBuf::new();
-        for comp in Path::new(trimmed).components() {
-            match comp {
-                Component::Normal(seg) => safe_rel.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-            }
-        }
-        let candidate = if safe_rel.as_os_str().is_empty() {
-            self.dist_dir.join("index.html")
-        } else {
-            let direct = self.dist_dir.join(&safe_rel);
-            if direct.is_file() {
-                direct
-            } else if !raw_path.starts_with("/assets/") {
-                self.dist_dir.join("index.html")
-            } else {
-                return None;
-            }
-        };
-        let bytes = tokio::fs::read(&candidate).await.ok()?;
-        let is_hashed_asset = raw_path.starts_with("/assets/");
-        let mut resp = Response::new(if *method == http::Method::HEAD {
-            Body::empty()
-        } else {
-            Body::from(bytes)
-        });
-        *resp.status_mut() = StatusCode::OK;
-        let headers = resp.headers_mut();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(Self::content_type(&candidate)),
-        );
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(if is_hashed_asset {
-                "public, max-age=31536000, immutable"
-            } else {
-                "no-cache"
-            }),
-        );
-        headers.insert(
-            "x-content-type-options",
-            HeaderValue::from_static("nosniff"),
-        );
-        headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
-        Some(resp)
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ControlPlaneRuntime
 
 /// Fully wired in-process Rust control-plane runtime mounted inside `kin-gateway`.
 pub struct ControlPlaneRuntime {
     router: Router,
+    integration: IntegrationRuntime,
     panel_state: PanelState,
     role: Arc<RoleCell>,
     jobs: Arc<JobRunner>,
     cluster: Arc<ClusterManager>,
     credentials: Arc<HostCredentialsService>,
     gemini_terminal: Arc<TerminalBridge>,
-    static_console: StaticConsole,
+    settings_kv: Option<Arc<PgSettingsKv>>,
+    web_dist: WebDistServer,
     event_bridge: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -885,12 +1477,18 @@ impl ControlPlaneRuntime {
 
         let jev_builtins =
             gateway_risk::load_jev_builtins_graceful(&cfg.project_root, &cfg.data_dir);
+        let jev_health = Arc::new(JudgeHealth::new());
+        let http_direct = ReqwestClient::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| ReqwestClient::new());
         let p5_deps = Arc::new(P5Deps {
             store: vm2_store.clone(),
             risk: Arc::clone(wired.vm2_risk_engine().writer()),
-            jev_builtins,
-            jev: None,
-            jev_models: Arc::new(vm2_panel::p5::NoModelLister),
+            jev_builtins: Arc::clone(&jev_builtins),
+            jev: Some(Arc::new(GatewayJevRuntime::new(Arc::clone(&jev_health)))),
+            jev_models: Arc::new(GatewayJevModelLister::new(http_direct.clone())),
             scope_vms: Arc::new(vm2_panel::p5::NoScopeVms),
             refusal_env_flag: std::env::var("VM2API_REFUSAL_GUARD")
                 .ok()
@@ -904,6 +1502,136 @@ impl ControlPlaneRuntime {
             evidence: None,
         });
 
+        // 7a. Shared AFO backend mode & supplier-tag stores over PostgreSQL `settings` (`PgSettingsKv`).
+        let settings_kv = match PgSettingsKv::load(
+            vm2_store.clone(),
+            &[AFO_BACKEND_MODE_KEY, AFO_SUPPLIER_TAGS_KEY],
+        )
+        .await
+        {
+            Ok(kv) => Some(kv),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "failed to load PgSettingsKv for AFO/supplier tags; continuing in-memory"
+                );
+                None
+            }
+        };
+        let settings_kv_dyn: Option<Arc<dyn SettingsKv>> = settings_kv
+            .as_ref()
+            .map(|kv| Arc::clone(kv) as Arc<dyn SettingsKv>);
+        let clock_fn: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(now_ms);
+        let afo_store = Arc::new(AfoBackendModeStore::from_process_env(
+            settings_kv_dyn.clone(),
+            Arc::clone(&clock_fn),
+        ));
+        let slots_cache_slot: Arc<OnceLock<Arc<ListCache>>> = Arc::new(OnceLock::new());
+        let slots_cache_for_tags = Arc::clone(&slots_cache_slot);
+        let trigger_for_tags = Arc::clone(&trigger);
+        let supplier_tags = Arc::new(SupplierTagStore::new(
+            settings_kv_dyn,
+            Some(Arc::new(move || {
+                if let Some(cache) = slots_cache_for_tags.get() {
+                    cache.invalidate();
+                }
+                trigger_for_tags.trigger("supplier_tags_changed", &["vms", "gemini"]);
+            })),
+            Arc::clone(&clock_fn),
+        ));
+
+        // 7b. ProxyService (`PgProxyPersistence` + `ExitController` + `ProbeLoop` / `LateNet`).
+        let (proxy_rows, proxy_cfg) = match PgProxyPersistence::load(&vm2_store).await {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                warn!(error = %e, "failed to load proxy pool from PG; starting empty");
+                (Vec::new(), None)
+            }
+        };
+        let proxy_pool = ProxyPool::load(&proxy_rows, proxy_cfg.as_ref(), now_ms());
+        let proxy_persistence = Arc::new(PgProxyPersistence::new(
+            vm2_store.clone(),
+            proxy_pool.rows(),
+            &proxy_pool.config,
+        ));
+        let proxy_shared_slots = SharedSlots::new(
+            Box::new(FileSlots {
+                store: Arc::clone(&vm_store),
+            }),
+            Arc::clone(&clock_fn),
+        );
+        let proxy_late_net = Arc::new(LateNet::default());
+        let proxy_service = Arc::new(ProxyService::new(
+            proxy_pool,
+            proxy_shared_slots,
+            proxy_persistence,
+            Arc::new(GatewayEgressRunner),
+            Arc::clone(&proxy_late_net) as Arc<dyn vm2_panel::handlers::proxies::ProxyNet>,
+            Arc::new(GatewayNodeList),
+        ));
+        let dialer: Arc<dyn vm2_proxyprobe::nodeio::Dialer> = Arc::new(SystemDialer);
+        let probe_trust = ProbeTrust::system();
+        let vm_store_for_probe = Arc::clone(&vm_store);
+        let trigger_for_probe = Arc::clone(&trigger);
+        let probe_loop = ProbeLoop::new(
+            Arc::clone(&proxy_service),
+            ProbeDeps {
+                dialer: Arc::clone(&dialer),
+                trust: probe_trust.clone(),
+                latency: Arc::new(HttpsTtfb {
+                    dialer: Arc::clone(&dialer),
+                    trust: probe_trust.clone(),
+                    now: Arc::clone(&clock_fn),
+                }),
+                geo: Arc::new(HttpGeo {
+                    dialer: Arc::clone(&dialer),
+                    trust: probe_trust,
+                    env: GeoEnv::from_env(|k| std::env::var(k).ok()),
+                }),
+                egress: Arc::new(NoEgress),
+                nodes: Arc::new(NoNodes),
+                vm_site: Arc::new(move |vm_id: &str| {
+                    let vm = vm_store_for_probe.read(vm_id).ok().flatten()?;
+                    let node_id = vm
+                        .get("runtime")
+                        .and_then(|r| r.get("node_id"))
+                        .or_else(|| vm.get("node_id"))
+                        .map(JsValue::to_js_string)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    Some(node_id)
+                }),
+                uses_host_egress: Arc::new(|_, _| false),
+                anthropic_target: AnthropicProbeTarget::default(),
+                dns_id: Arc::new(|| (now_ms() & 0xffff) as u16),
+                now: Arc::clone(&clock_fn),
+                stagger: Duration::from_millis(0),
+                on_change: Arc::new(move || {
+                    trigger_for_probe.trigger("proxy_probe_changed", &["proxies"]);
+                }),
+                warn: Arc::new(|m| warn!(message = %m, "proxy probe warning")),
+                on_cascade: Arc::new(|_| {}),
+            },
+        );
+        let _ = proxy_late_net.inner.set(probe_loop);
+
+        // 7c. Gemini admin panel (`vm2-gemini-admin`) mounted under the panel auth/ACL gate.
+        let gemini_host = Arc::new(HostClient::from_env());
+        let gemini_maint = Arc::new(MaintenanceClient::from_env());
+        let mut gemini_deps = GeminiPanelDeps::new(gemini_host, gemini_maint);
+        gemini_deps.scheduler = Arc::new(EmbeddedGeminiScheduler {
+            engine: Arc::clone(&engine),
+            trigger: Arc::clone(&trigger),
+        });
+        gemini_deps.supplier_tags = Some(Arc::new(GeminiSupplierTags(Arc::clone(&supplier_tags))));
+        let routing_for_gemini = Arc::clone(&routing);
+        gemini_deps.routing = Arc::new(move || (*routing_for_gemini.current()).clone());
+        let gemini_panel = Arc::new(GeminiPanel::new(gemini_deps));
+        let gemini_terminal = TerminalBridge::for_panel(Arc::clone(&gemini_panel));
+        let _ = NoScheduler; // ensure trait impl coverage
+        let _panel_tickets_type: Option<PanelTerminalTickets> = None;
+
+        // 7d. Panel subsystems (`PanelData`, `UsageDeps`, `P5Deps`, `P7Deps`, `P10Deps`, `SlotsService`).
         let p7_deps = Arc::new(P7Deps {
             store: vm2_store.clone(),
             slots: slot_dir,
@@ -912,7 +1640,7 @@ impl ControlPlaneRuntime {
                 trigger: Arc::clone(&trigger),
             }),
             routing: Arc::new(vm2_panel::p7::DefaultRouting),
-            proxies: None,
+            proxies: Some(Arc::clone(&proxy_service)),
             cluster: None,
             cluster_cache: Arc::new(vm2_panel::handlers::cluster::ClusterCache::default()),
         });
@@ -938,6 +1666,93 @@ impl ControlPlaneRuntime {
             store: vm2_store.clone(),
         }));
 
+        let tokio_handle = tokio::runtime::Handle::current();
+        let project_root_str = cfg.project_root.to_string_lossy().into_owned();
+        let kin_computer_bin = std::env::var("KIN_COMPUTER_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                cfg.project_root
+                    .join("bin")
+                    .join("kin-computer")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let slot_identity = Arc::new(SlotIdentity::new(
+            project_root_str.clone(),
+            Arc::new(KinComputer::new(kin_computer_bin)),
+            Arc::new(SystemRandom),
+            SlotEnv::from_process(),
+            Arc::new(EnvPepper {
+                env: SlotEnv::from_process(),
+                fallback: Arc::new(FixedPepper(String::new())),
+            }),
+            Arc::new(SystemClock),
+        ));
+        let slot_lifecycle = SlotLifecycle::new(LifecycleDeps {
+            project_root: project_root_str.clone(),
+            store: Arc::clone(&vm_store),
+            trash: Arc::new(SlotTrash::new(
+                project_root_str.clone(),
+                Arc::new(SystemClock),
+            )),
+            runtime: Arc::new(GatewaySlotRuntime),
+            exit: Arc::new(GatewaySlotExitPort {
+                proxy_service: Arc::clone(&proxy_service),
+                afo: Arc::clone(&afo_store),
+                handle: tokio_handle.clone(),
+            }),
+            mirror: Arc::new(PgVmMirror::new(
+                pg_pool.clone(),
+                project_root_str,
+                Arc::new(SystemClock),
+                None,
+            )),
+            events: Arc::new(GatewayLifecycleSink),
+            scheduler: Arc::new(GatewaySlotSchedulerPort {
+                engine: Arc::clone(&engine),
+                trigger: Arc::clone(&trigger),
+            }),
+            watchdog: Arc::new(GatewayWatchdogPort),
+            credentials: Arc::new(GatewayCredentialPort),
+            panel: Arc::new(GatewaySlotPanelPort {
+                tags: Arc::clone(&supplier_tags),
+                trigger: Arc::clone(&trigger),
+            }),
+            identity: slot_identity,
+            clock: Arc::new(SystemClock),
+            env: SlotEnv::from_process(),
+            recover_settle_ms: 0,
+            cluster: None,
+        });
+
+        let project_root_for_crag = cfg.project_root.clone();
+        let routing_for_p6 = Arc::clone(&routing);
+        let p6_host = P6Host {
+            afo: Arc::clone(&afo_store),
+            tags: Arc::clone(&supplier_tags),
+            desktop: None,
+            kvm: None,
+            crag_supported: cfg!(all(target_os = "linux", target_arch = "x86_64")),
+            crag_debian13_assets: Arc::new(move || {
+                let d = project_root_for_crag.join("share/os/crag-debian13");
+                d.join("rootfs.erofs").exists() && d.join("vmlinuz").exists()
+            }),
+            routing: Arc::new(move || (*routing_for_p6.current()).clone()),
+        };
+        let slot_ops_runtime = Arc::new(GatewaySlotOpsRuntime {
+            p6: p6_host,
+            project_root: cfg.project_root.clone(),
+            routing: Arc::clone(&routing),
+            store: vm2_store.clone(),
+            pg_pool: pg_pool.clone(),
+            handle: tokio_handle.clone(),
+            policy_store: Arc::clone(&policy_store),
+            gemini_panel: Arc::clone(&gemini_panel),
+            credentials: Arc::clone(&credentials),
+            trigger: Arc::clone(&trigger),
+        });
+
         let slots_svc = Arc::new(
             SlotsService::new(
                 Arc::new(FileSlotData {
@@ -945,30 +1760,23 @@ impl ControlPlaneRuntime {
                     project_root: cfg.project_root.clone(),
                     routing: Arc::clone(&routing),
                     store: vm2_store.clone(),
+                    tags: Arc::clone(&supplier_tags),
                 }),
-                Arc::new(now_ms),
+                Arc::clone(&clock_fn),
             )
+            .with_lifecycle(slot_lifecycle)
+            .with_ops_runtime(slot_ops_runtime)
             .with_sched_runtime(Arc::new(EmbeddedSlotSchedRuntime {
                 engine: Arc::clone(&engine),
                 vm_store: Arc::clone(&vm_store),
                 trigger: Arc::clone(&trigger),
+                afo: Arc::clone(&afo_store),
+                tags: Arc::clone(&supplier_tags),
+                pg_pool: pg_pool.clone(),
+                handle: tokio_handle,
             })),
         );
-
-        // 8. Gemini admin panel (`vm2-gemini-admin`) mounted under the panel auth/ACL gate.
-        let gemini_host = Arc::new(HostClient::from_env());
-        let gemini_maint = Arc::new(MaintenanceClient::from_env());
-        let mut gemini_deps = GeminiPanelDeps::new(gemini_host, gemini_maint);
-        gemini_deps.scheduler = Arc::new(EmbeddedGeminiScheduler {
-            engine: Arc::clone(&engine),
-            trigger: Arc::clone(&trigger),
-        });
-        let routing_for_gemini = Arc::clone(&routing);
-        gemini_deps.routing = Arc::new(move || (*routing_for_gemini.current()).clone());
-        let gemini_panel = Arc::new(GeminiPanel::new(gemini_deps));
-        let gemini_terminal = TerminalBridge::for_panel(Arc::clone(&gemini_panel));
-        let _ = NoScheduler; // ensure trait impl coverage
-        let _panel_tickets_type: Option<PanelTerminalTickets> = None;
+        let _ = slots_cache_slot.set(Arc::clone(&slots_svc.list_cache));
 
         // 9. Assemble `PanelState` & Axum router.
         let panel_cfg = PanelConfig::from_env(PanelEnv::from_process());
@@ -996,11 +1804,34 @@ impl ControlPlaneRuntime {
             .lifecycle
             .set_role(panel_role_from_gateway(initial_gw_role));
 
+        let runtime_meta = GatewayRuntimeMeta::from_config(cfg);
+        let public_base_url = runtime_meta.base_url.clone();
+        let cp_routes_state = Arc::new(CpRoutesState {
+            project_root: cfg.project_root.clone(),
+            data_dir: cfg.data_dir.clone(),
+            public_base_url: public_base_url.clone(),
+            vm2_store: vm2_store.clone(),
+            gateway_store: Arc::clone(&wired.store),
+            vm_store: Arc::clone(&vm_store),
+            routing: Arc::clone(&routing),
+            policy_store: Arc::clone(&policy_store),
+            credentials: Arc::clone(&credentials),
+            cluster: Arc::clone(&cluster),
+            engine: Arc::clone(&engine),
+            jev_builtins,
+            jev_health,
+            resync_wake: wired.topology_resync_wake(),
+            http_direct,
+        });
+
         let mut extra_routes = gemini_axum_routes::handlers();
         extra_routes.extend(gemini_axum_routes::crag_handlers());
+        extra_routes.extend(crate::cp_routes::all_extra_routes());
         let gemini_ext = Arc::clone(&gemini_panel);
+        let cp_ext = Arc::clone(&cp_routes_state);
         let router = vm2_panel::app::panel_app_with(panel_state.clone(), extra_routes, move |r| {
             r.layer(axum::Extension(gemini_ext))
+                .layer(axum::Extension(cp_ext))
         });
 
         // 10. Leader-gated background job runner (`vm2-jobs`).
@@ -1028,6 +1859,13 @@ impl ControlPlaneRuntime {
         );
         jobs.start();
 
+        let integration = IntegrationRuntime::new(
+            vm2_store.clone(),
+            Arc::clone(&afo_store),
+            router.clone(),
+            public_base_url.clone(),
+        );
+
         info!(
             role = ?initial_gw_role,
             "in-process Rust control plane mounted (single PG pool + single SchedulerEngine)"
@@ -1035,21 +1873,41 @@ impl ControlPlaneRuntime {
 
         Arc::new(Self {
             router,
+            integration,
             panel_state,
             role,
             jobs,
             cluster,
             credentials,
             gemini_terminal,
-            static_console: StaticConsole::new(&cfg.project_root),
+            settings_kv,
+            web_dist: WebDistServer::new(&cfg.project_root, public_base_url),
             event_bridge: parking_lot::Mutex::new(Some(event_bridge)),
         })
+    }
+
+    /// Dispatch a `/api/integration/*` request strictly in-process against the native Rust
+    /// Integration v1 runtime (zero Node fallback).
+    pub async fn dispatch_integration(&self, req: Request) -> Response {
+        self.integration.dispatch(req).await
     }
 
     /// Borrow the unified Wave 3.1/3.2 host credentials service (`ClusterRefreshPublisher` +
     /// local/remote `KvmSlotAgentClient` + real `wipe_credentials`).
     pub fn credentials(&self) -> &Arc<HostCredentialsService> {
         &self.credentials
+    }
+
+    /// Try serving a static `web/dist` asset or console entry (`/cc`, `/console`).
+    /// Returns `None` when skipped or no asset exists on disk so inference routes (`GET /models`)
+    /// are never preempted.
+    pub async fn try_serve_web_dist(
+        &self,
+        method: &http::Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Option<Response> {
+        self.web_dist.try_serve(method, path, headers).await
     }
 
     /// Dispatch a control-plane HTTP request (`/api/panel/*`, `/admin/*`, or static `web/dist`
@@ -1063,19 +1921,15 @@ impl ControlPlaneRuntime {
             };
         }
         let method = req.method().clone();
+        let headers = req.headers().clone();
         drop(req);
-        if let Some(resp) = self.static_console.serve(&method, &path).await {
+        if let Some(resp) = self.web_dist.try_serve(&method, &path, &headers).await {
             return resp;
         }
         (
             StatusCode::NOT_FOUND,
             axum::Json(json!({
-                "ok": false,
-                "error": {
-                    "type": "not_found_error",
-                    "code": "not_found",
-                    "message": format!("console asset not found for {path}"),
-                }
+                "error": { "message": format!("not found: {path}") }
             })),
         )
             .into_response()
@@ -1122,6 +1976,11 @@ impl ControlPlaneRuntime {
         if let Err(e) = self.cluster.promote_to_leader().await {
             warn!(error = %e, "cluster relay promotion after SIGUSR2 reported error");
         }
+        if let Some(ref kv) = self.settings_kv {
+            if let Err(e) = kv.reload().await {
+                warn!(error = %e, "settings_kv reload after SIGUSR2 reported error");
+            }
+        }
         info!("Rust control plane promoted to Leader (relays & Leader jobs active)");
     }
 
@@ -1135,6 +1994,9 @@ impl ControlPlaneRuntime {
             handle.abort();
         }
         let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
+        if let Some(ref kv) = self.settings_kv {
+            kv.flush().await;
+        }
         self.cluster.set_leader(false);
         self.cluster.stop(false).await;
     }

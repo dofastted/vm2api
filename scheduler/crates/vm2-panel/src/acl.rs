@@ -161,6 +161,7 @@ impl AclDecision {
 
 pub const MSG_FORBIDDEN_DEFAULT: &str = "当前权限无法执行此操作";
 const MSG_MIGRATION: &str = "只有管理员可以迁移槽位";
+const MSG_ARTIFACTS: &str = "只有管理员可以管理制品下载";
 const MSG_KERNELS: &str = "只有管理员可以管理内核";
 const MSG_EVIDENCE: &str = "只有管理员可以查看问题请求证据";
 
@@ -418,6 +419,9 @@ pub fn authorize_panel_route(method: &str, path: &str, role: Option<&str>) -> Ac
     }
 
     // Kernel cache, license inventory and installation are operator-only, like /wrap-cli.
+    if p == "/api/panel/artifacts" || p.starts_with("/api/panel/artifacts/") {
+        return AclDecision::deny(r, MSG_ARTIFACTS);
+    }
     if p == "/api/panel/kernels" || p.starts_with("/api/panel/kernels/") {
         return AclDecision::deny(r, MSG_KERNELS);
     }

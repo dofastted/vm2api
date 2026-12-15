@@ -507,10 +507,11 @@ pub fn parse_gemini_endpoint_path(path_and_query: &str) -> (GeminiWireParser, bo
         Some((m, meth)) => (m, meth),
         None => (rest, ""),
     };
-    let model = raw_model
-        .trim_matches('/')
+    let decoded_model = percent_decode_model(raw_model);
+    let trimmed = decoded_model.trim_matches('/');
+    let model = trimmed
         .strip_prefix("models/")
-        .unwrap_or(raw_model.trim_matches('/'))
+        .unwrap_or(trimmed)
         .to_owned();
     let default_stream = method.eq_ignore_ascii_case("streamGenerateContent");
     let is_count_tokens = method.eq_ignore_ascii_case("countTokens");
@@ -523,6 +524,30 @@ pub fn parse_gemini_endpoint_path(path_and_query: &str) -> (GeminiWireParser, bo
         alt_sse,
         is_count_tokens,
     )
+}
+
+fn percent_decode_model(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
 }
 
 // ============================================================================

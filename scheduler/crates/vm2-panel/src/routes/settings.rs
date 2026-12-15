@@ -7,6 +7,7 @@ pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/model-policy").done(),
     put("/api/panel/model-policy").done(),
     post("/api/panel/model-policy/reset").done(),
+    post("/api/panel/model-policy/sync-codex").done(),
     post("/api/panel/model-policy/sync-gemini").done(),
     post("/api/panel/model-policy/sync-worker").done(),
     get("/api/panel/models").done(),

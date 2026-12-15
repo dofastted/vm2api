@@ -286,6 +286,38 @@ impl JudgeHealth {
             .is_some_and(|e| e.state.lock().retired.is_some())
     }
 
+    /// Clear retirement on a single target (e.g. after a successful probe).
+    pub fn clear_retired(&self, target: &JudgeTarget) -> bool {
+        if let Some(e) = self.entry(target) {
+            let mut st = e.state.lock();
+            if st.retired.is_some() {
+                st.retired = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clear retirement on all targets (when `fingerprint` is empty) or those matching
+    /// `fingerprint`, returning deduplicated resumed fingerprints in configuration order.
+    pub fn resume_by_fingerprint(&self, fingerprint: &str) -> Vec<String> {
+        let entries = self.entries.lock();
+        let order = self.order.lock();
+        let mut resumed = Vec::new();
+        for id in order.iter() {
+            let Some(e) = entries.get(id) else { continue };
+            let fp = e.target.fingerprint();
+            if fp.is_empty() || (!fingerprint.is_empty() && fp != fingerprint) {
+                continue;
+            }
+            let mut st = e.state.lock();
+            if st.retired.take().is_some() && !resumed.contains(&fp) {
+                resumed.push(fp);
+            }
+        }
+        resumed
+    }
+
     /// Mark an attempt as started; hold the guard for its duration.
     pub fn begin(&self, target: &JudgeTarget) -> Option<InflightGuard> {
         let e = self.entry(target)?;

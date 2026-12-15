@@ -164,6 +164,12 @@ impl Store {
     pub fn api_keys(&self) -> repos::api_keys::ApiKeysRepo {
         repos::api_keys::ApiKeysRepo::new(self.clone())
     }
+    pub fn api_endpoints(&self) -> repos::api_endpoints::ApiEndpointsRepo {
+        repos::api_endpoints::ApiEndpointsRepo::new(self.clone())
+    }
+    pub fn codex_slot_runtime(&self) -> repos::codex_slot_runtime::CodexSlotRuntimeRepo {
+        repos::codex_slot_runtime::CodexSlotRuntimeRepo::new(self.clone())
+    }
     pub fn vm_pools(&self) -> repos::vm_pools::VmPoolsRepo {
         repos::vm_pools::VmPoolsRepo::new(self.clone())
     }
