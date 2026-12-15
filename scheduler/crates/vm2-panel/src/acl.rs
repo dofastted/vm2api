@@ -13,7 +13,7 @@ use regex::Regex;
 use serde::Serialize;
 use std::sync::LazyLock;
 
-/// `PANEL_VIEWS` minus [`RETIRED_VIEWS`] (DIFFERENCES PANELHIDE-01).
+/// `PANEL_VIEWS` aligned 1:1 with `src/lib/admin/panel-acl.mjs:11-33`.
 pub const PANEL_VIEWS: &[&str] = &[
     "overview",
     "cluster",
@@ -26,6 +26,8 @@ pub const PANEL_VIEWS: &[&str] = &[
     "risk",
     "system",
     "keys",
+    "api",
+    "anthropic",
     "logs",
     "statistics",
     "database",
@@ -36,11 +38,8 @@ pub const PANEL_VIEWS: &[&str] = &[
     "crag-subscription",
 ];
 
-/// Node `PANEL_VIEWS` entries no role gets any more: `api` (upstream API channels, the `/api`
-/// page) and `anthropic` (its old alias, `/anthropic` redirects to `/api`). API direct and
-/// OpenAI/GPT were retired on 12-10 (plan §6.1), so the console's sidebar and route guard, which
-/// only show pages listed in `GET /api/panel/me` `views`, hide the page for every role.
-pub const RETIRED_VIEWS: &[&str] = &["api", "anthropic"];
+/// Retired views (empty: `api` and `anthropic` are active in [`PANEL_VIEWS`]).
+pub const RETIRED_VIEWS: &[&str] = &[];
 
 const USER_VIEWS: &[&str] = &[
     "vm",

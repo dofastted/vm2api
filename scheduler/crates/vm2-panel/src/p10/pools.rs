@@ -10,10 +10,9 @@
 //! (`findAccount`), pool/credential-weight.mjs (`resolveCredentialScheduleLevel`) and
 //! vm-registry.mjs:174 (`effectiveSlotWeight`).
 //!
-//! Rows go through vm2-store (`SchedulerPoolsRepo`, P7's store); live state (scheduler snapshot,
-//! Gemini environments / preferences, slot capacity, slot identities, config sync) through the
-//! [`super::PoolLive`] port. API endpoints do not exist in the rewrite (plan §6.1): `epById` is
-//! always empty, exactly what Node sees without an `apiEndpointStore`.
+//! Rows go through vm2-store (`SchedulerPoolsRepo`, P7's store) and `api_endpoints()` for real
+//! `epById` metadata; live state (scheduler snapshot, Gemini environments / preferences, slot
+//! capacity, slot identities, config sync) through the [`super::PoolLive`] port.
 
 use super::{P10Deps, PoolLive};
 use crate::body::read_json_body_or_empty;
@@ -1075,10 +1074,11 @@ pub fn evaluate_member_conflicts(
     Ok(warnings)
 }
 
-/// `normalizeMemberListInput(rawMembers, { vmById, epById })` (no API endpoints: `epById` empty).
+/// `normalizeMemberListInput(rawMembers, { vmById, epById })`.
 pub fn normalize_member_list(
     raw: Option<&Value>,
     vm_by_id: &HashMap<String, Value>,
+    ep_by_id: &HashMap<String, Value>,
 ) -> Result<Vec<Value>, PoolErr> {
     let Some(Value::Array(items)) = raw else {
         return Err(bad("invalid_pool_members", "members 必须是数组"));
@@ -1127,6 +1127,12 @@ pub fn normalize_member_list(
                 }
                 None => {}
             }
+        }
+        if node_type == "api_endpoint" && !ep_by_id.is_empty() && !ep_by_id.contains_key(&node_id) {
+            return Err(bad(
+                "member_not_found",
+                format!("API 渠道 {node_id} 不存在"),
+            ));
         }
         let role = match item.get("member_role") {
             None | Some(Value::Null) => "active".to_owned(),
@@ -1192,6 +1198,7 @@ pub struct LiveCtx {
     pub routing: Value,
     pub vms: Vec<Value>,
     pub vm_by_id: HashMap<String, Value>,
+    pub ep_by_id: HashMap<String, Value>,
     pub account_snap: Option<Value>,
     pub pool_snap: Option<Value>,
     pub live_snap: Option<Value>,
@@ -1223,6 +1230,15 @@ pub async fn build_live_ctx(
     for v in &vms {
         if let Some(id) = v.get("id") {
             vm_by_id.insert(to_js_string(id), v.clone());
+        }
+    }
+    let mut ep_by_id = HashMap::new();
+    if let Ok(endpoints) = store.api_endpoints().list_hydrated().await {
+        for ep in endpoints {
+            let id = ep.id.clone();
+            if let Ok(v) = serde_json::to_value(&ep) {
+                ep_by_id.insert(id, v);
+            }
         }
     }
     let account_snap = Some(d.accounts.snapshot().await).filter(|v| !v.is_null());
@@ -1281,6 +1297,7 @@ pub async fn build_live_ctx(
         routing,
         vms,
         vm_by_id,
+        ep_by_id,
         account_snap,
         pool_snap,
         live_snap,
@@ -1472,6 +1489,139 @@ fn schedule_level(
     (1.0_f64.max(7.0_f64.min(7.0 - days)), true)
 }
 
+/// Non-negative finite number extraction (`saturation.mjs` `count(value)`).
+fn saturation_count(v: Option<&Value>) -> Option<f64> {
+    let v = v.filter(|x| !x.is_null())?;
+    let n = to_number(v);
+    (n.is_finite() && n >= 0.0).then_some(n)
+}
+
+/// First usable number among `node`'s own fields (`saturation.mjs` `nodeCount`).
+fn saturation_node_count(node: &Value, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        if let Some(n) = saturation_count(node.get(*key)) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// `attributeSaturation(reasons, node)` (`src/lib/pool/saturation.mjs:33-54`, #4167).
+///
+/// Renames the kernel's `seats_full` to `concurrency_full` only when the evidence is complete:
+/// both the seat book (`active_sessions < max_sessions`) and primary-session book
+/// (`active_primary_sessions < max_primary_sessions`, when bounded) are demonstrably below
+/// their caps while in-flight requests have reached the enforced concurrency cap.
+pub fn attribute_saturation(reasons: Option<&Value>, node: Option<&Value>) -> Vec<String> {
+    let mut list: Vec<String> = reasons
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(to_js_string).collect())
+        .unwrap_or_default();
+    let Some(idx) = list.iter().position(|r| r == "seats_full") else {
+        return list;
+    };
+    let Some(node) = node else {
+        return list;
+    };
+
+    let (Some(sessions), Some(session_cap)) = (
+        saturation_count(node.get("active_sessions")),
+        saturation_count(node.get("max_sessions")),
+    ) else {
+        return list;
+    };
+    if session_cap <= 0.0 || sessions >= session_cap {
+        return list;
+    }
+
+    if let (Some(primary), Some(primary_cap)) = (
+        saturation_count(node.get("active_primary_sessions")),
+        saturation_count(node.get("max_primary_sessions")),
+    ) {
+        if primary_cap > 0.0 && primary >= primary_cap {
+            return list;
+        }
+    }
+
+    let (Some(inflight), Some(concurrency_cap)) = (
+        saturation_node_count(node, &["effective_in_flight", "in_flight"]),
+        saturation_node_count(node, &["effective_max_concurrency", "max_concurrency"]),
+    ) else {
+        return list;
+    };
+    if concurrency_cap <= 0.0 || inflight < concurrency_cap {
+        return list;
+    }
+
+    list[idx] = "concurrency_full".to_owned();
+    list
+}
+
+fn session_limit_val(v: Option<&Value>, min: f64) -> Option<f64> {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|f| f.fract() == 0.0 && *f >= min && *f <= 20.0),
+        _ => None,
+    }
+}
+
+/// Family-mode seat cap (`familyLimitsOf(vm, routing)`): returns `Some(limits.seats)` when
+/// family mode (`max_subagents_per_session != null`) is active, so physical live `seats_max`
+/// never overrides the primary-session cap (#4167).
+fn family_primary_seat_cap(vm: &Value, routing: &Value) -> Option<f64> {
+    let pool = routing.get("pool");
+    let child_ov = nn(at(Some(vm), &["policy", "maxSubagentsPerSessionOverride"]))
+        .or_else(|| nn(vm.get("max_subagents_per_session_override")));
+    let inherited_sub = session_limit_val(at(pool, &["max_subagents_per_session"]), 0.0);
+    let subagents = if child_ov.is_some_and(truthy) {
+        session_limit_val(
+            nn(at(Some(vm), &["policy", "maxSubagentsPerSession"]))
+                .or_else(|| nn(vm.get("max_subagents_per_session"))),
+            0.0,
+        )
+    } else {
+        None
+    }
+    .or(inherited_sub);
+    subagents?;
+
+    let default_slots = at(Some(routing), &["inference", "session_slots"]);
+    let vm_slots =
+        nn(at(Some(vm), &["policy", "sessionSlots"])).or_else(|| nn(vm.get("session_slots")));
+    let jv = as_js(vm);
+    let physical = vm2_slot::engine::normalize_session_slots(
+        vm_slots.map(as_js).as_ref(),
+        default_slots.map(as_js).as_ref(),
+    )
+    .min(vm2_slot::capacity::effective_slot_count(
+        &jv,
+        &vm2_slot::jscompat_local::json::JsValue::Null,
+        &vm2_slot::engine::CragOpts::none(),
+        &vm2_slot::env::SlotEnv::empty(),
+    ));
+    let primary_ov = nn(at(Some(vm), &["policy", "maxPrimarySessionsOverride"]))
+        .or_else(|| nn(vm.get("max_primary_sessions_override")));
+    let inherited_primary =
+        session_limit_val(at(pool, &["max_primary_sessions"]), 1.0).or(Some(physical));
+    let primary = if primary_ov.is_some_and(truthy) {
+        session_limit_val(
+            nn(at(Some(vm), &["policy", "maxPrimarySessions"]))
+                .or_else(|| nn(vm.get("max_primary_sessions"))),
+            1.0,
+        )
+    } else {
+        None
+    }
+    .or(inherited_primary);
+    primary.or(Some(physical))
+}
+
+fn positive_int_val(v: Option<&Value>) -> Option<f64> {
+    let n = num(v);
+    (n.is_finite() && n.fract() == 0.0 && n > 0.0).then_some(n)
+}
+
 /// `resolveMemberTwoState(...)` → (availability_state, restricted, restrict_reasons, unavailable_reasons).
 fn two_state(
     live: Option<&Value>,
@@ -1491,14 +1641,15 @@ fn two_state(
                     .cloned()
                     .unwrap_or(json!([]))
             };
+            let reasons = if unavailable {
+                json!([])
+            } else {
+                json!(attribute_saturation(l.get("restrict_reasons"), Some(l)))
+            };
             return (
                 json!(st),
                 !unavailable && l.get("restricted").is_some_and(truthy),
-                if unavailable {
-                    json!([])
-                } else {
-                    arr("restrict_reasons")
-                },
+                reasons,
                 if unavailable {
                     arr("unavailable_reasons")
                 } else {
@@ -1541,7 +1692,8 @@ fn two_state(
         });
     }
     if max_concurrency > 0.0 && inflight >= max_concurrency {
-        reasons.push("seats_full");
+        // In-flight requests saturating the concurrency cap is not a seat-book condition (#4167).
+        reasons.push("concurrency_full");
     }
     (
         json!("available"),
@@ -1697,32 +1849,59 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
             ),
             4.0,
         );
-        let active_sessions = num_or(
-            chain(&[
-                lnv("active_sessions"),
-                sv("active_sessions"),
-                sv("seats_used"),
-            ])
-            .as_ref(),
-            0.0,
-        );
-        let slot_count = vm.and_then(|v| live.slot_count(v, &ctx.routing)).map(n);
-        let max_sessions = num_or(
-            Some(
-                &chain(&[
-                    lnv("max_sessions"),
-                    sv("seats_max"),
-                    sv("max_sessions"),
-                    slot_count.as_ref(),
-                    vp(&["policy", "session_slots"]),
-                    vp(&["policy", "sessionSlots"]),
-                    vp(&["session_slots"]),
-                    vp(&["max_sessions"]),
+        let family_seats = if t == "claude_vm" {
+            vm.and_then(|v| family_primary_seat_cap(v, &ctx.routing))
+        } else {
+            None
+        };
+        let active_sessions = if family_seats.is_some() {
+            if let Some(primary) = saturation_count(lnv("active_primary_sessions")) {
+                primary
+            } else {
+                num_or(
+                    chain(&[
+                        sv("seats_used"),
+                        lnv("active_sessions"),
+                        sv("active_sessions"),
+                    ])
+                    .as_ref(),
+                    0.0,
+                )
+            }
+        } else {
+            num_or(
+                chain(&[
+                    lnv("active_sessions"),
+                    sv("active_sessions"),
+                    sv("seats_used"),
                 ])
-                .unwrap_or_else(|| n(max_conc)),
-            ),
-            4.0,
-        );
+                .as_ref(),
+                0.0,
+            )
+        };
+        let slot_count = vm.and_then(|v| live.slot_count(v, &ctx.routing)).map(n);
+        let live_seats_max = positive_int_val(sv("seats_max"))
+            .or_else(|| positive_int_val(lnv("max_sessions")))
+            .or_else(|| positive_int_val(sv("max_sessions")));
+        let max_sessions = if let Some(seats_cap) = family_seats {
+            seats_cap
+        } else if let Some(live_cap) = live_seats_max {
+            live_cap
+        } else {
+            num_or(
+                Some(
+                    &chain(&[
+                        slot_count.as_ref(),
+                        vp(&["policy", "session_slots"]),
+                        vp(&["policy", "sessionSlots"]),
+                        vp(&["session_slots"]),
+                        vp(&["max_sessions"]),
+                    ])
+                    .unwrap_or_else(|| n(max_conc)),
+                ),
+                4.0,
+            )
+        };
         let schedulable = vm.is_some_and(|v| {
             v.get("schedulable") != Some(&Value::Bool(false))
                 && !v.get("unschedulable").is_some_and(truthy)
@@ -2001,50 +2180,91 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         return Value::Object(out);
     }
 
-    // api_endpoint: no endpoint store in the rewrite (`ep` is always null).
+    // api_endpoint
+    let ep = ctx.ep_by_id.get(&id);
+    let ev = |k: &str| ep.and_then(|e| e.get(k));
+    let chain = |vals: &[Option<&Value>]| {
+        vals.iter()
+            .copied()
+            .flatten()
+            .find(|v| !v.is_null())
+            .cloned()
+    };
+    let prio = num(ev("priority"));
+    let base_tier = if prio > 0.0 {
+        prio.clamp(1.0, 10.0)
+    } else {
+        5.0
+    };
+    let effective_tier = wt_override.unwrap_or_else(|| n(base_tier));
+    let raw_w = num(ev("weight"));
+    let base_sub = if raw_w > 0.0 { raw_w } else { 10.0 };
+    let sub = sw_override.unwrap_or_else(|| n(base_sub));
+    let ep_disabled = ev("disabled").is_some_and(truthy);
+    let schedulable = ep.is_some() && !ep_disabled;
+    let unsched_reason = match ep {
+        None => json!("missing_endpoint"),
+        Some(_) if ep_disabled => json!("disabled"),
+        Some(_) => Value::Null,
+    };
     let inflight = num_or(nn(lnv("in_flight")), 0.0);
-    let mc_raw = nn(lnv("max_concurrency")).cloned().unwrap_or(json!(20));
+    let mc_raw = chain(&[lnv("max_concurrency"), ev("max_concurrency")]).unwrap_or(json!(20));
     let max_conc = num_or(Some(&mc_raw), 20.0);
-    let unsched_reason = json!("missing_endpoint");
-    let (state, restricted, rr, ur) =
-        two_state(ln, false, penalty, &unsched_reason, inflight, max_conc);
+    let (state, restricted, rr, ur) = two_state(
+        ln,
+        schedulable,
+        penalty,
+        &unsched_reason,
+        inflight,
+        max_conc,
+    );
     let healthy = state == "available" && !restricted;
+    let ep_protocol = ev("protocol")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let provider = match ep_protocol {
+        Some("anthropic") => "anthropic",
+        Some("openai") => "openai",
+        Some("google") => "google",
+        _ => "api_custom",
+    };
+    let protocol = ep_protocol.unwrap_or("anthropic");
+    let ep_name = ev("name")
+        .filter(|v| truthy(v))
+        .cloned()
+        .unwrap_or_else(|| json!(id));
+    let ms_raw = chain(&[lnv("max_sessions"), ev("max_concurrency")]).unwrap_or(json!(20));
+    let max_sessions = num_or(Some(&ms_raw), 20.0);
     put("node_key", json!(node_key));
     put(
         "main_pool",
         lnv("main_pool")
             .filter(|v| truthy(v))
             .cloned()
-            .unwrap_or_else(|| main_pool_for_node_type("api_endpoint", "api_custom")),
+            .unwrap_or_else(|| main_pool_for_node_type("api_endpoint", provider)),
     );
-    put("name", json!(id));
+    put("name", ep_name);
     put("email", Value::Null);
-    put("provider", json!("api_custom"));
+    put("provider", json!(provider));
     put("plan_tier", json!("payg"));
-    put("protocol", json!("anthropic"));
+    put("protocol", json!(protocol));
     put("dataplane", json!("api"));
     put("runtime_kind", json!("api"));
     put("weight_tier_mode", json!("manual"));
-    put("base_weight_tier", json!(5));
-    put("effective_weight_tier", wt_override.unwrap_or(json!(5)));
-    put("effective_sub_weight", sw_override.unwrap_or(json!(10)));
+    put("base_weight_tier", n(base_tier));
+    put("effective_weight_tier", effective_tier);
+    put("effective_sub_weight", sub);
     put("inflight", n(inflight));
     put("max_concurrency", n(max_conc));
     put(
         "active_sessions",
         n(num_or(nn(lnv("active_sessions")), 0.0)),
     );
-    put(
-        "max_sessions",
-        n(num_or(
-            Some(&nn(lnv("max_sessions")).cloned().unwrap_or(json!(20))),
-            20.0,
-        )),
-    );
+    put("max_sessions", n(max_sessions));
     put("quota_util_5h_pct", Value::Null);
     put("quota_util_7d_pct", Value::Null);
     put("healthy", json!(healthy));
-    put("schedulable", json!(false));
+    put("schedulable", json!(schedulable));
     put("availability_state", state);
     put("restricted", json!(restricted));
     put("restrict_reasons", rr);
@@ -2688,7 +2908,7 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
         let mut members = None;
         if body.as_object().is_some_and(|o| o.contains_key("members")) {
-            let list = normalize_member_list(body.get("members"), &ctx.vm_by_id)?;
+            let list = normalize_member_list(body.get("members"), &ctx.vm_by_id, &ctx.ep_by_id)?;
             let mut target = norm_v.clone();
             target["id"] = json!(tmp_id);
             warnings.extend(evaluate_member_conflicts(
@@ -2859,7 +3079,7 @@ async fn pool_members(
         } else {
             body.get("members")
         };
-        let members = normalize_member_list(raw, &ctx.vm_by_id)?;
+        let members = normalize_member_list(raw, &ctx.vm_by_id, &ctx.ep_by_id)?;
         let all = all_pools(&p7.store).await?;
         let warnings =
             evaluate_member_conflicts(&existing, &members, &all, &ctx.vm_by_id, &ctx.routing)?;

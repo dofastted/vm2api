@@ -1993,31 +1993,56 @@ impl ControlPlaneRuntime {
         }
     }
 
-    /// Blue-green `SIGUSR1` demotion:
-    /// 1. Mark panel lifecycle `Draining` (rejects new panel writes with `503 controller_draining`).
-    /// 2. Stop Leader-only background jobs (`RoleCell` + `JobRunner::cancel_leader_runs`).
-    /// 3. Demote cluster relay sockets (`ClusterManager::set_leader(false)` + `demote_relays`).
-    /// 4. Close all active panel SSE streams and terminal WebSockets with WS `1001` (`Going Away`).
-    pub async fn begin_handover_demote(&self, _timeout: Duration) {
+    /// Blue-green `SIGUSR1` step 1: close the panel write gate & leader jobs gate and cancel
+    /// in-flight leader runs except must-finish runs.
+    pub fn stop_leader_jobs_for_handover(&self) -> Vec<&'static str> {
         self.panel_state.lifecycle.set_role(HandoverRole::Draining);
         self.role.stop_leader_jobs();
-        self.role.set_role(Vm2Role::Draining);
         let cancelled = self.jobs.cancel_leader_runs();
+        if !cancelled.is_empty() {
+            info!(jobs = ?cancelled, "[handover] cancelled in-flight leader jobs");
+        }
+        cancelled
+    }
+
+    /// Blue-green `SIGUSR1` step 2: bounded wait (`MUST_FINISH_WAIT = 15s`) for in-flight
+    /// must-finish leader runs to finish cleanly before releasing the lock.
+    pub async fn wait_must_finish_jobs(&self, timeout: Duration) -> (bool, Vec<&'static str>) {
+        let finished = self.jobs.wait_must_finish(timeout).await;
+        let running = if finished {
+            Vec::new()
+        } else {
+            self.jobs.must_finish_running()
+        };
+        (finished, running)
+    }
+
+    /// Blue-green `SIGUSR1` step 3: transition role to `Draining`, demote cluster relays, and
+    /// close all active panel SSE streams and terminal WebSockets (`1001`).
+    pub fn finish_handover_demote(&self) {
+        self.role.set_role(Vm2Role::Draining);
         self.cluster.set_leader(false);
         self.cluster.demote_relays(false);
         self.panel_state.streams.close_all();
         self.gemini_terminal.close();
         info!(
-            cancelled_jobs = ?cancelled,
             "Rust control plane demoted for blue-green handover (SSE + terminal WS closed 1001, relays demoted)"
         );
     }
 
+    /// Blue-green `SIGUSR1` demotion (compat wrapper chaining stop -> wait -> finish).
+    pub async fn begin_handover_demote(&self, timeout: Duration) {
+        let _ = self.stop_leader_jobs_for_handover();
+        let _ = self.wait_must_finish_jobs(timeout).await;
+        self.finish_handover_demote();
+    }
+
     /// Blue-green `SIGUSR2` promotion (Standby → Leader):
-    /// 1. Flip `RoleCell` and panel lifecycle to `Leader`.
+    /// 1. Enter overlap mode, flip `RoleCell` and panel lifecycle to `Leader`.
     /// 2. Promote cluster relays (`promote_to_leader`).
-    /// 3. Leader-only jobs resume automatically on `RoleCell` notification.
+    /// 3. Reload settings_kv and let Leader-only jobs resume automatically on `RoleCell` notification.
     pub async fn promote_to_leader(&self) {
+        self.role.set_overlap(true);
         self.role.set_role(Vm2Role::Leader);
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);
         self.cluster.set_leader(true);
@@ -2030,6 +2055,36 @@ impl ControlPlaneRuntime {
             }
         }
         info!("Rust control plane promoted to Leader (relays & Leader jobs active)");
+    }
+
+    /// Keys queued during blue/green overlap (`RoleCell::deferred_keys` + cluster deferred gates).
+    pub fn deferred_keys(&self) -> Vec<String> {
+        let mut keys = self.role.deferred_keys();
+        for id in self.cluster.deferred_gate_ids() {
+            let k = format!("gate:{id}");
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        keys
+    }
+
+    /// Leave blue/green overlap and run all deferred tasks & deferred cluster gates.
+    pub async fn mark_exclusive_pass(&self) -> Vec<String> {
+        let done = self.role.mark_exclusive().await;
+        self.cluster.run_deferred_gates().await;
+        done
+    }
+
+    /// Prewarm cluster SSH links with a bounded wait (used by both standby warm-up and
+    /// `KIN_CLUSTER_READY_WAIT_MS` leader boot readiness).
+    pub async fn wait_cluster_ready(&self, wait: Duration) -> Value {
+        if let Err(e) = self.cluster.prewarm_links().await {
+            warn!(error = %e, "cluster prewarm_links reported error");
+        }
+        let poll = Duration::from_millis(crate::cluster_ready::POLL_MS);
+        let (ready, total) = self.cluster.prewarm_ready(wait, poll).await;
+        json!({ "ready": ready, "total": total })
     }
 
     /// Graceful `SIGTERM` / `SIGINT` shutdown.

@@ -1,9 +1,12 @@
 pub mod cache_bridge;
+pub mod cluster_ready;
 pub mod config;
 pub mod control_plane;
 pub mod cp_routes;
 pub mod cp_wire;
 pub mod decompress;
+pub mod events;
+pub mod foreign_load;
 pub mod google_ai_plan_routes;
 pub mod handover;
 pub mod node_supervisor;

@@ -44,6 +44,34 @@ pub fn parse_concurrency(v: Option<&Value>) -> Option<i64> {
     safe_int(v).filter(|n| (1..=MAX_CONCURRENCY).contains(n))
 }
 
+/// `attributeGeminiSaturation(reasons, { inflight, maxConcurrency })`
+/// (`src/lib/pool/saturation.mjs:66-75`, #4167).
+///
+/// Gemini environments have no seat book: concurrency saturation is reported as
+/// `concurrency_full`, replacing any kernel `seats_full` so the two never appear side by side.
+pub fn attribute_gemini_saturation(
+    reasons: Option<&Value>,
+    inflight: Option<i64>,
+    max_concurrency: Option<i64>,
+) -> Vec<String> {
+    let mut list: Vec<String> = reasons
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(to_js_string).collect())
+        .unwrap_or_default();
+    let (Some(now), Some(cap)) = (inflight, max_concurrency) else {
+        return list;
+    };
+    if now < 0 || cap <= 0 || now < cap {
+        return list;
+    }
+    if let Some(pos) = list.iter().position(|r| r == "seats_full") {
+        list[pos] = "concurrency_full".to_owned();
+    } else {
+        list.push("concurrency_full".to_owned());
+    }
+    list
+}
+
 /// `net.isIP(s)`: 4, 6 or 0 (dotted-decimal IPv4 only, like Node).
 fn is_ip(s: &str) -> u8 {
     match s.parse::<IpAddr>() {
@@ -1011,11 +1039,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let restriction = &o.restriction;
     let mut restrict: Vec<String> = Vec::new();
     if available {
-        if let Some(list) = f(live_node, "restrict_reasons").and_then(Value::as_array) {
-            for r in list {
-                if truthy(r) {
-                    add(&mut restrict, &to_js_string(r));
-                }
+        for r in attribute_gemini_saturation(f(live_node, "restrict_reasons"), inflight, max_conc) {
+            if !r.is_empty() {
+                add(&mut restrict, &r);
             }
         }
         if quota.get("state").and_then(Value::as_str) == Some("exhausted") {
@@ -1031,11 +1057,6 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
                     "rate_limited_429"
                 },
             );
-        }
-        if let (Some(mc), Some(inf)) = (max_conc, inflight)
-            && inf >= mc
-        {
-            add(&mut restrict, "seats_full");
         }
     }
     let restricted =

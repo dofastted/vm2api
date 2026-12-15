@@ -7,10 +7,9 @@
 //! `denyIfUserMissesKeyAsync`), `scheduler-pools-routes.mjs:1091` (`enrichApiKeyViewsWithPools`),
 //! `cache-client.mjs:44-64` (`stableStringify`, `computeEtag`).
 //!
-//! Only oauth keys exist in the Rust build (plan §6.1): creating or switching a key to the `api` /
-//! `all` categories is refused with 403 `api_backend_forbidden` (DIFFERENCES.md, same code and
-//! wording family as vm2-dataplane D1-01). Hashing (HMAC-SHA256 with the Node secret chain) and
-//! masking equal Node's.
+//! Supports `oauth`, `api`, and `all` key categories and `api_endpoint_id` bindings backed by
+//! `vm2_store.api_endpoints()` (aligned 1:1 with `src/lib/admin/panel-routes.mjs`). Hashing
+//! (HMAC-SHA256 with the Node secret chain) and masking equal Node's.
 
 use super::RequestMeta;
 use super::jsval::{is_nullish, js_len, search_param, to_number};
@@ -580,23 +579,54 @@ fn category_text(v: Option<&Value>) -> String {
     }
 }
 
-/// The Rust build serves oauth keys only (plan §6.1); see DIFFERENCES.md.
-fn non_oauth_forbidden(category: &str) -> Response {
-    tracing::warn!(
-        category,
-        "panel refused a non-oauth API key category (api direct removed)"
-    );
-    json(
-        StatusCode::FORBIDDEN,
-        &json!({
-            "ok": false,
-            "error": {
-                "type": "permission_error",
-                "code": "api_backend_forbidden",
-                "message": format!("此密钥类别为 {category}：API 直连已下线，只支持 OAuth 类密钥"),
-            }
-        }),
-    )
+/// `validateKeyEndpoint(value, allowsEndpoint, previous)` (panel-routes.mjs:1725-1738).
+async fn validate_key_endpoint(
+    data: &PanelData,
+    value: Option<&Value>,
+    allows_endpoint: bool,
+    previous: Option<&str>,
+) -> Result<Option<String>, KeyError> {
+    if is_nullish(value) {
+        return Ok(None);
+    }
+    let id = match value {
+        Some(Value::String(s)) => js_trim(s).to_owned(),
+        _ => String::new(),
+    };
+    if id.is_empty() || !allows_endpoint {
+        return Err(KeyError::new(
+            "invalid_api_endpoint_id",
+            "请选择有效的 API 渠道",
+        ));
+    }
+    if previous != Some(id.as_str()) {
+        let ep = data
+            .store
+            .api_endpoints()
+            .get_hydrated(&id)
+            .await
+            .map_err(store_err)?;
+        if ep.is_none_or(|e| e.disabled) {
+            return Err(KeyError::new(
+                "api_endpoint_unavailable",
+                "所选 API 渠道不存在或已停用",
+            ));
+        }
+    }
+    Ok(Some(id))
+}
+
+async fn api_endpoints_raw(data: &PanelData) -> Result<Vec<Value>, KeyError> {
+    let rows = data
+        .store
+        .api_endpoints()
+        .list_hydrated()
+        .await
+        .map_err(store_err)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|ep| serde_json::to_value(ep).ok())
+        .collect())
 }
 
 /// `clampInt(n, min, max, fallback)`.
@@ -1399,10 +1429,8 @@ async fn create_inner(
             allowed_gemini_envs: Vec::new(),
         }
     };
-    if tier.category != "oauth" {
-        return Ok(non_oauth_forbidden(&tier.category));
-    }
-    let is_api = false;
+    let is_api = tier.category == "api";
+    let allows_endpoint = tier.category == "api" || tier.category == "all";
     let req_gt = ks::normalize_group_type(get(body, "group_type"), Some("all"));
     let strict = binding
         .as_ref()
@@ -1444,32 +1472,30 @@ async fn create_inner(
             allowed_vms: Vec::new(),
             vm_pool_id: None,
         });
-    // `validateKeyEndpoint(input.api_endpoint_id, allowsEndpoint)`: oauth never allows one.
-    if !is_nullish(get(input, "api_endpoint_id")) {
-        return Err(KeyError::new(
-            "invalid_api_endpoint_id",
-            "请选择有效的 API 渠道",
-        ));
-    }
+    let valid_endpoint_id =
+        validate_key_endpoint(data, get(input, "api_endpoint_id"), allows_endpoint, None).await?;
     let vms = data.slots.list_views().await;
-    if let Some(p) = &scope.vm_pool_id {
-        if !sched_exists(p) && !legacy_ids.iter().any(|l| l == p) {
-            return Err(KeyError::new("vm_pool_unknown", "账号池不存在"));
+    if !is_api {
+        if let Some(p) = &scope.vm_pool_id {
+            if !sched_exists(p) && !legacy_ids.iter().any(|l| l == p) {
+                return Err(KeyError::new("vm_pool_unknown", "账号池不存在"));
+            }
+        } else if binding
+            .as_ref()
+            .and_then(|b| b.default_pool_id.as_ref())
+            .is_none()
+        {
+            let ident = auth.identity();
+            let visible = key_scope_vms(&vms, ident.role.as_str(), auth.user_id.as_deref());
+            ks::assert_vm_scope(&visible, &scope)?;
         }
-    } else if binding
-        .as_ref()
-        .and_then(|b| b.default_pool_id.as_ref())
-        .is_none()
-    {
-        let ident = auth.identity();
-        let visible = key_scope_vms(&vms, ident.role.as_str(), auth.user_id.as_deref());
-        ks::assert_vm_scope(&visible, &scope)?;
     }
     let enforce = is_delegated(auth)
         || has_own(body, "permission_tier")
         || has_own(body, "owner_id")
         || !tier.allowed_endpoints.is_empty()
-        || !tier.allowed_gemini_envs.is_empty();
+        || !tier.allowed_gemini_envs.is_empty()
+        || valid_endpoint_id.is_some();
     if admin && enforce {
         let policy = ks::key_tier_policy_from_record(Some(&json!({
             "permission_tier": tier.permission_tier,
@@ -1478,7 +1504,7 @@ async fn create_inner(
             "group_type": scope.group_type,
             "allowed_vms": scope.allowed_vms,
             "vm_pool_id": scope.vm_pool_id,
-            "api_endpoint_id": null,
+            "api_endpoint_id": valid_endpoint_id,
             "allowed_endpoints": tier.allowed_endpoints,
             "allowed_gemini_envs": tier.allowed_gemini_envs,
         })));
@@ -1488,9 +1514,11 @@ async fn create_inner(
             &policy.permission_tier,
             auth.identity().role.as_str(),
         );
-        let owners = gemini_owner_map(data).await?;
+        let (endpoints, owners) =
+            tokio::try_join!(api_endpoints_raw(data), gemini_owner_map(data))?;
         ks::assert_key_resource_ownership(
             &vms,
+            &endpoints,
             &owners,
             &policy,
             binding.as_ref().and_then(|b| b.default_pool_id.as_deref()),
@@ -1516,7 +1544,7 @@ async fn create_inner(
     create_in.insert("category".into(), json!(tier.category));
     create_in.insert("permission_tier".into(), json!(tier.permission_tier));
     create_in.insert("owner_id".into(), json!(tier.owner_id));
-    create_in.insert("api_endpoint_id".into(), Value::Null);
+    create_in.insert("api_endpoint_id".into(), json!(valid_endpoint_id));
     create_in.insert("allowed_endpoints".into(), json!(tier.allowed_endpoints));
     create_in.insert(
         "allowed_gemini_envs".into(),
@@ -1917,28 +1945,19 @@ async fn update_inner(
         },
     };
     let eff_cat = js_trim(&effective_category).to_lowercase();
-    if eff_cat == "api" || eff_cat == "all" {
-        // Only reachable for admins (non-admins were refused above).
-        if tier.as_ref().is_some_and(|t| t.category != "oauth")
-            && (has_own(body, "category") || eff_cat != category_text(get(current, "category")))
-        {
-            return Ok(non_oauth_forbidden(&eff_cat));
-        }
-    }
     let is_api = eff_cat == "api";
+    let allows_endpoint = eff_cat == "api" || eff_cat == "all";
     if has_own(&input, "api_endpoint_id") {
-        let v = get(&input, "api_endpoint_id")
-            .cloned()
-            .unwrap_or(Value::Null);
-        if !v.is_null() {
-            return Err(KeyError::new(
-                "invalid_api_endpoint_id",
-                "请选择有效的 API 渠道",
-            ));
+        let prev = get(current, "api_endpoint_id")
+            .and_then(Value::as_str)
+            .map(js_trim)
+            .filter(|s| !s.is_empty());
+        let validated =
+            validate_key_endpoint(data, get(&input, "api_endpoint_id"), allows_endpoint, prev)
+                .await?;
+        if let Some(o) = input.as_object_mut() {
+            o.insert("api_endpoint_id".into(), json!(validated));
         }
-        input
-            .as_object_mut()
-            .map(|o| o.insert("api_endpoint_id".into(), Value::Null));
     }
     let req_gt = ks::normalize_group_type(
         match get(body, "group_type") {
@@ -2077,7 +2096,8 @@ async fn update_inner(
                 &policy.permission_tier,
                 auth.identity().role.as_str(),
             );
-            let owners = gemini_owner_map(data).await?;
+            let (endpoints, owners) =
+                tokio::try_join!(api_endpoints_raw(data), gemini_owner_map(data))?;
             let default_pool = binding
                 .as_ref()
                 .and_then(|b| b.default_pool_id.clone())
@@ -2088,6 +2108,7 @@ async fn update_inner(
                 });
             ks::assert_key_resource_ownership(
                 &vms,
+                &endpoints,
                 &owners,
                 &policy,
                 default_pool.as_deref(),
