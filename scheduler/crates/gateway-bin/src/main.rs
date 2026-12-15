@@ -407,9 +407,16 @@ async fn run_gateway(
                                 .as_ref()
                                 .map(|cp| cp.deferred_keys())
                                 .unwrap_or_default();
+                            let cp_recycle = cp_gone.clone();
                             handover_gone
                                 .run_exclusive_pass(
                                     deferred,
+                                    async move {
+                                        match cp_recycle {
+                                            Some(cp) => cp.recycle_stale_codex_kernels().await,
+                                            None => events::empty_codex_recycled(),
+                                        }
+                                    },
                                     async move {
                                         match cp_gone {
                                             Some(cp) => cp.mark_exclusive_pass().await,
@@ -452,11 +459,18 @@ async fn run_gateway(
                         .as_ref()
                         .map(|cp| cp.deferred_keys())
                         .unwrap_or_default();
+                    let cp_recycle = control_plane.clone();
                     let cp_excl = control_plane.clone();
                     handover
                         .handle_sighup_bluegreen(
                             node_supervisor.as_ref(),
                             deferred,
+                            async move {
+                                match cp_recycle {
+                                    Some(cp) => cp.recycle_stale_codex_kernels().await,
+                                    None => events::empty_codex_recycled(),
+                                }
+                            },
                             async move {
                                 match cp_excl {
                                     Some(cp) => cp.mark_exclusive_pass().await,

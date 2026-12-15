@@ -96,11 +96,58 @@ pub async fn import(
     }
     let mut existing = existing.unwrap_or_default();
     if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
-        return err(
-            400,
-            "platform_removed",
-            "Codex/GPT 槽已不再支持（仅 Claude 与 Gemini）",
-        );
+        let proxy_url = match cx.rt.require_slot_proxy(&existing, &body) {
+            Ok(u) => u,
+            Err(r) => {
+                let code = r.reason.as_deref().unwrap_or("proxy_required");
+                return err(r.status, code, &r.message);
+            }
+        };
+        let key_probe = [&api_key_raw, &session_key, &access_token]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_default();
+        if looks_like_console_api_key(Some(&json!(key_probe)))
+            || requested == "apikey"
+            || requested == "console"
+        {
+            return err(
+                400,
+                "codex_oauth_required",
+                "Codex/GPT 槽只支持 ChatGPT OAuth 凭证（auth.json / refresh_token / access_token）",
+            );
+        }
+        return match cx
+            .rt
+            .codex_import_credential(&existing, &body, &proxy_url, &actor_of(&auth))
+            .await
+        {
+            Ok(mut data) => {
+                let tag = cx.rt.supplier_tag(&vm_id);
+                if let Some(vm_v) = data.get("vm").cloned() {
+                    if let Some(m) = data.as_object_mut() {
+                        m.insert(
+                            "vm".into(),
+                            super::super::lifecycle::attach_supplier(vm_v, tag.as_ref()),
+                        );
+                        m.entry("proxy_used".to_owned())
+                            .or_insert_with(|| json!(!proxy_url.is_empty()));
+                    }
+                }
+                ok(data)
+            }
+            Err(e) => {
+                if let Some(data) = e.data {
+                    json(
+                        st(e.status),
+                        &json!({ "ok": false, "error": { "code": e.code, "message": e.message }, "data": data }),
+                    )
+                } else {
+                    err(e.status, &e.code, &e.message)
+                }
+            }
+        };
     }
     let key_probe = [&api_key_raw, &session_key, &access_token]
         .into_iter()

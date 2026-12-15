@@ -5,8 +5,8 @@
 //! :10991-11005 (pricing GET / overrides / sync), :11079-11120 (sync-gemini) and
 //! admin/pricing-view.mjs (`buildPricing`, `policyPrices`), usage-logs-repo.mjs:1557
 //! (`unpricedModels`). The policy store / catalog syncs are the [`super::ModelCatalog`] port, the
-//! price catalog is D4's [`super::PriceCatalog`]. GPT / Codex (`platform=openai|gpt|codex`) is
-//! removed (plan §6.1): those requests answer 400 `platform_removed` (DIFFERENCES P10-07).
+//! price catalog is D4's [`super::PriceCatalog`]. Supports `anthropic`, `google`, and `openai`
+//! (`openai` / `gpt` / `codex`).
 
 use super::{ModelCatalog, deps};
 use crate::body::{read_json_body, read_json_body_or_empty};
@@ -77,31 +77,21 @@ macro_rules! need {
     };
 }
 
-/// The two policy documents the rewrite keeps.
+/// The three model policy platforms supported by `/api/panel/model-policy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
     Anthropic,
     Google,
+    OpenAi,
 }
 
-/// `String(x || '').toLowerCase()` → platform; `Err` = a GPT alias (removed).
-fn platform_of(raw: &str) -> Result<Platform, ()> {
+/// `String(x || '').toLowerCase()` → platform.
+fn platform_of(raw: &str) -> Platform {
     match raw.to_lowercase().as_str() {
-        "openai" | "gpt" | "codex" => Err(()),
-        "google" | "gemini" => Ok(Platform::Google),
-        _ => Ok(Platform::Anthropic),
+        "openai" | "gpt" | "codex" => Platform::OpenAi,
+        "google" | "gemini" => Platform::Google,
+        _ => Platform::Anthropic,
     }
-}
-
-fn platform_removed() -> Response {
-    json(
-        StatusCode::BAD_REQUEST,
-        &json!({ "ok": false, "error": {
-            "type": "invalid_request_error",
-            "code": "platform_removed",
-            "message": "GPT / Codex 平台已下线：模型策略只支持 anthropic 与 google",
-        } }),
-    )
 }
 
 fn query(meta: &RequestMeta, name: &str) -> Option<String> {
@@ -115,6 +105,13 @@ fn policy_payload(c: &dyn ModelCatalog, p: Platform, policy: Value) -> Map<Strin
     let mut o = Map::new();
     o.insert("policy".into(), policy);
     match p {
+        Platform::OpenAi => {
+            let models = c.policy_models(p);
+            o.insert("models".into(), models.clone());
+            o.insert("effective".into(), models);
+            o.insert("image_tools".into(), c.image_tools());
+            o.insert("platform".into(), json!("openai"));
+        }
         Platform::Google => {
             let models = c.policy_models(p);
             o.insert("models".into(), models.clone());
@@ -143,9 +140,7 @@ async fn policy_get(
     Extension(meta): Extension<RequestMeta>,
 ) -> Response {
     let d = deps_or_return!(state);
-    let Ok(p) = platform_of(&query(&meta, "platform").unwrap_or_default()) else {
-        return platform_removed();
-    };
+    let p = platform_of(&query(&meta, "platform").unwrap_or_default());
     let c = need!(d.models, "model_catalog_unavailable");
     let body = policy_payload(c, p, c.policy(p));
     json(StatusCode::OK, &ok(Value::Object(body)))
@@ -171,9 +166,7 @@ async fn policy_put(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let Ok(p) = platform_of(&body_platform(&body, &meta)) else {
-        return platform_removed();
-    };
+    let p = platform_of(&body_platform(&body, &meta));
     let next = body
         .get("policy")
         .filter(|v| truthy(v))
@@ -199,9 +192,7 @@ async fn policy_reset(
 ) -> Response {
     let d = deps_or_return!(state);
     let body = read_json_body_or_empty(body, 8192).await;
-    let Ok(p) = platform_of(&body_platform(&body, &meta)) else {
-        return platform_removed();
-    };
+    let p = platform_of(&body_platform(&body, &meta));
     let c = need!(d.models, "model_catalog_unavailable");
     let saved = c.reset_policy(p);
     if p == Platform::Anthropic {

@@ -955,12 +955,14 @@ impl HandoverCoordinator {
 
     /// `SIGHUP` or `handover-peer-gone`: `run_exclusive_pass()` — runs at most once per process
     /// (`vm2d/src/app.rs:506-536`).
-    pub async fn run_exclusive_pass<MFut>(
+    pub async fn run_exclusive_pass<CFut, MFut>(
         &self,
         deferred_keys: Vec<String>,
+        recycle_codex: CFut,
         mark_exclusive: MFut,
         wrap_sync: Option<(bool, Option<String>, Vec<Value>)>,
     ) where
+        CFut: Future<Output = Value>,
         MFut: Future<Output = Vec<String>>,
     {
         if self.role() != GatewayRole::Leader && !self.exclusive_pass.initialized() {
@@ -970,6 +972,7 @@ impl HandoverCoordinator {
             .get_or_init(|| async move {
                 self.stop_load_reader();
                 let (synced, wrap_changed) = self.entrypoint_sync().await;
+                let codex_recycled = recycle_codex.await;
                 let done = mark_exclusive.await;
                 if wrap_changed && self.auto_sync_wrap {
                     if let Some((ok, err, failed)) = wrap_sync {
@@ -981,6 +984,7 @@ impl HandoverCoordinator {
                 self.events.stdout(&events::handover_exclusive(
                     synced,
                     wrap_changed,
+                    codex_recycled,
                     &deferred_keys,
                     &done,
                 ));
@@ -989,18 +993,26 @@ impl HandoverCoordinator {
     }
 
     /// Blue-green Step 6 (`SIGHUP`): forward `SIGHUP` to Node (when hosted) or run the pure-Rust
-    /// exclusive pass (`entrypoint_sync` + deferred tasks) and emit `handover-exclusive`.
+    /// exclusive pass (`entrypoint_sync` + Codex stale kernel recycle + deferred tasks) and emit
+    /// `handover-exclusive`.
     pub async fn handle_sighup(&self, node: Option<&NodeSupervisor>) {
-        self.handle_sighup_bluegreen(node, Vec::new(), async { Vec::new() })
-            .await;
+        self.handle_sighup_bluegreen(
+            node,
+            Vec::new(),
+            async { events::empty_codex_recycled() },
+            async { Vec::new() },
+        )
+        .await;
     }
 
-    pub async fn handle_sighup_bluegreen<MFut>(
+    pub async fn handle_sighup_bluegreen<CFut, MFut>(
         &self,
         node: Option<&NodeSupervisor>,
         deferred_keys: Vec<String>,
+        recycle_codex: CFut,
         mark_exclusive: MFut,
     ) where
+        CFut: Future<Output = Value>,
         MFut: Future<Output = Vec<String>>,
     {
         if let Some(sup) = node {
@@ -1015,11 +1027,17 @@ impl HandoverCoordinator {
                 Duration::from_secs(15),
             )
             .await;
-            self.events
-                .stdout(&events::handover_exclusive(true, false, &[], &[]));
+            let codex_recycled = recycle_codex.await;
+            self.events.stdout(&events::handover_exclusive(
+                true,
+                false,
+                codex_recycled,
+                &[],
+                &[],
+            ));
             return;
         }
-        self.run_exclusive_pass(deferred_keys, mark_exclusive, None)
+        self.run_exclusive_pass(deferred_keys, recycle_codex, mark_exclusive, None)
             .await;
     }
 

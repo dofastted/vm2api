@@ -17,8 +17,13 @@
 //!   - `SIGUSR2` promotion promotes `RoleCell`, panel lifecycle, cluster relays (`promote_to_leader`),
 //!     and triggers an immediate topology resync.
 
+use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
+use crate::codex_supervisor::{CodexKernelSupervisor, spawn_startup_shared_reconcile};
 use crate::config::GatewayConfig;
 use crate::cp_routes::CpRoutesState;
+use crate::cp_routes::codex_cred_runtime::{
+    GatewaySlotCredRuntime, GatewaySlotPatchRuntime, GptPolicyCache,
+};
 use crate::cp_routes::integration_v1::IntegrationRuntime;
 use crate::cp_routes::jev_ops::{GatewayJevModelLister, GatewayJevRuntime};
 use crate::cp_routes::other_routes::WebDistServer;
@@ -222,11 +227,16 @@ impl MutationObserver for GatewayMutationObserver {
 
 struct GatewayRoutingHooks {
     trigger: Arc<GatewayTopologyTrigger>,
+    cooldown_revalidator: Arc<CodexCooldownRevalidator>,
 }
 
 impl RoutingHooks for GatewayRoutingHooks {
     fn scheduler_reload(&self, _routing: &Value, _pool_scheduler_config: &Value) {
         self.trigger.trigger("panel_routing_save", &["routing"]);
+    }
+
+    fn quota_cooldown_revalidation(&self, cfg: &Value) {
+        self.cooldown_revalidator.set_config(cfg);
     }
 }
 
@@ -374,11 +384,30 @@ struct FileSlotData {
 #[async_trait]
 impl SlotDataSource for FileSlotData {
     async fn records(&self) -> Vec<Value> {
-        scan_vm_records(&self.vm_store.vms_dir())
-            .0
-            .into_iter()
-            .map(|(_, vm)| vm_value(&vm))
-            .collect()
+        let now = now_ms() as f64;
+        let scanned = scan_vm_records(&self.vm_store.vms_dir()).0;
+        let mut out = Vec::with_capacity(scanned.len());
+        for (id, vm) in scanned {
+            let val = vm_value(&vm);
+            if vm2_schedcfg::codex::is_codex_vm(&val) {
+                let rt = self
+                    .store
+                    .codex_slot_runtime()
+                    .get(&id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| serde_json::to_value(rec).ok());
+                out.push(vm2_schedcfg::codex::merge_codex_runtime_into_vm(
+                    &val,
+                    rt.as_ref(),
+                    now,
+                ));
+            } else {
+                out.push(val);
+            }
+        }
+        out
     }
 
     async fn inputs(&self, records: &[Value], _bypass: bool) -> ListInputs {
@@ -1301,6 +1330,7 @@ impl PolicySettings for PgCatalogSettings {
 
 struct CatalogPort {
     store: Arc<PolicyStore>,
+    gpt_policy: Arc<GptPolicyCache>,
     trigger: Arc<GatewayTopologyTrigger>,
 }
 
@@ -1310,6 +1340,7 @@ impl ModelCatalog for CatalogPort {
         match platform {
             Platform::Anthropic => (*self.store.claude_doc()).clone(),
             Platform::Google => (*self.store.gemini_doc()).clone(),
+            Platform::OpenAi => self.gpt_policy.policy(),
         }
     }
 
@@ -1317,6 +1348,7 @@ impl ModelCatalog for CatalogPort {
         let out = match platform {
             Platform::Anthropic => self.store.save_claude(next),
             Platform::Google => self.store.save_gemini(next),
+            Platform::OpenAi => self.gpt_policy.save_policy(next),
         };
         self.trigger
             .trigger("panel_model_policy_save", &["settings"]);
@@ -1327,6 +1359,7 @@ impl ModelCatalog for CatalogPort {
         let out = match platform {
             Platform::Anthropic => self.store.reset_claude(),
             Platform::Google => self.store.reset_gemini(),
+            Platform::OpenAi => self.gpt_policy.reset_policy(),
         };
         self.trigger
             .trigger("panel_model_policy_reset", &["settings"]);
@@ -1337,7 +1370,12 @@ impl ModelCatalog for CatalogPort {
         match platform {
             Platform::Anthropic => self.store.claude_models(),
             Platform::Google => self.store.gemini_models(),
+            Platform::OpenAi => self.gpt_policy.models(),
         }
+    }
+
+    fn image_tools(&self) -> Value {
+        self.gpt_policy.image_tools()
     }
 
     fn official_models(&self) -> Value {
@@ -1355,12 +1393,18 @@ impl ModelCatalog for CatalogPort {
                 ids.push(g);
             }
         }
+        for c in self.gpt_policy.catalog_ids() {
+            if !ids.contains(&c) {
+                ids.push(c);
+            }
+        }
         ids
     }
 
     fn catalog_sync(&self) -> Value {
         json!({
             "claude": { "status": "idle" },
+            "codex": { "status": "idle" },
             "gemini": { "status": "idle" },
         })
     }
@@ -1390,6 +1434,10 @@ pub struct ControlPlaneRuntime {
     jobs: Arc<JobRunner>,
     cluster: Arc<ClusterManager>,
     credentials: Arc<HostCredentialsService>,
+    codex_supervisor: Arc<CodexKernelSupervisor>,
+    vm_store: Arc<VmStore>,
+    routing: Arc<RoutingRuntime>,
+    handover: Arc<HandoverCoordinator>,
     gemini_terminal: Arc<TerminalBridge>,
     settings_kv: Option<Arc<PgSettingsKv>>,
     web_dist: WebDistServer,
@@ -1460,7 +1508,7 @@ impl ControlPlaneRuntime {
             None,
         ));
 
-        // 4. Shared model policy store (`vm2-catalog`) backed by PG `settings`.
+        // 4. Shared model policy store (`vm2-catalog`) + persistent GPT policy cache.
         let cat_settings = Arc::new(PgCatalogSettings {
             pool: pg_pool.clone(),
             handle: tokio::runtime::Handle::current(),
@@ -1469,11 +1517,15 @@ impl ControlPlaneRuntime {
             cat_settings,
             Arc::new(|| vm2_store::jscompat_local::iso_from_ms(now_ms())),
         ));
+        let gpt_policy =
+            GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
+        let codex_supervisor = Arc::new(CodexKernelSupervisor::new(cfg.project_root.clone()));
 
         // 5. Routing runtime (`cfg.routing_file`, `KIN_ROUTING_FILE` or `src/config/routing.json`) hooked to immediate topology resync.
         let routing_path = cfg.routing_file.clone();
         let routing_doc =
             vm2_core::routing::load_routing_config(&routing_path).unwrap_or_else(|_| json!({}));
+        let cooldown_revalidator = Arc::new(CodexCooldownRevalidator::new(Some(&routing_doc)));
         // 5a. Notify service over the five channel senders (`cp_wire::notify`); routing saves
         //     reach it (`setConfig`) through `RoutingRuntime::notify`.
         let notify_backend = ProcessNotify::new(&vm2_core::EnvMap::from_process());
@@ -1487,6 +1539,7 @@ impl ControlPlaneRuntime {
             routing_doc,
             Arc::new(GatewayRoutingHooks {
                 trigger: Arc::clone(&trigger),
+                cooldown_revalidator: Arc::clone(&cooldown_revalidator),
             }),
         );
         routing_rt.notify = Some(Arc::clone(&notify_svc));
@@ -1503,6 +1556,11 @@ impl ControlPlaneRuntime {
         });
         let panel_data = PanelData::new(vm2_store.clone(), slot_dir.clone());
         let usage_deps = Arc::new(UsageDeps::new(vm2_store.clone()));
+        {
+            let sup_for_metrics = Arc::clone(&codex_supervisor);
+            *usage_deps.codex_metrics.write() =
+                Some(Arc::new(move || sup_for_metrics.dbmetrics_bundle()));
+        }
 
         let jev_builtins =
             gateway_risk::load_jev_builtins_graceful(&cfg.project_root, &cfg.data_dir);
@@ -1682,6 +1740,7 @@ impl ControlPlaneRuntime {
         });
         p10_deps.models = Some(Arc::new(CatalogPort {
             store: Arc::clone(&policy_store),
+            gpt_policy: Arc::clone(&gpt_policy),
             trigger: Arc::clone(&trigger),
         }));
         p10_deps.pool_live = Arc::new(EmbeddedPoolLive {
@@ -1782,6 +1841,30 @@ impl ControlPlaneRuntime {
             trigger: Arc::clone(&trigger),
         });
 
+        let oauth_refresh_coord = Arc::new(vm2_oauth::refresh::RefreshCoordinator::new(
+            &cfg.project_root,
+            Arc::new(vm2_oauth::worker::WorkerExecutor::new(&cfg.project_root)),
+        ));
+        let slot_cred_runtime = Arc::new(GatewaySlotCredRuntime::new(
+            cfg.project_root.clone(),
+            Arc::clone(&vm_store),
+            Arc::clone(&routing),
+            Arc::clone(&engine),
+            Arc::clone(&codex_supervisor),
+            Arc::clone(&wired.store),
+            wired.topology_resync_wake(),
+            Arc::clone(&supplier_tags),
+        ));
+        let slot_patch_runtime = Arc::new(GatewaySlotPatchRuntime {
+            routing: Arc::clone(&routing),
+            policy_store: Arc::clone(&policy_store),
+            gpt_policy: Arc::clone(&gpt_policy),
+            afo: Arc::clone(&afo_store),
+            supplier_tags: Arc::clone(&supplier_tags),
+            gateway_store: Arc::clone(&wired.store),
+            resync_wake: wired.topology_resync_wake(),
+        });
+
         let slots_svc = Arc::new(
             SlotsService::new(
                 Arc::new(FileSlotData {
@@ -1795,6 +1878,8 @@ impl ControlPlaneRuntime {
             )
             .with_lifecycle(slot_lifecycle)
             .with_ops_runtime(slot_ops_runtime)
+            .with_patch_runtime(slot_patch_runtime)
+            .with_cred_runtime(slot_cred_runtime, oauth_refresh_coord)
             .with_sched_runtime(Arc::new(EmbeddedSlotSchedRuntime {
                 engine: Arc::clone(&engine),
                 vm_store: Arc::clone(&vm_store),
@@ -1851,6 +1936,9 @@ impl ControlPlaneRuntime {
             jev_health,
             resync_wake: wired.topology_resync_wake(),
             http_direct,
+            codex_supervisor: Arc::clone(&codex_supervisor),
+            handover: Arc::clone(&handover),
+            cooldown_revalidator: Arc::clone(&cooldown_revalidator),
         });
 
         let mut extra_routes = gemini_axum_routes::handlers();
@@ -1905,7 +1993,34 @@ impl ControlPlaneRuntime {
         ));
         notify_backend.attach(notify_monitor);
         crate::cp_wire::notify::register(&jobs, Arc::clone(&notify_backend));
+        // 10b. `#4190` Codex quota cooldown out-of-band revalidation (Leader-only, dynamically
+        //      obeys `routing.quota_cooldown_revalidation.interval_secs`).
+        let cp_for_reval = Arc::clone(&cp_routes_state);
+        jobs.register(
+            JobSpec::leader("codex-cooldown-revalidation", Duration::from_secs(30))
+                .initial_delay(Duration::from_secs(15))
+                .timeout(Duration::from_secs(240)),
+            job(move |_ctx| {
+                let cp_ref = Arc::clone(&cp_for_reval);
+                async move {
+                    let _ = cp_ref
+                        .cooldown_revalidator
+                        .maybe_run_scheduled(&cp_ref)
+                        .await;
+                    Ok(JobOutcome::Done)
+                }
+            }),
+        );
         jobs.start();
+
+        if is_leader {
+            let local_codex_vms = collect_local_codex_vms(&vm_store);
+            spawn_startup_shared_reconcile(
+                Arc::clone(&codex_supervisor),
+                local_codex_vms,
+                (*routing.current()).clone(),
+            );
+        }
 
         let integration = IntegrationRuntime::new(
             vm2_store.clone(),
@@ -1927,6 +2042,10 @@ impl ControlPlaneRuntime {
             jobs,
             cluster,
             credentials,
+            codex_supervisor,
+            vm_store,
+            routing,
+            handover,
             gemini_terminal,
             settings_kv,
             web_dist: WebDistServer::new(&cfg.project_root, public_base_url),
@@ -2054,6 +2173,12 @@ impl ControlPlaneRuntime {
                 warn!(error = %e, "settings_kv reload after SIGUSR2 reported error");
             }
         }
+        let local_codex_vms = collect_local_codex_vms(&self.vm_store);
+        spawn_startup_shared_reconcile(
+            Arc::clone(&self.codex_supervisor),
+            local_codex_vms,
+            (*self.routing.current()).clone(),
+        );
         info!("Rust control plane promoted to Leader (relays & Leader jobs active)");
     }
 
@@ -2087,6 +2212,29 @@ impl ControlPlaneRuntime {
         json!({ "ready": ready, "total": total })
     }
 
+    /// Blue-green `SIGHUP` / `handover-peer-gone` exclusive handover hook: recycle any stale idle
+    /// `kin-codex-kernel` processes whose binary digest no longer matches the active selection,
+    /// returning the `codexRecycled` JSON object emitted inside `handover-exclusive`.
+    pub async fn recycle_stale_codex_kernels(&self) -> Value {
+        let exclusive =
+            self.handover.role() == GatewayRole::Leader && !self.handover.is_shutting_down();
+        let inflight = self.handover.in_flight_count() as u64;
+        let local_codex_vms = collect_local_codex_vms(&self.vm_store);
+        let routing_cur = (*self.routing.current()).clone();
+        let outcome = self
+            .codex_supervisor
+            .recycle_stale_codex_kernels(exclusive, inflight, &local_codex_vms, &routing_cur)
+            .await;
+        if outcome.recycled_shared || !outcome.recycled_per_slot.is_empty() {
+            info!(
+                recycled_shared = outcome.recycled_shared,
+                recycled_per_slot = ?outcome.recycled_per_slot,
+                "recycled stale codex kernel processes after handover exclusive pass"
+            );
+        }
+        outcome.to_handover_value()
+    }
+
     /// Graceful `SIGTERM` / `SIGINT` shutdown.
     pub async fn shutdown(&self) {
         self.panel_state.lifecycle.begin_shutdown();
@@ -2097,12 +2245,28 @@ impl ControlPlaneRuntime {
             handle.abort();
         }
         let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
+        self.codex_supervisor.stop_all_codex_kernels().await;
         if let Some(ref kv) = self.settings_kv {
             kv.flush().await;
         }
         self.cluster.set_leader(false);
         self.cluster.stop(false).await;
     }
+}
+
+fn collect_local_codex_vms(vm_store: &VmStore) -> Vec<Value> {
+    scan_vm_records(&vm_store.vms_dir())
+        .0
+        .into_iter()
+        .filter_map(|(_, vm)| {
+            let val = vm_value(&vm);
+            let is_remote = val
+                .get("node_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            (vm2_schedcfg::codex::is_codex_vm(&val) && !is_remote).then_some(val)
+        })
+        .collect()
 }
 
 fn spawn_scheduler_event_bridge(

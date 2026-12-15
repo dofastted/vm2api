@@ -67,12 +67,14 @@ fn slice240(s: &str) -> String {
     vm2_oauth::js::slice_utf16(s, 240)
 }
 
-fn codex_removed() -> Response {
-    err(
-        400,
-        "platform_removed",
-        "Codex/GPT 槽已不再支持（仅 Claude 与 Gemini）",
-    )
+fn codex_err_response(e: super::port::CodexCredError) -> Response {
+    if let Some(data) = e.data {
+        return json(
+            st(e.status),
+            &json!({ "ok": false, "error": { "code": e.code, "message": slice240(&e.message) }, "data": data }),
+        );
+    }
+    err(e.status, &e.code, &slice240(&e.message))
 }
 
 /// `POST /api/panel/vms/:id/oauth/generate-auth-url`.
@@ -98,7 +100,17 @@ pub async fn generate_auth_url(
         Err(r) => return err(r.status, "proxy_required", &r.message),
     };
     if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
-        return codex_removed();
+        return match cx.rt.codex_generate_auth_url(&id, &proxy_url, &body).await {
+            Ok(generated) => {
+                let px = existing.get("proxy").cloned().unwrap_or(json!({}));
+                let px = if px.is_object() { px } else { json!({}) };
+                let label = cx.rt.proxy_label(px.get("id").and_then(Value::as_str));
+                let mut out = generated.as_object().cloned().unwrap_or_default();
+                out.insert("proxy_hint".into(), slot_proxy_hint(&px, label));
+                ok(Value::Object(out))
+            }
+            Err(e) => codex_err_response(e),
+        };
     }
     let flavor = body
         .get("flavor")
@@ -171,9 +183,6 @@ pub async fn exchange_code(
         Ok(u) => u,
         Err(r) => return err(r.status, "proxy_required", &r.message),
     };
-    if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
-        return codex_removed();
-    }
     let code = first_str(
         &body,
         &["code", "auth_code", "callback", "callback_url"],
@@ -181,6 +190,36 @@ pub async fn exchange_code(
     );
     let flavor = first_str(&body, &["flavor", "type"], "");
     let session = first_str(&body, &["session_id", "sessionId"], "");
+    if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
+        return match cx
+            .rt
+            .codex_exchange_auth_code(
+                &existing,
+                &session,
+                &code,
+                &proxy_url,
+                &body,
+                &actor_of(&auth),
+            )
+            .await
+        {
+            Ok(mut data) => {
+                let tag = cx.rt.supplier_tag(&id);
+                if let Some(vm_v) = data.get("vm").cloned() {
+                    if let Some(m) = data.as_object_mut() {
+                        m.insert(
+                            "vm".into(),
+                            super::super::lifecycle::attach_supplier(vm_v, tag.as_ref()),
+                        );
+                        m.entry("proxy_used".to_owned())
+                            .or_insert_with(|| json!(!proxy_url.is_empty()));
+                    }
+                }
+                ok(data)
+            }
+            Err(e) => codex_err_response(e),
+        };
+    }
     if normalize_oauth_flavor(&flavor) == "claude_code" || NATIVE_SESSION.is_match(&session) {
         return err(
             409,

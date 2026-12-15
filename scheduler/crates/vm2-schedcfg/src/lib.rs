@@ -214,7 +214,10 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
     m.insert("max_primary_sessions_override".into(), json!(false));
     m.insert("max_subagents_per_session".into(), Value::Null);
     m.insert("max_subagents_per_session_override".into(), json!(false));
-    m.insert("quota_override".into(), Value::Null);
+    m.insert(
+        "quota_override".into(),
+        vm2_sched_helpers::panel::slots::summary::codex_window_override(raw).unwrap_or(Value::Null),
+    );
 }
 
 /// `process.arch` of the control plane, for the CRAG manifest lookup.
