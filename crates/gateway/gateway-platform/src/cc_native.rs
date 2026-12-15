@@ -598,7 +598,12 @@ impl CcNativeBuilder {
             rejected_betas.insert(BETA_TOOL_PROVENANCE.to_owned());
         }
 
-        // 4. Determine thinking config & conditional feature betas.
+        // 4. Resolve subagent/request-class telemetry and thinking config & conditional feature betas.
+        let subagent_telemetry = resolve_cc_subagent_telemetry(draft);
+        let is_non_main_class = !matches!(
+            subagent_telemetry.code_request_class,
+            "main" | "subagent" | "workflow"
+        );
         let max_tokens = resolve_cc_max_tokens(
             &model_lower,
             draft.params().max_tokens,
@@ -606,14 +611,18 @@ impl CcNativeBuilder {
         );
         let has_unsigned_open_loop_assistant =
             has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
-        let thinking_val = build_cc_thinking_value(
-            &model_lower,
-            &draft.params().thinking,
-            max_tokens,
-            is_official_cc_inbound,
-            has_unsigned_open_loop_assistant,
-            is_count_tokens,
-        );
+        let thinking_val = if is_non_main_class {
+            None
+        } else {
+            build_cc_thinking_value(
+                &model_lower,
+                &draft.params().thinking,
+                max_tokens,
+                is_official_cc_inbound,
+                has_unsigned_open_loop_assistant,
+                is_count_tokens,
+            )
+        };
         let thinking_display_updates = thinking_val
             .as_ref()
             .and_then(|t| t.get("display"))
@@ -631,9 +640,10 @@ impl CcNativeBuilder {
             .filter(|v| !v.is_null());
 
         // 5. Build ordered `anthropic-beta` token list (16 interactive `cli` default / 16 haiku-5 /
-        //    11 haiku-4-5 / 15 auto with `thinking-display-updates-2026-08-18`) plus conditional
+        //    11-12 haiku-4-5 / 15 auto with `thinking-display-updates-2026-08-18`) plus conditional
         //    betas minus any `sticky_rejected_betas`. When `thinking_val` degrades to `None`,
         //    atomically strip all `thinking-*` and `interleaved-thinking-*` betas.
+        //    Under CC 2.1.337 zero-tool mode (`tools: []`), omit `advanced-tool-use-2025-11-20`.
         let mut active_betas = build_ordered_anthropic_betas_full(
             &model_lower,
             is_auto_model,
@@ -646,13 +656,16 @@ impl CcNativeBuilder {
             wants_1m_context,
             &rejected_betas,
         );
+        if !is_count_tokens && draft.tools().is_empty() {
+            active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_ADVANCED_TOOL_USE));
+        }
         if top_level_task_budget.is_some()
             && !rejected_betas.contains(BETA_TASK_BUDGETS)
             && !active_betas.iter().any(|b| b == BETA_TASK_BUDGETS)
         {
             active_betas.push(BETA_TASK_BUDGETS.to_owned());
         }
-        if has_unsigned_open_loop_assistant && thinking_val.is_none() {
+        if (has_unsigned_open_loop_assistant || is_non_main_class) && thinking_val.is_none() {
             active_betas.retain(|b| {
                 let lower = b.to_ascii_lowercase();
                 !lower.starts_with("thinking-") && lower != BETA_INTERLEAVED_THINKING
@@ -769,9 +782,6 @@ impl CcNativeBuilder {
                 "content": [{"type": "text", "text": CONTINUE_FALLBACK_TEXT}]
             }));
         }
-
-        // Resolve subagent dispatch telemetry (request-class, parent-session-id, cc_is_subagent).
-        let subagent_telemetry = resolve_cc_subagent_telemetry(draft);
 
         // Entrypoint coherence: ALL rebuilt CRAG / CC slot requests exit exclusively in
         // interactive `cli` mode (`cc_entrypoint=cli` + `claude-cli/2.1.337 (external, cli)`).
@@ -1271,6 +1281,7 @@ struct CcSubagentTelemetry {
     auxiliary_type: Option<String>,
     wiggly_dove: Option<String>,
     compaction_request: Option<String>,
+    claude_code_compaction: Option<String>,
     context_compacted: Option<String>,
     claude_code_context_compacted: Option<String>,
     is_subagent: bool,
@@ -1307,6 +1318,7 @@ fn resolve_cc_subagent_telemetry(draft: &AttemptDraft) -> CcSubagentTelemetry {
     });
     let wiggly_dove = clean_str("inbound_cc_wiggly_dove");
     let compaction_request = clean_str("inbound_cc_compaction_request");
+    let claude_code_compaction = clean_str("inbound_claude_code_compaction");
     let context_compacted = clean_str("inbound_cc_context_compacted");
     let claude_code_context_compacted = clean_str("inbound_claude_code_context_compacted");
     let billing_subagent =
@@ -1360,8 +1372,10 @@ fn resolve_cc_subagent_telemetry(draft: &AttemptDraft) -> CcSubagentTelemetry {
     } else {
         first_party_opt.unwrap_or(if code_request_class == "subagent" {
             "blocking-subagent"
-        } else {
+        } else if code_request_class == "main" {
             DEFAULT_CC_REQUEST_CLASS
+        } else {
+            "summary-extraction"
         })
     };
 
@@ -1374,10 +1388,32 @@ fn resolve_cc_subagent_telemetry(draft: &AttemptDraft) -> CcSubagentTelemetry {
         auxiliary_type,
         wiggly_dove,
         compaction_request,
+        claude_code_compaction,
         context_compacted,
         claude_code_context_compacted,
         is_subagent: inferred_subagent,
     }
+}
+
+fn is_opt_in_1m_context_model(model_lower: &str) -> bool {
+    if model_lower == "auto"
+        || is_claude_5_plus(model_lower)
+        || model_lower.contains("fable")
+        || model_lower.contains("mythos")
+        || model_lower.contains("haiku")
+    {
+        return false;
+    }
+    model_lower.contains("sonnet-4")
+        || model_lower.contains("4-sonnet")
+        || model_lower.contains("opus-4-6")
+        || model_lower.contains("opus-4.6")
+        || model_lower.contains("opus-4-7")
+        || model_lower.contains("opus-4.7")
+        || model_lower.contains("opus-4-8")
+        || model_lower.contains("opus-4.8")
+        || model_lower.contains("opus-4-9")
+        || model_lower.contains("opus-4.9")
 }
 
 /// Builds the ordered `anthropic-beta` token list for CC `2.1.337`:
@@ -1385,8 +1421,9 @@ fn resolve_cc_subagent_telemetry(draft: &AttemptDraft) -> CcSubagentTelemetry {
 /// - `haiku-5-*`: 15 tokens (`claude-code-20250219` at index 4, after `prompt-caching-scope-2026-01-05`)
 /// - `haiku-4-5`: 11 tokens (live CC `2.1.337` ground truth: omits 5.5-only per-turn/mid-conv/effort)
 /// - `auto`: 14 tokens (`per-turn-control-2026-07-01` omitted)
-/// - Conditional slots: `compact-2026-01-12` / `compact-2026-09-04`, `advisor-tool-2026-03-01`,
-///   `thinking-display-updates-2026-08-18`, `structured-outputs-2025-12-15`, `context-1m-2025-08-07`.
+/// - Conditional slots: `context-1m-2025-08-07` (right after `oauth-2025-04-20` for opt-in 4.x models),
+///   `compact-2026-01-12` / `compact-2026-09-04`, `advisor-tool-2026-03-01`,
+///   `thinking-display-updates-2026-08-18`, `structured-outputs-2025-12-15`.
 /// - Filters out all `sticky_rejected_betas` (case-insensitive).
 #[allow(clippy::too_many_arguments)]
 pub fn build_ordered_anthropic_betas_full(
@@ -1413,10 +1450,16 @@ pub fn build_ordered_anthropic_betas_full(
         DEFAULT_15_BETAS
     };
 
+    let emit_1m_beta = wants_1m_context
+        && is_opt_in_1m_context_model(model_lower)
+        && !rejected_betas.contains(BETA_CONTEXT_1M);
     let mut out: Vec<String> = Vec::with_capacity(base_slice.len() + 5);
     for &token in base_slice {
         if !rejected_betas.contains(&token.to_ascii_lowercase()) {
             out.push(token.to_owned());
+        }
+        if token == BETA_OAUTH && emit_1m_beta && !out.iter().any(|b| b == BETA_CONTEXT_1M) {
+            out.push(BETA_CONTEXT_1M.to_owned());
         }
         if token == BETA_CONTEXT_MGMT {
             if let Some(cb) = compact_beta {
@@ -1440,6 +1483,9 @@ pub fn build_ordered_anthropic_betas_full(
             out.push(BETA_THINKING_DISPLAY_UPDATES.to_owned());
         }
     }
+    if emit_1m_beta && !out.iter().any(|b| b == BETA_CONTEXT_1M) {
+        out.push(BETA_CONTEXT_1M.to_owned());
+    }
     if let Some(cb) = compact_beta {
         if !rejected_betas.contains(&cb.to_ascii_lowercase()) && !out.iter().any(|b| b == cb) {
             out.push(cb.to_owned());
@@ -1450,12 +1496,6 @@ pub fn build_ordered_anthropic_betas_full(
         && !out.iter().any(|b| b == BETA_STRUCTURED_OUTPUTS)
     {
         out.push(BETA_STRUCTURED_OUTPUTS.to_owned());
-    }
-    if wants_1m_context
-        && !rejected_betas.contains(BETA_CONTEXT_1M)
-        && !out.iter().any(|b| b == BETA_CONTEXT_1M)
-    {
-        out.push(BETA_CONTEXT_1M.to_owned());
     }
     out
 }
@@ -1625,8 +1665,13 @@ fn build_cc_2_1_337_wire_headers_full(
             .join(";");
         headers.push(("x-claude-code-prev-tool-durations".to_owned(), durations));
     }
-    // 19. x-claude-code-prompt-id
-    headers.push(("x-claude-code-prompt-id".to_owned(), prompt_id.to_owned()));
+    // 19. x-claude-code-prompt-id (omitted on auxiliary/compaction/side_reply/classifier per CC 2.1.337)
+    if matches!(
+        telemetry.code_request_class,
+        "main" | "subagent" | "workflow"
+    ) {
+        headers.push(("x-claude-code-prompt-id".to_owned(), prompt_id.to_owned()));
+    }
     // 20. x-claude-code-request-class
     headers.push((
         "x-claude-code-request-class".to_owned(),
@@ -1650,6 +1695,9 @@ fn build_cc_2_1_337_wire_headers_full(
     }
     if let Some(ref cr) = telemetry.compaction_request {
         headers.push(("x-cc-compaction-request".to_owned(), cr.clone()));
+    }
+    if let Some(ref ccc) = telemetry.claude_code_compaction {
+        headers.push(("x-claude-code-compaction".to_owned(), ccc.clone()));
     }
     if let Some(ref cc) = telemetry.context_compacted {
         headers.push(("x-cc-context-compacted".to_owned(), cc.clone()));
@@ -4360,7 +4408,7 @@ fn resolve_cc_max_tokens(
         || model_lower.contains("mythos")
     {
         128_000
-    } else if is_claude_4_6_to_4_9(model_lower) {
+    } else if is_claude_4_6_to_4_9(model_lower) && model_lower.contains("opus") {
         64_000
     } else {
         32_000
@@ -4492,6 +4540,17 @@ fn model_rejects_per_turn_control(model_lower: &str) -> bool {
         || model_lower.contains("haiku-4-5")
 }
 
+fn is_legacy_haiku_model(model_lower: &str) -> bool {
+    model_lower.contains("3-5-haiku")
+        || model_lower.contains("haiku-3-5")
+        || model_lower.contains("claude-3-haiku")
+}
+
+fn is_haiku_4_5_model(model_lower: &str) -> bool {
+    !is_legacy_haiku_model(model_lower)
+        && (model_lower.contains("haiku-4-5") || model_lower.contains("4-5-haiku"))
+}
+
 fn build_cc_thinking_value(
     model_lower: &str,
     mode: &ThinkingMode,
@@ -4503,6 +4562,7 @@ fn build_cc_thinking_value(
     if is_count_tokens || has_unsigned_open_loop_assistant {
         return None;
     }
+    let legacy_haiku = is_legacy_haiku_model(model_lower);
     match mode {
         ThinkingMode::Disabled => None,
         ThinkingMode::Adaptive { display } => {
@@ -4528,10 +4588,12 @@ fn build_cc_thinking_value(
                 .max(1024)
                 .min(max_tokens.saturating_sub(1).max(1024));
             let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
             obj.insert("budget_tokens".to_owned(), Value::from(budget));
+            obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
             if let Some(d) = display {
                 obj.insert("display".to_owned(), Value::String(d.to_string()));
+            } else if !legacy_haiku {
+                obj.insert("display".to_owned(), Value::String("updates".to_owned()));
             }
             Some(Value::Object(obj))
         }
@@ -4548,10 +4610,13 @@ fn build_cc_thinking_value(
                     _ => 10_000,
                 }
                 .min(max_tokens.saturating_sub(1).max(1024));
-                Some(json!({
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                }))
+                let mut obj = Map::new();
+                obj.insert("budget_tokens".to_owned(), Value::from(budget));
+                obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
+                if !legacy_haiku {
+                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                }
+                Some(Value::Object(obj))
             }
         }
         ThinkingMode::Unspecified => {
@@ -4560,6 +4625,16 @@ fn build_cc_thinking_value(
                     "type": "adaptive",
                     "display": "updates",
                 }))
+            } else if !is_official_cc_inbound
+                && is_haiku_4_5_model(model_lower)
+                && max_tokens > 1024
+            {
+                let budget = 31_999u32.min(max_tokens.saturating_sub(1));
+                let mut obj = Map::new();
+                obj.insert("budget_tokens".to_owned(), Value::from(budget));
+                obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
+                obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                Some(Value::Object(obj))
             } else {
                 None
             }
@@ -7531,13 +7606,19 @@ mod tests {
 
     #[test]
     fn outbound_parity_haiku_4_5_11_betas_13_wire_fields_conditional_betas_and_eager_streaming() {
-        // 1. `claude-haiku-4-5` emits exact 11-beta list (no 5.5-only betas, no `output_config`).
+        // 1. `claude-haiku-4-5` with tools emits exact 11 base betas + `thinking-display-updates-2026-08-18`
+        //    (no 5.5-only betas, no `output_config`), and omits `advanced-tool-use-2025-11-20` when tools is empty.
         let mut req_h45 = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-haiku-4-5-20251001",
             true,
         ));
         req_h45.items.push(FlatItem::user_text(0, "ping"));
+        req_h45.tools.push(FlatToolDef::function(
+            "Read",
+            Some("Read file".to_owned()),
+            json!({"type": "object", "properties": {}}),
+        ));
         req_h45.after_parse();
         let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
         let out_h45 = CcNativeBuilder
@@ -7551,8 +7632,36 @@ mod tests {
             .unwrap()
             .split(',')
             .collect();
-        assert_eq!(h45_betas, HAIKU_4_5_11_BETAS);
+        let mut expected_h45: Vec<&str> = HAIKU_4_5_11_BETAS.to_vec();
+        let bind_idx = expected_h45
+            .iter()
+            .position(|&b| b == BETA_THINKING_BINDING)
+            .unwrap();
+        expected_h45.insert(bind_idx + 1, BETA_THINKING_DISPLAY_UPDATES);
+        assert_eq!(h45_betas, expected_h45);
         assert!(out_h45.payload.output_config.is_none());
+
+        // 1b. Zero-tool mode (`tools: []`) omits `advanced-tool-use-2025-11-20`.
+        let mut req_zero_tools = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_zero_tools.items.push(FlatItem::user_text(0, "ping"));
+        req_zero_tools.after_parse();
+        let out_zero_tools = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_zero_tools)), &ctx)
+            .unwrap();
+        let zt_betas = out_zero_tools
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            !zt_betas.contains(BETA_ADVANCED_TOOL_USE),
+            "zero-tool mode must omit advanced-tool-use-2025-11-20: {zt_betas}"
+        );
 
         // 2. Preserve all 13+ optional wire fields when present, conditional betas
         //    (`structured-outputs-2025-12-15`, `compact-2026-09-04`), and `eager_input_streaming`
@@ -8859,8 +8968,9 @@ mod tests {
             );
         }
 
-        // 2. End-to-end CcNativeBuilder on claude-haiku-4-5-20251001 (no thinking requested):
-        //    must omit BOTH `thinking` AND `context_management` (`clear_thinking_20251015`).
+        // 2. End-to-end CcNativeBuilder on claude-haiku-4-5-20251001 (CC 2.1.337 live ground truth):
+        //    injects `enabled` thinking `{budget_tokens: 31999, type: "enabled", display: "updates"}`
+        //    (NEVER `adaptive`) + `clear_thinking_20251015`; explicit `thinking: disabled` omits both.
         use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
         let headers = HeaderMap::new();
         let raw_haiku = serde_json::to_vec(&json!({
@@ -8874,16 +8984,51 @@ mod tests {
         let draft = AttemptDraft::from_shared(Arc::new(parsed_haiku));
         let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-33");
         let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
-        assert!(
-            out.payload.thinking.is_none(),
-            "haiku-4-5 must not inject adaptive thinking: {:?}",
+        assert_eq!(
+            out.payload.thinking,
+            Some(json!({
+                "budget_tokens": 31999,
+                "type": "enabled",
+                "display": "updates",
+            })),
+            "haiku-4-5 must inject CC 2.1.337 enabled thinking (never adaptive): {:?}",
             out.payload.thinking
         );
         assert!(
-            out.payload.context_management.is_none(),
-            "haiku-4-5 without thinking must not inject clear_thinking_20251015: {:?}",
+            out.payload.context_management.is_some(),
+            "haiku-4-5 with enabled thinking must inject clear_thinking_20251015: {:?}",
             out.payload.context_management
         );
+
+        let raw_haiku_off = serde_json::to_vec(&json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 16,
+            "thinking": { "type": "disabled" },
+            "messages": [{ "role": "user", "content": "Reply OK" }]
+        }))
+        .unwrap();
+        let mut parsed_haiku_off = AnthropicWireParser.parse(&raw_haiku_off, &headers).unwrap();
+        parsed_haiku_off.after_parse();
+        let out_off = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(parsed_haiku_off)), &ctx)
+            .unwrap();
+        assert!(out_off.payload.thinking.is_none());
+        assert!(out_off.payload.context_management.is_none());
+
+        // 2b. `claude-sonnet-4-5` (non-adaptive, non-haiku-4-5) omits thinking when unspecified.
+        let raw_s45 = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "Reply OK" }]
+        }))
+        .unwrap();
+        let mut parsed_s45 = AnthropicWireParser.parse(&raw_s45, &headers).unwrap();
+        parsed_s45.after_parse();
+        let out_s45 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(parsed_s45)), &ctx)
+            .unwrap();
+        assert!(out_s45.payload.thinking.is_none());
+        assert!(out_s45.payload.context_management.is_none());
 
         // 3. End-to-end CcNativeBuilder on claude-opus-4-8: injects adaptive thinking + clear_thinking_20251015.
         let raw_48 = serde_json::to_vec(&json!({
@@ -11540,5 +11685,130 @@ mod tests {
                 .get("caller_cwd")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cc_2_1_337_outbound_parity_1m_order_non_main_classes_and_enabled_thinking() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-parity");
+        let empty_hdrs = HeaderMap::new();
+
+        // 1. `[1m]` on 5.x strips suffix and omits `context-1m-2025-08-07`;
+        //    on 4.x (`opus-4-6[1m]`) strips suffix, sets max_tokens=64000, and places `context-1m-2025-08-07`
+        //    at index 2 (immediately after `oauth-2025-04-20`, before `interleaved-thinking-2025-05-14`).
+        let raw_s55_1m = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5[1m]",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .unwrap();
+        let mut p_s55 = AnthropicWireParser.parse(&raw_s55_1m, &empty_hdrs).unwrap();
+        p_s55.after_parse();
+        let out_s55 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(p_s55)), &ctx)
+            .unwrap();
+        assert_eq!(out_s55.payload.model, "claude-sonnet-5-5");
+        assert!(
+            !out_s55
+                .headers
+                .get("anthropic-beta")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains(BETA_CONTEXT_1M)
+        );
+
+        let raw_o46_1m = serde_json::to_vec(&json!({
+            "model": "claude-opus-4-6[1m]",
+            "max_tokens": 1024,
+            "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .unwrap();
+        let mut p_o46 = AnthropicWireParser.parse(&raw_o46_1m, &empty_hdrs).unwrap();
+        p_o46.after_parse();
+        let out_o46 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(p_o46)), &ctx)
+            .unwrap();
+        assert_eq!(out_o46.payload.model, "claude-opus-4-6");
+        assert_eq!(out_o46.payload.max_tokens, 64_000);
+        let o46_betas: Vec<&str> = out_o46
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(',')
+            .collect();
+        assert_eq!(
+            o46_betas.iter().position(|&b| b == BETA_CONTEXT_1M),
+            Some(2),
+            "context-1m must sit at index 2 right after oauth-2025-04-20: {o46_betas:?}"
+        );
+        assert!(
+            o46_betas.iter().position(|&b| b == BETA_CONTEXT_1M)
+                < o46_betas
+                    .iter()
+                    .position(|&b| b == BETA_INTERLEAVED_THINKING)
+        );
+
+        // 2. `claude-sonnet-4-6` defaults `max_tokens` to 32_000 (matching live CC 2.1.337);
+        //    explicit `enabled` thinking defaults `display: "updates"` with `budget_tokens` first.
+        let raw_s46 = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "thinking": { "type": "enabled", "budget_tokens": 4096 },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .unwrap();
+        let mut p_s46 = AnthropicWireParser.parse(&raw_s46, &empty_hdrs).unwrap();
+        p_s46.after_parse();
+        let out_s46 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(p_s46)), &ctx)
+            .unwrap();
+        assert_eq!(out_s46.payload.max_tokens, 32_000);
+        let thinking_obj = out_s46
+            .payload
+            .thinking
+            .as_ref()
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let thinking_keys: Vec<&str> = thinking_obj.keys().map(String::as_str).collect();
+        assert_eq!(thinking_keys, vec!["budget_tokens", "type", "display"]);
+        assert_eq!(thinking_obj["display"], json!("updates"));
+
+        // 3. Non-`main` classes (`auxiliary` / `compaction`) default `x-claude-1p-request-class` to
+        //    `summary-extraction`, omit `x-claude-code-prompt-id`, omit thinking, and propagate
+        //    `x-claude-code-compaction`.
+        let mut aux_hdrs = HeaderMap::new();
+        aux_hdrs.insert("x-claude-code-request-class", "compaction".parse().unwrap());
+        aux_hdrs.insert("x-claude-code-compaction", "true".parse().unwrap());
+        let raw_aux = serde_json::to_vec(&json!({
+            "model": "claude-haiku-4-5",
+            "max_tokens": 512,
+            "messages": [{ "role": "user", "content": "compact this" }]
+        }))
+        .unwrap();
+        let mut p_aux = AnthropicWireParser.parse(&raw_aux, &aux_hdrs).unwrap();
+        p_aux.after_parse();
+        let out_aux = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(p_aux)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out_aux.headers.get("x-claude-1p-request-class").unwrap(),
+            "summary-extraction"
+        );
+        assert_eq!(
+            out_aux.headers.get("x-claude-code-request-class").unwrap(),
+            "compaction"
+        );
+        assert_eq!(
+            out_aux.headers.get("x-claude-code-compaction").unwrap(),
+            "true"
+        );
+        assert!(out_aux.headers.get("x-claude-code-prompt-id").is_none());
+        assert!(out_aux.payload.thinking.is_none());
     }
 }
