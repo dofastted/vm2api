@@ -2703,6 +2703,37 @@ fn codex_new_session_gate_respects_own_pin_and_hard_stop() {
             ..Default::default()
         },
     );
+    use scheduler_core::admission::filter_members_detailed_with_recovery_window;
+    let classify = |pin| {
+        filter_members_detailed_with_recovery_window(
+            &snap,
+            &snap.raw.pools[0],
+            &req,
+            &nodes,
+            None,
+            1000,
+            pin,
+            pin,
+            None,
+            0,
+            true,
+        )
+    };
+    assert_eq!(classify(None).2, Some(1100));
+    {
+        let rt = nodes.get(&node.node_key).unwrap();
+        let mut st = rt.inner.lock();
+        st.node_cooldown_until_ms = 5000;
+        st.node_cooldown_reason = Some("rate_limit_429".into());
+    }
+    assert!(classify(None).0.is_empty());
+    assert!(classify(Some(&node.node_key)).0[0].is_probe_one);
+    nodes
+        .get(&node.node_key)
+        .unwrap()
+        .inner
+        .lock()
+        .node_cooldown_until_ms = 0;
     for (now, want) in [(1000, 0), (1100, 1)] {
         let (ok, no) = filter_members_for(&snap, &snap.raw.pools[0], &req, &nodes, now, None, None);
         assert_eq!(ok.len(), want, "now={now} {no:?}");

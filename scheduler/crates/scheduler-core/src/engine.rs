@@ -4967,6 +4967,13 @@ impl SchedulerEngine {
                                 })
                             }));
                     if strict_no_probe
+                        || admission::codex_probe_blocked(
+                            node,
+                            Some(&st),
+                            &st.snapshot_metrics_at(cap, now),
+                            &snap.raw.codex_quota,
+                            continuing_own_session,
+                        )
                         || (st.node_cooldown_until_ms > now
                             && st.node_cooldown_reason.as_deref() == Some("auth_error"))
                         || st.probe_in_flight
