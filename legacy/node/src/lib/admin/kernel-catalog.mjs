@@ -51,8 +51,16 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.16-crag-6.0.25',
+    label:
+      '6.0.25（推荐）对齐 CC 2.1.337 出站线协议（[1m] 剥离与 context-1m 顺序、非 main 类路由、haiku-4-5 thinking、零工具与 sandy-plover，crag#105），密钥零轮换',
+    size: 204057431,
+    manifestSha256: '68781c331dc6921329beb003565a6827ec3961ec57205f56ca802c93aedb9e59',
+    sha256: 'f7fc3f2bec74e8fb3f4e97de8a26b6e1e10079467657859a8006dcd3d9537767',
+  },
+  {
     tag: 'payload-2026.12.14-crag-6.0.24',
-    label: '6.0.24（推荐）修复 messages.1 400（#3924）与 cc_prev_req 状态问题（crag#103），密钥零轮换',
+    label: '6.0.24 修复 messages.1 400（#3924）与 cc_prev_req 状态问题（crag#103），密钥零轮换',
     size: 204050447,
     manifestSha256: 'a3b21b1aeffc57d249ef750908721705e4022a2bb70e4e4110790d0d3adbbf25',
     sha256: 'e53161c62e9748df438c1a20394689698929186b93382fb7f29c198d158bdaca',
