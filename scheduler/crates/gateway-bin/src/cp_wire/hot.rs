@@ -1,0 +1,905 @@
+//! Hot routing reload, tier concurrency/RPM/session-slot synchronization, kernel persona/idle
+//! reload, synchronous review-gate rebuild, and backup restore hot-reload.
+//!
+//! Ported from `vm2d/src/wire/hot.rs` onto `kin-gateway`'s shared runtime with zero
+//! `vm2-dataplane` dependency:
+//! - [`ProcessRoutingHooks`]: replaces the simplified `GatewayRoutingHooks` with full hot-apply
+//!   (`sync_claude_kernel_configs`, `reload_claude_kernels_when_idle` using
+//!   `vm2_sched_helpers::dataplane::envelope::gateway_policy_ready`, `ProcessTierWorld`,
+//!   `LateMonitors`, `Usage`, `CodexCooldownRevalidator`, `Retention`, Gemini `apply-policy`,
+//!   and immediate `GatewayStore::runtime_view.refresh_files_now()`);
+//! - [`GateRebuild`]: wraps `MutationObserver` so writes to review-gate / risk / refusal /
+//!   settings paths synchronously refresh `GatewayStore::risk` and rebuild `Vm2RiskEngine`'s
+//!   `GateConfig` before the HTTP response returns;
+//! - [`RestoreHot`]: reloads `routing.json`, logging mode/muted/retention, runtime view, and
+//!   `Vm2RiskEngine` gate config after backup restore.
+
+use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
+use crate::cp_wire::host::HostPlane;
+use crate::cp_wire::monitors::LateMonitors;
+use crate::cp_wire::p6r::P6Runtime;
+use crate::cp_wire::retention::{Retention, RetentionConfig};
+use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
+use crate::cp_wire::usage::Usage;
+use async_trait::async_trait;
+use gateway_risk::Vm2RiskEngine;
+use gateway_store::GatewayStore;
+use scheduler_core::SchedulerEngine;
+use serde_json::{Map, Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use vm2_gemini_admin::host_api::HostApi;
+use vm2_panel::routing::{RoutingHooks, RoutingRuntime, TelemetryChange};
+use vm2_sched_helpers::dataplane::envelope::gateway_policy_ready;
+use vm2_sched_helpers::dataplane::uds::KernelClient;
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_slot::json_bridge::{from_serde, to_serde};
+
+/// Run an async call from a synchronous hook on the multi-thread Tokio runtime.
+pub fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<T> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Some(tokio::task::block_in_place(|| h.block_on(f)))
+        }
+        _ => None,
+    }
+}
+
+/// Late-bound dependencies attached once the control plane finishes assembly.
+pub struct HotDeps {
+    pub slots: Arc<SlotPlane>,
+    pub host: Arc<HostPlane>,
+    pub p6r: Arc<P6Runtime>,
+    pub retention: Arc<Retention>,
+    pub gemini_host: Arc<dyn HostApi>,
+    pub routing: Arc<RoutingRuntime>,
+}
+
+/// Full control-plane [`RoutingHooks`] implementation.
+pub struct ProcessRoutingHooks {
+    pub engine: Arc<SchedulerEngine>,
+    pub gateway_store: Arc<GatewayStore>,
+    pub on_resync: ResyncCallback,
+    pub cooldown_revalidator: Arc<CodexCooldownRevalidator>,
+    pub routing_file: PathBuf,
+    pub deps: OnceLock<HotDeps>,
+    pub monitors: OnceLock<Arc<LateMonitors>>,
+    pub usage_plane: OnceLock<Arc<Usage>>,
+}
+
+impl ProcessRoutingHooks {
+    pub fn new(
+        engine: Arc<SchedulerEngine>,
+        gateway_store: Arc<GatewayStore>,
+        on_resync: ResyncCallback,
+        cooldown_revalidator: Arc<CodexCooldownRevalidator>,
+        routing_file: PathBuf,
+    ) -> Self {
+        Self {
+            engine,
+            gateway_store,
+            on_resync,
+            cooldown_revalidator,
+            routing_file,
+            deps: OnceLock::new(),
+            monitors: OnceLock::new(),
+            usage_plane: OnceLock::new(),
+        }
+    }
+
+    /// Publish updated `routing.json` to kernel installer and immediately refresh `GatewayStore`'s
+    /// `runtime_view` file snapshot so the Rust dataplane sees the new config without lag.
+    pub fn publish(&self, doc: &Value) {
+        if let Some(d) = self.deps.get() {
+            *d.host.kernel_routing.cur.write() = doc.clone();
+        }
+        self.gateway_store.runtime_view.refresh_files_now();
+    }
+}
+
+#[async_trait]
+impl RoutingHooks for ProcessRoutingHooks {
+    fn health_probe(&self, cfg: &Value) {
+        if let Some(m) = self.monitors.get() {
+            RoutingHooks::health_probe(m.as_ref(), cfg);
+        }
+    }
+
+    fn usage_probe(&self, cfg: &Value) {
+        if let Some(u) = self.usage_plane.get() {
+            u.monitor().set_config(Some(cfg), true);
+        }
+    }
+
+    fn quota_cooldown_revalidation(&self, cfg: &Value) {
+        self.cooldown_revalidator.set_config(cfg);
+    }
+
+    fn warmup(&self, cfg: &Value) {
+        if let Some(m) = self.monitors.get() {
+            RoutingHooks::warmup(m.as_ref(), cfg);
+        }
+    }
+
+    fn scheduler_reload(&self, routing: &Value, _pool_scheduler_config: &Value) {
+        self.publish(routing);
+        (self.on_resync)("panel_routing_save");
+    }
+
+    fn session_slots(&self, n: f64) -> Value {
+        match self.deps.get() {
+            Some(d) => {
+                let routing = (*d.routing.current()).clone();
+                tiers::apply_routing_session_slots(&ProcessTierWorld(d.p6r.clone(), routing), n)
+            }
+            None => json!({ "updated": 0, "skipped": 0 }),
+        }
+    }
+
+    fn kernel_persona(&self, routing: &Value) -> Value {
+        match self.deps.get() {
+            Some(d) => sync_claude_kernel_configs(&d.slots, &d.host, routing),
+            None => json!({ "updated": 0, "skipped": 0 }),
+        }
+    }
+
+    async fn kernel_reload(&self, routing: &Value, idle_only: bool) -> f64 {
+        match self.deps.get() {
+            Some(d) => reload_claude_kernels_when_idle(&d.slots, &d.host, routing, idle_only).await,
+            None => 0.0,
+        }
+    }
+
+    async fn sticky_stats(&self, routing: &Value) -> Value {
+        crate::cp_wire::p10live::sticky_stats(&self.engine, routing)
+    }
+
+    async fn telemetry_sync(&self, _routing: &Value, _change: &TelemetryChange) -> Value {
+        json!({ "updated": 0, "queued": 0, "skipped": 0, "failed": [] })
+    }
+
+    fn request_log(&self, cfg: &Value) {
+        if let Some(d) = self.deps.get() {
+            d.retention.set_config(cfg);
+        }
+        self.gateway_store.runtime_view.refresh_files_now();
+    }
+
+    fn failover(&self, _cfg: &Value) {
+        self.gateway_store.runtime_view.refresh_files_now();
+    }
+
+    async fn gemini_apply(&self, policy: &Value) -> Result<(f64, f64), String> {
+        let Some(d) = self.deps.get() else {
+            return Err("gemini_host_unavailable".into());
+        };
+        match d
+            .gemini_host
+            .call("apply-policy", json!({ "policy": policy }))
+            .await
+        {
+            Ok(res) => {
+                let n = |k: &str| res.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+                Ok((n("shards_updated"), n("shards_total")))
+            }
+            Err(e) => Err(if e.inner.code.is_empty() {
+                "gemini_host_unavailable".into()
+            } else {
+                e.inner.code.clone()
+            }),
+        }
+    }
+
+    fn gemini_default_prompt_mode_changed(&self, mode: &str, gemini_policy: &Value) {
+        let Some(d) = self.deps.get() else {
+            return;
+        };
+        let host = Arc::clone(&d.gemini_host);
+        let mode_owned = mode.to_owned();
+        let policy = gemini_policy.clone();
+        tokio::spawn(async move {
+            if let Err(err) = host.call("apply-policy", json!({ "policy": policy })).await {
+                tracing::warn!(
+                    mode = %mode_owned,
+                    code = %err.inner.code,
+                    "background gemini apply-policy broadcast failed"
+                );
+            }
+        });
+    }
+
+    fn tier_concurrency(&self, tiers_v: &Value) -> Value {
+        let Some(d) = self.deps.get() else {
+            return json!({ "default": 0, "pro": 0, "max": 0, "skipped": 0 });
+        };
+        let routing = (*d.routing.current()).clone();
+        let out = tiers::apply_routing_tier_concurrency(
+            &ProcessTierWorld(d.p6r.clone(), routing.clone()),
+            tiers_v,
+            &routing,
+        );
+        flush_accounts_then_resync(&d.p6r, &self.on_resync);
+        out
+    }
+
+    fn tier_rpm(&self, tiers_v: &Value) -> Value {
+        let Some(d) = self.deps.get() else {
+            return json!({ "default": 0, "pro": 0, "max": 0, "skipped": 0 });
+        };
+        let routing = (*d.routing.current()).clone();
+        let out = tiers::apply_routing_tier_rpm(&ProcessTierWorld(d.p6r.clone(), routing), tiers_v);
+        flush_accounts_then_resync(&d.p6r, &self.on_resync);
+        out
+    }
+
+    fn scheduler_telemetry(&self) {
+        (self.on_resync)("routing_telemetry");
+    }
+}
+
+fn flush_accounts_then_resync(p6r: &P6Runtime, on_resync: &ResyncCallback) {
+    let flusher = p6r.accounts.flusher.clone();
+    if let Some(Err(e)) = block(async move { flusher.flush().await }) {
+        tracing::warn!(error = %e, "[routing] account flush before resync failed");
+    }
+    on_resync("routing_tiers");
+}
+
+// ----------------------------------------------------------------------------- kernels
+
+fn kernel_ctx_models(host: &HostPlane) -> Option<JsObject> {
+    host.model_policy_models
+        .read()
+        .clone()
+        .map(|m| from_serde(&m))
+        .and_then(|m| match m {
+            JsValue::Object(o) => Some(o),
+            _ => None,
+        })
+}
+
+/// `syncClaudeKernelConfigs(projectRoot, routing)`: rewrites `kernel.json` for every Claude slot.
+pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: &Value) -> Value {
+    let root = slots.project_root.to_string_lossy().into_owned();
+    let models = kernel_ctx_models(host);
+    let env = &host.env;
+    let ctx = vm2_slot::kernel_config::KernelCtx {
+        project_root: &root,
+        env,
+        routing_file: None,
+        model_policy_models: models.as_ref(),
+        process_arch: if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        },
+        dev_kvm: std::path::Path::new(concat!("/dev", "/kvm")).exists(),
+        vhost_vsock_usable: false,
+        crag_claude_version: vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
+        host: vm2_slot::kernel_config::HostShape::default(),
+        privilege: vm2_slot::runfiles::Privilege::current(),
+    };
+    let routing_js = from_serde(routing);
+    let (mut updated, mut skipped) = (0u32, 0u32);
+    for (_, rec) in vm2_slot::vm_file::scan_vm_records(&slots.vm_store.vms_dir()).0 {
+        let listed = JsValue::Object(rec.clone());
+        if vm2_slot::kind::is_codex_vm(&listed) {
+            continue;
+        }
+        let id = rec.get("id").map(JsValue::to_js_string).unwrap_or_default();
+        let Some(vm) = slots.vm_store.read(&id).ok().flatten() else {
+            skipped += 1;
+            continue;
+        };
+        let vm = JsValue::Object(vm);
+        if vm2_slot::kind::is_codex_vm(&vm) {
+            continue;
+        }
+        let owner = vm2_slot::owner::runtime_file_owner(&vm, env);
+        let tz = vm
+            .get("timezone")
+            .and_then(JsValue::as_str)
+            .map(str::to_owned);
+        match vm2_slot::kernel_config::write_kernel_config(
+            &ctx,
+            &vm,
+            None,
+            &vm2_slot::kernel_config::KernelOpts {
+                timezone: tz,
+                routing: Some(routing_js.clone()),
+                ..Default::default()
+            },
+            owner,
+            &vm2_slot::util::SystemClock,
+        ) {
+            Ok(w) => {
+                if w.changed {
+                    updated += 1;
+                }
+            }
+            Err(e) => {
+                skipped += 1;
+                tracing::error!(
+                    target: "kernel_persona_sync_failed",
+                    vm_id = %id,
+                    error = %e,
+                    "kernel_persona_sync_failed"
+                );
+            }
+        }
+    }
+    json!({ "updated": updated, "skipped": skipped })
+}
+
+/// `reloadClaudeKernelsWhenIdle(routing, { idleOnly })`: queues idle reloads on running Claude
+/// slots, skipping kernels whose `/health` already reports `gateway_policy_ready` when
+/// `idle_only` is true.
+pub async fn reload_claude_kernels_when_idle(
+    slots: &SlotPlane,
+    host: &HostPlane,
+    routing: &Value,
+    idle_only: bool,
+) -> f64 {
+    let Some(idle) = slots.runtime.idle_reload.get().cloned() else {
+        return 0.0;
+    };
+    let _ = routing;
+    let root = slots.project_root.to_string_lossy().into_owned();
+    let client = KernelClient::default();
+    let mut waits = Vec::new();
+    for (_, rec) in vm2_slot::vm_file::scan_vm_records(&slots.vm_store.vms_dir()).0 {
+        let vm = JsValue::Object(rec.clone());
+        if vm2_slot::kind::is_codex_vm(&vm)
+            || vm.get("status").and_then(JsValue::as_str) != Some("running")
+        {
+            continue;
+        }
+        if idle_only {
+            let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+            let p = vm2_slot::naming::slot_paths(&root, &id, &vm, &host.env);
+            let token = std::fs::read_to_string(&p.token)
+                .ok()
+                .map(|t| t.trim().to_owned());
+            let health = client
+                .health(
+                    std::path::Path::new(&vm2_slot::naming::slot_kernel_socket(&vm, &p)),
+                    token.as_deref(),
+                    std::time::Duration::from_millis(800),
+                )
+                .await
+                .ok();
+            if gateway_policy_ready(health.as_ref()) {
+                continue;
+            }
+        }
+        waits.push(idle.request(rec, false, None));
+    }
+    let mut ok = 0.0;
+    for rx in waits {
+        if let Ok(r) = rx.await {
+            if r.get("ok") == Some(&Value::Bool(true)) {
+                ok += 1.0;
+            }
+        }
+    }
+    ok
+}
+
+// ----------------------------------------------------------------------------- tiers
+
+/// Slot files + account rows touched by tier/session-slot writers.
+pub trait TierWorld {
+    fn summaries(&self) -> Vec<Value>;
+    fn raw(&self, id: &str) -> Option<Value>;
+    fn patch_policy(&self, id: &str, f: &(dyn Fn(&mut Map<String, Value>) + Sync))
+    -> Option<Value>;
+    fn account(&self, id: &str) -> Option<Map<String, Value>>;
+    fn accounts(&self) -> Vec<Map<String, Value>>;
+    fn save_account(&self, acc: Map<String, Value>);
+    fn set_max_concurrency(&self, id: &str, n: f64, override_: bool);
+    fn set_max_rpm(&self, id: &str, n: f64, override_: bool);
+}
+
+pub mod tiers {
+    use super::TierWorld;
+    use serde_json::{Map, Value, json};
+    use std::collections::HashSet;
+
+    fn num(v: Option<&Value>) -> f64 {
+        match v {
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    0.0
+                } else {
+                    t.parse().unwrap_or(f64::NAN)
+                }
+            }
+            Some(Value::Bool(b)) => f64::from(u8::from(*b)),
+            Some(Value::Null) => 0.0,
+            _ => f64::NAN,
+        }
+    }
+
+    fn json_num(n: f64) -> Value {
+        if n.fract() == 0.0 && n.abs() < 9.0e15 {
+            Value::from(n as i64)
+        } else {
+            Value::from(n)
+        }
+    }
+
+    fn truthy(v: Option<&Value>) -> bool {
+        match v {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0 && !x.is_nan()),
+            Some(Value::String(s)) => !s.is_empty(),
+            _ => true,
+        }
+    }
+
+    fn str_of(v: Option<&Value>) -> String {
+        match v {
+            Some(Value::String(s)) => s.clone(),
+            None | Some(Value::Null) => String::new(),
+            Some(other) => other.to_string(),
+        }
+    }
+
+    fn path<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+        let mut cur = v;
+        for k in keys {
+            cur = cur.get(*k)?;
+        }
+        Some(cur)
+    }
+
+    fn is_codex(v: &Value) -> bool {
+        vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(v))
+    }
+
+    pub fn resolve_tier_key(t: &str) -> &'static str {
+        match t.to_lowercase().as_str() {
+            "pro" => "pro",
+            "max" => "max",
+            _ => "default",
+        }
+    }
+
+    pub fn account_tier_key(acc: Option<&Value>) -> &'static str {
+        let t = acc
+            .and_then(|a| path(a, &["unified", "account_tier"]))
+            .filter(|v| truthy(Some(v)))
+            .or_else(|| acc.and_then(|a| a.get("account_tier")));
+        resolve_tier_key(&str_of(t))
+    }
+
+    pub fn vm_tier_key(w: &dyn TierWorld, vm: &Value) -> &'static str {
+        let id = [
+            path(vm, &["claude", "account_uuid"]),
+            vm.get("account_uuid"),
+            vm.get("id"),
+        ]
+        .into_iter()
+        .find(|v| truthy(*v))
+        .flatten();
+        let acc = w.account(&str_of(id)).map(Value::Object);
+        let stored = [
+            vm.get("account_tier"),
+            path(vm, &["claude", "account_tier"]),
+        ]
+        .into_iter()
+        .find(|v| truthy(*v))
+        .flatten();
+        let stored = str_of(stored).to_lowercase();
+        if !truthy(path(vm, &["claude", "has_access"]))
+            && !truthy(vm.get("has_token"))
+            && stored != "pro"
+            && stored != "max"
+        {
+            return account_tier_key(acc.as_ref());
+        }
+        vm2_schedcfg::tier::resolve_slot_tier(vm, acc.as_ref())
+    }
+
+    fn policy_of(vm: &Option<Value>) -> Option<&Map<String, Value>> {
+        vm.as_ref()
+            .and_then(|v| v.get("policy"))
+            .and_then(Value::as_object)
+    }
+
+    pub fn apply_vm_concurrency(
+        w: &dyn TierWorld,
+        id: &str,
+        n: f64,
+        override_: bool,
+    ) -> Option<Value> {
+        let value = if n.is_nan() { 0.0 } else { n }.clamp(0.0, 256.0);
+        let vm = w.patch_policy(id, &|p| {
+            p.insert("maxConcurrency".into(), json_num(value));
+            p.insert("concurrencyOverride".into(), Value::Bool(override_));
+        })?;
+        if !is_codex(&vm) {
+            let acc = path(&vm, &["claude", "account_uuid"])
+                .filter(|v| truthy(Some(v)))
+                .map(|v| str_of(Some(v)))
+                .unwrap_or_else(|| str_of(vm.get("id")));
+            w.set_max_concurrency(&acc, value, override_);
+        }
+        Some(vm)
+    }
+
+    pub fn apply_vm_rpm(w: &dyn TierWorld, id: &str, n: f64, override_: bool) -> Option<Value> {
+        let value = if n.is_nan() { 0.0 } else { n }.clamp(0.0, 1e6);
+        let vm = w.patch_policy(id, &|p| {
+            p.insert("maxRpm".into(), json_num(value));
+            p.insert("rpmOverride".into(), Value::Bool(override_));
+        })?;
+        if !is_codex(&vm) && truthy(vm.get("claude")) {
+            let acc = path(&vm, &["claude", "account_uuid"])
+                .filter(|v| truthy(Some(v)))
+                .map(|v| str_of(Some(v)))
+                .unwrap_or_else(|| str_of(vm.get("id")));
+            w.set_max_rpm(&acc, value, override_);
+        }
+        Some(vm)
+    }
+
+    fn push_skip(skip: &mut Vec<String>, vm: &Value, with_claude: bool) {
+        skip.push(str_of(vm.get("id")));
+        if truthy(vm.get("account_uuid")) {
+            skip.push(str_of(vm.get("account_uuid")));
+        }
+        if with_claude && truthy(path(vm, &["claude", "account_uuid"])) {
+            skip.push(str_of(path(vm, &["claude", "account_uuid"])));
+        }
+    }
+
+    pub fn apply_routing_tier_concurrency(
+        w: &dyn TierWorld,
+        tiers: &Value,
+        routing: &Value,
+    ) -> Value {
+        let _ = routing;
+        let policies = vm2_panel::routing::config::normalize_tiers(Some(tiers));
+        let mut skip = Vec::new();
+        let mut applied: Map<String, Value> = Map::new();
+        let mut counts = [0u64; 4];
+        for vm in w.summaries() {
+            if is_codex(&vm) {
+                push_skip(&mut skip, &vm, false);
+                continue;
+            }
+            let id = str_of(vm.get("id"));
+            let stored = w.raw(&id);
+            let pol = policy_of(&stored);
+            if truthy(pol.and_then(|p| p.get("concurrencyOverride"))) {
+                push_skip(&mut skip, &vm, true);
+                counts[3] += 1;
+                continue;
+            }
+            let key = vm_tier_key(w, &vm);
+            let mc = path(&policies, &[key, "max_concurrency"]).filter(|v| !v.is_null());
+            let next = mc.map_or(2.0, |v| num(Some(v)));
+            let cur = if pol.is_some_and(|p| p.contains_key("maxConcurrency")) {
+                num(pol.and_then(|p| p.get("maxConcurrency")))
+            } else {
+                f64::NAN
+            };
+            if cur == next
+                && pol.and_then(|p| p.get("concurrencyOverride")) == Some(&Value::Bool(false))
+            {
+                continue;
+            }
+            apply_vm_concurrency(w, &id, next, false);
+            counts[idx(key)] += 1;
+        }
+        apply_tier_concurrency(w, &policies, &skip);
+        for (i, k) in ["default", "pro", "max", "skipped"].iter().enumerate() {
+            applied.insert((*k).into(), json!(counts[i]));
+        }
+        Value::Object(applied)
+    }
+
+    fn idx(key: &str) -> usize {
+        match key {
+            "pro" => 1,
+            "max" => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn apply_routing_tier_rpm(w: &dyn TierWorld, tiers: &Value) -> Value {
+        let policies = vm2_panel::routing::config::normalize_tiers(Some(tiers));
+        let mut skip = Vec::new();
+        let mut counts = [0u64; 4];
+        for vm in w.summaries() {
+            if is_codex(&vm) {
+                push_skip(&mut skip, &vm, false);
+                continue;
+            }
+            let id = str_of(vm.get("id"));
+            let stored = w.raw(&id);
+            let pol = policy_of(&stored);
+            if truthy(pol.and_then(|p| p.get("rpmOverride"))) {
+                push_skip(&mut skip, &vm, true);
+                counts[3] += 1;
+                continue;
+            }
+            let key = vm_tier_key(w, &vm);
+            let mr = path(&policies, &[key, "max_rpm"]).filter(|v| !v.is_null());
+            let next = mr.map_or(0.0, |v| num(Some(v)));
+            let cur = if pol.is_some_and(|p| p.contains_key("maxRpm")) {
+                num(pol.and_then(|p| p.get("maxRpm")))
+            } else {
+                f64::NAN
+            };
+            if cur == next {
+                continue;
+            }
+            apply_vm_rpm(w, &id, next, false);
+            counts[idx(key)] += 1;
+        }
+        apply_tier_rpm(w, &policies, &skip);
+        let mut applied = Map::new();
+        for (i, k) in ["default", "pro", "max", "skipped"].iter().enumerate() {
+            applied.insert((*k).into(), json!(counts[i]));
+        }
+        Value::Object(applied)
+    }
+
+    pub fn apply_tier_concurrency(w: &dyn TierWorld, policies: &Value, skip: &[String]) {
+        let skip: HashSet<&str> = skip.iter().map(String::as_str).collect();
+        for mut a in w.accounts() {
+            let aid = str_of(a.get("account_id"));
+            let vid = str_of(a.get("vm_id"));
+            if skip.contains(aid.as_str())
+                || (a.get("vm_id").is_some_and(|v| !v.is_null()) && skip.contains(vid.as_str()))
+                || truthy(a.get("concurrency_override"))
+            {
+                continue;
+            }
+            let key = account_tier_key(Some(&Value::Object(a.clone())));
+            let raw = num(path(policies, &[key, "max_concurrency"]));
+            let v = if raw.is_nan() || raw == 0.0 { 2.0 } else { raw }.clamp(0.0, 256.0);
+            if num(a.get("max_concurrency")) == v {
+                continue;
+            }
+            a.insert("max_concurrency".into(), json_num(v));
+            a.insert("concurrency_override".into(), json!(0));
+            w.save_account(a);
+        }
+    }
+
+    pub fn apply_tier_rpm(w: &dyn TierWorld, policies: &Value, skip: &[String]) {
+        let skip: HashSet<&str> = skip.iter().map(String::as_str).collect();
+        for mut a in w.accounts() {
+            let aid = str_of(a.get("account_id"));
+            let vid = str_of(a.get("vm_id"));
+            if skip.contains(aid.as_str())
+                || (a.get("vm_id").is_some_and(|v| !v.is_null()) && skip.contains(vid.as_str()))
+                || truthy(a.get("rpm_override"))
+            {
+                continue;
+            }
+            let key = account_tier_key(Some(&Value::Object(a.clone())));
+            let raw = num(path(policies, &[key, "max_rpm"]));
+            let v = if raw.is_nan() { 0.0 } else { raw }.clamp(0.0, 1e6);
+            if num(a.get("max_rpm")) == v {
+                continue;
+            }
+            a.insert("max_rpm".into(), json_num(v));
+            w.save_account(a);
+        }
+    }
+
+    pub fn apply_routing_session_slots(w: &dyn TierWorld, n: f64) -> Value {
+        let value = vm2_panel::routing::config::normalize_session_slots(Some(&json_num(n)));
+        let (mut updated, mut skipped) = (0u64, 0u64);
+        for vm in w.summaries() {
+            if truthy(vm.get("codex_kernel"))
+                || vm.get("platform").and_then(Value::as_str) == Some("openai")
+                || vm.get("family").and_then(Value::as_str) == Some("codex")
+            {
+                continue;
+            }
+            if vm.get("session_slots_override") == Some(&Value::Bool(true)) {
+                skipped += 1;
+                continue;
+            }
+            if num(vm.get("session_slots")) == value {
+                continue;
+            }
+            let id = str_of(vm.get("id"));
+            w.patch_policy(&id, &|p| {
+                p.insert("sessionSlots".into(), json_num(value));
+                p.insert("sessionSlotsOverride".into(), Value::Bool(false));
+            });
+            updated += 1;
+        }
+        json!({ "updated": updated, "skipped": skipped })
+    }
+}
+
+/// [`TierWorld`] over slot files (`SlotLifecycle::patch_record`) and `P6Runtime.accounts`.
+pub struct ProcessTierWorld(pub Arc<P6Runtime>, pub Value);
+
+impl TierWorld for ProcessTierWorld {
+    fn summaries(&self) -> Vec<Value> {
+        let records: Vec<Value> =
+            vm2_slot::vm_file::scan_vm_records(&self.0.slots.vm_store.vms_dir())
+                .0
+                .into_iter()
+                .map(|(_, vm)| to_serde(&JsValue::Object(vm)))
+                .collect();
+        vm2_schedcfg::list_vms(&records, &self.1, vm2_jscompat::time::now_millis())
+    }
+
+    fn raw(&self, id: &str) -> Option<Value> {
+        self.0
+            .slots
+            .vm_store
+            .read(id)
+            .ok()
+            .flatten()
+            .map(|o| to_serde(&JsValue::Object(o)))
+    }
+
+    fn patch_policy(
+        &self,
+        id: &str,
+        f: &(dyn Fn(&mut Map<String, Value>) + Sync),
+    ) -> Option<Value> {
+        let lifecycle = self.0.slots.lifecycle.clone();
+        let id = id.to_owned();
+        let apply = |vm: &mut JsObject| {
+            let mut pol = match vm.get("policy").map(to_serde) {
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            f(&mut pol);
+            vm.set("policy", from_serde(&Value::Object(pol)));
+            vm2_slot::vm_file::Patch::Mutated
+        };
+        let fut = async move { lifecycle.patch_record(&id, apply).await };
+        match block(fut) {
+            Some(Ok(Some(vm))) => Some(to_serde(&JsValue::Object(vm))),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "[routing] slot policy write failed");
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn account(&self, id: &str) -> Option<Map<String, Value>> {
+        self.0.accounts.get(id)
+    }
+
+    fn accounts(&self) -> Vec<Map<String, Value>> {
+        self.0.accounts.list()
+    }
+
+    fn save_account(&self, acc: Map<String, Value>) {
+        self.0.accounts.save(acc);
+    }
+
+    fn set_max_concurrency(&self, id: &str, n: f64, override_: bool) {
+        self.0.accounts.set_max_concurrency(id, n, override_);
+    }
+
+    fn set_max_rpm(&self, id: &str, n: f64, override_: bool) {
+        self.0.accounts.set_max_rpm(id, n, override_);
+    }
+}
+
+// ----------------------------------------------------------------------------- settings → gate
+
+/// Panel write paths that can change the review gate's compiled `GateConfig`.
+pub fn gate_settings_path(path: &str) -> bool {
+    [
+        "/api/panel/jev-intercept",
+        "/api/panel/refusal-guards",
+        "/api/panel/distill",
+        "/api/panel/onboarding",
+        "/api/panel/risk",
+        "/api/panel/settings",
+        "/api/panel/policy",
+    ]
+    .iter()
+    .any(|p| path == *p || path.starts_with(&format!("{p}/")))
+}
+
+/// Synchronously refresh `GatewayStore::risk` and rebuild `Vm2RiskEngine`'s compiled `GateConfig`.
+pub async fn rebuild_gate(gateway_store: &GatewayStore, risk_engine: &Vm2RiskEngine) {
+    if let Err(e) = gateway_store.risk.refresh_all().await {
+        tracing::warn!(error = %e, "[hot] risk snapshot refresh failed");
+    }
+    let _ = risk_engine.current_gate_config();
+}
+
+/// `MutationObserver` wrapper that rebuilds `Vm2RiskEngine`'s `GateConfig` synchronously after
+/// panel mutations to risk / refusal / JEV / distill / settings routes.
+pub struct GateRebuild {
+    pub inner: Arc<dyn vm2_panel::services::MutationObserver>,
+    pub gateway_store: Arc<GatewayStore>,
+    pub risk_engine: Arc<Vm2RiskEngine>,
+    pub rebuilds: AtomicU64,
+}
+
+impl GateRebuild {
+    pub fn new(
+        inner: Arc<dyn vm2_panel::services::MutationObserver>,
+        gateway_store: Arc<GatewayStore>,
+        risk_engine: Arc<Vm2RiskEngine>,
+    ) -> Self {
+        Self {
+            inner,
+            gateway_store,
+            risk_engine,
+            rebuilds: AtomicU64::new(0),
+        }
+    }
+}
+
+impl vm2_panel::services::MutationObserver for GateRebuild {
+    fn on_mutation(
+        &self,
+        method: &str,
+        path: &str,
+        plan: Option<&vm2_panel::mutation::MutationPlan>,
+        sync_scheduler: bool,
+    ) {
+        self.inner.on_mutation(method, path, plan, sync_scheduler);
+        if !gate_settings_path(path) {
+            return;
+        }
+        let gw = Arc::clone(&self.gateway_store);
+        let re = Arc::clone(&self.risk_engine);
+        let gw2 = Arc::clone(&gw);
+        let re2 = Arc::clone(&re);
+        if block(async move { rebuild_gate(&gw2, &re2).await }).is_none() {
+            tokio::spawn(async move { rebuild_gate(&gw, &re).await });
+        }
+        self.rebuilds.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+// ----------------------------------------------------------------------------- backup restore
+
+/// Hot-reload hook executed after backup restore replaces `routing.json` and settings rows.
+pub struct RestoreHot {
+    pub routing: Arc<RoutingRuntime>,
+    pub hooks: Arc<ProcessRoutingHooks>,
+    pub retention: Arc<Retention>,
+    pub gateway_store: Arc<GatewayStore>,
+    pub risk_engine: Arc<Vm2RiskEngine>,
+}
+
+impl RestoreHot {
+    pub async fn restored(&self) {
+        match vm2_core::routing::load_routing_config(&self.routing.path) {
+            Ok(doc) => {
+                self.routing.replace_for_test(doc.clone());
+                self.hooks.publish(&doc);
+                if let (Some(u), Some(l)) = (&self.routing.usage, doc.get("logging")) {
+                    if let Some(m) = l.get("mode").and_then(Value::as_str) {
+                        u.set_mode(m);
+                    }
+                    if l.get("muted_error_classes").is_some() {
+                        u.set_muted(vm2_core::errors::class::resolve_muted_error_classes(
+                            l.get("muted_error_classes"),
+                        ));
+                    }
+                }
+                self.retention
+                    .set_config(&RetentionConfig::logging_patch(doc.get("logging")));
+            }
+            Err(e) => tracing::warn!(error = %e, "[backup-restore] routing reload failed"),
+        }
+        rebuild_gate(&self.gateway_store, &self.risk_engine).await;
+    }
+}

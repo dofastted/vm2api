@@ -802,7 +802,11 @@ pub struct PanelInputs<'a> {
     pub gemini_host: Arc<dyn vm2_gemini_admin::host_api::HostApi>,
     pub gemini_terminal: Arc<TerminalBridge>,
     pub gemini_prefs: Option<Arc<vm2_gemini_admin::prefs::SlotPrefs>>,
-    pub gemini_subscription: Option<Arc<vm2_gemini_admin::subscription::GeminiCragSubscription>>,
+    pub gemini_shop: Option<Arc<vm2_crag::shop::ShopService>>,
+    pub billing: Arc<vm2_panel::billing_stats::BillingStats>,
+    pub shop_auth: Arc<dyn vm2_crag::shop::ShopAuth>,
+    pub monitors: Arc<crate::cp_wire::monitors::LateMonitors>,
+    pub panel_state_slot: Arc<std::sync::OnceLock<PanelState>>,
     pub cp_routes_state: Arc<CpRoutesState>,
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
     pub http_client: reqwest::Client,
@@ -815,291 +819,34 @@ pub struct PanelParts {
     pub router: axum::Router,
     pub backup: Arc<vm2_panel::backup::BackupService>,
     pub shop: Option<Arc<vm2_crag::shop::ShopService>>,
-    pub gemini_shop: Option<Arc<vm2_crag::shop::ShopService>>,
-    pub billing: Arc<vm2_panel::billing_stats::BillingStats>,
 }
 
-// ----------------------------------------------------------------------------- Gemini CRAG subscription & shop
-
-struct GeminiPackageTrust {
-    project_root: PathBuf,
-    payload_dir: PathBuf,
-    public_key_file: Option<PathBuf>,
-}
-
-fn read_regular_file(file: &Path, limit: usize) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() || meta.len() < 1 || meta.len() as usize > limit {
-        return None;
-    }
-    std::fs::read(file)
-        .ok()
-        .filter(|b| !b.is_empty() && b.len() <= limit)
-}
-
-impl GeminiPackageTrust {
-    fn pinned_sha(&self) -> Option<String> {
-        let raw = read_regular_file(
-            &self.project_root.join("deploy").join("payload.json"),
-            256 * 1024,
-        )?;
-        let v: Value = serde_json::from_slice(&raw).ok()?;
-        let sha = v
-            .pointer("/geminiPublicKeyPin/crag-license-public.pem/sha256")
-            .or_else(|| v.pointer("/geminiDefaultLinuxAmd64/assets/crag-license-public.pem/sha256"))
-            .and_then(Value::as_str)?;
-        vm2_crag::license::token::is_hex64(sha).then(|| sha.to_owned())
-    }
-
-    fn read(&self) -> Option<vm2_gemini_admin::subscription::PackageAuthority> {
-        let trusted_pem = match &self.public_key_file {
-            Some(f) => Some(String::from_utf8(read_regular_file(f, 4096)?).ok()?)
-                .filter(|s| !s.trim().is_empty()),
-            None => None,
-        };
-        if self.public_key_file.is_some() && trusted_pem.is_none() {
-            return None;
-        }
-        let pinned = if trusted_pem.is_none() {
-            Some(self.pinned_sha()?)
-        } else {
-            None
-        };
-        let manifest_bytes = read_regular_file(&self.payload_dir.join("manifest.json"), 65536)?;
-        let manifest: Value = serde_json::from_slice(&manifest_bytes).ok()?;
-        if manifest.get("family").and_then(Value::as_str) != Some("crag")
-            || manifest.get("encrypted") != Some(&Value::Bool(true))
-        {
-            return None;
-        }
-        let bundled = read_regular_file(&self.payload_dir.join("crag-license-public.pem"), 4096)?;
-        let bundled_sha = vm2_crag::license::token::sha_hex(&bundled);
-        if pinned.as_deref().is_some_and(|p| p != bundled_sha) {
-            return None;
-        }
-        let bundled_pem = String::from_utf8(bundled).ok()?;
-        let verification_pem = trusted_pem.as_deref().unwrap_or(&bundled_pem);
-        let key = vm2_crag::license::token::ed25519_from_pem(verification_pem)?;
-        let authority = parse_crag_gemini_manifest(&manifest, &key)?;
-        if trusted_pem.is_some() {
-            let bk = vm2_crag::license::token::ed25519_from_pem(&bundled_pem)?;
-            if bk.as_bytes() != key.as_bytes() {
-                return None;
-            }
-        }
-        if manifest
-            .pointer("/sha256/crag-license-public.pem")
-            .and_then(Value::as_str)
-            != Some(bundled_sha.as_str())
-        {
-            return None;
-        }
-        Some(authority)
-    }
-}
-
-fn parse_crag_gemini_manifest(
-    m: &Value,
-    key: &vm2_crag::license::token::VerifyingKey,
-) -> Option<vm2_gemini_admin::subscription::PackageAuthority> {
-    let s = |p: &str| m.pointer(p).and_then(Value::as_str);
-    let version_ok = s("/software_version").is_some_and(|v| {
-        !v.is_empty()
-            && v.len() <= 64
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    });
-    if s("/runtime") != Some("native")
-        || s("/entrypoint") != Some("craggemini")
-        || s("/arch") != Some("amd64")
-        || !version_ok
-        || s("/authorization/scheme") != Some("ed25519-x25519-v1")
-        || s("/authorization/product") != Some("craggemini")
-    {
-        return None;
-    }
-    let raw = key.as_bytes();
-    let issuer = vm2_crag::license::token::sha_hex(raw);
-    let mpub =
-        vm2_crag::license::token::decode_license_bytes(s("/authorization/public_key")?, Some(32))
-            .ok()?;
-    if s("/authorization/public_key_id") != Some(issuer.as_str()) || mpub.as_slice() != raw {
-        return None;
-    }
-    let p = |k: &str| s(&format!("/payload/{k}"));
-    if p("path") != Some("craggemini.payload.enc")
-        || p("format") != Some("CRAGV2E1")
-        || p("algorithm") != Some("aes-256-gcm")
-        || !["key_id", "plaintext_sha256", "ciphertext_sha256"]
-            .iter()
-            .all(|k| p(k).is_some_and(vm2_crag::license::token::is_hex64))
-    {
-        return None;
-    }
-    let statement = json!({
-        "product": "craggemini",
-        "format": p("format"),
-        "algorithm": p("algorithm"),
-        "key_id": p("key_id"),
-        "plaintext_sha256": p("plaintext_sha256"),
-        "ciphertext_sha256": p("ciphertext_sha256"),
-    });
-    let sig = vm2_crag::license::token::decode_license_bytes(p("signature")?, Some(64)).ok()?;
-    let mut msg = b"CRAG-PAYLOAD-V1\0".to_vec();
-    msg.extend_from_slice(statement.to_string().as_bytes());
-    if !vm2_crag::license::token::verify_ed25519(key, &msg, &sig) {
-        return None;
-    }
-    Some(vm2_gemini_admin::subscription::PackageAuthority {
-        public_key: *key,
-        issuer_id: issuer,
-        payload_key_id: p("key_id")?.to_owned(),
-    })
-}
-
-#[async_trait::async_trait]
-impl vm2_gemini_admin::subscription::PackageTrust for GeminiPackageTrust {
-    fn authority(
-        &self,
-    ) -> vm2_gemini_admin::subscription::GResult<vm2_gemini_admin::subscription::PackageAuthority>
-    {
-        self.read().ok_or_else(|| {
-            vm2_gemini_admin::subscription::gfail("gemini_subscription_package_unready", 409)
-        })
-    }
-    async fn supports_wrap_v2(&self) -> bool {
-        let bin = self.payload_dir.join("craggemini");
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            tokio::process::Command::new(&bin)
-                .arg("--license-capabilities")
-                .stdin(std::process::Stdio::null())
-                .output(),
-        )
-        .await;
-        let Ok(Ok(o)) = out else { return false };
-        let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) else {
-            return false;
-        };
-        v.get("product").and_then(Value::as_str) == Some("craggemini")
-            && v.get("wrap_profiles")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.iter().any(|x| x.as_f64() == Some(2.0)))
-    }
-}
-
-struct GeminiShopSubscription(Arc<vm2_gemini_admin::subscription::GeminiCragSubscription>);
-
-fn gemini_crag_err(e: vm2_gemini_admin::PanelError) -> vm2_crag::error::CragError {
-    let mut c = vm2_crag::error::CragError::new(e.code(), e.status().unwrap_or(503))
-        .with_message(&e.inner.message);
-    c.recovery = e.recovery.clone();
-    c.authority_request_id = e.authority_request_id.clone();
-    c
-}
-
-impl vm2_crag::shop::ShopSubscription for GeminiShopSubscription {
-    fn purchase_device_id(&self) -> vm2_crag::error::CragResult<String> {
-        self.0.purchase_device_id().map_err(gemini_crag_err)
-    }
-    fn status(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<Value>> {
-        Box::pin(async move { self.0.status(true).await.map_err(gemini_crag_err) })
-    }
-    fn renewal_proof(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<String>> {
-        Box::pin(async move { self.0.renewal_proof().await.map_err(gemini_crag_err) })
-    }
-    fn pin_order_target<'a>(
-        &'a self,
-        _vm_id: &'a str,
-    ) -> vm2_crag::shop::BoxFut<'a, vm2_crag::error::CragResult<String>> {
-        Box::pin(async { Err(vm2_crag::error::CragError::unavailable()) })
-    }
-    fn list_order_targets(
-        &self,
-    ) -> Option<vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<Vec<String>>>> {
-        None
-    }
-    fn is_redemption_applied(
-        &self,
-        _host_id: &str,
-        _digest: &str,
-    ) -> vm2_crag::error::CragResult<bool> {
-        Err(vm2_crag::error::CragError::unavailable())
-    }
-    fn redeem_device_order<'a>(
-        &'a self,
-        _host_id: &'a str,
-        _voucher: &'a str,
-        _order_id: &'a str,
-    ) -> vm2_crag::shop::BoxFut<'a, vm2_crag::error::CragResult<()>> {
-        Box::pin(async { Err(vm2_crag::error::CragError::unavailable()) })
-    }
-    fn redeem_renewal<'a>(
-        &'a self,
-        voucher: &'a str,
-    ) -> vm2_crag::shop::BoxFut<'a, vm2_crag::error::CragResult<Value>> {
-        Box::pin(async move {
-            self.0
-                .redeem(Some(&Value::from(voucher)))
-                .await
-                .map_err(gemini_crag_err)
-        })
-    }
-    fn activate_order(
-        &self,
-        _req: vm2_crag::shop::ActivateOrder,
-    ) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<Value>> {
-        Box::pin(async { Err(vm2_crag::error::CragError::unavailable()) })
-    }
-}
-
-/// Build the CRAG Gemini subscription service (`createGeminiCragSubscription`).
-pub fn build_gemini_crag_subscription(
+/// Shared `PanelShopAuth` for both the Claude CRAG shop and the Gemini CRAG shop.
+pub fn build_shop_auth(
     env: &vm2_core::EnvMap,
-    project_root: &Path,
-    data_dir: &Path,
-    host_plane: &HostPlane,
-    gemini_host: Arc<dyn vm2_gemini_admin::host_api::HostApi>,
-) -> Option<Arc<vm2_gemini_admin::subscription::GeminiCragSubscription>> {
-    let payload_dir = env
-        .get("KIN_GEMINI_PAYLOAD_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| project_root.join("share").join("gemini").join("current"));
-    let trust = Arc::new(GeminiPackageTrust {
-        project_root: project_root.to_path_buf(),
-        payload_dir,
-        public_key_file: env
-            .get("KIN_GEMINI_PUBLIC_KEY_FILE")
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from),
-    });
-    let clock: vm2_gemini_admin::panel::Clock =
-        Arc::new(|| vm2_jscompat::time::now_millis() as i64);
-    match vm2_gemini_admin::subscription::GeminiCragSubscription::new(
-        data_dir,
-        env.get("KIN_CRAG_GEMINI_AUTHORITY_URL"),
-        host_plane.fetch.clone(),
-        trust,
-        gemini_host,
-        env.get("KIN_CRAG_HOST_ID_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
-        clock,
-    ) {
-        Ok(s) => Some(Arc::new(s)),
-        Err(e) => {
-            tracing::warn!(code = %e.code(), "[gemini] CRAG subscription unconfigured");
-            None
-        }
-    }
+    store: &vm2_store::Store,
+) -> Arc<dyn vm2_crag::shop::ShopAuth> {
+    let penv = panel_env(env);
+    let pool = store.db().pool(vm2_store::pool::PoolRole::Write).clone();
+    let pcfg = PanelConfig::from_env(penv.clone());
+    let admin = pcfg.admin.clone();
+    Arc::new(vm2_panel::p8::wiring::PanelShopAuth {
+        users: Arc::new(ShopPgUsers(pool)),
+        admin,
+        rate: Arc::new(vm2_panel::limits::RateLimiter::new(
+            pcfg.rate_capacity,
+            pcfg.rate_refill_per_sec,
+            None,
+        )),
+        env: penv,
+        clock: Arc::new(|| vm2_jscompat::time::now_millis() as i64),
+    })
 }
 
 fn build_p8_deps(
     i: &PanelInputs<'_>,
 ) -> (
     vm2_panel::p8::P8Deps,
-    Option<Arc<vm2_crag::shop::ShopService>>,
     Option<Arc<vm2_crag::shop::ShopService>>,
 ) {
     let host = &i.host;
@@ -1137,19 +884,6 @@ fn build_p8_deps(
     let penv = panel_env(i.env);
     let host_env = vm2_crag::env::HostEnv::system();
     let pool = i.store.db().pool(vm2_store::pool::PoolRole::Write).clone();
-    let pcfg = PanelConfig::from_env(penv.clone());
-    let admin = pcfg.admin.clone();
-    let auth = Arc::new(vm2_panel::p8::wiring::PanelShopAuth {
-        users: Arc::new(ShopPgUsers(pool.clone())),
-        admin,
-        rate: Arc::new(vm2_panel::limits::RateLimiter::new(
-            pcfg.rate_capacity,
-            pcfg.rate_refill_per_sec,
-            None,
-        )),
-        env: penv.clone(),
-        clock: Arc::new(|| vm2_jscompat::time::now_millis() as i64),
-    });
     let shop = match vm2_crag::shop::supplier::Supplier::new(
         host.fetch.clone(),
         vm2_crag::shop::supplier::ROOT,
@@ -1162,46 +896,20 @@ fn build_p8_deps(
                 i.public_base_url.clone(),
                 vm2_panel::p8::wiring::shop_activation_enabled(&penv),
             ),
-            host_env.clone(),
-            vm2_crag::shop::repo::ShopRepo::new(pool.clone()),
+            host_env,
+            vm2_crag::shop::repo::ShopRepo::new(pool),
             supplier,
             host.subscription.clone() as Arc<dyn vm2_crag::shop::ShopSubscription>,
-            auth.clone(),
+            i.shop_auth.clone(),
         )),
         Err(e) => {
             tracing::warn!(error = %e, "[crag-shop] supplier unavailable; shop routes answer crag_unconfigured");
             None
         }
     };
-    let gemini_shop = i.gemini_subscription.as_ref().and_then(|sub| {
-        let root = i
-            .env
-            .get("VM2D_CRAG_SHOP_SUPPLIER_ROOT")
-            .filter(|v| !v.is_empty())
-            .unwrap_or(vm2_crag::shop::supplier::ROOT);
-        match vm2_crag::shop::supplier::Supplier::new(
-            host.fetch.clone(),
-            root,
-            "/gemini",
-            &host_env,
-        ) {
-            Ok(supplier) => Some(vm2_crag::shop::ShopService::new(
-                vm2_crag::shop::ShopConfig::gemini(i.data_dir.clone(), i.public_base_url.clone()),
-                host_env.clone(),
-                vm2_crag::shop::repo::ShopRepo::new(pool.clone()),
-                supplier,
-                Arc::new(GeminiShopSubscription(Arc::clone(sub))),
-                auth.clone(),
-            )),
-            Err(e) => {
-                tracing::warn!(error = %e, "[gemini-shop] supplier unavailable");
-                None
-            }
-        }
-    });
     p8.shop = shop.clone();
-    p8.gemini_shop = gemini_shop.clone();
-    (p8, shop, gemini_shop)
+    p8.gemini_shop = i.gemini_shop.clone();
+    (p8, shop)
 }
 
 /// Assemble the full Rust control-plane `PanelState` + outer Axum router (preserving Gemini and
@@ -1362,23 +1070,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         i.on_resync.clone(),
     ));
 
-    // Shared BillingStats for dashboard, usage, and slot list.
-    let billing = vm2_panel::billing_stats::BillingStats::new(usage.clone());
-    {
-        let vm_store = i.slots.vm_store.clone();
-        let root = i.project_root.clone();
-        billing.set_slot_accounts(Arc::new(move || {
-            vm2_slot::vm_file::scan_vm_records(&vm_store.vms_dir())
-                .0
-                .into_iter()
-                .map(|(id, vm)| {
-                    let v = vm_value(&vm);
-                    let acc = slot_account_id(&v, &root, &id);
-                    (id, acc)
-                })
-                .collect()
-        }));
-    }
+    // Shared BillingStats for dashboard, usage, Gemini panel, and slot list.
+    let billing = i.billing.clone();
     p10.usage_totals = Arc::new(vm2_panel::p10::dashboard::P4Totals {
         usage: usage.clone(),
         billing: Some(Arc::new(vm2_panel::billing_stats::BillingTotals(
@@ -1457,10 +1150,11 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         deps: i.host.exec_deps.clone(),
     }));
     i.p6r.attach(&mut slots_svc);
+    slots_svc.monitor_runtime = Some(i.monitors.clone());
     let slots_svc = Arc::new(slots_svc);
 
     // P8 CRAG subscription, licenses, kernels, and shop (Claude + Gemini).
-    let (p8, shop, gemini_shop) = build_p8_deps(&i);
+    let (p8, shop) = build_p8_deps(&i);
 
     // P2 terminal consoles (slot shell, remote desktop, cluster node shell).
     let consoles = crate::cp_wire::console::consoles(&i.slots, &i.host, Some(i.p6r.clone()));
@@ -1517,6 +1211,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     }))
     .build();
     let _ = scope_slots.state.set(state.clone());
+    let _ = i.panel_state_slot.set(state.clone());
 
     // Keep Gemini + outer `cp_routes/*` overrides intact (PR #4293 / #4294 / #4288 / Integration v1).
     let mut extra_routes = gemini_axum_routes::handlers();
@@ -1534,7 +1229,5 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         router,
         backup,
         shop,
-        gemini_shop,
-        billing,
     }
 }
