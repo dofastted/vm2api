@@ -950,6 +950,67 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
 }
 
 #[tokio::test]
+async fn busy_continuation_does_not_inherit_another_accounts_daily_reset() {
+    let now = 1_765_065_600_000; // UTC midnight
+    let eng = SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::new(scheduler_core::ManualClock::new(now)),
+    );
+    let mut snapshot = build_two_node_engine().config_snapshot().raw.clone();
+    let mut policy = AnthropicQuotaPolicy::default();
+    policy.quota.daily_session_gate.enabled = true;
+    policy.quota.daily_session_gate.reset_timezone = "UTC".into();
+    snapshot.anthropic_quota = Some(policy);
+    for node in &mut snapshot.nodes {
+        node.capacity.max_concurrency = 1;
+        node.quota_override = Some(NodeQuotaOverride {
+            daily_session_limit: Some(1),
+            ..Default::default()
+        });
+    }
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot,
+        daily_session_creations: ["vm1", "vm2"]
+            .into_iter()
+            .map(|id| DailySessionCreationDto {
+                platform: "anthropic".into(),
+                account_key: format!("claude_vm:{id}").into(),
+                day_key: "2025-12-07".into(),
+                session_id: format!("session-{id}").into(),
+                vm_id: id.into(),
+                created_at_ms: now,
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let request = |id: &str, session: &str| {
+        let mut req = make_req(id, "pool_1", ModelFamily::Claude, session);
+        req.continuing_node_keys = eng.continuing_node_keys_for_session(session, Some("anthropic"));
+        req.no_queue = true;
+        req
+    };
+    let new = eng.acquire(request("new", "new")).await.unwrap_err();
+    assert_eq!(new.retry_after_sec(), Some(86_400));
+
+    let held = eng.acquire(request("held", "session-vm1")).await.unwrap();
+    assert_eq!(held.selected_node.node_key, "claude_vm:vm1");
+    // A side call bypasses serialization, but not the account's concurrency limit.
+    let mut side = request("side", "session-vm1");
+    side.skip_session_gate = true;
+    let busy = eng.acquire(side).await.unwrap_err();
+    assert!(matches!(busy, ScheduleError::PoolExhausted { .. }));
+    assert_eq!(busy.retry_after_sec(), Some(1));
+    release_ok_lease(&eng, held.lease_id);
+
+    let resumed = eng.acquire(request("retry", "session-vm1")).await.unwrap();
+    assert_eq!(resumed.selected_node.node_key, "claude_vm:vm1");
+    release_ok_lease(&eng, resumed.lease_id);
+}
+
+#[tokio::test]
 async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_deltas() {
     let day1_ms: u64 = 1_765_065_600_000; // 2025-12-07T00:00:00Z
     let day2_ms: u64 = day1_ms + 86_400_000; // 2025-12-08T00:00:00Z
