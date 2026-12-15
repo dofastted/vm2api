@@ -431,6 +431,8 @@ pub struct SchedulerEngine {
     pool_last_probe_at_ms: DashMap<PoolId, Arc<AtomicU64>>,
     /// R7 per-node quality EWMA (memory only, Leader only; cleared on role change).
     quality: QualityStats,
+    /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
+    session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
     daily_ledger: DailySessionLedger,
     health_tracker: CredentialHealthTracker,
     delta_ring: Arc<DirtyDeltaRing>,
@@ -481,6 +483,7 @@ impl SchedulerEngine {
             transient_bans: DashMap::new(),
             pool_last_probe_at_ms: DashMap::new(),
             quality: QualityStats::new(),
+            session_escape_cooldowns: DashMap::new(),
             daily_ledger: DailySessionLedger::new(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
@@ -512,6 +515,7 @@ impl SchedulerEngine {
         if prev != role {
             // R7: the quality EWMA is Leader-only and in-memory; a new term starts from zero.
             self.quality.clear();
+            self.session_escape_cooldowns.clear();
         }
         prev
     }
@@ -522,6 +526,26 @@ impl SchedulerEngine {
     }
 
     /// R7: record one finished attempt. Only the Leader maintains the EWMA.
+    fn in_escape_cooldown(
+        &self,
+        s_key: &ScopedSessionKey,
+        legacy_key: Option<&ScopedSessionKey>,
+        pool: &PoolConfig,
+        now: u64,
+    ) -> bool {
+        if pool.sticky_escape_cooldown_ms == 0 || s_key.session_id.is_empty() {
+            return false;
+        }
+        self.session_escape_cooldowns
+            .get(s_key)
+            .is_some_and(|until| now < *until)
+            || legacy_key.is_some_and(|lk| {
+                self.session_escape_cooldowns
+                    .get(lk)
+                    .is_some_and(|until| now < *until)
+            })
+    }
+
     fn record_quality(&self, node_key: &NodeKey, success: bool, ttft_ms: Option<u64>) {
         if self.role() == Role::Leader {
             self.quality.report(node_key, success, ttft_ms);
@@ -3776,11 +3800,17 @@ impl SchedulerEngine {
                                 });
                             // R7: quality escape (voluntary, checked before trying the L1 node,
                             // like sub2api) unless an existing migration or session-gate overflow
-                            // already leaves/borrows it, or the caller's remaining deadline
-                            // cannot cover the switch enqueue buffer.
+                            // already leaves/borrows it, the session is in escape cooldown, or the
+                            // caller's remaining deadline cannot cover the switch enqueue buffer.
                             let quality_escape = if migrate_off_429_sink
                                 || migrate_off_standby
                                 || borrow_session_pin
+                                || self.in_escape_cooldown(
+                                    &s_key,
+                                    legacy_key_opt.as_ref(),
+                                    cur_pool,
+                                    now,
+                                )
                                 || (!dry_run
                                     && !is_slot_switch
                                     && remaining_deadline_ms(req_deadline).is_some_and(|rem| {
@@ -3795,6 +3825,7 @@ impl SchedulerEngine {
                                     &admitted,
                                     &spill_exclude,
                                     self.quality.snapshot(&cand.node_key),
+                                    &self.quality,
                                 )
                             };
                             if migrate_off_429_sink || migrate_off_standby {
@@ -3850,16 +3881,35 @@ impl SchedulerEngine {
                                     } else {
                                         Vec::new()
                                     };
-                                    let escape_peers: Vec<&AdmittedCandidate<'_>> = live_admitted
-                                        .iter()
-                                        .filter(|p| {
-                                            p.node_key != home_node_key
-                                                && !spill_exclude.contains(&p.node_key)
-                                                && !p.is_probe_one
-                                                && !p.is_ban_probe
-                                                && priority_group_key(p) <= home_group
-                                        })
-                                        .collect();
+                                    let pinned_quality = self.quality.snapshot(&home_node_key);
+                                    let escape_peers: Vec<&AdmittedCandidate<'_>> =
+                                        if quality_stats::quality_escape_reason(
+                                            pinned_quality.as_ref(),
+                                            cur_pool,
+                                        )
+                                        .is_some()
+                                        {
+                                            live_admitted
+                                                .iter()
+                                                .filter(|p| {
+                                                    p.node_key != home_node_key
+                                                        && !spill_exclude.contains(&p.node_key)
+                                                        && !p.is_probe_one
+                                                        && !p.is_ban_probe
+                                                        && priority_group_key(p) <= home_group
+                                                        && quality_stats::is_better_escape_peer(
+                                                            esc.reason,
+                                                            pinned_quality.as_ref(),
+                                                            self.quality
+                                                                .snapshot(&p.node_key)
+                                                                .as_ref(),
+                                                            cur_pool,
+                                                        )
+                                                })
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
                                     if !escape_peers.is_empty() {
                                         let mut peer_explain = explain.clone();
                                         peer_explain.note(
@@ -3911,6 +3961,16 @@ impl SchedulerEngine {
                                                         stick.generation,
                                                         escape_now,
                                                     );
+                                                    if !s_key.session_id.is_empty()
+                                                        && cur_pool.sticky_escape_cooldown_ms > 0
+                                                    {
+                                                        self.session_escape_cooldowns.insert(
+                                                            s_key.clone(),
+                                                            escape_now.saturating_add(
+                                                                cur_pool.sticky_escape_cooldown_ms,
+                                                            ),
+                                                        );
+                                                    }
                                                     tracing::info!(
                                                         request_id = %req.request_id,
                                                         node_key = %esc.node,
@@ -6901,6 +6961,7 @@ impl SchedulerEngine {
                     if let Some(sn) = removed_v.stand_in_node.as_ref() {
                         self.remove_node_recent_session(sn, &removed_k.session_id);
                     }
+                    self.session_escape_cooldowns.remove(&removed_k);
                     self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
                         scope_kind: StickyScopeKind::Session,
                         pool_id: removed_k.pool_id,
@@ -7057,6 +7118,8 @@ impl SchedulerEngine {
         self.session_latest_stick
             .retain(|_, v| now <= v.expires_at_ms);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
+        self.session_escape_cooldowns
+            .retain(|_, until_ms| now < *until_ms);
         self.prune_reset_watermarks(now);
         self.sweep_transient_bans(now);
         self.process_due_cooldown_wakeups();
@@ -7609,11 +7672,15 @@ fn priority_group_key(c: &AdmittedCandidate<'_>) -> (u8, u8, std::cmp::Reverse<u
 
 /// R7 escape route: another admitted, non-probe candidate with a free slot right now, in the
 /// L1 node's priority group or a better one (P4: quality must never move a session to a
-/// lower tier).
+/// lower tier), and strictly healthier than the pinned node per R7 hysteresis rules.
 fn sticky_escape_route_exists(
+    pool: &PoolConfig,
     cand: &AdmittedCandidate<'_>,
+    pinned_quality: Option<&NodeQuality>,
+    reason: StickyEscapeReason,
     admitted: &[AdmittedCandidate<'_>],
     spill_exclude: &[NodeKey],
+    quality_stats: &QualityStats,
 ) -> bool {
     let home_group = priority_group_key(cand);
     admitted.iter().any(|p| {
@@ -7623,6 +7690,12 @@ fn sticky_escape_route_exists(
             && !p.is_ban_probe
             && p.metrics.has_free_slot()
             && priority_group_key(p) <= home_group
+            && quality_stats::is_better_escape_peer(
+                reason,
+                pinned_quality,
+                quality_stats.snapshot(&p.node_key).as_ref(),
+                pool,
+            )
     })
 }
 
@@ -7641,7 +7714,7 @@ fn sticky_escape_explain(
 
 /// R7 quality escape (TTFT / error-rate EWMA) for a live L1 hit on `cand`. Voluntary, like the
 /// standby migration: never mid-tool-loop, never in `Strict` overflow pools, and only when a
-/// free slot exists in the same or a better priority group.
+/// free healthier slot exists in the same or a better priority group.
 fn quality_sticky_escape(
     pool: &PoolConfig,
     req: &AcquireRequest,
@@ -7649,13 +7722,22 @@ fn quality_sticky_escape(
     admitted: &[AdmittedCandidate<'_>],
     spill_exclude: &[NodeKey],
     quality: Option<NodeQuality>,
+    quality_stats: &QualityStats,
 ) -> Option<StickyEscapeExplain> {
     if req.is_tool_continuation || pool.session_overflow_policy == SessionOverflowPolicy::Strict {
         return None;
     }
     let reason = quality_stats::quality_escape_reason(quality.as_ref(), pool)?;
-    sticky_escape_route_exists(cand, admitted, spill_exclude)
-        .then(|| sticky_escape_explain(&cand.node_key, reason, quality.as_ref()))
+    sticky_escape_route_exists(
+        pool,
+        cand,
+        quality.as_ref(),
+        reason,
+        admitted,
+        spill_exclude,
+        quality_stats,
+    )
+    .then(|| sticky_escape_explain(&cand.node_key, reason, quality.as_ref()))
 }
 
 fn pinned_node_model_gated(

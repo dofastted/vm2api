@@ -7834,6 +7834,7 @@ async fn sticky_escape_stays_in_priority_group_and_skips_tool_loops_strict_and_d
         ("p_strict", "claude_vm:s1", "sess-strict"),
         ("p_off", "claude_vm:o1", "sess-off"),
     ] {
+        seed_node_ttft_samples(&eng, pool, home, sid, &[30_000]).await;
         pin_session_with_ttft(&eng, pool, home, sid, None, Some(30_000)).await;
         assert!(eng.node_quality(home).unwrap().ttft_ms.unwrap() > 15_000.0);
     }
@@ -8070,6 +8071,14 @@ async fn sticky_escape_keeps_l1_without_downgrade_when_peer_races_full() {
         ],
     ));
 
+    seed_node_ttft_samples(
+        &eng,
+        "p_escape_race",
+        "claude_vm:vm1",
+        "warm-race",
+        &[40_000],
+    )
+    .await;
     pin_session_with_ttft(
         &eng,
         "p_escape_race",
@@ -8175,8 +8184,24 @@ async fn jev_downgrade_ewma_escape_preserves_machine_home_and_never_pollutes_l2(
         ],
     );
 
-    // Turn 1: JEV downgrade pins L1 in `p_jev_down` to `dn1`, degrades `dn1` EWMA TTFT > 15s,
-    // and must NOT write an L2 machine_stick.
+    // Turn 1: JEV downgrade pins L1 in `p_jev_down` to `dn1`, degrades `dn1` EWMA TTFT > 15s
+    // (2 samples), and must NOT write an L2 machine_stick.
+    let mut warm_req = base_req(
+        "jev-esc-warm",
+        "p_origin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-jev-warm",
+        None,
+    );
+    warm_req.jev_downgrade_pool_id = Some(CompactString::const_new("p_jev_down"));
+    warm_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:dn1")];
+    let warm = eng.acquire(warm_req).await.unwrap();
+    eng.commit(CommitRequest {
+        lease_id: warm.lease_id.clone(),
+    });
+    release_ok_with_ttft(&eng, &warm.lease_id, 40_000);
+
     let mut t1_req = base_req(
         "jev-esc-t1",
         "p_origin",
@@ -8273,6 +8298,14 @@ async fn sticky_escape_reserves_probe_budget_slot_for_home_fallback() {
     pool.slot_switch_enqueue_buffer_ms = 1;
     let eng = boot_escape_engine(vec![pool], nodes);
 
+    seed_node_ttft_samples(
+        &eng,
+        "p_r7_r8",
+        "claude_vm:vm_home",
+        "warm-r7-r8",
+        &[40_000],
+    )
+    .await;
     pin_session_with_ttft(
         &eng,
         "p_r7_r8",
@@ -8341,7 +8374,15 @@ async fn sticky_escape_respects_deadline_short_buffer_and_zero_budget() {
         ],
     );
 
-    // Pin session to `vm_home` with slow TTFT EWMA so StickyEscape triggers when peers are healthy.
+    // Pin session to `vm_home` with slow TTFT EWMA (2 samples) so StickyEscape triggers when peers are healthy.
+    seed_node_ttft_samples(
+        &eng,
+        "p_esc_dl",
+        "claude_vm:vm_home",
+        "warm-esc-dl",
+        &[40_000],
+    )
+    .await;
     pin_session_with_ttft(
         &eng,
         "p_esc_dl",
@@ -8892,4 +8933,435 @@ async fn mixed_pool_full_queue_wake_never_dispatches_across_native_model_familie
         Some(AffinityWhy::PoolFullQueueWake)
     );
     release_ok_with_ttft(&eng, &woken.lease_id, 20);
+}
+
+fn boot_escape_engine_with_clock(
+    pools: Vec<PoolConfig>,
+    nodes: Vec<BackendNodeConfig>,
+    clock: Arc<dyn scheduler_core::Clock>,
+) -> SchedulerEngine {
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock);
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools,
+            nodes,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    eng
+}
+
+async fn seed_node_ttft_samples(
+    eng: &SchedulerEngine,
+    pool: &str,
+    node_key: &str,
+    prefix: &str,
+    samples_ms: &[u64],
+) {
+    for (idx, &ttft) in samples_ms.iter().enumerate() {
+        let mut r = base_req(
+            &format!("{prefix}-{idx}"),
+            pool,
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            &format!("{prefix}-sid-{idx}"),
+            None,
+        );
+        r.api_key_scope.allowed_node_keys = vec![CompactString::from(node_key)];
+        let acq = eng.acquire(r).await.unwrap();
+        assert_eq!(acq.selected_node.node_key, node_key);
+        eng.commit(CommitRequest {
+            lease_id: acq.lease_id.clone(),
+        });
+        release_ok_with_ttft(eng, &acq.lease_id, ttft);
+    }
+}
+
+/// #4280 scenario 1: when all same-tier peers also have high TTFT (> 15s), a pinned
+/// long-context session must stay on its home slot with 0 ping-pong switches and 0
+/// `reset_watermark` bumps.
+#[tokio::test]
+async fn sticky_escape_does_not_ping_pong_when_all_peers_also_have_high_ttft() {
+    let eng = boot_escape_engine(
+        vec![escape_pool(
+            "pool_4280",
+            &[("claude_vm:vm_a", "vm_a"), ("claude_vm:vm_b", "vm_b")],
+        )],
+        vec![
+            escape_node("claude_vm:vm_a", "vm_a", 8),
+            escape_node("claude_vm:vm_b", "vm_b", 8),
+        ],
+    );
+
+    seed_node_ttft_samples(
+        &eng,
+        "pool_4280",
+        "claude_vm:vm_a",
+        "warm-a",
+        &[20_000, 20_000],
+    )
+    .await;
+    seed_node_ttft_samples(
+        &eng,
+        "pool_4280",
+        "claude_vm:vm_b",
+        "warm-b",
+        &[20_000, 20_000],
+    )
+    .await;
+    assert!(eng.node_quality("claude_vm:vm_a").unwrap().ttft_ms.unwrap() > 15_000.0);
+    assert!(eng.node_quality("claude_vm:vm_b").unwrap().ttft_ms.unwrap() > 15_000.0);
+
+    // Pin session `s-4280` onto `vm_a` and drain prior persistence noise.
+    pin_session_with_ttft(
+        &eng,
+        "pool_4280",
+        "claude_vm:vm_a",
+        "s-4280",
+        Some("m-4280"),
+        Some(20_000),
+    )
+    .await;
+    let _ = eng.drain_persistence(DrainRequest::default());
+
+    for turn in 2..=7 {
+        let resp = eng
+            .acquire(base_req(
+                &format!("s-4280-t{turn}"),
+                "pool_4280",
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                "s-4280",
+                Some("m-4280"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.selected_node.node_key, "claude_vm:vm_a",
+            "turn {turn} must stay pinned on vm_a when vm_b is equally slow"
+        );
+        assert_eq!(resp.explain.affinity.why, Some(AffinityWhy::SessionHit));
+        assert!(
+            resp.explain.sticky_escape.is_none(),
+            "turn {turn} must not trigger sticky_escape: {:?}",
+            resp.explain.sticky_escape
+        );
+        assert!(
+            resp.explain.slot_switch.is_none(),
+            "turn {turn} must not enter slot_switch"
+        );
+        assert_eq!(resp.reset_generation, 0);
+        assert_eq!(resp.sticky_generation, 1);
+        eng.commit(CommitRequest {
+            lease_id: resp.lease_id.clone(),
+        });
+        release_ok_with_ttft(&eng, &resp.lease_id, 20_000);
+    }
+
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained.sticky_reset_watermarks.is_empty(),
+        "must record 0 reset_watermark increments when no escape occurs: {:?}",
+        drained.sticky_reset_watermarks
+    );
+}
+
+/// #4280 scenario 2: TTFT escape must require >= 2 TTFT samples (no single-sample trip),
+/// still escape to a genuinely fast healthy peer, and enforce a per-session cooldown so the
+/// session does not bounce back immediately even if the original node recovers or the new
+/// node also observes high TTFT.
+#[tokio::test]
+async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_respects_session_cooldown() {
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_000_000));
+    let eng = boot_escape_engine_with_clock(
+        vec![escape_pool(
+            "pool_cd",
+            &[("claude_vm:vm_a", "vm_a"), ("claude_vm:vm_b", "vm_b")],
+        )],
+        vec![
+            escape_node("claude_vm:vm_a", "vm_a", 8),
+            escape_node("claude_vm:vm_b", "vm_b", 8),
+        ],
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    );
+
+    // Peer `vm_b` is genuinely fast (2s).
+    seed_node_ttft_samples(&eng, "pool_cd", "claude_vm:vm_b", "fast-b", &[2_000, 2_000]).await;
+
+    // Turn 1 pins `s-cd` onto `vm_a` with only ONE slow TTFT sample (25s).
+    pin_session_with_ttft(
+        &eng,
+        "pool_cd",
+        "claude_vm:vm_a",
+        "s-cd",
+        Some("m-cd"),
+        Some(25_000),
+    )
+    .await;
+
+    // Single slow sample must NOT trigger TTFT escape on Turn 2.
+    let t2 = eng
+        .acquire(base_req(
+            "s-cd-t2",
+            "pool_cd",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-cd",
+            Some("m-cd"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        t2.selected_node.node_key, "claude_vm:vm_a",
+        "single slow TTFT sample must not trigger escape"
+    );
+    assert!(t2.explain.sticky_escape.is_none());
+    eng.commit(CommitRequest {
+        lease_id: t2.lease_id.clone(),
+    });
+    release_ok_with_ttft(&eng, &t2.lease_id, 25_000);
+
+    // Now `vm_a` has 2 slow TTFT samples (> 15s) and `vm_b` is fast (2s) -> Turn 3 escapes to `vm_b`.
+    let t3 = eng
+        .acquire(base_req(
+            "s-cd-t3",
+            "pool_cd",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-cd",
+            Some("m-cd"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t3.selected_node.node_key, "claude_vm:vm_b");
+    assert_eq!(
+        t3.explain.sticky_escape.as_ref().map(|e| e.reason),
+        Some(StickyEscapeReason::Ttft)
+    );
+    eng.commit(CommitRequest {
+        lease_id: t3.lease_id.clone(),
+    });
+    // `vm_b` now starts receiving 500K-context slow TTFT (30s) too!
+    release_ok_with_ttft(&eng, &t3.lease_id, 30_000);
+    // Drive `vm_b` above 15s EWMA with multiple slow samples while `vm_a` recovers to 2s.
+    seed_node_ttft_samples(
+        &eng,
+        "pool_cd",
+        "claude_vm:vm_b",
+        "slow-b",
+        &[30_000, 30_000, 30_000, 30_000],
+    )
+    .await;
+    seed_node_ttft_samples(
+        &eng,
+        "pool_cd",
+        "claude_vm:vm_a",
+        "recover-a",
+        &[2_000, 2_000, 2_000, 2_000, 2_000, 2_000, 2_000, 2_000],
+    )
+    .await;
+    assert!(eng.node_quality("claude_vm:vm_b").unwrap().ttft_ms.unwrap() > 15_000.0);
+    assert!(eng.node_quality("claude_vm:vm_a").unwrap().ttft_ms.unwrap() < 10_000.0);
+
+    // Advance 30s: still inside per-session escape cooldown -> must NOT bounce back to `vm_a`.
+    clock.advance_ms(30_000);
+    let t4 = eng
+        .acquire(base_req(
+            "s-cd-t4",
+            "pool_cd",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-cd",
+            Some("m-cd"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        t4.selected_node.node_key, "claude_vm:vm_b",
+        "session must not secondary-escape within cooldown window"
+    );
+    assert!(t4.explain.sticky_escape.is_none());
+    eng.commit(CommitRequest {
+        lease_id: t4.lease_id.clone(),
+    });
+    release_ok(&eng, &t4.lease_id);
+
+    // Advance past the per-session escape cooldown -> can escape to recovered `vm_a`.
+    clock.advance_ms(300_000);
+    let t5 = eng
+        .acquire(base_req(
+            "s-cd-t5",
+            "pool_cd",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-cd",
+            Some("m-cd"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t5.selected_node.node_key, "claude_vm:vm_a");
+    assert_eq!(
+        t5.explain.sticky_escape.as_ref().map(|e| e.reason),
+        Some(StickyEscapeReason::Ttft)
+    );
+    release_ok(&eng, &t5.lease_id);
+}
+
+/// #4280 scenario 3: error-rate escape must check peer quality (no escape if peer also has
+/// high or borderline error rate; escapes normally when peer is genuinely healthy).
+#[tokio::test]
+async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis() {
+    let eng = boot_escape_engine(
+        vec![escape_pool(
+            "pool_err_peer",
+            &[("claude_vm:vm1", "vm1"), ("claude_vm:vm2", "vm2")],
+        )],
+        vec![
+            escape_node("claude_vm:vm1", "vm1", 8),
+            escape_node("claude_vm:vm2", "vm2", 8),
+        ],
+    );
+    pin_session_with_ttft(&eng, "pool_err_peer", "claude_vm:vm1", "s-err", None, None).await;
+
+    let fail_n = |node_key: &'static str, prefix: &'static str, count: usize| {
+        let eng = &eng;
+        async move {
+            for i in 0..count {
+                let mut r = base_req(
+                    &format!("{prefix}-{i}"),
+                    "pool_err_peer",
+                    "claude-sonnet-4",
+                    ModelFamily::Claude,
+                    &format!("{prefix}-s-{i}"),
+                    None,
+                );
+                r.api_key_scope.allowed_node_keys = vec![CompactString::from(node_key)];
+                let l = eng.acquire(r).await.unwrap();
+                assert_eq!(l.selected_node.node_key, node_key);
+                release_transport_failure(eng, &l.lease_id);
+            }
+        }
+    };
+
+    // Drive both `vm1` and `vm2` above 0.5 error rate (4 failures -> ~0.5904 > 0.5).
+    fail_n("claude_vm:vm1", "fail-vm1", 4).await;
+    fail_n("claude_vm:vm2", "fail-vm2", 4).await;
+    assert!(eng.node_quality("claude_vm:vm1").unwrap().error_rate > 0.5);
+    assert!(eng.node_quality("claude_vm:vm2").unwrap().error_rate > 0.5);
+
+    let t2 = eng
+        .acquire(base_req(
+            "s-err-t2",
+            "pool_err_peer",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-err",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        t2.selected_node.node_key, "claude_vm:vm1",
+        "must not escape to vm2 when vm2 also exceeds error_rate threshold"
+    );
+    assert!(t2.explain.sticky_escape.is_none());
+    release_ok(&eng, &t2.lease_id);
+    let drained_t2 = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        !drained_t2
+            .sticky_reset_watermarks
+            .iter()
+            .any(|w| w.scope_key == "session:s-err"),
+        "s-err must have 0 reset_watermark increments when peer is also unhealthy: {:?}",
+        drained_t2.sticky_reset_watermarks
+    );
+
+    // Borderline peer (`0.488`, below 0.5 but 1 failure away from >0.5) must ALSO be rejected.
+    for i in 0..32 {
+        let mut r = base_req(
+            &format!("reset-vm2-{i}"),
+            "pool_err_peer",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            &format!("reset-vm2-s-{i}"),
+            None,
+        );
+        r.api_key_scope.allowed_node_keys = vec![CompactString::from("claude_vm:vm2")];
+        let l = eng.acquire(r).await.unwrap();
+        release_ok(&eng, &l.lease_id);
+    }
+    fail_n("claude_vm:vm2", "border-vm2", 3).await;
+    let border_err = eng.node_quality("claude_vm:vm2").unwrap().error_rate;
+    assert!(
+        (0.45..=0.5).contains(&border_err),
+        "expected borderline error_rate ~0.488, got {border_err}"
+    );
+    let t2b = eng
+        .acquire(base_req(
+            "s-err-t2b",
+            "pool_err_peer",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-err",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        t2b.selected_node.node_key, "claude_vm:vm1",
+        "must not escape to borderline peer vm2 ({border_err})"
+    );
+    assert!(t2b.explain.sticky_escape.is_none());
+    release_ok(&eng, &t2b.lease_id);
+    let drained_t2b = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        !drained_t2b
+            .sticky_reset_watermarks
+            .iter()
+            .any(|w| w.scope_key == "session:s-err"),
+        "s-err must have 0 reset_watermark increments when peer is borderline: {:?}",
+        drained_t2b.sticky_reset_watermarks
+    );
+
+    // Recover `vm2` with enough successes so its error rate is genuinely healthy (< 0.2),
+    // while keeping `vm1` above 0.5.
+    for i in 0..8 {
+        let mut r = base_req(
+            &format!("ok-vm2-{i}"),
+            "pool_err_peer",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            &format!("ok-vm2-s-{i}"),
+            None,
+        );
+        r.api_key_scope.allowed_node_keys = vec![CompactString::from("claude_vm:vm2")];
+        let l = eng.acquire(r).await.unwrap();
+        release_ok(&eng, &l.lease_id);
+    }
+    fail_n("claude_vm:vm1", "fail-vm1-again", 2).await;
+    assert!(eng.node_quality("claude_vm:vm1").unwrap().error_rate > 0.5);
+    assert!(eng.node_quality("claude_vm:vm2").unwrap().error_rate < 0.2);
+
+    let t3 = eng
+        .acquire(base_req(
+            "s-err-t3",
+            "pool_err_peer",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-err",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t3.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        t3.explain.sticky_escape.as_ref().map(|e| e.reason),
+        Some(StickyEscapeReason::ErrorRate)
+    );
+    release_ok(&eng, &t3.lease_id);
 }
