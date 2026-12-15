@@ -4259,6 +4259,7 @@ impl AnthropicResponseRenderer {
 
         let mut content: Vec<Value> = Vec::with_capacity(response.blocks.len());
         let mut has_tool_use = false;
+        let mut has_thinking_content = false;
         let mut emitted_thinking_sig = false;
         let mut fallback_gemini_sig: Option<&str> = None;
 
@@ -4326,6 +4327,9 @@ impl AnthropicResponseRenderer {
                         .unwrap_or("");
                     if thought_str.is_empty() && sig_str.is_empty() {
                         continue;
+                    }
+                    if !thought_str.is_empty() {
+                        has_thinking_content = true;
                     }
                     if !sig_str.is_empty() {
                         emitted_thinking_sig = true;
@@ -4448,7 +4452,10 @@ impl AnthropicResponseRenderer {
             }
         }
 
-        if !emitted_thinking_sig {
+        // Mirror `AnthropicStreamEncoder` (#4159): only synthesize the empty signed `thinking`
+        // block when this turn carries real thinking or `tool_use` (multi-turn tool continuation
+        // needs the Gemini `thoughtSignature`); zero-thought pure-text turns end with `text` only.
+        if !emitted_thinking_sig && (has_tool_use || has_thinking_content) {
             if let Some(sig) = fallback_gemini_sig {
                 content.insert(
                     0,
@@ -7305,15 +7312,113 @@ mod tests {
         assert_eq!(text_frame2.1["index"], 0);
         assert_eq!(text_frame2.1["delta"]["text"], "44");
 
-        // Non-streaming JSON still prepends signed thinking at content[0] so the final block stays `text`.
+        // Non-streaming JSON must match SSE: zero-thought pure-text turns render ONLY the `text`
+        // block (no synthetic empty `thinking: ""` signed block), like Node `gemini-convert.mjs`.
         let rendered = AnthropicResponseRenderer
             .render(&collector.finish().unwrap())
             .unwrap();
         let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        let content = body["content"].as_array().unwrap();
+        assert_eq!(
+            content.len(),
+            1,
+            "zero-thought pure-text non-streaming must not carry an empty thinking block: {body}"
+        );
+        assert_eq!(body["content"][0]["type"], "text");
+        assert_eq!(body["content"][0]["text"], "44");
+        assert_eq!(body["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn gemini_non_streaming_keeps_signed_thinking_for_real_thinking_and_tool_use_turns() {
+        let real_sig = "CiQBIx_gemini_nonstream_thinking_sig_v1";
+        let render = |events: Vec<FlatStreamEvent>| -> Value {
+            let mut collector = FlatResultCollector::new();
+            for ev in events {
+                collector.push(ev);
+            }
+            let rendered = AnthropicResponseRenderer
+                .render(&collector.finish().unwrap())
+                .unwrap();
+            serde_json::from_slice(&rendered.body).unwrap()
+        };
+        let start = || FlatStreamEvent::MessageStart {
+            message_id: "msg_gem_ns".to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            role: FlatRole::Assistant,
+        };
+
+        // 1. Real thinking content + trailing text signature: signed thinking block is kept.
+        let body = render(vec![
+            start(),
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "28 + 16 = 44".to_owned(),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "44".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::TextSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ]);
         assert_eq!(body["content"][0]["type"], "thinking");
+        assert_eq!(body["content"][0]["thinking"], "28 + 16 = 44");
         assert_eq!(body["content"][0]["signature"], real_sig);
         assert_eq!(body["content"][1]["type"], "text");
-        assert_eq!(body["content"][1]["text"], "44");
+
+        // 2. Zero-thought text + signed text + tool_use without its own signature: the text
+        //    signature MUST still surface as a signed thinking block for tool continuation.
+        let body = render(vec![
+            start(),
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "Calling calc_add".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::TextSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "call_ns_1".to_owned(),
+                name: "calc_add".to_owned(),
+                signature: None,
+                is_custom: false,
+                namespace: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: Some("call_ns_1".to_owned()),
+                partial_json: "{\"a\":1,\"b\":2}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: Some("call_ns_1".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ]);
+        let types: Vec<&str> = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, vec!["thinking", "text", "tool_use"], "{body}");
+        assert_eq!(body["content"][0]["thinking"], "");
+        assert_eq!(body["content"][0]["signature"], real_sig);
+        assert_eq!(body["stop_reason"], "tool_use");
     }
 
     #[test]
