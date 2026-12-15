@@ -3505,6 +3505,7 @@ impl SchedulerEngine {
 
         let mut visited_pools = SmallVec::<[PoolId; 4]>::new();
         let mut earliest_restricted_until_ms: Option<u64> = None;
+        let mut waiting_on_in_flight = false;
         let mut waitable_pools: SmallVec<[WaitablePoolPlan; 3]> = SmallVec::new();
 
         loop {
@@ -4505,6 +4506,18 @@ impl SchedulerEngine {
                     }
                 }
 
+                // A running request can finish before any excluded peer's reset.
+                // Remember this across fallback pools without changing queue eligibility.
+                waiting_on_in_flight |= admitted.iter().any(|c| {
+                    let mut idle = c.metrics;
+                    idle.in_flight = 0;
+                    c.waitable_seats
+                        && !c.is_probe_one
+                        && !c.is_ban_probe
+                        && c.metrics.in_flight >= c.metrics.max_concurrency
+                        && idle.has_free_slot()
+                });
+
                 // Record dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue eligibility for Pass 2
                 // AFTER scanning all authorized fallback pools non-blockingly!
                 if !dry_run && !req.no_queue && cur_pool.queue_wait_ms > 0 {
@@ -4717,8 +4730,10 @@ impl SchedulerEngine {
                         && without_in_flight.has_free_slot()
                 });
             explain.decide_us = t_total.elapsed().as_micros() as u64;
-            let retry_after_sec =
-                compute_dynamic_retry_after(earliest_restricted_until_ms, self.now_ms());
+            let retry_after_sec = compute_dynamic_retry_after(
+                earliest_restricted_until_ms.filter(|_| !waiting_on_in_flight),
+                self.now_ms(),
+            );
             return Err(ScheduleError::PoolExhausted {
                 retry_after_sec,
                 explain: Box::new(explain),
