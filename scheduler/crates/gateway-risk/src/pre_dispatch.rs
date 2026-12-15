@@ -1949,6 +1949,214 @@ pub fn is_gemini_resource_exhausted_429(
     re.is_match(error_text)
 }
 
+/// Sub-classification of a Gemini `RESOURCE_EXHAUSTED` 429 (`geminiResourceExhausted429Flavour`
+/// parity in `src/lib/core/refusal-guard.mjs`, #4054).
+///
+/// Used strictly for observability / `usage_logs.error_details`; ban enforcement stays identical
+/// across flavours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gemini429Flavour {
+    Quota,
+    Content,
+    Unknown,
+}
+
+impl Gemini429Flavour {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quota => "quota",
+            Self::Content => "content",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Log-only flavour breakdown of a Gemini `RESOURCE_EXHAUSTED` 429 (`gemini429FlavourDetails`
+/// parity in `src/lib/protocol/intercept-gate.mjs`, #4054).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gemini429FlavourDetails {
+    pub kind: Gemini429Flavour,
+    pub upstream_status_text: Option<String>,
+    pub upstream_message: Option<String>,
+}
+
+const GEMINI_429_UPSTREAM_MESSAGE_MAX: usize = 300;
+const GEMINI_QUOTA_DETAIL_KEYS: &[&str] = &[
+    "quotaMetric",
+    "quota_metric",
+    "quotaId",
+    "quota_id",
+    "quotaValue",
+    "quota_value",
+    "quotaResetDelay",
+    "quotaResetTimeStamp",
+    "retryDelay",
+    "retry_delay",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gemini429DetailKind {
+    Quota,
+    Neutral,
+    Unknown,
+}
+
+fn collect_gemini_429_error_details(
+    body_obj: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<&serde_json::Map<String, serde_json::Value>> {
+    let mut out = Vec::new();
+    let error_details = body_obj
+        .get("error")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|err| err.get("details"))
+        .and_then(serde_json::Value::as_array);
+    let top_details = body_obj
+        .get("details")
+        .and_then(serde_json::Value::as_array);
+    for candidate in [error_details, top_details].into_iter().flatten() {
+        for item in candidate {
+            if let Some(obj) = item.as_object() {
+                out.push(obj);
+            }
+        }
+    }
+    out
+}
+
+fn gemini_429_detail_kind(
+    item: &serde_json::Map<String, serde_json::Value>,
+) -> Gemini429DetailKind {
+    static QUOTA_TYPE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let quota_type_re = QUOTA_TYPE_RE
+        .get_or_init(|| regex::Regex::new(r"(?i)\b(quotafailure|retryinfo)\b").unwrap());
+    static NEUTRAL_TYPE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let neutral_type_re = NEUTRAL_TYPE_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(errorinfo|help|localizedmessage|debuginfo|badrequest)\b")
+            .unwrap()
+    });
+
+    let type_str = item
+        .get("@type")
+        .filter(|v| !v.is_null())
+        .or_else(|| item.get("type").filter(|v| !v.is_null()))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if quota_type_re.is_match(type_str) {
+        return Gemini429DetailKind::Quota;
+    }
+
+    let metadata = item.get("metadata").and_then(serde_json::Value::as_object);
+    for key in GEMINI_QUOTA_DETAIL_KEYS {
+        if item.get(*key).is_some_and(|v| !v.is_null())
+            || metadata.is_some_and(|m| m.get(*key).is_some_and(|v| !v.is_null()))
+        {
+            return Gemini429DetailKind::Quota;
+        }
+    }
+
+    if let Some(violations) = item.get("violations").and_then(serde_json::Value::as_array) {
+        for violation in violations {
+            let Some(v_obj) = violation.as_object() else {
+                continue;
+            };
+            if GEMINI_QUOTA_DETAIL_KEYS
+                .iter()
+                .any(|key| v_obj.get(*key).is_some_and(|v| !v.is_null()))
+            {
+                return Gemini429DetailKind::Quota;
+            }
+        }
+    }
+
+    if !type_str.is_empty() && neutral_type_re.is_match(type_str) {
+        Gemini429DetailKind::Neutral
+    } else {
+        Gemini429DetailKind::Unknown
+    }
+}
+
+/// Which flavour of `RESOURCE_EXHAUSTED` a Gemini 429 is, for logging only (#4054).
+///
+/// Returns `None` when the response is not a ban-eligible `RESOURCE_EXHAUSTED` 429.
+pub fn gemini_resource_exhausted_429_flavour(
+    http_status: u16,
+    error_code: Option<&str>,
+    error_text: &str,
+) -> Option<Gemini429Flavour> {
+    if !is_gemini_resource_exhausted_429(http_status, error_code, error_text) {
+        return None;
+    }
+    let Some(body_obj) = parse_gemini_429_json_object(error_text) else {
+        return Some(Gemini429Flavour::Content);
+    };
+    let details = collect_gemini_429_error_details(&body_obj);
+    if details.is_empty() {
+        return Some(Gemini429Flavour::Content);
+    }
+    let mut saw_quota = false;
+    let mut saw_unknown = false;
+    for item in details {
+        match gemini_429_detail_kind(item) {
+            Gemini429DetailKind::Quota => saw_quota = true,
+            Gemini429DetailKind::Unknown => saw_unknown = true,
+            Gemini429DetailKind::Neutral => {}
+        }
+    }
+    if saw_quota {
+        Some(Gemini429Flavour::Quota)
+    } else if saw_unknown {
+        Some(Gemini429Flavour::Unknown)
+    } else {
+        Some(Gemini429Flavour::Content)
+    }
+}
+
+/// Extracts `gemini_429_kind`, `gemini_429_upstream_status_text`, and bounded
+/// `gemini_429_upstream_message` for `usage_logs.error_details` (#4054).
+pub fn gemini_429_flavour_details(
+    http_status: u16,
+    error_code: Option<&str>,
+    error_text: &str,
+) -> Option<Gemini429FlavourDetails> {
+    let kind = gemini_resource_exhausted_429_flavour(http_status, error_code, error_text)?;
+    let body_obj = parse_gemini_429_json_object(error_text);
+    let error_obj = body_obj
+        .as_ref()
+        .and_then(|obj| obj.get("error"))
+        .and_then(serde_json::Value::as_object);
+    let upstream_status_text = error_obj
+        .and_then(|err| err.get("status"))
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            body_obj
+                .as_ref()
+                .and_then(|obj| obj.get("status"))
+                .filter(|v| !v.is_null())
+        })
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let upstream_message = error_obj
+        .and_then(|err| err.get("message"))
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            body_obj
+                .as_ref()
+                .and_then(|obj| obj.get("message"))
+                .filter(|v| !v.is_null())
+        })
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(GEMINI_429_UPSTREAM_MESSAGE_MAX).collect());
+    Some(Gemini429FlavourDetails {
+        kind,
+        upstream_status_text,
+        upstream_message,
+    })
+}
+
 fn gemini_principal_scope(principal: &RiskPrincipal) -> String {
     if let Some(ak) = principal
         .api_key_id
@@ -5377,5 +5585,152 @@ mod tests {
                 "overflow 400 must not ban session (code={err_code:?}, msg={err_msg})"
             );
         }
+    }
+
+    #[test]
+    fn gemini_resource_exhausted_429_flavour_and_details_match_node_4054_matrix() {
+        // 1. QuotaFailure -> quota
+        let quota_failure_body = r#"{
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Resource has been exhausted (e.g. check quota).",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests"}]
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "41s"
+                    }
+                ]
+            }
+        }"#;
+        let d_qf = gemini_429_flavour_details(429, Some("RESOURCE_EXHAUSTED"), quota_failure_body)
+            .expect("QuotaFailure must classify");
+        assert_eq!(d_qf.kind, Gemini429Flavour::Quota);
+        assert_eq!(
+            d_qf.upstream_status_text.as_deref(),
+            Some("RESOURCE_EXHAUSTED")
+        );
+        assert_eq!(
+            d_qf.upstream_message.as_deref(),
+            Some("Resource has been exhausted (e.g. check quota).")
+        );
+
+        // 2. RetryInfo only -> quota
+        let retry_info_only = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"12s"}]}}"#;
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(429, None, retry_info_only),
+            Some(Gemini429Flavour::Quota)
+        );
+
+        // 3. Quota signal via metadata / violations key without @type -> quota
+        let metadata_only = r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"metadata":{"quotaResetDelay":"120s"}}]}}"#;
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(429, None, metadata_only),
+            Some(Gemini429Flavour::Quota)
+        );
+        let violation_only = r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"violations":[{"quota_id":"PerMinute"}]}]}}"#;
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(429, None, violation_only),
+            Some(Gemini429Flavour::Quota)
+        );
+
+        // 4. Empty or missing details -> content
+        let missing_details = r#"{"error":{"code":"gemini_quota_exhausted","message":"Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED"}}"#;
+        let d_missing = gemini_429_flavour_details(429, None, missing_details).unwrap();
+        assert_eq!(d_missing.kind, Gemini429Flavour::Content);
+        assert_eq!(d_missing.upstream_status_text, None);
+        assert_eq!(
+            d_missing.upstream_message.as_deref(),
+            Some("Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED")
+        );
+
+        let empty_details = r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[]}}"#;
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(429, None, empty_details),
+            Some(Gemini429Flavour::Content)
+        );
+
+        // 5. Neutral details only (ErrorInfo / Help / LocalizedMessage / DebugInfo / BadRequest) -> content
+        let neutral_details = r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ABUSE"},{"@type":"type.googleapis.com/google.rpc.Help"},{"@type":"type.googleapis.com/google.rpc.LocalizedMessage"},{"@type":"type.googleapis.com/google.rpc.DebugInfo"},{"@type":"type.googleapis.com/google.rpc.BadRequest"}]}}"#;
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(429, None, neutral_details),
+            Some(Gemini429Flavour::Content)
+        );
+
+        // 6. Unknown @type -> unknown (including when mixed with neutral details)
+        let unknown_details = r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo"},{"@type":"type.googleapis.com/google.rpc.SomethingNew2027","foo":1}]}}"#;
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(429, None, unknown_details),
+            Some(Gemini429Flavour::Unknown)
+        );
+
+        // 7. Mixed QuotaFailure + unknown -> quota wins
+        let mixed_quota_unknown = r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.SomethingNew2027"},{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}"#;
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(429, None, mixed_quota_unknown),
+            Some(Gemini429Flavour::Quota)
+        );
+
+        // 8. Non-JSON and malformed truncated JSON -> content fallback without upstream status/message fields
+        let plain_text = "Resource has been exhausted (e.g. check quota).";
+        let d_plain = gemini_429_flavour_details(429, Some("RESOURCE_EXHAUSTED"), plain_text)
+            .expect("plain text RESOURCE_EXHAUSTED must fallback to content");
+        assert_eq!(d_plain.kind, Gemini429Flavour::Content);
+        assert_eq!(d_plain.upstream_status_text, None);
+        assert_eq!(d_plain.upstream_message, None);
+
+        let malformed_json =
+            r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted"#;
+        let d_malformed = gemini_429_flavour_details(429, None, malformed_json)
+            .expect("malformed JSON must fallback to content");
+        assert_eq!(d_malformed.kind, Gemini429Flavour::Content);
+        assert_eq!(d_malformed.upstream_status_text, None);
+        assert_eq!(d_malformed.upstream_message, None);
+
+        // 9. JSON array wrapper -> unwrapped and classified
+        let array_wrapped = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"5s"}]}}]"#;
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(429, None, array_wrapped),
+            Some(Gemini429Flavour::Quota)
+        );
+
+        // 10. Non-RESOURCE_EXHAUSTED or exempt codes -> None
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(
+                429,
+                Some("gemini_pool_overloaded"),
+                r#"{"code":"gemini_pool_overloaded","message":"Resource has been exhausted."}"#
+            ),
+            None
+        );
+        assert_eq!(
+            gemini_resource_exhausted_429_flavour(
+                429,
+                Some("rate_limit_error"),
+                r#"{"error":{"code":429,"status":"RATE_LIMIT","message":"Too many requests"}}"#
+            ),
+            None
+        );
+
+        // 11. Long message truncation to 300 chars and whitespace-only omission
+        let long_msg = format!("Resource has been exhausted. {}", "x".repeat(500));
+        let long_json = serde_json::json!({
+            "error": {
+                "status": "   ",
+                "message": long_msg,
+            }
+        })
+        .to_string();
+        let d_long = gemini_429_flavour_details(429, None, &long_json).unwrap();
+        assert_eq!(d_long.kind, Gemini429Flavour::Content);
+        assert_eq!(d_long.upstream_status_text, None);
+        assert_eq!(
+            d_long.upstream_message.as_ref().map(|s| s.chars().count()),
+            Some(300)
+        );
     }
 }

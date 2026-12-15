@@ -2878,6 +2878,7 @@ pub struct GeminiUpstreamEventDecoder {
     cum_total_tokens: u64,
     provider_result_meta: GeminiProviderResultMeta,
     observed_tool_calls: Vec<GeminiObservedToolCall>,
+    last_error_json: Option<String>,
 }
 
 impl GeminiUpstreamEventDecoder {
@@ -2899,6 +2900,10 @@ impl GeminiUpstreamEventDecoder {
 
     pub fn provider_result_meta(&self) -> &GeminiProviderResultMeta {
         &self.provider_result_meta
+    }
+
+    pub fn last_error_json(&self) -> Option<&str> {
+        self.last_error_json.as_deref()
     }
 
     pub fn observed_tool_calls(&self) -> &[GeminiObservedToolCall] {
@@ -3136,6 +3141,7 @@ impl GeminiUpstreamEventDecoder {
                 || lower_msg.contains("context length")
                 || lower_msg.contains("exceeds the maximum number of tokens");
             self.saw_terminal_error = true;
+            self.last_error_json = serde_json::to_string(&chunk).ok();
             out.push(FlatStreamEvent::Error(CanonicalStreamError {
                 code: CompactString::new(code_str),
                 message: msg,
