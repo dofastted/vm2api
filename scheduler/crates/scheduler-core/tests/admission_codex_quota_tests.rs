@@ -202,6 +202,7 @@ fn codex_soft_quota_uses_snapshot_fraction_not_hardcoded_95() {
     let snap = IndexedSnapshot::from_config(ConfigSnapshot {
         config_version: 1,
         codex_quota: CodexQuotaPolicy {
+            new_session_ratio: 0.0,
             limit_5h: 0.8,
             limit_7d: 1.0,
         },
@@ -283,6 +284,7 @@ fn missing_codex_quota_object_defaults_to_legacy_95_percent() {
 #[test]
 fn invalid_quota_fraction_falls_back_to_legacy_95() {
     let policy = CodexQuotaPolicy {
+        new_session_ratio: 0.0,
         limit_5h: f64::NAN,
         limit_7d: 1.0,
     };
@@ -329,6 +331,7 @@ fn claude_nodes_follow_control_plane_quota_gate_instead_of_fixed_95() {
     let snap = IndexedSnapshot::from_config(ConfigSnapshot {
         config_version: 1,
         codex_quota: CodexQuotaPolicy {
+            new_session_ratio: 0.0,
             limit_5h: 1.0,
             limit_7d: 1.0,
         },
@@ -538,6 +541,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
         config_snapshot: ConfigSnapshot {
             config_version: 1,
             codex_quota: CodexQuotaPolicy {
+                new_session_ratio: 0.0,
                 limit_5h: 0.80,
                 limit_7d: 0.95,
             },
@@ -1689,6 +1693,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         ConfigSnapshot {
             config_version: version,
             codex_quota: CodexQuotaPolicy {
+                new_session_ratio: 0.0,
                 limit_5h: 1.0,
                 limit_7d: 1.0,
             },
@@ -2236,6 +2241,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
 #[test]
 fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
     let policy = CodexQuotaPolicy {
+        new_session_ratio: 0.0,
         limit_5h: 0.90,
         limit_7d: 0.95,
     };
@@ -2634,4 +2640,102 @@ async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
         .await
         .expect("anti-claude-* with ModelFamily::Gemini must admit GeminiEnv");
     assert_eq!(lease.selected_node.node_key, "gemini_env:g1");
+}
+
+#[test]
+fn codex_new_session_gate_respects_own_pin_and_hard_stop() {
+    use scheduler_core::admission::filter_members_for;
+    let node = codex_node("continuation", None, None);
+    let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+        config_version: 1,
+        codex_quota: CodexQuotaPolicy {
+            new_session_ratio: 0.9,
+            limit_5h: 1.0,
+            limit_7d: 1.0,
+        },
+        pools: vec![pool_with(node.clone())],
+        nodes: vec![node.clone()],
+        ..Default::default()
+    });
+    let req = make_req("gpt-5.1-codex", ModelFamily::Openai);
+    let nodes = DashMap::new();
+    let peer = NodeKey::from("codex_vm:other");
+    for (u5, u7, fresh, known) in [
+        (89., 89., 1, 1),
+        (90., 0., 0, 1),
+        (5., 99., 0, 1),
+        (100., 90., 0, 0),
+        (0., 100., 0, 0),
+    ] {
+        seed_node(
+            &nodes,
+            &node.node_key,
+            NodeTelemetryUpdate {
+                node_key: node.node_key.clone(),
+                quota_util_5h_pct: Some(u5),
+                quota_util_7d_pct: Some(u7),
+                ..Default::default()
+            },
+        );
+        for (pin, want) in [
+            (None, fresh),
+            (Some(&peer), fresh),
+            (Some(&node.node_key), known),
+        ] {
+            let (ok, no) =
+                filter_members_for(&snap, &snap.raw.pools[0], &req, &nodes, 1000, pin, None);
+            assert_eq!(ok.len(), want, "5h={u5} week={u7} pin={pin:?} {no:?}");
+            if want == 0 && known == 1 {
+                assert_eq!(no[0].detail, "codex_quota_new_session");
+            }
+        }
+    }
+
+    seed_node(
+        &nodes,
+        &node.node_key,
+        NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_5h_pct: Some(99.),
+            quota_util_7d_pct: Some(92.),
+            quota_reset_5h_at_ms: Some(Some(1000)),
+            quota_reset_7d_at_ms: Some(Some(1100)),
+            ..Default::default()
+        },
+    );
+    use scheduler_core::admission::filter_members_detailed_with_recovery_window;
+    let classify = |pin| {
+        filter_members_detailed_with_recovery_window(
+            &snap,
+            &snap.raw.pools[0],
+            &req,
+            &nodes,
+            None,
+            1000,
+            pin,
+            pin,
+            None,
+            0,
+            true,
+        )
+    };
+    assert_eq!(classify(None).2, Some(1100));
+    {
+        let rt = nodes.get(&node.node_key).unwrap();
+        let mut st = rt.inner.lock();
+        st.node_cooldown_until_ms = 5000;
+        st.node_cooldown_reason = Some("rate_limit_429".into());
+    }
+    assert!(classify(None).0.is_empty());
+    assert!(classify(Some(&node.node_key)).0[0].is_probe_one);
+    nodes
+        .get(&node.node_key)
+        .unwrap()
+        .inner
+        .lock()
+        .node_cooldown_until_ms = 0;
+    for (now, want) in [(1000, 0), (1100, 1)] {
+        let (ok, no) = filter_members_for(&snap, &snap.raw.pools[0], &req, &nodes, now, None, None);
+        assert_eq!(ok.len(), want, "now={now} {no:?}");
+    }
 }

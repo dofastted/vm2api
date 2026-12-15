@@ -1407,6 +1407,29 @@ pub fn classify_node_with_state(
                         block7
                     ));
                 }
+            } else if node.node_type == NodeType::CodexVm
+                && codex_new_sessions_blocked(node, st_opt, &metrics, &snap.raw.codex_quota)
+            {
+                cls.push_restrict(RestrictReason::NewSessionsBlocked);
+                if !continuing_own_session {
+                    cls.restricted_band = cls.restricted_band.max(2);
+                    cls.dispatchable_now = false;
+                    if cls.exclude_reason.is_none() {
+                        cls.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
+                        cls.exclude_detail = Some("codex_quota_new_session".to_owned());
+                    }
+                    if let Some(st) = st_opt {
+                        let (_, _, block5, block7) =
+                            effective_codex_limits(node, st_opt, &snap.raw.codex_quota);
+                        let start = (snap.raw.codex_quota.new_session_ratio * 100.0) as f32;
+                        if block5 && metrics.quota_util_5h_pct >= start {
+                            cls.note_until(st.quota_reset_5h_at_ms.unwrap_or(0), now_ms);
+                        }
+                        if block7 && metrics.quota_util_7d_pct >= start {
+                            cls.note_until(st.quota_reset_7d_at_ms.unwrap_or(0), now_ms);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1541,6 +1564,18 @@ pub fn classify_node_with_state(
         }
     }
 
+    // A model cooldown may have set probe eligibility after quota classification.
+    if cls.probe_eligible_until_ms.is_some()
+        && codex_probe_blocked(
+            node,
+            st_opt,
+            &metrics,
+            &snap.raw.codex_quota,
+            continuing_own_session,
+        )
+    {
+        cls.probe_eligible_until_ms = None;
+    }
     (cls, metrics)
 }
 
@@ -1589,6 +1624,8 @@ pub fn classify_node(
                 if !rpm_needs_prune
                     && (has_policy || metrics.max_quota_pct() < 85.0)
                     && !quota_soft_exhausted_at(node, &metrics, &snap.raw.codex_quota)
+                    && !(node.node_type == NodeType::CodexVm
+                        && codex_new_sessions_blocked(node, None, &metrics, &snap.raw.codex_quota))
                 {
                     let mut cls = NodeClassification {
                         availability_state: PoolAvailabilityState::Available,
@@ -2476,6 +2513,33 @@ fn effective_codex_limits(
     let block5 = quota_override.and_then(|o| o.block_on_5h).unwrap_or(true);
     let block7 = quota_override.and_then(|o| o.block_on_7d).unwrap_or(true);
     (lim5, lim7, block5, block7)
+}
+
+pub(crate) fn codex_probe_blocked(
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+    metrics: &NodeMetricsSnapshot,
+    policy: &CodexQuotaPolicy,
+    continuing: bool,
+) -> bool {
+    node.node_type == NodeType::CodexVm
+        && (quota_soft_exhausted_with_state(node, st, metrics, policy)
+            || (!continuing && codex_new_sessions_blocked(node, st, metrics, policy)))
+}
+
+fn codex_new_sessions_blocked(
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+    metrics: &NodeMetricsSnapshot,
+    policy: &CodexQuotaPolicy,
+) -> bool {
+    if !(0.3..=1.0).contains(&policy.new_session_ratio) {
+        return false;
+    }
+    let (_, _, block5, block7) = effective_codex_limits(node, st, policy);
+    let threshold = (policy.new_session_ratio * 100.0) as f32;
+    (block5 && metrics.quota_util_5h_pct >= threshold)
+        || (block7 && metrics.quota_util_7d_pct >= threshold)
 }
 
 fn quota_soft_exhausted_at(
