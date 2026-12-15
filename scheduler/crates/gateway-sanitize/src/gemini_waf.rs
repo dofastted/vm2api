@@ -312,6 +312,8 @@ const fn default_true() -> bool {
 /// `draft.passthrough().extra_fields["gemini_inbound_policy"]`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GeminiWafConfig {
+    #[serde(default = "default_attached_system_tag")]
+    pub attached_system_tag: String,
     #[serde(default)]
     pub system_placement: SystemPlacementMode,
     #[serde(default)]
@@ -362,9 +364,14 @@ const fn default_min_data_url_bytes() -> usize {
     DEFAULT_TEXT_DATA_URL_MIN_BYTES
 }
 
+fn default_attached_system_tag() -> String {
+    "attached_system_prompt".to_owned()
+}
+
 impl Default for GeminiWafConfig {
     fn default() -> Self {
         Self {
+            attached_system_tag: default_attached_system_tag(),
             system_placement: SystemPlacementMode::UserAttachment,
             inbound_system_mode: InboundSystemMode::Default,
             preserve_thought_signatures: false,
@@ -408,6 +415,9 @@ impl GeminiWafConfig {
     /// Applies production `routing.json` (`compatibility.*`, `gemini.waf_sanitizer.*`,
     /// `gemini.acp_spec.*`) and flat per-request policy overrides onto `self`.
     pub fn apply_policy_object(&mut self, obj: &serde_json::Map<String, Value>) {
+        if let Some(tag) = obj.get("attached_system_tag").and_then(Value::as_str) {
+            self.attached_system_tag = tag.to_owned();
+        }
         // 1. Nested `compatibility` section (`routing.compatibility.*`)
         if let Some(compat) = obj.get("compatibility").and_then(Value::as_object) {
             self.apply_compatibility_fields(compat);
@@ -3161,11 +3171,11 @@ fn escape_inner_attached_system_tags(text: &str) -> Cow<'_, str> {
         .replace_all(text, "<${1}caller_attached_system_prompt${2}>")
 }
 
-fn wrap_attached_system_prompt_clean(cleaned_caller_system: &str) -> String {
-    let trimmed = cleaned_caller_system.trim();
-    let escaped = escape_inner_attached_system_tags(trimmed);
-    format!("<attached_system_prompt>\n{escaped}\n</attached_system_prompt>")
-}
+    fn wrap_attached_system_prompt_clean(cleaned_caller_system: &str, tag: &str) -> String {
+        let trimmed = cleaned_caller_system.trim();
+        let escaped = escape_inner_attached_system_tags(trimmed);
+        format!("<{}>\n{}\n</{}>", tag, escaped, tag)
+    }
 
 fn resolve_max_acp_prompt_text_bytes(draft: &AttemptDraft) -> usize {
     let extra = &draft.passthrough().extra_fields;
@@ -3274,7 +3284,7 @@ fn apply_step_b2_place(
     }
 
     let combined = caller_parts.join("\n\n");
-    let wrapped = wrap_attached_system_prompt_clean(&combined);
+    let wrapped = wrap_attached_system_prompt_clean(&combined, &cfg.attached_system_tag);
     if exceeds_turn1_attached_byte_budget(draft, &wrapped) {
         return;
     }

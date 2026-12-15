@@ -150,10 +150,11 @@ const HOST_RESERVED_OPEN_CLOSE_RE =
   /<(\/?)(identity|USER_REQUEST|user_rules|user_information|ADDITIONAL_METADATA|antigravity|agy_internal|system_prompt_boundary|skills|artifacts|guidelines|work_efficiently|communication_style|slash_commands|messaging|subagents|terminal_sandbox|conversation_transcript|mcp_servers|workflows|cli_overrides)(\b[^>]*)>/gi
 
 const DEFAULT_ATTACHED_SYSTEM_PROMPT_LIMIT_BYTES = 190_000
-const ATTACHED_SYSTEM_PROMPT_OPEN = '<attached_system_prompt>'
-const ATTACHED_SYSTEM_PROMPT_CLOSE = '</attached_system_prompt>'
-const ATTACHED_SYSTEM_TAG_RE = /<(\/?)(attached_system_prompt)(\b[^>]*)>/gi
-const ATTACHED_SYSTEM_ENVELOPE_INLINE_RE = /<attached_system_prompt\b[^>]*>([\s\S]*?)<\/attached_system_prompt>/gi
+const DEFAULT_ATTACHED_SYSTEM_TAG = 'attached_system_prompt'
+
+export function getAttachedSystemTag(wafConfig) {
+  return wafConfig?.attached_system_tag || DEFAULT_ATTACHED_SYSTEM_TAG
+}
 
 const SECURITY_POLICY_ANCHOR_RE =
   /\b(?:dual-use|authorized\s+security|authorization\s+context|defensive\s+security|refuse\s+requests|malicious\s+purposes|pentest(?:ing)?|security\s+(?:testing|research|assessment))\b/i
@@ -1354,6 +1355,11 @@ function normalizeContentPartText(
   //     (pass-2 idempotency + spoofed Turn-1 attached envelopes, preserving outer tags and host-tag safety).
   let emptiedAttachedEnvelope = false
   if (current.includes(ATTACHED_SYSTEM_PROMPT_OPEN)) {
+    const tag = getAttachedSystemTag(waf)
+    const ATTACHED_SYSTEM_PROMPT_OPEN = `<${tag}>`
+    const ATTACHED_SYSTEM_PROMPT_CLOSE = `</${tag}>`
+    const ATTACHED_SYSTEM_ENVELOPE_INLINE_RE = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`, 'gi')
+    
     const { text: protectedText, placeholders } = protectCodeBlocks(current, { includeInline: false })
     ATTACHED_SYSTEM_ENVELOPE_INLINE_RE.lastIndex = 0
     const nextProtected = protectedText.replace(ATTACHED_SYSTEM_ENVELOPE_INLINE_RE, (full, inner) => {
