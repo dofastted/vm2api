@@ -1,16 +1,27 @@
 import type { PoolStrategy } from '@/types/panel-routing'
 import type { OpenAIQuotaPolicy } from '@/types/panel-vm'
-import { Fingerprint, Layers, ShieldCheck, Waypoints } from 'lucide-react'
+import {
+  AlertTriangle,
+  Fingerprint,
+  Info,
+  Layers,
+  ShieldCheck,
+  Waypoints,
+} from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
 import { OpenaiQuotaSection } from './openai-quota-section'
 import {
+  BUILTIN_CODEX_CLIENT_VERSION,
   DEFAULT_CODEX_USER_AGENT as DEFAULT_USER_AGENT,
   codexCatalogVersionError,
+  inspectCodexUserAgent,
   normalizeOptionalPoolStrategy,
 } from './routing-draft'
 import { ChipGroup, PaneSection } from './scheduler-controls'
@@ -96,6 +107,7 @@ export function OpenaiPane({
     normalizeOptionalPoolStrategy(codexPool.strategy) ?? 'inherit'
   const responsesOn =
     asBlock(asBlock(codex.protocols)['openai.responses']).enabled !== false
+  const uaNotice = inspectCodexUserAgent(codex.user_agent)
 
   const update = (patch: Block) => onCodexChange({ ...codex, ...patch })
   const setOpenaiStrategy = (next: OpenaiStrategyChoice) => {
@@ -478,6 +490,70 @@ export function OpenaiPane({
                 })
               }}
             />
+            {uaNotice.kind !== 'auto' ? (
+              <Alert
+                role={uaNotice.kind === 'stale_override' ? 'alert' : 'status'}
+                className={
+                  uaNotice.kind === 'stale_override'
+                    ? 'border-amber-500/50 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                    : 'bg-muted/40'
+                }
+              >
+                {uaNotice.kind === 'stale_override' ? (
+                  <AlertTriangle className='size-4 text-amber-600 dark:text-amber-400' />
+                ) : (
+                  <Info className='size-4 text-muted-foreground' />
+                )}
+                <AlertTitle>
+                  {uaNotice.kind === 'stale_override'
+                    ? `检测到旧版本 User-Agent 手填覆盖（${uaNotice.version} < ${BUILTIN_CODEX_CLIENT_VERSION}）`
+                    : '已启用自定义 User-Agent 手填覆盖'}
+                </AlertTitle>
+                <AlertDescription
+                  className={cn(
+                    'space-y-2',
+                    uaNotice.kind === 'stale_override' &&
+                      'text-amber-900/90 dark:text-amber-200/90'
+                  )}
+                >
+                  <p>
+                    {uaNotice.kind === 'stale_override' ? (
+                      <>
+                        当前手填值解析版本为 <code>{uaNotice.version}</code>
+                        ，低于内置默认版本{' '}
+                        <code>{BUILTIN_CODEX_CLIENT_VERSION}</code>
+                        。该手填值会跨版本持久化并覆盖新默认值，可能导致{' '}
+                        <code>gpt-6.3-astra</code> 等新模型不可用或被上游拒绝。
+                      </>
+                    ) : uaNotice.version ? (
+                      <>
+                        当前手填值解析版本为 <code>{uaNotice.version}</code>
+                        （不低于当前内置默认版本{' '}
+                        <code>{BUILTIN_CODEX_CLIENT_VERSION}</code>
+                        ），但仍属于持久化手动覆盖，后续版本升级时不会自动跟随新默认值。
+                      </>
+                    ) : (
+                      <>
+                        当前已持久化手动 User-Agent
+                        覆盖，后续版本升级时不会自动跟随内置默认版本（当前内置{' '}
+                        <code>{BUILTIN_CODEX_CLIENT_VERSION}</code>）。
+                      </>
+                    )}
+                  </p>
+                  <div>
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='outline'
+                      disabled={saving}
+                      onClick={() => update({ user_agent: DEFAULT_USER_AGENT })}
+                    >
+                      恢复 {DEFAULT_USER_AGENT}
+                    </Button>
+                  </div>
+                </AlertDescription>
+              </Alert>
+            ) : null}
           </div>
         </div>
       </PaneSection>
