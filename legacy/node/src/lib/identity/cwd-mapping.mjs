@@ -42,6 +42,58 @@ const SYSTEM_LS_OWNERS = new Set([
 const USE_BLOCK_TYPES = new Set(['tool_use', 'server_tool_use', 'mcp_tool_use'])
 const LS_LONG_LINE_RE = /^([bcdlps-][rwxstST-]{9}[+@.]?\s+\d+\s+)(\S+)(\s+)(\S+)(\s+)/gm
 const MAX_SSE_HOLD_CHARS = 512
+const MAX_CALLER_CWD_BYTES = 512
+const INTERNAL_PROBE_CWD_MARKERS = Object.freeze([
+  'crag-selfprobe-',
+  'shm-w',
+  'shm-egress-',
+  'shm-sess-',
+  '/run/kin/work',
+  '.crag-sessions',
+  '/var/lib/kin-slot',
+])
+const CALLER_CWD_HTML_ENTITY_RE = /&(?:#[0-9]+|#x[0-9a-f]+|[a-z][a-z0-9]*);/i
+const CALLER_CWD_FORBIDDEN_CHAR_RE = /[<>\p{Cc}\p{Zl}\p{Zp}]/u
+const CALLER_CWD_TAG_RE = /<cwd>[ \t]*\r?\n?[ \t]*([^\r\n<]+?)[ \t]*\r?\n?[ \t]*<\/cwd>/gi
+const CALLER_CWD_PRIMARY_RE = /^[ \t]*(?:[-*][ \t]*)?Primary working directory:[ \t]*([^\r\n<]+)\r?$/gim
+const CALLER_CWD_CURRENT_RE = /^[ \t]*(?:[-*][ \t]*)?Current working directory:[ \t]*([^\r\n<]+)\r?$/gim
+const CALLER_CWD_WORKING_RE = /^[ \t]*(?:[-*][ \t]*)?Working directory:[ \t]*([^\r\n<]+)\r?$/gim
+
+function isInternalProbeOrSandboxCwd(normalized) {
+  const lowerFwd = normalized.replace(/\\/g, '/').toLowerCase()
+  return INTERNAL_PROBE_CWD_MARKERS.some((marker) => lowerFwd.includes(marker))
+}
+
+/**
+ * Single-source-of-truth caller working directory validator (1:1 parity with Rust
+ * `gateway_ir::validate_caller_cwd` and CRAG `validate_caller_cwd`).
+ */
+export function validateCallerCwd(raw) {
+  if (typeof raw !== 'string') return null
+  const cwd = raw.replace(/^ +| +$/g, '')
+  if (!cwd || !cwd.isWellFormed() || Buffer.byteLength(cwd) > MAX_CALLER_CWD_BYTES) return null
+  if (CALLER_CWD_FORBIDDEN_CHAR_RE.test(cwd) || CALLER_CWD_HTML_ENTITY_RE.test(cwd)) return null
+
+  let normalized = null
+  if (cwd.startsWith('/')) {
+    normalized = cwd.replace(/[/\\]+$/, '') || '/'
+  } else if (/^[a-z]:[\\/]/i.test(cwd)) {
+    const tail = cwd.slice(2)
+    if (/["|*?:]/.test(tail)) return null
+    const trimmedTail = tail.replace(/[/\\]+$/, '')
+    normalized = trimmedTail ? `${cwd.slice(0, 2)}${trimmedTail}` : `${cwd.slice(0, 2)}${cwd[2]}`
+  } else {
+    const unc = cwd.match(/^\\\\([^\\/]+)[\\/]([^\\/]+)/)
+    if (!unc || unc.slice(1).some((part) => ['', '.', '..'].includes(part.replace(/^ +| +$/g, '')))) {
+      return null
+    }
+    if (/["|*?:]/.test(cwd)) return null
+    normalized = cwd.replace(/[/\\]+$/, '')
+  }
+
+  if (!normalized || isInternalProbeOrSandboxCwd(normalized)) return null
+  return normalized
+}
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -148,20 +200,64 @@ function collectTextFromBody(body) {
   return chunks
 }
 
+function pushBlockTexts(content, out) {
+  if (typeof content === 'string') {
+    if (content) out.push(content)
+  } else if (Array.isArray(content)) {
+    for (const b of content) {
+      if (typeof b === 'string') {
+        if (b) out.push(b)
+      } else if (b && typeof b === 'object' && typeof b.text === 'string' && (!b.type || b.type === 'text')) {
+        if (b.text) out.push(b.text)
+      }
+    }
+  }
+}
+
+function collectCwdCandidateTexts(body) {
+  const texts = []
+  if (!body || typeof body !== 'object') return texts
+  pushBlockTexts(body.system, texts)
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      if (!msg || typeof msg !== 'object') continue
+      if (msg.role === 'system' || msg.role === 'developer') {
+        pushBlockTexts(msg.content, texts)
+      }
+    }
+    for (const msg of body.messages) {
+      if (!msg || typeof msg !== 'object') continue
+      if (msg.role === 'assistant') break
+      if (msg.role !== 'system' && msg.role !== 'developer') {
+        pushBlockTexts(msg.content, texts)
+      }
+    }
+  }
+  return texts
+}
+
+function extractCallerCwdFromTexts(texts) {
+  const patterns = [CALLER_CWD_TAG_RE, CALLER_CWD_PRIMARY_RE, CALLER_CWD_CURRENT_RE, CALLER_CWD_WORKING_RE]
+  for (const re of patterns) {
+    for (const text of texts) {
+      re.lastIndex = 0
+      let match = re.exec(text)
+      while (match !== null) {
+        const valid = validateCallerCwd(match[1])
+        if (valid) return valid
+        match = re.exec(text)
+      }
+    }
+  }
+  return null
+}
+
 function detectCallerFactsFromBody(body, explicitCallerCwd = '') {
-  let detectedCwd = trimTrailingSep(explicitCallerCwd)
+  const detectedCwd = detectCallerCwdFromBody(body, explicitCallerCwd) || ''
   let detectedHome = ''
 
   const texts = collectTextFromBody(body)
   for (const { text } of texts) {
-    if (!detectedCwd) {
-      const envCwd = text.match(/^\s*-\s*Primary working directory:\s*([^\r\n]+)$/m)
-      if (envCwd) detectedCwd = trimTrailingSep(envCwd[1])
-    }
-    if (!detectedCwd) {
-      const legacyCwd = text.match(/^\s*(?:-\s*)?Working directory:\s*([^\r\n<]+)$/m)
-      if (legacyCwd) detectedCwd = trimTrailingSep(legacyCwd[1])
-    }
     if (!detectedHome) {
       const memMatch = text.match(
         /((?:[A-Za-z]:[/\\]|\/)[^\r\n"'`<>]+?)[/\\]\.claude[/\\]projects[/\\][^/\\\r\n"'`<>]+[/\\]memory[/\\]?/,
@@ -197,7 +293,10 @@ function detectCallerFactsFromBody(body, explicitCallerCwd = '') {
 
 /** Extract caller working directory from an inbound body before system dedup strips `# Environment`. */
 export function detectCallerCwdFromBody(body, explicitCallerCwd = '') {
-  return detectCallerFactsFromBody(body, explicitCallerCwd).detectedCwd || null
+  if (typeof explicitCallerCwd === 'string' && explicitCallerCwd.trim()) {
+    return validateCallerCwd(explicitCallerCwd)
+  }
+  return extractCallerCwdFromTexts(collectCwdCandidateTexts(body))
 }
 
 function isProtectedSystemPath(candidatePath, callerCwdFwd) {

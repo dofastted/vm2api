@@ -65,6 +65,9 @@ export function resolveSlotMachineProfileForVm(
   { persistProjectRoot = null, workerStatus = null, capabilities = null, mutateVm = true } = {},
 ) {
   if (!vm || typeof vm !== 'object' || isCodexVm(vm)) return null
+  // 3-OS virtual machine profiles are deprecated on KVM slots: real KVM VMs always use
+  // their native guest identity and forward caller `pwd` verbatim without 3-OS rewriting.
+  if (!shouldEnable3OsMachineProfile(vm)) return null
   if (vm.machine_profile?.session_id_seed && vm.machine_profile?.tool_id_seed) {
     return vm.machine_profile
   }

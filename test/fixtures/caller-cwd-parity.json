@@ -1,0 +1,480 @@
+{
+  "version": 1,
+  "description": "Shared Rust + Node golden parity fixture for inbound caller_cwd extraction and validation",
+  "validate_cases": [
+    {
+      "name": "unix_basic",
+      "input": "/Users/alice/my-repo",
+      "expected": "/Users/alice/my-repo"
+    },
+    {
+      "name": "unix_trailing_slash_trimmed",
+      "input": "/home/bob/proj///",
+      "expected": "/home/bob/proj"
+    },
+    {
+      "name": "unix_root_preserved",
+      "input": "/",
+      "expected": "/"
+    },
+    {
+      "name": "unix_multiple_root_slashes_normalized",
+      "input": "///",
+      "expected": "/"
+    },
+    {
+      "name": "unix_trimmed_ascii_spaces",
+      "input": "   /Users/alice/my repo (v2)   ",
+      "expected": "/Users/alice/my repo (v2)"
+    },
+    {
+      "name": "windows_backslash_basic",
+      "input": "C:\\Users\\bob\\proj",
+      "expected": "C:\\Users\\bob\\proj"
+    },
+    {
+      "name": "windows_backslash_trailing_trimmed",
+      "input": "C:\\Users\\bob\\proj\\\\",
+      "expected": "C:\\Users\\bob\\proj"
+    },
+    {
+      "name": "windows_forward_slash_trailing_trimmed",
+      "input": "D:/work/app/",
+      "expected": "D:/work/app"
+    },
+    {
+      "name": "windows_drive_root_backslash_preserved",
+      "input": "C:\\",
+      "expected": "C:\\"
+    },
+    {
+      "name": "windows_drive_root_multiple_backslashes",
+      "input": "C:\\\\\\",
+      "expected": "C:\\"
+    },
+    {
+      "name": "windows_drive_root_forward_slash_preserved",
+      "input": "C:/",
+      "expected": "C:/"
+    },
+    {
+      "name": "windows_unc_basic",
+      "input": "\\\\fileserver\\team\\repo\\",
+      "expected": "\\\\fileserver\\team\\repo"
+    },
+    {
+      "name": "windows_unc_share_root",
+      "input": "\\\\fileserver\\share\\",
+      "expected": "\\\\fileserver\\share"
+    },
+    {
+      "name": "reject_empty",
+      "input": "",
+      "expected": null
+    },
+    {
+      "name": "reject_spaces_only",
+      "input": "    ",
+      "expected": null
+    },
+    {
+      "name": "reject_relative_path",
+      "input": "relative/path",
+      "expected": null
+    },
+    {
+      "name": "reject_dot_relative",
+      "input": "./project",
+      "expected": null
+    },
+    {
+      "name": "reject_tilde_relative",
+      "input": "~/project",
+      "expected": null
+    },
+    {
+      "name": "reject_over_512_bytes",
+      "input": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected": null
+    },
+    {
+      "name": "accept_exact_512_bytes",
+      "input": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "reject_control_newline",
+      "input": "/Users/alice/repo\n",
+      "expected": null
+    },
+    {
+      "name": "reject_control_tab",
+      "input": "/Users/alice/repo\t",
+      "expected": null
+    },
+    {
+      "name": "reject_control_nul",
+      "input": "/Users/alice/repo\u0000",
+      "expected": null
+    },
+    {
+      "name": "reject_unicode_line_separator",
+      "input": "/Users/alice/repo\u2028",
+      "expected": null
+    },
+    {
+      "name": "reject_unicode_paragraph_separator",
+      "input": "/Users/alice/repo\u2029",
+      "expected": null
+    },
+    {
+      "name": "reject_angle_open",
+      "input": "/Users/alice/<repo",
+      "expected": null
+    },
+    {
+      "name": "reject_angle_close",
+      "input": "/Users/alice/repo>",
+      "expected": null
+    },
+    {
+      "name": "reject_html_named_entity",
+      "input": "/Users/alice/&amp;repo",
+      "expected": null
+    },
+    {
+      "name": "reject_html_decimal_entity",
+      "input": "/Users/alice/&#60;repo",
+      "expected": null
+    },
+    {
+      "name": "reject_html_hex_entity",
+      "input": "/Users/alice/&#x3c;repo",
+      "expected": null
+    },
+    {
+      "name": "reject_windows_illegal_asterisk",
+      "input": "C:\\Users\\bob\\bad*dir",
+      "expected": null
+    },
+    {
+      "name": "reject_windows_illegal_question",
+      "input": "C:\\Users\\bob\\bad?dir",
+      "expected": null
+    },
+    {
+      "name": "reject_windows_illegal_pipe",
+      "input": "C:\\Users\\bob\\bad|dir",
+      "expected": null
+    },
+    {
+      "name": "reject_windows_illegal_quote",
+      "input": "C:\\Users\\bob\\bad\"dir",
+      "expected": null
+    },
+    {
+      "name": "reject_windows_illegal_colon_in_tail",
+      "input": "C:\\Users\\bob\\bad:dir",
+      "expected": null
+    },
+    {
+      "name": "reject_unc_dot_server",
+      "input": "\\\\.\\share\\dir",
+      "expected": null
+    },
+    {
+      "name": "reject_unc_dotdot_share",
+      "input": "\\\\server\\..\\dir",
+      "expected": null
+    },
+    {
+      "name": "reject_unc_missing_share",
+      "input": "\\\\server\\",
+      "expected": null
+    },
+    {
+      "name": "reject_internal_crag_selfprobe",
+      "input": "/tmp/crag-selfprobe-9f8e7d",
+      "expected": null
+    },
+    {
+      "name": "reject_internal_shm_w",
+      "input": "/var/lib/shm-w-1-abcdef12/work",
+      "expected": null
+    },
+    {
+      "name": "reject_internal_shm_egress",
+      "input": "/tmp/shm-egress-42/work",
+      "expected": null
+    },
+    {
+      "name": "reject_internal_shm_sess",
+      "input": "/tmp/shm-sess-abc/work",
+      "expected": null
+    },
+    {
+      "name": "reject_internal_run_kin_work",
+      "input": "/run/kin/work",
+      "expected": null
+    },
+    {
+      "name": "reject_internal_run_kin_work_subpath",
+      "input": "/run/kin/work/project",
+      "expected": null
+    },
+    {
+      "name": "reject_internal_crag_sessions",
+      "input": "/home/user/.crag-sessions/s1",
+      "expected": null
+    },
+    {
+      "name": "reject_internal_var_lib_kin_slot",
+      "input": "/var/lib/kin-slot/slot-1",
+      "expected": null
+    },
+    {
+      "name": "reject_internal_case_insensitive_windows_sep",
+      "input": "C:\\Run\\Kin\\Work\\proj",
+      "expected": null
+    }
+  ],
+  "extract_cases": [
+    {
+      "name": "system_cwd_tag_multiline",
+      "body": {
+        "system": [
+          { "type": "text", "text": "Rules\n<cwd>\n/Users/alice/tag-proj/\n</cwd>\nMore" }
+        ],
+        "messages": [
+          { "role": "user", "content": "hi" }
+        ]
+      },
+      "expected": "/Users/alice/tag-proj"
+    },
+    {
+      "name": "system_cwd_tag_inline",
+      "body": {
+        "system": "<cwd>/Users/alice/inline-proj</cwd>",
+        "messages": [
+          { "role": "user", "content": "hi" }
+        ]
+      },
+      "expected": "/Users/alice/inline-proj"
+    },
+    {
+      "name": "system_primary_working_directory_with_dash",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /Users/alice/cc-repo\n - Platform: darwin"
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "inspect" }
+        ]
+      },
+      "expected": "/Users/alice/cc-repo"
+    },
+    {
+      "name": "system_primary_working_directory_without_dash",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "# Environment\nPrimary working directory: /Users/alice/no-dash-repo\nPlatform: darwin"
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "inspect" }
+        ]
+      },
+      "expected": "/Users/alice/no-dash-repo"
+    },
+    {
+      "name": "system_primary_working_directory_star_and_case_insensitive",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "  * primary WORKING directory:   /home/dev/star-repo/  "
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "inspect" }
+        ]
+      },
+      "expected": "/home/dev/star-repo"
+    },
+    {
+      "name": "system_current_working_directory_variant",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "Environment info:\n- Current working directory: /Users/bob/current-proj\n"
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "inspect" }
+        ]
+      },
+      "expected": "/Users/bob/current-proj"
+    },
+    {
+      "name": "system_working_directory_crlf_windows",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "<env>\r\nWorking directory: C:\\Users\\bob\\win-app\\\r\nPlatform: win32\r\n</env>"
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "inspect" }
+        ]
+      },
+      "expected": "C:\\Users\\bob\\win-app"
+    },
+    {
+      "name": "messages_role_system_env_block",
+      "body": {
+        "messages": [
+          { "role": "user", "content": "hello" },
+          {
+            "role": "system",
+            "content": "# Environment\n - Primary working directory: /Users/carol/msg1-repo\n - Platform: darwin"
+          }
+        ]
+      },
+      "expected": "/Users/carol/msg1-repo"
+    },
+    {
+      "name": "messages_user_system_reminder_before_assistant",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<system-reminder>\n# Environment\n - Current working directory: /Users/dave/reminder-repo\n</system-reminder>"
+              },
+              { "type": "text", "text": "fix the bug" }
+            ]
+          },
+          { "role": "assistant", "content": "Sure." },
+          {
+            "role": "user",
+            "content": "Working directory: /Users/ignored/after-assistant"
+          }
+        ]
+      },
+      "expected": "/Users/dave/reminder-repo"
+    },
+    {
+      "name": "ignore_assistant_and_post_assistant_user_messages",
+      "body": {
+        "messages": [
+          { "role": "user", "content": "hello" },
+          {
+            "role": "assistant",
+            "content": "Primary working directory: /Users/ignored/assistant"
+          },
+          {
+            "role": "user",
+            "content": "Primary working directory: /Users/ignored/turn2-user"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "priority_cwd_tag_beats_primary_and_working",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "Working directory: /Users/alice/low\nPrimary working directory: /Users/alice/mid\n<cwd>\n/Users/alice/high\n</cwd>"
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "go" }
+        ]
+      },
+      "expected": "/Users/alice/high"
+    },
+    {
+      "name": "priority_primary_beats_current_and_working",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "Working directory: /Users/alice/working\nCurrent working directory: /Users/alice/current\nPrimary working directory: /Users/alice/primary"
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "go" }
+        ]
+      },
+      "expected": "/Users/alice/primary"
+    },
+    {
+      "name": "reject_internal_probe_path_in_env_block",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "# Environment\n - Primary working directory: /run/kin/work\n - Platform: linux"
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "go" }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "skip_invalid_probe_fallback_to_valid_working_dir",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "Primary working directory: /var/lib/shm-w-1-deadbeef/work\nWorking directory: /Users/alice/real-project"
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "go" }
+        ]
+      },
+      "expected": "/Users/alice/real-project"
+    },
+    {
+      "name": "no_cwd_anywhere_returns_null",
+      "body": {
+        "system": [
+          { "type": "text", "text": "You are a helpful coding assistant." }
+        ],
+        "messages": [
+          { "role": "user", "content": "What is 2 + 2?" }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "blank_primary_label_does_not_steal_next_line",
+      "body": {
+        "system": [
+          {
+            "type": "text",
+            "text": "Primary working directory:\n/Users/alice/next-line-not-cwd"
+          }
+        ],
+        "messages": [
+          { "role": "user", "content": "go" }
+        ]
+      },
+      "expected": null
+    }
+  ]
+}

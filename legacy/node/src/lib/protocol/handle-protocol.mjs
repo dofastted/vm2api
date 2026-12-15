@@ -4646,7 +4646,7 @@ export function createHandleProtocol(deps) {
                 ...(cacheControlRepaired ? { cache_control_repaired: true } : {}),
               }
               const cragSlotForward = strictPassthrough
-                ? { body: hopBody, slotRewrite: null, mappedCallerCwd: callerEnvironment?.cwd }
+                ? { body: hopBody, slotRewrite: null, mappedCallerCwd: callerEnvironment?.cwd || detectedInboundCwd }
                 : applySlotForwardPipeline(hopBody, {
                     profile: slotProfile,
                     callerCwd: detectedInboundCwd,

@@ -527,6 +527,16 @@ pub struct AttemptDraft {
     semantics_override: Option<ProtocolSemantics>,
     passthrough_override: Option<PlatformPassthrough>,
     pub preserve_thinking_signatures: bool,
+    /// Validated caller working directory detected from the inbound request BEFORE `# Environment`
+    /// or `system[]` is stripped by downstream builders.
+    pub detected_caller_cwd: Option<String>,
+    /// Final outbound `caller_cwd` to pass to CRAG (`Some(virtual_cwd)` when bidirectional path
+    /// virtualization rewrote a caller-supplied path, `Some(detected_caller_cwd)` when
+    /// virtualization is inactive, or `None` when the caller did not supply a valid `pwd`).
+    pub outbound_caller_cwd: Option<String>,
+    /// True once the sanitizer has resolved `detected_caller_cwd` / `outbound_caller_cwd` for
+    /// this attempt (distinguishing "resolved to None" from "sanitizer not yet run").
+    pub caller_cwd_resolved: bool,
     pub id_map: AttemptIdMap,
 }
 
@@ -544,6 +554,9 @@ impl AttemptDraft {
             semantics_override: None,
             passthrough_override: None,
             preserve_thinking_signatures: false,
+            detected_caller_cwd: None,
+            outbound_caller_cwd: None,
+            caller_cwd_resolved: false,
             id_map: AttemptIdMap::new(),
         }
     }

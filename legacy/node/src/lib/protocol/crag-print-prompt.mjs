@@ -14,6 +14,7 @@ import {
   normalizeSlotPersonaPreset,
 } from '../vm/slot-engine.mjs'
 import { CRS_OFFICIAL_CLI_SYSTEM, renderCragCustomSystemBlocks } from '../identity/crs-persona.mjs'
+import { validateCallerCwd } from '../identity/cwd-mapping.mjs'
 import { canonicalPersonaCompat, templatePresetFor } from '../identity/persona-template.mjs'
 import {
   CLI_IDENTITY,
@@ -199,18 +200,7 @@ function systemBlocks(system) {
   return typeof system === 'string' ? [system] : Array.isArray(system) ? system : []
 }
 
-export function validateCallerCwd(raw) {
-  if (typeof raw !== 'string') return null
-  const cwd = raw.replace(/^ +| +$/g, '')
-  if (!cwd.isWellFormed() || Buffer.byteLength(cwd) > 512) return null
-  if (/[<>\p{Cc}\p{Zl}\p{Zp}]/u.test(cwd) || /&(?:#[0-9]+|#x[0-9a-f]+|[a-z][a-z0-9]*);/i.test(cwd)) return null
-  if (cwd.startsWith('/')) return cwd
-  const drive = /^[a-z]:[\\/]/i.test(cwd)
-  const unc = cwd.match(/^\\\\([^\\/]+)[\\/]([^\\/]+)/)
-  if (!drive && (!unc || unc.slice(1).some((part) => ['', '.', '..'].includes(part.replace(/^ +| +$/g, '')))))
-    return null
-  return /["|?*:]/.test(drive ? cwd.slice(2) : cwd) ? null : cwd
-}
+export { validateCallerCwd }
 
 /** Separate the declaration before normalization can lift history into system. */
 export function callerCwdDeclaration(system) {

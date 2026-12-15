@@ -36,6 +36,7 @@ import {
   stripOfficialIdentityBlocks,
 } from './persona-template.mjs'
 import { validTimezone } from '../core/timezone.mjs'
+import { validateCallerCwd } from './cwd-mapping.mjs'
 
 export { CLI_IDENTITY, OFFICIAL_IDENTITY_SET, isOfficialIdentityText, stripOfficialIdentityBlocks }
 
@@ -431,6 +432,7 @@ export function sanitizePromptSpec(raw) {
   const envEnabled = rawEnv.enabled === true
   const envTimezone = envEnabled && rawEnv.timezone === true
   const envLocale = envEnabled && rawEnv.locale === true
+  const envCwd = envEnabled ? validateCallerCwd(rawEnv.cwd) : null
 
   const rawCaller = isPlainObject(raw.caller_system) ? raw.caller_system : {}
   const policyRaw = String(rawCaller.policy ?? 'preserve')
@@ -491,6 +493,7 @@ export function sanitizePromptSpec(raw) {
         model_extra: envEnabled && rawEnv.model_extra === true,
         timezone_value: envTimezone ? cleanShortString(rawEnv.timezone_value, 128) : null,
         locale_value: envLocale ? cleanShortString(rawEnv.locale_value, 64) : null,
+        ...(envCwd ? { cwd: envCwd } : {}),
       },
     },
     caller_system: {
