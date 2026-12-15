@@ -351,29 +351,33 @@ def test_pinned_agy_download_retries_transient_failure_with_same_url():
 
 def test_agy_only_cli_uses_requested_version_and_offline_archive():
     default_pin, _, _, _ = _agy_fixture("1.5.27")
-    pin, archive, _, patched = _agy_fixture("1.5.20")
-    with _using_pins(default_pin, pin), tempfile.TemporaryDirectory() as tmp:
-        dest = Path(tmp) / "agy"
-        local = Path(tmp) / "agy.tar.gz"
-        local.write_bytes(archive)
-        argv = [str(impl.__file__), "--agy-only", "--dest", str(dest), "--agy-version", "1.5.20", "--agy-archive", str(local)]
-        install = impl.install_pinned_agy
+    for requested in ("1.5.20", "1.5.31"):
+        pin, archive, _, patched = _agy_fixture(requested)
+        with _using_pins(default_pin, pin), tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "agy"
+            local = Path(tmp) / "agy.tar.gz"
+            local.write_bytes(archive)
+            argv = [
+                str(impl.__file__), "--agy-only", "--dest", str(dest),
+                "--agy-version", requested, "--agy-archive", str(local),
+            ]
+            install = impl.install_pinned_agy
 
-        def install_fixture(*args, **kwargs):
-            return install(*args, **kwargs, patch_agy=_patch_fixture)
+            def install_fixture(*args, **kwargs):
+                return install(*args, **kwargs, patch_agy=_patch_fixture)
 
-        with (
-            patch.object(sys, "argv", argv),
-            patch.object(impl, "install_pinned_agy", side_effect=install_fixture),
-            patch.object(impl, "build_opener", side_effect=AssertionError("offline install opened network")),
-        ):
-            old_umask = os.umask(0o077)
-            try:
-                assert impl.main() == 0
-            finally:
-                os.umask(old_umask)
-        assert dest.read_bytes() == patched
-        assert local.read_bytes() == archive
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(impl, "install_pinned_agy", side_effect=install_fixture),
+                patch.object(impl, "build_opener", side_effect=AssertionError("offline install opened network")),
+            ):
+                old_umask = os.umask(0o077)
+                try:
+                    assert impl.main() == 0
+                finally:
+                    os.umask(old_umask)
+            assert dest.read_bytes() == patched
+            assert local.read_bytes() == archive
 
 
 def test_agy_only_cli_choices_reject_unlisted_version_before_install():

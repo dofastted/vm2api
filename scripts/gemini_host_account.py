@@ -956,7 +956,7 @@ _BLOCKING_INELIGIBLE_REASONS = frozenset(
     {"VALIDATION_REQUIRED", "UNSUPPORTED_REGION", "UNSUPPORTED_CLIENT", "TOS_VIOLATION"}
 )
 _ONBOARD_BLOCKING_REASONS = frozenset(
-    {"VALIDATION_REQUIRED", "UNSUPPORTED_REGION"}
+    {"VALIDATION_REQUIRED", "UNSUPPORTED_REGION", "TOS_VIOLATION"}
 )
 _GOOGLE_VALIDATION_URL = re.compile(
     r"https://accounts\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,2000}\Z"
@@ -1932,7 +1932,8 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
             )
     onboard_project = None
     onboard_rate_limited = None
-    if assist_status == 200 and not imported:
+    onboard_auth_error = None
+    if assist_status == 200:
         onboard_tier = select_onboard_tier(assist_data)
         if onboard_tier:
             onboard_body = {"tierId": onboard_tier, "metadata": metadata["metadata"]}
@@ -1950,6 +1951,12 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
             )
             if onboard_status == 429:
                 onboard_rate_limited = (onboard_status, onboard_data)
+            elif onboard_status == 401 or (
+                imported
+                and onboard_status == 403
+                and not _is_proxy_edge_response(onboard_status, onboard_data)
+            ):
+                onboard_auth_error = (onboard_status, onboard_data)
             elif onboard_status == 200 and isinstance(onboard_data, dict):
                 response_obj = onboard_data.get("response")
                 if isinstance(response_obj, dict):
@@ -1967,11 +1974,32 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
                     assist_base + "loadCodeAssist",
                     code_assist_headers,
                     metadata,
+                    timeout=10,
                 )
                 if assist_status2 == 429:
                     onboard_rate_limited = (assist_status2, assist_data2)
+                elif assist_status2 == 401 or (
+                    imported
+                    and assist_status2 == 403
+                    and not _is_proxy_edge_response(assist_status2, assist_data2)
+                ):
+                    onboard_auth_error = (assist_status2, assist_data2)
                 elif assist_status2 == 200 and isinstance(assist_data2, dict):
                     assist_data = assist_data2
+    if onboard_auth_error is not None:
+        err_info = classify_http_error(onboard_auth_error[0], onboard_auth_error[1])
+        reauth_extra = {
+            key: err_info[key]
+            for key in ("eligibility", "upstream_reason", "validation_url", "appeal_url")
+            if err_info.get(key)
+        }
+        return checked(
+            "reauth_required",
+            error_code=err_info["error_code"],
+            error_message=err_info["error_message"],
+            http_status=err_info["http_status"],
+            **reauth_extra,
+        )
     project = (
         project_id_of(assist_data.get("cloudaicompanionProject"))
         or onboard_project
