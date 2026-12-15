@@ -147,6 +147,7 @@ pub struct UpstreamRefusalRememberInput<'a> {
     pub error_message: &'a str,
     pub stop_reason: Option<&'a str>,
     pub device_trusted: bool,
+    pub is_auto_mode_classifier: bool,
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
@@ -1051,6 +1052,9 @@ impl Vm2RiskEngine {
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
     ) -> Option<String> {
+        if input.is_auto_mode_classifier {
+            return None;
+        }
         let cfg = self.current_gate_config();
         let inbound_js = to_js(input.inbound_json);
         let headers_js = headers_map_to_js(input.headers, input.device_trusted);

@@ -104,14 +104,11 @@ fn parse_snapshot_ban_steps(settings: &BTreeMap<String, serde_json::Value>) -> O
         if mins > 525_600 {
             return None;
         }
-        if idx + 1 < arr.len() {
-            if mins == 0 {
+        if mins == 0 {
+            if idx + 1 < arr.len() {
                 return None;
             }
-            if idx > 0 && mins < out[idx - 1] {
-                return None;
-            }
-        } else if mins != 0 {
+        } else if idx > 0 && mins < out[idx - 1] {
             return None;
         }
         out.push(mins);

@@ -7718,6 +7718,10 @@ impl FailoverRunner {
             .config_snapshot()
             .get_pool(origin_pool_id.as_str())
             .map(|p| p.jev_profile);
+        let is_auto_mode_classifier = gateway_proto::inbound::is_verified_auto_mode_classifier(
+            &inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        );
         let pre_input = PreDispatchInput {
             request_id: ctx.request_id.clone(),
             protocol: CompactString::from(inbound_proto.as_str()),
@@ -7735,10 +7739,7 @@ impl FailoverRunner {
             headers: flat_hdrs,
             messages_tail_text: facts.tail_text_8kb.clone(),
             refusal_text: gateway_risk::refusal_user_text(&inbound_body_json),
-            is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
-                &inbound_body_json,
-                facts.client_origin.is_verified_official_cc(),
-            ),
+            is_auto_mode_classifier,
         };
         let zero_inject = routing_snap
             .raw
@@ -10328,6 +10329,7 @@ impl FailoverRunner {
                         && !canonical.retryable
                         && !skip_gap_refusal
                         && !skip_count_tokens_ban
+                        && !is_auto_mode_classifier
                     {
                         let risk_principal = RiskPrincipal::for_api_key(
                             &ctx.api_key,
@@ -10358,6 +10360,7 @@ impl FailoverRunner {
                                 Some(canonical.code.to_string()),
                                 err_text.clone(),
                                 None,
+                                is_auto_mode_classifier,
                                 deadline,
                                 inflight_token.clone(),
                             )
@@ -10369,6 +10372,9 @@ impl FailoverRunner {
                             None,
                         ) {
                             if verdict.is_policy_refusal && self.pre_dispatch().has_vm2_engine() {
+                                let allow_device_ban = verdict.reason
+                                    != "upstream:reasoning_extraction"
+                                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
                                 self.remember_vm2_upstream_refusal_bounded(
                                     inbound_body_json.clone(),
                                     flatten_headers_lowercase(&ctx.headers),
@@ -10377,7 +10383,8 @@ impl FailoverRunner {
                                     Some(canonical.code.to_string()),
                                     err_text.clone(),
                                     None,
-                                    ctx.api_key.trusts_inbound_device_id(),
+                                    ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
+                                    is_auto_mode_classifier,
                                     deadline,
                                     inflight_token.clone(),
                                 )
@@ -10796,7 +10803,9 @@ impl FailoverRunner {
                                         );
                                     }
                                 }
-                                if native.stop_reason == FlatStopReason::Refusal {
+                                if native.stop_reason == FlatStopReason::Refusal
+                                    && !is_auto_mode_classifier
+                                {
                                     let risk_principal = RiskPrincipal::for_api_key(
                                         &ctx.api_key,
                                         resolve_risk_session_id(
@@ -10815,7 +10824,7 @@ impl FailoverRunner {
                                         } else {
                                             "refusal"
                                         };
-                                    let _ = self
+                                    let recorded_ban = self
                                         .record_upstream_refusal_bounded(
                                             risk_principal,
                                             ctx.request_id.to_string(),
@@ -10823,11 +10832,17 @@ impl FailoverRunner {
                                             None,
                                             String::new(),
                                             Some(refusal_marker),
+                                            is_auto_mode_classifier,
                                             deadline,
                                             inflight_token.clone(),
                                         )
                                         .await;
                                     if self.pre_dispatch().has_vm2_engine() {
+                                        let allow_device_ban = refusal_marker
+                                            != "refusal:reasoning_extraction"
+                                            || recorded_ban
+                                                .as_ref()
+                                                .is_some_and(|b| b.scope == "device");
                                         self.remember_vm2_upstream_refusal_bounded(
                                             inbound_body_json.clone(),
                                             flatten_headers_lowercase(&ctx.headers),
@@ -10836,7 +10851,9 @@ impl FailoverRunner {
                                             None,
                                             String::new(),
                                             Some(refusal_marker),
-                                            ctx.api_key.trusts_inbound_device_id(),
+                                            ctx.api_key.trusts_inbound_device_id()
+                                                && allow_device_ban,
+                                            is_auto_mode_classifier,
                                             deadline,
                                             inflight_token.clone(),
                                         )
@@ -11131,7 +11148,9 @@ impl FailoverRunner {
                                 );
                             }
 
-                            if collected.stop_reason == FlatStopReason::Refusal {
+                            if collected.stop_reason == FlatStopReason::Refusal
+                                && !is_auto_mode_classifier
+                            {
                                 let risk_principal = RiskPrincipal::for_api_key(
                                     &ctx.api_key,
                                     resolve_risk_session_id(
@@ -11152,7 +11171,7 @@ impl FailoverRunner {
                                     } else {
                                         "refusal"
                                     };
-                                let _ = self
+                                let recorded_ban = self
                                     .record_upstream_refusal_bounded(
                                         risk_principal,
                                         ctx.request_id.to_string(),
@@ -11160,11 +11179,17 @@ impl FailoverRunner {
                                         None,
                                         String::new(),
                                         Some(refusal_marker),
+                                        is_auto_mode_classifier,
                                         deadline,
                                         inflight_token.clone(),
                                     )
                                     .await;
                                 if self.pre_dispatch().has_vm2_engine() {
+                                    let allow_device_ban = refusal_marker
+                                        != "refusal:reasoning_extraction"
+                                        || recorded_ban
+                                            .as_ref()
+                                            .is_some_and(|b| b.scope == "device");
                                     self.remember_vm2_upstream_refusal_bounded(
                                         inbound_body_json.clone(),
                                         flatten_headers_lowercase(&ctx.headers),
@@ -11173,7 +11198,8 @@ impl FailoverRunner {
                                         None,
                                         String::new(),
                                         Some(refusal_marker),
-                                        ctx.api_key.trusts_inbound_device_id(),
+                                        ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
+                                        is_auto_mode_classifier,
                                         deadline,
                                         inflight_token.clone(),
                                     )
@@ -12360,7 +12386,7 @@ impl FailoverRunner {
                                 apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
                             }
 
-                            if saw_refusal {
+                            if saw_refusal && !is_auto_mode_classifier {
                                 let refusal_marker = if raw_stop_details_category
                                     .as_deref()
                                     .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
@@ -12369,7 +12395,7 @@ impl FailoverRunner {
                                 } else {
                                     "refusal"
                                 };
-                                let _ = pre_dispatch
+                                let recorded_ban = pre_dispatch
                                     .record_upstream_400_refusal_or_session_ban(
                                         &risk_principal,
                                         ctx_clone.request_id.as_str(),
@@ -12378,8 +12404,15 @@ impl FailoverRunner {
                                         "",
                                         Some(refusal_marker),
                                     )
-                                    .await;
+                                    .await
+                                    .ok()
+                                    .flatten();
                                 if pre_dispatch.has_vm2_engine() {
+                                    let allow_device_ban = refusal_marker
+                                        != "refusal:reasoning_extraction"
+                                        || recorded_ban
+                                            .as_ref()
+                                            .is_some_and(|b| b.scope == "device");
                                     let refusal_body =
                                         serde_json::from_slice::<Value>(&ctx_clone.raw_body)
                                             .unwrap_or(Value::Null);
@@ -12397,7 +12430,9 @@ impl FailoverRunner {
                                                 stop_reason: Some(refusal_marker),
                                                 device_trusted: ctx_clone
                                                     .api_key
-                                                    .trusts_inbound_device_id(),
+                                                    .trusts_inbound_device_id()
+                                                    && allow_device_ban,
+                                                is_auto_mode_classifier,
                                             },
                                         )
                                         .await;
@@ -13307,7 +13342,7 @@ impl FailoverRunner {
                             }
                         }
 
-                        if saw_refusal {
+                        if saw_refusal && !is_auto_mode_classifier {
                             let refusal_marker = if decoder
                                 .stop_details_category()
                                 .as_deref()
@@ -13321,7 +13356,7 @@ impl FailoverRunner {
                             } else {
                                 "refusal"
                             };
-                            let _ = pre_dispatch
+                            let recorded_ban = pre_dispatch
                                 .record_upstream_400_refusal_or_session_ban(
                                     &risk_principal,
                                     ctx_clone.request_id.as_str(),
@@ -13330,8 +13365,13 @@ impl FailoverRunner {
                                     "",
                                     Some(refusal_marker),
                                 )
-                                .await;
+                                .await
+                                .ok()
+                                .flatten();
                             if pre_dispatch.has_vm2_engine() {
+                                let allow_device_ban = refusal_marker
+                                    != "refusal:reasoning_extraction"
+                                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
                                 let refusal_body =
                                     serde_json::from_slice::<Value>(&ctx_clone.raw_body)
                                         .unwrap_or(Value::Null);
@@ -13347,7 +13387,9 @@ impl FailoverRunner {
                                         stop_reason: Some(refusal_marker),
                                         device_trusted: ctx_clone
                                             .api_key
-                                            .trusts_inbound_device_id(),
+                                            .trusts_inbound_device_id()
+                                            && allow_device_ban,
+                                        is_auto_mode_classifier,
                                     })
                                     .await;
                             }
@@ -15072,9 +15114,13 @@ impl FailoverRunner {
         error_code: Option<String>,
         err_text: String,
         stop_reason: Option<&'static str>,
+        is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Option<gateway_store::BanRecord> {
+        if is_auto_mode_classifier {
+            return None;
+        }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let req_id_log = request_id.clone();
         let mut risk_task = tokio::spawn(async move {
@@ -15132,9 +15178,13 @@ impl FailoverRunner {
         error_message: String,
         stop_reason: Option<&'static str>,
         device_trusted: bool,
+        is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
+        if is_auto_mode_classifier {
+            return;
+        }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let mut task = tokio::spawn(async move {
             let _inflight = inflight_token;
@@ -15148,6 +15198,7 @@ impl FailoverRunner {
                     error_message: error_message.as_str(),
                     stop_reason,
                     device_trusted,
+                    is_auto_mode_classifier,
                 })
                 .await;
         });
