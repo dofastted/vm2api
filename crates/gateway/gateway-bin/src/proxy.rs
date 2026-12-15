@@ -732,6 +732,17 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         }
     }
 
+    // 5d2. OpenAI `POST /v1/audio/transcriptions` | `/audio/transcriptions` (Rust-only; Gemini
+    //      transcription through the unified dataplane, explicit 503 when it is unavailable).
+    if method == Method::POST
+        && crate::cp_routes::inference_extra::is_audio_transcriptions_path(&path)
+    {
+        return crate::cp_routes::inference_extra::handle_audio_transcriptions(
+            &state, req, inflight,
+        )
+        .await;
+    }
+
     // 5e. Wave 4.2 native Rust inference routes:
     //     - `POST /v1/completions` | `/completions` (OpenAI legacy text completions bridge)
     //     - `POST /v1/gemini/sessions/:sessionId` (Gemini sticky session turn)

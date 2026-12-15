@@ -301,6 +301,27 @@ Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要�
   仅 `/v1/responses` 的流式请求在尚未输出时，若 `400 gemini_invalid_request` 的 `details.reason = "prompt_part_too_long"` 且 `limit`、`actual` 均为安全整数、`actual > limit`，（本地预准入与 CRAGGemini 的 `prompt_part_too_long` 信封里的顶层 `limit` / `actual` 都映射成这组 `details`；缺少或非整数则保持原 HTTP 400）改以 HTTP 200 SSE 返回唯一的 `response.failed`（`response.error.code = "context_length_exceeded"`），供客户端压缩历史后重试；不返回 `response.completed` 或 `[DONE]`，仍记失败且不生成用量、不计费。
 - **会话与回包一致性**：无显式会话种子、无客户端工具且非状态化 `/v1/responses`（`store: false` 或非 Responses 协议）的单轮请求附带 `X-Craggemini-Session-Ephemeral: 1`，不污染常驻会话池；`/v1/responses` 携带 `previous_response_id` 且仅提交增量输入时，若映射缺失/过期或跨账号无完整历史，立即返回 `404 conversation_not_found`（`retryable: false`），不静默丢失前序上下文。直连透传与回退双路径统一强制 `stopSequences`、`maxOutputTokens`、`thinking.display = "omitted"`、`disableParallelTools` 与 `stream_options.include_usage` 口径，绝不向客户端暴露底层原生会话 ID。
 
+### Rust 网关：音视频多模态
+
+本节只描述 Rust 网关（`crates/gateway/`）。上文 Node 兼容入口的 `antigravity` 预准入仍拒绝音视频。
+
+- **入站识别**：
+  - OpenAI Chat：`input_audio`（别名 `audio`，裸 base64 或 `data:` URL）、`audio_url`、`video_url`。
+  - OpenAI Responses：官方 Codex 形态 `{"type":"input_audio","audio_url":"data:…"}` 与 `{"type":"input_audio","file_id":"…"}`，在 user 消息与 `function_call_output` 中均可用，并兼容 Chat 的 `input_audio{data,format}`；另有 `audio_url` / `video_url` / `input_video`。
+  - Chat `file` 与 Responses `input_file` 按声明的 MIME、再按文件名扩展名归为音频、视频或文档。
+  - Gemini：保留 Part 级 `videoMetadata`（`startOffset` / `endOffset` / `fps`，数字偏移写成 `"<n>s"`）与 `mediaResolution`，camelCase 与 snake_case 都接受。
+- **本地文件一律拒绝**：`file:`、绝对/相对路径（`/`、`./`、`../`、`~/`）、UNC（`\\`）、盘符路径（`C:\`、`C:/`）作为媒体引用时不读盘、不外发；`file_data` 只接受 base64 或 `data:` URL，其他 `scheme://` 拒绝。
+- **Codex 出站**：
+  - 音频 base64 发 `{"type":"input_audio","audio_url":"data:<mime>;base64,…"}`。MIME 归一为 `audio/wav`、`audio/mpeg`、`audio/mp4`、`audio/webm`、`audio/ogg` 五种；超过 50 MiB 或 base64 非法时，改发官方占位文本。
+  - 音频 `file_id` 发 `{"type":"input_audio","file_id":"…"}`。
+  - 工具结果中的音频留在 `function_call_output` 的输出数组里。
+  - 视频没有 `input_video`，按 `input_file` 发送。
+- **Gemini 出站**：
+  - 音视频 MIME 归一后发 `inlineData`（base64）或 `fileData`（远程 URI / `file_id`），并带上 `videoMetadata` / `mediaResolution`。
+  - CRAGGemini 通道不接受 `videoMetadata` / `mediaResolution` 与外链 `fileData`：这两个键不下发，远程引用改成一段文字标注 `[Attached <mime> by reference (not fetched by this channel): <url>]`，不静默丢弃。音视频 `inlineData` 原样下发，但当前 CRAGGemini 仅放行图片 `inlineData`，会返回 400。
+  - Google AI Plan 与 Gemini API Key 直连完整下发上述字段。
+- **视频首包超时**：CRAGGemini 请求含视频（消息或工具结果附件）时，首包超时按配置值 ×2 计算，上限与流空闲超时上限相同（1 小时）；不含视频时仍用原配置（默认 180s）。
+
 ### Google 思考签名
 
 「设置 → 思考签名 → 保留 Google 思考签名」和「系统提示词 → Google → 保留思考签名（thoughtSignature）」共用 `routing.compatibility.craggemini_preserve_thought_signatures`，默认关闭。Rust 网关的 Google 账号清洗链路在入站、切槽重试和切槽后续轮次使用同一策略：关闭时移除历史思考、文本和函数调用上的 Gemini 签名；开启时保留真实签名，不按槽位归属过滤。兼容 `thought_signature`，不生成占位签名，不改工具参数中的同名业务字段。

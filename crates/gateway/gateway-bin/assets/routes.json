@@ -160,6 +160,19 @@
    "owner_target": "rust"
   },
   {
+   "method": "POST",
+   "path": "/v1/audio/transcriptions",
+   "aliases": [
+    "/audio/transcriptions"
+   ],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/inference_extra.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
    "method": "GET",
    "path": "/v1/models",
    "aliases": [
