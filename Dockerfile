@@ -27,11 +27,12 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends musl-tools \
   && rm -rf /var/lib/apt/lists/* \
   && rustup target add --toolchain "${RUST_VERSION}" x86_64-unknown-linux-musl
-WORKDIR /src/scheduler
-COPY scheduler/ ./
-COPY config/claude-code-spec.json /src/config/claude-code-spec.json
-COPY migrations/ /src/migrations/
-COPY src/lib/admin/codex-kernel-updates.json /src/src/lib/admin/codex-kernel-updates.json
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
+COPY crates/ ./crates/
+COPY config/claude-code-spec.json ./config/claude-code-spec.json
+COPY migrations/ ./migrations/
+COPY src/lib/admin/codex-kernel-updates.json ./src/lib/admin/codex-kernel-updates.json
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \

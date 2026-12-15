@@ -13,9 +13,10 @@
  *      shared_runtime.
  *    - A file no rule resolves is a warning by default (in-flight PRs add files before they have an
  *      entry) and an error under `--strict`. Every other registry inconsistency is always an error.
- *    - Every Rust crate under scheduler/crates/ must appear in a surface or rust_infra_crates, and every
- *      crate a surface lists in rust_crates must exist there. Crates that are only planned go in
- *      rust_planned_crates, which must NOT exist yet (the registry never claims Rust code that is not there).
+ *    - Every Rust crate under crates/<domain>/<crate> (containing Cargo.toml) must appear in a surface
+ *      or rust_infra_crates with no duplicate crate names, and every crate a surface lists in rust_crates
+ *      must exist there. Crates that are only planned go in rust_planned_crates, which must NOT exist yet
+ *      (the registry never claims Rust code that is not there).
  *    - Every retained Go module (worker/, api-kernel/, redact/) must exist and not be in node_paths.
  *    - Every route group in contracts/routes.json, every table in contracts/data-ownership.json,
  *      and every feature dir in web/src/features/ must be accounted for.
@@ -55,6 +56,30 @@ function listDirs(dirPath) {
     .filter((d) => d.isDirectory())
     .map((d) => d.name)
     .sort()
+}
+
+function discoverRustCrates(root, errors) {
+  const cratesRoot = path.join(root, 'crates')
+  const crates = new Map()
+  if (!fs.existsSync(cratesRoot)) return crates
+  for (const domain of listDirs(cratesRoot)) {
+    const domainDir = path.join(cratesRoot, domain)
+    if (fs.existsSync(path.join(domainDir, 'Cargo.toml'))) {
+      errors.push(`Rust crate "crates/${domain}" must live under a domain directory crates/<domain>/<crate>`)
+      continue
+    }
+    for (const crateName of listDirs(domainDir)) {
+      const crateDir = path.join(domainDir, crateName)
+      if (!fs.existsSync(path.join(crateDir, 'Cargo.toml'))) continue
+      const rel = `crates/${domain}/${crateName}`
+      if (crates.has(crateName)) {
+        errors.push(`duplicate Rust crate "${crateName}" found at "${crates.get(crateName)}" and "${rel}"`)
+      } else {
+        crates.set(crateName, rel)
+      }
+    }
+  }
+  return crates
 }
 
 function walkFiles(root, relDir, skipFn = null) {
@@ -163,7 +188,7 @@ export function collectRegistryIssues(root = REPO_ROOT) {
   const actualGroups = new Set(routes.routes.map((r) => r.group))
   const actualTables = new Set(Object.keys(ownership.tables || {}))
   const actualWebFeatures = new Set(listDirs(path.join(root, 'web', 'src', 'features')))
-  const actualRustCrates = new Set(listDirs(path.join(root, 'scheduler', 'crates')))
+  const actualRustCrates = discoverRustCrates(root, errors)
 
   const registerRule = (rule, ownerLabel, requireExists = true) => {
     if (!rule || typeof rule !== 'string') {
@@ -210,13 +235,13 @@ export function collectRegistryIssues(root = REPO_ROOT) {
       declaredRustCrates.add(rc)
       if (!actualRustCrates.has(rc)) {
         errors.push(
-          `${surface.id}: rust crate "${rc}" does not exist under scheduler/crates (a crate that is only planned goes in rust_planned_crates)`,
+          `${surface.id}: rust crate "${rc}" does not exist under crates/ (a crate that is only planned goes in rust_planned_crates)`,
         )
       }
     }
     for (const pc of surface.rust_planned_crates || []) {
       if (actualRustCrates.has(pc)) {
-        errors.push(`${surface.id}: planned crate "${pc}" now exists under scheduler/crates; move it to rust_crates`)
+        errors.push(`${surface.id}: planned crate "${pc}" now exists under crates/; move it to rust_crates`)
       }
       if (plannedCrateOwner.has(pc)) {
         errors.push(`${surface.id}: planned crate "${pc}" is already planned by ${plannedCrateOwner.get(pc)}`)
@@ -242,7 +267,7 @@ export function collectRegistryIssues(root = REPO_ROOT) {
   for (const rc of shared.rust_infra_crates || []) {
     declaredRustCrates.add(rc)
     if (!actualRustCrates.has(rc)) {
-      errors.push(`shared_runtime.rust_infra_crates: crate "${rc}" does not exist under scheduler/crates`)
+      errors.push(`shared_runtime.rust_infra_crates: crate "${rc}" does not exist under crates/`)
     }
   }
 
@@ -262,9 +287,9 @@ export function collectRegistryIssues(root = REPO_ROOT) {
   }
 
   // 3. Rust crates completeness
-  for (const crate of [...actualRustCrates].sort()) {
+  for (const [crate, rel] of [...actualRustCrates.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (!declaredRustCrates.has(crate)) {
-      errors.push(`Rust crate "scheduler/crates/${crate}" is not assigned to any surface or rust_infra_crates`)
+      errors.push(`Rust crate "${rel}" is not assigned to any surface or rust_infra_crates`)
     }
   }
 
