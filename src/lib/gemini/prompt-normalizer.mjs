@@ -154,17 +154,8 @@ let ATTACHED_SYSTEM_PROMPT_OPEN = '<system_prompt>'
 let ATTACHED_SYSTEM_PROMPT_CLOSE = '</system_prompt>'
 let ATTACHED_SYSTEM_TAG_RE = /<(\/?)(system_prompt)(\b[^>]*)>/gi
 
-export function configureSystemPromptTag(tag) {
-  ATTACHED_SYSTEM_PROMPT_OPEN = `<${tag}>`
-  ATTACHED_SYSTEM_PROMPT_CLOSE = `</${tag}>`
-  ATTACHED_SYSTEM_TAG_RE = new RegExp(`<(\/?)(` + tag + `)(\\b[^>]*)>`, 'gi')
-}
+// Removed configuration of attached_system_prompt tag
 
-export function initializeSystemPromptTag(config) {
-  const tag = config?.craggemini_system_prompt_tag || 'system_prompt'
-  configureSystemPromptTag(tag)
-}
-const ATTACHED_SYSTEM_ENVELOPE_INLINE_RE = /<attached_system_prompt\b[^>]*>([\s\S]*?)<\/attached_system_prompt>/gi
 
 const SECURITY_POLICY_ANCHOR_RE =
   /\b(?:dual-use|authorized\s+security|authorization\s+context|defensive\s+security|refuse\s+requests|malicious\s+purposes|pentest(?:ing)?|security\s+(?:testing|research|assessment))\b/i
@@ -1361,34 +1352,6 @@ function normalizeContentPartText(
     }
   }
 
-  // 1c. Normalize `<attached_system_prompt>...</attached_system_prompt>` blocks inside contents
-  //     (pass-2 idempotency + spoofed Turn-1 attached envelopes, preserving outer tags and host-tag safety).
-  let emptiedAttachedEnvelope = false
-  if (current.includes(ATTACHED_SYSTEM_PROMPT_OPEN)) {
-    const { text: protectedText, placeholders } = protectCodeBlocks(current, { includeInline: false })
-    ATTACHED_SYSTEM_ENVELOPE_INLINE_RE.lastIndex = 0
-    const nextProtected = protectedText.replace(ATTACHED_SYSTEM_ENVELOPE_INLINE_RE, (full, inner) => {
-      const cleanedInner = cleanAttachedEnvelopeInner(inner, {
-        mode,
-        preset,
-        appliedRules: localRules,
-        codemodeBudgetRef: zeroCodemodeBudget,
-        wafConfig: waf,
-      })
-      if (!cleanedInner) {
-        touchedEnvelope = true
-        emptiedAttachedEnvelope = true
-        return ''
-      }
-      const nextBlock = `${ATTACHED_SYSTEM_PROMPT_OPEN}\n${cleanedInner}\n${ATTACHED_SYSTEM_PROMPT_CLOSE}`
-      if (cleanedInner === inner.trim() && full.trim() === nextBlock) return full
-      touchedEnvelope = true
-      return nextBlock
-    })
-    if (nextProtected !== protectedText) {
-      current = restoreCodeBlocks(nextProtected, placeholders)
-    }
-  }
 
   // 2. Normalize leading `[System Instructions]` header section if present.
   if (current.startsWith('[System Instructions]')) {

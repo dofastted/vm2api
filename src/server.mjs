@@ -1,4 +1,4 @@
-import { initializeSystemPromptTag } from './lib/gemini/prompt-normalizer.mjs'
+
 /**
  * vm2api — Node control plane.
  * Inference data plane: one long-lived Go slot worker per VM
@@ -315,8 +315,6 @@ const LIMITATIONS = {
 }
 
 const cfg = loadConfig()
-initializeSystemPromptTag(readRoutingConfigFile(cfg.paths.project)?.compatibility)
-
 if (!getPanelAdmin().password) {
   throw new Error('VM2API_ADMIN_PASSWORD must be set; insecure default panel credentials are disabled')
 }
