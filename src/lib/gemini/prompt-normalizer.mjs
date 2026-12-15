@@ -150,9 +150,9 @@ const HOST_RESERVED_OPEN_CLOSE_RE =
   /<(\/?)(identity|USER_REQUEST|user_rules|user_information|ADDITIONAL_METADATA|antigravity|agy_internal|system_prompt_boundary|skills|artifacts|guidelines|work_efficiently|communication_style|slash_commands|messaging|subagents|terminal_sandbox|conversation_transcript|mcp_servers|workflows|cli_overrides)(\b[^>]*)>/gi
 
 const DEFAULT_ATTACHED_SYSTEM_PROMPT_LIMIT_BYTES = 190_000
-const ATTACHED_SYSTEM_PROMPT_OPEN = '<attached_system_prompt>'
-const ATTACHED_SYSTEM_PROMPT_CLOSE = '</attached_system_prompt>'
-const ATTACHED_SYSTEM_TAG_RE = /<(\/?)(attached_system_prompt)(\b[^>]*)>/gi
+const ATTACHED_SYSTEM_PROMPT_OPEN = '<system_prompt>'
+const ATTACHED_SYSTEM_PROMPT_CLOSE = '</system_prompt>'
+const ATTACHED_SYSTEM_TAG_RE = /<(\/?)(system_prompt)(\b[^>]*)>/gi
 const ATTACHED_SYSTEM_ENVELOPE_INLINE_RE = /<attached_system_prompt\b[^>]*>([\s\S]*?)<\/attached_system_prompt>/gi
 
 const SECURITY_POLICY_ANCHOR_RE =
