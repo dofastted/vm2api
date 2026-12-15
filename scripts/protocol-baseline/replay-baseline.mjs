@@ -20,10 +20,13 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 
-import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
-import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
-import { createGeminiCollector, createGeminiRestoreTransform } from '../../src/lib/protocol/gemini-convert.mjs'
-import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { createGeminiPublicHandler } from '../../legacy/node/src/lib/gemini/routes.mjs'
+import { ApiScheduler } from '../../legacy/node/src/lib/pool/api-scheduler.mjs'
+import {
+  createGeminiCollector,
+  createGeminiRestoreTransform,
+} from '../../legacy/node/src/lib/protocol/gemini-convert.mjs'
+import { createHandleProtocol } from '../../legacy/node/src/lib/protocol/handle-protocol.mjs'
 import { activateFixture, seedEncryptedPackage } from '../../test/fixtures/crag-license.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))

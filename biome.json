@@ -7,7 +7,9 @@
   },
   "files": {
     "includes": [
-      "src/**",
+      "legacy/node/src/**",
+      "legacy/node/test/**",
+      "legacy/scripts/**/*.mjs",
       "test/**",
       "scripts/**/*.mjs",
       "package.json",

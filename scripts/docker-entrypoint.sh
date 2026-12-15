@@ -194,7 +194,7 @@ sync_shared() {
   fi
   # Bind-mounted share starts empty on first boot, and upgrades may ship a newer
   # signed CRAG + native Claude Code package for the same issuer.
-  SEED_CRAG_OUT="$(node /opt/vm2api/scripts/seed-crag.mjs "$ROOT" /opt/vm2api/image-crag)"
+  SEED_CRAG_OUT="$(node /opt/vm2api/legacy/scripts/seed-crag.mjs "$ROOT" /opt/vm2api/image-crag)"
   printf '%s\n' "$SEED_CRAG_OUT"
   case "$SEED_CRAG_OUT" in
     *'"changed":true'*|*'"seeded":true'*|*'"upgraded":true'*|*'"store_changed":true'*)
@@ -397,4 +397,4 @@ fi
 # KIN_SCHEDULER_TOPOLOGY_OWNER=rust must not make Node back off.
 unset KIN_SCHEDULER_TOPOLOGY_OWNER
 echo "vm2api: legacy pure-Node control plane (KIN_LEGACY_NODE=1 or KIN_GATEWAY_ENABLED=0)." >&2
-exec node src/server.mjs
+exec node legacy/node/src/server.mjs

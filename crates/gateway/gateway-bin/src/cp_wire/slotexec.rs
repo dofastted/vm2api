@@ -177,7 +177,15 @@ pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFac
         // SAFETY: getuid / getgid have no preconditions.
         running_as_root: unsafe { libc::getuid() } == 0,
         gid: unsafe { libc::getgid() },
-        seccomp_dir: format!("{root}/src/lib/vm"),
+        seccomp_dir: {
+            let primary = project_root.join("legacy/node/src/lib/vm");
+            let fallback = project_root.join("src/lib/vm");
+            if primary.exists() || !fallback.exists() {
+                primary.to_string_lossy().into_owned()
+            } else {
+                fallback.to_string_lossy().into_owned()
+            }
+        },
         linux: cfg!(target_os = "linux"),
         apparmor_enabled: read(concat!("/sys/module", "/apparmor/parameters/enabled")).trim()
             == "Y",

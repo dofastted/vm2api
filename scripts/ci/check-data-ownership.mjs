@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const SIDES = {
-  node: { dir: 'src', ext: '.mjs' },
+  node: { dir: 'legacy/node/src', ext: '.mjs' },
   rust: { dir: 'crates', ext: '.rs' },
 }
 const WRITE_PATTERNS = [

@@ -20,16 +20,16 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { normalizeGeminiOutboundPrompt } from '../src/lib/gemini/prompt-normalizer.mjs'
-import { createGeminiPublicHandler } from '../src/lib/gemini/routes.mjs'
-import { createGeminiScheduler } from '../src/lib/gemini/scheduler.mjs'
-import { createMockSchedulerRuntime } from '../test/helpers/mock-scheduler-runtime.mjs'
+import { normalizeGeminiOutboundPrompt } from '../legacy/node/src/lib/gemini/prompt-normalizer.mjs'
+import { createGeminiPublicHandler } from '../legacy/node/src/lib/gemini/routes.mjs'
+import { createGeminiScheduler } from '../legacy/node/src/lib/gemini/scheduler.mjs'
+import { createMockSchedulerRuntime } from '../legacy/node/test/helpers/mock-scheduler-runtime.mjs'
 import {
   NATIVE_TUI_CAPABILITIES,
   SKIP_THOUGHT_SIGNATURE,
   buildGeminiRequest,
   parseInboundToGemini,
-} from '../src/lib/protocol/gemini-convert.mjs'
+} from '../legacy/node/src/lib/protocol/gemini-convert.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
