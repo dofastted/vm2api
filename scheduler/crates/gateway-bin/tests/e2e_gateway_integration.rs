@@ -4294,6 +4294,8 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        // The test hand-feeds the topology via `engine.bootstrap` below (legacy Node owner path).
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;

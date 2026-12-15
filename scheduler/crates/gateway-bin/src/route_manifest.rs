@@ -266,7 +266,9 @@ impl RouteManifest {
     }
 }
 
-/// Who answers each group. Defaults to `node` everywhere: nothing changes unless an operator asks.
+/// Who answers each group. `Default` (no environment) is `node` everywhere; [`Self::from_vars`]
+/// applies the process defaults, where the inference group is `rust` because the Rust dataplane
+/// owns every platform unless `KIN_RUST_DATAPLANE_MODE` / `KIN_RUST_DATAPLANE_PLATFORMS` narrow it.
 #[derive(Debug, Clone, Default)]
 pub struct OwnerConfig {
     control_plane: Option<Owner>,
@@ -276,13 +278,18 @@ pub struct OwnerConfig {
 
 impl OwnerConfig {
     /// `vars` is the process environment (or a test double): `KIN_CONTROL_PLANE`,
-    /// `KIN_RUST_DATAPLANE_MODE`, and `KIN_ROUTE_OWNER_<GROUP>` are read.
+    /// `KIN_RUST_DATAPLANE_MODE`, `KIN_RUST_DATAPLANE_PLATFORMS` and `KIN_ROUTE_OWNER_<GROUP>` are
+    /// read. The dataplane pair is resolved exactly like `GatewayConfig::from_env`
+    /// ([`crate::config::resolve_dataplane`]), so the inference owner always matches the platforms
+    /// the gateway actually serves.
     pub fn from_vars<I: IntoIterator<Item = (String, String)>>(
         manifest: &RouteManifest,
         vars: I,
     ) -> Result<Self, String> {
         let known = manifest.groups();
         let mut cfg = Self::default();
+        let mut dataplane_mode: Option<String> = None;
+        let mut dataplane_platforms: Option<String> = None;
         for (key, value) in vars {
             if key == "KIN_CONTROL_PLANE" {
                 if value.trim().is_empty() {
@@ -292,7 +299,9 @@ impl OwnerConfig {
                     format!("KIN_CONTROL_PLANE must be `rust` or `node`, got `{value}`")
                 })?);
             } else if key == "KIN_RUST_DATAPLANE_MODE" {
-                cfg.dataplane_all = value.trim().eq_ignore_ascii_case("all");
+                dataplane_mode = Some(value);
+            } else if key == "KIN_RUST_DATAPLANE_PLATFORMS" {
+                dataplane_platforms = Some(value);
             } else if let Some(suffix) = key.strip_prefix("KIN_ROUTE_OWNER_") {
                 if value.trim().is_empty() {
                     continue;
@@ -309,6 +318,11 @@ impl OwnerConfig {
                 cfg.groups.insert(group, owner);
             }
         }
+        let (_, platforms) = crate::config::resolve_dataplane(
+            dataplane_mode.as_deref(),
+            dataplane_platforms.as_deref(),
+        );
+        cfg.dataplane_all = platforms.all_enabled();
         Ok(cfg)
     }
 
@@ -331,7 +345,8 @@ impl OwnerConfig {
             .filter(|_| CONTROL_PLANE_GROUPS.contains(&group))
     }
 
-    /// Effective owner: an explicit request, otherwise `node` (today's behaviour).
+    /// Effective owner: an explicit request (including the default all-platform dataplane for
+    /// `inference`), otherwise `node`.
     pub fn owner_of(&self, group: &str) -> Owner {
         self.requested(group).unwrap_or(Owner::Node)
     }
@@ -420,7 +435,7 @@ impl RouteOwnership {
 
     /// True when at least one control-plane group has been explicitly assigned to `rust`
     /// (`KIN_CONTROL_PLANE=rust` or `KIN_ROUTE_OWNER_<GROUP>=rust`). Always `false` in default
-    /// mode so existing deployments and `cli-replay` run with zero control-plane overhead.
+    /// mode: the control plane stays on the hosted Node child unless an operator opts in.
     pub fn any_control_plane_rust(&self) -> bool {
         CONTROL_PLANE_GROUPS
             .iter()
@@ -707,17 +722,22 @@ mod tests {
     fn owners_default_to_node_and_env_overrides_apply_by_group() {
         let m = RouteManifest::embedded();
         let none = OwnerConfig::from_vars(&m, vars(&[("HOME", "/x")])).unwrap();
-        assert!(m.groups().iter().all(|g| none.owner_of(g) == Owner::Node));
+        assert!(m.groups().iter().all(|g| none.owner_of(g)
+            == if *g == "inference" {
+                Owner::Rust
+            } else {
+                Owner::Node
+            }));
 
         let cp = OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", "rust")])).unwrap();
         assert_eq!(cp.owner_of("panel"), Owner::Rust);
         assert_eq!(cp.owner_of("vm_cluster"), Owner::Rust);
         assert_eq!(
             cp.owner_of("inference"),
-            Owner::Node,
-            "control plane does not own the dataplane"
+            Owner::Rust,
+            "the default all-platform dataplane owns inference"
         );
-        assert_eq!(cp.owner_of("other"), Owner::Node);
+        assert_eq!(cp.owner_of("other"), Owner::Rust);
 
         let mixed = OwnerConfig::from_vars(
             &m,
@@ -789,8 +809,8 @@ mod tests {
         let m = manifest(&rows);
         let rust_panel =
             OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_PANEL", "rust")])).unwrap();
-        // inference is still node-owned and only gated: Node is still needed for it.
-        assert!(RouteOwnership::new(manifest(&rows), rust_panel).needs_node());
+        // inference defaults to rust (all dataplane platforms): Node is no longer needed for it.
+        assert!(!RouteOwnership::new(manifest(&rows), rust_panel).needs_node());
         let all_rust = OwnerConfig::from_vars(
             &m,
             vars(&[
