@@ -834,7 +834,10 @@ describe('near-gate and seats-full are not restrictions', () => {
       seats_used: 4,
       seats_max: 4,
     })
-    expect(poolStatus(full)).toMatchObject({ key: 'seats', text: '会话占位已满' })
+    expect(poolStatus(full)).toMatchObject({
+      key: 'seats',
+      text: '会话占位已满',
+    })
     expect(fleetGroup(full)).toBe('available')
     expect(isRestrictedSchedule(full)).toBe(true)
     expect(poolStatus({ ...full, seats_used: 3 }).key).toBe('pool')
@@ -852,10 +855,13 @@ describe('near-gate and seats-full are not restrictions', () => {
 })
 
 describe('GPT plan label follows OpenAI plan_type', () => {
-  it('maps plan_type like codex-proxy-rs', () => {
+  it('distinguishes individual Pro tiers without relabeling business seats', () => {
     expect(openaiPlanLabel('team')).toBe('Business')
     expect(openaiPlanLabel('plus')).toBe('Plus')
-    expect(openaiPlanLabel('prolite')).toBe('Pro')
+    expect(openaiPlanLabel('prolite')).toBe('Pro 100')
+    expect(openaiPlanLabel(' Pro ')).toBe('Pro 200')
+    expect(openaiPlanLabel('promax')).toBe('Pro 500')
+    expect(openaiPlanLabel('self_serve_business_prolite')).toBe('Business')
     expect(openaiPlanLabel(null)).toBe('GPT')
     expect(openaiPlanLabel('future_plan')).toBe('future_plan')
   })
@@ -865,11 +871,12 @@ describe('GPT plan label follows OpenAI plan_type', () => {
         platform: 'openai',
         family: 'codex',
         codex_kernel: true,
-        plan_type: 'team',
+        plan_type: 'prolite',
+        chatgpt_plan_type: 'pro',
       })
     )
     expect(tone.key).toBe('codex')
-    expect(tone.label).toBe('Business')
+    expect(tone.label).toBe('Pro 100')
   })
 })
 
