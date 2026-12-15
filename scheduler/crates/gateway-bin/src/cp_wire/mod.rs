@@ -1,6 +1,8 @@
 //! Control-plane process wiring ported from vm2d `wire/*` onto the shared gateway runtime.
 //!
 //! - [`boot`]: local slot container boot and reload orchestration (`startVmRuntimeAdmitted`).
+//! - [`catalog`]: PG-backed `PolicySettings`, `PanelModelCatalog` (Claude/Gemini/OpenAI), and live
+//!   `GatewayCatalogSyncs` (`/model-policy/sync-worker`, `/model-policy/sync-gemini`).
 //! - [`console`]: panel WebSocket console backends (slot shell, remote desktop, cluster node shell,
 //!   BOOT-T1b `import_oauth`, and `/internal/v1/credentials/sync`).
 //! - [`diagnose`]: read-only `GET /api/panel/vms/:id/diagnose` checks.
@@ -12,17 +14,32 @@
 //! - [`live_cred_cache`]: per-slot live credential single-flight cache.
 //! - [`notify`]: the `NotifyBackend` (all five channels), the notify monitor ports and its
 //!   `notify-monitor` leader job.
+//! - [`p10live`]: P10 live quota/scheduler/seat (Claude + Codex)/pool/dashboard/probe/oauth ports.
+//! - [`p6`]: `HostPatchRuntime` (with `resolve_model` & `sync_auth_scheme`), cluster migrations,
+//!   and `FullReload` backup restore hook.
+//! - [`p6r`]: `P6Runtime` (`sched`/`fleet`/`ops`/`create`/`cred`), self-contained
+//!   `AccountQuotaBook`, `SlotOwnership`, and PR #4294 Codex OAuth delegation.
+//! - [`panel`]: full `PanelStateBuilder` assembly preserving outer `cp_routes/*` overrides.
+//! - [`panel_facts`]: live node penalties, kernel faults, `EngineSchedulerControl` (real key auth
+//!   & key-pool access), and scheduler event forwarder.
+//! - [`panelwb`]: `PanelPrices` + `GatewayPriceEngine`, `OutboundProfile`, `EvidenceStore`,
+//!   `ScopeSlots`, `PersonaPreviewVars`, lifecycle helpers, and boot hydration.
+//! - [`pool_source`]: `/api/panel/pool/stream` SSE seat source (`ProcessPoolSeats` + `OwnedSlots`).
 //! - [`refresh_record`]: whole-record OAuth refresh patching, pool IPv6 flag, dead-slot reap
 //!   config, and `oauth_slot_ref` / `refresh_slot_ref_with`.
+//! - [`release`]: `GitHubReleaseSource` (5-min TTL cache + deferred host upgrade) and
+//!   `GatewayCacheMetricsProvider` (dual-Redis L2 metrics for `dbmetrics`).
 //! - [`slotexec`]: `EngineSlotRuntime` (`SlotRuntime`), `RecordsDesktop`, and slot drain / health
 //!   reset helpers.
 //! - [`slots`]: `SlotPlane` (VmStore, SlotTrash, PgVmMirror, ProxyService, ProxyExit, TrackerSink,
 //!   HoldsWatchdog, ClusterManager, ClusterFacts, LocalEgressSync, SlotLifecycle).
 //! - [`smtp`]: notify.mjs `sendEmailNotify`.
-//! - [`telemetry`]: `WorkerHealthCache`, `PoolHealth`, and `LiveSources` for the 238 node gate.
 //! - [`telegram`]: telegram-client.mjs `sendTelegramMessage`.
+//! - [`telemetry`]: `WorkerHealthCache`, `PoolHealth`, and `LiveSources` for the 238 node gate.
+//! - [`usage`]: OAUTH2 official usage probe, monitor, and reset-credit query/redeem ports.
 
 pub mod boot;
+pub mod catalog;
 pub mod console;
 pub mod diagnose;
 pub mod egress;
@@ -30,9 +47,18 @@ pub mod host;
 pub mod inference;
 pub mod live_cred_cache;
 pub mod notify;
+pub mod p10live;
+pub mod p6;
+pub mod p6r;
+pub mod panel;
+pub mod panel_facts;
+pub mod panelwb;
+pub mod pool_source;
 pub mod refresh_record;
+pub mod release;
 pub mod slotexec;
 pub mod slots;
 pub mod smtp;
 pub mod telegram;
 pub mod telemetry;
+pub mod usage;

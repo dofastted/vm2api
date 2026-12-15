@@ -8,16 +8,25 @@
 
 use crate::handlers::RequestMeta;
 use crate::response::json;
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::response::Response;
 use futures_util::future::BoxFuture;
 use http::{HeaderValue, StatusCode, header};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use vm2_store::jscompat_local::number_to_string;
+
+/// Optional external cache metrics provider (e.g. `gateway-store`'s live L1 + dual-Redis L2 cache)
+/// injected by the host runtime so `GET /api/panel/database/metrics` reports real Redis L2 state
+/// (`mode`, `l2_redis`, optional `l2_redis_state`, `dual_redis`, and ping latency).
+#[async_trait]
+pub trait CacheMetricsProvider: Send + Sync {
+    async fn metrics(&self, panel_metrics: &Value) -> Value;
+}
 
 /// `stableStringify(value)` (cache-client.mjs:44).
 pub fn stable_stringify(v: &Value) -> String {
@@ -140,6 +149,7 @@ pub struct PanelCache {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     max_entries: usize,
+    metrics_provider: RwLock<Option<Arc<dyn CacheMetricsProvider>>>,
 }
 
 impl PanelCache {
@@ -150,6 +160,23 @@ impl PanelCache {
             locks: Mutex::new(HashMap::new()),
             clock,
             max_entries: 2048,
+            metrics_provider: RwLock::new(None),
+        }
+    }
+
+    /// Attach a live external cache metrics provider (e.g. `gateway-store` L1 + dual-Redis L2).
+    pub fn set_metrics_provider(&self, provider: Arc<dyn CacheMetricsProvider>) {
+        *self.metrics_provider.write() = Some(provider);
+    }
+
+    /// Live cache metrics snapshot: merges the injected external [`CacheMetricsProvider`] when
+    /// attached, otherwise falls back to the in-process SWR L1 snapshot.
+    pub async fn metrics_async(&self) -> Value {
+        let base = self.metrics();
+        let provider = self.metrics_provider.read().clone();
+        match provider {
+            Some(p) => p.metrics(&base).await,
+            None => base,
         }
     }
 

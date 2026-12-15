@@ -178,6 +178,7 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
         .as_f64()
         .map(|b| number_value((b / 8192.0).ceil()))
         .unwrap_or(Value::Null);
+    let cache_metrics = d.cache.metrics_async().await;
     let mut out = json!({
         "sampled_at": iso_from_ms(d.store.now_ms()),
         "database": {
@@ -213,7 +214,7 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
             "pg_pool": { "async": pool_stats(d, PoolRole::Heavy), "sync": pool_stats(d, PoolRole::Hot) },
         },
         "usage_cache": d.usage_cache_stats.read().as_ref().map(|f| f()).unwrap_or(Value::Null),
-        "cache": d.cache.metrics(),
+        "cache": cache_metrics,
     });
     if let Some(bundle) = d.codex_metrics.read().as_ref().map(|f| f()) {
         if let (Some(dst), Some(src)) = (out.as_object_mut(), bundle.as_object()) {

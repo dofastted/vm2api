@@ -6,7 +6,8 @@
 
 use crate::js;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+pub use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{Signature, Verifier};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -1073,6 +1074,14 @@ pub fn ed25519_from_pem(pem: &str) -> Option<VerifyingKey> {
 /// `sha256(raw public key)` = issuer id.
 pub fn public_key_id(key: &VerifyingKey) -> String {
     sha_hex(key.as_bytes())
+}
+
+/// Verify an Ed25519 signature over `msg` using `key`.
+pub fn verify_ed25519(key: &VerifyingKey, msg: &[u8], sig: &[u8]) -> bool {
+    let Ok(signature) = ed25519_dalek::Signature::from_slice(sig) else {
+        return false;
+    };
+    key.verify_strict(msg, &signature).is_ok()
 }
 
 /// The X25519 public key of a private scalar (device keypair consistency check).
