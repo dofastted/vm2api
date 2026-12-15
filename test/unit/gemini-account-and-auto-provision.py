@@ -2707,6 +2707,267 @@ def test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync():
                 assert session_tok.read_bytes() == acc_synced["bytes"]
 
 
+def test_imported_oauth_onboard_user_and_guards():
+    # 1. imported=True un-onboarded account triggers onboardUser + re-checks loadCodeAssist
+    calls = []
+    load_count = 0
+
+    def fake_imported_onboard_ok(proxy_url, url, header=None, body=None, *, timeout=10):
+        nonlocal load_count
+        calls.append((url, body, timeout))
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "imported-new@example.test"}
+        if url.endswith("loadCodeAssist"):
+            load_count += 1
+            if load_count == 1:
+                return 200, {
+                    "allowedTiers": [
+                        {"id": "free-tier", "name": "Google AI Standard", "isDefault": True}
+                    ]
+                }
+            assert timeout == 10
+            return 200, {
+                "cloudaicompanionProject": "proj-imported-onboarded",
+                "currentTier": {"id": "free-tier", "name": "Google AI Standard"},
+                "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+            }
+        if url.endswith("onboardUser"):
+            assert timeout == 10
+            assert body["tierId"] == "free-tier"
+            assert body["metadata"]["ideType"] == "ANTIGRAVITY"
+            return 200, {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-imported-onboarded"}}}
+        if url.endswith("fetchAvailableModels"):
+            assert body == {"project": "proj-imported-onboarded"}
+            return 200, {"models": {"gemini-3-pro": {"modelProvider": "MODEL_PROVIDER_GOOGLE"}}}
+        if url.endswith("retrieveUserQuotaSummary"):
+            assert body == {"project": "proj-imported-onboarded"}
+            return 200, {"groups": []}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with patch.object(account_mod, "get_json", side_effect=fake_imported_onboard_ok):
+        res_ok = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.imported-new", "expiry": "2035-01-01T00:00:00Z"}},
+            imported=True,
+        )
+    assert res_ok["state"] == "ok", res_ok
+    assert res_ok["email"] == "imported-new@example.test"
+    assert res_ok["project_id"] == "proj-imported-onboarded"
+    assert res_ok["plan"] == "Google AI Pro"
+    assert res_ok["plan_id"] == "g1-pro-tier"
+    assert res_ok["tos_accepted"] is True
+    assert res_ok["models"] == ["gemini-3-pro"]
+    assert load_count == 2
+    assert sum(1 for url, _, _ in calls if url.endswith("onboardUser")) == 1
+
+    # 2. imported=True onboardUser 429 -> error + rate_limited without firing models/summary
+    calls_429 = []
+
+    def fake_imported_onboard_429(proxy_url, url, header=None, body=None, *, timeout=10):
+        calls_429.append(url)
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "imported-429@example.test"}
+        if url.endswith("loadCodeAssist"):
+            return 200, {"allowedTiers": [{"id": "free-tier", "isDefault": True}]}
+        if url.endswith("onboardUser"):
+            return 429, {"error": {"code": 429, "message": "onboard rate limited"}}
+        raise AssertionError(f"unexpected URL after imported onboardUser 429: {url}")
+
+    with patch.object(account_mod, "get_json", side_effect=fake_imported_onboard_429):
+        res_429 = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.imported-429", "expiry": "2035-01-01T00:00:00Z"}},
+            imported=True,
+        )
+    assert res_429["state"] == "error"
+    assert res_429["http_status"] == 429
+    assert res_429["error_code"] == "gemini_quota_exhausted"
+    assert res_429["error_kind"] == "rate_limited"
+    assert not any(u.endswith("fetchAvailableModels") or u.endswith("retrieveUserQuotaSummary") for u in calls_429)
+
+    # 2b. imported=True re-check loadCodeAssist 429 after onboardUser 200 -> rate_limited without firing models/summary
+    recheck_count = 0
+
+    def fake_imported_recheck_429(proxy_url, url, header=None, body=None, *, timeout=10):
+        nonlocal recheck_count
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "imported-recheck429@example.test"}
+        if url.endswith("loadCodeAssist"):
+            recheck_count += 1
+            if recheck_count == 1:
+                return 200, {"allowedTiers": [{"id": "free-tier", "isDefault": True}]}
+            return 429, {"error": {"code": 429, "message": "recheck rate limited"}}
+        if url.endswith("onboardUser"):
+            return 200, {"done": True}
+        raise AssertionError(f"unexpected URL after recheck 429: {url}")
+
+    with patch.object(account_mod, "get_json", side_effect=fake_imported_recheck_429):
+        res_recheck_429 = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.imported-recheck429", "expiry": "2035-01-01T00:00:00Z"}},
+            imported=True,
+        )
+    assert res_recheck_429["state"] == "error"
+    assert res_recheck_429["http_status"] == 429
+    assert res_recheck_429["error_kind"] == "rate_limited"
+
+    # 3. imported=True onboardUser 401/403 -> reauth_required (preserving 403 eligibility metadata)
+    for status_code, payload, expected_code, expected_elig in (
+        (401, {"error": {"code": 401, "message": "revoked"}}, "gemini_oauth_required", None),
+        (
+            403,
+            {"error": {"code": 403, "message": "ToS disabled", "details": [{"reason": "TOS_VIOLATION"}]}},
+            "gemini_account_ineligible",
+            "ineligible",
+        ),
+    ):
+        def fake_onboard_auth_err(proxy_url, url, header=None, body=None, *, timeout=10, _st=status_code, _pl=payload):
+            if url == account_mod.GOOGLE_USERINFO:
+                return 200, {"email": "imported-autherr@example.test"}
+            if url.endswith("loadCodeAssist"):
+                return 200, {"allowedTiers": [{"id": "free-tier", "isDefault": True}]}
+            if url.endswith("onboardUser"):
+                return _st, _pl
+            raise AssertionError(f"must not call {url} after onboardUser {_st}")
+
+        with patch.object(account_mod, "get_json", side_effect=fake_onboard_auth_err):
+            res_auth = account_mod.probe_oauth_token(
+                PROXY,
+                {"token": {"access_token": "ya29.imported-autherr", "expiry": "2035-01-01T00:00:00Z"}},
+                imported=True,
+            )
+        assert res_auth["state"] == "reauth_required", res_auth
+        assert res_auth["http_status"] == status_code
+        assert res_auth["error_code"] == expected_code
+        assert res_auth.get("eligibility") == expected_elig
+
+    # 4. imported=True with existing paidTier or currentTier must NOT call onboardUser
+    for tier_payload in (
+        {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}, "allowedTiers": [{"id": "free-tier", "isDefault": True}]},
+        {"currentTier": {"id": "free-tier", "name": "Google AI Standard"}, "allowedTiers": [{"id": "free-tier", "isDefault": True}]},
+    ):
+        seen_urls = []
+
+        def fake_already_onboarded(proxy_url, url, header=None, body=None, *, timeout=10, _tp=tier_payload):
+            seen_urls.append(url)
+            if url == account_mod.GOOGLE_USERINFO:
+                return 200, {"email": "already@example.test"}
+            if url.endswith("loadCodeAssist"):
+                return 200, {"cloudaicompanionProject": "proj-existing", **_tp}
+            if url.endswith("fetchAvailableModels"):
+                return 200, {"models": {"gemini-3-pro": {}}}
+            if url.endswith("retrieveUserQuotaSummary"):
+                return 200, {"groups": []}
+            raise AssertionError(f"unexpected URL for already-onboarded imported account: {url}")
+
+        with patch.object(account_mod, "get_json", side_effect=fake_already_onboarded):
+            res_existing = account_mod.probe_oauth_token(
+                PROXY,
+                {"token": {"access_token": "ya29.imported-existing", "expiry": "2035-01-01T00:00:00Z"}},
+                imported=True,
+            )
+        assert res_existing["state"] == "ok"
+        assert not any(u.endswith("onboardUser") for u in seen_urls)
+
+    # 5. imported=True blocked by ineligibleTiers must NOT call onboardUser and preserves classification
+    valid_url = "https://accounts.google.com/v3/signin/continue?plt=imported-verify"
+    for ineligible_entry, expected_elig, expected_url in (
+        ({"reasonCode": "VALIDATION_REQUIRED", "validationUrl": valid_url}, "verification_required", valid_url),
+        ({"reasonCode": "UNSUPPORTED_REGION"}, "location_unsupported", None),
+        ({"reasonCode": "TOS_VIOLATION"}, "ineligible", None),
+    ):
+        seen_urls = []
+
+        def fake_ineligible_imported(proxy_url, url, header=None, body=None, *, timeout=10, _ie=ineligible_entry):
+            seen_urls.append(url)
+            if url == account_mod.GOOGLE_USERINFO:
+                return 200, {"email": "blocked-imp@example.test"}
+            if url.endswith("loadCodeAssist"):
+                return 200, {
+                    "allowedTiers": [{"id": "free-tier", "isDefault": True}],
+                    "ineligibleTiers": [_ie],
+                }
+            if url.endswith("fetchAvailableModels"):
+                return 200, {"models": {}}
+            raise AssertionError(f"unexpected URL for blocked imported account: {url}")
+
+        with patch.object(account_mod, "get_json", side_effect=fake_ineligible_imported):
+            res_blocked = account_mod.probe_oauth_token(
+                PROXY,
+                {"token": {"access_token": "ya29.imported-blocked", "expiry": "2035-01-01T00:00:00Z"}},
+                imported=True,
+            )
+        assert res_blocked["state"] == "ok"
+        assert res_blocked["eligibility"] == expected_elig
+        assert res_blocked.get("validation_url") == expected_url
+        assert not any(u.endswith("onboardUser") for u in seen_urls)
+
+    # 6. probe_oauth_refresh_import on an un-onboarded RT triggers onboardUser + persists tos_accepted=True
+    rt_calls = []
+    rt_loads = 0
+
+    def fake_rt_onboard(proxy_url, url, header=None, body=None, *, timeout=10):
+        nonlocal rt_loads
+        rt_calls.append(url)
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "rt-fresh@example.test"}
+        if url.endswith("loadCodeAssist"):
+            rt_loads += 1
+            if rt_loads == 1:
+                return 200, {"allowedTiers": [{"id": "free-tier", "isDefault": True}]}
+            return 200, {
+                "cloudaicompanionProject": "proj-rt-onboarded",
+                "currentTier": {"id": "free-tier", "name": "Google AI Standard"},
+            }
+        if url.endswith("onboardUser"):
+            return 200, {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-rt-onboarded"}}}
+        if url.endswith("fetchAvailableModels"):
+            return 200, {"models": {"gemini-3-pro": {}}}
+        if url.endswith("retrieveUserQuotaSummary"):
+            return 200, {"groups": []}
+        raise AssertionError(f"unexpected URL in RT onboard test: {url}")
+
+    oauth_cfg = {
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "cid-consumer.apps.googleusercontent.com",
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "sec-consumer",
+    }
+    with (
+        patch.object(
+            account_mod,
+            "post_form_json",
+            return_value=(200, {"access_token": "ya29.rt-fresh", "expires_in": 3600, "token_type": "Bearer"}),
+        ),
+        patch.object(account_mod, "get_json", side_effect=fake_rt_onboard),
+    ):
+        rt_res = account_mod.probe_oauth_refresh_import(
+            PROXY,
+            {"refresh_token": "1//06FreshOnboardRt_12345"},
+            oauth_clients=oauth_cfg,
+        )
+    assert rt_res["account"]["state"] == "ok"
+    assert rt_res["account"]["project_id"] == "proj-rt-onboarded"
+    assert rt_res["token_doc"]["tos_accepted"] is True
+    assert rt_loads == 2
+    assert any(u.endswith("onboardUser") for u in rt_calls)
+
+    # 7. Host.probe_imported_account passes timeout=OAUTH_ACCOUNT_READ_TIMEOUT
+    host = host_mod.Host.__new__(host_mod.Host)
+    host.uid_base = 1000
+    seen_timeout = {}
+
+    def fake_read_account(*args, **kwargs):
+        seen_timeout["value"] = kwargs.get("timeout")
+        return {"state": "ok"}
+
+    with patch.object(host_mod, "read_account", side_effect=fake_read_account):
+        host.probe_imported_account(
+            0,
+            PROXY,
+            {"access_token": "ya29.valid", "expiry": time.time() + 3600},
+        )
+    assert seen_timeout["value"] == host_mod.OAUTH_ACCOUNT_READ_TIMEOUT
+
+
 if __name__ == "__main__":
     test_account_antigravity_ua_and_auto_onboard()
     test_account_skips_onboard_when_validation_required()
@@ -2722,4 +2983,5 @@ if __name__ == "__main__":
     test_credential_json_export_and_in_place_rt_reauthorization()
     test_strict_proxy_antigravity_ua_daily_first_and_429_backoff()
     test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync()
+    test_imported_oauth_onboard_user_and_guards()
     print("OK")
