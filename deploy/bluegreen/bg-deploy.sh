@@ -314,10 +314,19 @@ if [[ -n $added ]]; then
   if [[ $BG_ADDITIVE_MIGRATIONS == 1 ]]; then
     mapfile -t added_args <<<"$added"
     guard_err_file=$(mktemp)
-    verdict=$(dc "$new" run --rm --no-deps -T -e BG_MIGRATION_GUARD_CLI=1 \
-      -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
-      --entrypoint node "$BG_SERVICE" --no-warnings --input-type=module - "${added_args[@]}" \
-      <"$KIT_DIR/migration-guard.mjs" 2>"$guard_err_file") || guard_rc=$?
+    if dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c \
+      'test -x /opt/vm2api/image-bin/kin-gateway && LC_ALL=C grep -qaF BG_MIGRATION_INDEX_MAX_ROWS /opt/vm2api/image-bin/kin-gateway' \
+      >/dev/null 2>&1; then
+      verdict=$(dc "$new" run --rm --no-deps -T \
+        -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
+        --entrypoint /opt/vm2api/image-bin/kin-gateway "$BG_SERVICE" migration-guard "${added_args[@]}" \
+        2>"$guard_err_file") || guard_rc=$?
+    else
+      verdict=$(dc "$new" run --rm --no-deps -T -e BG_MIGRATION_GUARD_CLI=1 \
+        -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
+        --entrypoint node "$BG_SERVICE" --no-warnings --input-type=module - "${added_args[@]}" \
+        <"$KIT_DIR/migration-guard.mjs" 2>"$guard_err_file") || guard_rc=$?
+    fi
     guard_err=$(cat "$guard_err_file" 2>/dev/null || true)
     rm -f "$guard_err_file"
   else

@@ -34,7 +34,7 @@ test('docker entrypoint atomically overwrites claude-code-spec.json on upgrade w
   assert.match(entry, /\[ -f "\$dest" \] \|\| cp "\$f" "\$dest"/)
   assert.match(
     entry,
-    /SEED_CRAG_OUT="\$\(node \/opt\/vm2api\/legacy\/scripts\/seed-crag\.mjs "\$ROOT" \/opt\/vm2api\/image-crag\)"/,
+    /SEED_CRAG_OUT="\$\("\$GW_CLI" seed-crag "\$ROOT" \/opt\/vm2api\/image-crag\)"/,
   )
   assert.match(entry, /\*'"changed":true'\*.*\*'"upgraded":true'\*/)
   assert.match(entry, /WRAP_CHANGED=1/)
