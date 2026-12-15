@@ -7,6 +7,7 @@ pub mod craggemini_client;
 pub mod debug_log;
 pub mod error;
 pub mod failover;
+pub mod gemini_timeout_scope;
 mod gemini_turn;
 pub mod google_ai_plan;
 pub mod lease_guard;
@@ -7217,6 +7218,13 @@ mod tests {
         assert_eq!(eff.delivery_mode, SseMode::Verified);
         assert_eq!(eff.resolve_gemini_timeouts_ms(&routing), (90_000, 150_000));
         assert_eq!(eff.resolve_gemini_max_switches(&routing), 2);
+        // Without `gemini.pool.first_byte_timeout_ms`, Gemini waits the 180s pool default, not
+        // the generic 600s `failover.first_byte_timeout_ms`.
+        assert_eq!(
+            base.resolve_gemini_timeouts_ms(&serde_json::json!({})).0,
+            crate::GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS
+        );
+        assert_eq!(crate::GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS, 180_000);
 
         // Out-of-range clamps match Node `config.mjs` & `gemini/routing-config.mjs`.
         let clamped = base.resolve_with_routing(&serde_json::json!({

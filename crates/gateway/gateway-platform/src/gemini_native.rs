@@ -3257,6 +3257,10 @@ impl GeminiUpstreamEventDecoder {
         } else if let Some(meta_obj) = chunk.get("craggeminiMeta").and_then(Value::as_object) {
             self.merge_provider_result_object(meta_obj);
         }
+        if outer_meta.is_none() && is_empty_candidate_heartbeat(&chunk) {
+            out.push(FlatStreamEvent::KeepAlive);
+            return Ok(());
+        }
 
         // 1. Upstream error frame check (supports both Google `{"error":{"code":429,...}}`
         //    and CRAGGemini RawEnvelope `{"code":"gemini_quota_exhausted","error":"...","status":429,"upstream_status":429,"message":"..."}`)
@@ -3939,6 +3943,37 @@ impl GeminiUpstreamEventDecoder {
     }
 }
 
+/// `{"candidates":[{"content":{"role":"model","parts":[]},"index":0}]}` (the `?alt=sse`
+/// keepalive frame, `gateway_proto::GEMINI_SSE_KEEPALIVE_FRAME`): only candidates with no parts,
+/// finish reason or other fields, and nothing else at the top level. It must not open the message
+/// (which would lose the real `responseId` / `modelVersion` of the first content chunk).
+fn is_empty_candidate_heartbeat(chunk: &Value) -> bool {
+    let Some(obj) = chunk.as_object() else {
+        return false;
+    };
+    if obj.len() != 1 {
+        return false;
+    }
+    let Some(cands) = obj.get("candidates").and_then(Value::as_array) else {
+        return false;
+    };
+    !cands.is_empty()
+        && cands.iter().all(|c| {
+            let Some(c) = c.as_object() else {
+                return false;
+            };
+            c.keys().all(|k| k == "content" || k == "index")
+                && c.get("content").is_some_and(|content| {
+                    content.as_object().is_some_and(|co| {
+                        co.keys().all(|k| k == "role" || k == "parts")
+                            && co
+                                .get("parts")
+                                .is_none_or(|p| p.as_array().is_some_and(Vec::is_empty))
+                    })
+                })
+        })
+}
+
 impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
     fn decoder_name(&self) -> &'static str {
         "gemini_upstream_decoder"
@@ -4333,6 +4368,56 @@ mod tests {
             json!({ "aspectRatio": "16:9", "imageSize": "2K" })
         );
         assert_eq!(gcfg["candidateCount"], 4);
+    }
+
+    #[test]
+    fn decoder_ignores_empty_candidate_keepalive_frames() {
+        let keepalive = std::str::from_utf8(gateway_proto::keepalive::GEMINI_SSE_KEEPALIVE_FRAME)
+            .unwrap()
+            .trim()
+            .trim_start_matches("data:")
+            .trim()
+            .to_owned();
+        let real = [
+            r#"{"responseId":"r1","candidates":[{"content":{"role":"model","parts":[{"text":"think","thought":true,"thoughtSignature":"sig1"}]},"index":0}]}"#,
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hel"}]},"index":0}]}"#,
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"ls","args":{"d":"."}}}]},"index":0}]}"#,
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}"#,
+        ];
+        let decode = |with_keepalive: bool| {
+            let mut dec = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+            let mut events = Vec::new();
+            for line in real {
+                if with_keepalive {
+                    dec.decode_chunk(None, &keepalive, &mut events).unwrap();
+                    dec.decode_chunk(None, &keepalive, &mut events).unwrap();
+                }
+                dec.decode_chunk(None, line, &mut events).unwrap();
+            }
+            if with_keepalive {
+                dec.decode_chunk(None, &keepalive, &mut events).unwrap();
+            }
+            dec.finish(&mut events).unwrap();
+            events
+        };
+        let with: Vec<_> = decode(true)
+            .into_iter()
+            .filter(|e| !matches!(e, FlatStreamEvent::KeepAlive))
+            .collect();
+        assert_eq!(format!("{with:?}"), format!("{:?}", decode(false)));
+        let mut collector = FlatResultCollector::new();
+        collector.extend_events(with);
+        let collected = collector.finish().unwrap();
+        assert_eq!(collected.stop_reason, FlatStopReason::ToolUse);
+        assert_eq!(collected.usage.output_tokens, Some(2));
+        assert!(
+            collected
+                .blocks
+                .iter()
+                .any(|b| matches!(b, FlatBlock::ToolCall { name, .. } if name == "ls")),
+            "{:?}",
+            collected.blocks
+        );
     }
 
     #[test]

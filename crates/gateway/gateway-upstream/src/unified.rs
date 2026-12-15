@@ -2109,11 +2109,22 @@ impl UnifiedRawStream {
 /// Non-retryable hard blocks (e.g. Claude `license_binding_mismatch` 403, `gemini_waf_required`,
 /// `google_ai_plan_reauth_required`, `gemini_turn_envelope_required`, `gemini_cancel_target_invalid`)
 /// return `None` and stay terminal `Blocked`.
+pub use crate::craggemini_client::GEMINI_FIRST_BYTE_TIMEOUT_CODE;
+
 fn classify_retryable_gemini_turn_blocked(
     target_channel: TargetChannel,
     http_status: u16,
     code: &str,
 ) -> Option<(ErrorClass, bool)> {
+    if target_channel == TargetChannel::GeminiCrag
+        && http_status == 504
+        && code == GEMINI_FIRST_BYTE_TIMEOUT_CODE
+    {
+        // The kernel turn was cancelled; exclude this account for the rest of the request so the
+        // still-running turn is never re-submitted, but it is a slow turn, not an account fault
+        // (`scheduler_core::health` exempts first-byte timeouts from ban/cooldown).
+        return Some((ErrorClass::Timeout, true));
+    }
     if target_channel != TargetChannel::GeminiCrag || http_status != 503 {
         return None;
     }
@@ -4181,6 +4192,120 @@ pub fn effective_pre_commit_deadline_ms(configured_ms: u64, panel_diagnostics: b
     } else {
         configured_ms.max(1)
     }
+}
+
+/// Head-room on top of the first-byte budget for scheduling, sanitizing and the kernel grace.
+const KEEPALIVE_PRE_COMMIT_MARGIN_MS: u64 = 10_000;
+
+/// Gemini first-byte budget for this request: `routing.gemini.pool.first_byte_timeout_ms`
+/// (Google AI Plan header timeout when larger), scaled up for long inputs.
+pub fn gemini_first_byte_budget_ms(
+    eff_cfg: &FailoverConfig,
+    routing_raw: &Value,
+    raw_body: &[u8],
+) -> u64 {
+    let (fb, _) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
+    let tokens = crate::gemini_timeout_scope::estimate_input_tokens_from_raw(raw_body);
+    let fb = crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens);
+    let gap_header =
+        gateway_platform::google_interactions::GoogleAiPlanConfig::from_routing_json(routing_raw)
+            .header_timeout_ms;
+    fb.max(gap_header)
+}
+
+/// Pre-commit deadline for a streaming request whose ingress already keeps the client alive
+/// before the first byte. The 55s silent cap does not apply (the client is not silent), and for
+/// Gemini the first-byte budget is never cut short by `total_retry_deadline_ms`.
+pub fn keepalive_pre_commit_deadline_ms(
+    eff_cfg: &FailoverConfig,
+    routing_raw: &Value,
+    is_gemini: bool,
+    raw_body: &[u8],
+) -> u64 {
+    let base = eff_cfg.total_retry_deadline_ms.max(1);
+    if !is_gemini {
+        return base;
+    }
+    let budget = gemini_first_byte_budget_ms(eff_cfg, routing_raw, raw_body)
+        .saturating_add(crate::gemini_timeout_scope::KERNEL_FIRST_BYTE_GRACE_MS)
+        .saturating_add(KEEPALIVE_PRE_COMMIT_MARGIN_MS);
+    base.max(budget)
+}
+
+/// Pre-first-byte keepalive for a streaming request (Node `createDownstreamKeepalive().armAfter`):
+/// the first heartbeat waits `delay` so a short failure still answers with a real HTTP status,
+/// then commits `200 text/event-stream` and repeats `frame` every `interval`.
+#[derive(Clone, Debug)]
+pub struct PreCommitKeepalivePlan {
+    pub delay: Duration,
+    pub interval: Duration,
+    pub frame: Bytes,
+}
+
+/// `None` when the client cannot be kept alive before the first byte: non-streaming,
+/// count-tokens/compact/WebSocket endpoints, panel diagnostics (keeps its own deadline
+/// contract), keepalive disabled (`stream_keepalive_ms = 0`), and Gemini JSON-array streams
+/// (no `?alt=sse`), which have no legal heartbeat frame.
+pub fn plan_pre_commit_keepalive(
+    endpoint_kind: &InboundEndpointKind,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+    routing_raw: &Value,
+    panel_diagnostics: bool,
+) -> Option<PreCommitKeepalivePlan> {
+    if panel_diagnostics
+        || endpoint_kind.is_count_tokens()
+        || matches!(
+            endpoint_kind,
+            InboundEndpointKind::OpenAiResponsesCompact | InboundEndpointKind::OpenAiResponsesWs
+        )
+    {
+        return None;
+    }
+    let facts = extract_facts_for_endpoint(endpoint_kind, raw_body, headers).ok()?;
+    if !facts.stream {
+        return None;
+    }
+    let interval_ms = gateway_proto::stream_keepalive_ms(Some(routing_raw), Some(15_000));
+    if interval_ms == 0 {
+        return None;
+    }
+    let user_agent = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let frame = gateway_proto::pre_commit_keepalive_frame(
+        endpoint_kind.log_protocol(),
+        user_agent,
+        endpoint_kind.gemini_alt_sse(),
+    )?;
+    let env_delay = std::env::var("KIN_QUEUE_KEEPALIVE_DELAY").ok();
+    let delay_ms =
+        gateway_proto::queue_keepalive_delay_ms(Some(routing_raw), env_delay.as_deref(), None);
+    Some(PreCommitKeepalivePlan {
+        delay: Duration::from_millis(delay_ms),
+        interval: Duration::from_millis(interval_ms),
+        frame,
+    })
+}
+
+/// Encodes a terminal error with the inbound protocol's own stream encoder, for a request whose
+/// `200 text/event-stream` was already committed by pre-first-byte keepalive.
+pub fn encode_pre_commit_stream_error(
+    endpoint_kind: &InboundEndpointKind,
+    user_agent: &str,
+    err: CanonicalStreamError,
+) -> Bytes {
+    let mut encoder = make_client_stream_encoder(
+        endpoint_kind,
+        user_agent,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+    );
+    let mut out = BytesMut::new();
+    let _ = encoder.encode(FlatStreamEvent::Error(err), &mut out);
+    let _ = encoder.finish(&mut out);
+    out.freeze()
 }
 
 fn is_gemini_model_capacity_exhausted(err_code: &str, err_text: &str) -> bool {
@@ -7087,6 +7212,28 @@ impl FailoverRunner {
         ingress_deadline: Option<Instant>,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        self.execute_unified_with_options(
+            ctx,
+            ingress_started_at,
+            ingress_deadline,
+            inflight_token,
+            false,
+        )
+        .await
+    }
+
+    /// Same as [`Self::execute_unified_with_deadline`]; `pre_commit_keepalive` tells the runner
+    /// that the ingress keeps the client connection alive with protocol heartbeats before the
+    /// first upstream byte, so streaming requests are not held to the 55s silent pre-commit cap
+    /// (see [`keepalive_pre_commit_deadline_ms`]).
+    pub async fn execute_unified_with_options(
+        &self,
+        ctx: UnifiedRequestContext,
+        ingress_started_at: Option<Instant>,
+        ingress_deadline: Option<Instant>,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        pre_commit_keepalive: bool,
+    ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let started_at = Instant::now();
         let mut cancel_guard = ClientCancelDropGuard::new(
             Arc::clone(self.engine()),
@@ -7103,6 +7250,7 @@ impl FailoverRunner {
             ingress_started_at,
             ingress_deadline,
             inflight_token,
+            pre_commit_keepalive,
             cancel_guard.state_mut(),
         ))
         .await;
@@ -7110,6 +7258,7 @@ impl FailoverRunner {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_unified_inner(
         &self,
         ctx: UnifiedRequestContext,
@@ -7117,6 +7266,7 @@ impl FailoverRunner {
         ingress_started_at: Option<Instant>,
         ingress_deadline: Option<Instant>,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        pre_commit_keepalive: bool,
         cancel_state: &mut ClientCancelDropState,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let inbound_proto = ctx.endpoint_kind.wire_protocol();
@@ -8249,8 +8399,16 @@ impl FailoverRunner {
         } else {
             eff_cfg.max_account_switches
         };
-        let eff_deadline_ms =
-            effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, panel_diagnostics);
+        let eff_deadline_ms = if pre_commit_keepalive && facts.stream && !panel_diagnostics {
+            keepalive_pre_commit_deadline_ms(
+                &eff_cfg,
+                &routing_snap.raw,
+                model_family == ModelFamily::Gemini,
+                &ctx.raw_body,
+            )
+        } else {
+            effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, panel_diagnostics)
+        };
         let local_deadline =
             ingress_started_at.unwrap_or(started_at) + Duration::from_millis(eff_deadline_ms);
         let deadline = match ingress_deadline {
@@ -14465,15 +14623,24 @@ impl FailoverRunner {
         } else {
             serde_json::from_slice::<Value>(&ctx.raw_body).ok()
         };
-        let (raw_fb_timeout_ms, raw_idle_timeout_ms) =
-            if slot_ctx.channel == TargetChannel::GeminiCrag {
-                eff_cfg.resolve_gemini_timeouts_ms(routing_raw)
-            } else {
-                (
-                    eff_cfg.first_byte_timeout_ms,
-                    eff_cfg.stream_idle_timeout_ms,
-                )
-            };
+        let (raw_fb_timeout_ms, raw_idle_timeout_ms) = if slot_ctx.channel
+            == TargetChannel::GeminiCrag
+        {
+            let (fb, idle) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
+            // `timeout-scope.mjs`: long-context turns get a larger first-byte budget (never
+            // below the configured value).
+            let tokens =
+                crate::gemini_timeout_scope::estimate_input_tokens_from_raw(ctx.raw_body.as_ref());
+            (
+                crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens),
+                idle,
+            )
+        } else {
+            (
+                eff_cfg.first_byte_timeout_ms,
+                eff_cfg.stream_idle_timeout_ms,
+            )
+        };
         let (fb_timeout_ms, idle_timeout_ms) = if let Some(d) = pre_commit_deadline {
             let rem_ms = d
                 .saturating_duration_since(Instant::now())
@@ -15038,6 +15205,21 @@ impl FailoverRunner {
                             e.to_string(),
                         ))
                     })?;
+                // Internal per-request kernel policy from the live `routing.gemini.pool` (the
+                // inbound `gateway_policy` key is stripped at parse time, so it is never the
+                // caller's). The kernel's first-byte deadline sits just below ours, so the kernel
+                // answers `504 first_byte_timeout` and cancels its turn before the socket drops.
+                let kernel_fb_ms = fb_timeout_ms
+                    .saturating_sub(crate::gemini_timeout_scope::KERNEL_FIRST_BYTE_GRACE_MS)
+                    .max(crate::gemini_timeout_scope::GATEWAY_POLICY_MIN_MS);
+                crate::gemini_timeout_scope::inject_gateway_policy(
+                    outbound.transport_envelope.as_mut(),
+                    crate::gemini_timeout_scope::build_gateway_policy(
+                        routing_raw,
+                        kernel_fb_ms,
+                        idle_timeout_ms,
+                    ),
+                );
                 let upstream_model = outbound
                     .payload
                     .model
@@ -17836,6 +18018,30 @@ mod tests {
         assert_eq!(effective_pre_commit_deadline_ms(120_000, false), 55_000);
         assert_eq!(effective_pre_commit_deadline_ms(120_000, true), 120_000);
         assert_eq!(effective_pre_commit_deadline_ms(150, false), 150);
+    }
+
+    #[test]
+    fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_budget() {
+        let cfg = FailoverConfig::default().resolve_with_routing(&json!({
+            "failover": { "total_retry_deadline_ms": 120_000 }
+        }));
+        let routing = json!({});
+        // Silent client: 55s cap. Keepalive client: no 55s cap, and Gemini gets its full 180s
+        // first-byte budget + 5s kernel grace + 10s head-room even past the 120s retry budget.
+        assert_eq!(effective_pre_commit_deadline_ms(120_000, false), 55_000);
+        assert_eq!(
+            keepalive_pre_commit_deadline_ms(&cfg, &routing, false, b"{}"),
+            120_000
+        );
+        assert_eq!(
+            keepalive_pre_commit_deadline_ms(&cfg, &routing, true, b"{}"),
+            195_000
+        );
+        let long = json!({"gemini": {"pool": {"first_byte_timeout_ms": 300_000}}});
+        assert_eq!(
+            keepalive_pre_commit_deadline_ms(&cfg, &long, true, b"{}"),
+            315_000
+        );
     }
 
     #[test]
@@ -27124,6 +27330,7 @@ mod tests {
         enum SlotAMode {
             Ok,
             GatewayTimeout504,
+            FirstByteTimeout504,
             Empty200Eof,
             CompactOverflowOver(usize),
         }
@@ -27138,6 +27345,8 @@ mod tests {
         let slot_a_mode = Arc::new(Mutex::new(SlotAMode::Ok));
         let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let body_lens: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies: Arc<Mutex<Vec<Bytes>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies_ref = Arc::clone(&bodies);
         let mode_ref = Arc::clone(&slot_a_mode);
         let hits_ref = Arc::clone(&hits);
         let lens_ref = Arc::clone(&body_lens);
@@ -27150,17 +27359,23 @@ mod tests {
                 let mode_ref = Arc::clone(&mode_ref);
                 let hits_ref = Arc::clone(&hits_ref);
                 let lens_ref = Arc::clone(&lens_ref);
+                let bodies_ref = Arc::clone(&bodies_ref);
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
                         let mode = *mode_ref.lock().unwrap();
                         let hits_ref = Arc::clone(&hits_ref);
                         let lens_ref = Arc::clone(&lens_ref);
+                        let bodies_ref = Arc::clone(&bodies_ref);
                         async move {
                             let path = req.uri().path().to_owned();
-                            let body_bytes = http_body_util::BodyExt::collect(req.into_body())
+                            let raw = http_body_util::BodyExt::collect(req.into_body())
                                 .await
-                                .map(|c| c.to_bytes().len())
-                                .unwrap_or(0);
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let body_bytes = raw.len();
+                            if path.ends_with("/messages") {
+                                bodies_ref.lock().unwrap().push(raw);
+                            }
                             hits_ref.lock().unwrap().push(path.clone());
                             lens_ref.lock().unwrap().push(body_bytes);
                             if path.ends_with("/cancel") {
@@ -27176,6 +27391,15 @@ mod tests {
                             }
                             if path.contains("/genv-a") {
                                 match mode {
+                                    SlotAMode::FirstByteTimeout504 => {
+                                        return Ok(http::Response::builder()
+                                            .status(StatusCode::GATEWAY_TIMEOUT)
+                                            .header("content-type", "application/json")
+                                            .body(http_body_util::Full::new(Bytes::from_static(
+                                                br#"{"code":"first_byte_timeout","error":"native first byte timed out","status":504}"#,
+                                            )))
+                                            .unwrap());
+                                    }
                                     SlotAMode::GatewayTimeout504 => {
                                         return Ok(http::Response::builder()
                                             .status(StatusCode::GATEWAY_TIMEOUT)
@@ -27521,6 +27745,113 @@ mod tests {
                     ),
                 "expected switch attempt row for gemini_submission_uncertain"
             );
+        }
+
+        // 2b) The kernel's own `504 first_byte_timeout` is a slow turn: the request moves on to
+        //     the next account, but the account gets no transient ban, no cooldown, and the
+        //     envelope carries the vm2api-owned `gateway_policy` (a forged inbound one is dropped).
+        {
+            *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
+            hits.lock().unwrap().clear();
+            bodies.lock().unwrap().clear();
+            let mut bindings = BTreeMap::new();
+            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+            bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+            let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
+
+            let mut ctx = make_gem_req("req-fb-timeout", "sess-fb-1", true);
+            let mut forged: Value = serde_json::from_slice(&ctx.raw_body).unwrap();
+            forged["gateway_policy"] = json!({
+                "first_byte_timeout_ms": 1,
+                "queue_wait_ms": 1,
+                "stream_idle_timeout_ms": 1
+            });
+            ctx.raw_body = Bytes::from(serde_json::to_vec(&forged).unwrap());
+            // As the HTTP ingress calls it for a keepalive-protected stream.
+            let out = runner
+                .execute_unified_with_options(ctx, None, None, None, true)
+                .await
+                .unwrap();
+            // The kernel's 504 already ended its turn: even with an unconfirmed `/cancel`
+            // (`cancelled:false`), the same session moves on to genv-b right away.
+            let UnifiedExecutionOutcome::Stream(stream_resp) = out else {
+                panic!(
+                    "first-byte timeout on genv-a must fail over to genv-b: hits={:?}",
+                    hits.lock().unwrap()
+                );
+            };
+            assert_eq!(stream_resp.status, StatusCode::OK);
+            assert!(
+                !hits.lock().unwrap().iter().any(|p| p.ends_with("/cancel")),
+                "a turn the kernel already ended needs no cancel round-trip"
+            );
+            let ban = engine.transient_ban_snapshot("gemini_env:genv-a");
+            assert!(
+                ban.0 == 0 && ban.1.is_none(),
+                "a first-byte timeout must not start the transient ban ladder: {ban:?}"
+            );
+            assert_eq!(
+                engine.node_health_snapshot("gemini_env:genv-a"),
+                (0, 0, false, 0),
+                "a first-byte timeout must not cool, sink or count against the account"
+            );
+            let rows = attempts.lock().unwrap().clone();
+            assert!(
+                rows.iter()
+                    .any(|a| a.error_code.as_deref() == Some("first_byte_timeout")),
+                "expected a first_byte_timeout attempt row"
+            );
+            assert!(
+                !rows
+                    .iter()
+                    .any(|a| a.error_code.as_deref() == Some("gemini_submission_uncertain")),
+                "a first-byte timeout is not an uncertain submission"
+            );
+            let sent = bodies.lock().unwrap().clone();
+            assert!(!sent.is_empty());
+            for raw in &sent {
+                let env: Value = serde_json::from_slice(raw).unwrap();
+                let policy = env.get("gateway_policy").expect("gateway_policy injected");
+                assert_eq!(
+                    policy["first_byte_timeout_ms"],
+                    json!(175_000),
+                    "kernel first-byte = 180s pool default minus 5s grace: {policy}"
+                );
+                assert_eq!(policy["queue_wait_ms"], json!(20_000));
+                assert!(
+                    policy["stream_idle_timeout_ms"].as_u64().unwrap() >= 100,
+                    "{policy}"
+                );
+                assert!(
+                    env.get("body")
+                        .and_then(|b| b.get("gateway_policy"))
+                        .is_none(),
+                    "forged inbound gateway_policy must not reach the kernel"
+                );
+            }
+        }
+
+        // 2c) Single account: the client gets the real cause, `504 first_byte_timeout`, not a
+        //     503 pool / quota error, and the account stays healthy.
+        {
+            *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
+            hits.lock().unwrap().clear();
+            let mut bindings = BTreeMap::new();
+            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+            let (runner, engine, _gemini_client, _usage, _attempts) = build_runner(bindings, false);
+            let out = runner
+                .execute_unified(make_gem_req("req-fb-single", "sess-fb-single", false))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("expected an immediate terminal error");
+            };
+            assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+            let body = String::from_utf8_lossy(&resp.body);
+            assert!(body.contains("DEADLINE_EXCEEDED"), "{body}");
+            assert!(!body.contains("RESOURCE_EXHAUSTED"), "{body}");
+            let ban = engine.transient_ban_snapshot("gemini_env:genv-a");
+            assert!(ban.0 == 0 && ban.1.is_none(), "{ban:?}");
         }
 
         // 3) Empty legacy binding resources do not disable session-only turn protection.

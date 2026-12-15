@@ -2946,10 +2946,14 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
         Ok(())
     }
 
-    fn keepalive(&mut self, _out: &mut BytesMut) {
-        // Google's official Go SDK (`google.golang.org/genai` `iterateResponseStream`)
-        // rejects SSE comment lines (`: keep-alive`) as invalid stream chunks and aborts
-        // the stream. Match `src/lib/protocol/stream-keepalive.mjs` SSOT: emit nothing.
+    fn keepalive(&mut self, out: &mut BytesMut) {
+        // Google's official Go SDK (`google.golang.org/genai` `iterateResponseStream`) rejects
+        // SSE comment lines (`: keep-alive`) and aborts the stream (#3732), so `?alt=sse` gets a
+        // valid empty-candidate `data:` frame instead. The `application/json` array mode has no
+        // legal heartbeat (an extra element would be a chunk) and emits nothing.
+        if self.alt_sse && !self.saw_stop && !self.saw_error {
+            out.extend_from_slice(crate::keepalive::GEMINI_SSE_KEEPALIVE_FRAME);
+        }
     }
 }
 
@@ -3630,6 +3634,84 @@ mod tests {
         );
     }
 
+    /// Mirrors `google.golang.org/genai` `iterateResponseStream`: every non-blank line must be
+    /// `data: <JSON>` (any other prefix, including an SSE comment, is a hard error) and the JSON
+    /// must decode as a `GenerateContentResponse`.
+    fn go_genai_parse_stream(body: &str) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        for line in body.split('\n') {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let Some(data) = line.strip_prefix("data:") else {
+                return Err(format!(
+                    "iterateResponseStream: invalid stream chunk: {line}"
+                ));
+            };
+            let v: Value = serde_json::from_str(data.trim()).map_err(|e| e.to_string())?;
+            let obj = v.as_object().ok_or("chunk is not an object")?;
+            if let Some(c) = obj.get("candidates") {
+                for cand in c.as_array().ok_or("candidates must be an array")? {
+                    let content = cand.get("content").ok_or("candidate.content missing")?;
+                    content
+                        .get("parts")
+                        .and_then(Value::as_array)
+                        .ok_or("content.parts must be an array")?;
+                    if let Some(role) = content.get("role") {
+                        role.as_str().ok_or("role must be a string")?;
+                    }
+                    cand.get("index")
+                        .map(|i| i.as_u64().ok_or("index must be an integer"))
+                        .transpose()?;
+                }
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn gemini_keepalive_frame_is_go_genai_valid_and_decoder_neutral() {
+        let frame = std::str::from_utf8(crate::keepalive::GEMINI_SSE_KEEPALIVE_FRAME).unwrap();
+        assert!(!frame.contains(": keepalive") && !frame.starts_with(':'));
+        let parsed = go_genai_parse_stream(frame).unwrap();
+        assert_eq!(
+            parsed,
+            vec![json!({"candidates":[{"content":{"role":"model","parts":[]},"index":0}]})]
+        );
+        // Comment frames are what #3732 broke.
+        assert!(go_genai_parse_stream(": keepalive\n\n").is_err());
+
+        // JSON-array mode: no keepalive bytes at all.
+        let mut arr = GeminiStreamEncoder::json_array();
+        let mut out = BytesMut::new();
+        arr.keepalive(&mut out);
+        assert!(out.is_empty());
+        assert!(crate::pre_commit_keepalive_frame("google.gemini", "", false).is_none());
+        assert_eq!(
+            &crate::pre_commit_keepalive_frame("google.gemini", "", true).unwrap()[..],
+            crate::keepalive::GEMINI_SSE_KEEPALIVE_FRAME
+        );
+
+        // Encoder side: keepalive after stop/error is suppressed.
+        let mut enc = GeminiStreamEncoder::sse();
+        let mut out = BytesMut::new();
+        enc.encode(
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+            &mut out,
+        )
+        .unwrap();
+        let before = out.len();
+        enc.keepalive(&mut out);
+        assert_eq!(out.len(), before);
+        // Whatever the encoder wrote still parses under go-genai rules.
+        go_genai_parse_stream(std::str::from_utf8(&out).unwrap()).unwrap();
+    }
+
     #[test]
     fn gemini_stream_encoder_suppresses_comment_keepalive_and_preserves_grounding_and_code_parts() {
         let mut enc = GeminiStreamEncoder::sse();
@@ -3643,19 +3725,19 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        // KeepAlive must be a no-op so Google's Go genai SDK (`iterateResponseStream`)
-        // never aborts on `: keep-alive` comment lines.
+        // #3732: Google's Go genai SDK (`iterateResponseStream`) aborts on SSE comment lines,
+        // so `?alt=sse` keepalive is the empty-candidate `data:` frame, never `: keep-alive`.
         enc.keepalive(&mut out);
         enc.encode(FlatStreamEvent::KeepAlive, &mut out).unwrap();
-        assert!(
-            out.is_empty(),
-            "Gemini SSE keepalive must emit no bytes, got: {:?}",
-            String::from_utf8_lossy(&out)
+        let frame = crate::keepalive::GEMINI_SSE_KEEPALIVE_FRAME;
+        let mut twice = frame.to_vec();
+        twice.extend_from_slice(frame);
+        assert_eq!(&out[..], &twice[..]);
+        assert_eq!(
+            &crate::resolve_raw_stream_keepalive("google.gemini", "google-genai-sdk/1.81.0")[..],
+            frame
         );
-        assert!(
-            crate::resolve_raw_stream_keepalive("google.gemini", "google-genai-sdk/1.81.0")
-                .is_empty()
-        );
+        out.clear();
 
         enc.encode(
             FlatStreamEvent::SealedThinking {

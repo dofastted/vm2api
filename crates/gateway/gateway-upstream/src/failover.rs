@@ -174,6 +174,11 @@ impl AnthropicRequestContext {
     }
 }
 
+/// `routing.gemini.pool.first_byte_timeout_ms` default (`DEFAULT_GEMINI_ROUTING` /
+/// `vm2-core` routing normalize): a Gemini turn without an explicit pool value waits 180s for its
+/// first byte, not the generic 600s `failover.first_byte_timeout_ms`.
+pub const GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS: u64 = 180_000;
+
 #[derive(Debug)]
 pub struct GatewayStreamResponse {
     pub status: StatusCode,
@@ -352,7 +357,20 @@ impl FailoverConfig {
             .and_then(|p| p.get("first_byte_timeout_ms"))
             .and_then(json_positive_u64)
             .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
-            .unwrap_or(self.first_byte_timeout_ms);
+            .unwrap_or_else(|| {
+                // An explicit `routing.failover.first_byte_timeout_ms` still applies (already
+                // resolved into `self`); otherwise the Gemini pool default, not the generic 600s.
+                let explicit_failover = routing
+                    .get("failover")
+                    .and_then(|f| f.get("first_byte_timeout_ms"))
+                    .and_then(json_positive_u64)
+                    .is_some();
+                if explicit_failover {
+                    self.first_byte_timeout_ms
+                } else {
+                    GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS
+                }
+            });
         let idle = pool
             .and_then(|p| p.get("idle_timeout_ms"))
             .and_then(json_positive_u64)

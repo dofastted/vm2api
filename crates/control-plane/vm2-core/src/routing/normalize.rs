@@ -257,7 +257,7 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
             p("first_byte_timeout_ms"),
             100.0,
             3_600_000.0,
-            90_000.0,
+            180_000.0,
         )),
     );
     pool.insert("idle_timeout_ms".into(), number(idle_timeout_ms));

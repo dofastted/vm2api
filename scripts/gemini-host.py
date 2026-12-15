@@ -516,7 +516,7 @@ DEFAULT_RUNTIME_POLICY = {
     "max_queue": 32,
     "queue_timeout_ms": 10000,
     "timeout_ms": 0,
-    "first_byte_timeout_ms": 90000,
+    "first_byte_timeout_ms": 180000,
     "idle_timeout_ms": 180000,
     "mcp_tool_timeout_ms": 1800000,
     "circuit_failure_threshold": 0,

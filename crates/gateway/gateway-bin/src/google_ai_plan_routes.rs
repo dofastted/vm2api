@@ -554,6 +554,27 @@ fn render_gemini_model_entry(
     })
 }
 
+/// First-byte timeout and dispatch deadline of one Interactions attempt. Streaming attempts get the
+/// whole `header_timeout_ms`, not cut short by `total_retry_deadline_ms`; non-streaming attempts
+/// keep `min(header_timeout, remaining request budget)`.
+pub(crate) fn streaming_first_byte_window(
+    client_stream: bool,
+    header_timeout_ms: u64,
+    req_deadline: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> (std::time::Duration, tokio::time::Instant) {
+    let header = std::time::Duration::from_millis(header_timeout_ms);
+    if client_stream {
+        let deadline = req_deadline.max(now + header);
+        (header, deadline)
+    } else {
+        (
+            header.min(req_deadline.saturating_duration_since(now)),
+            req_deadline,
+        )
+    }
+}
+
 /// Handles `POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota` (and aliases):
 /// direct `pi` / Google Interactions pass-through with configured UA, custom headers,
 /// system prompt rewriting, OAuth Bearer injection, scheduler failover, and usage billing/logging.
@@ -934,11 +955,18 @@ pub async fn handle_native_interactions(
             }
             break;
         }
-        let eff_fb_timeout =
-            std::time::Duration::from_millis(cfg.header_timeout_ms).min(dispatch_rem);
+        // A streaming turn may wait the full `header_timeout_ms` (180s by default, inherited from
+        // `gemini.pool.first_byte_timeout_ms`) for its first byte even past the 120s retry budget;
+        // non-streaming requests keep the request deadline.
+        let (eff_fb_timeout, dispatch_deadline) = streaming_first_byte_window(
+            client_stream,
+            cfg.header_timeout_ms,
+            req_deadline,
+            tokio::time::Instant::now(),
+        );
         let eff_idle_timeout = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
         let dispatched = match tokio::time::timeout_at(
-            req_deadline,
+            dispatch_deadline,
             gap_client.dispatch_prewritten_native_interactions_with_timeouts(
                 &env_id,
                 spec.id,
@@ -2088,6 +2116,17 @@ async fn handle_panel_put_config(
     };
 
     let current = GoogleAiPlanConfig::from_routing_json(&root);
+    // `header_timeout_ms` follows `gemini.pool.first_byte_timeout_ms` until someone sets it;
+    // writing the inherited value back would silently pin it.
+    let header_timeout_explicit = patch.get("header_timeout_ms").is_some()
+        || root
+            .get("gemini")
+            .and_then(|g| g.get("official_forward"))
+            .and_then(|o| o.get("header_timeout_ms"))
+            .and_then(Value::as_u64)
+            .is_some_and(|v| {
+                v != gateway_platform::google_interactions::LEGACY_DEFAULT_HEADER_TIMEOUT_MS
+            });
     let updated = match current.apply_validated_patch(patch) {
         Ok(c) => c,
         Err(e) => return panel_error(StatusCode::BAD_REQUEST, "invalid_config", e),
@@ -2102,7 +2141,12 @@ async fn handle_panel_put_config(
         }
         if let Some(gemini_obj) = gemini_entry.as_object_mut() {
             match serde_json::to_value(&updated) {
-                Ok(v) => {
+                Ok(mut v) => {
+                    if !header_timeout_explicit {
+                        if let Some(o) = v.as_object_mut() {
+                            o.remove("header_timeout_ms");
+                        }
+                    }
                     gemini_obj.insert("official_forward".to_owned(), v);
                 }
                 Err(e) => {
@@ -2579,5 +2623,31 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod first_byte_window_tests {
+    use super::streaming_first_byte_window;
+    use std::time::Duration;
+
+    #[test]
+    fn streaming_attempt_keeps_full_header_timeout_past_the_retry_budget() {
+        let now = tokio::time::Instant::now();
+        let req_deadline = now + Duration::from_millis(120_000);
+        let (fb, deadline) = streaming_first_byte_window(true, 180_000, req_deadline, now);
+        assert_eq!(fb, Duration::from_millis(180_000));
+        assert_eq!(deadline, now + Duration::from_millis(180_000));
+
+        // 100s already spent in retries: the next streaming attempt still gets 180s.
+        let later = now + Duration::from_millis(100_000);
+        let (fb, deadline) = streaming_first_byte_window(true, 180_000, req_deadline, later);
+        assert_eq!(fb, Duration::from_millis(180_000));
+        assert_eq!(deadline, later + Duration::from_millis(180_000));
+
+        // Non-streaming keeps the request budget.
+        let (fb, deadline) = streaming_first_byte_window(false, 180_000, req_deadline, later);
+        assert_eq!(fb, Duration::from_millis(20_000));
+        assert_eq!(deadline, req_deadline);
     }
 }

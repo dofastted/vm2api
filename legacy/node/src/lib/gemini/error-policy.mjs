@@ -1084,8 +1084,16 @@ export function buildGeminiFailureReport(
           quotaGroup,
         }))
       : null
-  const rawSig =
-    code === 'gemini_inference_failed'
+  // A first-byte timeout is reported as `first_byte_timeout` so kin-scheduler treats it as a
+  // slow turn (no ban / cooldown ladder), same as the Rust dataplane.
+  const isFirstByteTimeout =
+    errorClass === 'timeout' &&
+    (failure?.workerCode === 'first_byte_timeout' ||
+      failure?.upstreamCode === 'first_byte_timeout' ||
+      failure?.upstreamReason === 'first_byte_timeout')
+  const rawSig = isFirstByteTimeout
+    ? 'first_byte_timeout'
+    : code === 'gemini_inference_failed'
       ? (typeof failure?.workerCode === 'string' && failure.workerCode.trim()) ||
         (typeof failure?.upstreamReason === 'string' && failure.upstreamReason.trim()) ||
         code
