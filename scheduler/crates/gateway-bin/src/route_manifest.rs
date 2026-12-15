@@ -397,6 +397,78 @@ impl RouteOwnership {
         })
     }
 
+    /// Effective owner of a route group (`Owner::Node` unless flipped via env).
+    pub fn owner_of(&self, group: &str) -> Owner {
+        self.owners.owner_of(group)
+    }
+
+    /// True when at least one control-plane group has been explicitly assigned to `rust`
+    /// (`KIN_CONTROL_PLANE=rust` or `KIN_ROUTE_OWNER_<GROUP>=rust`). Always `false` in default
+    /// mode so existing deployments and `cli-replay` run with zero control-plane overhead.
+    pub fn any_control_plane_rust(&self) -> bool {
+        CONTROL_PLANE_GROUPS
+            .iter()
+            .any(|g| self.owners.owner_of(g) == Owner::Rust)
+    }
+
+    /// True when an HTTP `(method, path)` belongs to a control-plane group assigned to `rust`
+    /// and its manifest status is `ported`.
+    pub fn should_serve_control_plane_http_in_rust(&self, method: &str, path: &str) -> bool {
+        if !self.any_control_plane_rust() {
+            return false;
+        }
+        match self.manifest.classify(method, path) {
+            RouteClass::Registered(idx) => {
+                let entry = &self.manifest.entries()[idx];
+                CONTROL_PLANE_GROUPS.contains(&entry.group.as_str())
+                    && self.owners.owner_of(&entry.group) == Owner::Rust
+                    && entry.status.rust_can_serve()
+            }
+            RouteClass::CatchAll | RouteClass::Unregistered => false,
+        }
+    }
+
+    /// True when a WebSocket upgrade `path` belongs to a control-plane group assigned to `rust`
+    /// and its manifest `WS` entry is `ported`.
+    pub fn should_serve_control_plane_ws_in_rust(&self, path: &str) -> bool {
+        if !self.any_control_plane_rust() {
+            return false;
+        }
+        match self.manifest.classify("WS", path) {
+            RouteClass::Registered(idx) => {
+                let entry = &self.manifest.entries()[idx];
+                CONTROL_PLANE_GROUPS.contains(&entry.group.as_str())
+                    && self.owners.owner_of(&entry.group) == Owner::Rust
+                    && entry.status.rust_can_serve()
+            }
+            RouteClass::CatchAll | RouteClass::Unregistered => false,
+        }
+    }
+
+    /// True when the Rust control plane should serve static `web/dist` console assets & SPA
+    /// entry paths directly (only when `panel` is assigned to `rust` or Node is disabled).
+    pub fn should_serve_static_console_in_rust(&self, method: &str, path: &str) -> bool {
+        if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+            return false;
+        }
+        if self.owners.owner_of("panel") != Owner::Rust && self.needs_node() {
+            return false;
+        }
+        if path.starts_with("/api/")
+            || path.starts_with("/v1/")
+            || path.starts_with("/v1beta/")
+            || path.starts_with("/internal/")
+            || path == "/health"
+            || path == "/healthz"
+            || path == "/messages"
+            || path == "/chat/completions"
+            || path == "/responses"
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn manifest(&self) -> &RouteManifest {
         &self.manifest
     }

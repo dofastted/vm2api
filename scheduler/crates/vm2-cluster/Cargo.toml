@@ -1,0 +1,44 @@
+[package]
+name = "vm2-cluster"
+description = "vm2d cluster nodes (plan S10): SSH links, relays, KSG1 direct links, node egress SOCKS, remote slot driver, placement, node images, cold migration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# New third-party dependency: russh (workspace, pinned =0.63.1, ring backend). Node uses ssh2 for
+# long-lived node links (exec, SFTP, direct-tcpip, direct-streamlocal); no SSH client is in the
+# workspace yet. SFTP is a small in-crate v3 client (sftp.rs) instead of russh-sftp: the control
+# plane only needs open/write/fchmod/fchown/close/posix-rename/unlink/lstat/readlink/symlink.
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+# flate2 (workspace): gzip of the node slot-image build context (`slotBuildContext`, level 6).
+flate2.workspace = true
+hex.workspace = true
+# httparse (workspace, already used by vm2-slot): the streamed /build and /images/create answers.
+httparse.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+russh.workspace = true
+rustls.workspace = true
+# sha1 (workspace, already used by vm2-slot): `slotEgressNames` hashes the VM id with SHA-1.
+sha1.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+vm2-oauth.workspace = true
+vm2-slot.workspace = true
+# vm2-jobs: the health (30 s) and direct-link probe (5 s) loops.
+vm2-jobs.workspace = true
+# vm2-store: the production NodeRepo (cluster_nodes / cluster_node_direct_links).
+vm2-store.workspace = true
+
+[lints]
+workspace = true

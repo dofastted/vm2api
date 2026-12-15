@@ -1,0 +1,39 @@
+[package]
+name = "vm2-gemini-admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "vm2 Gemini (Hajimi) admin side (plan G4): the 46 /api/panel/gemini endpoints, the inventory fallback, the Gemini CRAG subscription, background maintenance jobs and the terminal WebSocket bridge"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+httparse.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+vm2-core.workspace = true
+bytes.workspace = true
+vm2-catalog.workspace = true
+vm2-jobs.workspace = true
+vm2-jscompat.workspace = true
+vm2-crag.workspace = true
+vm2-panel.workspace = true
+# vm2-slot (S2b): the unified computer identity (sanitize, materialize) behind ProfileSanitizer / IdentityPort;
+# already in the graph through vm2-panel.
+vm2-slot.workspace = true
+
+[lints]
+workspace = true

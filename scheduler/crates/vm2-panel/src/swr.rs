@@ -1,0 +1,443 @@
+//! In-process stand-in for Node's `DashboardCache` (cache/dashboard-cache.mjs + cache-client.mjs):
+//! SWR read-through (`getOrSetSWRWithMeta`) and the bounded snapshot cache (`getOrLoadSnapshot`),
+//! with per-key single-flight, plus `sendCachedJson` (http/respond.mjs:157) and Node's ETag
+//! (`computeEtag` = first 32 hex of sha256(`stableStringify(value)`)).
+//!
+//! vm2d is a single process, so there is no Redis tier; entries live in one map keyed by
+//! `namespace:stableStringify(params)`.
+
+use crate::handlers::RequestMeta;
+use crate::response::json;
+use axum::body::Body;
+use axum::response::Response;
+use futures_util::future::BoxFuture;
+use http::{HeaderValue, StatusCode, header};
+use parking_lot::Mutex;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
+use vm2_store::jscompat_local::number_to_string;
+
+/// `stableStringify(value)` (cache-client.mjs:44).
+pub fn stable_stringify(v: &Value) -> String {
+    let mut out = String::new();
+    write_stable(v, &mut out);
+    out
+}
+
+fn write_stable(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            let f = n.as_f64().unwrap_or(f64::NAN);
+            if f.is_finite() {
+                out.push_str(&number_to_string(f));
+            } else {
+                out.push_str("null");
+            }
+        }
+        Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_stable(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                write_stable(&map[*k], out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// `computeEtag(value)`.
+pub fn compute_etag(v: &Value) -> String {
+    let raw = match v {
+        Value::String(s) => s.clone(),
+        other => stable_stringify(other),
+    };
+    let digest = Sha256::digest(raw.as_bytes());
+    format!("\"{}\"", &hex::encode(digest)[..32])
+}
+
+/// `matchesEtag(ifNoneMatch, etag)`.
+pub fn matches_etag(if_none_match: &str, etag: &str) -> bool {
+    let raw = vm2_store::jscompat_local::js_trim(if_none_match);
+    if raw.is_empty() || etag.is_empty() {
+        return false;
+    }
+    if raw == "*" {
+        return true;
+    }
+    let norm = |s: &str| -> String {
+        let t = vm2_store::jscompat_local::js_trim(s);
+        if t.len() >= 2 && t[..2].eq_ignore_ascii_case("W/") {
+            t[2..].to_owned()
+        } else {
+            t.to_owned()
+        }
+    };
+    let target = norm(etag);
+    raw.split(',').any(|c| norm(c) == target)
+}
+
+/// A cached value with its ETag and cache status (`{ value, etag, cacheStatus }`).
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub value: Arc<Value>,
+    pub etag: String,
+    pub cache_status: &'static str,
+}
+
+pub type Loader = Arc<dyn Fn() -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
+
+struct Stored {
+    value: Arc<Value>,
+    etag: String,
+    at: i64,
+    expires: i64,
+}
+
+#[derive(Default)]
+struct Counters {
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    sets: std::sync::atomic::AtomicU64,
+    evictions: std::sync::atomic::AtomicU64,
+    coalesced: std::sync::atomic::AtomicU64,
+    invalidations: std::sync::atomic::AtomicU64,
+    stale: std::sync::atomic::AtomicU64,
+    refreshes: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct Inner {
+    map: HashMap<String, Stored>,
+    refreshing: HashMap<String, u64>,
+    generation: u64,
+}
+
+/// SWR + snapshot cache.
+pub struct PanelCache {
+    counters: Counters,
+    inner: Mutex<Inner>,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    max_entries: usize,
+}
+
+impl PanelCache {
+    pub fn new(clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        Self {
+            counters: Counters::default(),
+            inner: Mutex::new(Inner::default()),
+            locks: Mutex::new(HashMap::new()),
+            clock,
+            max_entries: 2048,
+        }
+    }
+
+    pub fn key(ns: &str, params: &Value) -> String {
+        format!("{ns}:{}", stable_stringify(params))
+    }
+
+    /// `cache.stats()` shape (`MultiTierCacheMetrics`): one in-process tier, no Redis.
+    pub fn metrics(&self) -> Value {
+        use std::sync::atomic::Ordering::Relaxed;
+        let c = &self.counters;
+        let (hits, misses) = (c.hits.load(Relaxed), c.misses.load(Relaxed));
+        let total = hits + misses;
+        serde_json::json!({
+            "enabled": true,
+            "mode": "l1",
+            "l1": {
+                "size": self.inner.lock().map.len(),
+                "max_items": self.max_entries,
+                "hits": hits,
+                "misses": misses,
+                "hit_rate": if total > 0 { serde_json::json!(((hits as f64 / total as f64) * 10_000.0).round() / 10_000.0) } else { Value::Null },
+                "sets": c.sets.load(Relaxed),
+                "evictions": c.evictions.load(Relaxed),
+            },
+            "l2_redis": {
+                "configured": false, "connected": false, "hits": 0, "misses": 0, "hit_rate": null, "errors": 0,
+                "circuit_open": false, "circuit_trips": 0,
+            },
+            "singleflight_coalesced": c.coalesced.load(Relaxed),
+            "swr_stale_hits": c.stale.load(Relaxed),
+            "swr_refreshes": c.refreshes.load(Relaxed),
+            "invalidations": c.invalidations.load(Relaxed),
+            "dual_redis": false,
+        })
+    }
+
+    /// Background stale-while-revalidate refreshes still running (tests wait for 0 instead of
+    /// sleeping; a refresh that lands late would be stamped with a later clock).
+    pub fn refreshing_count(&self) -> usize {
+        self.inner.lock().refreshing.len()
+    }
+
+    /// Drop everything (`invalidateAllCaches`).
+    pub fn clear(&self) {
+        self.counters
+            .invalidations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut g = self.inner.lock();
+        g.map.clear();
+        g.refreshing.clear();
+        g.generation += 1;
+    }
+
+    /// Drop one namespace (`invalidateNamespaces([ns])`).
+    pub fn invalidate_namespace(&self, ns: &str) {
+        self.counters
+            .invalidations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let prefix = format!("{ns}:");
+        let mut g = self.inner.lock();
+        g.map.retain(|k, _| !k.starts_with(&prefix));
+        g.generation += 1;
+    }
+
+    fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock();
+        if locks.len() > 4096 {
+            locks.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        locks.entry(key.to_owned()).or_default().clone()
+    }
+
+    fn store(&self, key: &str, value: Arc<Value>, etag: String, ttl_ms: i64, generation: u64) {
+        let now = (self.clock)();
+        let mut g = self.inner.lock();
+        if g.generation != generation {
+            return;
+        }
+        if g.map.len() >= self.max_entries {
+            let oldest = g
+                .map
+                .iter()
+                .min_by_key(|(_, s)| s.at)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                g.map.remove(&k);
+                self.counters
+                    .evictions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.counters
+            .sets
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        g.map.insert(
+            key.to_owned(),
+            Stored {
+                value,
+                etag,
+                at: now,
+                expires: now + ttl_ms,
+            },
+        );
+    }
+
+    async fn load(
+        &self,
+        key: &str,
+        loader: &Loader,
+        ttl_ms: i64,
+        bypass: bool,
+    ) -> Result<Entry, String> {
+        self.counters
+            .misses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = self.inner.lock().generation;
+        let value = Arc::new(loader().await?);
+        let etag = compute_etag(&value);
+        self.store(key, value.clone(), etag.clone(), ttl_ms, generation);
+        Ok(Entry {
+            value,
+            etag,
+            cache_status: if bypass { "bypass" } else { "miss" },
+        })
+    }
+
+    /// `getOrSetSWRWithMeta(ns, params, loader, { freshTtlMs, ttlMs, bypass })`.
+    pub async fn swr(
+        self: &Arc<Self>,
+        ns: &str,
+        params: &Value,
+        loader: Loader,
+        fresh_ttl_ms: i64,
+        ttl_ms: i64,
+        bypass: bool,
+    ) -> Result<Entry, String> {
+        let key = Self::key(ns, params);
+        let hard = ttl_ms.max(1_000);
+        let fresh = fresh_ttl_ms.max(250).min(hard);
+        if bypass {
+            return self.load(&key, &loader, hard, true).await;
+        }
+        if let Some(hit) = self.peek(&key, fresh, hard, &loader) {
+            return Ok(hit);
+        }
+        let lock = self.key_lock(&key);
+        let _guard = lock.lock().await;
+        if let Some(mut hit) = self.peek(&key, fresh, hard, &loader) {
+            // Coalesced behind another loader: Node reports `hit` for the waiter.
+            self.counters
+                .coalesced
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            hit.cache_status = "hit";
+            return Ok(hit);
+        }
+        self.load(&key, &loader, hard, false).await
+    }
+
+    /// Fresh → hit; stale (within hard TTL) → stale + one background refresh.
+    fn peek(self: &Arc<Self>, key: &str, fresh: i64, hard: i64, loader: &Loader) -> Option<Entry> {
+        let now = (self.clock)();
+        let mut g = self.inner.lock();
+        let s = g.map.get(key)?;
+        let age = (now - s.at).max(0);
+        if age <= hard {
+            self.counters
+                .hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if age <= fresh {
+            return Some(Entry {
+                value: s.value.clone(),
+                etag: s.etag.clone(),
+                cache_status: "hit",
+            });
+        }
+        if age > hard {
+            g.map.remove(key);
+            return None;
+        }
+        let entry = Entry {
+            value: s.value.clone(),
+            etag: s.etag.clone(),
+            cache_status: "stale",
+        };
+        self.counters
+            .stale
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !g.refreshing.contains_key(key) {
+            self.counters
+                .refreshes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let generation = g.generation;
+            g.refreshing.insert(key.to_owned(), generation);
+            let me = self.clone();
+            let key = key.to_owned();
+            let loader = loader.clone();
+            tokio::spawn(async move {
+                if let Ok(v) = loader().await {
+                    let v = Arc::new(v);
+                    let etag = compute_etag(&v);
+                    me.store(&key, v, etag, hard, generation);
+                }
+                me.inner.lock().refreshing.remove(&key);
+            });
+        }
+        Some(entry)
+    }
+
+    /// `getOrLoadSnapshot(ns, params, loader, { ttlMs, bypass })`.
+    pub async fn snapshot(
+        self: &Arc<Self>,
+        ns: &str,
+        params: &Value,
+        loader: Loader,
+        ttl_ms: i64,
+        bypass: bool,
+    ) -> Result<Entry, String> {
+        let key = format!("snap:{}", Self::key(ns, params));
+        let ttl = ttl_ms.max(0);
+        if !bypass {
+            if let Some(hit) = self.peek_fixed(&key) {
+                return Ok(hit);
+            }
+            let lock = self.key_lock(&key);
+            let _guard = lock.lock().await;
+            if let Some(hit) = self.peek_fixed(&key) {
+                return Ok(hit);
+            }
+            return self.load(&key, &loader, ttl, false).await;
+        }
+        self.load(&key, &loader, ttl, true).await
+    }
+
+    fn peek_fixed(&self, key: &str) -> Option<Entry> {
+        let now = (self.clock)();
+        let mut g = self.inner.lock();
+        let s = g.map.get(key)?;
+        if now > s.expires {
+            g.map.remove(key);
+            return None;
+        }
+        self.counters
+            .hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Entry {
+            value: s.value.clone(),
+            etag: s.etag.clone(),
+            cache_status: "hit",
+        })
+    }
+}
+
+/// `sendCachedJson(req, res, status, payload, { etag, cacheStatus })`.
+pub fn send_cached_json(
+    meta: &RequestMeta,
+    status: StatusCode,
+    payload: &Value,
+    etag: Option<&str>,
+    cache_status: Option<&str>,
+) -> Response {
+    let tag = etag
+        .map(str::to_owned)
+        .unwrap_or_else(|| compute_etag(payload));
+    let set = |res: &mut Response| {
+        if let Ok(v) = HeaderValue::from_str(&tag) {
+            res.headers_mut().insert(header::ETAG, v);
+        }
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        );
+        if let Some(cs) = cache_status.and_then(|c| HeaderValue::from_str(c).ok()) {
+            res.headers_mut().insert("x-snapshot-cache", cs);
+        }
+    };
+    if let Some(inm) = meta.headers.get("if-none-match").filter(|s| !s.is_empty()) {
+        if matches_etag(inm, &tag) {
+            let mut res = Response::new(Body::empty());
+            *res.status_mut() = StatusCode::NOT_MODIFIED;
+            set(&mut res);
+            res.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            return res;
+        }
+    }
+    let mut res = json(status, payload);
+    set(&mut res);
+    res
+}

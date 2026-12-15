@@ -1,4 +1,5 @@
 use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig};
+use crate::control_plane::ControlPlaneRuntime;
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::{GatewayRole, HandoverCoordinator, InflightGuard};
 use crate::route_manifest::RouteOwnership;
@@ -261,6 +262,9 @@ pub struct GatewayHttpState {
     pub runtime_meta: Arc<GatewayRuntimeMeta>,
     /// Route ownership manifest: classifies every request forwarded to Node (observe only).
     pub route_ownership: Arc<RouteOwnership>,
+    /// Optional in-process Rust control plane (mounted only when at least one control-plane
+    /// route group is assigned to `rust` via `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
+    pub control_plane: Option<Arc<ControlPlaneRuntime>>,
 }
 
 impl GatewayHttpState {
@@ -294,11 +298,17 @@ impl GatewayHttpState {
             restoring: Arc::new(AtomicBool::new(restoring_env)),
             runtime_meta: Arc::new(GatewayRuntimeMeta::default()),
             route_ownership: Arc::new(RouteOwnership::embedded_default()),
+            control_plane: None,
         }
     }
 
     pub fn with_route_ownership(mut self, route_ownership: Arc<RouteOwnership>) -> Self {
         self.route_ownership = route_ownership;
+        self
+    }
+
+    pub fn with_control_plane(mut self, control_plane: Arc<ControlPlaneRuntime>) -> Self {
+        self.control_plane = Some(control_plane);
         self
     }
 
@@ -491,13 +501,23 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     }
 
     // 4. WebSocket Upgrade: native Rust `/v1/responses` when Codex/API dataplane is enabled,
-    //    otherwise transparent tunnel to hosted Node (covering all control-plane WS endpoints).
+    //    native Rust control-plane terminal/desktop/shell WS when its route group is `rust`,
+    //    otherwise transparent tunnel to hosted Node.
     if is_websocket_upgrade(req.headers()) {
         if (path == "/v1/responses" || path == "/responses")
             && state.dataplane.is_some()
             && (state.dataplane_platforms.codex || state.dataplane_platforms.api)
         {
             return handle_responses_websocket(&state, req, inflight).await;
+        }
+        if let Some(cp) = state.control_plane.as_ref() {
+            if state
+                .route_ownership
+                .should_serve_control_plane_ws_in_rust(&path)
+            {
+                let _inflight = inflight;
+                return cp.dispatch_ws(req).await;
+            }
         }
         return proxy_websocket_upgrade(&state, req, inflight).await;
     }
@@ -522,6 +542,21 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         if let Some(dp) = state.dataplane.as_ref() {
             return crate::google_ai_plan_routes::handle_panel_google_ai_plan(&state, dp, req)
                 .await;
+        }
+    }
+
+    // 4b'. Native Rust Control Plane (`/api/panel/*`, `/admin/*`, static `web/dist`) dispatched
+    //      strictly according to `RouteOwnership` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`).
+    if let Some(cp) = state.control_plane.as_ref() {
+        if state
+            .route_ownership
+            .should_serve_control_plane_http_in_rust(method.as_str(), &path)
+            || state
+                .route_ownership
+                .should_serve_static_console_in_rust(method.as_str(), &path)
+        {
+            let _inflight = inflight;
+            return cp.dispatch_http(req).await;
         }
     }
 
