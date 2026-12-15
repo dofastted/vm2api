@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "File-level business surface & runtime classification for the Node-to-Rust migration. Every file under src/ (excluding local-only gitignored secrets like src/lib/oauth/auth.js), every Rust crate under scheduler/crates/, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under scheduler/crates; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing). composition_roots are the only files allowed to import every surface (they wire the process together) and nothing may import them; node_shared_core is the leaf layer and must not import any surface. scripts/ci/check-surfaces.mjs enforces completeness and the per-surface freeze rule.",
+ "doc": "File-level business surface & runtime classification for the Node-to-Rust migration. Every file under src/ (excluding local-only gitignored secrets like src/lib/oauth/auth.js), every Rust crate under crates/<domain>/<crate>, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under crates/; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing). composition_roots are the only files allowed to import every surface (they wire the process together) and nothing may import them; node_shared_core is the leaf layer and must not import any surface. scripts/ci/check-surfaces.mjs enforces completeness and the per-surface freeze rule.",
  "states": ["node", "porting", "rust-canary", "rust", "retired"],
  "shared_runtime": {
   "composition_roots": [
@@ -36,9 +36,9 @@
    "src/lib/http/respond.mjs"
   ],
   "shared_schema_and_config": [
-   "src/config/",
-   "src/lib/db/pg/migrations-runner.mjs",
-   "src/lib/db/pg/pg-migrations/"
+   "config/",
+   "migrations/",
+   "src/lib/db/pg/migrations-runner.mjs"
   ],
   "retained_go": [
    "worker/",
@@ -216,7 +216,7 @@
    "id": "S1-panel-core",
    "phase": 2,
    "title": "Panel core (auth, sessions, 2FA, onboarding, health, static web/dist)",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["panel", "other"],
    "tables": ["panel_sessions", "users"],
    "node_paths": [
@@ -233,7 +233,7 @@
    "id": "S2-config",
    "phase": 2,
    "title": "Configuration (settings, routing, model-policy, intercept/distill rules, persona)",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["panel"],
    "tables": ["settings"],
    "node_paths": [
@@ -251,7 +251,7 @@
    "id": "S3-logs-stats",
    "phase": 2,
    "title": "Logs, usage statistics, dashboard rollups, evidence, JEV and refusal risk",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["panel"],
    "tables": [
     "account_lifetime_usage_archive",
@@ -301,7 +301,7 @@
    "id": "S4-access-integration",
    "phase": 2,
    "title": "Access control and external integration API (users, api-keys, groups, /api/integration/v1)",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["integration", "panel"],
    "tables": [
     "api_key_pool_bindings",
@@ -329,7 +329,7 @@
    "id": "S5-accounts-egress",
    "phase": 2,
    "title": "Accounts, proxies, API endpoints, and Anthropic direct console",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["panel"],
    "tables": [
     "account_allocations",
@@ -368,7 +368,7 @@
    "id": "S6-ops",
    "phase": 2,
    "title": "Operations (backups, notify, update/changelog, database metrics, wrap-cli, kernel catalog)",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["panel"],
    "tables": [
     "backup_records",
@@ -397,7 +397,7 @@
    "id": "S7-oauth-credentials",
    "phase": 2,
    "title": "OAuth login flows, setup-token, live credential view, and credential lifecycles",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["oauth"],
    "tables": [
     "codex_slot_runtime",
@@ -420,7 +420,7 @@
    "id": "S8-gemini-host",
    "phase": 2,
    "title": "Gemini host management, environments, and subscriptions",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["gemini_host"],
    "tables": ["gemini_environment_owners"],
    "node_paths": [
@@ -434,7 +434,7 @@
    "id": "S9-billing-shop",
    "phase": 2,
    "title": "Billing, pricing overrides, artifacts, and CRAG shop/subscriptions",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["billing_shop"],
    "tables": ["crag_shop_orders", "redeem_codes"],
    "node_paths": [
@@ -458,7 +458,7 @@
    "id": "S10-vm-cluster",
    "phase": 2,
    "title": "VM slots, cluster orchestration, AFO, kernel supervisors, and desktop/shell WebSockets",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["vm_cluster"],
    "tables": [
     "cluster_node_direct_links",

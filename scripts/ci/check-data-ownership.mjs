@@ -9,9 +9,9 @@
  *   node scripts/ci/check-data-ownership.mjs --print    print the observed writers as JSON
  *
  * Limits, by design: it reads source text, so it sees INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE
- * with a literal table name that exists in src/lib/db/pg/pg-migrations, and nothing assembled at run time, except
+ * with a literal table name that exists in migrations/, and nothing assembled at run time, except
  * the call sites of Rust's build_unnest_insert_sql("<table>", ..) (see SIDE_WRITE_PATTERNS). Scanned:
- * src and scheduler/crates. Not scanned: Node tests and scripts (tooling), Rust test code (tests.rs,
+ * src and crates. Not scanned: Node tests and scripts (tooling), Rust test code (tests.rs,
  * tests/, everything after the first #[cfg(test)] line, so SQL placed after a test module is invisible).
  */
 import fs from 'node:fs'
@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url'
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const SIDES = {
   node: { dir: 'src', ext: '.mjs' },
-  rust: { dir: 'scheduler/crates', ext: '.rs' },
+  rust: { dir: 'crates', ext: '.rs' },
 }
 const WRITE_PATTERNS = [
   /\binsert\s+into\s+(?:only\s+)?(?:\\?")?([a-z_][a-z0-9_]*)/gi,
@@ -38,7 +38,8 @@ const SIDE_WRITE_PATTERNS = {
 }
 
 export function tablesFromMigrations(root = REPO_ROOT) {
-  const dir = path.join(root, 'src', 'lib', 'db', 'pg', 'pg-migrations')
+  const rootDir = path.join(root, 'migrations')
+  const dir = fs.existsSync(rootDir) ? rootDir : path.join(root, 'src', 'lib', 'db', 'pg', 'pg-migrations')
   const out = new Set()
   for (const file of fs.readdirSync(dir)) {
     if (!file.endsWith('.sql')) continue

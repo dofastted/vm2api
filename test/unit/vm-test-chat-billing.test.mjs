@@ -47,7 +47,7 @@ function seedVm(root, id = 'vm-01') {
 }
 
 function seedRouting(root, routing = {}) {
-  const configDir = path.join(root, 'src', 'config')
+  const configDir = path.join(root, 'config')
   fs.mkdirSync(configDir, { recursive: true })
   fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify(routing))
 }
@@ -363,9 +363,9 @@ test('runVmTestChat reports cli-hop when slot engine is rust', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-cli-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedVm(root, 'vm-13')
-  fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true })
   fs.writeFileSync(
-    path.join(root, 'src/config/routing.json'),
+    path.join(root, 'config/routing.json'),
     JSON.stringify({ inference: { engine: 'rust', fallback_to_go: false, strict: true } }),
   )
   const { baseUrl, calls } = await startLoopbackServer(t, () => ({
@@ -403,9 +403,9 @@ test('runVmTestChat reports crag dataplane when routing says crag', async (t) =>
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-crag-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedVm(root, 'vm-13')
-  fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true })
   fs.writeFileSync(
-    path.join(root, 'src/config/routing.json'),
+    path.join(root, 'config/routing.json'),
     JSON.stringify({
       inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2', fallback_to_go: false, strict: true },
     }),
@@ -443,9 +443,9 @@ test('runVmTestChat never spoofs official Claude Code headers or bypasses system
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-no-spoof-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedVm(root, 'vm-oauth-01')
-  fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true })
   fs.writeFileSync(
-    path.join(root, 'src/config/routing.json'),
+    path.join(root, 'config/routing.json'),
     JSON.stringify({
       compatibility: { persona_preset: 'official_full' },
     }),

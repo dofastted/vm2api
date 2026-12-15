@@ -172,7 +172,10 @@ export async function updateCrag(
   const lock = path.join(base, '.update-lock')
   fs.mkdirSync(lock, { mode: 0o700 })
   try {
-    const routing = JSON.parse(fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'))
+    const routingPath = fs.existsSync(path.join(root, 'config/routing.json'))
+      ? path.join(root, 'config/routing.json')
+      : path.join(root, 'src/config/routing.json')
+    const routing = JSON.parse(fs.readFileSync(routingPath, 'utf8'))
     const inventory = cragUpdateInventory(root, routing)
     const targetArch = cragTargetArch(root)
     const storeRoot = resolveHostSharedStoreDir(root)

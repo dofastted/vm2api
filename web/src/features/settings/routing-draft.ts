@@ -43,7 +43,7 @@ export const READONLY_ROUTING_KEYS = new Set([
   'max_body_mib',
 ])
 
-/** 与后端 DEFAULT_POOL_ROUTING 及 src/config/routing.json 预置默认值一致。 */
+/** 与后端 DEFAULT_POOL_ROUTING 及 config/routing.json 预置默认值一致。 */
 export const POOL_DEFAULTS = {
   queue_max: 50,
   fallback_wait_timeout_ms: 30000,
@@ -1096,7 +1096,11 @@ export function computePendingCards(
         ),
       gates:
         dqOpenai.limit_5h !== sqOpenai.limit_5h ||
-        dqOpenai.limit_7d !== sqOpenai.limit_7d,
+        dqOpenai.limit_7d !== sqOpenai.limit_7d ||
+        (dqOpenai.new_session_ratio ?? 0) !==
+          (sqOpenai.new_session_ratio ?? 0) ||
+        (dqOpenai.daily_session_limit ?? 0) !==
+          (sqOpenai.daily_session_limit ?? 0),
       concurrency: dqOpenai.max_concurrency !== sqOpenai.max_concurrency,
       rpm: dqOpenai.max_rpm !== sqOpenai.max_rpm,
       sessions: dqOpenai.max_sessions !== sqOpenai.max_sessions,

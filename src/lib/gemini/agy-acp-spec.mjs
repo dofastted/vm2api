@@ -1,6 +1,6 @@
 /**
  * Single source of truth (SSOT) loader and dynamic policy resolver for the
- * Gemini / CRAGGemini ACP protocol spec (`src/config/agy-acp-spec.json`,
+ * Gemini / CRAGGemini ACP protocol spec (`config/agy-acp-spec.json`,
  * synced byte-identically into `antigravity-cli-proxy/src/acp_spec.json`).
  *
  * Runtime override precedence (highest -> lowest):
@@ -8,7 +8,7 @@
  *    `prompt_overflow_policy`, `extra_allowed_body_keys`, `min_agy_version`).
  * 2. Panel routing config `routing.gemini.acp_overrides` (hot-editable via PUT /api/panel/routing).
  * 3. External spec JSON override via `process.env.KIN_AGY_ACP_SPEC_PATH`.
- * 4. Bundled `src/config/agy-acp-spec.json`.
+ * 4. Bundled `config/agy-acp-spec.json`.
  */
 
 import crypto from 'node:crypto'
@@ -19,7 +19,13 @@ import { fileURLToPath } from 'node:url'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
-export const DEFAULT_AGY_ACP_SPEC_PATH = path.resolve(__dirname, '..', '..', 'config', 'agy-acp-spec.json')
+const ROOT_AGY_ACP_SPEC_PATH = path.resolve(__dirname, '..', '..', '..', 'config', 'agy-acp-spec.json')
+const LEGACY_AGY_ACP_SPEC_PATH = path.resolve(__dirname, '..', '..', 'config', 'agy-acp-spec.json')
+export const DEFAULT_AGY_ACP_SPEC_PATH = fs.existsSync(ROOT_AGY_ACP_SPEC_PATH)
+  ? ROOT_AGY_ACP_SPEC_PATH
+  : fs.existsSync(LEGACY_AGY_ACP_SPEC_PATH)
+    ? LEGACY_AGY_ACP_SPEC_PATH
+    : ROOT_AGY_ACP_SPEC_PATH
 
 export const AGY_ACP_OVERFLOW_POLICIES = Object.freeze(['truncate', 'reject'])
 

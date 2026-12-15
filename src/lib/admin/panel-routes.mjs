@@ -351,7 +351,7 @@ import { withSlotMaintenance } from '../vm/slot-maintenance.mjs'
 import { clearActiveVmFromDb, removeVmFromDb } from '../vm/vm-db-sync.mjs'
 import { renameVmIdAsync } from '../vm/vm-rename.mjs'
 import { normalizeCredentialMode } from '../oauth/credential-mode.mjs'
-import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm } from '../core/config.mjs'
+import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm, resolveProjectConfigFile } from '../core/config.mjs'
 import {
   OS_CATALOG,
   kernelForIndex,
@@ -1744,7 +1744,7 @@ export function createPanelHandler(ctx) {
   }
 
   function rulesFile() {
-    return path.join(cfg.paths.root, 'config', 'intercept-rules.json')
+    return resolveProjectConfigFile('intercept-rules.json', cfg?.paths?.project || cfg?.paths?.root)
   }
 
   function reloadRules() {
@@ -1758,8 +1758,8 @@ export function createPanelHandler(ctx) {
   }
 
   function distillFile() {
-    const base = cfg?.paths?.root || cfg?.paths?.project
-    return base ? path.join(base, 'config', 'distill-rules.json') : null
+    const base = cfg?.paths?.project || cfg?.paths?.root
+    return base ? resolveProjectConfigFile('distill-rules.json', base) : null
   }
 
   async function reloadDistill() {

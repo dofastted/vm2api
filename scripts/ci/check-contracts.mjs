@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
 // [source of truth, vendored copy].
-export const COPY_PAIRS = [['contracts/routes.json', 'scheduler/crates/gateway-bin/assets/routes.json']]
+export const COPY_PAIRS = [['contracts/routes.json', 'crates/gateway/gateway-bin/assets/routes.json']]
 
 export const SCHEDULER_DOCKERFILES = ['Dockerfile', 'deploy/Dockerfile.arm64-control']
 
@@ -258,9 +258,9 @@ function stripRustCommentsAndCfgTest(source) {
 }
 
 export function findCrossDirRustIncludes(root = REPO_ROOT) {
-  const schedDir = path.join(root, 'scheduler')
-  if (!fs.existsSync(schedDir)) return []
-  const rsFiles = listRustSources(schedDir)
+  const cratesDir = path.join(root, 'crates')
+  if (!fs.existsSync(cratesDir)) return []
+  const rsFiles = listRustSources(cratesDir)
   const includeRe = /\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)/g
   const results = []
   for (const rsFile of rsFiles) {
@@ -270,12 +270,11 @@ export function findCrossDirRustIncludes(root = REPO_ROOT) {
     for (const m of stripped.matchAll(includeRe)) {
       const includeArg = m[1]
       const resolved = path.resolve(path.dirname(rsFile), includeArg)
-      const relToSched = path.relative(schedDir, resolved)
-      if (!relToSched.startsWith('..') && !path.isAbsolute(relToSched)) continue
+      const relToCrates = path.relative(cratesDir, resolved)
+      if (!relToCrates.startsWith('..') && !path.isAbsolute(relToCrates)) continue
       const repoRel = path.relative(root, resolved).split(path.sep).join('/')
       const rsRel = path.relative(root, rsFile).split(path.sep).join('/')
-      const relFromSched = path.relative(schedDir, rsFile).split(path.sep).join('/')
-      results.push({ rsFile: rsRel, relFromSched, includeArg, repoRel })
+      results.push({ rsFile: rsRel, includeArg, repoRel })
     }
   }
   return results
@@ -334,12 +333,30 @@ function parseSchedulerStageCopies(dockerfileBody) {
   return { workdir, copies }
 }
 
+function resolveCopiedContainerPath(stage, repoRel) {
+  for (const { src, dest, destEndsSlash } of stage.copies) {
+    if (src === '.' || src === '') {
+      return path.posix.join(dest, repoRel)
+    }
+    if (src === repoRel) {
+      return destEndsSlash ? path.posix.join(dest, path.posix.basename(src)) : dest
+    }
+    if (repoRel.startsWith(`${src}/`)) {
+      const subPath = repoRel.slice(src.length + 1)
+      return path.posix.join(dest, subPath)
+    }
+  }
+  return null
+}
+
 function isIncludedFileCovered(stage, includeEntry) {
-  const containerPath = path.posix.resolve(
-    path.posix.dirname(path.posix.join(stage.workdir, includeEntry.relFromSched)),
-    includeEntry.includeArg,
-  )
+  const rsContainerPath = resolveCopiedContainerPath(stage, includeEntry.rsFile)
+  if (!rsContainerPath) return false
+  const containerPath = path.posix.resolve(path.posix.dirname(rsContainerPath), includeEntry.includeArg)
   return stage.copies.some(({ src, dest, destEndsSlash }) => {
+    if (src === '.' || src === '') {
+      return path.posix.join(dest, includeEntry.repoRel) === containerPath
+    }
     if (src === includeEntry.repoRel) {
       if (dest === containerPath) return true
       if (destEndsSlash && path.posix.join(dest, path.posix.basename(src)) === containerPath) return true

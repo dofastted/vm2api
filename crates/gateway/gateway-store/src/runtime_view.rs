@@ -1,0 +1,2210 @@
+use crate::auth::{current_time_ms, ms_to_iso, parse_iso_to_ms};
+use crate::cache::GatewayCache;
+use crate::config::StoreConfig;
+use crate::db::StoreDatabase;
+use crate::error::StoreError;
+use crate::models::{
+    ApiEndpointKeyRecord, ApiEndpointRecord, ModelStateRecord, RoutingSnapshot, VmRuntimeRecord,
+};
+use crate::traits::FleetSnapshotStore;
+use arc_swap::ArcSwap;
+use compact_str::CompactString;
+use dashmap::DashMap;
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+const RESERVED_VM_IDS: &[&str] = &["active", "create", "create-options", "import", "package"];
+const DEFAULT_MTIME_FALLBACK_INTERVAL_MS: u64 = 2_000;
+const MAX_CACHED_FILES: usize = 1_024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStatSig {
+    len: u64,
+    mtime_nanos: u128,
+}
+
+impl FileStatSig {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        let len = meta.len();
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(Self { len, mtime_nanos })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedFileEntry {
+    text: Arc<str>,
+    sig: FileStatSig,
+}
+
+pub fn is_reserved_vm_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.is_empty() || RESERVED_VM_IDS.contains(&lower.as_str()) || lower.ends_with("-chat")
+}
+
+pub fn is_vm_record_file(name: &str) -> bool {
+    if !name.ends_with(".json") || name.starts_with('.') {
+        return false;
+    }
+    let stem = &name[..name.len() - 5];
+    !is_reserved_vm_id(stem)
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeViewConfig {
+    pub project_root: PathBuf,
+    pub routing_file: PathBuf,
+    pub mtime_fallback_interval: Duration,
+    pub enable_watcher: bool,
+}
+
+impl RuntimeViewConfig {
+    pub fn from_store_config(cfg: &StoreConfig) -> Self {
+        let routing_file = if cfg.routing_file.is_absolute() {
+            cfg.routing_file.clone()
+        } else {
+            let candidate = cfg.project_root.join(&cfg.routing_file);
+            if !candidate.exists()
+                && cfg.routing_file == std::path::Path::new("config/routing.json")
+            {
+                let legacy = cfg
+                    .project_root
+                    .join("src")
+                    .join("config")
+                    .join("routing.json");
+                if legacy.exists() { legacy } else { candidate }
+            } else {
+                candidate
+            }
+        };
+        Self {
+            project_root: cfg.project_root.clone(),
+            routing_file,
+            mtime_fallback_interval: Duration::from_millis(DEFAULT_MTIME_FALLBACK_INTERVAL_MS),
+            enable_watcher: true,
+        }
+    }
+}
+
+struct RuntimeViewInner {
+    project_root: PathBuf,
+    routing_file: PathBuf,
+    vms_dir: PathBuf,
+    routing: ArcSwap<RoutingSnapshot>,
+    routing_sig: Mutex<Option<FileStatSig>>,
+    routing_version: AtomicU64,
+    vms: DashMap<CompactString, Arc<VmRuntimeRecord>>,
+    vm_db_states: DashMap<CompactString, VmDbRuntimeOverlay>,
+    vm_sigs: DashMap<PathBuf, FileStatSig>,
+    api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
+    file_cache: DashMap<PathBuf, CachedFileEntry>,
+    watched_dirs: Mutex<HashSet<PathBuf>>,
+    /// Parent dirs of newly cached files waiting for an inotify watch. They are registered off
+    /// the request path (see `register_pending_watches`) because `Watcher::watch` blocks until
+    /// the notify thread acknowledges it.
+    pending_watch_dirs: Mutex<HashSet<PathBuf>>,
+    watcher: Mutex<Option<RecommendedWatcher>>,
+    closed: AtomicBool,
+}
+
+/// Lock-free in-memory runtime state store for `routing.json`, `vms/*.json`,
+/// `api_endpoints`, and cached credential/token files (`cli-home/credentials.json`,
+/// `worker/config.json`) backed by `notify` (inotify) + mtime fallback.
+///
+/// Guarantees ZERO per-request synchronous disk I/O on hot paths.
+pub struct RuntimeViewStore {
+    inner: Arc<RuntimeViewInner>,
+    db: Option<StoreDatabase>,
+}
+
+impl RuntimeViewStore {
+    pub fn new(
+        config: RuntimeViewConfig,
+        db: Option<StoreDatabase>,
+        cache: Option<Arc<GatewayCache>>,
+    ) -> Result<Arc<Self>, StoreError> {
+        let vms_dir = config.project_root.join("vms");
+        let inner = Arc::new(RuntimeViewInner {
+            project_root: config.project_root,
+            routing_file: config.routing_file,
+            vms_dir,
+            routing: ArcSwap::from_pointee(RoutingSnapshot {
+                version: 0,
+                loaded_at_ms: current_time_ms(),
+                raw: serde_json::Value::Object(serde_json::Map::new()),
+            }),
+            routing_sig: Mutex::new(None),
+            routing_version: AtomicU64::new(0),
+            vms: DashMap::new(),
+            vm_db_states: DashMap::new(),
+            vm_sigs: DashMap::new(),
+            api_endpoints: DashMap::new(),
+            file_cache: DashMap::new(),
+            watched_dirs: Mutex::new(HashSet::new()),
+            pending_watch_dirs: Mutex::new(HashSet::new()),
+            watcher: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        });
+
+        let store = Arc::new(Self {
+            inner: Arc::clone(&inner),
+            db,
+        });
+
+        // Initial warm load from disk (startup only).
+        inner.reload_routing_if_changed();
+        inner.reload_all_vms();
+
+        if config.enable_watcher {
+            store.start_watcher();
+        }
+
+        // Start mtime fallback polling task if inside a Tokio runtime.
+        if tokio::runtime::Handle::try_current().is_ok()
+            && !config.mtime_fallback_interval.is_zero()
+        {
+            let poll_inner = Arc::clone(&inner);
+            let interval = config
+                .mtime_fallback_interval
+                .max(Duration::from_millis(50));
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if poll_inner.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let target = Arc::clone(&poll_inner);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        target.poll_mtime_fallback();
+                    })
+                    .await;
+                }
+            });
+        }
+
+        // Wire cache invalidation listener (`sched:` / `entity:` / `vm:` / `account:`).
+        if let Some(cache) = cache {
+            let store_weak = Arc::downgrade(&store);
+            cache.register_listener(move |prefixes, _reason| {
+                let hit_ep = prefixes
+                    .iter()
+                    .any(|p| p.starts_with("sched:") || p.starts_with("entity:"));
+                let hit_vm = prefixes.iter().any(|p| {
+                    p.starts_with("sched:")
+                        || p.starts_with("entity:")
+                        || p.starts_with("vm:")
+                        || p.starts_with("account:")
+                });
+                if !hit_ep && !hit_vm {
+                    return;
+                }
+                if let Some(s) = store_weak.upgrade() {
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        rt.spawn(async move {
+                            if hit_ep {
+                                let _ = s.refresh_api_endpoints_from_db().await;
+                            }
+                            if hit_vm {
+                                let _ = s.refresh_vm_runtime_states_from_db().await;
+                            }
+                        });
+                    }
+                }
+            });
+        }
+
+        Ok(store)
+    }
+
+    fn start_watcher(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        let watcher_res = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+            let Ok(event) = res else {
+                return;
+            };
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if inner.closed.load(Ordering::Acquire) {
+                return;
+            }
+            inner.handle_fs_event(&event);
+        });
+
+        match watcher_res {
+            Ok(mut watcher) => {
+                let mut watched = self.inner.watched_dirs.lock();
+                if let Some(parent) = self.inner.routing_file.parent() {
+                    if parent.exists() && watcher.watch(parent, RecursiveMode::NonRecursive).is_ok()
+                    {
+                        watched.insert(parent.to_path_buf());
+                    }
+                }
+                // `vms/` holds one home tree per slot (>100k directories on production). A
+                // recursive watch adds an inotify watch per directory and floods the notify thread,
+                // so only the top level is watched here; credential directories are added lazily
+                // by `watch_parent_dir`.
+                if self.inner.vms_dir.exists()
+                    && watcher
+                        .watch(&self.inner.vms_dir, RecursiveMode::NonRecursive)
+                        .is_ok()
+                {
+                    watched.insert(self.inner.vms_dir.clone());
+                }
+                *self.inner.watcher.lock() = Some(watcher);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "notify watcher unavailable, relying on mtime fallback");
+            }
+        }
+    }
+
+    /// Queue `path`'s parent directory for an inotify watch without waiting on the notify
+    /// thread: this runs on the request path, where blocking would stall a Tokio worker. Until
+    /// the watch is in place the mtime fallback keeps the cached file fresh.
+    fn watch_parent_dir(&self, path: &Path) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if self.inner.watched_dirs.lock().contains(parent) {
+            return;
+        }
+        if !self
+            .inner
+            .pending_watch_dirs
+            .lock()
+            .insert(parent.to_path_buf())
+        {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                drop(handle.spawn_blocking(move || inner.register_pending_watches()));
+            }
+            Err(_) => inner.register_pending_watches(),
+        }
+    }
+
+    /// Trigger an immediate mtime check & reload across `routing.json`, `vms/*.json`,
+    /// and all cached files (useful for explicit refreshes and deterministic tests).
+    pub fn refresh_files_now(&self) {
+        self.inner.poll_mtime_fallback();
+    }
+
+    /// Manually upsert an `ApiEndpointRecord` into the in-memory view.
+    pub fn upsert_api_endpoint(&self, record: ApiEndpointRecord) {
+        self.inner
+            .api_endpoints
+            .insert(record.id.clone(), Arc::new(record));
+    }
+
+    /// Load hydrated `api_endpoints` + `api_endpoint_keys` + `api_endpoint_models` asynchronously from DB.
+    pub async fn refresh_api_endpoints_from_db(&self) -> Result<usize, StoreError> {
+        let Some(ref db) = self.db else {
+            return Ok(self.inner.api_endpoints.len());
+        };
+        let records = match db {
+            StoreDatabase::Postgres(pool) => load_api_endpoints_pg(pool).await?,
+        };
+        let count = records.len();
+        let live_ids: HashSet<CompactString> = records.iter().map(|r| r.id.clone()).collect();
+        for rec in records {
+            self.inner
+                .api_endpoints
+                .insert(rec.id.clone(), Arc::new(rec));
+        }
+        self.inner
+            .api_endpoints
+            .retain(|id, _| live_ids.contains(id));
+        Ok(count)
+    }
+
+    /// Persist `api_endpoint_keys.cooldown_until` (when DB-backed) and patch the in-memory
+    /// `ApiEndpointRecord` immediately so upstream failover observes key cooldowns right away.
+    pub async fn set_api_endpoint_key_cooldown(
+        &self,
+        key_id: &str,
+        cooldown_until_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        let trimmed = key_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let db_updated = if let Some(ref db) = self.db {
+            persist_api_endpoint_key_cooldown(db, trimmed, cooldown_until_ms).await?
+        } else {
+            false
+        };
+        let now_ms = current_time_ms();
+        let mut mem_updated = false;
+        let ep_ids: Vec<CompactString> = self
+            .inner
+            .api_endpoints
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for ep_id in ep_ids {
+            if let Some(mut entry) = self.inner.api_endpoints.get_mut(&ep_id) {
+                let mut ep = (**entry).clone();
+                let mut touched = false;
+                for k in &mut ep.api_key_entries {
+                    if k.id.as_str() == trimmed {
+                        k.cooldown_until_ms = cooldown_until_ms;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    let (api_key, proxy_url) =
+                        select_legacy_endpoint_key(&ep.api_key_entries, ep.disable_cooling, now_ms);
+                    ep.api_key = api_key;
+                    ep.proxy_url = proxy_url;
+                    *entry = Arc::new(ep);
+                    mem_updated = true;
+                }
+            }
+        }
+        Ok(db_updated || mem_updated)
+    }
+
+    /// Load `accounts.extra` (`unified.model_denied_until`, `allowed_models`, Gemini group fields)
+    /// and `account_runtime.model_states_json` from DB, overlaying them onto in-memory `vms`.
+    pub async fn refresh_vm_runtime_states_from_db(&self) -> Result<usize, StoreError> {
+        let Some(ref db) = self.db else {
+            return Ok(self.inner.vms.len());
+        };
+        let overlays = match db {
+            StoreDatabase::Postgres(pool) => load_vm_db_overlays_pg(pool).await?,
+        };
+        let count = overlays.len();
+        let live_ids: HashSet<CompactString> = overlays.keys().cloned().collect();
+        for (vm_id, overlay) in &overlays {
+            self.inner
+                .vm_db_states
+                .insert(vm_id.clone(), overlay.clone());
+            if let Some(mut existing) = self.inner.vms.get_mut(vm_id) {
+                let mut rec = (**existing).clone();
+                apply_vm_db_overlay(&mut rec, overlay);
+                *existing = Arc::new(rec);
+            } else if overlay.has_account_row {
+                let routing = self.inner.routing.load();
+                let rec = synthesize_vm_record_from_overlay(
+                    &self.inner.project_root,
+                    vm_id.as_str(),
+                    overlay,
+                    &routing.raw,
+                );
+                self.inner.vms.insert(vm_id.clone(), Arc::new(rec));
+            }
+        }
+        self.inner
+            .vm_db_states
+            .retain(|id, _| live_ids.contains(id));
+        Ok(count)
+    }
+
+    /// Read any cached file (e.g. `cli-home/credentials.json` or `worker/config.json`) without
+    /// per-request disk syscalls once cached.
+    pub fn read_file_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+        if let Some(entry) = self.inner.file_cache.get(path) {
+            return Ok(Arc::clone(&entry.text));
+        }
+        let sig = FileStatSig::from_path(path).ok_or_else(|| {
+            StoreError::NotFound(format!("cached file not found: {}", path.display()))
+        })?;
+        let text: Arc<str> = Arc::from(fs::read_to_string(path)?);
+        if self.inner.file_cache.len() >= MAX_CACHED_FILES {
+            if let Some(victim) = self.inner.file_cache.iter().next().map(|e| e.key().clone()) {
+                self.inner.file_cache.remove(&victim);
+            }
+        }
+        self.inner.file_cache.insert(
+            path.to_path_buf(),
+            CachedFileEntry {
+                text: Arc::clone(&text),
+                sig,
+            },
+        );
+        self.watch_parent_dir(path);
+        Ok(text)
+    }
+
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        *self.inner.watcher.lock() = None;
+    }
+}
+
+impl Drop for RuntimeViewStore {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl FleetSnapshotStore for RuntimeViewStore {
+    fn routing(&self) -> Arc<RoutingSnapshot> {
+        self.inner.routing.load_full()
+    }
+
+    fn routing_file_path(&self) -> Option<PathBuf> {
+        Some(self.inner.routing_file.clone())
+    }
+
+    fn reload_routing_now(&self) {
+        self.inner.reload_routing_forced();
+    }
+
+    fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+        self.inner.vms.get(vm_id).map(|e| Arc::clone(e.value()))
+    }
+
+    fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+        self.inner
+            .vms
+            .iter()
+            .map(|e| Arc::clone(e.value()))
+            .collect()
+    }
+
+    fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+        self.inner
+            .api_endpoints
+            .get(id)
+            .map(|e| Arc::clone(e.value()))
+    }
+
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        self.inner
+            .api_endpoints
+            .iter()
+            .map(|e| Arc::clone(e.value()))
+            .collect()
+    }
+
+    fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+        self.read_file_cached(path)
+    }
+}
+
+impl RuntimeViewInner {
+    /// Add inotify watches for the queued credential directories. Blocks on the notify thread,
+    /// so it must only run on a blocking thread (or outside a runtime), never on a Tokio worker.
+    /// `watched_dirs` is not held across `watch()` so the request path never waits on it.
+    fn register_pending_watches(&self) {
+        let dirs: Vec<PathBuf> = self.pending_watch_dirs.lock().drain().collect();
+        for dir in dirs {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if self.watched_dirs.lock().contains(&dir) || !dir.exists() {
+                continue;
+            }
+            let watched = match self.watcher.lock().as_mut() {
+                Some(watcher) => watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok(),
+                None => return,
+            };
+            if watched {
+                self.watched_dirs.lock().insert(dir);
+            }
+        }
+    }
+
+    fn handle_fs_event(&self, event: &Event) {
+        let mut routing_touched = false;
+
+        // Only events that name a file we track do any work. Everything else a watched
+        // directory emits (logs, sessions, `.tmp` files, subdirectories) is ignored: rescanning
+        // every cached file per event saturates the notify thread. A renamed-over target is
+        // reported under its own path, and `poll_mtime_fallback` covers whole-directory swaps.
+        for path in &event.paths {
+            if path == &self.routing_file
+                || path.file_name() == self.routing_file.file_name()
+                    && path.parent() == self.routing_file.parent()
+            {
+                routing_touched = true;
+            }
+            if path.parent() == Some(self.vms_dir.as_path())
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(is_vm_record_file)
+                    .unwrap_or(false)
+            {
+                self.reload_single_vm_file(path);
+            }
+            if self.file_cache.contains_key(path) {
+                self.refresh_cached_file(path);
+            }
+        }
+
+        if routing_touched {
+            self.reload_routing_if_changed();
+        }
+    }
+
+    fn poll_mtime_fallback(&self) {
+        self.reload_routing_if_changed();
+        self.reload_all_vms();
+        self.refresh_all_cached_files();
+    }
+
+    fn reload_routing_if_changed(&self) {
+        self.reload_routing_inner(false);
+    }
+
+    fn reload_routing_forced(&self) {
+        self.reload_routing_inner(true);
+    }
+
+    fn reload_routing_inner(&self, force: bool) {
+        let Some(sig) = FileStatSig::from_path(&self.routing_file) else {
+            return;
+        };
+        if !force {
+            let prev = self.routing_sig.lock();
+            if *prev == Some(sig) {
+                return;
+            }
+        }
+        let Ok(raw_text) = fs::read_to_string(&self.routing_file) else {
+            return;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_text) else {
+            return;
+        };
+        let version = self.routing_version.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.routing_sig.lock() = Some(sig);
+        let inherited_dataplane_changed = inherited_kernel_dataplane(&self.routing.load().raw)
+            != inherited_kernel_dataplane(&parsed);
+        self.routing.store(Arc::new(RoutingSnapshot {
+            version,
+            loaded_at_ms: current_time_ms(),
+            raw: parsed,
+        }));
+        if inherited_dataplane_changed {
+            // VM records that omit `dataplane` inherit `routing.inference.dataplane`: re-parse them.
+            self.vm_sigs.clear();
+            self.reload_all_vms();
+        }
+    }
+
+    fn reload_all_vms(&self) {
+        if !self.vms_dir.exists() {
+            return;
+        }
+        let Ok(read_dir) = fs::read_dir(&self.vms_dir) else {
+            return;
+        };
+        let mut live_ids = HashSet::new();
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_vm_record_file(name) {
+                continue;
+            }
+            if let Some(id) = self.reload_single_vm_file(&path) {
+                live_ids.insert(id);
+            }
+        }
+        self.vms
+            .retain(|id, _| live_ids.contains(id) || self.vm_db_states.contains_key(id));
+    }
+
+    fn reload_single_vm_file(&self, path: &Path) -> Option<CompactString> {
+        let Some(sig) = FileStatSig::from_path(path) else {
+            // File deleted: derive id from stem and remove.
+            self.vm_sigs.remove(path);
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                self.vms.remove(stem);
+            }
+            return None;
+        };
+        if self.vm_sigs.get(path).map(|s| *s == sig).unwrap_or(false) {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if self.vms.contains_key(stem) {
+                    return Some(CompactString::from(stem));
+                }
+            }
+        }
+        let text = fs::read_to_string(path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let routing = self.routing.load();
+        let mut rec = parse_vm_runtime_record(&self.project_root, &val, &routing.raw)?;
+        let id = rec.vm_id.clone();
+        if let Some(overlay) = self.vm_db_states.get(&id) {
+            apply_vm_db_overlay(&mut rec, overlay.value());
+        }
+        self.vm_sigs.insert(path.to_path_buf(), sig);
+        self.vms.insert(id.clone(), Arc::new(rec));
+        Some(id)
+    }
+
+    fn refresh_all_cached_files(&self) {
+        let keys: Vec<PathBuf> = self.file_cache.iter().map(|e| e.key().clone()).collect();
+        for path in keys {
+            self.refresh_cached_file(&path);
+        }
+    }
+
+    fn refresh_cached_file(&self, path: &Path) {
+        let Some(sig) = FileStatSig::from_path(path) else {
+            self.file_cache.remove(path);
+            return;
+        };
+        if self
+            .file_cache
+            .get(path)
+            .map(|e| e.sig == sig)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Ok(text) = fs::read_to_string(path) {
+            self.file_cache.insert(
+                path.to_path_buf(),
+                CachedFileEntry {
+                    text: Arc::from(text),
+                    sig,
+                },
+            );
+        }
+    }
+}
+
+fn is_kvm_runtime_type(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("kvm")
+        || trimmed.eq_ignore_ascii_case("qemu")
+        || trimmed.eq_ignore_ascii_case("libvirt")
+}
+
+/// `normalizeKernelDataplane(raw)` (`vm2_slot::engine`): canonical Claude kernel dataplane, or
+/// `None` for an inherit word (`""` / `inherit` / `global` / `default` / `auto`) or unknown value.
+fn normalize_kernel_dataplane_word(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "wrap" | "cli-node" | "native-messages" | "nativemessages" => Some("wrap"),
+        "cc" | "cc-node" => Some("cc"),
+        "crag" | "official-cli" | "official-cc" | "claude-code" => Some("crag"),
+        _ => None,
+    }
+}
+
+/// Global kernel dataplane inherited by VM records without an explicit one:
+/// `routing.inference.dataplane`, falling back to `"wrap"` (`resolveKernelDataplane`).
+fn inherited_kernel_dataplane(routing: &serde_json::Value) -> &'static str {
+    routing
+        .get("inference")
+        .and_then(|i| i.get("dataplane"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_kernel_dataplane_word)
+        .unwrap_or("wrap")
+}
+
+/// Resolve a VM record's `dataplane` with `vm2_slot::engine::resolve_kernel_dataplane` parity:
+/// canonical kernel names are normalized; gateway-local transports (`shm`, `http`, `http_mock`,
+/// `acp_http`, ...) are kept verbatim; a missing or inherit value inherits the routing default.
+fn resolve_vm_dataplane(raw: Option<&str>, routing: &serde_json::Value) -> CompactString {
+    let raw = raw.map(str::trim).unwrap_or("");
+    if let Some(canonical) = normalize_kernel_dataplane_word(raw) {
+        return CompactString::const_new(canonical);
+    }
+    let lowered = raw.to_ascii_lowercase();
+    if matches!(
+        lowered.as_str(),
+        "" | "inherit" | "global" | "default" | "auto"
+    ) {
+        return CompactString::const_new(inherited_kernel_dataplane(routing));
+    }
+    CompactString::from(raw)
+}
+
+/// Kernel capabilities from a slot record (`collectVmHealthCapabilities` record sources):
+/// `kernel_installation` / `workerStatus` / `worker_status` / `runtime` / top-level `capabilities`
+/// (and a `gemini_env` `protocol_capabilities` boolean map), plus `headless_claude_bridge_v1`
+/// implied by a `headless_bridge` transport.
+fn parse_kernel_capabilities(obj: &serde_json::Value) -> Vec<CompactString> {
+    let mut caps: Vec<CompactString> = Vec::new();
+    let mut add = |name: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !caps.iter().any(|c| c.as_str() == name) {
+            caps.push(CompactString::from(name));
+        }
+    };
+    let holders = [
+        Some(obj),
+        obj.get("kernel_installation"),
+        obj.get("workerStatus"),
+        obj.get("worker_status"),
+        obj.get("runtime"),
+    ];
+    for holder in holders.into_iter().flatten() {
+        if let Some(arr) = holder.get("capabilities").and_then(|v| v.as_array()) {
+            for name in arr.iter().filter_map(|v| v.as_str()) {
+                add(name);
+            }
+        }
+        if let Some(map) = holder
+            .get("protocol_capabilities")
+            .and_then(|v| v.as_object())
+        {
+            for (name, on) in map {
+                if on.as_bool() == Some(true) {
+                    add(name);
+                }
+            }
+        }
+        if holder.get("transport").and_then(|v| v.as_str()) == Some("headless_bridge") {
+            add(crate::models::CAP_HEADLESS_CLAUDE_BRIDGE_V1);
+        }
+    }
+    caps
+}
+
+pub fn parse_vm_runtime_record(
+    project_root: &Path,
+    val: &serde_json::Value,
+    routing: &serde_json::Value,
+) -> Option<VmRuntimeRecord> {
+    let obj = val.as_object()?;
+    let id = obj.get("id")?.as_str()?.trim();
+    if id.is_empty() || is_reserved_vm_id(id) {
+        return None;
+    }
+
+    let is_gemini_env = obj
+        .get("node_type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("gemini_env"))
+        || obj
+            .get("platform")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("gemini") || s.eq_ignore_ascii_case("google"))
+        || obj
+            .get("family")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("gemini"))
+        || obj.get("gemini").is_some();
+
+    let is_codex = !is_gemini_env
+        && (obj
+            .get("platform")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("openai"))
+            .unwrap_or(false)
+            || obj
+                .get("family")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("codex"))
+                .unwrap_or(false)
+            || obj
+                .get("codex_kernel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || obj.get("codex").is_some());
+
+    let node_key = if is_gemini_env {
+        CompactString::from(format!("gemini_env:{id}"))
+    } else if is_codex {
+        CompactString::from(format!("codex_vm:{id}"))
+    } else {
+        CompactString::from(format!("claude_vm:{id}"))
+    };
+
+    let status = CompactString::from(
+        obj.get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown"),
+    );
+    let dataplane = resolve_vm_dataplane(obj.get("dataplane").and_then(|v| v.as_str()), routing);
+    let kernel_capabilities = parse_kernel_capabilities(val);
+    let crag_kernel_version = obj
+        .get("crag_kernel_version")
+        .and_then(|v| v.as_str())
+        .map(CompactString::from);
+
+    let vm_dir = project_root.join("vms").join(id);
+    let kernel_socket = obj
+        .get("kernel_socket")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let rt = obj.get("runtime")?;
+            let key = if is_codex {
+                "codex_kernel_socket"
+            } else {
+                "kernel_socket"
+            };
+            rt.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            if is_codex {
+                Some(vm_dir.join("run").join("codex-kernel.sock"))
+            } else {
+                Some(vm_dir.join("run").join("kernel.sock"))
+            }
+        });
+
+    let worker_token_file = obj
+        .get("worker_token_file")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            obj.get("runtime")
+                .and_then(|r| r.get("worker_token_file"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            if let Some(sock_dir) = kernel_socket.as_deref().and_then(Path::parent) {
+                let sock_internal = sock_dir.join("internal.token");
+                if sock_internal.exists() {
+                    return Some(sock_internal);
+                }
+            }
+            let run_internal = vm_dir.join("run").join("internal.token");
+            if run_internal.exists() {
+                return Some(run_internal);
+            }
+            let legacy_tok = vm_dir.join("run").join("worker.token");
+            if legacy_tok.exists() {
+                return Some(legacy_tok);
+            }
+            None
+        });
+
+    let credentials_file = obj
+        .get("credentials_file")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let claude_cred = vm_dir
+                .join("cli-home")
+                .join(".claude")
+                .join(".credentials.json");
+            if claude_cred.exists() {
+                Some(claude_cred)
+            } else {
+                Some(vm_dir.join("cli-home").join("credentials.json"))
+            }
+        });
+
+    let account_id = if is_gemini_env {
+        obj.get("gemini")
+            .and_then(|g| g.get("account_id").or_else(|| g.get("email")))
+            .or_else(|| obj.get("account_id"))
+            .and_then(|v| v.as_str())
+            .map(CompactString::from)
+    } else if is_codex {
+        obj.get("codex")
+            .and_then(|c| c.get("chatgpt_account_id"))
+            .and_then(|v| v.as_str())
+            .map(CompactString::from)
+    } else {
+        obj.get("claude")
+            .and_then(|c| c.get("account_uuid"))
+            .and_then(|v| v.as_str())
+            .map(CompactString::from)
+    };
+
+    let plan_tier = if is_codex {
+        obj.get("codex")
+            .and_then(|c| c.get("plan_type"))
+            .or_else(|| obj.get("plan_type"))
+            .or_else(|| obj.get("chatgpt_plan_type"))
+            .or_else(|| obj.get("account_tier"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from)
+    } else {
+        obj.get("claude")
+            .and_then(|c| c.get("account_tier").or_else(|| c.get("subscription_type")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from)
+    };
+
+    let proxy_id = obj
+        .get("proxy")
+        .and_then(|p| p.get("id"))
+        .or_else(|| obj.get("proxy_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+
+    let proxy_url = obj.get("proxy").and_then(|p| {
+        p.get("url")
+            .or_else(|| p.get("raw"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .or_else(|| {
+                let host = p.get("host")?.as_str()?;
+                let port = p.get("port")?.as_u64()?;
+                let scheme = p
+                    .get("protocol")
+                    .or_else(|| p.get("scheme"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("socks5");
+                Some(format!("{scheme}://{host}:{port}"))
+            })
+    });
+
+    // Matches `src/lib/vm/proxy-policy.mjs` (`!proxyBlockedReason(vm.proxy)`):
+    // VMs bound via control-plane egress `proxy_id` or direct egress do not carry inline
+    // `proxy.url` or `proxy_ready` on disk and remain `proxy_ready = true` unless explicitly false.
+    let proxy_ready = obj
+        .get("proxy_ready")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let owner_id = obj
+        .get("owner_user_id")
+        .or_else(|| obj.get("owner_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+
+    let schedulable = obj
+        .get("schedulable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let is_kvm = obj
+        .get("runtime")
+        .and_then(|r| r.get("type"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("runtime_type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .is_some_and(is_kvm_runtime_type);
+
+    let guest_machine_id = obj
+        .get("fingerprint")
+        .and_then(|f| f.get("guest_machine_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("machine_profile")
+                .and_then(|m| m.get("guest_machine_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(CompactString::from);
+
+    // Parity with `kvmGuestId` in `src/lib/vm/crag-license.mjs`: prefer `fingerprint.guest_machine_id`
+    // over legacy `fingerprint.machine_id` so KVM slots with a stale `machine_id` do not trigger
+    // false `license_binding_mismatch` denials.
+    let fingerprint_machine_id = guest_machine_id.clone().or_else(|| {
+        obj.get("fingerprint")
+            .and_then(|f| f.get("machine_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("machine_profile")
+                    .and_then(|m| m.get("machine_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(CompactString::from)
+    });
+
+    let virtual_cwd = obj
+        .get("virtual_cwd")
+        .or_else(|| obj.get("workspace_cwd"))
+        .or_else(|| obj.get("cwd"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            obj.get("fingerprint")
+                .and_then(|f| f.get("cwd").or_else(|| f.get("virtual_cwd")))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            obj.get("machine_profile")
+                .and_then(|m| m.get("cwd").or_else(|| m.get("virtual_cwd")))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let persona_preset = obj
+        .get("persona_preset")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let prompt_mask_override = obj
+        .get("prompt_mask_override")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "on" | "off" | "inherit"));
+    let model_denied_until = parse_model_denied_until(
+        obj.get("unified")
+            .and_then(|u| u.get("model_denied_until"))
+            .or_else(|| obj.get("model_denied_until")),
+    );
+    let model_states = parse_model_states(
+        obj.get("model_states")
+            .or_else(|| obj.get("runtime").and_then(|r| r.get("model_states"))),
+    );
+    let allowed_models = parse_string_vec(
+        obj.get("allowed_models")
+            .or_else(|| obj.get("policy").and_then(|p| p.get("allowed_models"))),
+    );
+    let (quota_group, model_group, bypass_model_group_quota) = parse_gemini_group_fields(val);
+    let session_id_seed = obj
+        .get("machine_profile")
+        .and_then(|m| m.get("session_id_seed"))
+        .or_else(|| {
+            obj.get("slot_profile")
+                .and_then(|m| m.get("session_id_seed"))
+        })
+        .or_else(|| obj.get("session_id_seed"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+    let slot_epoch = obj.get("slot_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+
+    Some(VmRuntimeRecord {
+        vm_id: CompactString::from(id),
+        node_key,
+        status,
+        dataplane,
+        crag_kernel_version,
+        kernel_socket,
+        worker_token_file,
+        credentials_file,
+        account_id,
+        plan_tier,
+        proxy_id,
+        proxy_url,
+        proxy_ready,
+        owner_id,
+        schedulable,
+        fingerprint_machine_id,
+        guest_machine_id,
+        is_kvm,
+        virtual_cwd,
+        persona_preset,
+        prompt_mask_override,
+        model_denied_until,
+        model_states,
+        allowed_models,
+        quota_group,
+        model_group,
+        bypass_model_group_quota,
+        session_id_seed,
+        slot_epoch,
+        kernel_capabilities,
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+struct VmDbRuntimeOverlay {
+    has_account_row: bool,
+    account_id: Option<CompactString>,
+    platform: Option<CompactString>,
+    status: Option<CompactString>,
+    schedulable: Option<bool>,
+    prompt_mask_override: Option<String>,
+    model_denied_until: BTreeMap<String, u64>,
+    model_states: BTreeMap<String, ModelStateRecord>,
+    allowed_models: Vec<CompactString>,
+    quota_group: Option<CompactString>,
+    model_group: Option<CompactString>,
+    bypass_model_group_quota: bool,
+}
+
+pub(crate) fn parse_timestamp_str(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ms) = trimmed.parse::<u64>() {
+        return Some(ms);
+    }
+    parse_iso_to_ms(trimmed)
+}
+
+fn parse_timestamp_value(val: &serde_json::Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            return Some(f as u64);
+        }
+    }
+    val.as_str().and_then(parse_timestamp_str)
+}
+
+fn parse_model_denied_until(val: Option<&serde_json::Value>) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (model, ts_val) in obj {
+        let key = model.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(ts_ms) = parse_timestamp_value(ts_val) {
+            out.insert(key.to_owned(), ts_ms);
+        }
+    }
+    out
+}
+
+fn parse_model_states(val: Option<&serde_json::Value>) -> BTreeMap<String, ModelStateRecord> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (model, entry) in obj {
+        let key = model.trim();
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let status = entry_obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .into();
+        let cooldown_until_ms = entry_obj
+            .get("cooldown_until_ms")
+            .or_else(|| entry_obj.get("cooldown_until"))
+            .or_else(|| entry_obj.get("cooldownUntil"))
+            .and_then(parse_timestamp_value);
+        let reason = entry_obj
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from);
+        out.insert(
+            key.to_owned(),
+            ModelStateRecord {
+                status,
+                cooldown_until_ms,
+                reason,
+            },
+        );
+    }
+    out
+}
+
+fn parse_string_vec(val: Option<&serde_json::Value>) -> Vec<CompactString> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<CompactString> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(s)) {
+            out.push(CompactString::from(s));
+        }
+    }
+    out
+}
+
+fn parse_gemini_group_fields(
+    val: &serde_json::Value,
+) -> (Option<CompactString>, Option<CompactString>, bool) {
+    let gemini_obj = val.get("gemini");
+    let policy_obj = val.get("policy");
+    let pick_str = |key: &str| -> Option<CompactString> {
+        val.get(key)
+            .or_else(|| gemini_obj.and_then(|g| g.get(key)))
+            .or_else(|| policy_obj.and_then(|p| p.get(key)))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from)
+    };
+    let quota_group = pick_str("quota_group");
+    let model_group = pick_str("model_group");
+    let bypass = val
+        .get("bypass_model_group_quota")
+        .or_else(|| gemini_obj.and_then(|g| g.get("bypass_model_group_quota")))
+        .or_else(|| policy_obj.and_then(|p| p.get("bypass_model_group_quota")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (quota_group, model_group, bypass)
+}
+
+fn merge_extra_json_into_overlay(overlay: &mut VmDbRuntimeOverlay, extra_raw: Option<&str>) {
+    let Some(raw) = extra_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    let denied = parse_model_denied_until(
+        val.get("unified")
+            .and_then(|u| u.get("model_denied_until"))
+            .or_else(|| val.get("model_denied_until")),
+    );
+    for (k, ts) in denied {
+        overlay
+            .model_denied_until
+            .entry(k)
+            .and_modify(|prev| *prev = (*prev).max(ts))
+            .or_insert(ts);
+    }
+    for m in parse_string_vec(
+        val.get("allowed_models")
+            .or_else(|| val.get("policy").and_then(|p| p.get("allowed_models"))),
+    ) {
+        if !overlay
+            .allowed_models
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(m.as_str()))
+        {
+            overlay.allowed_models.push(m);
+        }
+    }
+    let (qg, mg, bypass) = parse_gemini_group_fields(&val);
+    if overlay.quota_group.is_none() {
+        overlay.quota_group = qg;
+    }
+    if overlay.model_group.is_none() {
+        overlay.model_group = mg;
+    }
+    overlay.bypass_model_group_quota |= bypass;
+}
+
+fn apply_vm_db_overlay(rec: &mut VmRuntimeRecord, overlay: &VmDbRuntimeOverlay) {
+    for (k, &ts) in &overlay.model_denied_until {
+        rec.model_denied_until
+            .entry(k.clone())
+            .and_modify(|prev| *prev = (*prev).max(ts))
+            .or_insert(ts);
+    }
+    for (k, st) in &overlay.model_states {
+        rec.model_states.insert(k.clone(), st.clone());
+    }
+    if rec.allowed_models.is_empty() && !overlay.allowed_models.is_empty() {
+        rec.allowed_models = overlay.allowed_models.clone();
+    }
+    if rec.quota_group.is_none() {
+        rec.quota_group = overlay.quota_group.clone();
+    }
+    if rec.model_group.is_none() {
+        rec.model_group = overlay.model_group.clone();
+    }
+    if overlay.prompt_mask_override.is_some() {
+        rec.prompt_mask_override = overlay.prompt_mask_override.clone();
+    }
+    rec.bypass_model_group_quota |= overlay.bypass_model_group_quota;
+}
+
+fn synthesize_vm_record_from_overlay(
+    project_root: &Path,
+    vm_id: &str,
+    overlay: &VmDbRuntimeOverlay,
+    routing: &serde_json::Value,
+) -> VmRuntimeRecord {
+    let platform = overlay.platform.as_deref().unwrap_or("claude");
+    let is_codex_platform =
+        platform.eq_ignore_ascii_case("openai") || platform.eq_ignore_ascii_case("codex");
+    let node_key = if platform.eq_ignore_ascii_case("gemini")
+        || platform.eq_ignore_ascii_case("google")
+        || platform.eq_ignore_ascii_case("gemini_env")
+    {
+        CompactString::from(format!("gemini_env:{vm_id}"))
+    } else if is_codex_platform {
+        CompactString::from(format!("codex_vm:{vm_id}"))
+    } else {
+        CompactString::from(format!("claude_vm:{vm_id}"))
+    };
+    let vm_dir = project_root.join("vms").join(vm_id);
+    let default_sock = if is_codex_platform {
+        vm_dir.join("run").join("codex-kernel.sock")
+    } else {
+        vm_dir.join("run").join("kernel.sock")
+    };
+    let mut rec = VmRuntimeRecord {
+        vm_id: CompactString::from(vm_id),
+        node_key,
+        status: overlay
+            .status
+            .clone()
+            .unwrap_or_else(|| CompactString::const_new("active")),
+        dataplane: resolve_vm_dataplane(None, routing),
+        kernel_socket: Some(default_sock),
+        account_id: overlay.account_id.clone(),
+        proxy_ready: true,
+        schedulable: overlay.schedulable.unwrap_or(true),
+        ..Default::default()
+    };
+    apply_vm_db_overlay(&mut rec, overlay);
+    rec
+}
+
+async fn pg_table_columns(client: &deadpool_postgres::Object, table: &str) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    if let Ok(rows) = client
+        .query(
+            "SELECT column_name
+             FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = $1",
+            &[&table],
+        )
+        .await
+    {
+        for r in rows {
+            if let Ok(name) = r.try_get::<_, String>(0) {
+                cols.insert(name);
+            }
+        }
+    }
+    cols
+}
+
+async fn load_vm_db_overlays_pg(
+    pool: &deadpool_postgres::Pool,
+) -> Result<BTreeMap<CompactString, VmDbRuntimeOverlay>, StoreError> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+    let mut out: BTreeMap<CompactString, VmDbRuntimeOverlay> = BTreeMap::new();
+
+    if let Ok(rows) = client
+        .query(
+            "SELECT id, vm_id, COALESCE(platform, 'claude'), COALESCE(status, 'active'),
+                    COALESCE(schedulable, 1), extra
+             FROM accounts
+             WHERE deleted_at IS NULL AND vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+            &[],
+        )
+        .await
+    {
+        for r in rows {
+            let acc_id: Option<String> = r.get(0);
+            let vm_id: String = r.get(1);
+            let platform: String = r.get(2);
+            let status: String = r.get(3);
+            let schedulable: i32 = r.get(4);
+            let extra: Option<String> = r.get(5);
+            let vm_key = CompactString::from(vm_id.trim());
+            if vm_key.is_empty() {
+                continue;
+            }
+            let ov = out.entry(vm_key).or_default();
+            ov.has_account_row = true;
+            if ov.account_id.is_none() {
+                ov.account_id = acc_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(CompactString::from);
+            }
+            if ov.platform.is_none() && !platform.trim().is_empty() {
+                ov.platform = Some(CompactString::from(platform.trim()));
+            }
+            if ov.status.is_none() && !status.trim().is_empty() {
+                ov.status = Some(CompactString::from(status.trim()));
+            }
+            ov.schedulable = Some(schedulable != 0);
+            merge_extra_json_into_overlay(ov, extra.as_deref());
+        }
+    }
+
+    if let Ok(rows) = client
+        .query(
+            "SELECT vm_id, model_states_json
+             FROM account_runtime
+             WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+            &[],
+        )
+        .await
+    {
+        for r in rows {
+            let vm_id: String = r.get(0);
+            let states_raw: Option<String> = r.get(1);
+            let vm_key = CompactString::from(vm_id.trim());
+            if vm_key.is_empty() {
+                continue;
+            }
+            let Some(val) = states_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            else {
+                continue;
+            };
+            let parsed = parse_model_states(Some(&val));
+            if parsed.is_empty() {
+                continue;
+            }
+            let ov = out.entry(vm_key).or_default();
+            for (k, st) in parsed {
+                ov.model_states.insert(k, st);
+            }
+        }
+    }
+
+    let vm_cols = pg_table_columns(&client, "vms").await;
+    if vm_cols.contains("prompt_mask_override") {
+        if let Ok(rows) = client
+            .query(
+                "SELECT id, prompt_mask_override
+                 FROM vms
+                 WHERE prompt_mask_override IS NOT NULL AND BTRIM(prompt_mask_override) <> ''",
+                &[],
+            )
+            .await
+        {
+            for r in rows {
+                let vm_id: String = r.get(0);
+                let raw_mask: Option<String> = r.get(1);
+                let vm_key = CompactString::from(vm_id.trim());
+                if vm_key.is_empty() {
+                    continue;
+                }
+                if let Some(norm) = raw_mask
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| matches!(s.as_str(), "on" | "off" | "inherit"))
+                {
+                    let ov = out.entry(vm_key).or_default();
+                    ov.prompt_mask_override = Some(norm);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+pub(crate) async fn persist_api_endpoint_key_cooldown(
+    db: &StoreDatabase,
+    key_id: &str,
+    cooldown_until_ms: Option<u64>,
+) -> Result<bool, StoreError> {
+    let key_id_owned = key_id.trim().to_owned();
+    if key_id_owned.is_empty() {
+        return Ok(false);
+    }
+    let cooldown_iso = cooldown_until_ms.map(ms_to_iso);
+    match db {
+        StoreDatabase::Postgres(pool) => {
+            let client = pool
+                .get()
+                .await
+                .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+            let cols = pg_table_columns(&client, "api_endpoint_keys").await;
+            if !cols.contains("cooldown_until") {
+                return Ok(false);
+            }
+            let changed = client
+                .execute(
+                    "UPDATE api_endpoint_keys SET cooldown_until = $1 WHERE id = $2",
+                    &[&cooldown_iso, &key_id_owned],
+                )
+                .await
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            Ok(changed > 0)
+        }
+    }
+}
+
+fn select_legacy_endpoint_key(
+    entries: &[ApiEndpointKeyRecord],
+    disable_cooling: bool,
+    now_ms: u64,
+) -> (String, Option<String>) {
+    let ready = entries.iter().find(|k| {
+        !k.disabled && (disable_cooling || k.cooldown_until_ms.is_none_or(|until| until <= now_ms))
+    });
+    let chosen = ready.or_else(|| entries.iter().find(|k| !k.disabled));
+    chosen
+        .map(|k| (k.api_key.clone(), k.proxy_url.clone()))
+        .unwrap_or_default()
+}
+
+fn insert_endpoint_model_alias(
+    model_map_by_ep: &mut BTreeMap<String, BTreeMap<String, String>>,
+    model_aliases_by_ep: &mut BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    ep_id: &str,
+    alias: &str,
+    upstream: &str,
+) {
+    let alias_trimmed = alias.trim();
+    let upstream_trimmed = upstream.trim();
+    if alias_trimmed.is_empty() || upstream_trimmed.is_empty() {
+        return;
+    }
+    model_map_by_ep
+        .entry(ep_id.to_owned())
+        .or_default()
+        .entry(alias_trimmed.to_owned())
+        .or_insert_with(|| upstream_trimmed.to_owned());
+    let targets = model_aliases_by_ep
+        .entry(ep_id.to_owned())
+        .or_default()
+        .entry(alias_trimmed.to_owned())
+        .or_default();
+    if !targets
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(upstream_trimmed))
+    {
+        targets.push(upstream_trimmed.to_owned());
+    }
+}
+
+async fn load_api_endpoints_pg(
+    pool: &deadpool_postgres::Pool,
+) -> Result<Vec<ApiEndpointRecord>, StoreError> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+
+    let ep_cols = pg_table_columns(&client, "api_endpoints").await;
+    if ep_cols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefix_sel = if ep_cols.contains("prefix") {
+        "prefix"
+    } else {
+        "NULL::text"
+    };
+    let dc_sel = if ep_cols.contains("disable_cooling") {
+        "COALESCE(disable_cooling, 0)"
+    } else {
+        "0"
+    };
+    let ep_sql = format!(
+        "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy,
+                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}
+         FROM api_endpoints
+         ORDER BY priority DESC, created_at, id"
+    );
+    let ep_rows = client
+        .query(&ep_sql, &[])
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+
+    let key_cols = pg_table_columns(&client, "api_endpoint_keys").await;
+    let cd_sel = if key_cols.contains("cooldown_until") {
+        "cooldown_until"
+    } else {
+        "NULL::text"
+    };
+    let key_sql = format!(
+        "SELECT id, endpoint_id, api_key, proxy_url, {cd_sel}
+         FROM api_endpoint_keys
+         WHERE COALESCE(disabled, 0) = 0
+         ORDER BY created_at, id"
+    );
+    let key_rows = if key_cols.is_empty() {
+        Vec::new()
+    } else {
+        client.query(&key_sql, &[]).await.unwrap_or_default()
+    };
+    let mut keys_by_ep: BTreeMap<String, Vec<ApiEndpointKeyRecord>> = BTreeMap::new();
+    for r in key_rows {
+        let id: String = r.get(0);
+        let ep_id: String = r.get(1);
+        let api_key: String = r.get(2);
+        let proxy_url: Option<String> = r.get(3);
+        let cooldown_raw: Option<String> = r.get(4);
+        let cooldown_until_ms = cooldown_raw.as_deref().and_then(parse_timestamp_str);
+        keys_by_ep
+            .entry(ep_id)
+            .or_default()
+            .push(ApiEndpointKeyRecord {
+                id: CompactString::from(id),
+                api_key,
+                proxy_url: proxy_url.filter(|s| !s.is_empty()),
+                disabled: false,
+                cooldown_until_ms,
+            });
+    }
+
+    let model_rows = client
+        .query(
+            "SELECT endpoint_id, alias, upstream_name FROM api_endpoint_models ORDER BY sort, id",
+            &[],
+        )
+        .await
+        .unwrap_or_default();
+    let mut model_map_by_ep: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut model_aliases_by_ep: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    for r in model_rows {
+        let ep_id: String = r.get(0);
+        let alias: String = r.get(1);
+        let upstream: String = r.get(2);
+        insert_endpoint_model_alias(
+            &mut model_map_by_ep,
+            &mut model_aliases_by_ep,
+            &ep_id,
+            &alias,
+            &upstream,
+        );
+    }
+
+    let now_ms = current_time_ms();
+    let mut out = Vec::with_capacity(ep_rows.len());
+    for r in ep_rows {
+        let id: String = r.get(0);
+        let base_url: String = r.get(1);
+        let protocol: String = r.get(2);
+        let headers_json: Option<String> = r.get(3);
+        let body_policy: Option<String> = r.get(4);
+        let disabled: i32 = r.get(5);
+        let prefix: Option<String> = r.get(6);
+        let disable_cooling: i32 = r.get(7);
+        let headers: BTreeMap<String, String> = headers_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let disable_cooling = disable_cooling != 0;
+        let api_key_entries = keys_by_ep.remove(&id).unwrap_or_default();
+        let (api_key, proxy_url) =
+            select_legacy_endpoint_key(&api_key_entries, disable_cooling, now_ms);
+        let model_map = model_map_by_ep.remove(&id).unwrap_or_default();
+        let model_aliases = model_aliases_by_ep.remove(&id).unwrap_or_default();
+        out.push(ApiEndpointRecord {
+            node_key: CompactString::from(format!("api_endpoint:{id}")),
+            id: CompactString::from(id),
+            base_url,
+            api_key,
+            protocol: CompactString::from(protocol),
+            proxy_url,
+            headers,
+            body_policy: body_policy.map(serde_json::Value::String),
+            model_map,
+            enabled: disabled == 0,
+            api_key_entries,
+            disable_cooling,
+            prefix: prefix
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            model_aliases,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_vm_runtime_record_extracts_per_vm_persona_preset() {
+        let with_preset = serde_json::json!({
+            "id": "vm-c1",
+            "type": "claude_vm",
+            "persona_preset": "official"
+        });
+        let rec = parse_vm_runtime_record(
+            Path::new("/tmp/vms/vm-c1.json"),
+            &with_preset,
+            &serde_json::json!({}),
+        )
+        .expect("vm record");
+        assert_eq!(rec.persona_preset.as_deref(), Some("official"));
+
+        let without_preset = serde_json::json!({
+            "id": "vm-default",
+            "type": "claude_vm",
+            "persona_preset": "   "
+        });
+        let rec2 = parse_vm_runtime_record(
+            Path::new("/tmp/vms/vm-default.json"),
+            &without_preset,
+            &serde_json::json!({}),
+        )
+        .expect("vm record");
+        assert_eq!(rec2.persona_preset, None);
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_dataplane_inherits_routing_and_collects_kernel_capabilities() {
+        use serde_json::json;
+        let root = Path::new("/opt/vm2api");
+        let parse = |raw: serde_json::Value, routing: serde_json::Value| {
+            parse_vm_runtime_record(root, &raw, &routing).expect("vm record")
+        };
+
+        // 1. Omitted / inherit-word `dataplane` follows `routing.inference.dataplane`, then `wrap`
+        //    (`vm2_slot::engine::resolve_kernel_dataplane`), never a hard-coded `crag`.
+        let bare = json!({ "id": "vm-bare", "status": "running" });
+        assert_eq!(parse(bare.clone(), json!({})).dataplane, "wrap");
+        assert_eq!(
+            parse(bare.clone(), json!({ "inference": { "engine": "rust" } })).dataplane,
+            "wrap"
+        );
+        assert_eq!(
+            parse(
+                bare.clone(),
+                json!({ "inference": { "dataplane": "crag" } })
+            )
+            .dataplane,
+            "crag"
+        );
+        assert_eq!(
+            parse(bare, json!({ "inference": { "dataplane": "bogus" } })).dataplane,
+            "wrap"
+        );
+        assert_eq!(
+            parse(
+                json!({ "id": "vm-inh", "dataplane": "inherit" }),
+                json!({ "inference": { "dataplane": "official-cli" } })
+            )
+            .dataplane,
+            "crag"
+        );
+        // Explicit values win (canonicalized) and gateway transports are kept verbatim.
+        let explicit = |dp: &str| {
+            parse(
+                json!({ "id": "vm-x", "dataplane": dp }),
+                json!({ "inference": { "dataplane": "crag" } }),
+            )
+            .dataplane
+        };
+        assert_eq!(explicit("wrap"), "wrap");
+        assert_eq!(explicit("cli_node"), "wrap");
+        assert_eq!(explicit("cc"), "cc");
+        assert_eq!(explicit("CRAG"), "crag");
+        assert_eq!(explicit("shm"), "shm");
+        assert_eq!(explicit("http_mock"), "http_mock");
+        // Overlay-synthesized slots inherit the same routing default.
+        let synth = synthesize_vm_record_from_overlay(
+            root,
+            "vm-db-only",
+            &VmDbRuntimeOverlay::default(),
+            &json!({}),
+        );
+        assert_eq!(synth.dataplane, "wrap");
+
+        // 2. Capabilities: union of record lists + `headless_bridge` transport; none => fail-safe.
+        let crag_6 = parse(
+            json!({
+                "id": "vm-crag6",
+                "dataplane": "crag",
+                "kernel_installation": {
+                    "kernel": "crag",
+                    "capabilities": ["headless_claude_bridge_v1", "prompt_spec_v1"],
+                    "transport": "headless_bridge"
+                },
+                "workerStatus": { "capabilities": ["native_multisession_v51"] }
+            }),
+            json!({}),
+        );
+        assert_eq!(
+            crag_6.kernel_capabilities,
+            vec![
+                "headless_claude_bridge_v1",
+                "prompt_spec_v1",
+                "native_multisession_v51"
+            ]
+        );
+        assert_eq!(crag_6.crag_body_caps(), crate::CragBodyCaps::ALL);
+
+        let transport_only = parse(
+            json!({
+                "id": "vm-crag-transport",
+                "dataplane": "crag",
+                "runtime": { "transport": "headless_bridge" }
+            }),
+            json!({}),
+        );
+        assert_eq!(
+            transport_only.crag_body_caps(),
+            crate::CragBodyCaps {
+                headless_bridge: true,
+                prompt_spec_v1: false
+            }
+        );
+
+        let legacy_crag = parse(
+            json!({ "id": "vm-crag-v3", "dataplane": "crag" }),
+            json!({}),
+        );
+        assert!(legacy_crag.kernel_capabilities.is_empty());
+        assert_eq!(legacy_crag.crag_body_caps(), crate::CragBodyCaps::default());
+
+        // Non-CRAG kernels never get `body.crag_*`, even when caps are (mis)reported.
+        let wrap = parse(
+            json!({
+                "id": "vm-wrap",
+                "dataplane": "wrap",
+                "capabilities": ["headless_claude_bridge_v1", "prompt_spec_v1"]
+            }),
+            json!({}),
+        );
+        assert_eq!(wrap.crag_body_caps(), crate::CragBodyCaps::default());
+
+        // Live scheduler `runtime_capabilities` (kernel `/health`, installed manifest) also count.
+        let mut live = BTreeMap::new();
+        live.insert("headless_claude_bridge_v1".to_owned(), true);
+        live.insert("prompt_spec_v1".to_owned(), true);
+        assert_eq!(
+            legacy_crag.crag_body_caps_with_runtime(&live),
+            crate::CragBodyCaps::ALL
+        );
+        assert_eq!(
+            wrap.crag_body_caps_with_runtime(&live),
+            crate::CragBodyCaps::default()
+        );
+
+        // `gemini_env` host records may carry `protocol_capabilities` as a boolean map.
+        let genv = parse(
+            json!({
+                "id": "genv-1",
+                "node_type": "gemini_env",
+                "capabilities": ["acp_custom_agent_v1"],
+                "protocol_capabilities": { "acp_admission_v1": true, "per_session_mcp": false }
+            }),
+            json!({}),
+        );
+        assert!(genv.has_kernel_capability("acp_custom_agent_v1"));
+        assert!(genv.has_kernel_capability("acp_admission_v1"));
+        assert!(!genv.has_kernel_capability("per_session_mcp"));
+    }
+
+    #[test]
+    fn parse_and_synthesize_codex_vm_defaults_to_codex_kernel_socket() {
+        let root = Path::new("/opt/vm2api");
+        let raw = serde_json::json!({
+            "id": "vm-codex-01",
+            "status": "running",
+            "codex_kernel": true
+        });
+        let rec =
+            parse_vm_runtime_record(root, &raw, &serde_json::json!({})).expect("codex vm record");
+        assert_eq!(rec.node_key.as_str(), "codex_vm:vm-codex-01");
+        assert_eq!(
+            rec.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-01/run/codex-kernel.sock"
+            ))
+        );
+
+        let ov = VmDbRuntimeOverlay {
+            platform: Some(CompactString::const_new("openai")),
+            ..Default::default()
+        };
+        let synth =
+            synthesize_vm_record_from_overlay(root, "vm-codex-02", &ov, &serde_json::json!({}));
+        assert_eq!(synth.node_key.as_str(), "codex_vm:vm-codex-02");
+        assert_eq!(
+            synth.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-02/run/codex-kernel.sock"
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_prefers_guest_machine_id_over_legacy_machine_id() {
+        let root = Path::new("/opt/vm2api");
+        let raw = serde_json::json!({
+            "id": "vm-10",
+            "status": "running",
+            "fingerprint": {
+                "machine_id": "86a3d364000000000000000000000000",
+                "guest_machine_id": "91a02985000000000000000000000000"
+            }
+        });
+        let rec = parse_vm_runtime_record(root, &raw, &serde_json::json!({})).expect("vm record");
+        assert_eq!(
+            rec.fingerprint_machine_id.as_deref(),
+            Some("91a02985000000000000000000000000")
+        );
+
+        let legacy_only = serde_json::json!({
+            "id": "vm-legacy",
+            "status": "running",
+            "fingerprint": {
+                "machine_id": "86a3d364000000000000000000000000"
+            }
+        });
+        let rec2 = parse_vm_runtime_record(root, &legacy_only, &serde_json::json!({}))
+            .expect("legacy vm record");
+        assert_eq!(
+            rec2.fingerprint_machine_id.as_deref(),
+            Some("86a3d364000000000000000000000000")
+        );
+        assert_eq!(rec2.guest_machine_id, None);
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_reads_nested_runtime_socket_token_and_kvm_flag() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gateway-store-runtime-view-nested-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let vm_dir = tmp.join("vms").join("vm-claude-nested");
+        let custom_run = tmp.join("slot-run").join("vm-claude-nested");
+        fs::create_dir_all(vm_dir.join("worker")).unwrap();
+        fs::create_dir_all(&custom_run).unwrap();
+        // Legacy worker/config.json must never hijack internal.token fallback.
+        fs::write(vm_dir.join("worker").join("config.json"), r#"{"x":1}"#).unwrap();
+
+        // 1. Nested `vm.runtime.{kernel_socket, worker_token_file, type}` parsed for Claude CRAG slot.
+        let nested_sock = custom_run.join("kernel.sock");
+        let nested_tok = custom_run.join("internal.token");
+        let raw_nested = serde_json::json!({
+            "id": "vm-claude-nested",
+            "status": "running",
+            "runtime": {
+                "type": "kvm",
+                "kernel_socket": nested_sock.to_string_lossy(),
+                "worker_token_file": nested_tok.to_string_lossy()
+            },
+            "fingerprint": {
+                "guest_machine_id": "91a02985000000000000000000000000",
+                "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
+            }
+        });
+        let rec = parse_vm_runtime_record(&tmp, &raw_nested, &serde_json::json!({}))
+            .expect("nested vm record");
+        assert_eq!(rec.kernel_socket.as_deref(), Some(nested_sock.as_path()));
+        assert_eq!(rec.worker_token_file.as_deref(), Some(nested_tok.as_path()));
+        assert!(rec.is_kvm);
+        assert_eq!(
+            rec.guest_machine_id.as_deref(),
+            Some("91a02985000000000000000000000000")
+        );
+
+        // 2. Without explicit `worker_token_file` and before `internal.token` exists on disk,
+        //    `worker_token_file` must be `None` (never `worker/config.json`) so `crag_uds` resolves
+        //    `socket_path.parent()/internal.token`.
+        let raw_no_tok = serde_json::json!({
+            "id": "vm-claude-nested",
+            "status": "running",
+            "runtime": {
+                "type": "docker",
+                "kernel_socket": nested_sock.to_string_lossy()
+            },
+            "runtime_type": "kvm"
+        });
+        let rec_no_tok = parse_vm_runtime_record(&tmp, &raw_no_tok, &serde_json::json!({}))
+            .expect("docker vm record");
+        assert_eq!(
+            rec_no_tok.kernel_socket.as_deref(),
+            Some(nested_sock.as_path())
+        );
+        assert_eq!(rec_no_tok.worker_token_file, None);
+        // `runtime.type` ("docker") takes precedence over `runtime_type` ("kvm"), matching `runtimeKind`.
+        assert!(!rec_no_tok.is_kvm);
+
+        // 3. Once `internal.token` exists beside `runtime.kernel_socket`, auto-discovery picks it up.
+        fs::write(&nested_tok, "secret-internal-token\n").unwrap();
+        let rec_with_tok = parse_vm_runtime_record(&tmp, &raw_no_tok, &serde_json::json!({}))
+            .expect("docker vm with internal.token");
+        assert_eq!(
+            rec_with_tok.worker_token_file.as_deref(),
+            Some(nested_tok.as_path())
+        );
+
+        // 4. `runtime_type` aliases (`qemu` / `libvirt`) set `is_kvm = true`; default is `false`.
+        for rt in ["kvm", "qemu", "libvirt", "KVM"] {
+            let v = serde_json::json!({ "id": "vm-kvm-alias", "runtime_type": rt });
+            assert!(
+                parse_vm_runtime_record(&tmp, &v, &serde_json::json!({}))
+                    .unwrap()
+                    .is_kvm,
+                "expected is_kvm=true for runtime_type={rt}"
+            );
+        }
+        let v_default = serde_json::json!({ "id": "vm-default-docker" });
+        assert!(
+            !parse_vm_runtime_record(&tmp, &v_default, &serde_json::json!({}))
+                .unwrap()
+                .is_kvm
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    const CRED_V1: &str = r#"{"t":"v1"}"#;
+    const CRED_V2: &str = r#"{"t":"v2-refreshed"}"#;
+
+    fn runtime_view_fixture(
+        name: &str,
+        enable_watcher: bool,
+        mtime_fallback_interval: Duration,
+    ) -> (PathBuf, Arc<RuntimeViewStore>) {
+        let root = std::env::temp_dir().join(format!(
+            "gateway-store-runtime-view-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("vms/vm-1/cli-home")).unwrap();
+        fs::write(root.join("config/routing.json"), "{}").unwrap();
+        fs::write(root.join("vms/vm-1/cli-home/credentials.json"), CRED_V1).unwrap();
+        let store = RuntimeViewStore::new(
+            RuntimeViewConfig {
+                project_root: root.clone(),
+                routing_file: root.join("config/routing.json"),
+                mtime_fallback_interval,
+                enable_watcher,
+            },
+            None,
+            None,
+        )
+        .expect("create runtime view");
+        (root, store)
+    }
+
+    fn fs_event(path: &Path) -> Event {
+        Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(path.to_path_buf())
+    }
+
+    #[test]
+    fn fs_events_for_untracked_paths_do_not_rescan_cached_files() {
+        let (root, store) = runtime_view_fixture("fs-noise", false, Duration::ZERO);
+        let cred = root.join("vms/vm-1/cli-home/credentials.json");
+        assert_eq!(&*store.read_file_cached(&cred).unwrap(), CRED_V1);
+        fs::write(&cred, CRED_V2).unwrap();
+
+        // Session logs, `.tmp` files and sibling directories inside `vms/` name no tracked file;
+        // handling them must not stat every cached file.
+        for noise in [
+            root.join("vms/vm-1/cli-home/.claude/session.jsonl"),
+            root.join("vms/vm-1/cli-home/credentials.json.tmp"),
+            root.join("vms/vm-1.json.tmp"),
+            root.join("vms/vm-2"),
+        ] {
+            store.inner.handle_fs_event(&fs_event(&noise));
+        }
+        assert_eq!(
+            &*store.read_file_cached(&cred).unwrap(),
+            CRED_V1,
+            "noise events must not trigger a full cached-file rescan"
+        );
+
+        store.inner.handle_fs_event(&fs_event(&cred));
+        assert_eq!(&*store.read_file_cached(&cred).unwrap(), CRED_V2);
+
+        // A top-level VM record is still reloaded from its own event.
+        let record = root.join("vms/vm-1.json");
+        fs::write(&record, r#"{"id":"vm-1","status":"running"}"#).unwrap();
+        store.inner.handle_fs_event(&fs_event(&record));
+        assert!(store.get_vm("vm-1").is_some());
+
+        store.close();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vms_dir_watch_does_not_recurse_into_slot_homes() {
+        let (root, store) = runtime_view_fixture("non-recursive", true, Duration::ZERO);
+        let cred = root.join("vms/vm-1/cli-home/credentials.json");
+        // Seed the cache directly so no per-directory watch is queued for this file's parent;
+        // only the top-level `vms/` watch could then report a change under `vm-1/cli-home`.
+        store.inner.file_cache.insert(
+            cred.clone(),
+            CachedFileEntry {
+                text: Arc::from(CRED_V1),
+                sig: FileStatSig::from_path(&cred).unwrap(),
+            },
+        );
+        fs::write(&cred, CRED_V2).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            &*store.inner.file_cache.get(&cred).unwrap().text,
+            CRED_V1,
+            "vms/ must be watched non-recursively"
+        );
+        store.close();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_file_cached_does_not_wait_on_the_notify_watcher() {
+        // Fallback polling is off, so a refreshed credential can only come from inotify.
+        let (root, store) = runtime_view_fixture("no-block", true, Duration::ZERO);
+        let cred = root.join("vms/vm-1/cli-home/credentials.json");
+
+        // Stand-in for a busy notify thread: anything that calls `watch()` waits on this lock.
+        let watcher_guard = store.inner.watcher.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let reader = {
+            let store = Arc::clone(&store);
+            let cred = cred.clone();
+            std::thread::spawn(move || {
+                let _enter = runtime.enter();
+                let _ = tx.send(store.read_file_cached(&cred).is_ok());
+            })
+        };
+        let returned = rx.recv_timeout(Duration::from_secs(2));
+        drop(watcher_guard);
+        reader.join().unwrap();
+        assert_eq!(
+            returned,
+            Ok(true),
+            "read_file_cached must not block on watcher registration"
+        );
+
+        // Once the queued registration completes, inotify alone keeps the cache fresh.
+        let mut refreshed = false;
+        for _ in 0..40 {
+            fs::write(&cred, CRED_V2).unwrap();
+            if &*store.read_file_cached(&cred).unwrap() == CRED_V2 {
+                refreshed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        store.close();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            refreshed,
+            "lazily registered watch never delivered an event"
+        );
+    }
+}

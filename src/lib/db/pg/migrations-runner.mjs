@@ -11,7 +11,11 @@ import { fileURLToPath } from 'node:url'
 import { splitSqlStatements } from './sql-compat.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-export const PG_MIGRATIONS_DIR = path.join(__dirname, 'pg-migrations')
+const ROOT_PG_MIGRATIONS_DIR = path.resolve(__dirname, '../../../../migrations')
+const LEGACY_PG_MIGRATIONS_DIR = path.join(__dirname, 'pg-migrations')
+export const PG_MIGRATIONS_DIR = fs.existsSync(ROOT_PG_MIGRATIONS_DIR)
+  ? ROOT_PG_MIGRATIONS_DIR
+  : LEGACY_PG_MIGRATIONS_DIR
 
 const MIGRATION_LOCK_KEY = 'vm2api_schema_migrations_v1'
 const DEFAULT_LOCK_TIMEOUT_MS = 3_000
