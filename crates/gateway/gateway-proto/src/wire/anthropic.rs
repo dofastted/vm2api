@@ -1627,6 +1627,7 @@ fn parse_anthropic_full(
             "inbound_cc_prev_tool_durations",
         ),
         ("x-cc-compaction-request", "inbound_cc_compaction_request"),
+        ("x-claude-code-compaction", "inbound_claude_code_compaction"),
         ("x-cc-context-compacted", "inbound_cc_context_compacted"),
         (
             "x-claude-code-context-compacted",
