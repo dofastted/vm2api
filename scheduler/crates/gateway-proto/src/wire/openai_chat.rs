@@ -985,6 +985,12 @@ fn parse_chat_messages(
                             .unwrap_or_default()
                             .to_owned();
                         let args_json = if is_custom {
+                            if !call_id.is_empty() {
+                                req.passthrough.custom_tool_call_ids.insert(call_id.clone());
+                            }
+                            if !name.is_empty() {
+                                req.passthrough.custom_tool_names.insert(name.clone());
+                            }
                             if let Some(raw_input) = custom_obj
                                 .and_then(|c| c.get("input"))
                                 .or_else(|| tc_obj.get("input"))
@@ -1550,6 +1556,7 @@ fn parse_chat_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), Wir
                 eager_input_streaming: None,
                 cache_ttl: None,
                 cache_scope: None,
+                custom_tool: false,
                 server_tool_type: None,
                 raw_server_spec: None,
             });
@@ -1590,6 +1597,7 @@ fn parse_chat_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), Wir
                 eager_input_streaming: None,
                 cache_ttl: None,
                 cache_scope: None,
+                custom_tool: true,
                 server_tool_type: None,
                 raw_server_spec: Some(tool_val.clone()),
             });
@@ -1612,6 +1620,7 @@ fn parse_chat_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), Wir
                 eager_input_streaming: None,
                 cache_ttl: None,
                 cache_scope: None,
+                custom_tool: false,
                 server_tool_type: Some(CompactString::from(ty)),
                 raw_server_spec: Some(tool_val.clone()),
             });
@@ -1908,6 +1917,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                 call_id,
                 name,
                 signature,
+                ..
             } => {
                 if name.trim().is_empty() {
                     self.ignored_indices.insert(index);
@@ -2472,6 +2482,7 @@ mod tests {
                 call_id: "call_abc".to_owned(),
                 name: "run_cmd".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallEnd {
                 index: 5,
@@ -2868,6 +2879,7 @@ mod tests {
                 call_id: "call_read_1".to_owned(),
                 name: "read_file".to_owned(),
                 signature: Some(VendorSignature::new(VendorProto::Gemini, None, tool_sig)),
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,

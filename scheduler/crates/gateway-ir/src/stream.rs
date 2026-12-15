@@ -7,7 +7,7 @@ use crate::model::{FlatBlock, FlatMedia, FlatRole, IrError, SealedBlob, VendorSi
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Exact count of canonical `FlatStreamEvent` variants in the symmetric response pipeline.
 pub const FLAT_STREAM_EVENT_VARIANT_COUNT: usize = 17;
@@ -130,6 +130,8 @@ pub enum FlatStreamEvent {
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<VendorSignature>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_custom: bool,
     },
     // 9
     ToolCallArgsDelta {
@@ -256,6 +258,10 @@ fn restore_anthropic_opaque_tool_ids(val: &mut Value, id_map: &AttemptIdMap) {
     }
 }
 
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
 /// Aggregated non-streaming response produced by [`FlatResultCollector`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CollectedFlatResponse {
@@ -272,6 +278,9 @@ pub struct CollectedFlatResponse {
     /// Anthropic `text.citations[]` keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub text_citations: BTreeMap<usize, Vec<Value>>,
+    /// Positions in `blocks` whose `FlatBlock::ToolCall` originated from an upstream `custom_tool_call`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub custom_tool_blocks: BTreeSet<usize>,
 }
 
 #[derive(Debug)]
@@ -292,6 +301,7 @@ enum BlockAccumulator {
         name: String,
         args_buf: String,
         signature: Option<VendorSignature>,
+        is_custom: bool,
         closed: bool,
     },
     Media(FlatMedia),
@@ -462,6 +472,7 @@ impl FlatResultCollector {
                 call_id,
                 name,
                 signature,
+                is_custom,
             } => {
                 self.slots.insert(
                     index,
@@ -470,6 +481,7 @@ impl FlatResultCollector {
                         name,
                         args_buf: String::new(),
                         signature,
+                        is_custom,
                         closed: false,
                     },
                 );
@@ -544,6 +556,7 @@ impl FlatResultCollector {
 
         let mut blocks = Vec::with_capacity(self.slots.len());
         let mut text_citations = BTreeMap::new();
+        let mut custom_tool_blocks = BTreeSet::new();
         let mut has_valid_tool_call = false;
 
         for (idx, slot) in self.slots {
@@ -577,6 +590,7 @@ impl FlatResultCollector {
                     name,
                     args_buf,
                     signature,
+                    is_custom,
                     closed,
                 } => {
                     if !closed {
@@ -595,6 +609,9 @@ impl FlatResultCollector {
                         strip_markdown_json_fence(trimmed).to_owned()
                     };
                     has_valid_tool_call = true;
+                    if is_custom {
+                        custom_tool_blocks.insert(blocks.len());
+                    }
                     blocks.push(FlatBlock::ToolCall {
                         call_id,
                         name,
@@ -623,6 +640,7 @@ impl FlatResultCollector {
             usage: self.usage,
             usage_iterations: self.usage_iterations,
             text_citations,
+            custom_tool_blocks,
         })
     }
 }
