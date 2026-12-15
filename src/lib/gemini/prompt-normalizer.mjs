@@ -15,6 +15,8 @@ import crypto from 'node:crypto'
 import { AGY_ACP_ALLOWED_BODY_KEYS, isAcpDecodableTextMime, resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import {
   applyCragGeminiInboundSystemPolicy,
+  DEFAULT_ATTACHED_SYSTEM_TAG,
+  normalizeAttachedSystemTag,
   isAgyCliRequest,
   normalizeCragGeminiInboundSystemMode,
   normalizeCragGeminiSystemPlacement,
@@ -150,10 +152,8 @@ const HOST_RESERVED_OPEN_CLOSE_RE =
   /<(\/?)(identity|USER_REQUEST|user_rules|user_information|ADDITIONAL_METADATA|antigravity|agy_internal|system_prompt_boundary|skills|artifacts|guidelines|work_efficiently|communication_style|slash_commands|messaging|subagents|terminal_sandbox|conversation_transcript|mcp_servers|workflows|cli_overrides)(\b[^>]*)>/gi
 
 const DEFAULT_ATTACHED_SYSTEM_PROMPT_LIMIT_BYTES = 190_000
-const DEFAULT_ATTACHED_SYSTEM_TAG = 'attached_system_prompt'
-
 export function getAttachedSystemTag(wafConfig) {
-  return wafConfig?.attached_system_tag || DEFAULT_ATTACHED_SYSTEM_TAG
+  return normalizeAttachedSystemTag(wafConfig?.attached_system_tag)
 }
 
 const SECURITY_POLICY_ANCHOR_RE =
@@ -1351,15 +1351,16 @@ function normalizeContentPartText(
     }
   }
 
-  // 1c. Normalize `<attached_system_prompt>...</attached_system_prompt>` blocks inside contents
+  // 1c. Normalize configured attached-system envelopes inside contents.
   //     (pass-2 idempotency + spoofed Turn-1 attached envelopes, preserving outer tags and host-tag safety).
   let emptiedAttachedEnvelope = false
+  const attachedSystemTag = getAttachedSystemTag(waf)
+  const ATTACHED_SYSTEM_PROMPT_OPEN = `<${attachedSystemTag}>`
+  const ATTACHED_SYSTEM_PROMPT_CLOSE = `</${attachedSystemTag}>`
   if (current.includes(ATTACHED_SYSTEM_PROMPT_OPEN)) {
-    const tag = getAttachedSystemTag(waf)
-    const ATTACHED_SYSTEM_PROMPT_OPEN = `<${tag}>`
-    const ATTACHED_SYSTEM_PROMPT_CLOSE = `</${tag}>`
+    const tag = attachedSystemTag
     const ATTACHED_SYSTEM_ENVELOPE_INLINE_RE = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`, 'gi')
-    
+
     const { text: protectedText, placeholders } = protectCodeBlocks(current, { includeInline: false })
     ATTACHED_SYSTEM_ENVELOPE_INLINE_RE.lastIndex = 0
     const nextProtected = protectedText.replace(ATTACHED_SYSTEM_ENVELOPE_INLINE_RE, (full, inner) => {
@@ -1375,7 +1376,7 @@ function normalizeContentPartText(
         emptiedAttachedEnvelope = true
         return ''
       }
-      const nextBlock = `${ATTACHED_SYSTEM_PROMPT_OPEN}\n${cleanedInner}\n${ATTACHED_SYSTEM_PROMPT_CLOSE}`
+      const nextBlock = `${open}\n${cleanedInner}\n${close}`
       if (cleanedInner === inner.trim() && full.trim() === nextBlock) return full
       touchedEnvelope = true
       return nextBlock
@@ -1626,7 +1627,7 @@ function applyTransportHygieneToGeminiPayload(
 
 function postProcessCragContents(
   contents,
-  { escapeSlashes = false, deconflictUserHostTags = false, appliedRules, scopesTouched },
+  { escapeSlashes = false, deconflictUserHostTags = false, attachedSystemTag = DEFAULT_ATTACHED_SYSTEM_TAG, appliedRules, scopesTouched },
 ) {
   if (!Array.isArray(contents) || contents.length === 0 || (!escapeSlashes && !deconflictUserHostTags)) {
     return contents
@@ -1647,7 +1648,7 @@ function postProcessCragContents(
           nextText = deconflicted
         }
       }
-      if (escapeSlashes && !isAttachedSystemEnvelopeText(nextText)) {
+      if (escapeSlashes && !isAttachedSystemEnvelopeText(nextText, attachedSystemTag)) {
         nextText = sanitizeAcpUserText(nextText, { escapeSlashes })
       }
       if (nextText !== part.text) {
@@ -1847,7 +1848,7 @@ function runCragWafSanitizeGeminiBody(
           : false,
       normalizeSystemIdentity: (text, ctx) => {
         if (ctx.location === 'contents' && skipContentsSystemWaf) return text
-        if (ctx.location === 'contents' && isAttachedSystemEnvelopeText(text)) {
+        if (ctx.location === 'contents' && isAttachedSystemEnvelopeText(text, getAttachedSystemTag(waf))) {
           const attachedRes = cleanStandaloneAttachedSystemEnvelope(text, {
             mode,
             preset,
@@ -2144,7 +2145,11 @@ export function normalizeGeminiOutboundPrompt(
   const appliedRules = new Set()
   const scopesTouched = new Set()
   const charsBefore = measureTextBytes(body)
-  const wafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  const attachedSystemTag = normalizeAttachedSystemTag(policy?.attachedSystemTag ?? policy?.attached_system_tag)
+  const wafConfig = {
+    ...normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer),
+    attached_system_tag: attachedSystemTag,
+  }
   const wafEnabled = wafConfig.enabled !== false
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
@@ -2183,7 +2188,7 @@ export function normalizeGeminiOutboundPrompt(
     wafConfig,
   }
   const effectiveIsCompact = Boolean(isCompact) || hasCompactRequestHeader(headers) || isCompactInboundPayload(out)
-  const hasLeadingAttachedInTurn1 = hasAttachedSystemBlockInTurn1('gemini', out)
+  const hasLeadingAttachedInTurn1 = hasAttachedSystemBlockInTurn1('gemini', out, attachedSystemTag)
 
   let systemChanged = false
   if (Object.hasOwn(out, 'system_instruction')) {
@@ -2518,6 +2523,7 @@ export function normalizeGeminiOutboundPrompt(
         const postLead = postProcessCragContents(wafLead.body.contents || [], {
           escapeSlashes,
           deconflictUserHostTags: false,
+          attachedSystemTag,
           appliedRules: leadRules,
           scopesTouched: leadScopes,
         })
@@ -2587,6 +2593,7 @@ export function normalizeGeminiOutboundPrompt(
         const postT = postProcessCragContents(wafT.body.contents || [], {
           escapeSlashes,
           deconflictUserHostTags: false,
+          attachedSystemTag,
           appliedRules: tRules,
           scopesTouched: tScopes,
         })
@@ -2674,7 +2681,7 @@ export function normalizeGeminiOutboundPrompt(
       }
     }
 
-    const hasRemainingAttachedCached = hasAttachedSystemBlockInTurn1('gemini', finalOut)
+    const hasRemainingAttachedCached = hasAttachedSystemBlockInTurn1('gemini', finalOut, attachedSystemTag)
     const keepAppendUnchangedCached = systemPlacementRequested !== 'contents' && !stripInboundSystem
     const placementCached = applyPostWafSystemPlacement('gemini', finalOut, {
       systemPlacementRequested,
@@ -2687,6 +2694,7 @@ export function normalizeGeminiOutboundPrompt(
       preserveTopLevelUntouched: keepAppendUnchangedCached,
       effectiveIsCompact,
       maxAttachedPromptBytes,
+      attachedSystemTag,
       appliedRules,
       scopesTouched,
     })
@@ -2802,6 +2810,7 @@ export function normalizeGeminiOutboundPrompt(
     const escapedContents = postProcessCragContents(finalOut.contents, {
       escapeSlashes,
       deconflictUserHostTags: false,
+      attachedSystemTag,
       appliedRules,
       scopesTouched,
     })
@@ -2810,7 +2819,7 @@ export function normalizeGeminiOutboundPrompt(
     }
   }
 
-  const hasRemainingAttached = hasAttachedSystemBlockInTurn1('gemini', finalOut)
+  const hasRemainingAttached = hasAttachedSystemBlockInTurn1('gemini', finalOut, attachedSystemTag)
   const keepAppendUnchanged = systemPlacementRequested !== 'contents' && !stripInboundSystem
   const placementResult = applyPostWafSystemPlacement('gemini', finalOut, {
     systemPlacementRequested,
@@ -2823,6 +2832,7 @@ export function normalizeGeminiOutboundPrompt(
     preserveTopLevelUntouched: keepAppendUnchanged,
     effectiveIsCompact,
     maxAttachedPromptBytes,
+    attachedSystemTag,
     appliedRules,
     scopesTouched,
   })
@@ -2997,31 +3007,29 @@ function prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts) {
   return `${globalPrompt}\n\n${trimmed}`
 }
 
-function escapeInnerAttachedSystemTags(text) {
+function escapeInnerAttachedSystemTags(text, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   if (typeof text !== 'string' || !text) return text
-  ATTACHED_SYSTEM_TAG_RE.lastIndex = 0
-  return text.replace(
-    ATTACHED_SYSTEM_TAG_RE,
-    (_full, slash, _tag, attrs) => `<${slash || ''}caller_attached_system_prompt${attrs || ''}>`,
-  )
+  const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const tagRe = new RegExp(`<(/?)${escapedTag}(\\b[^>]*)>`, 'gi')
+  return text.replace(tagRe, (_full, slash, attrs) => `<${slash || ''}caller_${tag}${attrs || ''}>`)
 }
 
-function isAttachedSystemEnvelopeText(text) {
+function isAttachedSystemEnvelopeText(text, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   if (typeof text !== 'string') return false
   const trimmed = text.trim()
-  if (!trimmed.startsWith(ATTACHED_SYSTEM_PROMPT_OPEN) || !trimmed.endsWith(ATTACHED_SYSTEM_PROMPT_CLOSE)) {
-    return false
-  }
-  const firstClose = trimmed.indexOf(ATTACHED_SYSTEM_PROMPT_CLOSE)
-  return firstClose === trimmed.length - ATTACHED_SYSTEM_PROMPT_CLOSE.length
+  const open = `<${tag}>`
+  const close = `</${tag}>`
+  if (!trimmed.startsWith(open) || !trimmed.endsWith(close)) return false
+  const firstClose = trimmed.indexOf(close)
+  return firstClose === trimmed.length - close.length
 }
 
-function wrapAttachedSystemPromptIdempotent(cleanedCallerSystem) {
+function wrapAttachedSystemPromptIdempotent(cleanedCallerSystem, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   const trimmed = typeof cleanedCallerSystem === 'string' ? cleanedCallerSystem.trim() : ''
   if (!trimmed) return ''
-  if (isAttachedSystemEnvelopeText(trimmed)) return trimmed
-  const escaped = escapeInnerAttachedSystemTags(trimmed)
-  return `${ATTACHED_SYSTEM_PROMPT_OPEN}\n${escaped}\n${ATTACHED_SYSTEM_PROMPT_CLOSE}`
+  if (isAttachedSystemEnvelopeText(trimmed, tag)) return trimmed
+  const escaped = escapeInnerAttachedSystemTags(trimmed, tag)
+  return `<${tag}>\n${escaped}\n</${tag}>`
 }
 
 function cleanAttachedEnvelopeInner(
@@ -3079,7 +3087,10 @@ function cleanStandaloneAttachedSystemEnvelope(
 ) {
   const localRules = new Set()
   const trimmedOrig = text.trim()
-  const inner = trimmedOrig.slice(ATTACHED_SYSTEM_PROMPT_OPEN.length, -ATTACHED_SYSTEM_PROMPT_CLOSE.length)
+  const tag = getAttachedSystemTag(wafConfig)
+  const open = `<${tag}>`
+  const close = `</${tag}>`
+  const inner = trimmedOrig.slice(open.length, -close.length)
   const cleanedInner = cleanAttachedEnvelopeInner(inner, {
     mode,
     preset,
@@ -3093,7 +3104,7 @@ function cleanStandaloneAttachedSystemEnvelope(
   if (!cleanedInner) {
     return { text: '', changed: true, wafHit, touchedEnvelope: true }
   }
-  const nextBlock = `${ATTACHED_SYSTEM_PROMPT_OPEN}\n${cleanedInner}\n${ATTACHED_SYSTEM_PROMPT_CLOSE}`
+  const nextBlock = `${open}\n${cleanedInner}\n${close}`
   const changed = cleanedInner !== inner.trim() || trimmedOrig !== nextBlock
   return {
     text: changed ? nextBlock : text,
@@ -3338,15 +3349,15 @@ function isCompactInboundPayload(body) {
   return false
 }
 
-function contentContainsAttachedBlock(content, textField = 'text') {
-  if (typeof content === 'string') return isAttachedSystemEnvelopeText(content)
+function contentContainsAttachedBlock(content, textField = 'text', tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
+  if (typeof content === 'string') return isAttachedSystemEnvelopeText(content, tag)
   if (!Array.isArray(content)) return false
   return content.some(
-    (b) => isPlainObj(b) && typeof b[textField] === 'string' && isAttachedSystemEnvelopeText(b[textField]),
+    (b) => isPlainObj(b) && typeof b[textField] === 'string' && isAttachedSystemEnvelopeText(b[textField], tag),
   )
 }
 
-function hasAttachedSystemBlockInTurn1(protocol, body) {
+function hasAttachedSystemBlockInTurn1(protocol, body, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   if (!isPlainObj(body)) return false
   if (protocol === 'anthropic' || protocol === 'openai-chat') {
     const msgs = Array.isArray(body.messages) ? body.messages : []
@@ -3355,12 +3366,12 @@ function hasAttachedSystemBlockInTurn1(protocol, body) {
       const r = typeof m.role === 'string' ? m.role.toLowerCase() : ''
       if (r === 'system' || r === 'developer' || r === 'tool' || r === 'function') continue
       if (r === 'assistant' || r === 'model') break
-      if (r === 'user' && contentContainsAttachedBlock(m.content, 'text')) return true
+      if (r === 'user' && contentContainsAttachedBlock(m.content, 'text', tag)) return true
     }
     return false
   }
   if (protocol === 'openai-responses') {
-    if (typeof body.input === 'string') return isAttachedSystemEnvelopeText(body.input)
+    if (typeof body.input === 'string') return isAttachedSystemEnvelopeText(body.input, tag)
     const items = Array.isArray(body.input) ? body.input : []
     for (const it of items) {
       if (!isPlainObj(it)) continue
@@ -3377,8 +3388,8 @@ function hasAttachedSystemBlockInTurn1(protocol, body) {
       ) {
         break
       }
-      if (it.type === 'input_text' && isAttachedSystemEnvelopeText(it.text)) return true
-      if (r === 'user' && contentContainsAttachedBlock(it.content, 'text')) return true
+      if (it.type === 'input_text' && isAttachedSystemEnvelopeText(it.text, tag)) return true
+      if (r === 'user' && contentContainsAttachedBlock(it.content, 'text', tag)) return true
     }
     return false
   }
@@ -3390,16 +3401,16 @@ function hasAttachedSystemBlockInTurn1(protocol, body) {
       if (r === 'system' || r === 'developer') continue
       if (r === 'model' || r === 'assistant') break
       if (!r || r === 'user') {
-        if (contentContainsAttachedBlock(c.parts, 'text')) return true
+        if (contentContainsAttachedBlock(c.parts, 'text', tag)) return true
       }
     }
   }
   return false
 }
 
-function collectTurn1UserTextPartsFromContent(content, out) {
+function collectTurn1UserTextPartsFromContent(content, out, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   if (typeof content === 'string') {
-    if (content && !isAttachedSystemEnvelopeText(content)) out.push(content)
+    if (content && !isAttachedSystemEnvelopeText(content, tag)) out.push(content)
     return
   }
   if (!Array.isArray(content)) return
@@ -3409,7 +3420,7 @@ function collectTurn1UserTextPartsFromContent(content, out) {
       continue
     }
     if ((blk.type === 'text' || blk.type === 'input_text' || blk.type == null) && typeof blk.text === 'string') {
-      if (blk.text && !isAttachedSystemEnvelopeText(blk.text)) out.push(blk.text)
+      if (blk.text && !isAttachedSystemEnvelopeText(blk.text, tag)) out.push(blk.text)
     }
   }
 }
@@ -3438,7 +3449,7 @@ function isRespOutputType(t) {
   )
 }
 
-function extractTurn1UserTextForAttachmentBudget(protocol, body) {
+function extractTurn1UserTextForAttachmentBudget(protocol, body, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   const parts = []
   if (protocol === 'anthropic' || protocol === 'openai-chat') {
     const msgs = Array.isArray(body.messages) ? body.messages : []
@@ -3447,11 +3458,11 @@ function extractTurn1UserTextForAttachmentBudget(protocol, body) {
       const r = typeof m.role === 'string' ? m.role.toLowerCase() : ''
       if (r === 'system' || r === 'developer' || r === 'tool' || r === 'function') continue
       if (r === 'assistant' || r === 'model') break
-      if (r === 'user') collectTurn1UserTextPartsFromContent(m.content, parts)
+      if (r === 'user') collectTurn1UserTextPartsFromContent(m.content, parts, tag)
     }
   } else if (protocol === 'openai-responses') {
     if (typeof body.input === 'string') {
-      if (body.input && !isAttachedSystemEnvelopeText(body.input)) parts.push(body.input)
+      if (body.input && !isAttachedSystemEnvelopeText(body.input, tag)) parts.push(body.input)
     } else if (Array.isArray(body.input)) {
       for (const it of body.input) {
         if (!isPlainObj(it)) continue
@@ -3461,9 +3472,9 @@ function extractTurn1UserTextForAttachmentBudget(protocol, body) {
           break
         }
         if (it.type === 'input_text' && typeof it.text === 'string') {
-          if (it.text && !isAttachedSystemEnvelopeText(it.text)) parts.push(it.text)
+          if (it.text && !isAttachedSystemEnvelopeText(it.text, tag)) parts.push(it.text)
         } else if (r === 'user') {
-          collectTurn1UserTextPartsFromContent(it.content, parts)
+          collectTurn1UserTextPartsFromContent(it.content, parts, tag)
         }
       }
     }
@@ -3486,7 +3497,7 @@ function extractTurn1UserTextForAttachmentBudget(protocol, body) {
           ) {
             continue
           }
-          if (typeof p.text === 'string' && p.text && !isAttachedSystemEnvelopeText(p.text)) parts.push(p.text)
+          if (typeof p.text === 'string' && p.text && !isAttachedSystemEnvelopeText(p.text, tag)) parts.push(p.text)
         }
       }
     }
@@ -3545,31 +3556,31 @@ function extractTopLevelSystemForProtocol(protocol, body) {
   return ''
 }
 
-function stripAttachedBlocksFromTurn1ContentArray(arr) {
+function stripAttachedBlocksFromTurn1ContentArray(arr, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   if (!Array.isArray(arr)) return arr
   const filtered = arr.filter(
     (b) =>
       !(
         isPlainObj(b) &&
         (b.type === 'text' || b.type === 'input_text' || b.type == null) &&
-        isAttachedSystemEnvelopeText(b.text)
+        isAttachedSystemEnvelopeText(b.text, tag)
       ),
   )
   return filtered.length === arr.length ? arr : filtered
 }
 
-function stripAttachedBlocksFromTurn1(protocol, out) {
+function stripAttachedBlocksFromTurn1(protocol, out, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   if (protocol === 'anthropic' || protocol === 'openai-chat') {
     if (!Array.isArray(out.messages)) return
     out.messages = out.messages.map((m) => {
       if (!isPlainObj(m)) return m
       const r = typeof m.role === 'string' ? m.role.toLowerCase() : ''
       if (r !== 'user') return m
-      if (typeof m.content === 'string' && isAttachedSystemEnvelopeText(m.content)) {
+      if (typeof m.content === 'string' && isAttachedSystemEnvelopeText(m.content, tag)) {
         return { ...m, content: [] }
       }
       if (Array.isArray(m.content)) {
-        const nextC = stripAttachedBlocksFromTurn1ContentArray(m.content)
+        const nextC = stripAttachedBlocksFromTurn1ContentArray(m.content, tag)
         if (nextC !== m.content) return { ...m, content: nextC }
       }
       return m
@@ -3577,20 +3588,20 @@ function stripAttachedBlocksFromTurn1(protocol, out) {
     return
   }
   if (protocol === 'openai-responses') {
-    if (typeof out.input === 'string' && isAttachedSystemEnvelopeText(out.input)) {
+    if (typeof out.input === 'string' && isAttachedSystemEnvelopeText(out.input, tag)) {
       out.input = []
       return
     }
     if (!Array.isArray(out.input)) return
     out.input = out.input
-      .filter((it) => !(isPlainObj(it) && it.type === 'input_text' && isAttachedSystemEnvelopeText(it.text)))
+      .filter((it) => !(isPlainObj(it) && it.type === 'input_text' && isAttachedSystemEnvelopeText(it.text, tag)))
       .map((it) => {
         if (!isPlainObj(it) || it.role !== 'user') return it
-        if (typeof it.content === 'string' && isAttachedSystemEnvelopeText(it.content)) {
+        if (typeof it.content === 'string' && isAttachedSystemEnvelopeText(it.content, tag)) {
           return { ...it, content: [] }
         }
         if (Array.isArray(it.content)) {
-          const nextC = stripAttachedBlocksFromTurn1ContentArray(it.content)
+          const nextC = stripAttachedBlocksFromTurn1ContentArray(it.content, tag)
           if (nextC !== it.content) return { ...it, content: nextC }
         }
         return it
@@ -3600,15 +3611,15 @@ function stripAttachedBlocksFromTurn1(protocol, out) {
   if (protocol === 'gemini' && Array.isArray(out.contents)) {
     out.contents = out.contents.map((c) => {
       if (!isPlainObj(c) || (c.role && c.role.toLowerCase() !== 'user') || !Array.isArray(c.parts)) return c
-      const nextP = stripAttachedBlocksFromTurn1ContentArray(c.parts)
+      const nextP = stripAttachedBlocksFromTurn1ContentArray(c.parts, tag)
       return nextP !== c.parts ? { ...c, parts: nextP } : c
     })
   }
 }
 
-function insertAttachedIntoContentArray(contentArr, blockFactory, wrappedText, isLeadingAnchor) {
+function insertAttachedIntoContentArray(contentArr, blockFactory, wrappedText, isLeadingAnchor, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   const filtered = (Array.isArray(contentArr) ? contentArr : []).filter(
-    (b) => !(isPlainObj(b) && typeof b.text === 'string' && (!b.text.trim() || isAttachedSystemEnvelopeText(b.text))),
+    (b) => !(isPlainObj(b) && typeof b.text === 'string' && (!b.text.trim() || isAttachedSystemEnvelopeText(b.text, tag))),
   )
   let insertIdx = 0
   while (insertIdx < filtered.length && isLeadingAnchor(filtered[insertIdx])) {
@@ -3618,7 +3629,7 @@ function insertAttachedIntoContentArray(contentArr, blockFactory, wrappedText, i
   return filtered
 }
 
-function insertAttachedPromptIntoTurn1(protocol, out, wrapped) {
+function insertAttachedPromptIntoTurn1(protocol, out, wrapped, tag = DEFAULT_ATTACHED_SYSTEM_TAG) {
   if (protocol === 'anthropic' || protocol === 'openai-chat') {
     const msgs = Array.isArray(out.messages) ? [...out.messages] : []
     let firstAssistantIdx = msgs.length
@@ -3644,7 +3655,7 @@ function insertAttachedPromptIntoTurn1(protocol, out, wrapped) {
     if (firstUserIdx >= 0 && firstUserIdx < firstAssistantIdx) {
       const targetMsg = msgs[firstUserIdx]
       if (typeof targetMsg.content === 'string') {
-        const nextArr = isAttachedSystemEnvelopeText(targetMsg.content)
+        const nextArr = isAttachedSystemEnvelopeText(targetMsg.content, tag)
           ? [blockFactory(wrapped)]
           : [blockFactory(wrapped), ...(targetMsg.content ? [blockFactory(targetMsg.content)] : [])]
         msgs[firstUserIdx] = { ...targetMsg, content: nextArr }
@@ -3656,6 +3667,7 @@ function insertAttachedPromptIntoTurn1(protocol, out, wrapped) {
             blockFactory,
             wrapped,
             (b) => isPlainObj(b) && b.type === 'tool_result',
+            tag,
           ),
         }
       } else {
@@ -3678,7 +3690,7 @@ function insertAttachedPromptIntoTurn1(protocol, out, wrapped) {
       return
     }
     if (typeof out.input === 'string') {
-      const arr = isAttachedSystemEnvelopeText(out.input)
+      const arr = isAttachedSystemEnvelopeText(out.input, tag)
         ? [blockFactory(wrapped)]
         : [blockFactory(wrapped), ...(out.input ? [blockFactory(out.input)] : [])]
       out.input = [{ type: 'message', role: 'user', content: arr }]
@@ -3708,12 +3720,12 @@ function insertAttachedPromptIntoTurn1(protocol, out, wrapped) {
       if (firstUserIdx >= 0 && firstUserIdx < stopIdx) {
         const target = items[firstUserIdx]
         if (target?.type === 'input_text') {
-          const arr = isAttachedSystemEnvelopeText(target.text)
+          const arr = isAttachedSystemEnvelopeText(target.text, tag)
             ? [blockFactory(wrapped)]
             : [blockFactory(wrapped), ...(target.text ? [blockFactory(target.text)] : [])]
           items[firstUserIdx] = { type: 'message', role: 'user', content: arr }
         } else if (typeof target.content === 'string') {
-          const arr = isAttachedSystemEnvelopeText(target.content)
+          const arr = isAttachedSystemEnvelopeText(target.content, tag)
             ? [blockFactory(wrapped)]
             : [blockFactory(wrapped), ...(target.content ? [blockFactory(target.content)] : [])]
           items[firstUserIdx] = { ...target, content: arr }
@@ -3725,6 +3737,7 @@ function insertAttachedPromptIntoTurn1(protocol, out, wrapped) {
               blockFactory,
               wrapped,
               (b) => isPlainObj(b) && (b.type === 'tool_result' || isRespOutputType(b.type)),
+              tag,
             ),
           }
         } else {
@@ -3774,6 +3787,7 @@ function insertAttachedPromptIntoTurn1(protocol, out, wrapped) {
           blockFactory,
           wrapped,
           (p) => isPlainObj(p) && (p.functionResponse !== undefined || p.function_response !== undefined),
+          tag,
         ),
       }
     } else {
@@ -3800,6 +3814,7 @@ function applyPostWafSystemPlacement(
     preserveTopLevelUntouched = false,
     effectiveIsCompact = false,
     maxAttachedPromptBytes = DEFAULT_ATTACHED_SYSTEM_PROMPT_LIMIT_BYTES,
+    attachedSystemTag = DEFAULT_ATTACHED_SYSTEM_TAG,
     appliedRules,
     scopesTouched,
   } = {},
@@ -3809,7 +3824,7 @@ function applyPostWafSystemPlacement(
   const globalTrimmed = typeof cleanedGlobalPrompt === 'string' ? cleanedGlobalPrompt.trim() : ''
 
   if (systemPolicyMode === 'strict_pure' || systemPolicyMode === 'agy_cli_strip') {
-    if (hasLeadingAttachedSystem) stripAttachedBlocksFromTurn1(protocol, out)
+    if (hasLeadingAttachedSystem) stripAttachedBlocksFromTurn1(protocol, out, attachedSystemTag)
     setProtocolTopLevelSystem(protocol, out, globalTrimmed)
     return {
       systemPolicyMode,
@@ -3861,8 +3876,8 @@ function applyPostWafSystemPlacement(
     }
   }
 
-  const wrapped = wrapAttachedSystemPromptIdempotent(callerTrimmed)
-  const turn1UserText = extractTurn1UserTextForAttachmentBudget(protocol, out)
+  const wrapped = wrapAttachedSystemPromptIdempotent(callerTrimmed, attachedSystemTag)
+  const turn1UserText = extractTurn1UserTextForAttachmentBudget(protocol, out, attachedSystemTag)
   const totalBytes =
     Buffer.byteLength(wrapped, 'utf8') + (turn1UserText.length > 0 ? 1 : 0) + Buffer.byteLength(turn1UserText, 'utf8')
 
@@ -3878,7 +3893,7 @@ function applyPostWafSystemPlacement(
   }
 
   setProtocolTopLevelSystem(protocol, out, globalTrimmed)
-  insertAttachedPromptIntoTurn1(protocol, out, wrapped)
+  insertAttachedPromptIntoTurn1(protocol, out, wrapped, attachedSystemTag)
   appliedRules.add('inbound_system_placed_contents')
   scopesTouched.add('system')
   scopesTouched.add('contents_envelope')
@@ -4797,7 +4812,7 @@ function cleanTurnUserString(
   },
 ) {
   if (typeof text !== 'string' || !text) return text
-  if (isAttachedSystemEnvelopeText(text)) {
+  if (isAttachedSystemEnvelopeText(text, getAttachedSystemTag(wafConfig))) {
     const attachedRes = cleanStandaloneAttachedSystemEnvelope(text, {
       mode,
       preset,
@@ -6665,13 +6680,17 @@ export function canonicalizeInboundForAntigravity(
   const systemPlacementRequested = normalizeCragGeminiSystemPlacement(
     policy?.systemPlacement ?? policy?.craggemini_system_placement,
   )
+  const attachedSystemTag = normalizeAttachedSystemTag(policy?.attachedSystemTag ?? policy?.attached_system_tag)
   const maxAttachedPromptBytes =
     Number.isInteger(policy?.maxAcpPromptTextBytes) && policy.maxAcpPromptTextBytes > 0
       ? policy.maxAcpPromptTextBytes
       : effectiveAcpPolicy.maxAcpPromptTextBytes
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
-  const wafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  const wafConfig = {
+    ...normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer),
+    attached_system_tag: attachedSystemTag,
+  }
   const wafEnabled = wafConfig.enabled !== false
   const compiledCustom = wafEnabled ? compileWafCustomRules(wafConfig.custom_rules) : []
   const promptCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'prompt')
@@ -6869,7 +6888,7 @@ export function canonicalizeInboundForAntigravity(
   }
   const effectiveIsCompact =
     Boolean(isCompact) || hasCompactRequestHeader(headers) || isCompactInboundPayload(undefCleaned)
-  const hasLeadingAttachedInTurn1 = hasAttachedSystemBlockInTurn1(protocol, undefCleaned)
+  const hasLeadingAttachedInTurn1 = hasAttachedSystemBlockInTurn1(protocol, undefCleaned, attachedSystemTag)
   if (hasLeadingAttachedInTurn1) hadInboundSystem = true
 
   // 1. Recursive `cache_control` stripping + counting (copy-on-write)
@@ -9622,6 +9641,7 @@ export function canonicalizeInboundForAntigravity(
         const postLead = postProcessCragContents(wafLead.body.contents || [], {
           escapeSlashes,
           deconflictUserHostTags,
+          attachedSystemTag,
           appliedRules: segRules,
           scopesTouched: segScopes,
         })
@@ -9685,6 +9705,7 @@ export function canonicalizeInboundForAntigravity(
         const postT = postProcessCragContents(wafT.body.contents || [], {
           escapeSlashes,
           deconflictUserHostTags,
+          attachedSystemTag,
           appliedRules: segRules,
           scopesTouched: segScopes,
         })
@@ -9717,7 +9738,7 @@ export function canonicalizeInboundForAntigravity(
   }
 
   // 4b. Step 4 (Place): apply post-WAF system placement (system_prompt_append | contents)
-  const hasRemainingAttachedInTurn1 = hasAttachedSystemBlockInTurn1(protocol, out)
+  const hasRemainingAttachedInTurn1 = hasAttachedSystemBlockInTurn1(protocol, out, attachedSystemTag)
   const stripInboundAtPlace = inboundSystemMode === 'strict_pure' || agyCliAutoStripped
   const keepAppendUnchanged = systemPlacementRequested !== 'contents' && !stripInboundAtPlace
   const placementResult = applyPostWafSystemPlacement(protocol, out, {
@@ -9731,6 +9752,7 @@ export function canonicalizeInboundForAntigravity(
     preserveTopLevelUntouched: keepAppendUnchanged,
     effectiveIsCompact,
     maxAttachedPromptBytes,
+    attachedSystemTag,
     appliedRules,
     scopesTouched,
   })

@@ -21,6 +21,8 @@ export const CRAGGEMINI_INBOUND_SYSTEM_MODES = Object.freeze(['default', 'strict
 export const CRAGGEMINI_SYSTEM_PLACEMENTS = Object.freeze(['contents', 'system_prompt_append'])
 export const CRAGGEMINI_SYSTEM_PROMPT_RULE_MATCH_TYPES = Object.freeze(['literal', 'regex'])
 export const CRAGGEMINI_SYSTEM_PROMPT_RULE_ACTIONS = Object.freeze(['remove', 'replace'])
+export const DEFAULT_ATTACHED_SYSTEM_TAG = 'attached_system_prompt'
+const ATTACHED_SYSTEM_TAG_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
 
 export const TOP_LEVEL_SYSTEM_KEYS = Object.freeze([
   'system',
@@ -118,6 +120,11 @@ export function normalizeCragGeminiInboundSystemMode(value) {
   return 'default'
 }
 
+export function normalizeAttachedSystemTag(value) {
+  const tag = typeof value === 'string' ? value.trim().replace(/^<|>$/g, '') : ''
+  return ATTACHED_SYSTEM_TAG_RE.test(tag) ? tag : DEFAULT_ATTACHED_SYSTEM_TAG
+}
+
 export function normalizeCragGeminiSystemPlacement(value) {
   const raw = typeof value === 'string' ? value.trim().toLowerCase() : ''
   if (raw === 'system_prompt_append' || raw === 'system' || raw === 'append' || raw === 'system_instruction') {
@@ -198,6 +205,11 @@ export function validateCragGeminiInboundSystemConfig(compat = {}) {
           `craggemini_system_placement 必须是 ${CRAGGEMINI_SYSTEM_PLACEMENTS.join(' / ')}，收到 ${rawPlacement}`,
         )
       }
+    }
+  }
+  if (compat.attached_system_tag != null) {
+    if (typeof compat.attached_system_tag !== 'string' || !ATTACHED_SYSTEM_TAG_RE.test(compat.attached_system_tag.trim().replace(/^<|>$/g, ''))) {
+      problems.push('attached_system_tag 必须是 1-64 位字母开头的标签名（仅允许字母、数字、下划线、连字符）')
     }
   }
   if (compat.craggemini_system_prompt_rules != null) {

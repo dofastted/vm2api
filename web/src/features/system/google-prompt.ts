@@ -73,6 +73,17 @@ export function cragGeminiInboundModeFromCompat(
   return 'default'
 }
 
+export function cragGeminiAttachedSystemTagFromCompat(
+  compat: Compat | undefined
+): string {
+  const raw = typeof compat?.attached_system_tag === 'string'
+    ? compat.attached_system_tag.trim().replace(/^<|>$/g, '')
+    : ''
+  return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(raw)
+    ? raw
+    : 'attached_system_prompt'
+}
+
 export function cragGeminiSystemPlacementFromCompat(
   compat: Compat | undefined
 ): CragGeminiSystemPlacement {
