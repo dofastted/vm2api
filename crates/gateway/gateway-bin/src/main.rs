@@ -28,6 +28,10 @@ fn active_vm_id(project_root: &Path) -> Option<String> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(code) = gateway_bin::cli_ops::maybe_run_from_args() {
+        std::process::exit(code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

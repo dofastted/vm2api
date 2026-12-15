@@ -1,4 +1,5 @@
 pub mod cache_bridge;
+pub mod cli_ops;
 pub mod cluster_ready;
 pub mod codex_cooldown_revalidation;
 pub mod codex_supervisor;
