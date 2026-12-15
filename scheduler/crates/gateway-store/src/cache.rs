@@ -495,7 +495,10 @@ struct RedisSlot {
     conn: RwLock<Option<ConnectionManager>>,
     circuit_open_flag: AtomicBool,
     circuit: Mutex<RedisCircuitState>,
+    hits: AtomicU64,
+    misses: AtomicU64,
     errors: AtomicU64,
+    circuit_trips: AtomicU64,
 }
 
 impl RedisSlot {
@@ -511,7 +514,10 @@ impl RedisSlot {
             conn: RwLock::new(None),
             circuit_open_flag: AtomicBool::new(false),
             circuit: Mutex::new(RedisCircuitState::new(failure_threshold, cooldowns_ms)),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            circuit_trips: AtomicU64::new(0),
         }
     }
 
@@ -563,6 +569,50 @@ impl RedisSlot {
         self.errors.load(Ordering::Relaxed)
     }
 
+    fn hit_count(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    fn miss_count(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    fn circuit_trip_count(&self) -> u64 {
+        self.circuit_trips.load(Ordering::Relaxed)
+    }
+
+    fn record_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn metrics_json(&self) -> serde_json::Value {
+        let configured = self.is_configured();
+        let circuit_open = self.is_circuit_open();
+        let connected = !circuit_open && self.is_raw_connected();
+        let hits = self.hit_count();
+        let misses = self.miss_count();
+        let total = hits + misses;
+        let hit_rate = if total > 0 {
+            serde_json::json!(((hits as f64 / total as f64) * 10_000.0).round() / 10_000.0)
+        } else {
+            serde_json::Value::Null
+        };
+        serde_json::json!({
+            "configured": configured,
+            "connected": connected,
+            "circuit_open": circuit_open,
+            "circuit_trips": self.circuit_trip_count(),
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": hit_rate,
+            "errors": self.error_count(),
+        })
+    }
+
     fn record_success(&self) -> bool {
         let recovered = {
             let mut cb = self.circuit.lock();
@@ -582,6 +632,7 @@ impl RedisSlot {
             cb.record_failure(Instant::now())
         };
         if let Some(cooldown) = tripped {
+            self.circuit_trips.fetch_add(1, Ordering::Relaxed);
             self.circuit_open_flag.store(true, Ordering::Release);
             tracing::warn!(
                 redis_role = self.label,
@@ -708,6 +759,10 @@ pub struct GatewayCache {
     listeners: RwLock<Vec<InvalidationListener>>,
     remote_payload_listeners: RwLock<Vec<RemotePayloadListener>>,
     invalidations: AtomicU64,
+    l1_hits: AtomicU64,
+    l1_misses: AtomicU64,
+    l1_sets: AtomicU64,
+    l1_evictions: AtomicU64,
     invalidate_epoch: Arc<AtomicU64>,
     l1_invalidation_gate: Arc<RwLock<()>>,
     l1_write_seq: AtomicU64,
@@ -768,6 +823,10 @@ impl GatewayCache {
             listeners: RwLock::new(Vec::new()),
             remote_payload_listeners: RwLock::new(Vec::new()),
             invalidations: AtomicU64::new(0),
+            l1_hits: AtomicU64::new(0),
+            l1_misses: AtomicU64::new(0),
+            l1_sets: AtomicU64::new(0),
+            l1_evictions: AtomicU64::new(0),
             invalidate_epoch: Arc::new(AtomicU64::new(0)),
             l1_invalidation_gate: Arc::new(RwLock::new(())),
             l1_write_seq: AtomicU64::new(0),
@@ -1089,6 +1148,26 @@ impl GatewayCache {
         self.l1.len()
     }
 
+    pub fn l1_max_items(&self) -> usize {
+        self.l1_max_items
+    }
+
+    pub fn l1_hit_count(&self) -> u64 {
+        self.l1_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn l1_miss_count(&self) -> u64 {
+        self.l1_misses.load(Ordering::Relaxed)
+    }
+
+    pub fn l1_set_count(&self) -> u64 {
+        self.l1_sets.load(Ordering::Relaxed)
+    }
+
+    pub fn l1_eviction_count(&self) -> u64 {
+        self.l1_evictions.load(Ordering::Relaxed)
+    }
+
     pub fn neg_l1_len(&self) -> usize {
         self.neg_l1.len()
     }
@@ -1097,8 +1176,20 @@ impl GatewayCache {
         self.invalidations.load(Ordering::Relaxed)
     }
 
+    pub fn l2_hit_count(&self) -> u64 {
+        self.cache_slot.hit_count()
+    }
+
+    pub fn l2_miss_count(&self) -> u64 {
+        self.cache_slot.miss_count()
+    }
+
     pub fn l2_error_count(&self) -> u64 {
         self.cache_slot.error_count()
+    }
+
+    pub fn l2_circuit_trip_count(&self) -> u64 {
+        self.cache_slot.circuit_trip_count()
     }
 
     pub fn state_l2_error_count(&self) -> u64 {
@@ -1107,6 +1198,87 @@ impl GatewayCache {
         } else {
             self.cache_slot.error_count()
         }
+    }
+
+    pub fn record_l2_hit(&self) {
+        self.cache_slot.record_hit();
+    }
+
+    pub fn record_l2_miss(&self) {
+        self.cache_slot.record_miss();
+    }
+
+    pub fn record_state_l2_hit(&self) {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.record_hit();
+        } else {
+            self.cache_slot.record_hit();
+        }
+    }
+
+    pub fn record_state_l2_miss(&self) {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.record_miss();
+        } else {
+            self.cache_slot.record_miss();
+        }
+    }
+
+    /// Snapshot live L1 + dual-Redis L2 cache metrics aligned with Node's
+    /// `MultiTierCacheClient.stats()` / `cacheRuntime.stats()` for `/api/panel/database/metrics`.
+    pub fn metrics_snapshot(&self, pg_notify_active: bool) -> serde_json::Value {
+        let l1_hits = self.l1_hit_count();
+        let l1_misses = self.l1_miss_count();
+        let l1_total = l1_hits + l1_misses;
+        let l1_hit_rate = if l1_total > 0 {
+            serde_json::json!(((l1_hits as f64 / l1_total as f64) * 10_000.0).round() / 10_000.0)
+        } else {
+            serde_json::Value::Null
+        };
+        let redis_connected = self.has_redis();
+        let state_connected = self.has_state_redis();
+        let mode = if redis_connected || state_connected {
+            "l1+redis"
+        } else if pg_notify_active {
+            "l1+pg_notify"
+        } else {
+            "l1"
+        };
+        let l2_redis = self.cache_slot.metrics_json();
+        let separate = self.separate_state_slot();
+        let mut out = serde_json::json!({
+            "enabled": true,
+            "mode": mode,
+            "l1": {
+                "size": self.l1_len(),
+                "max_items": self.l1_max_items,
+                "hits": l1_hits,
+                "misses": l1_misses,
+                "hit_rate": l1_hit_rate,
+                "sets": self.l1_set_count(),
+                "evictions": self.l1_eviction_count(),
+            },
+            "l2_redis": l2_redis,
+            "invalidations": self.invalidation_count(),
+            "dual_redis": separate.is_some(),
+        });
+        if let Some(state_slot) = separate {
+            if let Some(map) = out.as_object_mut() {
+                map.insert("l2_redis_state".into(), state_slot.metrics_json());
+            }
+        }
+        out
+    }
+
+    /// Best-effort live `PING` probe against the primary cache Redis connection.
+    pub async fn ping_redis(&self) -> Option<(bool, Option<f64>)> {
+        let mut conn = self.redis_connection()?;
+        let started = Instant::now();
+        let res: Option<String> = self
+            .redis_op(async { redis::cmd("PING").query_async(&mut conn).await })
+            .await;
+        let elapsed_ms = (started.elapsed().as_secs_f64() * 1e6).round() / 1e3;
+        Some((res.is_some(), res.map(|_| elapsed_ms)))
     }
 
     pub fn record_l2_success(&self) {
@@ -2089,11 +2261,14 @@ impl GatewayCache {
                     self.l1.remove_if(key, |_, cur| {
                         cur.expires_at.is_some_and(|e| e <= Instant::now())
                     });
+                    self.l1_misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
             }
+            self.l1_hits.fetch_add(1, Ordering::Relaxed);
             return Some(Arc::clone(&entry.payload));
         }
+        self.l1_misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -2149,6 +2324,7 @@ impl GatewayCache {
             self.active_set_owners.remove(&key);
         }
         self.l1_key_write_seq.lock().record(&key);
+        self.l1_sets.fetch_add(1, Ordering::Relaxed);
         self.l1.insert(
             key,
             L1Entry {
@@ -2261,7 +2437,9 @@ impl GatewayCache {
                 .map(|e| e.key().clone())
                 .collect();
             for k in victims {
-                self.l1.remove(&k);
+                if self.l1.remove(&k).is_some() {
+                    self.l1_evictions.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -2359,9 +2537,14 @@ impl GatewayCache {
                     .await
             })
             .await;
-        let Some((Some(raw), pttl)) = pipe_res else {
+        let Some((maybe_raw, pttl)) = pipe_res else {
             return None;
         };
+        let Some(raw) = maybe_raw else {
+            self.record_l2_miss();
+            return None;
+        };
+        self.record_l2_hit();
         before_l1_backfill(&raw).await;
         match serde_json::from_str::<T>(&raw) {
             Ok(parsed) => {

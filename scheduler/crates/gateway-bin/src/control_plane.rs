@@ -7,30 +7,38 @@
 //! - Instantiated **only** when `route_ownership.any_control_plane_rust()` is `true` (default
 //!   deployments keep 0 control-plane overhead and 100% unchanged behavior).
 //! - Shares the **single `Arc<SchedulerEngine>`**, the **single `GatewayStore` PostgreSQL pool**
-//!   via `vm2_store::Store::from_gateway(&wired.store)`, and the **single `Vm2RiskEngine`**
-//!   (`RiskWriter` + `RiskIndex`).
+//!   via `vm2_store::Store::from_gateway(&wired.store)`, the **single `PriceCatalog`**, the
+//!   **single `SpecRegistry`**, and the **single `Vm2RiskEngine`** (`RiskWriter` + `RiskIndex`).
 //! - Strictly Leader-gated via `HandoverCoordinator` + `vm2_core::role::RoleCell`:
 //!   - Standby rejects control-plane requests (`503 controller_standby`), runs 0 side-effect jobs,
 //!     and binds 0 cluster relay sockets.
 //!   - `SIGUSR1` demotion flips panel lifecycle to `Draining`, cancels Leader jobs, demotes
 //!     cluster relays, and closes all active panel SSE streams and terminal WebSockets (`1001`).
 //!   - `SIGUSR2` promotion promotes `RoleCell`, panel lifecycle, cluster relays (`promote_to_leader`),
-//!     and triggers an immediate topology resync.
+//!     reconciles Codex slots, runs `panelwb::boot`, and triggers an immediate topology resync.
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
 use crate::codex_supervisor::{CodexKernelSupervisor, spawn_startup_shared_reconcile};
 use crate::config::GatewayConfig;
 use crate::cp_routes::CpRoutesState;
-use crate::cp_routes::codex_cred_runtime::{
-    GatewaySlotCredRuntime, GatewaySlotPatchRuntime, GptPolicyCache,
-};
+use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
 use crate::cp_routes::integration_v1::IntegrationRuntime;
 use crate::cp_routes::jev_ops::{GatewayJevModelLister, GatewayJevRuntime};
 use crate::cp_routes::other_routes::WebDistServer;
+use crate::cp_wire::catalog::PgPolicySettings;
 use crate::cp_wire::host::{HostInputs, HostPlane};
 use crate::cp_wire::notify::{ProcessNotify, ProcessPorts};
-use crate::cp_wire::slots::{ClusterFacts, KernelWatchView, SlotAssembleInputs, SlotPlane};
+use crate::cp_wire::p6::FullReload;
+use crate::cp_wire::p6r::{AccountQuotaBook, P6Inputs, P6Runtime};
+use crate::cp_wire::p10live::{apply_boot_routing_defaults, sticky_stats};
+use crate::cp_wire::panel::{PanelInputs, resolve_panel_max_body_bytes};
+use crate::cp_wire::panel_facts::spawn_event_forwarder;
+use crate::cp_wire::panelwb::GatewayPriceEngine;
+use crate::cp_wire::slots::{
+    KernelWatchView, ResyncCallback, SlotAssembleInputs, SlotPlane, slot_env,
+};
 use crate::cp_wire::telemetry::{LiveSources, WorkerHealthCache, build_pool_health};
+use crate::cp_wire::usage::Usage;
 use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::proxy::GatewayRuntimeMeta;
 use crate::wiring::WiredGatewayRuntime;
@@ -39,59 +47,42 @@ use axum::Router;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use compact_str::CompactString;
 use reqwest::Client as ReqwestClient;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::{AcquireRequest, NodeKey, UnrestRequest};
-use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use scheduler_proto::{NodeKey, UnrestRequest};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
 use tracing::{info, warn};
-use vm2_catalog::{PolicySettings, PolicyStore};
+use vm2_catalog::PolicyStore;
 use vm2_cluster::manager::ClusterManager;
 use vm2_core::role::{Role as Vm2Role, RoleCell};
-use vm2_gemini_admin::axum_routes as gemini_axum_routes;
 use vm2_gemini_admin::collab::{NoScheduler, SchedulerView as GeminiSchedulerView};
 use vm2_gemini_admin::gemini_host::host::HostClient;
 use vm2_gemini_admin::gemini_host::maintenance::MaintenanceClient;
 use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps};
-use vm2_gemini_admin::request::PanelRequest;
 use vm2_gemini_admin::terminal::TerminalBridge;
-use vm2_gemini_admin::terminal_ws::{GeminiTerminalWs, PanelTerminalTickets};
+use vm2_gemini_admin::terminal_ws::PanelTerminalTickets;
 use vm2_hostports::credentials::HostCredentialsService;
-use vm2_hostports::p6::P6Host;
-use vm2_hostports::stores::{AfoBackendModeStore, GeminiSupplierTags, SupplierTagStore};
+use vm2_hostports::stores::GeminiSupplierTags;
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_kernelops::installer::SharedRouting;
 use vm2_notify::monitor::Monitor as NotifyMonitor;
 use vm2_notify::noise::PgAudit;
-use vm2_panel::handlers::cluster_manager::{ManagerApi, MigrationRunner};
-use vm2_panel::handlers::kernels::KernelDeps;
+use vm2_panel::PanelState;
 use vm2_panel::handlers::slots::cache::ListCache;
-use vm2_panel::handlers::slots::detail::DetailFacts;
-use vm2_panel::handlers::slots::list::{SlotDataSource, SlotsService, prewarm_admin_list};
-use vm2_panel::handlers::slots::ops::{Answer as OpsAnswer, OpsError, SlotOpsRuntime};
-use vm2_panel::handlers::slots::sched::SlotSchedRuntime;
-use vm2_panel::handlers::slots::view::ListInputs;
+use vm2_panel::handlers::slots::list::prewarm_admin_list;
 use vm2_panel::lifecycle::HandoverRole;
 use vm2_panel::mutation::MutationPlan;
 use vm2_panel::notify::NotifyService;
-use vm2_panel::p5::P5Deps;
-use vm2_panel::p7::{NoGemini, P7Deps, SchedulerHooks, SlotViews};
-use vm2_panel::p8::{P8Deps, SlotRecords as P8SlotRecords};
-use vm2_panel::p10::{
-    LegacySlots, ModelCatalog, P10Deps, Platform, PoolLive, SchedulerControl, SchedulerFailure,
-};
 use vm2_panel::routing::{RoutingHooks, RoutingRuntime};
-use vm2_panel::services::{MutationObserver, PanelData, SlotDirectory};
-use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
-use vm2_panel::streams::{SchedulerEvent as PanelSchedulerEvent, SchedulerEventHub};
+use vm2_panel::services::MutationObserver;
+use vm2_panel::streams::SchedulerEventHub;
 use vm2_panel::usage::UsageDeps;
-use vm2_panel::{Env as PanelEnv, PanelConfig, PanelState, PanelStateBuilder};
 use vm2_proxyprobe::anthropic::Target as AnthropicProbeTarget;
 use vm2_proxyprobe::geo::{GeoEnv, HttpGeo};
 use vm2_proxyprobe::latency::HttpsTtfb;
@@ -101,11 +92,12 @@ use vm2_proxyprobe::tls::Trust as ProbeTrust;
 use vm2_review::jev::health::JudgeHealth;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::to_serde;
-use vm2_slot::vm_file::{Patch, VmStore, scan_vm_records};
+use vm2_slot::vm_file::{VmStore, scan_vm_records};
 use vm2_slotjobs::common::KernelFaults;
 use vm2_slotjobs::host_memory::{HostMemoryPressure, read_local_meminfo};
 use vm2_slotjobs::misc::PoolHealthPort as _;
 use vm2_store::Store as Vm2Store;
+use vm2_store::flushers::QuotaFlusher;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -134,13 +126,8 @@ fn panel_role_from_gateway(role: GatewayRole) -> HandoverRole {
     }
 }
 
-/// Base directory whose `config/` holds `distill-rules.json` / `intercept-rules.json` for the
-/// panel (`P5Deps.config_root`, `P10Deps::new`). Node reads them from `<ROOT>/config/` with
-/// `ROOT = <project_root>/src` (`src/lib/core/config.mjs`), so a checkout or image with
-/// `<project_root>/src/config/` uses `<project_root>/src`; a layout that ships the files in
-/// `<project_root>/config/` keeps `<project_root>`. Decided on the directory, not the file, so a
-/// first save lands where Node reads.
-fn panel_config_root(project_root: &std::path::Path) -> std::path::PathBuf {
+/// Base directory whose `config/` holds `distill-rules.json` / `intercept-rules.json`.
+fn panel_config_root(project_root: &Path) -> std::path::PathBuf {
     let src = project_root.join("src");
     if src.join("config").is_dir() {
         src
@@ -212,12 +199,21 @@ impl MutationObserver for GatewayMutationObserver {
 }
 
 struct GatewayRoutingHooks {
+    engine: Arc<SchedulerEngine>,
     trigger: Arc<GatewayTopologyTrigger>,
     cooldown_revalidator: Arc<CodexCooldownRevalidator>,
     kernel_routing: Arc<OnceLock<Arc<SharedRouting>>>,
+    usage_plane: Arc<OnceLock<Arc<Usage>>>,
 }
 
+#[async_trait]
 impl RoutingHooks for GatewayRoutingHooks {
+    fn usage_probe(&self, cfg: &Value) {
+        if let Some(u) = self.usage_plane.get() {
+            u.monitor().set_config(Some(cfg), true);
+        }
+    }
+
     fn scheduler_reload(&self, routing: &Value, _pool_scheduler_config: &Value) {
         if let Some(kr) = self.kernel_routing.get() {
             *kr.cur.write() = routing.clone();
@@ -228,754 +224,14 @@ impl RoutingHooks for GatewayRoutingHooks {
     fn quota_cooldown_revalidation(&self, cfg: &Value) {
         self.cooldown_revalidator.set_config(cfg);
     }
-}
 
-struct GatewaySchedulerHooks {
-    trigger: Arc<GatewayTopologyTrigger>,
-}
-
-impl SchedulerHooks for GatewaySchedulerHooks {
-    fn config_changed(&self, reason: &str) {
+    fn scheduler_telemetry(&self) {
         self.trigger
-            .trigger(reason, &["scheduler_pools", "scheduler_pool_members"]);
+            .trigger("panel_routing_telemetry", &["routing"]);
     }
-}
 
-struct GatewayP8Slots(Arc<VmStore>);
-
-impl P8SlotRecords for GatewayP8Slots {
-    fn get(&self, id: &str) -> Option<Value> {
-        self.0.read(id).ok().flatten().map(|o| vm_value(&o))
-    }
-
-    fn list(&self) -> Vec<Value> {
-        scan_vm_records(&self.0.vms_dir())
-            .0
-            .into_iter()
-            .map(|(_, o)| vm_value(&o))
-            .collect()
-    }
-}
-
-struct GatewayUnwiredMigrations {
-    vm_store: Arc<VmStore>,
-}
-
-#[async_trait]
-impl MigrationRunner for GatewayUnwiredMigrations {
-    async fn slot_exists(&self, vm_id: &str) -> bool {
-        self.vm_store.read(vm_id).ok().flatten().is_some()
-    }
-
-    async fn job(&self, _vm_id: &str) -> Result<Option<Value>, vm2_cluster::ClusterError> {
-        Ok(None)
-    }
-
-    async fn start(
-        &self,
-        _vm_id: &str,
-        _body: &Value,
-        _bind_subscription: bool,
-    ) -> Result<Value, vm2_cluster::ClusterError> {
-        Err(vm2_cluster::ClusterError::new(
-            503,
-            "slot_migration_unwired",
-            "kin-gateway: slot migration is not wired yet",
-        ))
-    }
-}
-
-struct SlotRecordsDirectory {
-    vm_store: Arc<VmStore>,
-}
-
-#[async_trait]
-impl SlotDirectory for SlotRecordsDirectory {
-    async fn list_views(&self) -> Vec<Value> {
-        let now = now_ms() as f64;
-        scan_vm_records(&self.vm_store.vms_dir())
-            .0
-            .iter()
-            .map(|(_, vm)| vm2_panel::handlers::slots::summary::summarize_vm(&vm_value(vm), now))
-            .collect()
-    }
-
-    async fn reclaim_assigned(&self, owner_user_id: &str) -> Result<Vec<String>, String> {
-        use vm2_panel::handlers::slots::summary::{normalize_owner, vm_origin_of};
-        let mut reclaimed = Vec::new();
-        let owner = normalize_owner(Some(&Value::from(owner_user_id)));
-        if owner.is_none() {
-            return Ok(reclaimed);
-        }
-        for (id, vm) in scan_vm_records(&self.vm_store.vms_dir()).0 {
-            let v = vm_value(&vm);
-            if normalize_owner(v.get("owner_user_id")) != owner
-                || vm_origin_of(&v) != "admin_assigned"
-            {
-                continue;
-            }
-            self.vm_store
-                .patch(&id, |rec| {
-                    rec.set("owner_user_id", JsValue::Null);
-                    rec.set("origin", "platform");
-                    Patch::Mutated
-                })
-                .map_err(|e| e.to_string())?;
-            reclaimed.push(id);
-        }
-        Ok(reclaimed)
-    }
-}
-
-#[async_trait]
-impl SlotViews for SlotRecordsDirectory {
-    async fn list(&self) -> Vec<Value> {
-        self.list_views().await
-    }
-}
-
-struct FileLegacySlots {
-    vm_store: Arc<VmStore>,
-    project_root: PathBuf,
-}
-
-#[async_trait]
-impl LegacySlots for FileLegacySlots {
-    async fn list(&self) -> Vec<Value> {
-        let now = now_ms() as f64;
-        scan_vm_records(&self.vm_store.vms_dir())
-            .0
-            .iter()
-            .map(|(_, vm)| vm2_panel::handlers::slots::summary::summarize_vm(&vm_value(vm), now))
-            .collect()
-    }
-
-    async fn summary(&self, id: &str) -> Option<Value> {
-        let vm = self.vm_store.read(id).ok().flatten()?;
-        Some(vm2_panel::handlers::slots::summary::summarize_vm(
-            &vm_value(&vm),
-            now_ms() as f64,
-        ))
-    }
-
-    fn active_vm_id(&self) -> Option<String> {
-        let p = self.project_root.join("vms").join("active.json");
-        let text = std::fs::read_to_string(p).ok()?;
-        let v: Value = serde_json::from_str(&text).ok()?;
-        v.get("active_vm")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    }
-
-    async fn record(&self, id: &str) -> Option<Value> {
-        self.vm_store.read(id).ok().flatten().map(|v| vm_value(&v))
-    }
-}
-
-struct FileSlotData {
-    vm_store: Arc<VmStore>,
-    project_root: PathBuf,
-    routing: Arc<RoutingRuntime>,
-    store: Vm2Store,
-    tags: Arc<SupplierTagStore>,
-}
-
-#[async_trait]
-impl SlotDataSource for FileSlotData {
-    async fn records(&self) -> Vec<Value> {
-        let now = now_ms() as f64;
-        let scanned = scan_vm_records(&self.vm_store.vms_dir()).0;
-        let mut out = Vec::with_capacity(scanned.len());
-        for (id, vm) in scanned {
-            let val = vm_value(&vm);
-            if vm2_schedcfg::codex::is_codex_vm(&val) {
-                let rt = self
-                    .store
-                    .codex_slot_runtime()
-                    .get(&id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|rec| serde_json::to_value(rec).ok());
-                out.push(vm2_schedcfg::codex::merge_codex_runtime_into_vm(
-                    &val,
-                    rt.as_ref(),
-                    now,
-                ));
-            } else {
-                out.push(val);
-            }
-        }
-        out
-    }
-
-    async fn inputs(&self, records: &[Value], _bypass: bool) -> ListInputs {
-        let mut inputs = ListInputs {
-            routing: (*self.routing.current()).clone(),
-            supplier_tags: self.tags.map_for("vm").into_iter().collect(),
-            ..ListInputs::default()
-        };
-        let slot_ids: Vec<String> = records
-            .iter()
-            .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        if !slot_ids.is_empty() {
-            if let Ok(lifecycles) = self
-                .store
-                .credential_lifecycles()
-                .list_active_by_slots(&slot_ids)
-                .await
-            {
-                let mut map = HashMap::with_capacity(lifecycles.len());
-                for (slot_id, rec) in lifecycles {
-                    if let Ok(v) = serde_json::to_value(&rec) {
-                        map.insert(slot_id, v);
-                    }
-                }
-                inputs.lifecycles = Some(map);
-            }
-        }
-        inputs
-    }
-
-    async fn detail_facts(&self, id: &str, _record: &Value, _bypass: bool) -> DetailFacts {
-        DetailFacts {
-            supplier_tag: self.tags.get("vm", id),
-            ..DetailFacts::default()
-        }
-    }
-
-    async fn supplier_tag(&self, id: &str) -> Option<Value> {
-        self.tags.get("vm", id)
-    }
-
-    fn has_lifecycle_tracker(&self) -> bool {
-        true
-    }
-
-    fn project(&self) -> Option<String> {
-        Some(self.project_root.to_string_lossy().into_owned())
-    }
-}
-
-struct EmbeddedSlotSchedRuntime {
-    engine: Arc<SchedulerEngine>,
-    vm_store: Arc<VmStore>,
-    trigger: Arc<GatewayTopologyTrigger>,
-    afo: Arc<AfoBackendModeStore>,
-    tags: Arc<SupplierTagStore>,
-    pg_pool: deadpool_postgres::Pool,
-    handle: tokio::runtime::Handle,
-}
-
-#[async_trait]
-impl SlotSchedRuntime for EmbeddedSlotSchedRuntime {
-    async fn unrest_node(&self, vm_id: &str) {
-        self.unrest_node_with_options(vm_id, false).await;
-    }
-
-    async fn unrest_node_with_options(&self, vm_id: &str, clear_ban: bool) {
-        let is_codex = self
-            .vm_store
-            .read(vm_id)
-            .ok()
-            .flatten()
-            .is_some_and(|vm| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)));
-        let node_key = if is_codex {
-            format!("codex_vm:{vm_id}")
-        } else {
-            format!("claude_vm:{vm_id}")
-        };
-        let _ = self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(node_key.as_str()),
-            model_scope: None,
-            permanent_only: false,
-            clear_ban,
-            credential_replaced: false,
-        });
-        self.trigger.trigger("slot_unrest", &["vms"]);
-    }
-
-    fn notify_capacity(&self, _key: &str) {
-        self.trigger.trigger("slot_capacity_notify", &["vms"]);
-    }
-
-    async fn wait_drained(&self, _ids: &[String]) -> (bool, f64) {
-        (true, 0.0)
-    }
-
-    async fn clear_account_cooldowns(&self, _vm: &Value, _keys: &[String]) -> (u32, u32, u32) {
-        (0, 0, 0)
-    }
-
-    fn user_exists(&self, id: &str) -> bool {
-        pg_panel_user_exists(&self.pg_pool, &self.handle, id)
-    }
-
-    fn allow_external_owner_ids(&self) -> bool {
-        self.afo.get_config()["allow_external_owner_ids"] == json!(true)
-    }
-
-    fn supplier_tag(&self, vm_id: &str) -> Option<Value> {
-        self.tags.get("vm", vm_id)
-    }
-
-    fn active_changed(&self, _vm_id: Option<&str>) {
-        self.trigger.trigger("active_vm_changed", &["vms"]);
-    }
-
-    fn lifecycle_event(&self, _kind: &str, _event: Value) {}
-}
-
-fn pg_panel_user_exists(
-    pool: &deadpool_postgres::Pool,
-    handle: &tokio::runtime::Handle,
-    id: &str,
-) -> bool {
-    let pool = pool.clone();
-    let uid = id.trim().to_owned();
-    if uid.is_empty() {
-        return false;
-    }
-    tokio::task::block_in_place(|| {
-        handle.block_on(async move {
-            let Ok(c) = pool.get().await else {
-                return false;
-            };
-            c.query_opt("SELECT 1 FROM users WHERE id = $1 LIMIT 1", &[&uid])
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-        })
-    })
-}
-
-// ---------------------------------------------------------------------------
-// SlotOpsRuntime bridge over real SlotPlane / HostPlane
-
-struct GatewaySlotOpsRuntime {
-    slots: Arc<SlotPlane>,
-    host: Arc<HostPlane>,
-    p6: P6Host,
-    project_root: PathBuf,
-    routing: Arc<RoutingRuntime>,
-    store: Vm2Store,
-    pg_pool: deadpool_postgres::Pool,
-    handle: tokio::runtime::Handle,
-    policy_store: Arc<PolicyStore>,
-    gemini_panel: Arc<GeminiPanel>,
-    credentials: Arc<HostCredentialsService>,
-    trigger: Arc<GatewayTopologyTrigger>,
-}
-
-#[async_trait]
-impl SlotOpsRuntime for GatewaySlotOpsRuntime {
-    fn routing(&self) -> Value {
-        (*self.routing.current()).clone()
-    }
-
-    fn afo_view(&self) -> Value {
-        self.p6.afo_view()
-    }
-
-    fn afo_config(&self) -> Value {
-        self.p6.afo_config()
-    }
-
-    fn afo_update(&self, body: &Value) -> Result<Value, OpsError> {
-        let out = self.p6.afo_update(body)?;
-        self.trigger.trigger("afo_mode_updated", &["settings"]);
-        Ok(out)
-    }
-
-    fn supplier_tags(&self, kind: &str) -> Vec<(String, Value)> {
-        self.p6.supplier_tags(kind)
-    }
-
-    async fn gemini_envs(&self) -> Vec<Value> {
-        let req = PanelRequest::new("GET", "/api/panel/gemini");
-        match self.gemini_panel.handle(&req).await {
-            Some(ans) if ans.status == 200 => ans
-                .body
-                .as_ref()
-                .and_then(|b| {
-                    b.get("data")
-                        .and_then(|d| d.get("environments"))
-                        .or_else(|| b.get("environments"))
-                })
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        }
-    }
-
-    fn supplier_apply(
-        &self,
-        vm_id: &str,
-        body: &Value,
-        fallback_owner: Option<&str>,
-        default_source: &str,
-    ) -> Result<Option<Value>, OpsError> {
-        self.p6
-            .supplier_apply(vm_id, body, fallback_owner, default_source)
-    }
-
-    fn supplier_tag(&self, vm_id: &str) -> Option<Value> {
-        self.p6.supplier_tag(vm_id)
-    }
-
-    fn user_exists(&self, id: &str) -> bool {
-        pg_panel_user_exists(&self.pg_pool, &self.handle, id)
-    }
-
-    fn success_count_since(&self, _vm_id: &str, _since: Option<&str>) -> f64 {
-        0.0
-    }
-
-    fn set_max_rpm_for_vm(&self, _vm_id: &str, _rpm: f64) {
-        self.trigger.trigger("slot_rpm_updated", &["vms"]);
-    }
-
-    fn scheduler_config_changed(&self, reason: &str) {
-        self.trigger.trigger(
-            reason,
-            &["scheduler_pools", "scheduler_pool_members", "vms"],
-        );
-    }
-
-    fn account_limits(&self, _vm: &Value, _concurrency: bool, _rpm: bool) {
-        self.trigger.trigger("slot_limits_updated", &["vms"]);
-    }
-
-    fn test_schedule_get(&self, vm_id: &str) -> Value {
-        json!({ "vm_id": vm_id, "enabled": false, "schedule": null })
-    }
-
-    fn test_schedule_save(&self, vm_id: &str, body: &Value) -> Result<Value, OpsError> {
-        Ok(json!({ "vm_id": vm_id, "saved": true, "schedule": body }))
-    }
-
-    fn test_schedule_remove(&self, _vm_id: &str) {}
-
-    fn test_schedule_default(&self) -> Value {
-        json!({ "enabled": false, "schedule": null })
-    }
-
-    fn test_schedule_save_default(&self, schedule: &Value) -> Result<Value, OpsError> {
-        Ok(json!({ "saved": true, "schedule": schedule }))
-    }
-
-    fn test_schedule_clear_default(&self) {}
-
-    fn test_schedule_sync(&self, _body: &Value) -> Result<Value, OpsError> {
-        Ok(json!({ "synced": 0 }))
-    }
-
-    async fn lifecycles(&self, filters: &Value, with_summary: bool) -> Option<Value> {
-        let map = filters.as_object().cloned().unwrap_or_else(Map::new);
-        let repo = self.store.credential_lifecycles();
-        let (rows, total) = repo.list(&map).await.ok()?;
-        let items: Vec<Value> = rows
-            .into_iter()
-            .filter_map(|r| serde_json::to_value(r).ok())
-            .collect();
-        if with_summary {
-            let summary = repo.summarize(&map).await.unwrap_or_else(|_| json!({}));
-            Some(json!({ "items": items, "total": total, "summary": summary }))
-        } else {
-            Some(json!({ "items": items, "total": total }))
-        }
-    }
-
-    fn usage_history(&self) -> Option<Value> {
-        None
-    }
-
-    async fn lifecycle_events(&self, filters: &Value) -> Option<Value> {
-        let map = filters.as_object().cloned().unwrap_or_else(Map::new);
-        let (rows, total, _) = self
-            .store
-            .credential_lifecycles()
-            .query_events(&map)
-            .await
-            .ok()?;
-        let items: Vec<Value> = rows
-            .into_iter()
-            .filter_map(|r| serde_json::to_value(r).ok())
-            .collect();
-        Some(json!({ "items": items, "total": total }))
-    }
-
-    fn health(
-        &self,
-        _vm_id: &str,
-        _now: i64,
-        _slots: u32,
-        _slot_min: u32,
-        _since: &str,
-    ) -> Option<(Value, Value)> {
-        Some((json!([]), json!([])))
-    }
-
-    async fn diagnose(&self, vm: &Value, internal: bool) -> Value {
-        crate::cp_wire::diagnose::diagnose_slot(&self.slots, &self.host, vm, internal).await
-    }
-
-    async fn exit_probe(&self, _vm: &Value) -> Value {
-        json!({ "ok": false, "code": "exit_probe_unavailable", "error": "slot exit probe unavailable" })
-    }
-
-    async fn credentials_sync(&self, vm: &Value) -> Result<(), OpsAnswer> {
-        let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
-        if id.is_empty() {
-            return Err(OpsAnswer {
-                status: 400,
-                body: json!({ "ok": false, "error": { "code": "invalid_vm_id", "message": "invalid vm id" } }),
-            });
-        }
-        let slot_dir = self.project_root.join("vms").join(id);
-        match self.credentials.sync_slot_credentials(id, &slot_dir).await {
-            Ok(()) => Ok(()),
-            Err(e) => Err(OpsAnswer {
-                status: 502,
-                body: json!({
-                    "ok": false,
-                    "error": {
-                        "code": "credentials_sync_failed",
-                        "message": e,
-                    }
-                }),
-            }),
-        }
-    }
-
-    async fn collect_identity(&self, _vm: &Value) -> Value {
-        json!({ "ok": false, "code": "identity_unavailable", "error": "slot identity collector unavailable" })
-    }
-
-    async fn usage_query(&self, _vm: Option<&Value>, _force_reconcile: bool) -> OpsAnswer {
-        OpsAnswer::ok(json!({ "ok": true, "queried": false }))
-    }
-
-    async fn probe_one(&self, vm_id: &str) -> OpsAnswer {
-        OpsAnswer::ok(json!({ "ok": true, "id": vm_id, "probed": false }))
-    }
-
-    async fn probe_all(&self, _hop: &Value, _force: &Value) -> Value {
-        json!({ "ok": true, "results": [] })
-    }
-
-    async fn claude_reset_query(&self, vm_id: &str) -> OpsAnswer {
-        OpsAnswer {
-            status: 400,
-            body: json!({ "ok": false, "error": { "code": "claude_reset_unavailable", "message": format!("claude reset query unavailable for {vm_id}") } }),
-        }
-    }
-
-    async fn claude_reset_redeem(
-        &self,
-        vm_id: &str,
-        _idempotency_key: Option<&str>,
-        _card: &Value,
-    ) -> OpsAnswer {
-        OpsAnswer {
-            status: 400,
-            body: json!({ "ok": false, "error": { "code": "claude_reset_unavailable", "message": format!("claude reset redeem unavailable for {vm_id}") } }),
-        }
-    }
-
-    async fn test_models(&self, _vm_id: &str, platform: &str, _refresh: bool) -> Value {
-        let models = match platform {
-            "google" | "gemini" => self.policy_store.gemini_catalog_ids(),
-            _ => self.policy_store.claude_catalog_ids(),
-        };
-        json!({ "models": models, "platform": platform })
-    }
-
-    fn health_monitor_config(&self) -> Option<Value> {
-        None
-    }
-
-    fn health_monitor_snapshot(&self) -> Option<Value> {
-        None
-    }
-
-    fn health_monitor_snapshots(&self) -> Option<Value> {
-        None
-    }
-
-    async fn health_monitor_run(&self, platform: &str, _model: Option<&str>) -> Value {
-        json!({ "ok": false, "platform": platform, "error": "health_monitor_unavailable" })
-    }
-
-    async fn platform_catalog(&self) -> Value {
-        json!({
-            "anthropic": self.policy_store.claude_catalog_ids(),
-            "openai": [],
-            "google": self.policy_store.gemini_catalog_ids(),
-        })
-    }
-
-    fn usage_monitor_config(&self) -> Option<Value> {
-        None
-    }
-
-    fn usage_monitor_snapshot(&self) -> Option<Value> {
-        None
-    }
-
-    async fn usage_monitor_run(&self) -> Value {
-        json!({ "ok": false, "error": "usage_monitor_unavailable" })
-    }
-
-    fn inventory(&self) -> (Option<Value>, bool, Value) {
-        (None, false, Value::Null)
-    }
-
-    fn inventory_start(&self) {}
-
-    async fn reconcile_fingerprint(&self, _vm_id: &str) -> Value {
-        json!({ "wrote": false })
-    }
-
-    async fn create_options(&self) -> Value {
-        self.p6.create_options().await
-    }
-
-    async fn test_chat(&self, vm_id: &str, _args: &Value) -> Value {
-        json!({
-            "ok": false,
-            "vm_id": vm_id,
-            "error": { "code": "test_chat_unavailable", "message": "slot test chat unavailable" }
-        })
-    }
-
-    async fn count_tokens(&self, _vm_id: &str, _body: &Value, _timeout_ms: f64) -> Value {
-        json!({
-            "ok": false,
-            "status": 503,
-            "body": { "error": { "code": "count_tokens_unavailable", "message": "count_tokens unavailable" } }
-        })
-    }
-
-    async fn desktop_status(&self, vm: &Value) -> Result<Value, String> {
-        self.p6.desktop_status(vm).await
-    }
-
-    async fn desktop_set(&self, vm_id: &str, enabled: bool) -> Value {
-        self.p6.desktop_set(vm_id, enabled).await
-    }
-}
-
-struct EmbeddedPoolLive {
-    engine: Arc<SchedulerEngine>,
-    store: Vm2Store,
-    trigger: Arc<GatewayTopologyTrigger>,
-}
-
-#[async_trait]
-impl PoolLive for EmbeddedPoolLive {
-    fn live_snapshot(&self) -> Option<Value> {
-        let snap = self.engine.live_snapshot();
-        serde_json::to_value(&snap).ok()
-    }
-
-    async fn slot_identities(&self, ids: &[String]) -> Option<HashMap<String, Value>> {
-        let rows = self.store.slot_identities().list_by_ids(ids).await.ok()?;
-        let mut out = HashMap::with_capacity(rows.len());
-        for (k, v) in rows {
-            if let Ok(jv) = serde_json::to_value(&v) {
-                out.insert(k, jv);
-            }
-        }
-        Some(out)
-    }
-
-    async fn sync_config(&self, reason: &str) {
-        self.trigger
-            .trigger(reason, &["scheduler_pools", "scheduler_pool_members"]);
-    }
-}
-
-struct EmbeddedSchedulerControl {
-    engine: Arc<SchedulerEngine>,
-    store: Vm2Store,
-}
-
-#[async_trait]
-impl SchedulerControl for EmbeddedSchedulerControl {
-    async fn api_key_by_id(&self, id: &str) -> Option<Value> {
-        let rec = self.store.api_keys().get_by_id(id).await.ok()??;
-        serde_json::to_value(&rec).ok()
-    }
-
-    async fn authenticate_key(&self, raw: &str) -> Option<Value> {
-        let rec = self.store.api_keys().get_by_key(raw).await.ok()??;
-        serde_json::to_value(&rec).ok()
-    }
-
-    async fn pool_access(
-        &self,
-        _key: Option<&Value>,
-        _api_key_kind: &str,
-        requested_pool_id: Option<&str>,
-        _model: &str,
-        _owner_scope: &Value,
-    ) -> Value {
-        json!({
-            "ok": true,
-            "originPool": requested_pool_id.unwrap_or("__virtual_all__"),
-        })
-    }
-
-    async fn explain_dispatch(&self, req: &Value) -> Result<Value, SchedulerFailure> {
-        let parsed: AcquireRequest =
-            serde_json::from_value(req.clone()).map_err(|e| SchedulerFailure::Api {
-                status: 400,
-                code: "invalid_explain_request".to_owned(),
-                message: e.to_string(),
-                retry_after_sec: None,
-                explain: None,
-            })?;
-        let resp = self
-            .engine
-            .explain(parsed)
-            .await
-            .map_err(|e| SchedulerFailure::Api {
-                status: 400,
-                code: e.code().as_str().to_owned(),
-                message: e.to_string(),
-                retry_after_sec: None,
-                explain: None,
-            })?;
-        serde_json::to_value(&resp).map_err(|e| SchedulerFailure::Unavailable(e.to_string()))
-    }
-
-    fn config_version(&self) -> Value {
-        json!(self.engine.config_snapshot().config_version())
-    }
-
-    async fn unrest_node(
-        &self,
-        node_key: &str,
-        model_scope: Option<String>,
-    ) -> Result<Value, SchedulerFailure> {
-        let resp = self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(node_key),
-            model_scope: model_scope.map(CompactString::from),
-            permanent_only: false,
-            clear_ban: true,
-            credential_replaced: false,
-        });
-        Ok(json!({
-            "cleared_cooldowns": resp.cleared_cooldowns,
-            "sink_cleared": resp.cleared_cooldowns > 0,
-            "db_cleared": false,
-        }))
+    async fn sticky_stats(&self, routing: &Value) -> Value {
+        sticky_stats(&self.engine, routing)
     }
 }
 
@@ -1006,142 +262,6 @@ impl GeminiSchedulerView for EmbeddedGeminiScheduler {
     }
 }
 
-struct PgCatalogSettings {
-    pool: deadpool_postgres::Pool,
-    handle: tokio::runtime::Handle,
-}
-
-impl PolicySettings for PgCatalogSettings {
-    fn get(&self, key: &str) -> Option<Value> {
-        let pool = self.pool.clone();
-        let k = key.to_owned();
-        tokio::task::block_in_place(|| {
-            self.handle.block_on(async move {
-                let c = pool.get().await.ok()?;
-                let row = c
-                    .query_opt("SELECT value FROM settings WHERE key = $1", &[&k])
-                    .await
-                    .ok()??;
-                let raw: String = row.get(0);
-                serde_json::from_str(&raw).ok()
-            })
-        })
-    }
-
-    fn set(&self, key: &str, value: &Value) -> Result<(), String> {
-        let pool = self.pool.clone();
-        let k = key.to_owned();
-        let text = value.to_string();
-        let now = vm2_store::jscompat_local::iso_from_ms(now_ms());
-        self.handle.spawn(async move {
-            if let Ok(c) = pool.get().await {
-                let _ = c
-                    .execute(
-                        "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
-                         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                        &[&k, &text, &now],
-                    )
-                    .await;
-            }
-        });
-        Ok(())
-    }
-}
-
-struct CatalogPort {
-    store: Arc<PolicyStore>,
-    gpt_policy: Arc<GptPolicyCache>,
-    trigger: Arc<GatewayTopologyTrigger>,
-}
-
-#[async_trait]
-impl ModelCatalog for CatalogPort {
-    fn policy(&self, platform: Platform) -> Value {
-        match platform {
-            Platform::Anthropic => (*self.store.claude_doc()).clone(),
-            Platform::Google => (*self.store.gemini_doc()).clone(),
-            Platform::OpenAi => self.gpt_policy.policy(),
-        }
-    }
-
-    fn save_policy(&self, platform: Platform, next: &Value) -> Value {
-        let out = match platform {
-            Platform::Anthropic => self.store.save_claude(next),
-            Platform::Google => self.store.save_gemini(next),
-            Platform::OpenAi => self.gpt_policy.save_policy(next),
-        };
-        self.trigger
-            .trigger("panel_model_policy_save", &["settings"]);
-        out
-    }
-
-    fn reset_policy(&self, platform: Platform) -> Value {
-        let out = match platform {
-            Platform::Anthropic => self.store.reset_claude(),
-            Platform::Google => self.store.reset_gemini(),
-            Platform::OpenAi => self.gpt_policy.reset_policy(),
-        };
-        self.trigger
-            .trigger("panel_model_policy_reset", &["settings"]);
-        out
-    }
-
-    fn policy_models(&self, platform: Platform) -> Value {
-        match platform {
-            Platform::Anthropic => self.store.claude_models(),
-            Platform::Google => self.store.gemini_models(),
-            Platform::OpenAi => self.gpt_policy.models(),
-        }
-    }
-
-    fn image_tools(&self) -> Value {
-        self.gpt_policy.image_tools()
-    }
-
-    fn official_models(&self) -> Value {
-        self.store.official_models()
-    }
-
-    fn after_claude_policy_change(&self) {
-        self.trigger.trigger("claude_policy_changed", &["settings"]);
-    }
-
-    fn policy_catalog_ids(&self) -> Vec<String> {
-        let mut ids = self.store.claude_catalog_ids();
-        for g in self.store.gemini_catalog_ids() {
-            if !ids.contains(&g) {
-                ids.push(g);
-            }
-        }
-        for c in self.gpt_policy.catalog_ids() {
-            if !ids.contains(&c) {
-                ids.push(c);
-            }
-        }
-        ids
-    }
-
-    fn catalog_sync(&self) -> Value {
-        json!({
-            "claude": { "status": "idle" },
-            "codex": { "status": "idle" },
-            "gemini": { "status": "idle" },
-        })
-    }
-
-    async fn sync_claude(&self) -> Value {
-        json!({ "status": "ok", "added": 0 })
-    }
-
-    async fn sync_gemini(&self) -> Value {
-        json!({ "ok": true, "synced": 0, "added": 0, "sources": [] })
-    }
-
-    async fn worker_models(&self) -> Value {
-        self.official_models()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // ControlPlaneRuntime
 
@@ -1150,6 +270,7 @@ pub struct ControlPlaneRuntime {
     router: Router,
     integration: IntegrationRuntime,
     panel_state: PanelState,
+    vm2_store: Vm2Store,
     role: Arc<RoleCell>,
     jobs: Arc<JobRunner>,
     slots: Arc<SlotPlane>,
@@ -1171,8 +292,8 @@ pub struct ControlPlaneRuntime {
 
 impl ControlPlaneRuntime {
     /// Assemble and start the in-process Rust control plane sharing `wired.store` (single PG
-    /// pool), `engine` (single `SchedulerEngine`), and `handover` (single blue-green Leader
-    /// coordinator).
+    /// pool), `engine` (single `SchedulerEngine`), `wired.price_catalog`, `wired.spec_registry`,
+    /// and `handover` (single blue-green Leader coordinator).
     pub async fn start(
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
@@ -1186,25 +307,26 @@ impl ControlPlaneRuntime {
         let crs_mock = env_map.get("KIN_CRS_MOCK") == Some("1");
         let tokio_handle = tokio::runtime::Handle::current();
         let clock_fn: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(now_ms);
+        let config_root = panel_config_root(&cfg.project_root);
 
         // 1. Single shared PG pool via `vm2_store::Store::from_gateway(&wired.store)`.
         let vm2_store = Vm2Store::from_gateway(&wired.store);
-        let pg_pool = wired.store.db.pool().clone();
 
         let trigger = Arc::new(GatewayTopologyTrigger {
             gateway_store: Arc::clone(&wired.store),
             resync_wake: wired.topology_resync_wake(),
         });
         let trigger_for_slots = Arc::clone(&trigger);
-        let on_resync: crate::cp_wire::slots::ResyncCallback = Arc::new(move |reason: &str| {
-            trigger_for_slots.trigger(reason, &["vms", "cluster_nodes", "scheduler_pools"]);
+        let on_resync: ResyncCallback = Arc::new(move |reason: &str| {
+            trigger_for_slots.trigger(
+                reason,
+                &["vms", "cluster_nodes", "scheduler_pools", "settings"],
+            );
         });
 
-        // 2. Shared model policy store (`vm2-catalog`) + persistent GPT policy cache.
-        let cat_settings = Arc::new(PgCatalogSettings {
-            pool: pg_pool.clone(),
-            handle: tokio_handle.clone(),
-        });
+        // 2. Shared model policy store (`PgPolicySettings` with real awaited PG writes + cache
+        //    invalidation) + persistent GPT policy cache (`GptPolicyCache`, PR #4294).
+        let cat_settings = PgPolicySettings::load(&vm2_store, Arc::clone(&wired.store)).await;
         let policy_store = Arc::new(PolicyStore::load(
             cat_settings,
             Arc::new(|| vm2_store::jscompat_local::iso_from_ms(now_ms())),
@@ -1213,13 +335,26 @@ impl ControlPlaneRuntime {
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
         let codex_supervisor = Arc::new(CodexKernelSupervisor::new(cfg.project_root.clone()));
 
-        // 3. Routing runtime (`cfg.routing_file`) + five-channel notify backend (`cp_wire::notify`).
+        // 3. Shared `UsageDeps` with `GatewayPriceEngine` (for `/pricing/reprice`) + PR #4294
+        //    `codex_metrics` (`codex_runtime`, `codex_kernel_supervisor`, `codex_kernel_shared`).
+        let usage_deps = Arc::new(
+            UsageDeps::new(vm2_store.clone()).with_price_engine(Arc::new(GatewayPriceEngine(
+                Arc::clone(&wired.price_catalog),
+            ))),
+        );
+        {
+            let sup_for_metrics = Arc::clone(&codex_supervisor);
+            *usage_deps.codex_metrics.write() =
+                Some(Arc::new(move || sup_for_metrics.dbmetrics_bundle()));
+        }
+
+        // 4. Routing runtime (`cfg.routing_file`) with boot defaults, full body/idle/capacity
+        //    limits (128 MiB default), `usage`, and five-channel `notify` (`cp_wire::notify`).
         let routing_path = cfg.routing_file.clone();
-        let routing_doc =
+        let mut routing_doc =
             vm2_core::routing::load_routing_config(&routing_path).unwrap_or_else(|_| json!({}));
+        apply_boot_routing_defaults(&mut routing_doc);
         let cooldown_revalidator = Arc::new(CodexCooldownRevalidator::new(Some(&routing_doc)));
-        // 3a. Notify service over the five channel senders (`cp_wire::notify`); routing saves
-        //     reach it (`setConfig`) through `RoutingRuntime::notify`.
         let notify_backend = ProcessNotify::new(&env_map);
         let notify_svc = Arc::new(
             NotifyService::new(vm2_store.clone(), routing_doc.get("notify")).with_backend(
@@ -1227,19 +362,30 @@ impl ControlPlaneRuntime {
             ),
         );
         let routing_kernel_cell: Arc<OnceLock<Arc<SharedRouting>>> = Arc::new(OnceLock::new());
+        let routing_usage_cell: Arc<OnceLock<Arc<Usage>>> = Arc::new(OnceLock::new());
         let mut routing_rt = RoutingRuntime::new(
             routing_path,
-            routing_doc,
+            routing_doc.clone(),
             Arc::new(GatewayRoutingHooks {
+                engine: Arc::clone(&engine),
                 trigger: Arc::clone(&trigger),
                 cooldown_revalidator: Arc::clone(&cooldown_revalidator),
                 kernel_routing: Arc::clone(&routing_kernel_cell),
+                usage_plane: Arc::clone(&routing_usage_cell),
             }),
         );
+        routing_rt.max_body_bytes = resolve_panel_max_body_bytes(&env_map, cfg.max_body_bytes);
+        routing_rt.stream_idle_fallback_ms = vm2_core::config::env_stream_idle_fallback(&env_map);
+        routing_rt.slot_capacity_default_enabled =
+            vm2_slot::capacity::capacity_default_enabled(&slot_env(&env_map));
+        routing_rt.usage = Some(Arc::clone(&usage_deps));
         routing_rt.notify = Some(Arc::clone(&notify_svc));
         let routing = Arc::new(routing_rt);
+        let routing_for_live = Arc::clone(&routing);
+        let live_routing: Arc<dyn Fn() -> Value + Send + Sync> =
+            Arc::new(move || (*routing_for_live.current()).clone());
 
-        // 4. Real `SlotPlane` (VmStore, SlotTrash, PgVmMirror, Docker Engine, ProxyService +
+        // 5. Real `SlotPlane` (VmStore, SlotTrash, PgVmMirror, Docker Engine, ProxyService +
         //    ProxyExit + HostEgress, ClusterManager + LocalEgressSync, SlotIdentity, TrackerSink,
         //    HoldsWatchdog, EngineSlotRuntime, SlotLifecycle).
         let worker_health = Arc::new(WorkerHealthCache::default());
@@ -1253,7 +399,7 @@ impl ControlPlaneRuntime {
                 lifecycle_flusher: vm2_store::flushers::LifecycleFlusher::new(vm2_store.clone()),
                 sched: Arc::clone(&engine),
                 role: Arc::clone(&role),
-                on_resync,
+                on_resync: Arc::clone(&on_resync),
                 leader: is_leader,
             })
             .await
@@ -1267,13 +413,10 @@ impl ControlPlaneRuntime {
         let cluster = Arc::clone(&slot_plane.cluster);
         let proxy_service = Arc::clone(&slot_plane.proxies);
 
-        // 5. Real `HostPlane` (RecordsDesktop, KernelSupervisor, KernelInstaller, HostSubscription,
-        //    LocalKvmProbe, PgSettingsKv / AFO / SupplierTagStore, NodeBootEnv, HostEgressExec)
-        //    attached to `SlotPlane` (closes EngineSlotRuntime + populates `HostPlane.node_runtime`).
+        // 6. Real `HostPlane` attached to `SlotPlane` + model policy attachment.
         let slots_cache_slot: Arc<OnceLock<Arc<ListCache>>> = Arc::new(OnceLock::new());
         let slots_cache_for_tags = Arc::clone(&slots_cache_slot);
         let trigger_for_tags = Arc::clone(&trigger);
-        let routing_for_host = Arc::clone(&routing);
         let routing_for_persist = Arc::clone(&routing);
         let handle_for_persist = tokio_handle.clone();
         let policy_for_host = Arc::clone(&policy_store);
@@ -1283,7 +426,7 @@ impl ControlPlaneRuntime {
                 project_root: cfg.project_root.clone(),
                 store: &vm2_store,
                 plane: &slot_plane,
-                routing: Arc::new(move || (*routing_for_host.current()).clone()),
+                routing: Arc::clone(&live_routing),
                 routing_file: cfg.routing_file.clone(),
                 sched: Arc::clone(&engine),
                 health: Arc::clone(&worker_health),
@@ -1308,22 +451,21 @@ impl ControlPlaneRuntime {
             })
             .await,
         );
-        *host_plane.model_policy_models.write() = Some(policy_store.claude_models());
+        crate::cp_wire::catalog::attach(&policy_store, &host_plane);
         let _ = routing_kernel_cell.set(Arc::clone(&host_plane.kernel_routing));
         crate::cp_wire::host::attach(&slot_plane, &host_plane);
 
         let afo_store = Arc::clone(&host_plane.afo);
         let supplier_tags = Arc::clone(&host_plane.tags);
 
-        // 5a. Host credentials service wired with `HostPlane.node_runtime` so remote cluster-node
-        //     RFPUB / custom-erofs KVM credential projection and wiping work end-to-end.
+        // 6a. Unified host credentials service (cluster RFPUB + custom-erofs KVM + real wipe).
         let credentials = Arc::new(HostCredentialsService::new(
             cfg.project_root.clone(),
             Arc::clone(&vm_store),
             host_plane.node_runtime(),
         ));
 
-        // 5b. LiveSources (`WorkerHealthCache`, `KernelFaults`, `HostMemoryPressure`,
+        // 6b. LiveSources (`WorkerHealthCache`, `KernelFaults`, `HostMemoryPressure`,
         //     `ClusterManager`) attached to `wiring.rs` 238 node-gate telemetry.
         let routing_for_mem = Arc::clone(&routing);
         let host_memory = HostMemoryPressure::new(
@@ -1357,53 +499,7 @@ impl ControlPlaneRuntime {
         wired.attach_live_sources(Arc::clone(&live_sources));
         wired.notify_topology_resync();
 
-        // 6. Scheduler event hub bridged directly from the embedded `SchedulerEngine`.
-        let sched_hub = Arc::new(SchedulerEventHub::new(engine.health().epoch.to_string()));
-        let event_bridge =
-            spawn_scheduler_event_bridge(Arc::clone(&engine), Arc::clone(&sched_hub));
-
-        // 7. Panel subsystems (`PanelData`, `UsageDeps`, `P5Deps`, `P7Deps`, `P8Deps`, `P10Deps`,
-        //    `SlotsService`, `ProxyService` probe loop, `GeminiPanel`).
-        let slot_dir = Arc::new(SlotRecordsDirectory {
-            vm_store: Arc::clone(&vm_store),
-        });
-        let panel_data = PanelData::new(vm2_store.clone(), slot_dir.clone());
-        let usage_deps = Arc::new(UsageDeps::new(vm2_store.clone()));
-        {
-            let sup_for_metrics = Arc::clone(&codex_supervisor);
-            *usage_deps.codex_metrics.write() =
-                Some(Arc::new(move || sup_for_metrics.dbmetrics_bundle()));
-        }
-
-        let jev_builtins =
-            gateway_risk::load_jev_builtins_graceful(&cfg.project_root, &cfg.data_dir);
-        let jev_health = Arc::new(JudgeHealth::new());
-        let http_direct = ReqwestClient::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| ReqwestClient::new());
-        let p5_deps = Arc::new(P5Deps {
-            store: vm2_store.clone(),
-            risk: Arc::clone(wired.vm2_risk_engine().writer()),
-            jev_builtins: Arc::clone(&jev_builtins),
-            jev: Some(Arc::new(GatewayJevRuntime::new(Arc::clone(&jev_health)))),
-            jev_models: Arc::new(GatewayJevModelLister::new(http_direct.clone())),
-            scope_vms: Arc::new(vm2_panel::p5::NoScopeVms),
-            refusal_env_flag: std::env::var("VM2API_REFUSAL_GUARD")
-                .ok()
-                .or_else(|| std::env::var("REFUSAL_GUARD").ok())
-                .or_else(|| std::env::var("KIN_REFUSAL_GUARD").ok()),
-            config_root: panel_config_root(&cfg.project_root),
-            backup: None,
-            routing: Some(Arc::clone(&routing)),
-            notify: Some(Arc::clone(&notify_svc)),
-            distill_factory: None,
-            evidence: None,
-        });
-
-        // 7b. Attach `ProbeLoop` to `SlotPlane.probe_net`, `SlotPlane.probe`, and
-        //     `EngineSlotRuntime.probe` (for `fill_timezone` exit-geo lookup).
+        // 6c. Proxy probe loop (`ProbeLoop`) attached to `SlotPlane` & `EngineSlotRuntime`.
         let dialer: Arc<dyn vm2_proxyprobe::nodeio::Dialer> = Arc::new(SystemDialer);
         let probe_trust = ProbeTrust::system();
         let vm_store_for_probe = Arc::clone(&vm_store);
@@ -1452,212 +548,76 @@ impl ControlPlaneRuntime {
         let _ = slot_plane.runtime.probe.set(Arc::clone(&probe_loop));
         let _ = slot_plane.probe.set(probe_loop);
 
-        // 7c. Gemini admin panel (`vm2-gemini-admin`) mounted under the panel auth/ACL gate.
-        let gemini_host = Arc::new(HostClient::from_env());
+        // 7. P6Runtime + Usage plane (official Claude usage probe, monitor, reset cards) +
+        //    PR #4294 Codex credential runtime delegation.
+        let quota_flusher = QuotaFlusher::new(vm2_store.clone());
+        let account_quota_book = AccountQuotaBook::new(Some(quota_flusher.clone()));
+        let codex_cred = Arc::new(GatewaySlotCredRuntime::new(
+            cfg.project_root.clone(),
+            Arc::clone(&vm_store),
+            Arc::clone(&routing),
+            Arc::clone(&engine),
+            Arc::clone(&codex_supervisor),
+            Arc::clone(&wired.store),
+            wired.topology_resync_wake(),
+            Arc::clone(&supplier_tags),
+        ));
+        let p6_runtime = P6Runtime::new(P6Inputs {
+            slots: Arc::clone(&slot_plane),
+            host: Arc::clone(&host_plane),
+            engine: Arc::clone(&engine),
+            on_resync: Arc::clone(&on_resync),
+            store: vm2_store.clone(),
+            quota: account_quota_book,
+            quota_flusher,
+            credentials: Arc::clone(&credentials),
+            codex_cred,
+            gpt_policy: Arc::clone(&gpt_policy),
+            crs_mock,
+        });
+        let usage_plane = p6_runtime.usage_plane();
+        let _ = routing_usage_cell.set(Arc::clone(&usage_plane));
+        {
+            let uc = Arc::clone(&usage_plane.cache);
+            *usage_deps.usage_cache_stats.write() = Some(Arc::new(move || uc.stats()));
+        }
+
+        // 8. Gemini admin panel (`vm2-gemini-admin`), JEV runtime, and outer `cp_routes/*` state.
+        let gemini_host_client = Arc::new(HostClient::from_env());
+        let gemini_host: Arc<dyn vm2_gemini_admin::host_api::HostApi> =
+            Arc::clone(&gemini_host_client) as Arc<dyn vm2_gemini_admin::host_api::HostApi>;
         let gemini_maint = Arc::new(MaintenanceClient::from_env());
-        let mut gemini_deps = GeminiPanelDeps::new(gemini_host, gemini_maint);
+        let mut gemini_deps = GeminiPanelDeps::new(gemini_host_client, gemini_maint);
         gemini_deps.scheduler = Arc::new(EmbeddedGeminiScheduler {
             engine: Arc::clone(&engine),
             trigger: Arc::clone(&trigger),
         });
         gemini_deps.supplier_tags = Some(Arc::new(GeminiSupplierTags(Arc::clone(&supplier_tags))));
-        let routing_for_gemini = Arc::clone(&routing);
-        gemini_deps.routing = Arc::new(move || (*routing_for_gemini.current()).clone());
+        gemini_deps.routing = Arc::clone(&live_routing);
+        let gemini_subscription = crate::cp_wire::panel::build_gemini_crag_subscription(
+            &env_map,
+            &cfg.project_root,
+            &cfg.data_dir,
+            &host_plane,
+            Arc::clone(&gemini_host),
+        );
+        if let Some(ref sub) = gemini_subscription {
+            gemini_deps.crag = Some(sub.clone());
+            gemini_deps.subscription = Some(sub.clone());
+        }
         let gemini_panel = Arc::new(GeminiPanel::new(gemini_deps));
         let gemini_terminal = TerminalBridge::for_panel(Arc::clone(&gemini_panel));
-        let _ = NoScheduler; // ensure trait impl coverage
+        let _ = NoScheduler;
         let _panel_tickets_type: Option<PanelTerminalTickets> = None;
 
-        // 7d. P7Deps (with `ClusterManager` + `ClusterFacts`), P8Deps (with `HostSubscription`,
-        //     `FsSlotLicenses`, and `KernelInstaller`), P10Deps, and `SlotsService`.
-        let p7_deps = Arc::new(P7Deps {
-            store: vm2_store.clone(),
-            slots: slot_dir,
-            gemini: Arc::new(NoGemini),
-            scheduler: Arc::new(GatewaySchedulerHooks {
-                trigger: Arc::clone(&trigger),
-            }),
-            routing: Arc::new(vm2_panel::p7::DefaultRouting),
-            proxies: Some(Arc::clone(&proxy_service)),
-            cluster: Some(Arc::new(ManagerApi {
-                mgr: Arc::clone(&cluster),
-                images: Arc::clone(&slot_plane.images),
-                local: Arc::clone(&slot_plane.local_status),
-                facts: Arc::new(ClusterFacts {
-                    images: Arc::clone(&slot_plane.images),
-                    allow_tcg: slot_plane.allow_tcg,
-                }),
-                migrations: Arc::new(GatewayUnwiredMigrations {
-                    vm_store: Arc::clone(&vm_store),
-                }),
-                creator_columns: false,
-            })),
-            cluster_cache: Arc::new(vm2_panel::handlers::cluster::ClusterCache::default()),
-        });
-
-        let p8_slots = Arc::new(GatewayP8Slots(Arc::clone(&vm_store)));
-        let mut p8_deps = P8Deps::new(p8_slots.clone());
-        p8_deps.subscription = Some(
-            Arc::clone(&host_plane.subscription) as Arc<dyn vm2_crag::routes::SubscriptionOps>
-        );
-        let p8_get_store = Arc::clone(&vm_store);
-        let p8_list_slots = Arc::clone(&p8_slots);
-        p8_deps.licenses = Some(Arc::new(vm2_panel::p8::wiring::FsSlotLicenses {
-            license: Arc::clone(&host_plane.license),
-            subscription: Arc::clone(&host_plane.subscription),
-            get_vm: Arc::new(move |id: &str| {
-                p8_get_store.read(id).ok().flatten().map(|o| vm_value(&o))
-            }),
-            list_vms: Arc::new(move || P8SlotRecords::list(p8_list_slots.as_ref())),
-            remote: Some(
-                Arc::clone(&host_plane.remote_grant) as Arc<dyn vm2_panel::p8::wiring::RemoteGrant>
-            ),
-        }));
-        let github_token = env_map
-            .get("GITHUB_TOKEN")
-            .or_else(|| env_map.get("VM2API_GITHUB_TOKEN"))
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned);
-        p8_deps.kernels = Some(KernelDeps::new(Arc::new(
-            vm2_panel::p8::wiring::SlotKernelOps {
-                lifecycle: Arc::clone(&slot_plane.lifecycle),
-                catalog: host_plane.catalog.clone(),
-                trust: Arc::clone(&host_plane.package),
-                fetch: Arc::clone(&host_plane.fetch),
-                github_token,
-                installer: Arc::clone(&host_plane.installer)
-                    as Arc<dyn vm2_panel::p8::wiring::KernelInstaller>,
-                official_cc_jobs: Arc::clone(&host_plane.official_cc_jobs),
-                project_root: host_plane.project_root.clone(),
-            },
-        )));
-
-        let mut p10_deps = P10Deps::new(&panel_config_root(&cfg.project_root));
-        p10_deps.routing = Some(Arc::clone(&routing));
-        p10_deps.slots = Arc::new(FileLegacySlots {
-            vm_store: Arc::clone(&vm_store),
-            project_root: cfg.project_root.clone(),
-        });
-        p10_deps.models = Some(Arc::new(CatalogPort {
-            store: Arc::clone(&policy_store),
-            gpt_policy: Arc::clone(&gpt_policy),
-            trigger: Arc::clone(&trigger),
-        }));
-        p10_deps.pool_live = Arc::new(EmbeddedPoolLive {
-            engine: Arc::clone(&engine),
-            store: vm2_store.clone(),
-            trigger: Arc::clone(&trigger),
-        });
-        p10_deps.pool_cache = Arc::clone(&usage_deps.cache);
-        p10_deps.scheduler_control = Some(Arc::new(EmbeddedSchedulerControl {
-            engine: Arc::clone(&engine),
-            store: vm2_store.clone(),
-        }));
-
-        let slot_ops_runtime = Arc::new(GatewaySlotOpsRuntime {
-            slots: Arc::clone(&slot_plane),
-            host: Arc::clone(&host_plane),
-            p6: host_plane.p6(),
-            project_root: cfg.project_root.clone(),
-            routing: Arc::clone(&routing),
-            store: vm2_store.clone(),
-            pg_pool: pg_pool.clone(),
-            handle: tokio_handle.clone(),
-            policy_store: Arc::clone(&policy_store),
-            gemini_panel: Arc::clone(&gemini_panel),
-            credentials: Arc::clone(&credentials),
-            trigger: Arc::clone(&trigger),
-        });
-
-        let slot_cred_runtime: Arc<dyn vm2_panel::handlers::slots::credw::port::SlotCredRuntime> =
-            Arc::new(GatewaySlotCredRuntime::new(
-                cfg.project_root.clone(),
-                Arc::clone(&vm_store),
-                Arc::clone(&routing),
-                Arc::clone(&engine),
-                Arc::clone(&codex_supervisor),
-                Arc::clone(&wired.store),
-                wired.topology_resync_wake(),
-                Arc::clone(&supplier_tags),
-            ));
-        let slot_patch_runtime = Arc::new(GatewaySlotPatchRuntime {
-            routing: Arc::clone(&routing),
-            policy_store: Arc::clone(&policy_store),
-            gpt_policy: Arc::clone(&gpt_policy),
-            afo: Arc::clone(&afo_store),
-            supplier_tags: Arc::clone(&supplier_tags),
-            gateway_store: Arc::clone(&wired.store),
-            resync_wake: wired.topology_resync_wake(),
-        });
-
-        let mut slots_svc_inner = SlotsService::new(
-            Arc::new(FileSlotData {
-                vm_store: Arc::clone(&vm_store),
-                project_root: cfg.project_root.clone(),
-                routing: Arc::clone(&routing),
-                store: vm2_store.clone(),
-                tags: Arc::clone(&supplier_tags),
-            }),
-            Arc::clone(&clock_fn),
-        )
-        .with_lifecycle(Arc::clone(&slot_plane.lifecycle))
-        .with_ops_runtime(slot_ops_runtime)
-        .with_patch_runtime(slot_patch_runtime)
-        .with_cred_runtime(
-            Arc::clone(&slot_cred_runtime),
-            Arc::clone(&slot_plane.refresh),
-        )
-        .with_sched_runtime(Arc::new(EmbeddedSlotSchedRuntime {
-            engine: Arc::clone(&engine),
-            vm_store: Arc::clone(&vm_store),
-            trigger: Arc::clone(&trigger),
-            afo: Arc::clone(&afo_store),
-            tags: Arc::clone(&supplier_tags),
-            pg_pool: pg_pool.clone(),
-            handle: tokio_handle.clone(),
-        }));
-        slots_svc_inner.switch_runtime =
-            Some(Arc::new(vm2_hostports::execution::HostSwitchRuntime {
-                deps: Arc::clone(&host_plane.exec_deps),
-            }));
-        let slots_svc = Arc::new(slots_svc_inner);
-        let _ = slots_cache_slot.set(Arc::clone(&slots_svc.list_cache));
-
-        // 9. Assemble `PanelState` & Axum router with real Slot/Desktop/Node WS consoles.
-        let consoles = crate::cp_wire::console::consoles(
-            &slot_plane,
-            &host_plane,
-            Some(Arc::clone(&slot_cred_runtime)),
-        );
-        let panel_cfg = PanelConfig::from_env(PanelEnv::from_process());
-        let panel_state = PanelStateBuilder::new(
-            panel_cfg,
-            Arc::new(PgSettings::new(pg_pool.clone())),
-            Arc::new(PgUsers::new(pg_pool.clone())),
-            Arc::new(PgSessions::new(pg_pool)),
-        )
-        .data(panel_data)
-        .usage(usage_deps)
-        .p5(p5_deps)
-        .p7(p7_deps)
-        .p8(Arc::new(p8_deps))
-        .p10(Arc::new(p10_deps))
-        .slots(slots_svc)
-        .scheduler_events(sched_hub)
-        .mutations(Arc::new(GatewayMutationObserver {
-            trigger: Arc::clone(&trigger),
-        }))
-        .ws_attach(Arc::new(GeminiTerminalWs {
-            bridge: Arc::clone(&gemini_terminal),
-        }))
-        .slot_console(consoles.slot)
-        .desktop_console(consoles.desktop)
-        .node_console(consoles.node)
-        .build();
-        panel_state
-            .lifecycle
-            .set_role(panel_role_from_gateway(initial_gw_role));
+        let jev_builtins =
+            gateway_risk::load_jev_builtins_graceful(&cfg.project_root, &cfg.data_dir);
+        let jev_health = Arc::new(JudgeHealth::new());
+        let http_direct = ReqwestClient::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| ReqwestClient::new());
 
         let runtime_meta = GatewayRuntimeMeta::from_config(cfg);
         let public_base_url = runtime_meta.base_url.clone();
@@ -1673,24 +633,93 @@ impl ControlPlaneRuntime {
             credentials: Arc::clone(&credentials),
             cluster: Arc::clone(&cluster),
             engine: Arc::clone(&engine),
-            jev_builtins,
-            jev_health,
+            jev_builtins: Arc::clone(&jev_builtins),
+            jev_health: Arc::clone(&jev_health),
             resync_wake: wired.topology_resync_wake(),
-            http_direct,
+            http_direct: http_direct.clone(),
             codex_supervisor: Arc::clone(&codex_supervisor),
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
         });
 
-        let mut extra_routes = gemini_axum_routes::handlers();
-        extra_routes.extend(gemini_axum_routes::crag_handlers());
-        extra_routes.extend(crate::cp_routes::all_extra_routes());
-        let gemini_ext = Arc::clone(&gemini_panel);
-        let cp_ext = Arc::clone(&cp_routes_state);
-        let router = vm2_panel::app::panel_app_with(panel_state.clone(), extra_routes, move |r| {
-            r.layer(axum::Extension(gemini_ext))
-                .layer(axum::Extension(cp_ext))
+        // 9. Scheduler event hub + full `cp_wire::panel::build` assembly.
+        let sched_hub = Arc::new(SchedulerEventHub::new(engine.health().epoch.to_string()));
+        let event_bridge =
+            spawn_event_forwarder(&tokio_handle, Arc::clone(&engine), Arc::clone(&sched_hub));
+        let restoring = Arc::new(AtomicBool::new(false));
+        let database_url = cfg
+            .database_url
+            .clone()
+            .or_else(|| env_map.get("VM2API_DATABASE_URL").map(str::to_owned))
+            .unwrap_or_default();
+        let pg_notify_active = !database_url.is_empty();
+
+        let panel_parts = crate::cp_wire::panel::build(PanelInputs {
+            env: &env_map,
+            project_root: cfg.project_root.clone(),
+            data_dir: cfg.data_dir.clone(),
+            config_root,
+            public_base_url: public_base_url.clone(),
+            database_url,
+            max_body_bytes: cfg.max_body_bytes,
+            store: vm2_store.clone(),
+            gateway_store: Arc::clone(&wired.store),
+            slots: Arc::clone(&slot_plane),
+            host: Arc::clone(&host_plane),
+            engine: Arc::clone(&engine),
+            role: Arc::clone(&role),
+            on_resync: Arc::clone(&on_resync),
+            restoring,
+            routing: Arc::clone(&routing),
+            routing_doc,
+            live_routing,
+            notify: Arc::clone(&notify_svc),
+            usage: Arc::clone(&usage_deps),
+            p6r: Arc::clone(&p6_runtime),
+            policy_store: Arc::clone(&policy_store),
+            gpt_policy: Arc::clone(&gpt_policy),
+            credentials: Arc::clone(&credentials),
+            price_catalog: Arc::clone(&wired.price_catalog),
+            spec_registry: Arc::clone(&wired.spec_registry),
+            host_memory: Arc::clone(&host_memory),
+            risk: Arc::clone(wired.vm2_risk_engine().writer()),
+            jev_builtins,
+            jev_runtime: Arc::new(GatewayJevRuntime::new(Arc::clone(&jev_health))),
+            jev_models: Arc::new(GatewayJevModelLister::new(http_direct.clone())),
+            mutations: Arc::new(GatewayMutationObserver {
+                trigger: Arc::clone(&trigger),
+            }),
+            gemini_panel,
+            gemini_host,
+            gemini_terminal: Arc::clone(&gemini_terminal),
+            gemini_prefs: None,
+            gemini_subscription,
+            cp_routes_state: Arc::clone(&cp_routes_state),
+            sched_events: Arc::clone(&sched_hub),
+            http_client: http_direct,
+            pg_notify_active,
         });
+
+        // Attach backup restore full-reload hook.
+        *panel_parts.backup.on_restored.write() = Some(Arc::new(FullReload {
+            store: vm2_store.clone(),
+            gateway_store: Arc::clone(&wired.store),
+            plane: Arc::clone(&slot_plane),
+            host: Arc::clone(&host_plane),
+            routing: Arc::clone(&routing),
+            on_resync,
+            reloads: Arc::new(AtomicU64::new(0)),
+        }));
+
+        if let Some(ref svc) = panel_parts.state.slots {
+            let _ = slots_cache_slot.set(Arc::clone(&svc.list_cache));
+        }
+
+        let panel_state = panel_parts.state;
+        panel_state
+            .lifecycle
+            .set_role(panel_role_from_gateway(initial_gw_role));
+        let router = panel_parts.router;
 
         // 10. Leader-gated background job runner (`vm2-jobs`).
         let jobs = JobRunner::new(tokio_handle, role.subscribe(), Duration::from_secs(2));
@@ -1711,7 +740,8 @@ impl ControlPlaneRuntime {
                 }
             }),
         );
-        // 10a. Pool notify monitor (leader job `notify-monitor`).
+
+        // 10a. Pool notify monitor (`notify-monitor`).
         let notify_monitor = Arc::new(NotifyMonitor::new(
             &notify_svc.config(),
             Arc::new(ProcessPorts {
@@ -1729,8 +759,8 @@ impl ControlPlaneRuntime {
         ));
         notify_backend.attach(notify_monitor);
         crate::cp_wire::notify::register(&jobs, Arc::clone(&notify_backend));
-        // 10b. `#4190` Codex quota cooldown out-of-band revalidation (Leader-only, dynamically
-        //      obeys `routing.quota_cooldown_revalidation.interval_secs`).
+
+        // 10b. `#4190` Codex quota cooldown out-of-band revalidation.
         let cp_for_reval = Arc::clone(&cp_routes_state);
         jobs.register(
             JobSpec::leader("codex-cooldown-revalidation", Duration::from_secs(30))
@@ -1748,10 +778,38 @@ impl ControlPlaneRuntime {
             }),
         );
 
-        // 10c. Live telemetry producers feeding `LiveSources` → `wiring.rs` 238 node gate:
-        //      - `host-memory-pressure`: samples `/proc/meminfo` + cluster node memory (15 s).
-        //      - `pool-maintenance`: probes running non-Codex Claude slot kernels into
-        //        `WorkerHealthCache` and pushes immediate kernel health updates to `engine`.
+        // 10c. Official Claude usage probe monitor (`usage-probe-monitor`).
+        let usage_for_job = Arc::clone(&usage_plane);
+        let probe_interval =
+            Duration::from_secs(usage_for_job.monitor().config().interval_sec.max(60) as u64);
+        jobs.register(
+            JobSpec::leader("usage-probe-monitor", probe_interval)
+                .initial_delay(Duration::from_secs(25))
+                .timeout(Duration::from_secs(120)),
+            job(move |_ctx| {
+                let u = Arc::clone(&usage_for_job);
+                async move {
+                    let _ = u.monitor().run_once().await;
+                    Ok(JobOutcome::Done)
+                }
+            }),
+        );
+
+        // 10d. CRAG shop polling & subscription expiry refresh (Leader-only).
+        if let Some(ref shop) = panel_parts.shop {
+            vm2_crag::shop::jobs::register(
+                &jobs,
+                Arc::clone(shop),
+                panel_parts.gemini_shop.clone(),
+                crs_mock,
+            );
+        }
+        vm2_crag::shop::jobs::register_subscription_refresh(
+            &jobs,
+            Arc::clone(&host_plane.subscription),
+        );
+
+        // 10e. Live telemetry producers feeding `LiveSources` → `wiring.rs` 238 node gate.
         let hm_job = Arc::clone(&host_memory);
         jobs.register(
             JobSpec::leader("host-memory-pressure", Duration::from_secs(15))
@@ -1823,13 +881,14 @@ impl ControlPlaneRuntime {
 
         info!(
             role = ?initial_gw_role,
-            "in-process Rust control plane mounted (single PG pool + single SchedulerEngine + SlotPlane/HostPlane + LiveSources + WS consoles)"
+            "in-process Rust control plane mounted (single PG pool + SchedulerEngine + full P6/P6b/P8/P10 + dual-Redis dbmetrics + GitHub ReleaseSource)"
         );
 
         let rt = Arc::new(Self {
             router,
             integration,
             panel_state,
+            vm2_store,
             role,
             jobs,
             slots: slot_plane,
@@ -1849,7 +908,7 @@ impl ControlPlaneRuntime {
             activation_tasks: parking_lot::Mutex::new(Vec::new()),
         });
 
-        // 11. Leader cold-start activation hooks (`local-egress`, `cluster` +
+        // 11. Leader cold-start activation hooks (`panelwb::boot`, `local-egress`, `cluster` +
         //     `restore_slot_relays`, `crag` `subscription.recover(false)`, `panel-vms-prewarm`).
         if is_leader {
             rt.spawn_leader_activation_tasks(true);
@@ -1858,16 +917,17 @@ impl ControlPlaneRuntime {
         rt
     }
 
-    /// Spawn the Leader activation hooks (`vm2d/src/wire/mod.rs:155-217`):
-    /// - `local-egress`: seed `px-local` on an empty proxy pool and sync per-node local rows;
-    /// - `cluster`: cold-start SSH links (`start`) + restore slot relays (`restore_slot_relays`);
-    /// - `crag`: best-effort `subscription.recover(false)` (skipped when `KIN_CRS_MOCK=1`);
-    /// - `panel-vms-prewarm`: warm `/api/panel/vms` admin list cache 5 s after activation.
     fn spawn_leader_activation_tasks(&self, start_cluster: bool) {
         let mut handles = self.activation_tasks.lock();
         for h in handles.drain(..) {
             h.abort();
         }
+
+        let boot_store = self.vm2_store.clone();
+        let boot_state = self.panel_state.clone();
+        handles.push(tokio::spawn(async move {
+            crate::cp_wire::panelwb::boot(&boot_store, &boot_state).await;
+        }));
 
         let local_egress = Arc::clone(&self.slots.local_egress);
         handles.push(tokio::spawn(async move {
@@ -1917,27 +977,18 @@ impl ControlPlaneRuntime {
         }));
     }
 
-    /// Borrow the live 238 node-gate telemetry sources (`WorkerHealthCache`, `KernelFaults`,
-    /// `HostMemoryPressure`, `ClusterManager`).
     pub fn live_sources(&self) -> &Arc<LiveSources> {
         &self.live_sources
     }
 
-    /// Dispatch a `/api/integration/*` request strictly in-process against the native Rust
-    /// Integration v1 runtime (zero Node fallback).
     pub async fn dispatch_integration(&self, req: Request) -> Response {
         self.integration.dispatch(req).await
     }
 
-    /// Borrow the unified Wave 3.1/3.2 host credentials service (`ClusterRefreshPublisher` +
-    /// local/remote `KvmSlotAgentClient` + real `wipe_credentials`).
     pub fn credentials(&self) -> &Arc<HostCredentialsService> {
         &self.credentials
     }
 
-    /// Try serving a static `web/dist` asset or console entry (`/cc`, `/console`).
-    /// Returns `None` when skipped or no asset exists on disk so inference routes (`GET /models`)
-    /// are never preempted.
     pub async fn try_serve_web_dist(
         &self,
         method: &http::Method,
@@ -1947,8 +998,6 @@ impl ControlPlaneRuntime {
         self.web_dist.try_serve(method, path, headers).await
     }
 
-    /// Dispatch a control-plane HTTP request (`/api/panel/*`, `/admin/*`, or static `web/dist`
-    /// console asset) directly to the mounted Rust control plane.
     pub async fn dispatch_http(&self, req: Request) -> Response {
         let path = req.uri().path().to_owned();
         if vm2_panel::is_panel_path(&path) {
@@ -1972,9 +1021,6 @@ impl ControlPlaneRuntime {
             .into_response()
     }
 
-    /// Dispatch a control-plane WebSocket upgrade (`/api/panel/vms/:id/shell`,
-    /// `/api/panel/vms/:id/desktop/ws`, `/api/panel/gemini/environments/:id/terminal/ws`,
-    /// `/api/panel/cluster/nodes/:id/shell`) directly to the mounted Rust control plane.
     pub async fn dispatch_ws(&self, req: Request) -> Response {
         match self.router.clone().oneshot(req).await {
             Ok(resp) => resp,
@@ -1982,8 +1028,6 @@ impl ControlPlaneRuntime {
         }
     }
 
-    /// Blue-green `SIGUSR1` step 1: close the panel write gate & leader jobs gate and cancel
-    /// in-flight leader runs except must-finish runs.
     pub fn stop_leader_jobs_for_handover(&self) -> Vec<&'static str> {
         self.panel_state.lifecycle.set_role(HandoverRole::Draining);
         self.role.stop_leader_jobs();
@@ -1997,8 +1041,6 @@ impl ControlPlaneRuntime {
         cancelled
     }
 
-    /// Blue-green `SIGUSR1` step 2: bounded wait (`MUST_FINISH_WAIT = 15s`) for in-flight
-    /// must-finish leader runs to finish cleanly before releasing the lock.
     pub async fn wait_must_finish_jobs(&self, timeout: Duration) -> (bool, Vec<&'static str>) {
         let finished = self.jobs.wait_must_finish(timeout).await;
         let running = if finished {
@@ -2009,9 +1051,6 @@ impl ControlPlaneRuntime {
         (finished, running)
     }
 
-    /// Blue-green `SIGUSR1` step 3: transition role to `Draining`, flush `HostPlane` persisted
-    /// stores (`PgSettingsKv`), demote cluster relays, and close all active panel SSE streams and
-    /// terminal WebSockets (`1001`).
     pub async fn finish_handover_demote(&self) {
         self.role.set_role(Vm2Role::Draining);
         self.host.flush_stores().await;
@@ -2024,20 +1063,12 @@ impl ControlPlaneRuntime {
         );
     }
 
-    /// Blue-green `SIGUSR1` demotion (compat wrapper chaining stop -> wait -> finish).
     pub async fn begin_handover_demote(&self, timeout: Duration) {
         let _ = self.stop_leader_jobs_for_handover();
         let _ = self.wait_must_finish_jobs(timeout).await;
         self.finish_handover_demote().await;
     }
 
-    /// Blue-green `SIGUSR2` promotion (Standby → Leader):
-    /// 1. Enter overlap mode, flip `RoleCell` and panel lifecycle to `Leader`.
-    /// 2. Reload `HostPlane` persisted stores (`PgSettingsKv`) and promote cluster relays
-    ///    (`promote_to_leader`, which restores slot relays).
-    /// 3. Reconcile local Codex accounts, refresh host memory pressure, and spawn Leader
-    ///    activation tasks (`local-egress`, `crag` `subscription.recover(false)`,
-    ///    `panel-vms-prewarm`).
     pub async fn promote_to_leader(&self) {
         self.role.set_overlap(true);
         self.role.set_role(Vm2Role::Leader);
@@ -2060,7 +1091,6 @@ impl ControlPlaneRuntime {
         );
     }
 
-    /// Keys queued during blue/green overlap (`RoleCell::deferred_keys` + cluster deferred gates).
     pub fn deferred_keys(&self) -> Vec<String> {
         let mut keys = self.role.deferred_keys();
         for id in self.cluster.deferred_gate_ids() {
@@ -2072,15 +1102,12 @@ impl ControlPlaneRuntime {
         keys
     }
 
-    /// Leave blue/green overlap and run all deferred tasks & deferred cluster gates.
     pub async fn mark_exclusive_pass(&self) -> Vec<String> {
         let done = self.role.mark_exclusive().await;
         self.cluster.run_deferred_gates().await;
         done
     }
 
-    /// Prewarm cluster SSH links with a bounded wait (used by both standby warm-up and
-    /// `KIN_CLUSTER_READY_WAIT_MS` leader boot readiness).
     pub async fn wait_cluster_ready(&self, wait: Duration) -> Value {
         if let Err(e) = self.cluster.prewarm_links().await {
             warn!(error = %e, "cluster prewarm_links reported error");
@@ -2090,9 +1117,6 @@ impl ControlPlaneRuntime {
         json!({ "ready": ready, "total": total })
     }
 
-    /// Blue-green `SIGHUP` / `handover-peer-gone` exclusive handover hook: recycle any stale idle
-    /// `kin-codex-kernel` processes whose binary digest no longer matches the active selection,
-    /// returning the `codexRecycled` JSON object emitted inside `handover-exclusive`.
     pub async fn recycle_stale_codex_kernels(&self) -> Value {
         let exclusive =
             self.handover.role() == GatewayRole::Leader && !self.handover.is_shutting_down();
@@ -2113,7 +1137,6 @@ impl ControlPlaneRuntime {
         outcome.to_handover_value()
     }
 
-    /// Graceful `SIGTERM` / `SIGINT` shutdown.
     pub async fn shutdown(&self) {
         self.panel_state.lifecycle.begin_shutdown();
         self.role.set_shutting_down();
@@ -2146,71 +1169,4 @@ fn collect_local_codex_vms(vm_store: &VmStore) -> Vec<Value> {
             (vm2_schedcfg::codex::is_codex_vm(&val) && !is_remote).then_some(val)
         })
         .collect()
-}
-
-fn spawn_scheduler_event_bridge(
-    engine: Arc<SchedulerEngine>,
-    hub: Arc<SchedulerEventHub>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut rx = match engine.subscribe_events(None) {
-            Ok((backlog, rx)) => {
-                for ev in backlog {
-                    publish_engine_event(&hub, &ev);
-                }
-                rx
-            }
-            Err(_) => return,
-        };
-        loop {
-            match rx.recv().await {
-                Ok(ev) => publish_engine_event(&hub, &ev),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    })
-}
-
-fn publish_engine_event(hub: &SchedulerEventHub, ev: &scheduler_proto::SchedulerEvent) {
-    let raw = serde_json::to_value(ev).unwrap_or(Value::Null);
-    let kind = raw
-        .get("kind")
-        .or_else(|| raw.get("event_type"))
-        .and_then(Value::as_str)
-        .unwrap_or("scheduler_event")
-        .to_owned();
-    let ts_ms = raw.get("ts_ms").and_then(Value::as_i64);
-    let pool_id = raw
-        .get("pool_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let node_key = raw
-        .get("node_key")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let request_id = raw
-        .get("request_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let detail = raw
-        .get("detail")
-        .or_else(|| raw.get("reason"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let code = raw.get("code").and_then(Value::as_str).map(str::to_owned);
-    let message = raw
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    hub.hub.publish(PanelSchedulerEvent {
-        kind,
-        ts_ms,
-        pool_id,
-        node_key,
-        request_id,
-        detail,
-        code,
-        message,
-    });
 }
