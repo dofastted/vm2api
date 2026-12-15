@@ -2114,9 +2114,8 @@ static RE_CC_CODEX_OFFICIAL_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static RE_ATTACHED_SYSTEM_PROMPT_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<system_prompt>\s*([\s\S]*?)\s*</system_prompt>").unwrap()
-});
+static RE_ATTACHED_SYSTEM_PROMPT_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<system_prompt>\s*([\s\S]*?)\s*</system_prompt>").unwrap());
 
 fn strip_cc_structural_sections(seg: &str) -> String {
     let has_cc_anchor = (seg.contains("You are an agent working with the user toward their goals")
@@ -2555,10 +2554,7 @@ fn strip_inbound_official_from_user_item(
                 }
             }
         }
-        if protected
-            .to_ascii_lowercase()
-            .contains("<system_prompt")
-        {
+        if protected.to_ascii_lowercase().contains("<system_prompt") {
             let prev_mutated = mutated;
             let next_attached =
                 RE_ATTACHED_SYSTEM_PROMPT_BLOCK.replace_all(&protected, |caps: &Captures| {
@@ -2570,9 +2566,7 @@ fn strip_inbound_official_from_user_item(
                     if trimmed_inner.is_empty() && (cleaned_inner != inner || prev_mutated) {
                         String::new()
                     } else if cleaned_inner != inner {
-                        format!(
-                            "<system_prompt>\n{trimmed_inner}\n</system_prompt>"
-                        )
+                        format!("<system_prompt>\n{trimmed_inner}\n</system_prompt>")
                     } else {
                         caps[0].to_owned()
                     }
@@ -2860,20 +2854,14 @@ fn detach_existing_global_prompt(
 
 fn is_attached_system_prompt_envelope(text: &str) -> bool {
     let trimmed = text.trim();
-    if !trimmed.starts_with("<system_prompt>")
-        || !trimmed.ends_with("</system_prompt>")
-    {
+    if !trimmed.starts_with("<system_prompt>") || !trimmed.ends_with("</system_prompt>") {
         return false;
     }
-    trimmed.find("</system_prompt>")
-        == Some(trimmed.len() - "</system_prompt>".len())
+    trimmed.find("</system_prompt>") == Some(trimmed.len() - "</system_prompt>".len())
 }
 
 fn contains_attached_system_prompt_outside_fences(text: &str) -> bool {
-    if !text
-        .to_ascii_lowercase()
-        .contains("<system_prompt")
-    {
+    if !text.to_ascii_lowercase().contains("<system_prompt") {
         return false;
     }
     let (protected, _placeholders) = protect_code_spans(text, false);
@@ -6589,9 +6577,7 @@ fn scrub_system_item_preserving_attachment_envelope(
 ) -> String {
     let trimmed = text.trim();
     if is_attached_system_prompt_envelope(trimmed) {
-        let after_open = trimmed
-            .strip_prefix("<system_prompt>")
-            .unwrap_or_default();
+        let after_open = trimmed.strip_prefix("<system_prompt>").unwrap_or_default();
         let inner = after_open
             .strip_suffix("</system_prompt>")
             .unwrap_or_default();
@@ -6903,10 +6889,7 @@ fn scrub_user_turn_envelopes_and_guards(
 ) -> String {
     let mut current = text.to_owned();
 
-    if current
-        .to_ascii_lowercase()
-        .contains("<system_prompt")
-    {
+    if current.to_ascii_lowercase().contains("<system_prompt") {
         let (protected, placeholders) = protect_code_spans(&current, false);
         let mut emptied_attached = false;
         let replaced =
@@ -8747,8 +8730,7 @@ mod tests {
                 ..GeminiWafConfig::default()
             });
             let sys_rule = "S".repeat(100_000);
-            let wrapped_len =
-                format!("<system_prompt>\n{sys_rule}\n</system_prompt>").len();
+            let wrapped_len = format!("<system_prompt>\n{sys_rule}\n</system_prompt>").len();
 
             // Exact limit (190_000): fits -> placed in `contents`
             let fit_user = "U".repeat(DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES - wrapped_len - 1);
@@ -8942,9 +8924,7 @@ mod tests {
             ));
             assert_eq!(
                 draft_tr.items()[1].block,
-                FlatBlock::text(
-                    "<system_prompt>\nVerify tool outputs.\n</system_prompt>"
-                )
+                FlatBlock::text("<system_prompt>\nVerify tool outputs.\n</system_prompt>")
             );
             assert!(draft_tr.items()[1].is_system_context);
             assert_eq!(draft_tr.items()[2].block, FlatBlock::text("Continue."));
