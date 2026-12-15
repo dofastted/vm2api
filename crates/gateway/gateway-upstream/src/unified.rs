@@ -924,9 +924,19 @@ fn normalize_frozen_gemini_preset(raw: Option<&str>) -> CompactString {
     }
 }
 
+/// ACP capabilities (`acp_admission_v1` / `acp_custom_agent_v1`) negotiated with the target
+/// CRAGGemini worker on a session's first zero-mode turn, frozen per `account_id`.
+/// `caps: None` is itself a frozen decision (probe failed / worker declared nothing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeminiSessionAcp {
+    pub account_id: CompactString,
+    pub caps: Option<crate::craggemini_client::WorkerAcpCapabilities>,
+}
+
 #[derive(Clone, Debug)]
 struct StoredSessionPreset {
     preset: CompactString,
+    acp: Option<GeminiSessionAcp>,
     updated_at: Instant,
     seq: u64,
 }
@@ -965,7 +975,11 @@ impl GeminiSessionPresetInner {
         }
     }
 
-    fn get_fresh(&mut self, key: &str, now: Instant) -> Option<CompactString> {
+    fn get_fresh(
+        &mut self,
+        key: &str,
+        now: Instant,
+    ) -> Option<(CompactString, Option<GeminiSessionAcp>)> {
         let expired = self
             .entries
             .get(key)
@@ -974,27 +988,38 @@ impl GeminiSessionPresetInner {
             self.entries.remove(key);
             return None;
         }
-        let preset = self.entries.get(key)?.preset.clone();
+        let stored = self.entries.get(key)?;
+        let (preset, acp) = (stored.preset.clone(), stored.acp.clone());
         let seq = self.bump_seq();
         self.entries.insert(
             key.to_owned(),
             StoredSessionPreset {
                 preset: preset.clone(),
+                acp: acp.clone(),
                 updated_at: now,
                 seq,
             },
         );
         self.order.push_back((key.to_owned(), seq));
         self.prune(now);
-        Some(preset)
+        Some((preset, acp))
     }
 
-    fn upsert(&mut self, key: String, preset: CompactString, now: Instant) {
+    /// Insert/refresh `key`. `acp: None` keeps any ACP decision already frozen on the entry.
+    fn upsert(
+        &mut self,
+        key: String,
+        preset: CompactString,
+        acp: Option<GeminiSessionAcp>,
+        now: Instant,
+    ) {
+        let acp = acp.or_else(|| self.entries.get(&key).and_then(|e| e.acp.clone()));
         let seq = self.bump_seq();
         self.entries.insert(
             key.clone(),
             StoredSessionPreset {
                 preset,
+                acp,
                 updated_at: now,
                 seq,
             },
@@ -1007,7 +1032,10 @@ impl GeminiSessionPresetInner {
 /// Per-session frozen CRAGGemini prompt preset (`"official_full"` vs `"zero"`).
 /// Turn 1 freezes the active global preset so in-flight sessions keep their original mode
 /// across multi-turn chats & tool continuations when the operator toggles the global mode,
-/// while brand-new sessions pick up the latest global mode.
+/// while brand-new sessions pick up the latest global mode. The worker ACP capabilities
+/// negotiated on the first zero-mode turn are frozen alongside ([`GeminiSessionAcp`]), so a
+/// session never switches onto / off the custom agent mid-conversation when a later probe
+/// succeeds, fails or the worker's capabilities change.
 #[derive(Default)]
 pub struct GeminiSessionPresetStore {
     inner: Mutex<GeminiSessionPresetInner>,
@@ -1045,18 +1073,86 @@ impl GeminiSessionPresetStore {
             .as_deref()
             .and_then(|k| guard.get_fresh(k, now))
             .or_else(|| sk.as_deref().and_then(|k| guard.get_fresh(k, now)));
-        let chosen = existing.unwrap_or(fallback);
+        let (chosen, acp) = existing.unwrap_or((fallback, None));
         if let Some(k) = sk {
-            guard.upsert(k, chosen.clone(), now);
+            guard.upsert(k, chosen.clone(), acp.clone(), now);
         }
         if let Some(k) = ck {
-            guard.upsert(k, chosen.clone(), now);
+            guard.upsert(k, chosen.clone(), acp, now);
         }
         chosen
     }
 
+    /// ACP decision frozen for `(session_key, conv_id)` on `account_id`, if any. The outer
+    /// `None` means "not frozen yet" (negotiate with the worker); a session that moved to a
+    /// different account/worker is treated as not frozen.
+    pub fn frozen_acp(
+        &self,
+        session_key: Option<&str>,
+        conv_id: Option<&str>,
+        account_id: &str,
+    ) -> Option<Option<crate::craggemini_client::WorkerAcpCapabilities>> {
+        let guard = self.inner.lock().ok()?;
+        let lookup = |prefix: &str, raw: Option<&str>| {
+            let k = raw.map(str::trim).filter(|s| !s.is_empty())?;
+            guard.entries.get(&format!("{prefix}{k}"))?.acp.clone()
+        };
+        lookup("c:", conv_id)
+            .or_else(|| lookup("s:", session_key))
+            .filter(|acp| acp.account_id == account_id)
+            .map(|acp| acp.caps)
+    }
+
+    /// Freeze the first negotiated ACP decision for `(session_key, conv_id)` on `account_id`
+    /// (first writer wins for the same account) and return the decision the session must use.
+    pub fn freeze_acp(
+        &self,
+        session_key: Option<&str>,
+        conv_id: Option<&str>,
+        account_id: &str,
+        caps: Option<crate::craggemini_client::WorkerAcpCapabilities>,
+    ) -> Option<crate::craggemini_client::WorkerAcpCapabilities> {
+        let keys: Vec<String> = [("s:", session_key), ("c:", conv_id)]
+            .into_iter()
+            .filter_map(|(prefix, raw)| {
+                raw.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("{prefix}{s}"))
+            })
+            .collect();
+        let Ok(mut guard) = self.inner.lock() else {
+            return caps;
+        };
+        let now = Instant::now();
+        let frozen = keys
+            .iter()
+            .find_map(|k| guard.entries.get(k).and_then(|e| e.acp.clone()))
+            .filter(|acp| acp.account_id == account_id)
+            .unwrap_or(GeminiSessionAcp {
+                account_id: CompactString::new(account_id),
+                caps,
+            });
+        for k in keys {
+            let Some(preset) = guard.entries.get(&k).map(|e| e.preset.clone()) else {
+                continue;
+            };
+            guard.upsert(k, preset, Some(frozen.clone()), now);
+        }
+        frozen.caps
+    }
+
     /// Mirror a turn's frozen preset onto a newly reported upstream `conversation_id`.
     pub fn remember_conv_id(&self, conv_id: &str, preset: Option<&str>) {
+        self.remember_conv_id_with_acp(conv_id, preset, None);
+    }
+
+    /// Mirror a turn's frozen preset and ACP decision onto an upstream `conversation_id`.
+    pub fn remember_conv_id_with_acp(
+        &self,
+        conv_id: &str,
+        preset: Option<&str>,
+        acp: Option<GeminiSessionAcp>,
+    ) {
         let trimmed = conv_id.trim();
         if trimmed.is_empty() {
             return;
@@ -1068,6 +1164,7 @@ impl GeminiSessionPresetStore {
         guard.upsert(
             format!("c:{trimmed}"),
             normalize_frozen_gemini_preset(preset),
+            acp,
             now,
         );
     }
@@ -9568,19 +9665,33 @@ impl FailoverRunner {
                         .filter(|s| !s.is_empty())
                         .or(effective_pre_session_id.as_deref())
                 };
+                let freeze_session_key = (target_channel == TargetChannel::GeminiCrag
+                    && !is_ephemeral_probe)
+                    .then(|| {
+                        prefix_session_seed.map(|seed| {
+                            format!(
+                                "{}:{}:{}:{}",
+                                ctx.api_key.id,
+                                origin_pool_id,
+                                slot_ctx.reset_generation,
+                                seed.trim()
+                            )
+                        })
+                    })
+                    .flatten();
+                let freeze_conv_id = (target_channel == TargetChannel::GeminiCrag
+                    && !is_ephemeral_probe)
+                    .then(|| {
+                        attempt_continuation_binding
+                            .as_ref()
+                            .map(|b| b.conversation_id.clone())
+                    })
+                    .flatten();
+                // ACP decision this attempt runs under, mirrored onto the upstream
+                // `conversation_id` with the frozen preset.
+                let mut session_acp: Option<GeminiSessionAcp> = None;
                 if target_channel == TargetChannel::GeminiCrag && !is_ephemeral_probe {
-                    let freeze_session_key = prefix_session_seed.map(|seed| {
-                        format!(
-                            "{}:{}:{}:{}",
-                            ctx.api_key.id,
-                            origin_pool_id,
-                            slot_ctx.reset_generation,
-                            seed.trim()
-                        )
-                    });
-                    let freeze_conv_id = attempt_continuation_binding
-                        .as_ref()
-                        .map(|b| b.conversation_id.as_str());
+                    let freeze_conv_id = freeze_conv_id.as_deref();
                     if freeze_session_key.is_some() || freeze_conv_id.is_some() {
                         let frozen = self.gemini_session_presets().resolve_or_freeze(
                             freeze_session_key.as_deref(),
@@ -9602,14 +9713,46 @@ impl FailoverRunner {
                     } else {
                         format!("/internal/v1/accounts/{}/messages", slot_ctx.account_id)
                     };
-                    let worker_caps = self
-                        .gemini_client()
-                        .resolve_target_capabilities(
-                            vm_rec.as_deref(),
-                            &caps_path,
-                            facts.requested_model.as_str(),
-                        )
-                        .await;
+                    let session_keyed = freeze_session_key.is_some() || freeze_conv_id.is_some();
+                    let presets = self.gemini_session_presets();
+                    // Per-session freeze: a session keeps the ACP decision of its first zero-mode
+                    // turn on this account; only unfrozen (new) sessions negotiate with the worker.
+                    let frozen = session_keyed
+                        .then(|| {
+                            presets.frozen_acp(
+                                freeze_session_key.as_deref(),
+                                freeze_conv_id.as_deref(),
+                                slot_ctx.account_id.as_str(),
+                            )
+                        })
+                        .flatten();
+                    let worker_caps = match frozen {
+                        Some(caps) => caps,
+                        None => {
+                            let live = self
+                                .gemini_client()
+                                .resolve_target_capabilities(
+                                    vm_rec.as_deref(),
+                                    &caps_path,
+                                    facts.requested_model.as_str(),
+                                )
+                                .await;
+                            if session_keyed {
+                                presets.freeze_acp(
+                                    freeze_session_key.as_deref(),
+                                    freeze_conv_id.as_deref(),
+                                    slot_ctx.account_id.as_str(),
+                                    live,
+                                )
+                            } else {
+                                live
+                            }
+                        }
+                    };
+                    session_acp = Some(GeminiSessionAcp {
+                        account_id: slot_ctx.account_id.clone(),
+                        caps: worker_caps,
+                    });
                     if worker_caps.is_some() {
                         populate_acp_extra_fields(
                             &routing_snap.raw,
@@ -11769,8 +11912,11 @@ impl FailoverRunner {
                                     .as_deref()
                                     .filter(|s| is_valid_gemini_conversation_id(s))
                                 {
-                                    self.gemini_session_presets()
-                                        .remember_conv_id(cid, slot_ctx.persona_preset.as_deref());
+                                    self.gemini_session_presets().remember_conv_id_with_acp(
+                                        cid,
+                                        slot_ctx.persona_preset.as_deref(),
+                                        session_acp.clone(),
+                                    );
                                 }
                             }
                             let gemini_log_action = finalize_gemini_tool_continuation(
@@ -13361,6 +13507,7 @@ impl FailoverRunner {
                     let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
                     let gemini_preset_store = Arc::clone(self.gemini_session_presets());
                     let stream_frozen_preset = slot_ctx.persona_preset.clone();
+                    let stream_session_acp = session_acp.clone();
                     let stream_is_ephemeral_probe = is_ephemeral_probe;
                     let stream_continuation_binding = attempt_continuation_binding;
                     let stream_continuation_call_ids = attempt_continuation_call_ids.clone();
@@ -13988,8 +14135,11 @@ impl FailoverRunner {
                                 .as_deref()
                                 .filter(|s| is_valid_gemini_conversation_id(s))
                             {
-                                gemini_preset_store
-                                    .remember_conv_id(cid, stream_frozen_preset.as_deref());
+                                gemini_preset_store.remember_conv_id_with_acp(
+                                    cid,
+                                    stream_frozen_preset.as_deref(),
+                                    stream_session_acp.clone(),
+                                );
                             }
                         }
                         match gemini_log_action {
@@ -14604,11 +14754,15 @@ impl FailoverRunner {
                 // Single-pass serialization: `CcNativeBuilder::fill_with_options` already finalized
                 // `outbound.payload.system` (`None` under `Replace` on `/v1/messages`, boilerplate-stripped
                 // under `Zero`/`Custom`), and `serialize_crag_body_once_with_rolling_compat` appends
-                // CRAG `6.0.7` rolling-compat `crag_*` tail fields directly onto the byte buffer so
-                // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`false`).
+                // only the CRAG `6.0.7` rolling-compat `crag_*` tail fields this slot's kernel
+                // advertises (`VmRuntimeRecord::crag_body_caps`: none for `wrap` / `cc` / `shm` or
+                // CRAG without `headless_claude_bridge_v1`) directly onto the byte buffer, so
+                // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`None`).
+                // The top-level `envelope.prompt_spec` is always kept for `bin/kin-kernel`.
                 let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
                     &outbound.payload,
                     clean_prompt_spec.as_ref(),
+                    vm_crag_body_caps(self.engine(), vm),
                 )?;
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::from_slice::<Value>(&body_bytes).ok(),
@@ -14699,7 +14853,7 @@ impl FailoverRunner {
                 *hop_request_id = correlation_id(&req.request_id);
                 let resp = self
                     .crag_client()
-                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), false)
+                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), None)
                     .await?;
                 Ok((
                     resp.status,
@@ -16058,6 +16212,23 @@ fn gemini_429_flavour_details_json(
     }
     attempt_details.extend(map.clone());
     Some(Value::Object(map).to_string())
+}
+
+/// Rolling-compat `body.crag_*` capabilities for a Claude slot: the record's own capability
+/// lists plus the scheduler's live `runtime_capabilities` (kernel `/health` cache and installed
+/// CRAG manifest pushed by control-plane telemetry). Unknown stays fail-safe (no `crag_*`).
+pub(crate) fn vm_crag_body_caps(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> gateway_store::CragBodyCaps {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return gateway_store::CragBodyCaps::default();
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => vm.crag_body_caps_with_runtime(&rt.inner.lock().runtime_capabilities),
+        None => vm.crag_body_caps(),
+    }
 }
 
 fn resolve_target_channel(
@@ -24700,6 +24871,11 @@ mod tests {
                 persona_preset: Some("official_full".to_owned()),
                 kernel_socket: Some(uds_path.clone()),
                 worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+                // CRAG 6.0.x `kernel_installation.capabilities`.
+                kernel_capabilities: vec![
+                    CompactString::const_new("headless_claude_bridge_v1"),
+                    CompactString::const_new("prompt_spec_v1"),
+                ],
                 ..Default::default()
             }]),
         });
@@ -25100,12 +25276,110 @@ mod tests {
                 ));
             }
         }
-        uds_handle.abort();
-        mock_handle.abort();
         assert!(
             cache_marks.is_empty(),
             "official short HTTP wire must omit implicit cache_control (512-token minimum): {cache_marks:?}"
         );
+
+        // 5. v2.0.209 P0 regression matrix through the production entry (`execute_unified` ->
+        //    `CcNativeCrag` / `CcNativeShm` -> UDS): rolling-compat `body.crag_*` fields follow
+        //    the slot's dataplane + kernel capabilities, and an inbound caller can never forge
+        //    them; the top-level `envelope.prompt_spec` (read by `bin/kin-kernel`) is always kept.
+        let crag_body_keys = |body: &Value| -> Vec<&'static str> {
+            crate::crag_uds::CRAG_ROLLING_COMPAT_BODY_KEYS
+                .into_iter()
+                .filter(|k| body.get(*k).is_some())
+                .collect()
+        };
+        let forged_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": "matrix"}],
+                "crag_persona_preset": "zero",
+                "crag_prompt_spec": {"version": 1, "mode": "zero", "passthrough": true},
+                "crag_prompt_version": "FORGED",
+                "crag_env": {"timezone": "Etc/UTC", "inject_if_missing": true},
+            }))
+            .unwrap(),
+        );
+        let cases: [(&str, &[&str], &[&str]); 5] = [
+            (
+                "wrap",
+                &["headless_claude_bridge_v1", "prompt_spec_v1"],
+                &[],
+            ),
+            ("shm", &["headless_claude_bridge_v1", "prompt_spec_v1"], &[]),
+            ("crag", &[], &[]),
+            (
+                "crag",
+                &["headless_claude_bridge_v1"],
+                &["crag_persona_preset"],
+            ),
+            (
+                "crag",
+                &["headless_claude_bridge_v1", "prompt_spec_v1"],
+                &["crag_persona_preset", "crag_prompt_spec"],
+            ),
+        ];
+        for (idx, (dataplane, caps, expected)) in cases.into_iter().enumerate() {
+            {
+                let mut vms = fleet.vms.lock().unwrap();
+                vms[0].dataplane = CompactString::from(dataplane);
+                vms[0].proxy_url = None;
+                vms[0].persona_preset = Some("official_full".to_owned());
+                vms[0].kernel_capabilities = caps.iter().map(|c| CompactString::from(*c)).collect();
+            }
+            let before = captured_uds.lock().unwrap().len();
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req-crag-gate-{idx}")),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers: HeaderMap::new(),
+                    raw_body: forged_body.clone(),
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+                "{dataplane} {caps:?} dispatch must succeed"
+            );
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(
+                log.len(),
+                before + 1,
+                "{dataplane} {caps:?} must hit the slot UDS"
+            );
+            let env: Value = serde_json::from_slice(&log[before].1).unwrap();
+            assert_eq!(
+                crag_body_keys(&env["body"]),
+                expected,
+                "{dataplane} {caps:?}: body.crag_* = {}",
+                env["body"]
+            );
+            assert_eq!(env["prompt_spec"]["version"], 1, "{dataplane} {caps:?}");
+            assert_eq!(env["prompt_spec"]["mode"], "official_full");
+            assert_eq!(env["prompt_spec"]["passthrough"], false);
+            if expected.contains(&"crag_persona_preset") {
+                assert_eq!(env["body"]["crag_persona_preset"], "official_full");
+            }
+            if expected.contains(&"crag_prompt_spec") {
+                assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
+            }
+            assert!(
+                !String::from_utf8_lossy(&log[before].1).contains("FORGED"),
+                "inbound crag_prompt_version must never reach the kernel"
+            );
+        }
+        uds_handle.abort();
+        mock_handle.abort();
     }
 
     #[tokio::test]
@@ -28944,5 +29218,67 @@ mod tests {
         let sess_b_turn2 =
             store.resolve_or_freeze(Some("k1:pool1:0:sess-b"), None, Some("official_full"));
         assert_eq!(sess_b_turn2.as_str(), "zero");
+
+        // ACP capabilities negotiated on the first zero-mode turn freeze with the session.
+        use crate::craggemini_client::WorkerAcpCapabilities;
+        let full = Some(WorkerAcpCapabilities {
+            acp_admission_v1: Some(true),
+            acp_custom_agent_v1: Some(true),
+        });
+        let admission_only = Some(WorkerAcpCapabilities {
+            acp_admission_v1: Some(true),
+            acp_custom_agent_v1: None,
+        });
+        let sk_c = Some("k1:pool1:0:sess-c");
+        store.resolve_or_freeze(sk_c, None, Some("zero"));
+        assert_eq!(
+            store.frozen_acp(sk_c, None, "genv-1"),
+            None,
+            "not frozen yet"
+        );
+        // Turn 1 probe failed -> `None` is the frozen decision; a later successful probe
+        // cannot switch the session onto the custom agent.
+        assert_eq!(store.freeze_acp(sk_c, None, "genv-1", None), None);
+        assert_eq!(store.freeze_acp(sk_c, None, "genv-1", full), None);
+        assert_eq!(store.frozen_acp(sk_c, None, "genv-1"), Some(None));
+        // Re-resolving the preset keeps the ACP decision.
+        store.resolve_or_freeze(sk_c, None, Some("zero"));
+        assert_eq!(store.frozen_acp(sk_c, None, "genv-1"), Some(None));
+
+        // Session on the custom agent stays there when the worker later drops the capability.
+        let sk_d = Some("k1:pool1:0:sess-d");
+        store.resolve_or_freeze(sk_d, None, Some("zero"));
+        assert_eq!(store.freeze_acp(sk_d, None, "genv-1", full), full);
+        assert_eq!(store.freeze_acp(sk_d, None, "genv-1", admission_only), full);
+        // The upstream conversation id inherits the frozen decision (tool continuations).
+        store.remember_conv_id_with_acp(
+            "conv_session_d_01",
+            Some("zero"),
+            Some(GeminiSessionAcp {
+                account_id: CompactString::const_new("genv-1"),
+                caps: full,
+            }),
+        );
+        assert_eq!(
+            store.frozen_acp(None, Some("conv_session_d_01"), "genv-1"),
+            Some(full)
+        );
+        // A preset-only refresh of that conversation id never wipes the ACP decision.
+        store.remember_conv_id("conv_session_d_01", Some("zero"));
+        assert_eq!(
+            store.frozen_acp(None, Some("conv_session_d_01"), "genv-1"),
+            Some(full)
+        );
+        // Failover onto another account/worker is not bound by the old worker's decision.
+        assert_eq!(store.frozen_acp(sk_d, None, "genv-2"), None);
+        assert_eq!(
+            store.freeze_acp(sk_d, None, "genv-2", admission_only),
+            admission_only
+        );
+
+        // Brand-new sessions adopt the latest negotiated capabilities.
+        let sk_e = Some("k1:pool1:0:sess-e");
+        store.resolve_or_freeze(sk_e, None, Some("zero"));
+        assert_eq!(store.freeze_acp(sk_e, None, "genv-1", full), full);
     }
 }

@@ -2697,7 +2697,12 @@ impl FailoverRunner {
 
                 match self
                     .crag_client
-                    .dispatch_messages_with_prompt_spec(&vm, &crag_req, Some(&prompt_spec), true)
+                    .dispatch_messages_with_prompt_spec(
+                        &vm,
+                        &crag_req,
+                        Some(&prompt_spec),
+                        Some(crate::unified::vm_crag_body_caps(&self.engine, &vm)),
+                    )
                     .await
                 {
                     Ok(mut resp) => {
