@@ -888,6 +888,7 @@ pub struct GeminiToolContinuationEntry {
     pub conversation_id: String,
     pub session_id: Option<CompactString>,
     pub parent_request_id: String,
+    pub pending_tool_calls: Vec<GeminiObservedToolCall>,
     pub updated_at: Instant,
 }
 
@@ -1062,6 +1063,19 @@ impl GeminiToolContinuationStore {
             return;
         }
         let now = Instant::now();
+        if let Some(prev) = guard.by_conv_id.get(conv).cloned() {
+            for prev_tc in &prev.entry.pending_tool_calls {
+                let cid = prev_tc.call_id.trim();
+                if !cid.is_empty() {
+                    guard.by_call_id.remove(cid);
+                }
+                if let Some(raw_id) = prev_tc.raw_call_id.as_deref().map(str::trim) {
+                    if !raw_id.is_empty() {
+                        guard.by_call_id.remove(raw_id);
+                    }
+                }
+            }
+        }
         let entry = GeminiToolContinuationEntry {
             account_id: CompactString::from(acct),
             conversation_id: conv.to_owned(),
@@ -1070,6 +1084,7 @@ impl GeminiToolContinuationStore {
                 .filter(|s| !s.is_empty())
                 .map(CompactString::from),
             parent_request_id: parent_request_id.trim().to_owned(),
+            pending_tool_calls: tool_calls.to_vec(),
             updated_at: now,
         };
         let conv_seq = guard.bump_seq();
@@ -1128,18 +1143,34 @@ impl GeminiToolContinuationStore {
         for cid in conversation_ids {
             let key = cid.trim();
             if !key.is_empty() {
-                guard.by_conv_id.remove(key);
+                if let Some(prev) = guard.by_conv_id.remove(key) {
+                    for prev_tc in &prev.entry.pending_tool_calls {
+                        let c = prev_tc.call_id.trim();
+                        if !c.is_empty() {
+                            guard.by_call_id.remove(c);
+                        }
+                        if let Some(raw_id) = prev_tc.raw_call_id.as_deref().map(str::trim) {
+                            if !raw_id.is_empty() {
+                                guard.by_call_id.remove(raw_id);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 /// Extracts trailing tool-result call IDs (after the last assistant/model turn) across all
-/// 4 client wire protocols, plus `has_trailing_tool_results` (true even when a Gemini
-/// `functionResponse` omits an explicit `id` so `by_conv_id` fallback still activates).
-fn extract_trailing_tool_result_call_ids(proto: WireProtocol, body: &Value) -> (Vec<String>, bool) {
+/// 4 client wire protocols, plus `trailing_result_count` (> 0 even when a Gemini
+/// `functionResponse` omits an explicit `id` so `by_conv_id` fallback still activates and
+/// gateway-side ID restoration can verify the raw inbound batch size).
+fn extract_trailing_tool_result_call_ids(
+    proto: WireProtocol,
+    body: &Value,
+) -> (Vec<String>, usize) {
     let mut rev_chunks: Vec<Vec<String>> = Vec::new();
-    let mut has_trailing = false;
+    let mut trailing_result_count: usize = 0;
 
     match proto {
         WireProtocol::Anthropic => {
@@ -1152,7 +1183,7 @@ fn extract_trailing_tool_result_call_ids(proto: WireProtocol, body: &Value) -> (
                     if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                         for block in blocks {
                             if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                                has_trailing = true;
+                                trailing_result_count += 1;
                                 if let Some(id) = block
                                     .get("tool_use_id")
                                     .and_then(Value::as_str)
@@ -1178,7 +1209,7 @@ fn extract_trailing_tool_result_call_ids(proto: WireProtocol, body: &Value) -> (
                         break;
                     }
                     if role == "tool" {
-                        has_trailing = true;
+                        trailing_result_count += 1;
                         if let Some(id) = msg
                             .get("tool_call_id")
                             .or_else(|| msg.get("id"))
@@ -1204,7 +1235,7 @@ fn extract_trailing_tool_result_call_ids(proto: WireProtocol, body: &Value) -> (
                         break;
                     }
                     if item_type.ends_with("_call_output") {
-                        has_trailing = true;
+                        trailing_result_count += 1;
                         if let Some(id) = item
                             .get("call_id")
                             .or_else(|| item.get("id"))
@@ -1227,10 +1258,12 @@ fn extract_trailing_tool_result_call_ids(proto: WireProtocol, body: &Value) -> (
                     let mut chunk = Vec::new();
                     if let Some(parts) = turn.get("parts").and_then(Value::as_array) {
                         for part in parts {
-                            if let Some(fr) =
-                                part.get("functionResponse").and_then(Value::as_object)
+                            if let Some(fr) = part
+                                .get("functionResponse")
+                                .or_else(|| part.get("function_response"))
+                                .and_then(Value::as_object)
                             {
-                                has_trailing = true;
+                                trailing_result_count += 1;
                                 if let Some(id) = fr
                                     .get("id")
                                     .and_then(Value::as_str)
@@ -1259,7 +1292,240 @@ fn extract_trailing_tool_result_call_ids(proto: WireProtocol, body: &Value) -> (
             }
         }
     }
-    (out, has_trailing)
+    (out, trailing_result_count)
+}
+
+fn is_idless_or_synthetic_gemini_call_id(call_id: &str) -> bool {
+    let trimmed = call_id.trim();
+    trimmed.is_empty() || gateway_proto::wire::gemini::is_synthetic_auto_call_id(trimmed)
+}
+
+fn gemini_tool_names_match(candidate: &str, pending: &str) -> bool {
+    let c = candidate.trim();
+    let p = pending.trim();
+    if c.is_empty() || p.is_empty() {
+        return false;
+    }
+    c == p
+        || gateway_proto::wire::gemini::strip_gemini_tool_transport_prefixes(c)
+            == gateway_proto::wire::gemini::strip_gemini_tool_transport_prefixes(p)
+}
+
+/// Restores exact upstream CRAGGemini `call_id`s onto id-less trailing Gemini tool calls
+/// and tool results when a client (e.g. New API / Google GenAI Go SDK) strips `functionCall.id`
+/// and `functionResponse.id` on continuation turns.
+///
+/// Strictly fail-open (leaves `draft` untouched) unless ALL invariants hold:
+/// - `inbound_continuation_call_ids` is empty (never masks partial-ID malformed batches),
+/// - `trailing_result_count == binding.pending_tool_calls.len()` (never masks missing/extra
+///   results or `flush_unpaired_calls` synthetic error stubs),
+/// - every `pending_tool_call` carries a unique, non-empty, non-synthetic `raw_call_id` whose
+///   `draft.id_map.to_upstream_tool_id` mapping is identity,
+/// - every trailing `ToolResult` in `draft` is id-less or carries a synthetic `call_auto_*` ID,
+/// - trailing `ToolResult`s (and their paired preceding `Assistant` `ToolCall`s, when synthetic)
+///   match `binding.pending_tool_calls` 1:1 by tool name (FIFO for duplicate names, preserving
+///   exact `call_auto_*` pairing across reordered results).
+pub(crate) fn restore_gemini_idless_continuation_call_ids(
+    draft: &mut AttemptDraft,
+    binding: &GeminiToolContinuationEntry,
+    inbound_continuation_call_ids: &[String],
+    trailing_result_count: usize,
+) -> Vec<String> {
+    if !inbound_continuation_call_ids.is_empty()
+        || binding.pending_tool_calls.is_empty()
+        || trailing_result_count != binding.pending_tool_calls.len()
+    {
+        return Vec::new();
+    }
+
+    let mut pending_targets: Vec<(&str, &str)> =
+        Vec::with_capacity(binding.pending_tool_calls.len());
+    let mut seen_raw_ids: HashSet<&str> = HashSet::with_capacity(binding.pending_tool_calls.len());
+    for tc in &binding.pending_tool_calls {
+        let Some(raw_id) = tc.raw_call_id.as_deref().map(str::trim).filter(|s| {
+            !s.is_empty() && !gateway_proto::wire::gemini::is_synthetic_auto_call_id(s)
+        }) else {
+            return Vec::new();
+        };
+        let name = tc.name.trim();
+        if name.is_empty()
+            || !seen_raw_ids.insert(raw_id)
+            || draft.id_map.to_upstream_tool_id(raw_id) != raw_id
+        {
+            return Vec::new();
+        }
+        pending_targets.push((raw_id, name));
+    }
+
+    let items = draft.items();
+    let Some(last_assistant_idx) = items
+        .iter()
+        .rposition(|item| item.role == FlatRole::Assistant)
+    else {
+        return Vec::new();
+    };
+
+    let mut trailing_result_indices: Vec<usize> = Vec::new();
+    for (idx, item) in items.iter().enumerate().skip(last_assistant_idx + 1) {
+        if let FlatBlock::ToolResult { call_id, .. } = &item.block {
+            if !is_idless_or_synthetic_gemini_call_id(call_id) {
+                return Vec::new();
+            }
+            trailing_result_indices.push(idx);
+        }
+    }
+    if trailing_result_indices.len() != pending_targets.len() {
+        return Vec::new();
+    }
+
+    let mut assistant_turn_start = last_assistant_idx;
+    while assistant_turn_start > 0 && items[assistant_turn_start - 1].role == FlatRole::Assistant {
+        assistant_turn_start -= 1;
+    }
+    let mut preceding_call_indices: Vec<usize> = Vec::new();
+    for (idx, item) in items[assistant_turn_start..=last_assistant_idx]
+        .iter()
+        .enumerate()
+    {
+        if matches!(item.block, FlatBlock::ToolCall { .. }) {
+            preceding_call_indices.push(assistant_turn_start + idx);
+        }
+    }
+
+    let mut planned_edits: Vec<(usize, String)> =
+        Vec::with_capacity(preceding_call_indices.len() + trailing_result_indices.len());
+    let mut used_pending = vec![false; pending_targets.len()];
+
+    let all_preceding_synthetic = !preceding_call_indices.is_empty()
+        && preceding_call_indices.len() == pending_targets.len()
+        && preceding_call_indices.iter().all(|&idx| {
+            matches!(
+                &items[idx].block,
+                FlatBlock::ToolCall { call_id, .. }
+                    if is_idless_or_synthetic_gemini_call_id(call_id)
+            )
+        });
+
+    if all_preceding_synthetic {
+        let mut synthetic_to_raw: HashMap<&str, (&str, &str)> =
+            HashMap::with_capacity(preceding_call_indices.len());
+        for &c_idx in &preceding_call_indices {
+            let FlatBlock::ToolCall { call_id, name, .. } = &items[c_idx].block else {
+                return Vec::new();
+            };
+            let Some(p_idx) = pending_targets
+                .iter()
+                .enumerate()
+                .find(|&(i, (_, pname))| !used_pending[i] && name.trim() == *pname)
+                .or_else(|| {
+                    pending_targets.iter().enumerate().find(|&(i, (_, pname))| {
+                        !used_pending[i] && gemini_tool_names_match(name, pname)
+                    })
+                })
+                .map(|(i, _)| i)
+            else {
+                return Vec::new();
+            };
+            used_pending[p_idx] = true;
+            let (raw_id, pname) = pending_targets[p_idx];
+            let trimmed_cid = call_id.trim();
+            if trimmed_cid.is_empty()
+                || synthetic_to_raw
+                    .insert(trimmed_cid, (raw_id, pname))
+                    .is_some()
+            {
+                return Vec::new();
+            }
+            planned_edits.push((c_idx, raw_id.to_owned()));
+        }
+
+        let mut used_result_raw: HashSet<&str> =
+            HashSet::with_capacity(trailing_result_indices.len());
+        for &r_idx in &trailing_result_indices {
+            let FlatBlock::ToolResult {
+                call_id, tool_name, ..
+            } = &items[r_idx].block
+            else {
+                return Vec::new();
+            };
+            let trimmed_cid = call_id.trim();
+            let Some(&(raw_id, pname)) = synthetic_to_raw.get(trimmed_cid) else {
+                return Vec::new();
+            };
+            if let Some(tname) = tool_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !gemini_tool_names_match(tname, pname) {
+                    return Vec::new();
+                }
+            }
+            if !used_result_raw.insert(raw_id) {
+                return Vec::new();
+            }
+            planned_edits.push((r_idx, raw_id.to_owned()));
+        }
+    } else {
+        if !preceding_call_indices.is_empty() {
+            let preceding_real_ids_match = preceding_call_indices.len() == pending_targets.len()
+                && preceding_call_indices
+                    .iter()
+                    .all(|&idx| match &items[idx].block {
+                        FlatBlock::ToolCall { call_id, .. } => {
+                            let c = call_id.trim();
+                            seen_raw_ids.contains(c)
+                                || seen_raw_ids.contains(draft.id_map.to_upstream_tool_id(c))
+                        }
+                        _ => false,
+                    });
+            if !preceding_real_ids_match {
+                return Vec::new();
+            }
+        }
+        for &r_idx in &trailing_result_indices {
+            let FlatBlock::ToolResult { tool_name, .. } = &items[r_idx].block else {
+                return Vec::new();
+            };
+            let Some(tname) = tool_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Vec::new();
+            };
+            let Some(p_idx) = pending_targets
+                .iter()
+                .enumerate()
+                .find(|&(i, (_, pname))| !used_pending[i] && tname == *pname)
+                .or_else(|| {
+                    pending_targets.iter().enumerate().find(|&(i, (_, pname))| {
+                        !used_pending[i] && gemini_tool_names_match(tname, pname)
+                    })
+                })
+                .map(|(i, _)| i)
+            else {
+                return Vec::new();
+            };
+            used_pending[p_idx] = true;
+            planned_edits.push((r_idx, pending_targets[p_idx].0.to_owned()));
+        }
+    }
+
+    let restored_ids: Vec<String> = pending_targets
+        .iter()
+        .map(|(raw_id, _)| (*raw_id).to_owned())
+        .collect();
+    let items_mut = draft.items_mut();
+    for (idx, raw_id) in planned_edits {
+        match &mut items_mut[idx].block {
+            FlatBlock::ToolCall { call_id, .. } | FlatBlock::ToolResult { call_id, .. } => {
+                *call_id = raw_id;
+            }
+            _ => {}
+        }
+    }
+    restored_ids
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7075,12 +7341,13 @@ impl FailoverRunner {
         let is_pre_gemini_compact = ctx.endpoint_kind
             == InboundEndpointKind::OpenAiResponsesCompact
             || has_compact_header(&ctx.headers);
-        let (continuation_call_ids, has_trailing_tool_results) =
+        let (continuation_call_ids, trailing_tool_result_count) =
             if model_family == ModelFamily::Gemini && !is_pre_gemini_compact {
                 extract_trailing_tool_result_call_ids(inbound_proto, &inbound_body_json)
             } else {
-                (Vec::new(), false)
+                (Vec::new(), 0)
             };
+        let has_trailing_tool_results = trailing_tool_result_count > 0;
         let direct_continuation_binding = if !continuation_call_ids.is_empty() {
             self.gemini_tool_continuations()
                 .resolve_by_call_ids(&continuation_call_ids)
@@ -8660,6 +8927,26 @@ impl FailoverRunner {
                     )));
                 }
 
+                // Restore exact upstream CRAGGemini tool `call_id`s when a client (e.g. New API
+                // Go / Google GenAI SDK) strips `functionCall.id` & `functionResponse.id` on
+                // continuation turns, running after `gemini_waf` so restored IDs are not remapped.
+                let mut attempt_continuation_call_ids = continuation_call_ids.clone();
+                if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                    if let Some(ref binding) = attempt_continuation_binding {
+                        let restored = restore_gemini_idless_continuation_call_ids(
+                            &mut draft,
+                            binding,
+                            &continuation_call_ids,
+                            trailing_tool_result_count,
+                        );
+                        for id in restored {
+                            if !attempt_continuation_call_ids.contains(&id) {
+                                attempt_continuation_call_ids.push(id);
+                            }
+                        }
+                    }
+                }
+
                 // Step 3b: Resolve & pin per-conversation Anthropic prompt cache TTL once per request
                 // (`x-kin-cache-ttl` -> body explicit TTL -> `routing.compatibility.cache_ttl` -> `1h`,
                 // pinned via `ConversationCacheTtlPin` on sticky/session key so conversations never thrash).
@@ -8834,7 +9121,7 @@ impl FailoverRunner {
                                                 attempt_continuation_binding
                                                     .as_ref()
                                                     .map(|b| b.conversation_id.as_str()),
-                                                &continuation_call_ids,
+                                                &attempt_continuation_call_ids,
                                             );
                                         }
                                         self.record_terminal_attempt_failure(
@@ -9100,7 +9387,7 @@ impl FailoverRunner {
                                             attempt_continuation_binding
                                                 .as_ref()
                                                 .map(|b| b.conversation_id.as_str()),
-                                            &continuation_call_ids,
+                                            &attempt_continuation_call_ids,
                                         );
                                     }
                                     self.record_terminal_attempt_failure(
@@ -10668,7 +10955,7 @@ impl FailoverRunner {
                                 Some(session_id.as_str()),
                                 effective_outbound_session_id.as_deref(),
                                 attempt_continuation_binding.as_ref(),
-                                &continuation_call_ids,
+                                &attempt_continuation_call_ids,
                                 has_trailing_tool_results,
                                 decoder.gemini_provider_result_meta(),
                                 decoder.gemini_observed_tool_calls(),
@@ -10963,7 +11250,7 @@ impl FailoverRunner {
                                             self.gemini_tool_continuations(),
                                             None,
                                             attempt_outbound_session_id.as_deref(),
-                                            &continuation_call_ids,
+                                            &attempt_continuation_call_ids,
                                         );
                                     }
                                     let mut snap = make_post_dispatch_log_snap(
@@ -11448,7 +11735,7 @@ impl FailoverRunner {
                                             self.gemini_tool_continuations(),
                                             None,
                                             attempt_outbound_session_id.as_deref(),
-                                            &continuation_call_ids,
+                                            &attempt_continuation_call_ids,
                                         );
                                     }
                                     self.record_terminal_attempt_failure(
@@ -12225,7 +12512,7 @@ impl FailoverRunner {
                     let prev_store = Arc::clone(self.previous_responses());
                     let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
                     let stream_continuation_binding = attempt_continuation_binding;
-                    let stream_continuation_call_ids = continuation_call_ids.clone();
+                    let stream_continuation_call_ids = attempt_continuation_call_ids.clone();
                     let stream_has_trailing_tool_results = has_trailing_tool_results;
                     let stream_session_id_for_cont = session_id.to_string();
                     let record_prev = inbound_proto == WireProtocol::OpenAiResponses
