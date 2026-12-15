@@ -24,16 +24,21 @@ import { Textarea } from '@/components/ui/textarea'
 import {
   CRAGGEMINI_RULE_MAX_COUNT,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT,
+  CRAGGEMINI_SYSTEM_PROMPT_TAG_RE,
   DEFAULT_GEMINI_WAF_CONFIG,
   applyCragGeminiPreviewRules,
   buildGoogleRawJsonPayload,
+  canonicalizeCragGeminiSystemPromptTagInput,
   cragGeminiGlobalPromptFromCompat,
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
   cragGeminiRuleProblem,
   cragGeminiSystemPlacementFromCompat,
   cragGeminiSystemPromptRulesFromCompat,
+  cragGeminiSystemPromptTagFromCompat,
   createEmptyCragGeminiRule,
+  isReservedCragGeminiSystemPromptTag,
   type CragGeminiInboundSystemMode,
   type CragGeminiPersona,
   type CragGeminiSystemPlacement,
@@ -105,7 +110,7 @@ const SYSTEM_PLACEMENT_OPTIONS: readonly {
     label: '首条用户消息内嵌（contents · 默认）',
     shortLabel: 'contents 内嵌',
     description:
-      '默认策略：经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部，保持官方 systemInstruction 纯净；首轮超 190 KB 或 compact 自动回退 .systemPrompt.append。',
+      '默认策略：经 WAF 净化后以内嵌 <system_prompt>（可自定义标签）放入首条用户消息前部，保持官方 systemInstruction 纯净；首轮超 190 KB 或 compact 自动回退 .systemPrompt.append。',
   },
   {
     value: 'system_prompt_append',
@@ -131,12 +136,14 @@ function GooglePromptPreview({
   inboundMode,
   placement,
   rules,
+  systemPromptTag,
 }: {
   mode: CragGeminiPersona
   globalPrompt: string
   inboundMode: CragGeminiInboundSystemMode
   placement: CragGeminiSystemPlacement
   rules: readonly CragGeminiSystemPromptRule[]
+  systemPromptTag: string
 }) {
   const [withCaller, setWithCaller] = useState(true)
   const [copied, setCopied] = useState(false)
@@ -200,7 +207,7 @@ function GooglePromptPreview({
             : 'system · 直通',
       tone: 'bg-caution-1 text-caution-5 border-caution-2/60 dark:bg-caution-1/75',
       text: effectiveContents
-        ? `<attached_system_prompt>\n${filteredCaller}\n</attached_system_prompt>`
+        ? `<${systemPromptTag}>\n${filteredCaller}\n</${systemPromptTag}>`
         : filteredCaller,
       highlighted: true,
     })
@@ -337,7 +344,7 @@ function GooglePromptPreview({
               严格纯净模式已开启：所有 CLI
               入站系统提示词将被直接移除，不会改写用户消息。
               {placement === 'contents'
-                ? '（已配置的 contents 落位通道当前被严格纯净模式覆盖，不会生成空的 <attached_system_prompt> 块。）'
+                ? `（已配置的 contents 落位通道当前被严格纯净模式覆盖，不会生成空的 <${systemPromptTag}> 块。）`
                 : ''}
             </span>
           </div>
@@ -356,7 +363,7 @@ function GooglePromptPreview({
               落位通道已设为 contents：全局系统提示词保留在{' '}
               <code>.systemPrompt.append</code>
               ；调用方 system 经策略与 WAF 净化后，若非空则包裹为{' '}
-              <code>&lt;attached_system_prompt&gt;</code>{' '}
+              <code>&lt;{systemPromptTag}&gt;</code>{' '}
               独立块放入首条用户消息前部，保持官方{' '}
               <code>systemInstruction</code> 纯净（首轮超 190 KB 或 compact
               请求自动回退 <code>.systemPrompt.append</code>）。
@@ -450,7 +457,8 @@ function GooglePromptPreview({
                 withCaller,
                 inboundMode,
                 rules,
-                placement
+                placement,
+                systemPromptTag
               )
             }
           />
@@ -488,6 +496,22 @@ export function CragGeminiPanel({
   const inboundMode = cragGeminiInboundModeFromCompat(compat)
   const placement = cragGeminiSystemPlacementFromCompat(compat)
   const placementOverridden = inboundMode === 'strict_pure'
+  const systemPromptTag = cragGeminiSystemPromptTagFromCompat(compat)
+  // Raw draft so the field can show an in-progress/invalid value with inline feedback instead of
+  // silently snapping back to the normalized tag on every keystroke.
+  const systemPromptTagDraft =
+    typeof compat?.craggemini_system_prompt_tag === 'string'
+      ? (compat.craggemini_system_prompt_tag as string)
+      : ''
+  const systemPromptTagCandidate =
+    canonicalizeCragGeminiSystemPromptTagInput(systemPromptTagDraft)
+  const systemPromptTagProblem = !systemPromptTagCandidate
+    ? null
+    : !CRAGGEMINI_SYSTEM_PROMPT_TAG_RE.test(systemPromptTagCandidate)
+      ? '标签需字母开头，仅含字母、数字、下划线或连字符，最长 64 字符'
+      : isReservedCragGeminiSystemPromptTag(systemPromptTagCandidate)
+        ? '该标签为宿主保留标签，请换一个名称'
+        : null
   const rules = cragGeminiSystemPromptRulesFromCompat(compat)
   const overLimit = globalPrompt.length > CRAGGEMINI_SYSTEM_PROMPT_MAX
 
@@ -1030,6 +1054,58 @@ export function CragGeminiPanel({
                     )
                   })}
                 </div>
+
+                <div className='space-y-2 border-t border-border/60 pt-3.5'>
+                  <Label
+                    htmlFor='google-system-prompt-tag'
+                    className='text-xs font-medium text-foreground'
+                  >
+                    系统提示词包装标签
+                  </Label>
+                  <Input
+                    id='google-system-prompt-tag'
+                    data-testid='google-system-prompt-tag-input'
+                    value={systemPromptTagDraft}
+                    placeholder={CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT}
+                    aria-invalid={systemPromptTagProblem ? true : undefined}
+                    aria-describedby='google-system-prompt-tag-hint'
+                    onChange={(e) =>
+                      onChange({
+                        ...compat,
+                        craggemini_system_prompt_tag: e.target.value,
+                      })
+                    }
+                    className={cn(
+                      'font-mono text-xs',
+                      systemPromptTagProblem && 'border-danger-3'
+                    )}
+                  />
+                  {systemPromptTagProblem ? (
+                    <p
+                      data-testid='google-system-prompt-tag-problem'
+                      className='text-danger-5 text-[11px] leading-4'
+                    >
+                      {systemPromptTagProblem}
+                    </p>
+                  ) : null}
+                  <p
+                    id='google-system-prompt-tag-hint'
+                    className='text-[11px] leading-4 text-muted-foreground'
+                  >
+                    contents 落位时包裹调用方 system 的 XML 标签，当前生效：
+                    <code
+                      className='font-mono'
+                      data-testid='google-system-prompt-tag-effective'
+                    >
+                      &lt;{systemPromptTag}&gt;
+                    </code>
+                    。可填 <code className='font-mono'>system_prompt</code> 或{' '}
+                    <code className='font-mono'>&lt;system_prompt&gt;</code>
+                    ；需字母开头，仅含字母、数字、下划线或连字符，最长 64
+                    字符，且不能与平台内部保留的结构化标签重名（重名会被拒绝保存）。留空按默认{' '}
+                    <code className='font-mono'>system_prompt</code> 处理。
+                  </p>
+                </div>
               </div>
 
               <div className='space-y-2 border-t border-border/60 pt-4 text-xs leading-5 text-muted-foreground'>
@@ -1038,8 +1114,8 @@ export function CragGeminiPanel({
                     ? '当前启用严格纯净模式：所有调用方传入的 system / systemInstruction / developer 消息均被剥离，仅保留官方基础策略或全局系统提示词。'
                     : placement === 'contents'
                       ? active === 'official_full'
-                        ? '保留 Google 官方系统提示词（systemInstruction）纯净；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。'
-                        : '不注入 Google 官方系统提示词；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。'
+                        ? `保留 Google 官方系统提示词（systemInstruction）纯净；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <${systemPromptTag}> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。`
+                        : `不注入 Google 官方系统提示词；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <${systemPromptTag}> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。`
                       : active === 'official_full'
                         ? '保留 Google 官方系统提示词不作改动；调用方传入的 system / systemInstruction 经安全清洗后追加到末尾。'
                         : '不注入 Google 官方系统提示词；调用方传入的 system / systemInstruction 直接作为系统提示词出站，均为空时发送空串。'}
@@ -1063,6 +1139,7 @@ export function CragGeminiPanel({
             inboundMode={inboundMode}
             placement={placement}
             rules={rules}
+            systemPromptTag={systemPromptTag}
           />
         </section>
       </div>

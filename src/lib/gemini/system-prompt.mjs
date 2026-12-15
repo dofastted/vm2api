@@ -18,15 +18,21 @@
 
 import {
   applyCragGeminiInboundSystemPolicy,
+  canonicalizeCragGeminiSystemPromptTagInput,
   CRAGGEMINI_INBOUND_SYSTEM_MODES,
   CRAGGEMINI_SYSTEM_PLACEMENTS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_ACTIONS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_LIMITS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_MATCH_TYPES,
+  CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT,
+  CRAGGEMINI_SYSTEM_PROMPT_TAG_RE,
+  CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED,
   isAgyCliRequest,
+  isReservedCragGeminiSystemPromptTag,
   normalizeCragGeminiInboundSystemMode,
   normalizeCragGeminiSystemPlacement,
   normalizeCragGeminiSystemPromptRules,
+  normalizeCragGeminiSystemPromptTag,
   validateCragGeminiInboundSystemConfig,
 } from './inbound-system-policy.mjs'
 import {
@@ -42,17 +48,23 @@ export const CRAGGEMINI_PERSONA_PRESETS = ['official_full', 'zero']
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
 export {
   applyCragGeminiInboundSystemPolicy,
+  canonicalizeCragGeminiSystemPromptTagInput,
   CRAGGEMINI_INBOUND_SYSTEM_MODES,
   CRAGGEMINI_PROMPT_NORMALIZATION_MODES,
   CRAGGEMINI_SYSTEM_PLACEMENTS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_ACTIONS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_LIMITS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_MATCH_TYPES,
+  CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT,
+  CRAGGEMINI_SYSTEM_PROMPT_TAG_RE,
+  CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED,
   isAgyCliRequest,
+  isReservedCragGeminiSystemPromptTag,
   normalizeCragGeminiInboundSystemMode,
   normalizeCragGeminiPersonaPreset,
   normalizeCragGeminiSystemPlacement,
   normalizeCragGeminiSystemPromptRules,
+  normalizeCragGeminiSystemPromptTag,
   normalizePromptNormalizationMode,
   validateCragGeminiInboundSystemConfig,
 }
@@ -65,6 +77,7 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
   const inboundSystemMode = normalizeCragGeminiInboundSystemMode(compat.craggemini_inbound_system_mode)
   const systemPlacement = normalizeCragGeminiSystemPlacement(compat.craggemini_system_placement)
   const systemPromptRules = normalizeCragGeminiSystemPromptRules(compat.craggemini_system_prompt_rules)
+  const systemPromptTag = normalizeCragGeminiSystemPromptTag(compat.craggemini_system_prompt_tag)
   const wafSanitizer = normalizeGeminiWafSanitizerConfig(routing?.gemini?.waf_sanitizer)
   return {
     preset,
@@ -73,6 +86,7 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
     inboundSystemMode,
     systemPlacement,
     systemPromptRules,
+    systemPromptTag,
     wafSanitizer,
   }
 }

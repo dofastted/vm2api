@@ -208,6 +208,7 @@
     "craggemini_inbound_system_mode": "default",
     "craggemini_preserve_thought_signatures": false,
     "craggemini_system_placement": "contents",
+    "craggemini_system_prompt_tag": "system_prompt",
     "craggemini_system_prompt_rules": [],
     "overlay_preset": "off",
     "persona_park": false,

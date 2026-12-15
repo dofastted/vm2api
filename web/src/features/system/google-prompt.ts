@@ -28,6 +28,39 @@ export const CRAGGEMINI_SYSTEM_PLACEMENTS = [
   'contents',
   'system_prompt_append',
 ] as const
+/**
+ * SSOT mirror of `routing.compatibility.craggemini_system_prompt_tag`
+ * (`src/lib/gemini/inbound-system-policy.mjs`, Rust `gateway-sanitize::gemini_waf`): the XML tag
+ * wrapping caller system directives relocated into `contents[]`.
+ */
+export const CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT = 'system_prompt'
+/** Safe XML identifier: ASCII letter first, then letters/digits/underscore/hyphen, <= 64 chars. */
+export const CRAGGEMINI_SYSTEM_PROMPT_TAG_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/
+/** Host-reserved tags that may NOT be reused as the wrapper tag (case-insensitive). */
+export const CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED = [
+  'identity',
+  'USER_REQUEST',
+  'user_rules',
+  'user_information',
+  'ADDITIONAL_METADATA',
+  'antigravity',
+  'agy_internal',
+  'system_prompt_boundary',
+  'skills',
+  'artifacts',
+  'guidelines',
+  'work_efficiently',
+  'communication_style',
+  'slash_commands',
+  'messaging',
+  'subagents',
+  'terminal_sandbox',
+  'conversation_transcript',
+  'mcp_servers',
+  'workflows',
+  'cli_overrides',
+] as const
+
 export const CRAGGEMINI_RULE_MAX_COUNT = 64
 export const CRAGGEMINI_RULE_ID_MAX = 64
 export const CRAGGEMINI_RULE_PATTERN_MAX = 512
@@ -88,6 +121,48 @@ export function cragGeminiSystemPlacementFromCompat(
     return 'system_prompt_append'
   }
   return 'contents'
+}
+
+/**
+ * Strips whitespace plus one matched `<`/`>` pair so the panel accepts either `system_prompt` or
+ * `<system_prompt>`. Returns the bare candidate (not validated).
+ */
+export function canonicalizeCragGeminiSystemPromptTagInput(
+  value: unknown
+): string {
+  let raw = typeof value === 'string' ? value.trim() : ''
+  if (raw.length >= 3 && raw.startsWith('<') && raw.endsWith('>')) {
+    raw = raw.slice(1, -1).trim()
+  }
+  return raw
+}
+
+/** True when `tag` collides with a host-reserved envelope name (case-insensitive). */
+export function isReservedCragGeminiSystemPromptTag(tag: string): boolean {
+  const lower = tag.toLowerCase()
+  return CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED.some(
+    (reserved) => reserved.toLowerCase() === lower
+  )
+}
+
+/**
+ * Read-path normalizer: fails SAFE back to `system_prompt` for missing/invalid/reserved values, so
+ * a bad stored config can never drop the wrapper or emit a host-reserved envelope.
+ */
+export function cragGeminiSystemPromptTagFromCompat(
+  compat: Compat | undefined
+): string {
+  const candidate = canonicalizeCragGeminiSystemPromptTagInput(
+    compat?.craggemini_system_prompt_tag
+  )
+  if (!candidate) return CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
+  if (!CRAGGEMINI_SYSTEM_PROMPT_TAG_RE.test(candidate)) {
+    return CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
+  }
+  if (isReservedCragGeminiSystemPromptTag(candidate)) {
+    return CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
+  }
+  return candidate
 }
 
 export function normalizeCragGeminiRule(
@@ -228,6 +303,19 @@ export function cragGeminiPromptProblem(
       return `Google 系统提示词落位通道无效：${rawPlacement}`
     }
   }
+  const rawTag = compat?.craggemini_system_prompt_tag
+  if (rawTag != null && String(rawTag).trim() !== '') {
+    if (typeof rawTag !== 'string') {
+      return `Google 系统提示词包装标签必须是字符串：${String(rawTag)}`
+    }
+    const tag = canonicalizeCragGeminiSystemPromptTagInput(rawTag)
+    if (!CRAGGEMINI_SYSTEM_PROMPT_TAG_RE.test(tag)) {
+      return `Google 系统提示词包装标签无效：${rawTag}（需字母开头，仅含字母、数字、下划线或连字符，最长 64 字符）`
+    }
+    if (isReservedCragGeminiSystemPromptTag(tag)) {
+      return `Google 系统提示词包装标签不能使用宿主保留标签：${tag}`
+    }
+  }
   const rawRules = compat?.craggemini_system_prompt_rules
   if (rawRules != null) {
     if (!Array.isArray(rawRules)) {
@@ -287,7 +375,8 @@ export function buildGoogleRawJsonPayload(
   withCaller: boolean,
   inboundMode: CragGeminiInboundSystemMode = 'default',
   rules: readonly CragGeminiSystemPromptRule[] = [],
-  placement: CragGeminiSystemPlacement = 'contents'
+  placement: CragGeminiSystemPlacement = 'contents',
+  systemPromptTag: string = CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
 ) {
   const trimmedGlobal = globalPrompt.trim()
   let callerSystem: string | undefined
@@ -336,8 +425,8 @@ export function buildGoogleRawJsonPayload(
       ? {
           contents_attachment: {
             placement: 'first_user_message',
-            wrapper: '<attached_system_prompt>',
-            text: `<attached_system_prompt>\n${callerSystem}\n</attached_system_prompt>`,
+            wrapper: `<${systemPromptTag}>`,
+            text: `<${systemPromptTag}>\n${callerSystem}\n</${systemPromptTag}>`,
           },
         }
       : {}),
@@ -807,6 +896,7 @@ export function sanitizeGoogleUiText(text: string): string {
     .replace(/\bcraggemini_inbound_system_mode\b/gi, '入站系统提示词模式')
     .replace(/\bcraggemini_system_prompt_rules\b/gi, '入站关键字规则')
     .replace(/\bcraggemini_system_placement\b/gi, '系统提示词落位通道')
+    .replace(/\bcraggemini_system_prompt_tag\b/gi, '系统提示词包装标签')
     .replace(/antigravity[\s-]*官方/gi, 'Google 官方')
     .replace(/零[\s]*antigravity[\s]*身份/gi, '零官方身份')
     .replace(/antigravity/gi, 'Google 官方')
