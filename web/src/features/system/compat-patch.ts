@@ -12,6 +12,7 @@ import {
   cragGeminiPersonaFromCompat,
   cragGeminiSystemPlacementFromCompat,
   cragGeminiSystemPromptRulesFromCompat,
+  cragGeminiSystemPromptTagFromCompat,
   geminiWafConfigFromRouting,
   normalizeGeminiWafConfig,
   type GeminiWafSanitizerConfig,
@@ -80,6 +81,14 @@ export function compatibilityPatch(
   ) {
     full.craggemini_system_placement =
       cragGeminiSystemPlacementFromCompat(draft)
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(draft, 'craggemini_system_prompt_tag')
+  ) {
+    // Send the normalized bare tag (angle brackets stripped). Invalid/reserved drafts are blocked
+    // earlier by `cragGeminiPromptProblem`, and the server re-validates fail-closed.
+    full.craggemini_system_prompt_tag =
+      cragGeminiSystemPromptTagFromCompat(draft)
   }
   if (
     Object.prototype.hasOwnProperty.call(

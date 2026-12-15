@@ -18,6 +18,7 @@ import {
   cragGeminiPersonaFromCompat,
   cragGeminiPromptProblem,
   cragGeminiSystemPlacementFromCompat,
+  cragGeminiSystemPromptTagFromCompat,
   geminiWafCatalogFromRouting,
   geminiWafConfigFromRouting,
   geminiWafConfigProblem,
@@ -147,8 +148,8 @@ describe('Google system prompt panel', () => {
       },
       contents_attachment: {
         placement: 'first_user_message',
-        wrapper: '<attached_system_prompt>',
-        text: '<attached_system_prompt>\n‹调用方 system›\n</attached_system_prompt>',
+        wrapper: '<system_prompt>',
+        text: '<system_prompt>\n‹调用方 system›\n</system_prompt>',
       },
     })
     expect(JSON.stringify(payload)).not.toMatch(/crag|antigravity|\bagy\b/i)
@@ -480,7 +481,7 @@ describe('Google system prompt panel', () => {
       craggemini_system_placement: 'system_prompt_append',
     })
 
-    // Contents preview keeps globalPrompt in .systemPrompt.append and wraps caller in <attached_system_prompt>
+    // Contents preview keeps globalPrompt in .systemPrompt.append and wraps caller in <system_prompt>
     const contentsHtml = renderToStaticMarkup(
       <CragGeminiPanel
         compat={{
@@ -501,10 +502,159 @@ describe('Google system prompt panel', () => {
     expect(contentsHtml).toContain('systemInstruction · 锁定原样')
     expect(contentsHtml).toContain('.systemPrompt.append · 全局保留')
     expect(contentsHtml).toContain('contents[0] · 首条用户消息前部（WAF 后）')
-    expect(contentsHtml).toContain('&lt;attached_system_prompt&gt;')
+    expect(contentsHtml).toContain('&lt;system_prompt&gt;')
     expect(contentsHtml).not.toMatch(
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )
+  })
+
+  it('exposes a configurable system prompt wrapper tag that drives preview + raw JSON and fails safe on invalid or reserved values', () => {
+    // 1. Read path: accepted shapes (bare / angle-bracketed / padded) and safe fallback.
+    expect(cragGeminiSystemPromptTagFromCompat(undefined)).toBe('system_prompt')
+    expect(cragGeminiSystemPromptTagFromCompat({})).toBe('system_prompt')
+    expect(
+      cragGeminiSystemPromptTagFromCompat({
+        craggemini_system_prompt_tag: 'custom_instructions',
+      })
+    ).toBe('custom_instructions')
+    expect(
+      cragGeminiSystemPromptTagFromCompat({
+        craggemini_system_prompt_tag: '  <custom_instructions>  ',
+      })
+    ).toBe('custom_instructions')
+    for (const bad of [
+      '',
+      '   ',
+      'bad tag',
+      'bad!',
+      '1leading',
+      '_x',
+      'a'.repeat(65),
+      42,
+      null,
+    ]) {
+      expect(
+        cragGeminiSystemPromptTagFromCompat({
+          craggemini_system_prompt_tag: bad,
+        })
+      ).toBe('system_prompt')
+    }
+    // Host-reserved tags fail safe case-insensitively.
+    for (const reserved of ['identity', 'IDENTITY', 'USER_REQUEST', 'skills']) {
+      expect(
+        cragGeminiSystemPromptTagFromCompat({
+          craggemini_system_prompt_tag: reserved,
+        })
+      ).toBe('system_prompt')
+    }
+
+    // 2. Write path is FAIL-CLOSED: the panel blocks saving invalid / reserved tags.
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_system_prompt_tag: 'custom_instructions',
+      })
+    ).toBeNull()
+    expect(
+      cragGeminiPromptProblem({ craggemini_system_prompt_tag: '' })
+    ).toBeNull()
+    expect(
+      cragGeminiPromptProblem({ craggemini_system_prompt_tag: 'bad tag' })
+    ).toMatch(/包装标签无效/)
+    expect(
+      cragGeminiPromptProblem({ craggemini_system_prompt_tag: 'a'.repeat(65) })
+    ).toMatch(/包装标签无效/)
+    expect(
+      cragGeminiPromptProblem({ craggemini_system_prompt_tag: 'identity' })
+    ).toMatch(/保留标签/)
+    expect(
+      cragGeminiPromptProblem({ craggemini_system_prompt_tag: 'USER_REQUEST' })
+    ).toMatch(/保留标签/)
+
+    // 3. Raw JSON preview reflects the configured tag (and never the retired one).
+    const customJson = buildGoogleRawJsonPayload(
+      'official_full',
+      '',
+      true,
+      'default',
+      [],
+      'contents',
+      'custom_instructions'
+    )
+    expect(customJson.contents_attachment).toEqual({
+      placement: 'first_user_message',
+      wrapper: '<custom_instructions>',
+      text: '<custom_instructions>\n‹调用方 system›\n</custom_instructions>',
+    })
+    expect(JSON.stringify(customJson)).not.toContain('attached_system_prompt')
+
+    // 4. Rendered preview + the input control reflect the configured tag.
+    const customHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{
+          craggemini_persona_preset: 'official_full',
+          craggemini_inbound_system_mode: 'default',
+          craggemini_system_placement: 'contents',
+          craggemini_system_prompt_tag: 'custom_instructions',
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(customHtml).toContain('data-testid="google-system-prompt-tag-input"')
+    expect(customHtml).toContain('&lt;custom_instructions&gt;')
+    // The caller-system preview layer must carry the configured tag, not the default one. (The
+    // field's own help text legitimately mentions `system_prompt` as the default placeholder.)
+    expect(customHtml).toContain(
+      '&lt;custom_instructions&gt;\n‹调用方 system›\n&lt;/custom_instructions&gt;'
+    )
+    expect(customHtml).not.toContain('&lt;system_prompt&gt;\n‹调用方 system›')
+    expect(customHtml).not.toContain('attached_system_prompt')
+    expect(customHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    // 5. A reserved tag renders inline feedback AND still previews the safe default wrapper.
+    const reservedHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{
+          craggemini_persona_preset: 'official_full',
+          craggemini_inbound_system_mode: 'default',
+          craggemini_system_placement: 'contents',
+          craggemini_system_prompt_tag: 'identity',
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(reservedHtml).toContain(
+      'data-testid="google-system-prompt-tag-problem"'
+    )
+    expect(reservedHtml).toContain(
+      '&lt;system_prompt&gt;\n‹调用方 system›\n&lt;/system_prompt&gt;'
+    )
+    expect(reservedHtml).not.toContain('&lt;identity&gt;')
+
+    // 6. Typing into the field writes the raw draft back through onChange.
+    const onChange = vi.fn()
+    const tree = CragGeminiPanel({
+      compat: {
+        craggemini_persona_preset: 'official_full',
+        craggemini_inbound_system_mode: 'default',
+        craggemini_system_placement: 'contents',
+      },
+      onChange,
+    })
+    const input = elements(tree).find(
+      (el) => el.props['data-testid'] === 'google-system-prompt-tag-input'
+    )
+    expect(input).toBeDefined()
+    ;(input!.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: '<custom_instructions>' },
+    })
+    expect(onChange).toHaveBeenLastCalledWith({
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'contents',
+      craggemini_system_prompt_tag: '<custom_instructions>',
+    })
   })
 
   it('disables and annotates placement selector when strict_pure is active while preserving stored placement config', () => {
@@ -530,7 +680,7 @@ describe('Google system prompt panel', () => {
     expect(strictHtml).not.toContain(
       'data-testid="google-contents-placement-callout"'
     )
-    expect(strictHtml).not.toContain('&lt;attached_system_prompt&gt;\n‹调用方')
+    expect(strictHtml).not.toContain('&lt;system_prompt&gt;\n‹调用方')
     expect(strictHtml).not.toMatch(
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )
@@ -561,7 +711,7 @@ describe('Google system prompt panel', () => {
       craggemini_system_placement: 'contents',
     })
 
-    // Raw JSON reflects contents placement and omits empty <attached_system_prompt> shell under strict_pure
+    // Raw JSON reflects contents placement and omits empty <system_prompt> shell under strict_pure
     const contentsJson = buildGoogleRawJsonPayload(
       'official_full',
       'Global note.',
@@ -580,8 +730,8 @@ describe('Google system prompt panel', () => {
       },
       contents_attachment: {
         placement: 'first_user_message',
-        wrapper: '<attached_system_prompt>',
-        text: '<attached_system_prompt>\n‹调用方 system›\n</attached_system_prompt>',
+        wrapper: '<system_prompt>',
+        text: '<system_prompt>\n‹调用方 system›\n</system_prompt>',
       },
     })
 

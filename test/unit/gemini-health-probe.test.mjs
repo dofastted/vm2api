@@ -706,10 +706,10 @@ test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE e
   assert.equal(streamCalls[0].sessionEphemeral, true)
   assert.ok(streamCalls[0].outboundBody, 'buildTargetBody must run via full public handler')
   // Default craggemini_system_placement is `contents` (#3523): the system prompt rides in the first
-  // user turn inside <attached_system_prompt>, not in systemInstruction.
+  // user turn inside <system_prompt>, not in systemInstruction.
   assert.match(
     String(streamCalls[0].outboundBody.contents?.[0]?.parts?.[0]?.text ?? ''),
-    /^<attached_system_prompt>\n[\s\S]+\n<\/attached_system_prompt>$/,
+    /^<system_prompt>\n[\s\S]+\n<\/system_prompt>$/,
     'Google health probe must carry its system prompt in the first contents turn',
   )
   assert.equal(streamCalls[0].outboundBody.systemInstruction, undefined)

@@ -57,7 +57,11 @@ import {
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
-import { normalizeCragGeminiSystemPlacement, validateCragGeminiInboundSystemConfig } from '../gemini/system-prompt.mjs'
+import {
+  normalizeCragGeminiSystemPlacement,
+  normalizeCragGeminiSystemPromptTag,
+  validateCragGeminiInboundSystemConfig,
+} from '../gemini/system-prompt.mjs'
 import {
   mergeAnthropicRouting,
   normalizeAnthropicRouting,
@@ -876,6 +880,15 @@ export function createRoutingRuntime(ctx) {
           draft.compatibility.craggemini_system_placement,
         )
       }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_system_prompt_tag') ||
+        draft.compatibility.craggemini_system_prompt_tag == null ||
+        String(draft.compatibility.craggemini_system_prompt_tag).trim() === ''
+      ) {
+        draft.compatibility.craggemini_system_prompt_tag = normalizeCragGeminiSystemPromptTag(
+          draft.compatibility.craggemini_system_prompt_tag,
+        )
+      }
     }
     if (body.websocket) {
       draft.websocket = normalizeInferenceWebsocket({
@@ -1151,13 +1164,25 @@ export function createRoutingRuntime(ctx) {
         doc.compatibility &&
         typeof doc.compatibility === 'object' &&
         !Array.isArray(doc.compatibility) &&
-        Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement')
+        (Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement') ||
+          Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_prompt_tag'))
       ) {
         doc.compatibility = {
           ...doc.compatibility,
-          craggemini_system_placement: normalizeCragGeminiSystemPlacement(
-            doc.compatibility.craggemini_system_placement,
-          ),
+          ...(Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement')
+            ? {
+                craggemini_system_placement: normalizeCragGeminiSystemPlacement(
+                  doc.compatibility.craggemini_system_placement,
+                ),
+              }
+            : {}),
+          ...(Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_prompt_tag')
+            ? {
+                craggemini_system_prompt_tag: normalizeCragGeminiSystemPromptTag(
+                  doc.compatibility.craggemini_system_prompt_tag,
+                ),
+              }
+            : {}),
         }
       }
       return doc

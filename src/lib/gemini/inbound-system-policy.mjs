@@ -22,6 +22,77 @@ export const CRAGGEMINI_SYSTEM_PLACEMENTS = Object.freeze(['contents', 'system_p
 export const CRAGGEMINI_SYSTEM_PROMPT_RULE_MATCH_TYPES = Object.freeze(['literal', 'regex'])
 export const CRAGGEMINI_SYSTEM_PROMPT_RULE_ACTIONS = Object.freeze(['remove', 'replace'])
 
+/**
+ * SSOT for `routing.compatibility.craggemini_system_prompt_tag`: the XML tag name used to wrap
+ * caller system directives relocated into `contents[]` (`<system_prompt>...</system_prompt>`).
+ *
+ * Mirrored 1:1 by Rust `gateway-sanitize::gemini_waf` (`GeminiWafConfig::system_prompt_tag`) and
+ * by the panel (`web/src/features/system/google-prompt.ts`).
+ */
+export const CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT = 'system_prompt'
+/** Safe XML identifier: ASCII letter first, then letters/digits/underscore/hyphen, <= 64 chars. */
+export const CRAGGEMINI_SYSTEM_PROMPT_TAG_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/
+/**
+ * Host-reserved tags that MUST NOT be reusable as the wrapper tag (case-insensitive): reusing one
+ * would let caller text masquerade as a host-owned envelope after relocation.
+ */
+export const CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED = Object.freeze([
+  'identity',
+  'USER_REQUEST',
+  'user_rules',
+  'user_information',
+  'ADDITIONAL_METADATA',
+  'antigravity',
+  'agy_internal',
+  'system_prompt_boundary',
+  'skills',
+  'artifacts',
+  'guidelines',
+  'work_efficiently',
+  'communication_style',
+  'slash_commands',
+  'messaging',
+  'subagents',
+  'terminal_sandbox',
+  'conversation_transcript',
+  'mcp_servers',
+  'workflows',
+  'cli_overrides',
+])
+
+const CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED_LOWER = new Set(
+  CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED.map((t) => t.toLowerCase()),
+)
+
+/**
+ * Strip surrounding whitespace and one matched pair of angle brackets so panel users may type
+ * either `system_prompt` or `<system_prompt>`. Returns the bare tag candidate (not validated).
+ */
+export function canonicalizeCragGeminiSystemPromptTagInput(value) {
+  let raw = typeof value === 'string' ? value.trim() : ''
+  if (raw.startsWith('<') && raw.endsWith('>') && raw.length >= 3) {
+    raw = raw.slice(1, -1).trim()
+  }
+  return raw
+}
+
+/** True when `tag` is a host-reserved envelope name (case-insensitive). */
+export function isReservedCragGeminiSystemPromptTag(tag) {
+  return CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED_LOWER.has(String(tag ?? '').toLowerCase())
+}
+
+/**
+ * Read-path normalizer: fail-safe fallback to `system_prompt` for missing/invalid/reserved values
+ * so a bad stored config can never strip the wrapper or emit a host-reserved envelope.
+ */
+export function normalizeCragGeminiSystemPromptTag(value) {
+  const candidate = canonicalizeCragGeminiSystemPromptTagInput(value)
+  if (!candidate) return CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
+  if (!CRAGGEMINI_SYSTEM_PROMPT_TAG_RE.test(candidate)) return CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
+  if (isReservedCragGeminiSystemPromptTag(candidate)) return CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
+  return candidate
+}
+
 export const TOP_LEVEL_SYSTEM_KEYS = Object.freeze([
   'system',
   'systemInstruction',
@@ -197,6 +268,20 @@ export function validateCragGeminiInboundSystemConfig(compat = {}) {
         problems.push(
           `craggemini_system_placement 必须是 ${CRAGGEMINI_SYSTEM_PLACEMENTS.join(' / ')}，收到 ${rawPlacement}`,
         )
+      }
+    }
+  }
+  if (compat.craggemini_system_prompt_tag != null) {
+    if (typeof compat.craggemini_system_prompt_tag !== 'string') {
+      problems.push(`craggemini_system_prompt_tag 必须是字符串，收到 ${String(compat.craggemini_system_prompt_tag)}`)
+    } else if (compat.craggemini_system_prompt_tag.trim() !== '') {
+      const rawTag = canonicalizeCragGeminiSystemPromptTagInput(compat.craggemini_system_prompt_tag)
+      if (!CRAGGEMINI_SYSTEM_PROMPT_TAG_RE.test(rawTag)) {
+        problems.push(
+          `craggemini_system_prompt_tag 必须匹配 ${CRAGGEMINI_SYSTEM_PROMPT_TAG_RE.source}（字母开头，仅含字母/数字/下划线/连字符，最长 64 字符），收到 ${compat.craggemini_system_prompt_tag}`,
+        )
+      } else if (isReservedCragGeminiSystemPromptTag(rawTag)) {
+        problems.push(`craggemini_system_prompt_tag 不能使用宿主保留标签，收到 ${rawTag}`)
       }
     }
   }
