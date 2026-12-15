@@ -1,6 +1,6 @@
 import http from 'node:http'
 import path from 'node:path'
-import { stripForeignTopLevelSystemKeys } from './inbound-system-policy.mjs'
+import { cragGeminiCustomAgentProfileProblem, stripForeignTopLevelSystemKeys } from './inbound-system-policy.mjs'
 import { GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 
 const TOKEN_RE = /^[!-~]{24,4096}$/
@@ -8,43 +8,8 @@ const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/
 const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const VALID_WIRE_PROTOCOLS = new Set(['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'])
-const CUSTOM_AGENT_PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
-const CUSTOM_AGENT_RESERVED_NAMES = new Set(['all', 'default', 'coordinator'])
-const CUSTOM_AGENT_FORBIDDEN_TOKENS = [
-  'crag',
-  'claude',
-  'anthropic',
-  'codex',
-  'openai',
-  'chatgpt',
-  'gpt-',
-  'gpt4',
-  'gpt5',
-  'cursor',
-  'cline',
-  'windsurf',
-  'copilot',
-  'aider',
-  'deepseek',
-  'kimi',
-  'qwen',
-  'minimax',
-  'grok',
-  'mistral',
-  'llama',
-  'workbuddy',
-  'opencode',
-  'openclaw',
-  'roocode',
-  'kilocode',
-]
-
 export function isValidCustomAgentProfile(value) {
-  if (typeof value !== 'string') return false
-  const slug = value.trim()
-  if (!CUSTOM_AGENT_PROFILE_RE.test(slug)) return false
-  if (CUSTOM_AGENT_RESERVED_NAMES.has(slug) || slug.startsWith('coordinator-')) return false
-  return !CUSTOM_AGENT_FORBIDDEN_TOKENS.some((tok) => slug.includes(tok))
+  return cragGeminiCustomAgentProfileProblem(value) === null
 }
 const PASSTHROUGH_CODEX_HEADERS = Object.freeze([
   'x-codex-turn-metadata',

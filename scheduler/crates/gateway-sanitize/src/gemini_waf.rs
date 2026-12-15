@@ -54,7 +54,19 @@ pub const GEMINI_ANTIGRAVITY_HARNESS_IDENTITY: &str = "You are a coding assistan
 /// (`system_prompt_mode=zero`). Regular slug without `crag` or third-party vendor/CLI names.
 pub const CUSTOM_AGENT_DEFAULT: &str = "coding-agent";
 
-const CUSTOM_AGENT_RESERVED_NAMES: &[&str] = &["all", "default", "coordinator"];
+/// `agy` reserved names plus legacy profile aliases that always mean "the default agent".
+/// Shared vectors: `test/fixtures/gemini-custom-agent-profile-golden.json`.
+const CUSTOM_AGENT_RESERVED_NAMES: &[&str] = &[
+    "all",
+    "default",
+    "coordinator",
+    "zero",
+    "general",
+    "software",
+    "terminal",
+    "shell",
+    "coding",
+];
 const CUSTOM_AGENT_FORBIDDEN_TOKENS: &[&str] = &[
     "crag",
     "claude",
@@ -84,34 +96,66 @@ const CUSTOM_AGENT_FORBIDDEN_TOKENS: &[&str] = &[
     "kilocode",
 ];
 
-/// Validate a custom agent profile slug: regular `[a-z0-9][a-z0-9_-]{0,63}`, not reserved,
-/// and free of `crag` or third-party brand tokens.
-pub fn is_valid_custom_agent_profile(raw: &str) -> bool {
+/// Why a custom agent profile slug is unusable: `"format"` (not `[a-z0-9][a-z0-9_-]{0,63}`),
+/// `"reserved"` (reserved name / legacy alias / `coordinator-*`) or `"brand"` (`crag` or a
+/// third-party brand token). `None` means usable. Mirrors Node `cragGeminiCustomAgentProfileProblem`.
+pub fn custom_agent_profile_problem(raw: &str) -> Option<&'static str> {
     let slug = raw.trim();
     if slug.is_empty() || slug.len() > 64 {
-        return false;
+        return Some("format");
     }
     let bytes = slug.as_bytes();
     if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
-        return false;
+        return Some("format");
     }
     if !bytes[1..]
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
     {
-        return false;
+        return Some("format");
     }
     if CUSTOM_AGENT_RESERVED_NAMES.contains(&slug) || slug.starts_with("coordinator-") {
-        return false;
+        return Some("reserved");
     }
-    !CUSTOM_AGENT_FORBIDDEN_TOKENS
+    if CUSTOM_AGENT_FORBIDDEN_TOKENS
         .iter()
         .any(|tok| slug.contains(tok))
+    {
+        return Some("brand");
+    }
+    None
 }
 
-/// Resolve the unified regular custom agent profile for `acp_custom_agent_v1` (`coding-agent`).
-pub fn classify_custom_agent_profile(_draft: &AttemptDraft) -> &'static str {
-    CUSTOM_AGENT_DEFAULT
+/// Validate a custom agent profile slug: regular `[a-z0-9][a-z0-9_-]{0,63}`, not reserved,
+/// and free of `crag` or third-party brand tokens.
+pub fn is_valid_custom_agent_profile(raw: &str) -> bool {
+    custom_agent_profile_problem(raw).is_none()
+}
+
+/// Read-path normalizer for `routing.compatibility.craggemini_custom_agent_profile`: empty,
+/// invalid, reserved or brand-tainted values fail safe back to [`CUSTOM_AGENT_DEFAULT`].
+///
+/// Shares the exact contract with Node `normalizeCragGeminiCustomAgentProfile`.
+pub fn normalize_custom_agent_profile(raw: &str) -> String {
+    if is_valid_custom_agent_profile(raw) {
+        raw.trim().to_owned()
+    } else {
+        CUSTOM_AGENT_DEFAULT.to_owned()
+    }
+}
+
+fn default_custom_agent_profile() -> String {
+    CUSTOM_AGENT_DEFAULT.to_owned()
+}
+
+fn de_custom_agent_profile<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.map_or_else(default_custom_agent_profile, |s| {
+        normalize_custom_agent_profile(&s)
+    }))
 }
 
 /// Per-track character scan window for Pi agent `codemode -> codem0de` neutralization.
@@ -434,6 +478,14 @@ pub struct GeminiWafConfig {
         deserialize_with = "de_system_prompt_tag"
     )]
     pub system_prompt_tag: String,
+    /// Zero-inject custom agent (`agy acp --agent <name>`) from
+    /// `routing.compatibility.craggemini_custom_agent_profile`; always normalized via
+    /// [`normalize_custom_agent_profile`] (default `coding-agent`).
+    #[serde(
+        default = "default_custom_agent_profile",
+        deserialize_with = "de_custom_agent_profile"
+    )]
+    pub custom_agent_profile: String,
 }
 
 /// Default wrapper tag for caller system directives relocated into `contents[]`.
@@ -541,6 +593,7 @@ impl Default for GeminiWafConfig {
             acp_custom_agent_v1: false,
             min_data_url_bytes: DEFAULT_TEXT_DATA_URL_MIN_BYTES,
             system_prompt_tag: default_system_prompt_tag(),
+            custom_agent_profile: default_custom_agent_profile(),
         }
     }
 }
@@ -773,6 +826,13 @@ impl GeminiWafConfig {
             self.system_prompt_tag = tag_val
                 .as_str()
                 .map_or_else(default_system_prompt_tag, normalize_system_prompt_tag);
+        }
+
+        if let Some(agent_val) = compat.get("craggemini_custom_agent_profile") {
+            // `Null` / invalid / reserved / brand-tainted values fail safe back to `coding-agent`.
+            self.custom_agent_profile = agent_val
+                .as_str()
+                .map_or_else(default_custom_agent_profile, normalize_custom_agent_profile);
         }
     }
 
@@ -2022,11 +2082,11 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
             let supports_acp_custom_agent =
                 cfg.acp_custom_agent_v1 || draft_supports_acp_custom_agent_v1(draft);
             if supports_acp_custom_agent {
-                let profile = classify_custom_agent_profile(draft);
-                draft.passthrough_mut().extra_fields.insert(
-                    "custom_agent_profile".to_owned(),
-                    Value::String(profile.to_owned()),
-                );
+                let profile = normalize_custom_agent_profile(&cfg.custom_agent_profile);
+                draft
+                    .passthrough_mut()
+                    .extra_fields
+                    .insert("custom_agent_profile".to_owned(), Value::String(profile));
             }
         }
         if is_google_ai_plan {
@@ -11969,6 +12029,102 @@ mod tests {
         assert!(
             !gem_sys.to_ascii_lowercase().contains("cursor"),
             "WAF must scrub Cursor brand identity in custom_agent zero mode: {gem_sys:?}"
+        );
+    }
+
+    #[test]
+    fn custom_agent_profile_shared_golden_vectors_and_zero_mode_emits_configured_name() {
+        // Shared SSOT vectors (Node / web / Python / Rust): one counterexample per rule.
+        let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../test/fixtures/gemini-custom-agent-profile-golden.json");
+        let raw = std::fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", fixture_path.display()));
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["default"], json!(CUSTOM_AGENT_DEFAULT));
+        let vectors = doc["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 15, "expected 15 golden vectors");
+        for v in vectors {
+            let id = v["id"].as_str().unwrap();
+            let input = v["input"].as_str().unwrap();
+            assert_eq!(
+                normalize_custom_agent_profile(input),
+                v["normalized"].as_str().unwrap(),
+                "normalize vector {id}"
+            );
+            assert_eq!(
+                custom_agent_profile_problem(input),
+                v["problem"].as_str(),
+                "problem vector {id}"
+            );
+            let cfg = GeminiWafConfig::from_routing_json(&json!({
+                "compatibility": { "craggemini_custom_agent_profile": input }
+            }));
+            assert_eq!(
+                cfg.custom_agent_profile,
+                v["normalized"].as_str().unwrap(),
+                "routing vector {id}"
+            );
+        }
+        // Missing / null / non-string fall back to `coding-agent`.
+        assert_eq!(
+            GeminiWafConfig::default().custom_agent_profile,
+            CUSTOM_AGENT_DEFAULT
+        );
+        for non_string in [Value::Null, json!(7), json!(["my-helper"])] {
+            let cfg = GeminiWafConfig::from_routing_json(&json!({
+                "compatibility": { "craggemini_custom_agent_profile": non_string }
+            }));
+            assert_eq!(cfg.custom_agent_profile, CUSTOM_AGENT_DEFAULT);
+        }
+        let de: GeminiWafConfig =
+            serde_json::from_value(json!({ "custom_agent_profile": "Bad Name" })).unwrap();
+        assert_eq!(de.custom_agent_profile, CUSTOM_AGENT_DEFAULT);
+
+        // Production path: zero preset + acp_custom_agent_v1 emits the configured agent name.
+        let emitted = |compat: Value| -> Option<String> {
+            let sanitizer =
+                GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(&json!({
+                    "acp_custom_agent_v1": true,
+                    "compatibility": compat,
+                })));
+            let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-agent-name");
+            ctx.persona_preset = Some(CompactString::const_new("zero"));
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "gemini-4-neon-high",
+                true,
+            ));
+            req.items.push(FlatItem::user_text(0, "hello"));
+            req.after_parse();
+            let mut draft = AttemptDraft::from_shared(Arc::new(req));
+            sanitizer.sanitize(&mut draft, &ctx).unwrap();
+            draft
+                .passthrough()
+                .extra_fields
+                .get("custom_agent_profile")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            emitted(json!({
+                "craggemini_persona_preset": "zero",
+                "craggemini_custom_agent_profile": "team-helper"
+            }))
+            .as_deref(),
+            Some("team-helper")
+        );
+        assert_eq!(
+            emitted(json!({ "craggemini_persona_preset": "zero" })).as_deref(),
+            Some(CUSTOM_AGENT_DEFAULT),
+            "unset name must keep the backward-compatible coding-agent"
+        );
+        assert_eq!(
+            emitted(json!({
+                "craggemini_persona_preset": "zero",
+                "craggemini_custom_agent_profile": "claude-helper"
+            }))
+            .as_deref(),
+            Some(CUSTOM_AGENT_DEFAULT)
         );
     }
 

@@ -530,6 +530,7 @@ DEFAULT_RUNTIME_POLICY = {
     "intercept_side_requests": True,
     "side_request_block_list": list(DEFAULT_SIDE_REQUEST_BLOCK_LIST),
     "default_system_prompt_mode": "official_full",
+    "default_custom_agent_profile": "coding-agent",
 }
 
 # `agy models` lists text/agent models only; image-output models such as
@@ -776,6 +777,12 @@ def normalize_runtime_policy(raw=None, base=None):
             merged["default_system_prompt_mode"] = "zero"
         elif norm_spm in ("official-full", "official"):
             merged["default_system_prompt_mode"] = "official_full"
+    raw_agent = pool.get(
+        "default_custom_agent_profile",
+        raw.get("default_custom_agent_profile", raw.get("craggemini_custom_agent_profile")),
+    )
+    if raw_agent is not None:
+        merged["default_custom_agent_profile"] = normalize_custom_agent_profile(raw_agent)
     return merged
 
 
@@ -841,6 +848,7 @@ CAPABILITY_POLICY_KEYS = {
     "intercept_side_requests": "side_request_intercept_v1",
     "side_request_block_list": "side_request_intercept_v1",
     "default_system_prompt_mode": "acp_custom_agent_v1",
+    "default_custom_agent_profile": "acp_custom_agent_profile_v1",
 }
 
 KERNEL_CAPABILITY_CONFIG_FIELDS = {
@@ -850,6 +858,7 @@ KERNEL_CAPABILITY_CONFIG_FIELDS = {
         {"intercept_side_requests", "side_request_block_list"}
     ),
     "acp_custom_agent_v1": frozenset({"default_system_prompt_mode"}),
+    "acp_custom_agent_profile_v1": frozenset({"default_custom_agent_profile"}),
 }
 
 KERNEL_BASE_POLICY_PATCH_FIELDS = frozenset(
@@ -873,6 +882,7 @@ KERNEL_CAPABILITY_POLICY_PATCH_FIELDS = {
         {"intercept_side_requests", "side_request_block_list"}
     ),
     "acp_custom_agent_v1": frozenset({"default_system_prompt_mode"}),
+    "acp_custom_agent_profile_v1": frozenset({"default_custom_agent_profile"}),
 }
 
 ACCOUNT_BINDING_BASE_FIELDS = frozenset(
@@ -927,6 +937,13 @@ ACCOUNT_BINDING_CAPABILITY_FIELDS = {
 
 _ACP_AGENT_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 _ACP_AGENT_RESERVED_NAMES = frozenset({"all", "default", "coordinator"})
+# Zero-inject default agent (`routing.compatibility.craggemini_custom_agent_profile`): legacy
+# profile aliases also mean "the default agent" and fall back to `coding-agent`. Shared vectors:
+# test/fixtures/gemini-custom-agent-profile-golden.json.
+DEFAULT_CUSTOM_AGENT_PROFILE = "coding-agent"
+_CUSTOM_AGENT_PROFILE_ALIASES = frozenset(
+    {"zero", "general", "software", "terminal", "shell", "coding"}
+)
 _ACP_AGENT_FORBIDDEN_BRAND_TOKENS = (
     "claude",
     "anthropic",
@@ -992,6 +1009,15 @@ def _valid_acp_agent_name(value):
     if "crag" in slug.lower():
         return False
     return not _contains_forbidden_acp_agent_brand(slug)
+
+
+def normalize_custom_agent_profile(value):
+    if not _valid_acp_agent_name(value):
+        return DEFAULT_CUSTOM_AGENT_PROFILE
+    slug = value.strip()
+    if slug in _CUSTOM_AGENT_PROFILE_ALIASES:
+        return DEFAULT_CUSTOM_AGENT_PROFILE
+    return slug
 
 
 def _valid_acp_agent_prompt(value):

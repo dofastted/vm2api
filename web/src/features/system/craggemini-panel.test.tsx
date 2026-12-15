@@ -1,9 +1,12 @@
 import { Children, isValidElement, type ReactNode } from 'react'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { setSession } from '@/lib/session'
 import { CragGeminiPanel } from './craggemini-panel'
 import {
+  CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT,
   CRAGGEMINI_RULE_MAX_COUNT,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
   DEFAULT_GEMINI_WAF_CONFIG,
@@ -13,6 +16,8 @@ import {
   GEMINI_WAF_MAX_RULES,
   applyCragGeminiPreviewRules,
   buildGoogleRawJsonPayload,
+  cragGeminiCustomAgentProfileFromCompat,
+  cragGeminiCustomAgentProfileProblem,
   cragGeminiGlobalPromptFromCompat,
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
@@ -30,6 +35,7 @@ import {
   type GeminiWafSanitizerConfig,
 } from './google-prompt'
 import {
+  GoogleWafAdvancedSection,
   GoogleWafCatalogSection,
   GoogleWafConfigControls,
   GoogleWafPreviewDrawer,
@@ -81,6 +87,15 @@ describe('Google system prompt panel', () => {
     expect(html).toContain('零注入')
     expect(html).toContain('全局系统提示词（可选）')
     expect(html).toContain('加载 JSON 原始内容')
+    expect(html).toContain('首条消息内嵌')
+    expect(html).toContain('共 2 段')
+    expect(html).toContain('词元')
+    expect(html).not.toContain('contents 内嵌')
+    expect(html).not.toContain(' tok')
+    expect(html).not.toContain(' 层')
+    expect(html).not.toContain(
+      'data-testid="google-custom-agent-profile-input"'
+    )
     expect(html).not.toContain('data-testid="raw-json-panel"')
     expect(html).not.toMatch(
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
@@ -151,8 +166,13 @@ describe('Google system prompt panel', () => {
     expect(html).not.toContain('隐藏 JSON 原始内容')
     expect(html).not.toContain('data-testid="raw-json-toggle"')
     expect(html).not.toContain('data-testid="raw-json-panel"')
-    // WAF sanitizer panel MUST still be present in zero mode
+    // WAF sanitizer panel MUST still be present in zero mode, and custom agent name input MUST be visible
     expect(html).toContain('WAF 429 前置净化')
+    expect(html).toContain('data-testid="google-custom-agent-profile-input"')
+    expect(html).toContain('自定义 Agent 名称')
+    expect(html).toContain('提示词包装标签')
+    expect(html).toContain('data-testid="google-zero-preview-agent-name"')
+    expect(html).toContain('coding-agent')
     expect(html).not.toMatch(
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )
@@ -204,6 +224,125 @@ describe('Google system prompt panel', () => {
         craggemini_system_prompt: 'x'.repeat(CRAGGEMINI_SYSTEM_PROMPT_MAX + 1),
       })
     ).toBe(`Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`)
+  })
+
+  it('validates custom agent profile against shared golden vectors and wires zero-mode input, reset, and inline feedback', () => {
+    const goldenPath = fileURLToPath(
+      new URL(
+        '../../../../test/fixtures/gemini-custom-agent-profile-golden.json',
+        import.meta.url
+      )
+    )
+    const golden = JSON.parse(readFileSync(goldenPath, 'utf8')) as {
+      default: string
+      vectors: {
+        id: string
+        input: string
+        normalized: string
+        problem: string | null
+      }[]
+    }
+    expect(golden.default).toBe(CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT)
+    expect(golden.vectors).toHaveLength(15)
+    for (const v of golden.vectors) {
+      expect(cragGeminiCustomAgentProfileProblem(v.input), v.id).toBe(v.problem)
+      expect(
+        cragGeminiCustomAgentProfileFromCompat({
+          craggemini_custom_agent_profile: v.input,
+        }),
+        v.id
+      ).toBe(v.normalized)
+      const saveProblem = cragGeminiPromptProblem({
+        craggemini_persona_preset: 'zero',
+        craggemini_custom_agent_profile: v.input,
+      })
+      if (v.problem && v.input.trim()) {
+        expect(saveProblem, `save ${v.id}`).toBeTruthy()
+        expect(saveProblem, `clean ${v.id}`).not.toMatch(
+          /crag|antigravity|\bagy\b/i
+        )
+      } else {
+        expect(saveProblem, `save ${v.id}`).toBeNull()
+      }
+    }
+    // Hidden invalid custom agent name does not block saving in official_full mode.
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_persona_preset: 'official_full',
+        craggemini_custom_agent_profile: 'claude-helper',
+      })
+    ).toBeNull()
+
+    // Valid custom name renders in zero-mode input, effective hint, and preview callout.
+    const customHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{
+          craggemini_persona_preset: 'zero',
+          craggemini_custom_agent_profile: 'team-helper',
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(customHtml).toContain(
+      'data-testid="google-custom-agent-profile-input"'
+    )
+    expect(customHtml).toContain(
+      'data-testid="google-custom-agent-profile-reset"'
+    )
+    expect(customHtml).toContain('placeholder="coding-agent"')
+    expect(customHtml).toContain('team-helper')
+    expect(customHtml).not.toContain(
+      'data-testid="google-custom-agent-profile-problem"'
+    )
+
+    // Invalid name shows inline error and previews safe fallback coding-agent.
+    const invalidHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{
+          craggemini_persona_preset: 'zero',
+          craggemini_custom_agent_profile: 'claude-helper',
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(invalidHtml).toContain(
+      'data-testid="google-custom-agent-profile-problem"'
+    )
+    expect(invalidHtml).toContain('第三方品牌')
+    expect(invalidHtml).toMatch(
+      /data-testid="google-custom-agent-profile-effective"[^>]*>coding-agent<\/code>/
+    )
+
+    // Typing and clicking reset propagate through onChange cleanly.
+    const onChange = vi.fn()
+    const tree = CragGeminiPanel({
+      compat: {
+        craggemini_persona_preset: 'zero',
+        craggemini_custom_agent_profile: 'team-helper',
+      },
+      onChange,
+    })
+    const all = elements(tree)
+    const input = all.find(
+      (el) => el.props['data-testid'] === 'google-custom-agent-profile-input'
+    )
+    expect(input).toBeDefined()
+    ;(input!.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: 'review-bot' },
+    })
+    expect(onChange).toHaveBeenLastCalledWith({
+      craggemini_persona_preset: 'zero',
+      craggemini_custom_agent_profile: 'review-bot',
+    })
+    const resetBtn = all.find(
+      (el) => el.props['data-testid'] === 'google-custom-agent-profile-reset'
+    )
+    expect(resetBtn).toBeDefined()
+    ;(resetBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenLastCalledWith({
+      craggemini_persona_preset: 'zero',
+      craggemini_custom_agent_profile: '',
+    })
   })
 
   it('invokes onChange when switching mode or clearing global system prompt', () => {
@@ -1029,18 +1168,86 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     )
     expect(panelHtml).toContain('data-testid="google-waf-sanitizer-section"')
     expect(panelHtml).toContain('data-testid="google-waf-direct-badge"')
-    expect(panelHtml).toContain('data-testid="google-waf-direct-exempt-notice"')
     expect(panelHtml).toContain('Google API Key 直连已豁免 WAF（原样透传）')
+    // Ordinary view shows Chinese core status summary and collapses advanced rules/catalog/test area by default
+    expect(panelHtml).toContain('data-testid="google-waf-summary-ctf"')
+    expect(panelHtml).toContain('安全测试声明：自动')
+    expect(panelHtml).toContain('data-testid="google-waf-summary-data-url"')
+    expect(panelHtml).toContain('超长编码文本（环境变量覆盖）：占位省略')
+    expect(panelHtml).toContain('data-testid="google-waf-advanced-toggle"')
+    expect(panelHtml).toContain('高级设置 / 规则详情')
+    expect(panelHtml).not.toContain('data-testid="google-waf-advanced-panel"')
+    expect(panelHtml).not.toContain('data-testid="google-waf-catalog-panel"')
+    expect(panelHtml).not.toContain('data-testid="google-waf-preview-panel"')
     expect(panelHtml).not.toContain(
       'data-testid="google-waf-switch-apply_to_google_direct"'
     )
-    expect(panelHtml).toContain('data-testid="google-waf-data-url-env-badge"')
-    expect(panelHtml).toContain('环境变量覆盖：omit')
-    expect(panelHtml).toContain('data-testid="google-waf-preset-header"')
-    expect(panelHtml).toContain('data-testid="google-waf-preset-fingerprint"')
-    expect(panelHtml).toContain('data-testid="google-waf-preset-tools"')
     expect(panelHtml).not.toMatch(
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    // Expanded advanced panel exposes detailed controls with Chinese enum labels (no raw attach/omit/auto/Data URL/Schema)
+    const expandedPanelHtml = renderToStaticMarkup(
+      <GoogleWafSanitizerPanel
+        config={config}
+        catalog={catalog}
+        onChange={() => {}}
+        defaultAdvancedOpen
+      />
+    )
+    expect(expandedPanelHtml).toContain(
+      'data-testid="google-waf-advanced-panel"'
+    )
+    expect(expandedPanelHtml).toContain(
+      'data-testid="google-waf-direct-exempt-notice"'
+    )
+    expect(expandedPanelHtml).toMatch(
+      /data-testid="google-waf-ctf-current-label"[^>]*>自动<\/span>/
+    )
+    expect(expandedPanelHtml).toContain(
+      'data-testid="google-waf-data-url-env-badge"'
+    )
+    expect(expandedPanelHtml).toContain('环境变量覆盖：占位省略')
+    expect(expandedPanelHtml).toContain(
+      'data-testid="google-waf-preset-header"'
+    )
+    expect(expandedPanelHtml).toContain(
+      'data-testid="google-waf-preset-fingerprint"'
+    )
+    expect(expandedPanelHtml).toContain('data-testid="google-waf-preset-tools"')
+    expect(expandedPanelHtml).not.toContain('# Harness')
+    expect(expandedPanelHtml).not.toContain('Data URL')
+    expect(expandedPanelHtml).not.toContain('functionDeclarations')
+    expect(expandedPanelHtml).not.toMatch(/\bSchema\b/)
+    expect(expandedPanelHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    // Draft validation problem auto-expands the advanced section so errors are never hidden behind a closed panel
+    const autoExpandedInvalidHtml = renderToStaticMarkup(
+      <GoogleWafAdvancedSection
+        config={{
+          ...config,
+          custom_rules: [
+            {
+              id: 'waf-rule-1',
+              label: '',
+              enabled: true,
+              scope: 'all',
+              pattern: '',
+              replacement: '',
+            },
+          ],
+        }}
+        catalog={catalog}
+        onChange={() => {}}
+      />
+    )
+    expect(autoExpandedInvalidHtml).toContain(
+      'data-testid="google-waf-advanced-panel"'
+    )
+    expect(autoExpandedInvalidHtml).toContain(
+      'data-testid="google-waf-rule-error-0"'
     )
 
     const catalogHtml = renderToStaticMarkup(
@@ -1063,7 +1270,8 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     expect(catalogHtml).toContain('保护围栏与行内代码')
     expect(catalogHtml).toContain('Google API Key 直连已豁免 WAF（原样透传）')
     expect(catalogHtml).toContain('签名思考块不可变')
-    expect(catalogHtml).toContain('KV 缓存前缀稳定')
+    expect(catalogHtml).toContain('首轮缓存前缀稳定')
+    expect(catalogHtml).toContain('工具名与参数结构不可变')
     expect(catalogHtml).not.toMatch(
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )
@@ -1183,7 +1391,7 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
       ],
     })
 
-    // 2. Add rule via quick template preset ("删除伪 Header 行")
+    // 2. Add rule via quick template preset ("删除自定义计费头")
     const presetHeaderBtn = emptyEls.find(
       (el) => el.props['data-testid'] === 'google-waf-preset-header'
     )
@@ -1193,7 +1401,7 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     expect(afterPreset.custom_rules).toEqual([
       {
         id: 'waf-rule-1',
-        label: '删除伪 Header 行',
+        label: '删除自定义计费头',
         enabled: true,
         scope: 'prompt',
         pattern: 'x-custom-billing-header: *',

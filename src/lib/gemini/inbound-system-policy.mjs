@@ -93,6 +93,78 @@ export function normalizeCragGeminiSystemPromptTag(value) {
   return candidate
 }
 
+/**
+ * SSOT for `routing.compatibility.craggemini_custom_agent_profile`: the `agy acp --agent <name>`
+ * custom agent used by zero-inject mode (`craggemini_persona_preset = zero`). Empty / invalid /
+ * alias values fail safe back to `coding-agent`.
+ *
+ * Mirrored 1:1 by Rust `gateway-sanitize::gemini_waf::normalize_custom_agent_profile`, the panel
+ * (`web/src/features/system/google-prompt.ts`), `scripts/gemini-host.py` and CRAGGemini
+ * `agent_rules::resolve_custom_agent_profile`; shared vectors live in
+ * `test/fixtures/gemini-custom-agent-profile-golden.json`.
+ */
+export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT = 'coding-agent'
+export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+/** Names `agy` reserves plus legacy profile aliases that always mean "the default agent". */
+export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_RESERVED = Object.freeze([
+  'all',
+  'default',
+  'coordinator',
+  'zero',
+  'general',
+  'software',
+  'terminal',
+  'shell',
+  'coding',
+])
+/** Third-party vendor/CLI brand tokens (and `crag`) that may not appear anywhere in the name. */
+export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_FORBIDDEN_TOKENS = Object.freeze([
+  'crag',
+  'claude',
+  'anthropic',
+  'codex',
+  'openai',
+  'chatgpt',
+  'gpt-',
+  'gpt4',
+  'gpt5',
+  'cursor',
+  'cline',
+  'windsurf',
+  'copilot',
+  'aider',
+  'deepseek',
+  'kimi',
+  'qwen',
+  'minimax',
+  'grok',
+  'mistral',
+  'llama',
+  'workbuddy',
+  'opencode',
+  'openclaw',
+  'roocode',
+  'kilocode',
+])
+
+/**
+ * Returns `null` when `value` is a usable custom agent name, otherwise a short machine reason:
+ * `format` | `reserved` | `brand`. Callers decide whether to reject (save path) or fall back.
+ */
+export function cragGeminiCustomAgentProfileProblem(value) {
+  const slug = typeof value === 'string' ? value.trim() : ''
+  if (!CRAGGEMINI_CUSTOM_AGENT_PROFILE_RE.test(slug)) return 'format'
+  if (CRAGGEMINI_CUSTOM_AGENT_PROFILE_RESERVED.includes(slug) || slug.startsWith('coordinator-')) return 'reserved'
+  if (CRAGGEMINI_CUSTOM_AGENT_PROFILE_FORBIDDEN_TOKENS.some((tok) => slug.includes(tok))) return 'brand'
+  return null
+}
+
+/** Read-path normalizer: empty / invalid / reserved / brand-tainted values fall back to `coding-agent`. */
+export function normalizeCragGeminiCustomAgentProfile(value) {
+  if (cragGeminiCustomAgentProfileProblem(value)) return CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT
+  return value.trim()
+}
+
 export const TOP_LEVEL_SYSTEM_KEYS = Object.freeze([
   'system',
   'systemInstruction',
@@ -282,6 +354,25 @@ export function validateCragGeminiInboundSystemConfig(compat = {}) {
         )
       } else if (isReservedCragGeminiSystemPromptTag(rawTag)) {
         problems.push(`craggemini_system_prompt_tag 不能使用宿主保留标签，收到 ${rawTag}`)
+      }
+    }
+  }
+  if (compat.craggemini_custom_agent_profile != null) {
+    if (typeof compat.craggemini_custom_agent_profile !== 'string') {
+      problems.push(
+        `craggemini_custom_agent_profile 必须是字符串，收到 ${String(compat.craggemini_custom_agent_profile)}`,
+      )
+    } else if (compat.craggemini_custom_agent_profile.trim() !== '') {
+      const raw = compat.craggemini_custom_agent_profile.trim()
+      const reason = cragGeminiCustomAgentProfileProblem(raw)
+      if (reason === 'format') {
+        problems.push(
+          `craggemini_custom_agent_profile 必须匹配 ${CRAGGEMINI_CUSTOM_AGENT_PROFILE_RE.source}（小写字母或数字开头，仅含小写字母/数字/下划线/连字符，最长 64 字符），收到 ${raw}`,
+        )
+      } else if (reason === 'reserved') {
+        problems.push(`craggemini_custom_agent_profile 不能使用保留名称，收到 ${raw}`)
+      } else if (reason === 'brand') {
+        problems.push(`craggemini_custom_agent_profile 不能包含第三方品牌名，收到 ${raw}`)
       }
     }
   }

@@ -29,6 +29,7 @@ import {
   CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED,
   isAgyCliRequest,
   isReservedCragGeminiSystemPromptTag,
+  normalizeCragGeminiCustomAgentProfile,
   normalizeCragGeminiInboundSystemMode,
   normalizeCragGeminiSystemPlacement,
   normalizeCragGeminiSystemPromptRules,
@@ -60,6 +61,7 @@ export {
   CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED,
   isAgyCliRequest,
   isReservedCragGeminiSystemPromptTag,
+  normalizeCragGeminiCustomAgentProfile,
   normalizeCragGeminiInboundSystemMode,
   normalizeCragGeminiPersonaPreset,
   normalizeCragGeminiSystemPlacement,
@@ -78,6 +80,7 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
   const systemPlacement = normalizeCragGeminiSystemPlacement(compat.craggemini_system_placement)
   const systemPromptRules = normalizeCragGeminiSystemPromptRules(compat.craggemini_system_prompt_rules)
   const systemPromptTag = normalizeCragGeminiSystemPromptTag(compat.craggemini_system_prompt_tag)
+  const customAgentProfile = normalizeCragGeminiCustomAgentProfile(compat.craggemini_custom_agent_profile)
   const wafSanitizer = normalizeGeminiWafSanitizerConfig(routing?.gemini?.waf_sanitizer)
   return {
     preset,
@@ -87,6 +90,7 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
     systemPlacement,
     systemPromptRules,
     systemPromptTag,
+    customAgentProfile,
     wafSanitizer,
   }
 }

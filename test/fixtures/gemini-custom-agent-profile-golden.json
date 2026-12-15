@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "description": "Shared SSOT vectors for routing.compatibility.craggemini_custom_agent_profile (zero-inject `agy acp --agent <name>`). Every copy of the validator (Node inbound-system-policy.mjs, web google-prompt.ts, scripts/gemini-host.py, scripts/gemini_host_native.py, Rust gateway-sanitize gemini_waf.rs, gateway-platform gemini_native.rs, vm2-core routing/normalize.rs) must map `input` to `normalized`; `problem` is the save-path rejection reason (null = accepted). Each rejected vector violates exactly ONE rule.",
+  "default": "coding-agent",
+  "vectors": [
+    { "id": "default_name", "input": "coding-agent", "normalized": "coding-agent", "problem": null },
+    { "id": "custom_name", "input": "my-helper", "normalized": "my-helper", "problem": null },
+    { "id": "digit_first_underscore", "input": "7_review_bot", "normalized": "7_review_bot", "problem": null },
+    { "id": "surrounding_whitespace_trimmed", "input": "  my-helper  ", "normalized": "my-helper", "problem": null },
+    { "id": "max_len_64", "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "normalized": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "problem": null },
+    { "id": "empty_falls_back", "input": "", "normalized": "coding-agent", "problem": "format" },
+    { "id": "rule_first_char_hyphen", "input": "-helper", "normalized": "coding-agent", "problem": "format" },
+    { "id": "rule_uppercase", "input": "My-helper", "normalized": "coding-agent", "problem": "format" },
+    { "id": "rule_illegal_char_dot", "input": "my.helper", "normalized": "coding-agent", "problem": "format" },
+    { "id": "rule_too_long_65", "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "normalized": "coding-agent", "problem": "format" },
+    { "id": "rule_reserved_default", "input": "default", "normalized": "coding-agent", "problem": "reserved" },
+    { "id": "rule_reserved_alias_general", "input": "general", "normalized": "coding-agent", "problem": "reserved" },
+    { "id": "rule_coordinator_prefix", "input": "coordinator-2", "normalized": "coding-agent", "problem": "reserved" },
+    { "id": "rule_brand_crag", "input": "my-crag-helper", "normalized": "coding-agent", "problem": "brand" },
+    { "id": "rule_brand_claude", "input": "claude-helper", "normalized": "coding-agent", "problem": "brand" }
+  ]
+}

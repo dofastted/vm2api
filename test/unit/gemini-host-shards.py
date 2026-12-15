@@ -1,4 +1,7 @@
+import errno
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import tempfile
@@ -2564,4 +2567,50 @@ with tempfile.TemporaryDirectory() as tmp_ino:
     for bad_slug in ("crag-software-agent", "crag-terminal-agent", "crag-general-agent", "crag", "claude-bot", "codex-agent", "default", "coordinator-1"):
         assert not impl._valid_acp_agent_name(bad_slug), bad_slug
         assert not native_mod._valid_custom_agent_profile(bad_slug), bad_slug
+
+    # 16d. default_custom_agent_profile: shared golden vectors, policy normalization, and the
+    #      acp_custom_agent_profile_v1 gate (PolicyPatch is deny_unknown_fields on older payloads).
+    golden = json.loads(
+        (ROOT / "test" / "fixtures" / "gemini-custom-agent-profile-golden.json").read_text()
+    )
+    assert len(golden["vectors"]) == 15
+    for vec in golden["vectors"]:
+        assert impl.normalize_custom_agent_profile(vec["input"]) == vec["normalized"], vec["id"]
+        assert native_mod._valid_custom_agent_profile(vec["input"]) == (
+            vec["problem"] is None
+        ), vec["id"]
+        pol_vec = impl.normalize_runtime_policy(
+            {"default_custom_agent_profile": vec["input"]}
+        )
+        assert pol_vec["default_custom_agent_profile"] == vec["normalized"], vec["id"]
+    assert impl.normalize_runtime_policy({})["default_custom_agent_profile"] == "coding-agent"
+    assert impl.normalize_runtime_policy(
+        {"default_custom_agent_profile": 7}
+    )["default_custom_agent_profile"] == "coding-agent"
+    pol_named = impl.normalize_runtime_policy(
+        {"default_system_prompt_mode": "zero", "default_custom_agent_profile": "team-helper"}
+    )
+    # A later patch without the key keeps the stored name (base merge).
+    assert impl.normalize_runtime_policy(
+        {"default_system_prompt_mode": "zero"}, base=pol_named
+    )["default_custom_agent_profile"] == "team-helper"
+    patch_named = impl.runtime_policy_to_kernel_patch(
+        pol_named,
+        capabilities=["acp_custom_agent_v1", "acp_custom_agent_profile_v1"],
+        version="0.6.43",
+    )
+    assert patch_named.get("default_custom_agent_profile") == "team-helper"
+    patch_old = impl.runtime_policy_to_kernel_patch(
+        pol_named, capabilities=["acp_custom_agent_v1"], version="0.6.42"
+    )
+    assert "default_custom_agent_profile" not in patch_old
+    assert patch_old.get("default_system_prompt_mode") == "zero"
+    kcfg_named = {"run_dir": "/tmp/craggemini", "default_custom_agent_profile": "team-helper"}
+    impl.strip_unsupported_kernel_policy(
+        kcfg_named, "0.6.43", capabilities=["acp_custom_agent_profile_v1"]
+    )
+    assert kcfg_named.get("default_custom_agent_profile") == "team-helper"
+    kcfg_old = {"run_dir": "/tmp/craggemini", "default_custom_agent_profile": "team-helper"}
+    impl.strip_unsupported_kernel_policy(kcfg_old, "0.6.42", capabilities=["acp_custom_agent_v1"])
+    assert "default_custom_agent_profile" not in kcfg_old
 print("INODE_AND_CODING_AGENT_POLICY_OK")

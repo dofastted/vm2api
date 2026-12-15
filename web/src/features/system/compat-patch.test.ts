@@ -272,6 +272,41 @@ describe('system prompt save body', () => {
       persona_inject: 'official_full',
     })
 
+    // Custom agent profile diff-only serialization: trims, restores default on blank, omits unchanged
+    const serverZero = {
+      persona_preset: 'official_full',
+      craggemini_persona_preset: 'zero',
+      craggemini_custom_agent_profile: 'coding-agent',
+    }
+    expect(compatibilityPatch(serverZero, serverZero).compatibility).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+    })
+    expect(
+      compatibilityPatch(
+        { ...serverZero, craggemini_custom_agent_profile: ' team-helper ' },
+        serverZero
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_custom_agent_profile: 'team-helper',
+    })
+    const serverCustom = {
+      ...serverZero,
+      craggemini_custom_agent_profile: 'team-helper',
+    }
+    expect(
+      compatibilityPatch(
+        { ...serverCustom, craggemini_custom_agent_profile: '' },
+        serverCustom
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_custom_agent_profile: 'coding-agent',
+    })
+
     // Switching system_prompt_append -> contents sends only the changed placement key
     expect(
       compatibilityPatch(

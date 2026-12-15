@@ -22,6 +22,7 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import {
+  CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT,
   CRAGGEMINI_RULE_MAX_COUNT,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
   CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT,
@@ -31,6 +32,8 @@ import {
   applyCragGeminiPreviewRules,
   buildGoogleRawJsonPayload,
   canonicalizeCragGeminiSystemPromptTagInput,
+  cragGeminiCustomAgentProfileFromCompat,
+  cragGeminiCustomAgentProfileProblemMessage,
   cragGeminiGlobalPromptFromCompat,
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
@@ -136,6 +139,7 @@ function GooglePromptPreview({
   placement,
   rules,
   systemPromptTag,
+  customAgentProfile,
 }: {
   mode: CragGeminiPersona
   globalPrompt: string
@@ -143,6 +147,7 @@ function GooglePromptPreview({
   placement: CragGeminiSystemPlacement
   rules: readonly CragGeminiSystemPromptRule[]
   systemPromptTag: string
+  customAgentProfile: string
 }) {
   const [withCaller, setWithCaller] = useState(true)
   const [copied, setCopied] = useState(false)
@@ -245,11 +250,11 @@ function GooglePromptPreview({
               data-testid='google-placement-preview-badge'
               className='font-normal'
             >
-              contents 内嵌
+              首条消息内嵌
             </Badge>
           ) : null}
-          <span className='rounded-md bg-muted/70 px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
-            {layers.length} 层
+          <span className='rounded-md bg-muted/70 px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums'>
+            共 {layers.length} 段
           </span>
           <Button
             type='button'
@@ -298,12 +303,24 @@ function GooglePromptPreview({
             <p className='mt-1.5 text-xs leading-5 text-foreground/85'>
               所有系统提示词先清理第三方身份信息，再直接发送。
             </p>
-            <div className='mt-2.5 grid gap-2 text-xs sm:grid-cols-3'>
+            <div className='mt-2.5 grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4'>
               <div className='rounded-lg bg-card/80 px-2.5 py-2'>
                 <span className='block text-[11px] text-muted-foreground'>
                   官方基座
                 </span>
                 <span className='font-medium text-foreground'>已关闭</span>
+              </div>
+              <div className='rounded-lg bg-card/80 px-2.5 py-2'>
+                <span className='block text-[11px] text-muted-foreground'>
+                  自定义 Agent
+                </span>
+                <span
+                  data-testid='google-zero-preview-agent-name'
+                  className='block truncate font-mono font-medium text-foreground'
+                  title={customAgentProfile}
+                >
+                  {customAgentProfile}
+                </span>
               </div>
               <div className='rounded-lg bg-card/80 px-2.5 py-2'>
                 <span className='block text-[11px] text-muted-foreground'>
@@ -448,10 +465,10 @@ function GooglePromptPreview({
             }
           />
         ) : null}
-        <div className='flex items-center justify-between font-mono text-[11px] text-muted-foreground tabular-nums'>
-          <span>共 {layers.length} 层</span>
+        <div className='flex items-center justify-between text-[11px] text-muted-foreground tabular-nums'>
+          <span>共 {layers.length} 段</span>
           <span>
-            {plain.length} 字符 · ≈{totalTokens} tok
+            共 {plain.length} 字 · 约 {totalTokens} 词元
           </span>
         </div>
       </div>
@@ -498,6 +515,19 @@ export function CragGeminiPanel({
       : isReservedCragGeminiSystemPromptTag(systemPromptTagCandidate)
         ? '该标签为宿主保留标签，请换一个名称'
         : null
+  const customAgentProfile = cragGeminiCustomAgentProfileFromCompat(compat)
+  const customAgentProfileDraft =
+    typeof compat?.craggemini_custom_agent_profile === 'string'
+      ? (compat.craggemini_custom_agent_profile as string)
+      : ''
+  const customAgentProfileProblem = cragGeminiCustomAgentProfileProblemMessage(
+    customAgentProfileDraft
+  )
+  const showCustomAgentReset =
+    Boolean(customAgentProfileProblem) ||
+    (customAgentProfileDraft.trim() !== '' &&
+      customAgentProfileDraft.trim() !==
+        CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT)
   const rules = cragGeminiSystemPromptRulesFromCompat(compat)
   const overLimit = globalPrompt.length > CRAGGEMINI_SYSTEM_PROMPT_MAX
 
@@ -640,6 +670,81 @@ export function CragGeminiPanel({
                 ) : null}
               </div>
 
+              {isZero ? (
+                <div
+                  data-testid='google-custom-agent-profile-section'
+                  className='space-y-2 border-t border-border/60 pt-4'
+                >
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <Label
+                      htmlFor='google-custom-agent-profile'
+                      className='text-sm font-medium'
+                    >
+                      自定义 Agent 名称
+                    </Label>
+                    {showCustomAgentReset ? (
+                      <Button
+                        type='button'
+                        variant='ghost'
+                        size='sm'
+                        data-testid='google-custom-agent-profile-reset'
+                        className='h-7 gap-1 px-2 text-xs'
+                        onClick={() =>
+                          onChange({
+                            ...compat,
+                            craggemini_custom_agent_profile: '',
+                          })
+                        }
+                      >
+                        <RotateCcw className='size-3' aria-hidden />
+                        恢复默认
+                      </Button>
+                    ) : null}
+                  </div>
+                  <Input
+                    id='google-custom-agent-profile'
+                    data-testid='google-custom-agent-profile-input'
+                    value={customAgentProfileDraft}
+                    placeholder={CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT}
+                    aria-invalid={customAgentProfileProblem ? true : undefined}
+                    aria-describedby='google-custom-agent-profile-hint'
+                    onChange={(e) =>
+                      onChange({
+                        ...compat,
+                        craggemini_custom_agent_profile: e.target.value,
+                      })
+                    }
+                    className={cn(
+                      'font-mono text-xs',
+                      customAgentProfileProblem && 'border-danger-3'
+                    )}
+                  />
+                  {customAgentProfileProblem ? (
+                    <p
+                      data-testid='google-custom-agent-profile-problem'
+                      className='text-danger-5 text-[11px] leading-4'
+                    >
+                      {customAgentProfileProblem}
+                    </p>
+                  ) : null}
+                  <p
+                    id='google-custom-agent-profile-hint'
+                    className='text-[11px] leading-4 text-muted-foreground'
+                  >
+                    当前生效：
+                    <code
+                      className='font-mono'
+                      data-testid='google-custom-agent-profile-effective'
+                    >
+                      {customAgentProfile}
+                    </code>
+                    （清空即恢复默认 {CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT}
+                    ）。自定义 Agent
+                    名称仅在零注入模式使用，与官方提示词内嵌模式的「提示词包装标签」互不影响。
+                  </p>
+                </div>
+              ) : null}
+
               {!isZero ? (
                 <div className='space-y-3 border-t border-border/60 pt-4'>
                   <div className='space-y-1'>
@@ -734,8 +839,7 @@ export function CragGeminiPanel({
                       </div>
 
                       <p className='text-[11px] leading-4 text-muted-foreground'>
-                        仅生效于请求的 system
-                        提示词，按从上到下顺序执行，不影响用户、助手或工具消息。
+                        仅对调用方系统提示词生效，按从上到下顺序执行，不影响用户、助手或工具消息。
                       </p>
 
                       {rules.length === 0 ? (
@@ -1090,14 +1194,15 @@ export function CragGeminiPanel({
                         id='google-system-prompt-tag-hint'
                         className='text-[11px] leading-4 text-muted-foreground'
                       >
-                        设置调用方提示词外层标签。默认使用{' '}
+                        设置调用方提示词外层标签，默认使用{' '}
                         <code
                           className='font-mono'
                           data-testid='google-system-prompt-tag-effective'
                         >
                           &lt;{systemPromptTag}&gt;
                         </code>
-                        。标签需以字母开头，最多 64 个字符，且不能使用保留名称。
+                        （仅在官方提示词内嵌模式使用，零注入模式请配置「自定义
+                        Agent 名称」）。
                       </p>
                     </div>
                   ) : null}
@@ -1105,7 +1210,7 @@ export function CragGeminiPanel({
               ) : null}
 
               <div className='space-y-2 border-t border-border/60 pt-4 text-xs leading-5 text-muted-foreground'>
-                <p>自动汇总请求中的各类系统指令字段。</p>
+                <p>系统会自动汇总各类系统指令并按上方模式发送。</p>
               </div>
             </div>
           </div>
@@ -1122,6 +1227,7 @@ export function CragGeminiPanel({
             placement={placement}
             rules={rules}
             systemPromptTag={systemPromptTag}
+            customAgentProfile={customAgentProfile}
           />
         </section>
       </div>

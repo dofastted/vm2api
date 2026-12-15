@@ -17,6 +17,7 @@ import {
   applyCragGeminiInboundSystemPolicy,
   CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT,
   isAgyCliRequest,
+  normalizeCragGeminiCustomAgentProfile,
   normalizeCragGeminiInboundSystemMode,
   normalizeCragGeminiSystemPlacement,
   normalizeCragGeminiSystemPromptTag,
@@ -2808,7 +2809,7 @@ export function normalizeGeminiOutboundPrompt(
     } else {
       finalOut.system_prompt_mode = preset
       if (isZeroPreset && supportsAcpCustomAgent) {
-        finalOut.custom_agent_profile = classifyCustomAgentProfileForNode('gemini', cliFamily)
+        finalOut.custom_agent_profile = resolveCustomAgentProfileForPolicy(policy)
       } else {
         delete finalOut.custom_agent_profile
       }
@@ -2954,7 +2955,7 @@ export function normalizeGeminiOutboundPrompt(
   } else {
     finalOut.system_prompt_mode = preset
     if (isZeroPreset && supportsAcpCustomAgent) {
-      finalOut.custom_agent_profile = classifyCustomAgentProfileForNode('gemini', cliFamily)
+      finalOut.custom_agent_profile = resolveCustomAgentProfileForPolicy(policy)
     } else {
       delete finalOut.custom_agent_profile
     }
@@ -4073,10 +4074,10 @@ const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
   'custom_agent_profile',
 ])
 
-const DEFAULT_CUSTOM_AGENT_PROFILE = 'coding-agent'
-
-function classifyCustomAgentProfileForNode() {
-  return DEFAULT_CUSTOM_AGENT_PROFILE
+// Zero-inject `agy acp --agent <name>`: the panel-configured
+// `routing.compatibility.craggemini_custom_agent_profile`, falling back to `coding-agent`.
+function resolveCustomAgentProfileForPolicy(policy) {
+  return normalizeCragGeminiCustomAgentProfile(policy?.customAgentProfile ?? policy?.craggemini_custom_agent_profile)
 }
 
 const STRIPPED_COSMETIC_KEYS = new Set([
@@ -9968,7 +9969,7 @@ export function canonicalizeInboundForAntigravity(
   if (!targetSupportsAcpAdmission || (isZeroPreset && supportsAcpCustomAgent)) {
     out.system_prompt_mode = preset
     if (isZeroPreset && supportsAcpCustomAgent) {
-      out.custom_agent_profile = classifyCustomAgentProfileForNode(protocol, rawPreWafCliFamily)
+      out.custom_agent_profile = resolveCustomAgentProfileForPolicy(policy)
     }
   }
 

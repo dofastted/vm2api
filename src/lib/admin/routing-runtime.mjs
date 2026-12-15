@@ -58,6 +58,7 @@ import {
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
 import {
+  normalizeCragGeminiCustomAgentProfile,
   normalizeCragGeminiPersonaPreset,
   normalizeCragGeminiSystemPlacement,
   normalizeCragGeminiSystemPromptTag,
@@ -787,6 +788,9 @@ export function createRoutingRuntime(ctx) {
     const prevCragGeminiPreset = normalizeCragGeminiPersonaPreset(
       currentRouting?.compatibility?.craggemini_persona_preset,
     )
+    const prevCragGeminiAgentProfile = normalizeCragGeminiCustomAgentProfile(
+      currentRouting?.compatibility?.craggemini_custom_agent_profile,
+    )
 
     if (body.sticky) {
       const patchSticky = body.sticky && typeof body.sticky === 'object' ? body.sticky : {}
@@ -908,6 +912,15 @@ export function createRoutingRuntime(ctx) {
       ) {
         draft.compatibility.craggemini_system_prompt_tag = normalizeCragGeminiSystemPromptTag(
           draft.compatibility.craggemini_system_prompt_tag,
+        )
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_custom_agent_profile') ||
+        draft.compatibility.craggemini_custom_agent_profile == null ||
+        String(draft.compatibility.craggemini_custom_agent_profile).trim() === ''
+      ) {
+        draft.compatibility.craggemini_custom_agent_profile = normalizeCragGeminiCustomAgentProfile(
+          draft.compatibility.craggemini_custom_agent_profile,
         )
       }
     }
@@ -1092,10 +1105,15 @@ export function createRoutingRuntime(ctx) {
     const nextCragGeminiPreset = normalizeCragGeminiPersonaPreset(
       routingConfig?.compatibility?.craggemini_persona_preset,
     )
-    const cragGeminiPresetChanged = nextCragGeminiPreset !== prevCragGeminiPreset
+    const nextCragGeminiAgentProfile = normalizeCragGeminiCustomAgentProfile(
+      routingConfig?.compatibility?.craggemini_custom_agent_profile,
+    )
+    const cragGeminiPresetChanged =
+      nextCragGeminiPreset !== prevCragGeminiPreset || nextCragGeminiAgentProfile !== prevCragGeminiAgentProfile
     const geminiHostPolicy = {
       ...(routingConfig.gemini && typeof routingConfig.gemini === 'object' ? routingConfig.gemini : {}),
       default_system_prompt_mode: nextCragGeminiPreset,
+      default_custom_agent_profile: nextCragGeminiAgentProfile,
     }
     const geminiTouchesHost =
       body.gemini && typeof body.gemini === 'object' && Object.keys(body.gemini).some((key) => key !== 'waf_sanitizer')
@@ -1120,8 +1138,9 @@ export function createRoutingRuntime(ctx) {
         }
       }
     } else if (cragGeminiPresetChanged) {
-      // Broadcast default_system_prompt_mode asynchronously to all online Gemini slots
-      // so craggemini rolling-prewarms coding-agent (or reverts to official_full) without blocking save.
+      // Broadcast default_system_prompt_mode / default_custom_agent_profile asynchronously to all
+      // online Gemini slots so craggemini rolling-prewarms the configured zero-inject agent (or
+      // reverts to official_full) without blocking save.
       const hostCaller = ctx.callGeminiHost || callGeminiHost
       Promise.resolve()
         .then(() => hostCaller('apply-policy', { policy: geminiHostPolicy }))
@@ -1207,7 +1226,8 @@ export function createRoutingRuntime(ctx) {
         typeof doc.compatibility === 'object' &&
         !Array.isArray(doc.compatibility) &&
         (Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement') ||
-          Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_prompt_tag'))
+          Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_prompt_tag') ||
+          Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_custom_agent_profile'))
       ) {
         doc.compatibility = {
           ...doc.compatibility,
@@ -1222,6 +1242,13 @@ export function createRoutingRuntime(ctx) {
             ? {
                 craggemini_system_prompt_tag: normalizeCragGeminiSystemPromptTag(
                   doc.compatibility.craggemini_system_prompt_tag,
+                ),
+              }
+            : {}),
+          ...(Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_custom_agent_profile')
+            ? {
+                craggemini_custom_agent_profile: normalizeCragGeminiCustomAgentProfile(
+                  doc.compatibility.craggemini_custom_agent_profile,
                 ),
               }
             : {}),
