@@ -101,7 +101,10 @@ test('gemini_quota_exhausted only when every eligible Gemini account is quota ex
   }
   assert.equal(geminiQuotaExhaustedFromExplain(explain([]), req), false)
   assert.equal(
-    geminiQuotaExhaustedFromExplain({ order: ['gemini_env:a'], excluded: [{ node: 'gemini_env:b', reason: 'quota_exhausted' }] }, req),
+    geminiQuotaExhaustedFromExplain(
+      { order: ['gemini_env:a'], excluded: [{ node: 'gemini_env:b', reason: 'quota_exhausted' }] },
+      req,
+    ),
     false,
   )
 })

@@ -96,8 +96,7 @@ export function buildResponsesInProgressKeepalive() {
  * reason or usage, so clients and the gateway decoder treat it as a no-op.
  * Never valid for the `application/json` array stream.
  */
-export const GEMINI_SSE_KEEPALIVE_FRAME =
-  'data: {"candidates":[{"content":{"role":"model","parts":[]},"index":0}]}\n\n'
+export const GEMINI_SSE_KEEPALIVE_FRAME = 'data: {"candidates":[{"content":{"role":"model","parts":[]},"index":0}]}\n\n'
 
 export function buildGeminiSseKeepalive() {
   return GEMINI_SSE_KEEPALIVE_FRAME

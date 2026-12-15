@@ -1253,7 +1253,7 @@ function GoogleAiPlanConfigSectionBody() {
               <Label htmlFor='gap-hdr-timeout' className='text-xs'>
                 首响应头超时 (ms)
               </Label>
-              <p className='text-muted-foreground text-[11px]'>
+              <p className='text-[11px] text-muted-foreground'>
                 未单独设置时跟随 Gemini「首字节超时」（默认 180s）
               </p>
               <Input
