@@ -1,8 +1,8 @@
 # Changelog
 
-## 2.0.209 — 2026-12-15 · Rust `kin-gateway` 默认 PID 1 与全平台数据面/拓扑接管（#4286/#4287/#4288）、Gemini 0 注入纯 Custom Agent 与多会话/环境隔离加固（#4289/#4285/#4281/#4279/#4284）、Codex Rust 默认 0.180.0 对齐（#4283）及 CF R2 CRAGGemini 0.6.40 升级提醒
+## 2.0.209 — 2026-12-15 · Rust `kin-gateway` 默认 PID 1 与全平台数据面/拓扑接管（#4286/#4287/#4288）、Gemini 0 注入纯 Custom Agent 与多会话/环境隔离加固（#4289/#4285/#4281/#4279/#4284）、Codex Rust 默认 0.180.0 对齐（#4283）、Responses 消息阶段、工具命名空间与 reasoning 项保真（#4217）及 CF R2 CRAGGemini 0.6.40 升级提醒
 
-本版按 `dev → main` 正式发版，打包 `v2.0.208` 之后合入 `origin/dev`（`97f02bbdb`）的全部 9 个 PR（`#4279`、`#4281`、`#4285`、`#4286`、`#4287`、`#4283`、`#4288`、`#4284`、`#4289`）。**升级后需要做的事**：
+本版按 `dev → main` 正式发版，打包 `v2.0.208` 之后合入 `origin/dev`（`97f02bbdb`）的全部 10 个 PR（`#4279`、`#4281`、`#4285`、`#4286`、`#4287`、`#4283`、`#4288`、`#4284`、`#4289`、`#4217`）。**升级后需要做的事**：
 - **无新增 PostgreSQL 迁移**：数据库结构保持 `001`–`038` 不变；`#4287` 新增 Rust 嵌入式 PG `001`–`038` 迁移执行器（与现有 Node SQL 迁移文件 1:1 保持一致）。
 - **容器镜像与默认运行时切换提醒（#4286）**：`Dockerfile`、`deploy/Dockerfile.arm64-control`（补充 `tzdata`）与 `scripts/docker-entrypoint.sh` 有更新，升级须拉取 `v2.0.209` 新镜像。本版起默认由 Rust `kin-gateway` 担任容器 PID 1，推理数据面全平台默认走 Rust、调度拓扑默认由 Rust 接管（控制面仍由托管 Node 子进程承载）；如遇兼容问题可通过 `KIN_LEGACY_NODE=1` 或 `KIN_SCHEDULER_TOPOLOGY_OWNER=node` 一键回退。
 - **宿主机脚本与载荷状态（#4289、#4285）**：`deploy/payload.json` 零改动（CRAG 保持 `payload-2026.12.14-crag-6.0.24`，Codex 内核保持 `payload-2026.12.12-codex-kernel-0.5.9`，`geminiPublicKeyPin` 未变）；`scripts/gemini-host.py`、`scripts/gemini_host_native.py` 与 `deploy/replace-db-to-pg.sh` 包含安全加固（PG18 独立最小权限角色 `craggemini_runtime` 与环境级 `pg_namespace`、嵌套 `bwrap` 受管二进制与 8 项挂载锚点透传、`--tmpfs /tmp` 128 MiB 封顶及 `acp_custom_agent_v1` 透传），部署宿主机 `vm2api-gemini` 时建议同步宿主机脚本。**CF R2 `CRAGGemini` 载荷升级提醒**：CF R2 下载源已上线签名载荷 **`CRAGGemini 0.6.40`**（`payload-2026.12.15-gemini-0.6.40`，零密钥轮换），支持单凭证 5/10/20 多会话并发无损生命周期、双提示词模式（官方提示词原样透传 + `acp_custom_agent_v1` 0 注入）、独立旁路请求保活连接池、Clearcut 遥测解耦、`libagy_bridge.so` `mod virt` 虚拟化及 `agy 1.5.31` 钩子校准；面板与安装脚本自动按最新 semver 解析并升级至 `0.6.40`。
