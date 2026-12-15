@@ -653,7 +653,7 @@ describe('fleetGroup two-state model keeps 受限 inside 可用 and collapses �
     expect(restrictionCopy(anthropicRestricted)).toBe('429 限流')
     expect(fleetGroup(openaiSeatsFull)).toBe('available')
     expect(isRestrictedSchedule(openaiSeatsFull)).toBe(true)
-    expect(restrictionCopy(openaiSeatsFull)).toBe('席位已满')
+    expect(restrictionCopy(openaiSeatsFull)).toBe('窗口已满')
     expect(isRestrictedSchedule(recovered)).toBe(false)
     expect(fleetGroup(unavailable)).toBe('unavailable')
     expect(isRestrictedSchedule(unavailable)).toBe(false)
@@ -834,7 +834,10 @@ describe('near-gate and seats-full are not restrictions', () => {
       seats_used: 4,
       seats_max: 4,
     })
-    expect(poolStatus(full)).toMatchObject({ key: 'seats', text: '席位满' })
+    expect(poolStatus(full)).toMatchObject({
+      key: 'seats',
+      text: '会话占位已满',
+    })
     expect(fleetGroup(full)).toBe('available')
     expect(isRestrictedSchedule(full)).toBe(true)
     expect(poolStatus({ ...full, seats_used: 3 }).key).toBe('pool')
@@ -852,10 +855,13 @@ describe('near-gate and seats-full are not restrictions', () => {
 })
 
 describe('GPT plan label follows OpenAI plan_type', () => {
-  it('maps plan_type like codex-proxy-rs', () => {
+  it('distinguishes individual Pro tiers without relabeling business seats', () => {
     expect(openaiPlanLabel('team')).toBe('Business')
     expect(openaiPlanLabel('plus')).toBe('Plus')
-    expect(openaiPlanLabel('prolite')).toBe('Pro')
+    expect(openaiPlanLabel('prolite')).toBe('Pro 100')
+    expect(openaiPlanLabel(' Pro ')).toBe('Pro 200')
+    expect(openaiPlanLabel('promax')).toBe('Pro 500')
+    expect(openaiPlanLabel('self_serve_business_prolite')).toBe('Business')
     expect(openaiPlanLabel(null)).toBe('GPT')
     expect(openaiPlanLabel('future_plan')).toBe('future_plan')
   })
@@ -865,11 +871,12 @@ describe('GPT plan label follows OpenAI plan_type', () => {
         platform: 'openai',
         family: 'codex',
         codex_kernel: true,
-        plan_type: 'team',
+        plan_type: 'prolite',
+        chatgpt_plan_type: 'pro',
       })
     )
     expect(tone.key).toBe('codex')
-    expect(tone.label).toBe('Business')
+    expect(tone.label).toBe('Pro 100')
   })
 })
 
@@ -1026,14 +1033,14 @@ describe('two-state schedule projection (backend resolveSlotState)', () => {
     const vm = liveVm({
       schedule_state: 'restricted',
       restriction_reason: 'seats_full',
-      restriction_text: '席位满',
+      restriction_text: '会话占位已满',
       restriction_scope: 'new_session',
       seats_used: 4,
       seats_max: 4,
     })
     expect(poolStatus(vm)).toMatchObject({
       key: 'seats',
-      text: '席位满',
+      text: '会话占位已满',
       cls: 'caution',
     })
     expect(fleetGroup(vm)).toBe('available')

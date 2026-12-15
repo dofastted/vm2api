@@ -1,0 +1,1548 @@
+//! Proxy pool routes (`/api/panel/proxies*`, `POST /api/panel/vms/:id/allocate-proxy`,
+//! `GET /api/panel/outbound-profile`), `panel-routes.mjs:11139-11142,11595-12137`.
+//!
+//! **Exit rule.** Every change of a slot's `vm.proxy` goes through the vm2-slot exit controller
+//! ([`vm2_slot::exit_control::ExitController`]): `bind`, `unbind`, `allocate-proxy`, a connection
+//! edit (`PUT /proxies/:id`) and `import` with `bind_vm_id` are its explicit doors and each writes
+//! an [`ExitAudit`]. Nothing here writes `vm.proxy` itself. Deleting a proxy keeps `vm.proxy` and
+//! marks the slot `proxy_required` (D14); unbinding marks `exit_released` (D15); a probe-dead proxy
+//! keeps its binding (D13). These are the approved differences from Node
+//! (vm2-slot `DIFFERENCES.md` D1/D13–D16, vm2-panel `DIFFERENCES.md` P7-*).
+//!
+//! Host-side follow-ups (`ensureProxyEgress` / `stopProxyEgress` / reload) are handed to the
+//! [`EgressRunner`] port; probes / geo / anthropic checks to the [`ProxyNet`] port.
+
+use super::RequestMeta;
+use super::p7util::{decoded_segment, deps_or_500, raw_segment};
+use super::proxy_view::{SlotFacts, SnapshotInput, panel_snapshot, public_config, public_proxy};
+use crate::auth::AuthContext;
+use crate::body::read_json_body;
+use crate::p7::P7Deps;
+use crate::response::{json, ok};
+use crate::routes::spec::Method;
+use crate::state::PanelState;
+use async_trait::async_trait;
+use axum::Extension;
+use axum::body::Body;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{MethodRouter, delete, get, post, put};
+use http::StatusCode;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use vm2_slot::exit_control::{ControlError, EgressAction, ExitAudit, ExitController, SlotRecords};
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_slot::json_bridge::{from_serde, obj_from_serde, obj_to_serde, to_serde};
+use vm2_slot::naming::{LOCAL_EGRESS_ID, is_local_egress_proxy, network_name};
+use vm2_slot::proxy_pool::{Pool, PoolError, proxy_scheme};
+
+pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
+    vec![
+        (
+            Method::Get,
+            "/api/panel/outbound-profile",
+            get(outbound_profile),
+        ),
+        (Method::Get, "/api/panel/proxies", get(list)),
+        (Method::Post, "/api/panel/proxies/local", post(ensure_local)),
+        (Method::Post, "/api/panel/proxies/import", post(import)),
+        (Method::Post, "/api/panel/proxies/geo", post(geo_all)),
+        (Method::Post, "/api/panel/proxies/probe", post(probe_all)),
+        (Method::Get, "/api/panel/proxies/config", get(get_config)),
+        (Method::Put, "/api/panel/proxies/config", put(put_config)),
+        (Method::Put, "/api/panel/proxies/:id", put(update)),
+        (Method::Delete, "/api/panel/proxies/:id", delete(remove)),
+        (Method::Post, "/api/panel/proxies/:id/reveal", post(reveal)),
+        (
+            Method::Post,
+            "/api/panel/proxies/:id/probe",
+            post(probe_one),
+        ),
+        (
+            Method::Post,
+            "/api/panel/proxies/:id/anthropic-probe",
+            post(anthropic_probe),
+        ),
+        (Method::Post, "/api/panel/proxies/:id/geo", post(geo_one)),
+        (Method::Post, "/api/panel/proxies/:id/enable", post(enable)),
+        (
+            Method::Post,
+            "/api/panel/proxies/:id/disable",
+            post(disable),
+        ),
+        (Method::Post, "/api/panel/proxies/:id/bind", post(bind)),
+        (Method::Post, "/api/panel/proxies/:id/unbind", post(unbind)),
+        (
+            Method::Post,
+            "/api/panel/vms/:id/allocate-proxy",
+            post(allocate),
+        ),
+    ]
+}
+
+// ----------------------------------------------------------------------------- ports
+
+/// Slot records the exit controller reads and writes (`vms/<id>.json`; vm2d passes the slot
+/// package's file store, tests an in-memory map).
+pub struct SharedSlots {
+    inner: Box<dyn SlotRecords + Send + Sync>,
+    now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
+impl SharedSlots {
+    pub fn new(
+        inner: Box<dyn SlotRecords + Send + Sync>,
+        now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        Self { inner, now_ms }
+    }
+}
+
+impl SlotRecords for SharedSlots {
+    fn get(&self, id: &str) -> Option<JsObject> {
+        self.inner.get(id)
+    }
+    fn ids(&self) -> Vec<String> {
+        self.inner.ids()
+    }
+    /// Every record write gets `updated_at` like Node's `patchVmRecord` (`bindVmProxy` stamps it
+    /// even when the binding is unchanged).
+    fn put(&mut self, id: &str, mut vm: JsObject) {
+        vm.set(
+            "updated_at",
+            vm2_slot::jscompat_local::time::iso_from_ms((self.now_ms)()),
+        );
+        self.inner.put(id, vm)
+    }
+    fn remove(&mut self, id: &str) {
+        self.inner.remove(id)
+    }
+}
+
+/// Persistence of the pool (`proxies` rows + `settings.proxy_pool_config`).
+#[async_trait]
+pub trait ProxyPersistence: Send + Sync {
+    /// Write rows that changed since the last save and delete rows that are gone (Node
+    /// `_flushPgDiff`), then the config when it changed.
+    async fn save(&self, rows: &[JsObject], config: &JsObject) -> Result<(), String>;
+}
+
+/// The host side of an exit (vm2-slot `egress::ops`: kin-egress networks / helpers, slot reloads).
+#[async_trait]
+pub trait EgressRunner: Send + Sync {
+    /// `false` = test mode (Node `KIN_CRS_MOCK=1`): no slot reloads and no helper restarts for
+    /// edits / DNS changes. Production is always live.
+    fn live(&self) -> bool;
+    /// `ensureProxyEgress(proxy)`; `Err(error)` on failure.
+    async fn ensure(&self, proxy_id: &str) -> Result<(), String>;
+    /// `stopProxyEgress(proxyId)`.
+    async fn stop(&self, proxy_id: &str);
+    /// For a running slot: `setScheduleHold(maintenance, { tag: hold_tag })` → `reloadSlotReady` →
+    /// on success `restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })`; `{ ok, error }`.
+    async fn reload_slot(&self, vm_id: &str, hold_tag: &str) -> Value;
+    /// `slotEgressFollowsProxy(vmId, proxyId)` (puts a maintenance hold when the container stayed
+    /// on its old network).
+    async fn follows(&self, vm_id: &str, proxy_id: &str) -> Value;
+    /// `slotsStillOnEgress(proxyId)`: slot ids whose container is still attached to the exit network.
+    async fn slots_still_on(&self, network: &str) -> Vec<String>;
+    /// Shared-egress reload after a DNS change; `None` when skipped.
+    async fn reload_shared(&self, dns_primary: &Value) -> Option<Value>;
+    /// `syncIpv6ProxyEgress` after `ipv6_enabled` changed.
+    async fn sync_ipv6(&self) -> Vec<Value>;
+}
+
+/// Runs `Ensure` / `Stop` (Node calls these with `egressEnabled()`, which is always true).
+async fn run_exit_actions(egress: &dyn EgressRunner, actions: &[EgressAction]) {
+    for a in actions {
+        match a {
+            EgressAction::Ensure(id) => {
+                let _ = egress.ensure(id).await;
+            }
+            EgressAction::Stop(id) => egress.stop(id).await,
+            EgressAction::ReloadSlot(_) => {}
+        }
+    }
+}
+
+/// The maintenance-hold tag of a rebind / allocate / import-bind reload (Node
+/// panel-routes.mjs:11694, :12027, :12132; a proxy edit uses `proxy_edit_worker_reload`, :11839).
+const HOLD_TAG_REBIND: &str = "proxy_rebind_worker_reload";
+
+/// `vm?.status === 'running' && KIN_CRS_MOCK !== '1'` → reload; `None` otherwise.
+async fn reload_if_running(
+    svc: &ProxyService,
+    status: Option<String>,
+    vm_id: &str,
+    hold_tag: &str,
+) -> Option<Value> {
+    if status.as_deref() == Some("running") && svc.egress.live() {
+        Some(svc.egress.reload_slot(vm_id, hold_tag).await)
+    } else {
+        None
+    }
+}
+
+fn vm_status(ctl: &ExitController<SharedSlots>, vm_id: &str) -> Option<String> {
+    ctl.slots.get(vm_id).and_then(|vm| {
+        vm.get("status")
+            .and_then(JsValue::as_str)
+            .map(str::to_owned)
+    })
+}
+
+/// Network checks through a proxy (probe, geo, api.anthropic.com). The production implementation
+/// lives with the probe loop; the answers are Node's result objects.
+#[async_trait]
+pub trait ProxyNet: Send + Sync {
+    async fn probe(&self, svc: &ProxyService, id: &str) -> Value;
+    async fn probe_all(&self, svc: &ProxyService) -> Value;
+    async fn anthropic(&self, svc: &ProxyService, id: &str) -> Value;
+    async fn geo(&self, svc: &ProxyService, id: &str, force: bool) -> Value;
+    async fn geo_all(&self, svc: &ProxyService, only_enabled: bool, force: bool) -> Value;
+}
+
+/// Cluster nodes for the proxy views (`clusterManager.list()`: `{ id, label, ... }`).
+pub trait NodeList: Send + Sync {
+    fn nodes(&self) -> Vec<Value>;
+}
+
+/// The proxy pool + exit controller, one writer at a time (Node's single proxy-pool owner).
+pub struct ProxyService {
+    pub ctl: Mutex<ExitController<SharedSlots>>,
+    pub persistence: Arc<dyn ProxyPersistence>,
+    pub egress: Arc<dyn EgressRunner>,
+    pub net: Arc<dyn ProxyNet>,
+    pub nodes: Arc<dyn NodeList>,
+    /// In-memory api.anthropic.com results (`_anthropicResults`), never persisted.
+    pub anthropic: parking_lot::Mutex<HashMap<String, Value>>,
+    /// Exit audit sink (lifecycle events); every explicit command lands here.
+    pub audit: Arc<dyn Fn(&ExitAudit) + Send + Sync>,
+}
+
+impl ProxyService {
+    pub fn new(
+        pool: Pool,
+        slots: SharedSlots,
+        persistence: Arc<dyn ProxyPersistence>,
+        egress: Arc<dyn EgressRunner>,
+        net: Arc<dyn ProxyNet>,
+        nodes: Arc<dyn NodeList>,
+    ) -> Self {
+        Self {
+            ctl: Mutex::new(ExitController::new(pool, slots)),
+            persistence,
+            egress,
+            net,
+            nodes,
+            anthropic: parking_lot::Mutex::new(HashMap::new()),
+            audit: Arc::new(|_| {}),
+        }
+    }
+
+    async fn save(&self, ctl: &ExitController<SharedSlots>) -> Result<(), String> {
+        self.persistence
+            .save(ctl.pool.rows(), &ctl.pool.config)
+            .await
+    }
+
+    /// vm2d activation (server.mjs:941-951 + `syncNodeLocalEgress` :1870-1881): an empty pool gets
+    /// `px-local` (first install: a slot needs an exit to boot), then one local row per cluster
+    /// node. Node also runs `adoptNodeLocalBindings()` here, which moves slots off another
+    /// machine's local row and rewrites their `vm.proxy`; that is an automatic exit change and is
+    /// **not** done (user rule: never auto-rebind; vm2-panel DIFFERENCES P7-4). Returns whether
+    /// `px-local` was created (the caller then ensures its egress).
+    pub async fn bootstrap(&self) -> Result<bool, String> {
+        let nodes = self.nodes.nodes();
+        let mut ctl = self.ctl.lock().await;
+        let created = ctl.pool.rows().is_empty();
+        if created {
+            ctl.pool.pool.ensure_local_for_node(None);
+        }
+        sync_local_nodes(&mut ctl, &nodes);
+        self.save(&ctl).await?;
+        drop(ctl);
+        if created {
+            let _ = self.egress.ensure(LOCAL_EGRESS_ID).await;
+        }
+        Ok(created)
+    }
+
+    fn emit(&self, audits: &[ExitAudit]) {
+        for a in audits {
+            (self.audit)(a);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------- helpers
+
+fn not_found(code: &str) -> Response {
+    json(
+        StatusCode::NOT_FOUND,
+        &json!({ "ok": false, "error": { "type": "not_found_error", "code": code, "message": code } }),
+    )
+}
+
+fn ipv6_disabled(code: &Value) -> Response {
+    json(
+        StatusCode::CONFLICT,
+        &json!({ "ok": false, "error": { "code": code, "message": "IPv6 已关闭，请在设置 → SOCKS5 开启 IPv6 代理出口" } }),
+    )
+}
+
+fn service(deps: &P7Deps) -> Option<Arc<ProxyService>> {
+    deps.proxies.clone()
+}
+
+/// The identity as `panelIdentity(req)` sees it.
+fn role_of(auth: &AuthContext) -> String {
+    auth.identity().role.as_str().to_owned()
+}
+
+fn actor_of(auth: &AuthContext) -> String {
+    let id = auth.identity();
+    id.user
+        .clone()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| id.role.as_str().to_owned())
+}
+
+struct Ctx {
+    deps: P7Deps,
+    svc: Arc<ProxyService>,
+}
+
+fn ctx(state: &PanelState) -> Result<Ctx, Box<Response>> {
+    let missing = || Box::new(crate::p7::missing());
+    let deps = deps_or_500(state).ok_or_else(missing)?;
+    let svc = service(&deps).ok_or_else(missing)?;
+    Ok(Ctx { deps, svc })
+}
+
+async fn facts_vms(deps: &P7Deps) -> Vec<Value> {
+    deps.slots.list().await
+}
+
+fn public_row(
+    svc: &ProxyService,
+    ctl: &ExitController<SharedSlots>,
+    row: &JsObject,
+    vms: &[Value],
+    nodes: &[Value],
+) -> Value {
+    let anthropic = anthropic_of(svc, row);
+    public_proxy(
+        row,
+        &ctl.pool.config,
+        &SlotFacts { vms, nodes },
+        anthropic.as_ref(),
+    )
+}
+
+/// `_anthropicResultOf(p)`: only while the row's endpoint is the one that was checked.
+fn anthropic_of(svc: &ProxyService, row: &JsObject) -> Option<Value> {
+    let id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
+    let hit = svc.anthropic.lock().get(&id).cloned()?;
+    let key = endpoint_key(row);
+    if hit.get("endpoint").and_then(Value::as_str) != Some(key.as_str()) {
+        return None;
+    }
+    let mut view = hit.as_object().cloned().unwrap_or_default();
+    view.remove("endpoint");
+    Some(Value::Object(view))
+}
+
+fn endpoint_key(row: &JsObject) -> String {
+    vm2_slot::socks::socks_proxy_url(Some(&JsValue::Object(row.clone())), "socks5h")
+        .unwrap_or_default()
+}
+
+/// `readBody(req, max)` → the handler's Node error on failure.
+async fn body_or_error(body: Body, max: usize) -> Result<Value, Box<Response>> {
+    read_json_body(body, max)
+        .await
+        .map_err(|e| Box::new(e.into_response()))
+}
+
+/// `readBody(req, max).catch(() => ({}))`.
+async fn body_or_empty(body: Body, max: usize) -> Value {
+    read_json_body(body, max)
+        .await
+        .unwrap_or_else(|_| json!({}))
+}
+
+fn row_by_id<'a>(ctl: &'a ExitController<SharedSlots>, id: &str) -> Option<&'a JsObject> {
+    ctl.pool.pool.row(id)
+}
+
+/// `syncVmTimezoneFromProxy(..)` answer when following is off (`follow_proxy_timezone === false`).
+/// With following on, the zone is applied by the slot package (`SlotTimezone` in vm2-slot's
+/// identity sync, S2) — the panel reports what the pool knows.
+fn timezone_sync(ctl: &ExitController<SharedSlots>, vm_id: &str, proxy_id: Option<&str>) -> Value {
+    let skip = |reason: &str| json!({ "ok": false, "applied": false, "timezone": Value::Null, "reason": reason });
+    if vm_id.is_empty() {
+        return skip("vm_id_required");
+    }
+    if ctl.pool.config.get("follow_proxy_timezone") == Some(&JsValue::Bool(false)) {
+        return skip("follow_proxy_timezone_disabled");
+    }
+    let Some(vm) = ctl.slots.get(vm_id) else {
+        return skip("vm_not_found");
+    };
+    if vm.get("timezone_source").and_then(JsValue::as_str) == Some("manual") {
+        return skip("timezone_pinned");
+    }
+    let bound = proxy_id.map(str::to_owned).or_else(|| {
+        vm.get("proxy")
+            .and_then(|p| p.get("id"))
+            .map(JsValue::to_js_string)
+    });
+    let zone = bound
+        .as_deref()
+        .and_then(|id| ctl.pool.pool.row(id))
+        .and_then(|r| r.get("geo_timezone"))
+        .map(JsValue::to_js_string)
+        .map(|z| vm2_core::routing::tz::valid_timezone_str(&z))
+        .unwrap_or_default();
+    if zone.is_empty() {
+        return skip("proxy_timezone_unknown");
+    }
+    if vm.get("timezone").and_then(JsValue::as_str) == Some(zone.as_str()) {
+        return json!({ "ok": true, "applied": false, "timezone": zone, "reason": "already_current" });
+    }
+    // Writing the zone is the slot package's (identity files + running worker); the panel answer
+    // reports the decision.
+    json!({ "ok": true, "applied": true, "timezone": zone, "reason": Value::Null })
+}
+
+fn pool_error_response(e: &ControlError) -> Response {
+    match e {
+        ControlError::VmNotFound => not_found("vm_not_found"),
+        other => {
+            let code = other.to_string();
+            json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": { "type": "invalid_request_error", "code": code, "message": code } }),
+            )
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------- routes
+
+/// `GET /api/panel/outbound-profile` (`admin/outbound-profile.mjs`).
+async fn outbound_profile(State(state): State<PanelState>) -> Response {
+    let Some(deps) = deps_or_500(&state) else {
+        return crate::p7::missing();
+    };
+    json(
+        StatusCode::OK,
+        &ok(json!({ "profile": deps.routing.outbound_profile() })),
+    )
+}
+
+/// `GET /api/panel/proxies`.
+async fn list(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let role = role_of(&auth);
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let ctl = c.svc.ctl.lock().await;
+    let anthropic = |p: &JsObject| anthropic_of(&c.svc, p);
+    let input = SnapshotInput {
+        rows: ctl.pool.rows(),
+        config: &ctl.pool.config,
+        facts: SlotFacts {
+            vms: &vms,
+            nodes: &nodes,
+        },
+        probing: false,
+        anthropic: &anthropic,
+    };
+    let owner = if role == "user" {
+        auth.user_id.clone()
+    } else {
+        None
+    };
+    let mut snap = panel_snapshot(&input, &role, owner.as_deref());
+    drop(ctl);
+    if role != "admin" {
+        if let Some(Value::Object(cfg)) = snap.get_mut("config") {
+            cfg.remove("dns_primary");
+        }
+    }
+    let params = url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
+        .collect::<Vec<_>>();
+    let get = |k: &str| {
+        params
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.to_string())
+    };
+    let raw_limit = get("limit");
+    let raw_offset = get("offset");
+    let has_limit = raw_limit.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let has_offset = raw_offset.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if has_limit || has_offset {
+        let all = snap
+            .get("proxies")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let total = all.len() as f64;
+        let to_num = |s: &str| vm2_store::jscompat_local::string_to_number(s);
+        let parsed_offset = if has_offset {
+            to_num(raw_offset.as_deref().unwrap_or(""))
+        } else {
+            0.0
+        };
+        let offset = if parsed_offset.is_finite() && parsed_offset > 0.0 {
+            parsed_offset.floor()
+        } else {
+            0.0
+        };
+        let limit = if has_limit {
+            let n = to_num(raw_limit.as_deref().unwrap_or(""));
+            if n.is_finite() && n >= 1.0 {
+                n.floor().min(1000.0)
+            } else {
+                1.0
+            }
+        } else {
+            (total - offset).max(0.0)
+        };
+        let start = (offset as usize).min(all.len());
+        let end = ((offset + limit) as usize).min(all.len());
+        let page: Vec<Value> = all[start..end].to_vec();
+        let shown = page.len() as f64;
+        snap.insert("proxies".into(), Value::Array(page));
+        snap.insert(
+            "pagination".into(),
+            json!({
+                "total": total as u64,
+                "limit": limit as u64,
+                "offset": offset as u64,
+                "has_more": offset + shown < total,
+            }),
+        );
+    }
+    json(StatusCode::OK, &ok(Value::Object(snap)))
+}
+
+/// `POST /api/panel/proxies/local`: `ensureLocal()` + `syncLocalNodes(nodes)`.
+async fn ensure_local(State(state): State<PanelState>) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let mut ctl = c.svc.ctl.lock().await;
+    let created = ctl.pool.pool.row(LOCAL_EGRESS_ID).is_none();
+    ctl.pool.pool.ensure_local_for_node(None);
+    let row = ctl
+        .pool
+        .pool
+        .row(LOCAL_EGRESS_ID)
+        .cloned()
+        .unwrap_or_default();
+    let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
+    sync_local_nodes(&mut ctl, &nodes);
+    if c.svc.save(&ctl).await.is_err() {
+        return crate::response::internal_error();
+    }
+    drop(ctl);
+    if created {
+        let _ = c.svc.egress.ensure(LOCAL_EGRESS_ID).await;
+    }
+    json(
+        StatusCode::OK,
+        &ok(json!({ "ok": true, "created": created, "proxy": proxy })),
+    )
+}
+
+/// `syncLocalNodes(nodeIds)`: a local row per node once `px-local` exists; rows of removed nodes
+/// that hold no slot are dropped.
+fn sync_local_nodes(ctl: &mut ExitController<SharedSlots>, nodes: &[Value]) {
+    if ctl.pool.pool.row(LOCAL_EGRESS_ID).is_none() {
+        return;
+    }
+    let wanted: Vec<String> = nodes
+        .iter()
+        .filter_map(|n| n.get("id").and_then(Value::as_str))
+        .map(vm2_slot::naming::local_egress_id_for_node)
+        .filter(|id| id != LOCAL_EGRESS_ID)
+        .collect();
+    for id in &wanted {
+        if ctl.pool.pool.row(id).is_none() {
+            let node = vm2_slot::naming::local_egress_node_id(id);
+            ctl.pool.pool.ensure_local_for_node(node.as_deref());
+        }
+    }
+    ctl.pool.pool.rows.retain(|p| {
+        let id = p.get("id").map(JsValue::to_js_string).unwrap_or_default();
+        vm2_slot::naming::local_egress_node_id(&id).is_none()
+            || wanted.contains(&id)
+            || !vm2_slot::exit::bound_vm_ids_of(p).is_empty()
+    });
+}
+
+/// `POST /api/panel/proxies/import`.
+async fn import(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    body: Body,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let body = match body_or_error(body, 2 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let role = role_of(&auth);
+    // `body.text || body.lines || (Array.isArray(body) ? body.join('\n') : '')`
+    let text = {
+        let pick = |k: &str| body.get(k).filter(|v| vm2_store::jscompat_local::truthy(v));
+        match pick("text").or_else(|| pick("lines")) {
+            Some(v) => vm2_store::jscompat_local::to_js_string(v),
+            None => match body.as_array() {
+                Some(a) => a
+                    .iter()
+                    .map(|v| match v {
+                        Value::Null => String::new(),
+                        other => vm2_store::jscompat_local::to_js_string(other),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                None => String::new(),
+            },
+        }
+    };
+    if role == "user"
+        && auth
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        return json(
+            StatusCode::FORBIDDEN,
+            &json!({ "ok": false, "error": { "code": "proxy_owner_required", "message": "Proxy owner is required" } }),
+        );
+    }
+    let field = |k: &str| body.get(k);
+    let bind_vm_id = {
+        let v = field("bind_vm_id")
+            .filter(|v| vm2_store::jscompat_local::truthy(v))
+            .or_else(|| field("vm_id").filter(|v| vm2_store::jscompat_local::truthy(v)));
+        v.map(vm2_store::jscompat_local::to_js_string)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let default_scheme = match field("default_scheme") {
+        None | Some(Value::Null) => Some("socks5"),
+        Some(Value::String(s)) if s.is_empty() => Some("socks5"),
+        Some(v) => proxy_scheme(Some(&from_serde(v))),
+    };
+    let Some(default_scheme) = default_scheme else {
+        return json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": { "type": "invalid_request_error", "code": "invalid_scheme", "message": "default_scheme must be socks5 or http" } }),
+        );
+    };
+    let mut extra = JsObject::new();
+    extra.set("defaultScheme", default_scheme);
+    let fields = ["proxies", "entries"]
+        .iter()
+        .find_map(|k| field(k).filter(|v| vm2_store::jscompat_local::truthy(v)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    extra.set("fields", from_serde(&fields));
+    for (dst, srcs) in [
+        ("host", &["host"][..]),
+        ("port", &["port"][..]),
+        ("username", &["username", "user"][..]),
+        ("password", &["password", "pass"][..]),
+    ] {
+        // `body.username ?? body.user`
+        let v = srcs
+            .iter()
+            .find_map(|k| field(k).filter(|v| !v.is_null()))
+            .cloned();
+        if let Some(v) = v {
+            extra.set(dst, from_serde(&v));
+        }
+    }
+    let owner = if role == "user" {
+        auth.user_id
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null)
+    } else {
+        let s = field("owner_user_id")
+            .filter(|v| !v.is_null())
+            .map(vm2_store::jscompat_local::to_js_string)
+            .unwrap_or_default();
+        let t = s.trim().to_owned();
+        if t.is_empty() {
+            Value::Null
+        } else {
+            Value::String(t)
+        }
+    };
+    extra.set("ownerUserId", from_serde(&owner));
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let actor = actor_of(&auth);
+    let mut ctl = c.svc.ctl.lock().await;
+    let bind_target = (!bind_vm_id.is_empty()).then_some(bind_vm_id.as_str());
+    let (result, bound) = match ctl.import(&text, &extra, bind_target, &actor) {
+        Ok(v) => v,
+        Err(e) => return pool_error_response(&e),
+    };
+    let items: Vec<Value> = result
+        .added
+        .iter()
+        .map(|r| public_row(&c.svc, &ctl, r, &vms, &nodes))
+        .collect();
+    let skip_details: Vec<Value> = result
+        .skip_details()
+        .iter()
+        .map(|o| Value::Object(obj_to_serde(o)))
+        .collect();
+    let mut data = json!({
+        "added": result.added.len(),
+        "skipped": result.skipped.len(),
+        "items": items,
+        "skip_details": skip_details,
+        "bound": Value::Null,
+        "worker": Value::Null,
+        "timezone": Value::Null,
+    });
+    let mut reload_vm: Option<Option<String>> = None;
+    if let Some(out) = bound.as_ref() {
+        if let Some(row) = out.row.as_ref() {
+            data["bound"] = public_row(&c.svc, &ctl, row, &vms, &nodes);
+        }
+        let first = result
+            .added
+            .first()
+            .and_then(|r| r.get("id"))
+            .map(JsValue::to_js_string);
+        data["timezone"] = timezone_sync(&ctl, &bind_vm_id, first.as_deref());
+        c.svc.emit(&out.audits);
+        reload_vm = Some(vm_status(&ctl, &bind_vm_id));
+    }
+    if c.svc.save(&ctl).await.is_err() {
+        return crate::response::internal_error();
+    }
+    drop(ctl);
+    // Node does not ensure the exit on import-bind; a running slot is reloaded onto it.
+    if let Some(status) = reload_vm {
+        if let Some(w) = reload_if_running(&c.svc, status, &bind_vm_id, HOLD_TAG_REBIND).await {
+            data["worker"] = w;
+        }
+    }
+    json(StatusCode::OK, &ok(data))
+}
+
+/// `POST /api/panel/proxies/geo`.
+async fn geo_all(State(state): State<PanelState>, body: Body) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let body = body_or_empty(body, 8192).await;
+    let only_enabled = body.get("only_enabled") != Some(&Value::Bool(false));
+    let force = body.get("force") == Some(&Value::Bool(true));
+    let r = c.svc.net.geo_all(&c.svc, only_enabled, force).await;
+    json(StatusCode::OK, &ok(r))
+}
+
+/// `POST /api/panel/proxies/probe`.
+async fn probe_all(State(state): State<PanelState>) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let r = c.svc.net.probe_all(&c.svc).await;
+    json(StatusCode::OK, &ok(r))
+}
+
+/// `GET /api/panel/proxies/config`.
+async fn get_config(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let ctl = c.svc.ctl.lock().await;
+    let mut cfg = public_config(&ctl.pool.config, false);
+    drop(ctl);
+    if role_of(&auth) != "admin" {
+        cfg.remove("dns_primary");
+    }
+    json(StatusCode::OK, &ok(Value::Object(cfg)))
+}
+
+/// `PUT /api/panel/proxies/config`.
+async fn put_config(State(state): State<PanelState>, body: Body) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let body = match body_or_error(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let patch = match body.as_object() {
+        Some(o) => obj_from_serde(o),
+        None => JsObject::new(),
+    };
+    let mut ctl = c.svc.ctl.lock().await;
+    let previous_dns = ctl.pool.config.get("dns_primary").cloned();
+    let flipped = match ctl.pool.update_config(&patch) {
+        Ok(f) => f,
+        Err(e) => {
+            let (code, detail) = match &e {
+                PoolError::Invalid { code, detail } => (code.clone(), detail.clone()),
+            };
+            let mut details = Map::new();
+            details.insert("ok".into(), json!(false));
+            details.insert("error".into(), json!(code));
+            if let Some(d) = detail {
+                for (k, v) in obj_to_serde(&d) {
+                    details.insert(k, v);
+                }
+            }
+            // vm2-slot reports the code only for these two; Node adds the allowed values.
+            match code.as_str() {
+                "invalid_interval" => {
+                    details.insert("allowed".into(), json!([5, 10, 30, 60]));
+                }
+                "invalid_dns_primary" => {
+                    details.insert(
+                        "message".into(),
+                        json!("dns_primary must be auto, a built-in DNS upstream, or a valid https:// URL with a valid host and port, without userinfo, fragment, whitespace, backslash, or raw comma"),
+                    );
+                    let mut allowed = vec![json!(vm2_slot::egress::config::DNS_PRIMARY_AUTO)];
+                    allowed.extend(
+                        vm2_slot::egress::config::DNS_UPSTREAMS
+                            .iter()
+                            .map(|u| json!(u)),
+                    );
+                    details.insert("allowed".into(), Value::Array(allowed));
+                }
+                _ => {}
+            }
+            return json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": { "type": "invalid_request_error", "code": code, "message": code, "details": Value::Object(details) } }),
+            );
+        }
+    };
+    if c.svc.save(&ctl).await.is_err() {
+        return crate::response::internal_error();
+    }
+    let mut cfg = obj_to_serde(&ctl.pool.config);
+    // DNS changes reach the running egress helpers (slots stay intact). Node skips this whole
+    // block under `KIN_CRS_MOCK`; the actions are handed to the egress port.
+    let upstream_changed = patch.get("dns_primary").is_some_and(|v| !v.is_null())
+        && patch.get("dns_primary") != previous_dns.as_ref();
+    let mut actions = Vec::new();
+    let live = c.svc.egress.live();
+    if (upstream_changed || !flipped.is_empty()) && live {
+        for row in ctl.pool.rows() {
+            let id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
+            if is_local_egress_proxy(Some(&JsValue::Object(row.clone())))
+                || vm2_slot::exit::bound_vm_ids_of(row).is_empty()
+            {
+                continue;
+            }
+            if !upstream_changed && !flipped.contains(&id) {
+                continue;
+            }
+            actions.push(EgressAction::Ensure(id));
+        }
+    }
+    let dns_primary = to_serde(ctl.pool.config.get("dns_primary").unwrap_or(&JsValue::Null));
+    drop(ctl);
+    let mut egress_out = Vec::new();
+    for a in &actions {
+        if let EgressAction::Ensure(id) = a {
+            let r = c.svc.egress.ensure(id).await;
+            egress_out.push(json!({ "proxy_id": id, "ok": r.is_ok(), "error": r.err() }));
+        }
+    }
+    if (upstream_changed || !flipped.is_empty()) && live {
+        if let Some(shared) = c.svc.egress.reload_shared(&dns_primary).await {
+            egress_out.push(shared);
+        }
+    }
+    if patch.get("ipv6_enabled").is_some_and(|v| !v.is_null()) && live {
+        egress_out.extend(c.svc.egress.sync_ipv6().await);
+    }
+    cfg.insert("egress".into(), Value::Array(egress_out));
+    json(StatusCode::OK, &ok(Value::Object(cfg)))
+}
+
+/// `PUT /api/panel/proxies/:id` (the `(?!config$)` lookahead is the route table's job here).
+async fn update(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    body: Body,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let id = raw_segment(&meta.path, 4);
+    let body = match body_or_error(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let mut patch = JsObject::new();
+    if let Some(o) = body.as_object() {
+        for key in [
+            "scheme",
+            "host",
+            "port",
+            "username",
+            "password",
+            "label",
+            "domain_forward",
+            "dns_disable_svcb_https",
+        ] {
+            if let Some(v) = o.get(key) {
+                patch.set(key, from_serde(v));
+            }
+        }
+    }
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let actor = actor_of(&auth);
+    let mut ctl = c.svc.ctl.lock().await;
+    let out = match ctl.explicit_update_proxy(&id, &patch, &actor) {
+        Ok(o) => o,
+        Err(e) => {
+            let code = e.to_string();
+            let (status, kind) = if code == "proxy_not_found" {
+                (StatusCode::NOT_FOUND, "not_found_error")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid_request_error")
+            };
+            return json(
+                status,
+                &json!({ "ok": false, "error": { "type": kind, "code": code, "message": code } }),
+            );
+        }
+    };
+    c.svc.emit(&out.audits);
+    let row = out.row.clone().unwrap_or_default();
+    let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
+    // Node lists the slots the row names (`result.proxy.bound_vm_ids`); the controller rewrote
+    // every slot whose record names the row (D16) and audited each.
+    let listed = vm2_slot::exit::bound_vm_ids_of(&row);
+    let connection_changed = !out.audits.is_empty()
+        || out
+            .egress
+            .iter()
+            .any(|a| matches!(a, EgressAction::ReloadSlot(_)));
+    let statuses: Vec<(String, Option<String>)> = listed
+        .iter()
+        .map(|v| (v.clone(), vm_status(&ctl, v)))
+        .collect();
+    if c.svc.save(&ctl).await.is_err() {
+        return crate::response::internal_error();
+    }
+    drop(ctl);
+    let live = c.svc.egress.live();
+    let mut egress = Value::Null;
+    if live && !listed.is_empty() {
+        if let Some(EgressAction::Ensure(pid)) = out
+            .egress
+            .iter()
+            .find(|a| matches!(a, EgressAction::Ensure(_)))
+        {
+            let r = c.svc.egress.ensure(pid).await;
+            egress = json!({ "ok": r.is_ok(), "error": r.err().map(|e| if e.is_empty() { "egress_restart_failed".to_owned() } else { e }) });
+        }
+    }
+    let mut workers = Vec::new();
+    if connection_changed {
+        for (vm_id, status) in statuses {
+            match reload_if_running(&c.svc, status, &vm_id, "proxy_edit_worker_reload").await {
+                Some(r) => {
+                    let ok_flag = r.get("ok") == Some(&Value::Bool(true));
+                    workers.push(json!({ "vm_id": vm_id, "ok": ok_flag, "error": if ok_flag { Value::Null } else { r.get("error").cloned().unwrap_or(Value::Null) } }));
+                }
+                None => workers.push(json!({ "vm_id": vm_id, "ok": true, "error": Value::Null })),
+            }
+        }
+    }
+    json(
+        StatusCode::OK,
+        &ok(json!({ "proxy": proxy, "workers": workers, "egress": egress })),
+    )
+}
+
+/// `POST /api/panel/proxies/:id/reveal` — the one endpoint that returns credentials (URI only).
+async fn reveal(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let id = raw_segment(&meta.path, 4);
+    let ctl = c.svc.ctl.lock().await;
+    let Some(row) = row_by_id(&ctl, &id).cloned() else {
+        return json(
+            StatusCode::NOT_FOUND,
+            &json!({ "ok": false, "error": { "type": "not_found_error", "code": "proxy_not_found", "message": "proxy not found" } }),
+        );
+    };
+    drop(ctl);
+    let full = vm2_slot::exit_control::with_auth(&row);
+    json(
+        StatusCode::OK,
+        &json!({ "ok": true, "id": to_serde(full.get("id").unwrap_or(&JsValue::Null)), "uri": to_serde(full.get("url").unwrap_or(&JsValue::Null)) }),
+    )
+}
+
+/// `POST /api/panel/proxies/:id/probe`.
+async fn probe_one(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let id = raw_segment(&meta.path, 4);
+    let r = c.svc.net.probe(&c.svc, &id).await;
+    if r.pointer("/probe/scope").and_then(Value::as_str) == Some("policy") {
+        return ipv6_disabled(r.pointer("/probe/error").unwrap_or(&Value::Null));
+    }
+    if r.get("ok") != Some(&Value::Bool(true)) {
+        return not_found(r.get("error").and_then(Value::as_str).unwrap_or(""));
+    }
+    json(StatusCode::OK, &ok(r))
+}
+
+/// `POST /api/panel/proxies/:id/anthropic-probe` (informational; a failed check is a 200).
+async fn anthropic_probe(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let id = raw_segment(&meta.path, 4);
+    let r = c.svc.net.anthropic(&c.svc, &id).await;
+    if r.get("ok") != Some(&Value::Bool(true)) {
+        return not_found(r.get("error").and_then(Value::as_str).unwrap_or(""));
+    }
+    if r.pointer("/anthropic/scope").and_then(Value::as_str) == Some("policy") {
+        return ipv6_disabled(r.pointer("/anthropic/error").unwrap_or(&Value::Null));
+    }
+    json(
+        StatusCode::OK,
+        &ok(
+            json!({ "proxy": r.get("proxy").cloned().unwrap_or(Value::Null), "anthropic": r.get("anthropic").cloned().unwrap_or(Value::Null) }),
+        ),
+    )
+}
+
+/// `POST /api/panel/proxies/:id/geo`.
+async fn geo_one(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let id = raw_segment(&meta.path, 4);
+    let body = body_or_empty(body, 8192).await;
+    let force = body.get("force") != Some(&Value::Bool(false));
+    let r = c.svc.net.geo(&c.svc, &id, force).await;
+    let error = r.get("error").and_then(Value::as_str).unwrap_or("");
+    if error == "ipv6_disabled" {
+        return ipv6_disabled(&json!(error));
+    }
+    let ok_flag = r.get("ok") == Some(&Value::Bool(true));
+    if !ok_flag && error == "proxy_not_found" {
+        return not_found(error);
+    }
+    if !ok_flag {
+        let msg = match r.get("error") {
+            Some(v) if vm2_store::jscompat_local::truthy(v) => {
+                vm2_store::jscompat_local::to_js_string(v)
+            }
+            _ => "geo lookup failed".to_owned(),
+        };
+        let msg = crate::jscompat_local::js_slice_utf16(&msg, 200).to_owned();
+        return json(
+            StatusCode::BAD_GATEWAY,
+            &json!({ "ok": false, "error": { "type": "upstream_error", "code": "geo_lookup_failed", "message": msg, "details": { "proxy": r.get("proxy").cloned().filter(vm2_store::jscompat_local::truthy).unwrap_or(Value::Null) } } }),
+        );
+    }
+    // A slot already bound to this proxy adopts the freshly learned zone (no new lookup).
+    let ctl = c.svc.ctl.lock().await;
+    let mut timezones = Vec::new();
+    for vm in r
+        .pointer("/proxy/bound_vm_ids")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let vm_id = vm2_store::jscompat_local::to_js_string(&vm);
+        let t = timezone_sync(&ctl, &vm_id, Some(&id));
+        timezones.push(json!({ "vm_id": vm_id, "applied": t["applied"], "timezone": t["timezone"], "reason": t["reason"] }));
+    }
+    drop(ctl);
+    let mut data = r.as_object().cloned().unwrap_or_default();
+    data.insert("timezones".into(), Value::Array(timezones));
+    json(StatusCode::OK, &ok(Value::Object(data)))
+}
+
+/// `POST /api/panel/proxies/:id/enable` (lifts only the hold this proxy put on its slots).
+async fn enable(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    set_enabled(state, meta, true).await
+}
+
+/// `POST /api/panel/proxies/:id/disable` (bindings stay; slots get a `proxy_cooldown` hold).
+async fn disable(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    set_enabled(state, meta, false).await
+}
+
+async fn set_enabled(state: PanelState, meta: RequestMeta, on: bool) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let id = raw_segment(&meta.path, 4);
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let mut ctl = c.svc.ctl.lock().await;
+    let row = match ctl.set_enabled(&id, on) {
+        Ok(r) => r,
+        Err(e) => return not_found(&e.to_string()),
+    };
+    let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
+    if c.svc.save(&ctl).await.is_err() {
+        return crate::response::internal_error();
+    }
+    json(StatusCode::OK, &ok(proxy))
+}
+
+/// `POST /api/panel/proxies/:id/bind { vm_id }` — explicit operator rebind (audited).
+async fn bind(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    body: Body,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let id = raw_segment(&meta.path, 4);
+    let body = match body_or_error(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let vm_id = match body.get("vm_id") {
+        Some(v) if vm2_store::jscompat_local::truthy(v) => {
+            vm2_store::jscompat_local::to_js_string(v)
+        }
+        _ => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": { "type": "invalid_request_error", "code": "missing_field", "message": "vm_id required", "param": "vm_id" } }),
+            );
+        }
+    };
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let actor = actor_of(&auth);
+    let mut ctl = c.svc.ctl.lock().await;
+    let limit = super::proxy_view::clamp_bind_limit(ctl.pool.config.get("bind_limit"), 5.0);
+    let out = match ctl.explicit_bind(&id, &vm_id, &actor) {
+        Ok(o) => o,
+        Err(e) => return bind_error(&ctl, &id, &vm_id, e, limit),
+    };
+    c.svc.emit(&out.audits);
+    let row = out.row.clone().unwrap_or_default();
+    let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
+    let bound_id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
+    let timezone = timezone_sync(&ctl, &vm_id, Some(&id));
+    let status = vm_status(&ctl, &vm_id);
+    if c.svc.save(&ctl).await.is_err() {
+        return crate::response::internal_error();
+    }
+    drop(ctl);
+    run_exit_actions(c.svc.egress.as_ref(), &out.egress).await;
+    let worker = reload_if_running(&c.svc, status, &vm_id, HOLD_TAG_REBIND)
+        .await
+        .unwrap_or(Value::Null);
+    let egress = c.svc.egress.follows(&vm_id, &bound_id).await;
+    json(
+        StatusCode::OK,
+        &ok(json!({ "proxy": proxy, "worker": worker, "timezone": timezone, "egress": egress })),
+    )
+}
+
+/// Node's 400 for a refused bind (`{ ok:false, error, ...details }`).
+fn bind_error(
+    ctl: &ExitController<SharedSlots>,
+    proxy_id: &str,
+    vm_id: &str,
+    e: ControlError,
+    limit: f64,
+) -> Response {
+    use vm2_slot::exit::BindError;
+    let mut details = Map::new();
+    details.insert("ok".into(), json!(false));
+    let (code, message) = match &e {
+        ControlError::VmNotFound => {
+            // Node binds rows to unknown slot ids as well (bindVmProxy is then a no-op); the
+            // Rust controller refuses: there is no record to write.
+            ("vm_not_found".to_owned(), "vm_not_found".to_owned())
+        }
+        ControlError::Pool(code) => {
+            let msg = match code.as_str() {
+                "proxy_bind_limit" => format!("SOCKS5 最多绑定 {} 台虚拟机", limit as u32),
+                "local_proxy_node_mismatch" => "本地代理只能绑定到它所在 VPS 上的槽位".to_owned(),
+                other => other.to_owned(),
+            };
+            (code.clone(), msg)
+        }
+        other => (other.to_string(), other.to_string()),
+    };
+    details.insert("error".into(), json!(code));
+    match code.as_str() {
+        "proxy_bind_limit" => {
+            let bound = ctl
+                .pool
+                .pool
+                .row(proxy_id)
+                .map(vm2_slot::exit::bound_vm_ids_of)
+                .unwrap_or_default();
+            details.insert("max".into(), json!(limit as u32));
+            details.insert("kind".into(), json!("claude"));
+            details.insert("bound_vm_ids".into(), json!(bound));
+        }
+        "local_proxy_node_mismatch" => {
+            let node = ctl.slots.get(vm_id).and_then(|vm| {
+                vm.get("node_id")
+                    .filter(|v| v.truthy())
+                    .map(JsValue::to_js_string)
+            });
+            details.insert(
+                "expected".into(),
+                json!(vm2_slot::naming::local_egress_id_for_node(
+                    node.as_deref().unwrap_or("")
+                )),
+            );
+        }
+        _ => {}
+    }
+    let _ = BindError::NotFound;
+    json(
+        StatusCode::BAD_REQUEST,
+        &json!({ "ok": false, "error": { "type": "invalid_request_error", "code": code, "message": message, "details": Value::Object(details) } }),
+    )
+}
+
+/// `POST /api/panel/proxies/:id/unbind { vm_id? }` — explicit release (slots become
+/// `proxy_required` with `exit_released:<id>`; boot will not pick another exit).
+async fn unbind(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    body: Body,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let id = raw_segment(&meta.path, 4);
+    let body = match body_or_error(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let vm_id = match body.get("vm_id") {
+        Some(v) if vm2_store::jscompat_local::truthy(v) => {
+            vm2_store::jscompat_local::to_js_string(v).trim().to_owned()
+        }
+        _ => String::new(),
+    };
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let actor = actor_of(&auth);
+    let mut ctl = c.svc.ctl.lock().await;
+    let target = (!vm_id.is_empty()).then_some(vm_id.as_str());
+    let out = match ctl.explicit_unbind(&id, target, &actor) {
+        Ok(o) => o,
+        Err(e) => return not_found(&e.to_string()),
+    };
+    c.svc.emit(&out.audits);
+    let row = out.row.clone().unwrap_or_default();
+    let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
+    if c.svc.save(&ctl).await.is_err() {
+        return crate::response::internal_error();
+    }
+    drop(ctl);
+    run_exit_actions(c.svc.egress.as_ref(), &out.egress).await;
+    json(StatusCode::OK, &ok(proxy))
+}
+
+/// `DELETE /api/panel/proxies/:id`: refused while a running slot is still attached to the exit;
+/// bound slots keep `vm.proxy` and become `proxy_required` (D14).
+async fn remove(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let id = meta.path.rsplit('/').next().unwrap_or("").to_owned();
+    let attached = c.svc.egress.slots_still_on(&network_name(&id)).await;
+    if !attached.is_empty() {
+        return json(
+            StatusCode::CONFLICT,
+            &json!({ "ok": false, "error": {
+                "type": "invalid_request_error",
+                "code": "proxy_still_in_use",
+                "message": format!("仍有运行中的槽位在使用这个出口：{}。请先在这些槽位上点「恢复服务」让它们换到新出口，再删除。", attached.join("、")),
+                "details": { "vm_ids": attached },
+            } }),
+        );
+    }
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let actor = actor_of(&auth);
+    let mut ctl = c.svc.ctl.lock().await;
+    let out = match ctl.delete_proxy(&id, &[], &actor) {
+        Ok(o) => o,
+        Err(e) => return not_found(&e.to_string()),
+    };
+    c.svc.emit(&out.audits);
+    c.svc.anthropic.lock().remove(&id);
+    let row = out.row.clone().unwrap_or_default();
+    let removed = public_row(&c.svc, &ctl, &row, &vms, &nodes);
+    if c.svc.save(&ctl).await.is_err() {
+        return crate::response::internal_error();
+    }
+    drop(ctl);
+    run_exit_actions(c.svc.egress.as_ref(), &out.egress).await;
+    json(StatusCode::OK, &ok(removed))
+}
+
+/// `POST /api/panel/vms/:id/allocate-proxy` — explicit allocate (audited).
+async fn allocate(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    let c = match ctx(&state) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let Some(vm_id) = decoded_segment(&meta.path, 4).or_else(|| Some(raw_segment(&meta.path, 4)))
+    else {
+        return crate::response::internal_error();
+    };
+    let vm_id = raw_segment(&meta.path, 4)
+        .is_empty()
+        .then(String::new)
+        .unwrap_or(vm_id);
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let actor = actor_of(&auth);
+    let mut ctl = c.svc.ctl.lock().await;
+    let out = match ctl.explicit_allocate(&vm_id, &actor) {
+        Ok(o) => o,
+        Err(ControlError::VmNotFound) | Err(ControlError::Pool(_)) => {
+            return json(
+                StatusCode::CONFLICT,
+                &json!({ "ok": false, "error": { "type": "api_error", "code": "no_free_proxy", "message": "No free SOCKS5 in pool" } }),
+            );
+        }
+        Err(e) => return pool_error_response(&e),
+    };
+    c.svc.emit(&out.audits);
+    let row = out.row.clone().unwrap_or_default();
+    let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
+    let allocated = row.get("id").map(JsValue::to_js_string);
+    let timezone = timezone_sync(&ctl, &vm_id, allocated.as_deref());
+    let status = vm_status(&ctl, &vm_id);
+    if c.svc.save(&ctl).await.is_err() {
+        return crate::response::internal_error();
+    }
+    drop(ctl);
+    run_exit_actions(c.svc.egress.as_ref(), &out.egress).await;
+    let worker = reload_if_running(&c.svc, status, &vm_id, HOLD_TAG_REBIND)
+        .await
+        .unwrap_or(Value::Null);
+    json(
+        StatusCode::OK,
+        &ok(json!({ "proxy": proxy, "worker": worker, "timezone": timezone })),
+    )
+}
+
+// ----------------------------------------------------------------------------- PG persistence
+
+/// [`ProxyPersistence`] on vm2-store (`ProxyPool._flushPgDiff`, proxy-pool.mjs:787-835): config
+/// first when its JSON changed, then deletes of rows that are gone, then upserts of rows whose
+/// column values changed (`encodeProxyRow` → `proxyColumnValues`).
+/// Persisted config JSON + column fingerprints by row id.
+type Baseline = (String, Vec<(String, Vec<Option<String>>)>);
+
+pub struct PgProxyPersistence {
+    store: vm2_store::Store,
+    /// Last persisted state: config JSON + column fingerprints by id.
+    baseline: Mutex<Baseline>,
+}
+
+/// `encodeProxyRow(p)`: `{ ...p, bound_vm_id: encodeBoundVmIds(boundVmIdsOf(p)) }` as a serde row.
+fn encode_row(p: &JsObject) -> Map<String, Value> {
+    let mut m = obj_to_serde(p);
+    let ids = vm2_slot::exit::bound_vm_ids_of(p);
+    m.insert(
+        "bound_vm_id".into(),
+        vm2_slot::exit::encode_bound_vm_ids(&ids).map_or(Value::Null, Value::String),
+    );
+    m
+}
+
+fn config_key(config: &JsObject) -> String {
+    vm2_slot::jscompat_local::json::stringify(&JsValue::Object(config.clone()))
+}
+
+impl PgProxyPersistence {
+    /// `_resetPersistedBaseline()` after `loadAsync()`.
+    pub fn new(store: vm2_store::Store, rows: &[JsObject], config: &JsObject) -> Self {
+        let fps = rows
+            .iter()
+            .filter_map(|p| {
+                let id = p.get("id").filter(|v| v.truthy())?.to_js_string();
+                let fp =
+                    vm2_store::repos::proxies::proxy_column_fingerprint(&encode_row(p)).ok()?;
+                Some((id, fp))
+            })
+            .collect();
+        Self {
+            store,
+            baseline: Mutex::new((config_key(config), fps)),
+        }
+    }
+
+    /// `loadAsync()`: `{ ...DEFAULT_CONFIG, ...stored }` and the rows (`hydrateProxy` is applied
+    /// by `Pool::load`).
+    pub async fn load(
+        store: &vm2_store::Store,
+    ) -> Result<(Vec<JsObject>, Option<JsObject>), String> {
+        let repo = store.proxies();
+        let rows = repo.load_all().await.map_err(|e| e.to_string())?;
+        let cfg = repo
+            .get_config(json!({}))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            rows.iter().map(obj_from_serde).collect(),
+            cfg.as_object().map(obj_from_serde),
+        ))
+    }
+}
+
+#[async_trait]
+impl ProxyPersistence for PgProxyPersistence {
+    async fn save(&self, rows: &[JsObject], config: &JsObject) -> Result<(), String> {
+        let mut base = self.baseline.lock().await;
+        let key = config_key(config);
+        let repo = self.store.proxies();
+        if key != base.0 {
+            repo.set_config(&Value::Object(obj_to_serde(config)))
+                .await
+                .map_err(|e| e.to_string())?;
+            base.0 = key;
+        }
+        let mut live: Vec<String> = Vec::new();
+        let mut upserts: Vec<Map<String, Value>> = Vec::new();
+        let mut fps: Vec<(String, Vec<Option<String>>)> = Vec::new();
+        for p in rows {
+            let Some(id) = p
+                .get("id")
+                .filter(|v| v.truthy())
+                .map(JsValue::to_js_string)
+            else {
+                continue;
+            };
+            live.push(id.clone());
+            let enc = encode_row(p);
+            let fp = vm2_store::repos::proxies::proxy_column_fingerprint(&enc)
+                .map_err(|e| e.to_string())?;
+            if base.1.iter().find(|(k, _)| *k == id).map(|(_, v)| v) != Some(&fp) {
+                upserts.push(enc);
+                fps.push((id, fp));
+            }
+        }
+        let deletes: Vec<Value> = base
+            .1
+            .iter()
+            .filter(|(k, _)| !live.contains(k))
+            .map(|(k, _)| Value::String(k.clone()))
+            .collect();
+        let cache = self.store.cache().clone();
+        if !deletes.is_empty() {
+            repo.delete_by_ids(&deletes)
+                .await
+                .map_err(|e| e.to_string())?
+                .publish(cache.as_ref());
+            base.1.retain(|(k, _)| live.contains(k));
+        }
+        if !upserts.is_empty() {
+            repo.upsert_many(&upserts)
+                .await
+                .map_err(|e| e.to_string())?
+                .publish(cache.as_ref());
+            for (id, fp) in fps {
+                match base.1.iter_mut().find(|(k, _)| *k == id) {
+                    Some(slot) => slot.1 = fp,
+                    None => base.1.push((id, fp)),
+                }
+            }
+        }
+        Ok(())
+    }
+}

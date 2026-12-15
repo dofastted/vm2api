@@ -39,6 +39,15 @@ AGY_PATCHED_SHA256 = (
 
 AGY_DEFAULT_VERSION = "1.5.27"
 AGY_SUPPORTED = MappingProxyType({
+    "1.5.31": MappingProxyType({
+        "version": "1.5.31",
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-6688508300099584/linux-x64/cli_linux_x64.tar.gz",
+        "archive_size": 125675469,
+        "archive_sha512": "b9ac5518d117a83a2e785a9d8e82f923a3b90fc2babf412fce90d374d82627a1b40e3b54896420e70b2cb2ecbdd92ba83f14b1400ca543d377da1ade3437bb9b",
+        "binary_size": 352691176,
+        "unpatched_sha256": "e7d3e36a732ab4feca4021f6443ed154999314ae6674a250c7fee2c8acb05aec",
+        "patched_sha256": "d2f2e13412552b4d3a14ae37cfdd7963e3bc1d3e890b23444d9cc065f23a4527",
+    }),
     "1.5.27": MappingProxyType({
         "version": "1.5.27",
         "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.27-6126849739325440/linux-x64/cli_linux_x64.tar.gz",

@@ -16,14 +16,13 @@ data
 docs/images
 test
 scripts/ci
-crates
 patches
 .local
 local-src
 skills
 src/lib/oauth/auth.js
 worker/bin
-scheduler/target
+target
 *.md
 !README.md
 !CHANGELOG.md

@@ -28,6 +28,7 @@ test('generateCodexAuthUrl wraps official desktop-auth authorize URL', () => {
   assert.equal(inner.searchParams.get('client_id'), 'app_EMoamEEZ73f0CkXaXp7hrann')
   assert.equal(inner.searchParams.get('code_challenge_method'), 'S256')
   assert.equal(inner.searchParams.get('originator'), 'Codex Desktop')
+  assert.equal(inner.searchParams.get('codex_app_version'), '0.180.0')
 })
 
 test('exchangeCodexAuthCode hands the panel User-Agent to the token exchange', async () => {

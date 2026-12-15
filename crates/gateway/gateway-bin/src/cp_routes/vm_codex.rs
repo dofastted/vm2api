@@ -1,0 +1,2655 @@
+//! `vm_cluster` Wave 4.1 remaining 4 routes (brings `vm_cluster` to 158/158 = 100% ported):
+//! - `POST /api/panel/vms/:id/openai-quota/refresh`
+//! - `POST /api/panel/vms/:id/openai-quota/reset`
+//! - `POST /api/panel/vms/:id/fingerprint/reset`
+//! - `POST /api/panel/vms/:id/migrate-host`
+//!
+//! 1:1 port of:
+//! - `src/lib/admin/panel-routes.mjs:7203-7214, 8174-8335`
+//! - `src/lib/admin/panel-api.mjs:1500-1545`
+//! - `src/lib/oauth/openai-quota.mjs`
+//! - `src/lib/vm/codex-slot.mjs` (`migrateCodexSlotToHost`, `persistCodexQuotaSnapshot`, `readCodexAccounts`)
+//! - `src/lib/identity/unified-identity.mjs` (`createUnifiedComputerIdentity`, `sanitizeComputerProfileForApi`)
+
+use super::CpRoutesState;
+use crate::codex_supervisor::{
+    CODEX_KERNEL_BIN, CodexKernelMode, CodexKernelSelectionState, bundled_codex_kernel_path,
+    codex_maintenance_supported, installed_codex_path, is_codex_digest,
+    selected_codex_kernel_state, sha256_file_hex, write_codex_selection,
+};
+use crate::handover::GatewayRole;
+use axum::Extension;
+use axum::body::Body;
+use axum::response::Response;
+use axum::routing::{MethodRouter, get, post};
+use http::StatusCode;
+use parking_lot::Mutex;
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use uuid::Uuid;
+use vm2_crag::artifacts::{b64url_decode_lax, sha256_bytes, sha256_hex};
+use vm2_panel::body::read_json_body_or_empty;
+use vm2_panel::handlers::RequestMeta;
+use vm2_panel::handlers::slots::summary::summarize_vm_with_routing;
+use vm2_panel::response::{json as panel_json, ok as panel_ok};
+use vm2_panel::routes::spec::Method;
+use vm2_panel::state::PanelState;
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_slot::json_bridge::{from_serde, to_serde};
+use vm2_slot::vm_file::{Patch, is_valid_vm_id};
+use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
+
+pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+pub const CHATGPT_RESET_CREDITS_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+pub const CHATGPT_RESET_CONSUME_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
+pub const CODEX_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const CODEX_OAUTH_SCOPE: &str =
+    "openid profile email offline_access api.connectors.read api.connectors.invoke";
+pub const CODEX_OAUTH_ORIGINATOR: &str = "Codex Desktop";
+pub const CODEX_BETA: &str = "codex-1";
+pub const CODEX_DEFAULT_USER_AGENT: &str = "codex_cli_rs/0.180.0 (linux x86_64)";
+const OPENAI_QUOTA_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
+    vec![
+        (
+            Method::Get,
+            "/api/panel/kernels/codex",
+            get(codex_kernel_get),
+        ),
+        (
+            Method::Post,
+            "/api/panel/kernels/codex",
+            post(codex_kernel_post),
+        ),
+        (
+            Method::Post,
+            "/api/panel/vms/:id/openai-quota/refresh",
+            post(openai_quota_refresh),
+        ),
+        (
+            Method::Post,
+            "/api/panel/vms/:id/openai-quota/reset",
+            post(openai_quota_reset),
+        ),
+        (
+            Method::Post,
+            "/api/panel/vms/:id/fingerprint/reset",
+            post(fingerprint_reset),
+        ),
+        (
+            Method::Post,
+            "/api/panel/vms/:id/migrate-host",
+            post(migrate_host),
+        ),
+    ]
+}
+
+fn seg4(path: &str) -> String {
+    path.split('/').nth(4).unwrap_or("").to_owned()
+}
+
+fn first_non_empty(items: &[Option<&str>]) -> String {
+    for s in items.iter().flatten() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
+    String::new()
+}
+
+pub fn codex_user_agent_override(routing: &Value) -> Option<String> {
+    let raw = routing
+        .get("codex")
+        .and_then(|c| c.get("user_agent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
+    let Some(obj) = proxy.and_then(Value::as_object) else {
+        return false;
+    };
+    let id = obj.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if id.eq_ignore_ascii_case("local") || id.eq_ignore_ascii_case("direct") {
+        return true;
+    }
+    let scheme = obj
+        .get("scheme")
+        .or_else(|| obj.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let host = obj
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    scheme == "local" || host == "local"
+}
+
+pub fn host_proxy_url_for_vm(vm: &Value) -> Option<String> {
+    let proxy = vm.get("proxy")?;
+    if is_local_egress_proxy(Some(proxy)) {
+        return None;
+    }
+    if let Some(url) = proxy
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(url.to_owned());
+    }
+    let host = proxy
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = proxy.get("port").and_then(|p| {
+        p.as_u64()
+            .or_else(|| p.as_str().and_then(|s| s.parse().ok()))
+    })?;
+    let scheme = proxy
+        .get("scheme")
+        .or_else(|| proxy.get("type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("socks5h");
+    let user = proxy
+        .get("username")
+        .or_else(|| proxy.get("user"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let pass = proxy
+        .get("password")
+        .or_else(|| proxy.get("pass"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !user.is_empty() {
+        let eu: String = url::form_urlencoded::byte_serialize(user.as_bytes()).collect();
+        let ep: String = url::form_urlencoded::byte_serialize(pass.as_bytes()).collect();
+        Some(format!("{scheme}://{eu}:{ep}@{host}:{port}"))
+    } else {
+        Some(format!("{scheme}://{host}:{port}"))
+    }
+}
+
+pub fn codex_credentials_path(project_root: &Path, vm_id: &str) -> PathBuf {
+    project_root
+        .join("vms")
+        .join(vm_id)
+        .join("codex-credentials.json")
+}
+
+pub fn read_codex_accounts(project_root: &Path, vm_id: &str) -> Vec<Value> {
+    let path = codex_credentials_path(project_root, vm_id);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    parsed
+        .get("accounts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn write_codex_accounts(project_root: &Path, vm_id: &str, accounts: &[Value]) {
+    let path = codex_credentials_path(project_root, vm_id);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = json!({ "accounts": accounts });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+        let _ = vm2_core::routing::atomic_write(&path, &bytes, 0o600);
+    }
+}
+
+/// Extract `chatgpt_account_id` and `email` from an OpenAI JWT payload without signature check.
+pub fn decode_openai_jwt_claims(
+    token: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let mut parts = token.split('.');
+    let _hdr = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return (None, None, None, None);
+    };
+    let Some(bytes) = b64url_decode_lax(payload_b64) else {
+        return (None, None, None, None);
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return (None, None, None, None);
+    };
+    let auth = v.get("https://api.openai.com/auth");
+    let profile = v.get("https://api.openai.com/profile");
+    let account_id = auth
+        .and_then(|a| a.get("chatgpt_account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let plan_type = auth
+        .and_then(|a| a.get("chatgpt_plan_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let active_until = auth
+        .and_then(|a| a.get("chatgpt_subscription_active_until"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let email = profile
+        .and_then(|p| p.get("email"))
+        .or_else(|| v.get("email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (account_id, email, plan_type, active_until)
+}
+
+#[derive(Clone)]
+pub struct LoadedCodexSlot {
+    pub vm: Value,
+    pub access: String,
+    pub refresh: String,
+    pub account_id: String,
+    pub proxy_url: Option<String>,
+    pub direct: bool,
+}
+
+#[derive(Debug)]
+struct QuotaFail {
+    status: u16,
+    code: String,
+    message: String,
+}
+
+impl QuotaFail {
+    fn new(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::BAD_GATEWAY);
+        let err_type = if self.status == 404 {
+            "not_found_error"
+        } else if self.status >= 500 || self.status == 429 {
+            "upstream_error"
+        } else {
+            "invalid_request_error"
+        };
+        panel_json(
+            status,
+            &json!({
+                "ok": false,
+                "error": {
+                    "type": err_type,
+                    "code": self.code,
+                    "message": self.message,
+                }
+            }),
+        )
+    }
+}
+
+fn map_upstream_status(status: u16) -> u16 {
+    match status {
+        401 | 403 | 429 => status,
+        _ => 502,
+    }
+}
+
+fn load_codex_slot(cp: &CpRoutesState, vm_id: &str) -> Result<LoadedCodexSlot, QuotaFail> {
+    let Some(vm_obj) = cp.vm_store.read(vm_id).ok().flatten() else {
+        return Err(QuotaFail::new(404, "vm_not_found", "VM not found"));
+    };
+    let vm_js = JsValue::Object(vm_obj);
+    if !vm2_slot::kind::is_codex_vm(&vm_js) {
+        return Err(QuotaFail::new(400, "not_gpt_slot", "只有 GPT 槽支持重置券"));
+    }
+    let vm = to_serde(&vm_js);
+    let accounts = read_codex_accounts(&cp.project_root, vm_id);
+    let first = accounts.first();
+    let access = first_non_empty(&[
+        first
+            .and_then(|a| a.get("access_token"))
+            .and_then(Value::as_str),
+        vm.get("codex")
+            .and_then(|c| c.get("access_token"))
+            .and_then(Value::as_str),
+    ]);
+    let refresh = first_non_empty(&[
+        first
+            .and_then(|a| a.get("refresh_token"))
+            .and_then(Value::as_str),
+        vm.get("codex")
+            .and_then(|c| c.get("refresh_token"))
+            .and_then(Value::as_str),
+    ]);
+    if access.is_empty() && refresh.is_empty() {
+        return Err(QuotaFail::new(
+            400,
+            "no_oauth_token",
+            "GPT 槽没有 OAuth 凭证",
+        ));
+    }
+    let (jwt_acct, _, _, _) = decode_openai_jwt_claims(&access);
+    let account_id = first_non_empty(&[
+        jwt_acct.as_deref(),
+        first
+            .and_then(|a| a.get("chatgpt_account_id"))
+            .and_then(Value::as_str),
+        vm.get("codex")
+            .and_then(|c| c.get("chatgpt_account_id"))
+            .and_then(Value::as_str),
+    ]);
+    let direct = is_local_egress_proxy(vm.get("proxy"));
+    let proxy_url = host_proxy_url_for_vm(&vm);
+    Ok(LoadedCodexSlot {
+        vm,
+        access,
+        refresh,
+        account_id,
+        proxy_url,
+        direct,
+    })
+}
+
+pub struct RefreshOutcome {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub id_token: String,
+    pub expires_at: i64,
+}
+
+pub async fn refresh_codex_access_token(
+    cp: &CpRoutesState,
+    refresh_token: &str,
+    proxy_url: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<RefreshOutcome, (String, u16)> {
+    let rt = refresh_token.trim();
+    if rt.is_empty() {
+        return Err(("missing_refresh_token".into(), 400));
+    }
+    let client = cp
+        .build_http_client(proxy_url, OPENAI_QUOTA_TIMEOUT)
+        .map_err(|_| ("fetch_failed".to_owned(), 502))?;
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", rt),
+        ("client_id", CODEX_OAUTH_CLIENT_ID),
+        ("scope", CODEX_OAUTH_SCOPE),
+    ];
+    let resp = client
+        .post(CODEX_OAUTH_TOKEN_URL)
+        .header("accept", "application/json")
+        .header("user-agent", user_agent.unwrap_or(CODEX_DEFAULT_USER_AGENT))
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                ("timeout".to_owned(), 502)
+            } else {
+                ("fetch_failed".to_owned(), 502)
+            }
+        })?;
+    let status = resp.status().as_u16();
+    let payload: Value = resp.json().await.unwrap_or(Value::Null);
+    if status == 401 || status == 403 {
+        let blob = format!(
+            "{} {}",
+            payload.get("error").and_then(Value::as_str).unwrap_or(""),
+            payload
+                .get("error_description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        if blob.contains("token_revoked")
+            || blob.contains("invalidated oauth token")
+            || blob.contains("token has been revoked")
+            || blob.contains("oauth_revoked")
+        {
+            return Err(("oauth_revoked".into(), status));
+        }
+        return Err(("refresh_rejected".into(), status));
+    }
+    if status >= 400 {
+        return Err(("refresh_failed".into(), status));
+    }
+    let access = payload
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if access.is_empty() {
+        return Err(("refresh_empty".into(), status));
+    }
+    let next_refresh = payload
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(rt)
+        .to_owned();
+    let id_token = payload
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let expires_in = payload
+        .get("expires_in")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n > 0.0);
+    let expires_at = expires_in
+        .map(|s| CpRoutesState::now_ms() + (s * 1000.0) as i64)
+        .unwrap_or(0);
+    Ok(RefreshOutcome {
+        access_token: access,
+        refresh_token: next_refresh,
+        id_token,
+        expires_at,
+    })
+}
+
+pub fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
+    let mut accounts = read_codex_accounts(&cp.project_root, vm_id);
+    let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
+        decode_openai_jwt_claims(&outcome.access_token);
+    let (id_acct, id_email, id_plan, id_until) = if outcome.id_token.is_empty() {
+        (None, None, None, None)
+    } else {
+        decode_openai_jwt_claims(&outcome.id_token)
+    };
+    let account_id = jwt_acct.or(id_acct);
+    let email = jwt_email.or(id_email);
+    let plan_type = jwt_plan.or(id_plan);
+    let active_until = jwt_until.or(id_until);
+
+    let mut first = accounts
+        .first()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    first.insert("access_token".into(), json!(outcome.access_token));
+    first.insert("refresh_token".into(), json!(outcome.refresh_token));
+    if !outcome.id_token.is_empty() {
+        first.insert("id_token".into(), json!(outcome.id_token));
+    }
+    if outcome.expires_at > 0 {
+        first.insert("expires_at".into(), json!(outcome.expires_at));
+    }
+    if let Some(ref a) = account_id {
+        first.insert("chatgpt_account_id".into(), json!(a));
+    }
+    if let Some(ref e) = email {
+        first.insert("email".into(), json!(e));
+        first.insert("id".into(), json!(e));
+    }
+    if let Some(ref p) = plan_type {
+        first.insert("chatgpt_plan_type".into(), json!(p));
+    }
+    if let Some(ref u) = active_until {
+        first.insert("chatgpt_subscription_active_until".into(), json!(u));
+    }
+    if accounts.is_empty() {
+        accounts.push(Value::Object(first));
+    } else {
+        accounts[0] = Value::Object(first);
+    }
+    write_codex_accounts(&cp.project_root, vm_id, &accounts);
+
+    let _ = cp.vm_store.patch(vm_id, |rec| {
+        let mut codex = match rec.get("codex") {
+            Some(JsValue::Object(o)) => o.clone(),
+            _ => JsObject::new(),
+        };
+        if outcome.expires_at > 0 {
+            codex.set("expires_at", JsValue::Number(outcome.expires_at as f64));
+        }
+        if let Some(ref e) = email {
+            codex.set("email", JsValue::String(e.clone()));
+        }
+        if let Some(ref a) = account_id {
+            codex.set("chatgpt_account_id", JsValue::String(a.clone()));
+        }
+        if let Some(ref p) = plan_type {
+            codex.set("chatgpt_plan_type", JsValue::String(p.clone()));
+        }
+        if let Some(ref u) = active_until {
+            codex.set(
+                "chatgpt_subscription_active_until",
+                JsValue::String(u.clone()),
+            );
+        }
+        rec.set("codex", JsValue::Object(codex));
+        rec.set("updated_at", JsValue::String(CpRoutesState::now_iso()));
+        Patch::Mutated
+    });
+}
+
+fn build_quota_headers(
+    access: &str,
+    account_id: &str,
+    user_agent: Option<&str>,
+    is_json_post: bool,
+) -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    let mut h = HeaderMap::new();
+    let pairs: Vec<(&str, String)> = vec![
+        ("authorization", format!("Bearer {}", access.trim())),
+        ("accept", "application/json".into()),
+        ("openai-beta", CODEX_BETA.into()),
+        ("oai-language", "zh-CN".into()),
+        ("originator", CODEX_OAUTH_ORIGINATOR.into()),
+        ("sec-fetch-site", "none".into()),
+        ("sec-fetch-mode", "no-cors".into()),
+        ("sec-fetch-dest", "empty".into()),
+        ("priority", "u=4, i".into()),
+    ];
+    for (k, v) in pairs {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            h.insert(name, val);
+        }
+    }
+    if !account_id.is_empty() {
+        if let Ok(val) = HeaderValue::from_str(account_id) {
+            h.insert(HeaderName::from_static("chatgpt-account-id"), val);
+        }
+    }
+    if let Some(ua) = user_agent.filter(|s| !s.trim().is_empty()) {
+        if let Ok(val) = HeaderValue::from_str(ua) {
+            h.insert(HeaderName::from_static("user-agent"), val);
+        }
+    }
+    if is_json_post {
+        h.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    h
+}
+
+fn num_val(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
+        _ => None,
+    }
+}
+
+type QuotaWindowTuple = (Option<f64>, Option<i64>, Option<i64>, Option<String>);
+
+fn pick_window(w: Option<&Value>, now_ms: i64) -> Option<QuotaWindowTuple> {
+    let obj = w?.as_object()?;
+    let used = num_val(obj.get("used_percent").or_else(|| obj.get("usedPercent")));
+    let after = num_val(
+        obj.get("reset_after_seconds")
+            .or_else(|| obj.get("resetAfterSeconds")),
+    )
+    .map(|n| n.trunc() as i64);
+    let win_mins = num_val(
+        obj.get("limit_window_seconds")
+            .or_else(|| obj.get("limitWindowSeconds")),
+    )
+    .map(|s| (s / 60.0).round().max(0.0) as i64);
+    let reset_at = num_val(obj.get("reset_at").or_else(|| obj.get("resetAt")))
+        .filter(|n| *n > 0.0)
+        .map(|n| {
+            let ms = if n < 1e12 {
+                (n * 1000.0) as i64
+            } else {
+                n as i64
+            };
+            vm2_store::jscompat_local::iso_from_ms(ms)
+        })
+        .or_else(|| after.map(|s| vm2_store::jscompat_local::iso_from_ms(now_ms + s * 1000)));
+    Some((used, after, win_mins, reset_at))
+}
+
+fn build_extra_and_usage(rate_limit: &Value, now_ms: i64) -> (Map<String, Value>, Value) {
+    let primary = pick_window(
+        rate_limit
+            .get("primary_window")
+            .or_else(|| rate_limit.get("primaryWindow")),
+        now_ms,
+    );
+    let secondary = pick_window(
+        rate_limit
+            .get("secondary_window")
+            .or_else(|| rate_limit.get("secondaryWindow")),
+        now_ms,
+    );
+    let mut extra = Map::new();
+    let updated_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
+    extra.insert("codex_usage_updated_at".into(), json!(updated_iso));
+
+    let mut windows = Vec::new();
+    let mut u5h: Option<QuotaWindowTuple> = None;
+    let mut u7d: Option<QuotaWindowTuple> = None;
+
+    if let Some((used, after, mins, reset_at)) = primary.clone() {
+        extra.insert("codex_primary_used_percent".into(), json!(used));
+        extra.insert("codex_primary_reset_after_seconds".into(), json!(after));
+        extra.insert("codex_primary_window_minutes".into(), json!(mins));
+        extra.insert("codex_primary_reset_at".into(), json!(reset_at));
+        let label = match mins {
+            Some(m) if m <= 360 => {
+                u5h = Some((used, after, mins, reset_at.clone()));
+                "5h"
+            }
+            Some(m) if m >= 7200 => {
+                u7d = Some((used, after, mins, reset_at.clone()));
+                "7d"
+            }
+            _ => {
+                u7d = Some((used, after, mins, reset_at.clone()));
+                "primary"
+            }
+        };
+        windows.push(json!({
+            "role": "primary",
+            "label": label,
+            "used_percent": used,
+            "reset_after_seconds": after,
+            "window_minutes": mins,
+            "reset_at": reset_at,
+        }));
+    }
+    if let Some((used, after, mins, reset_at)) = secondary.clone() {
+        extra.insert("codex_secondary_used_percent".into(), json!(used));
+        extra.insert("codex_secondary_reset_after_seconds".into(), json!(after));
+        extra.insert("codex_secondary_window_minutes".into(), json!(mins));
+        extra.insert("codex_secondary_reset_at".into(), json!(reset_at));
+        let label = match mins {
+            Some(m) if m <= 360 => {
+                if u5h.is_none() {
+                    u5h = Some((used, after, mins, reset_at.clone()));
+                }
+                "5h"
+            }
+            Some(m) if m >= 7200 => {
+                if u7d.is_none() {
+                    u7d = Some((used, after, mins, reset_at.clone()));
+                }
+                "7d"
+            }
+            _ => {
+                if u5h.is_none() {
+                    u5h = Some((used, after, mins, reset_at.clone()));
+                }
+                "secondary"
+            }
+        };
+        windows.push(json!({
+            "role": "secondary",
+            "label": label,
+            "used_percent": used,
+            "reset_after_seconds": after,
+            "window_minutes": mins,
+            "reset_at": reset_at,
+        }));
+    }
+
+    let (u5_pct, u5_after, u5_mins, u5_at) = u5h.unwrap_or((None, None, None, None));
+    let (u7_pct, u7_after, u7_mins, u7_at) = u7d.unwrap_or((None, None, None, None));
+    extra.insert("codex_5h_used_percent".into(), json!(u5_pct));
+    extra.insert("codex_7d_used_percent".into(), json!(u7_pct));
+    extra.insert("codex_5h_reset_after_seconds".into(), json!(u5_after));
+    extra.insert("codex_7d_reset_after_seconds".into(), json!(u7_after));
+    extra.insert("codex_5h_window_minutes".into(), json!(u5_mins));
+    extra.insert("codex_7d_window_minutes".into(), json!(u7_mins));
+    extra.insert("codex_5h_reset_at".into(), json!(u5_at));
+    extra.insert("codex_7d_reset_at".into(), json!(u7_at));
+
+    let extra_val = Value::Object(extra.clone());
+    let mut usage = vm2_schedcfg::codex::build_codex_usage_view(Some(&extra_val), now_ms as f64);
+    if let Some(obj) = usage.as_object_mut() {
+        obj.insert("updated_at".into(), json!(updated_iso));
+        if let Some(q) = obj.get_mut("quota").and_then(Value::as_object_mut) {
+            q.insert("used_5h_percent".into(), json!(u5_pct));
+            q.insert("used_7d_percent".into(), json!(u7_pct));
+            q.insert("reset_5h_seconds".into(), json!(u5_after));
+            q.insert("reset_7d_seconds".into(), json!(u7_after));
+            q.insert("window_5h_minutes".into(), json!(u5_mins));
+            q.insert("window_7d_minutes".into(), json!(u7_mins));
+            q.insert("reset_5h_at".into(), json!(u5_at));
+            q.insert("reset_7d_at".into(), json!(u7_at));
+            q.insert("updated_at".into(), json!(updated_iso));
+        }
+    }
+    (extra, usage)
+}
+
+fn parse_reset_credits(usage_payload: &Value, detail_payload: Option<&Value>) -> Value {
+    let extract_rows = |arr: &Vec<Value>| -> Vec<Value> {
+        arr.iter()
+            .filter_map(|row| {
+                let obj = row.as_object()?;
+                let rtype = obj
+                    .get("reset_type")
+                    .or_else(|| obj.get("resetType"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !rtype.is_empty() && !rtype.eq_ignore_ascii_case("codex_rate_limits") {
+                    return None;
+                }
+                let st = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !st.is_empty() && !st.eq_ignore_ascii_case("available") {
+                    return None;
+                }
+                let exp = obj
+                    .get("expires_at")
+                    .or_else(|| obj.get("expiresAt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(json!({ "expires_at": exp }))
+            })
+            .collect()
+    };
+
+    let usage_rc = usage_payload
+        .get("rate_limit_reset_credits")
+        .or_else(|| usage_payload.get("rateLimitResetCredits"));
+    let mut available_count: i64 = usage_rc
+        .and_then(|u| num_val(u.get("available_count").or_else(|| u.get("availableCount"))))
+        .map(|n| n.trunc() as i64)
+        .unwrap_or(0);
+    let mut credits: Vec<Value> = usage_rc
+        .and_then(|u| u.get("credits"))
+        .and_then(Value::as_array)
+        .map(extract_rows)
+        .unwrap_or_default();
+
+    if let Some(detail) = detail_payload {
+        if let Some(arr) = detail.as_array() {
+            credits = extract_rows(arr);
+            available_count = credits.len() as i64;
+        } else if let Some(obj) = detail.as_object() {
+            let list_val = obj
+                .get("credits")
+                .or_else(|| obj.get("rate_limit_reset_credits"))
+                .or_else(|| obj.get("items"))
+                .or_else(|| obj.get("data"));
+            let list_present = list_val.is_some();
+            if let Some(arr) = list_val.and_then(Value::as_array) {
+                credits = extract_rows(arr);
+            }
+            if let Some(cnt) = num_val(
+                obj.get("available_count")
+                    .or_else(|| obj.get("availableCount")),
+            ) {
+                available_count = cnt.trunc() as i64;
+            } else if list_present {
+                available_count = credits.len() as i64;
+            }
+        }
+    }
+
+    json!({
+        "available_count": available_count.max(0),
+        "credits": credits,
+        "fetched_at": CpRoutesState::now_iso(),
+    })
+}
+
+fn normalize_codex_credits(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
+    let obj = raw?.as_object()?;
+    let parse_flag = |v: Option<&Value>| -> Option<bool> {
+        match v? {
+            Value::Bool(b) => Some(*b),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => None,
+            },
+            Value::Number(n) => Some(n.as_f64().unwrap_or(0.0) != 0.0),
+            _ => None,
+        }
+    };
+    let has_credits = parse_flag(obj.get("has_credits").or_else(|| obj.get("hasCredits")))?;
+    let unlimited = parse_flag(obj.get("unlimited"))?;
+    let balance = match obj.get("balance") {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| Value::String(t.to_owned()))
+        }
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .map(|x| Value::String(x.to_string())),
+        _ => None,
+    };
+    Some(json!({
+        "has_credits": has_credits,
+        "unlimited": unlimited,
+        "balance": balance,
+        "fetched_at": vm2_store::jscompat_local::iso_from_ms(now_ms),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_quota_snapshot_and_runtime(
+    cp: &CpRoutesState,
+    vm_id: &str,
+    extra: &Map<String, Value>,
+    usage: &Value,
+    reset_credits: &Value,
+    credits: Option<&Value>,
+    plan_type: Option<&str>,
+    email: Option<&str>,
+    now_ms: i64,
+) {
+    let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
+    let extra_val = Value::Object(extra.clone());
+    let mut updated_vm_opt: Option<Value> = None;
+
+    if let Ok(Some(patched)) = cp.vm_store.patch(vm_id, |rec| {
+        let mut codex = match rec.get("codex") {
+            Some(JsValue::Object(o)) => o.clone(),
+            _ => JsObject::new(),
+        };
+        let mut merged_extra = match codex.get("extra") {
+            Some(JsValue::Object(o)) => o.clone(),
+            _ => JsObject::new(),
+        };
+        for (k, v) in extra {
+            merged_extra.set(k.as_str(), from_serde(v));
+        }
+        codex.set("extra", JsValue::Object(merged_extra));
+        codex.set("usage", from_serde(usage));
+        if let Some(c) = credits {
+            codex.set("credits", from_serde(c));
+        }
+        if let Some(p) = plan_type.map(str::trim).filter(|s| !s.is_empty()) {
+            codex.set("plan_type", JsValue::String(p.to_owned()));
+        }
+        if let Some(e) = email.map(str::trim).filter(|s| !s.is_empty()) {
+            codex.set("email", JsValue::String(e.to_owned()));
+        }
+        codex.set("reset_credits", from_serde(reset_credits));
+        codex.remove("refresh_error");
+        codex.remove("refresh_error_at");
+        rec.remove("refresh_error");
+        rec.set("codex", JsValue::Object(codex));
+        rec.set("updated_at", JsValue::String(now_iso.clone()));
+        Patch::Mutated
+    }) {
+        updated_vm_opt = Some(to_serde(&JsValue::Object(patched)));
+    }
+
+    let vm_ref = updated_vm_opt.as_ref();
+    let codex_ref = vm_ref.and_then(|v| v.get("codex"));
+    let quota = usage.get("quota");
+    let rec = CodexSlotRuntimeRecord {
+        vm_id: vm_id.to_owned(),
+        chatgpt_account_id: codex_ref
+            .and_then(|c| c.get("chatgpt_account_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        email: email.map(str::to_owned).or_else(|| {
+            codex_ref
+                .and_then(|c| c.get("email"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }),
+        plan_type: plan_type.map(str::to_owned).or_else(|| {
+            codex_ref
+                .and_then(|c| c.get("plan_type"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }),
+        chatgpt_plan_type: codex_ref
+            .and_then(|c| c.get("chatgpt_plan_type"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        subscription_active_until: codex_ref
+            .and_then(|c| c.get("chatgpt_subscription_active_until"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        extra: extra_val,
+        credits: credits.cloned(),
+        reset_credits: Some(reset_credits.clone()),
+        window_history: None,
+        used_5h_pct: quota
+            .and_then(|q| q.get("used_5h_percent"))
+            .and_then(Value::as_f64),
+        used_7d_pct: quota
+            .and_then(|q| q.get("used_7d_percent"))
+            .and_then(Value::as_f64),
+        reset_5h_at: quota
+            .and_then(|q| q.get("reset_5h_at"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        reset_7d_at: quota
+            .and_then(|q| q.get("reset_7d_at"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        limited_until_ms: None,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        refresh_error: None,
+        refresh_error_at: None,
+        usage_updated_at: Some(now_iso.clone()),
+        updated_at: now_iso,
+    };
+    if let Ok(committed) = cp.vm2_store.codex_slot_runtime().upsert(&rec).await {
+        committed.publish(cp.vm2_store.cache().as_ref());
+    }
+    cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
+}
+
+async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str) {
+    let now_iso = CpRoutesState::now_iso();
+    let is_revoked = code == "oauth_revoked";
+    let _ = cp.vm_store.patch(vm_id, |rec| {
+        rec.set("refresh_error", JsValue::String(code.to_owned()));
+        let mut codex = match rec.get("codex") {
+            Some(JsValue::Object(o)) => o.clone(),
+            _ => JsObject::new(),
+        };
+        codex.set("refresh_error", JsValue::String(code.to_owned()));
+        codex.set("refresh_error_at", JsValue::String(now_iso.clone()));
+        rec.set("codex", JsValue::Object(codex));
+        if is_revoked {
+            rec.set("schedulable", JsValue::Bool(false));
+            rec.set(
+                "unschedulable",
+                from_serde(&json!({
+                    "reason": "oauth_revoked",
+                    "at": now_iso,
+                    "message": "GPT OAuth 凭证已被吊销，需重新授权导入",
+                })),
+            );
+            if rec
+                .get("status")
+                .map(JsValue::to_js_string)
+                .is_some_and(|s| s.eq_ignore_ascii_case("running"))
+            {
+                rec.set("status", JsValue::String("paused".into()));
+            }
+        }
+        rec.set("updated_at", JsValue::String(now_iso.clone()));
+        Patch::Mutated
+    });
+    if let Ok(existing) = cp.vm2_store.codex_slot_runtime().get(vm_id).await {
+        let mut runtime_rec = existing.unwrap_or_else(|| CodexSlotRuntimeRecord {
+            vm_id: vm_id.to_owned(),
+            extra: json!({}),
+            ..Default::default()
+        });
+        runtime_rec.refresh_error = Some(code.to_owned());
+        runtime_rec.refresh_error_at = Some(now_iso.clone());
+        runtime_rec.updated_at = now_iso;
+        if let Ok(committed) = cp.vm2_store.codex_slot_runtime().upsert(&runtime_rec).await {
+            committed.publish(cp.vm2_store.cache().as_ref());
+        }
+    }
+    cp.notify_topology_resync("openai_quota_refresh_error", &["codex_slot_runtime", "vms"]);
+}
+
+fn effective_chatgpt_usage_url() -> String {
+    std::env::var("KIN_CODEX_USAGE_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CHATGPT_USAGE_URL.to_owned())
+}
+
+fn effective_chatgpt_reset_credits_url() -> String {
+    std::env::var("KIN_CODEX_RESET_CREDITS_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CHATGPT_RESET_CREDITS_URL.to_owned())
+}
+
+async fn query_openai_quota_upstream(
+    cp: &CpRoutesState,
+    vm_id: &str,
+    mut slot: LoadedCodexSlot,
+    rotate: bool,
+    user_agent: Option<&str>,
+) -> Result<Map<String, Value>, QuotaFail> {
+    if slot.proxy_url.is_none() && !slot.direct {
+        return Err(QuotaFail::new(400, "proxy_required", "GPT 槽未绑定 SOCKS5"));
+    }
+    let client = cp
+        .build_http_client(slot.proxy_url.as_deref(), OPENAI_QUOTA_TIMEOUT)
+        .map_err(|_| QuotaFail::new(502, "fetch_failed", "上游请求失败"))?;
+    let usage_url = effective_chatgpt_usage_url();
+    let reset_credits_url = effective_chatgpt_reset_credits_url();
+
+    let fetch_pair = |access: String, acct: String| {
+        let client_c = client.clone();
+        let ua = user_agent.map(str::to_owned);
+        let usage_u = usage_url.clone();
+        let credits_u = reset_credits_url.clone();
+        async move {
+            let headers = build_quota_headers(&access, &acct, ua.as_deref(), false);
+            let usage_resp = client_c
+                .get(&usage_u)
+                .headers(headers.clone())
+                .send()
+                .await
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        QuotaFail::new(502, "timeout", "上游超时")
+                    } else {
+                        QuotaFail::new(502, "fetch_failed", "上游请求失败")
+                    }
+                })?;
+            let status = usage_resp.status().as_u16();
+            let usage_payload: Value = usage_resp.json().await.unwrap_or(Value::Null);
+            if status == 401 || status == 403 {
+                return Err(QuotaFail::new(
+                    map_upstream_status(status),
+                    "upstream_auth",
+                    "GPT 凭证已失效，请重新导入",
+                ));
+            }
+            if !(200..400).contains(&status) {
+                return Err(QuotaFail::new(
+                    map_upstream_status(status),
+                    "upstream_error",
+                    format!("上游返回 {status}"),
+                ));
+            }
+            let detail_payload = match client_c.get(&credits_u).headers(headers).send().await {
+                Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                _ => None,
+            };
+            Ok((usage_payload, detail_payload))
+        }
+    };
+
+    let (usage_payload, detail_payload) =
+        match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
+            Ok(pair) => pair,
+            Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
+                match refresh_codex_access_token(
+                    cp,
+                    &slot.refresh,
+                    slot.proxy_url.as_deref(),
+                    user_agent,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        persist_refreshed_codex_tokens(cp, vm_id, &outcome);
+                        slot.access = outcome.access_token;
+                        slot.refresh = outcome.refresh_token;
+                        fetch_pair(slot.access.clone(), slot.account_id.clone()).await?
+                    }
+                    Err((code, _)) => {
+                        if matches!(
+                            code.as_str(),
+                            "refresh_rejected"
+                                | "refresh_empty"
+                                | "missing_refresh_token"
+                                | "oauth_revoked"
+                        ) {
+                            mark_refresh_error(cp, vm_id, &code).await;
+                        }
+                        let msg = if code == "oauth_revoked" {
+                            "GPT OAuth 凭证已被吊销，需重新授权导入"
+                        } else {
+                            "GPT OAuth 刷新失败，请重新导入"
+                        };
+                        return Err(QuotaFail::new(502, code, msg));
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        };
+
+    let now_ms = CpRoutesState::now_ms();
+    let rate_limit = usage_payload
+        .get("rate_limit")
+        .or_else(|| usage_payload.get("rateLimit"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (extra, usage) = build_extra_and_usage(&rate_limit, now_ms);
+    let reset_credits = parse_reset_credits(&usage_payload, detail_payload.as_ref());
+    let credits = normalize_codex_credits(usage_payload.get("credits"), now_ms);
+    let plan_type = usage_payload
+        .get("plan_type")
+        .or_else(|| usage_payload.get("planType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let email = usage_payload
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    persist_quota_snapshot_and_runtime(
+        cp,
+        vm_id,
+        &extra,
+        &usage,
+        &reset_credits,
+        credits.as_ref(),
+        plan_type,
+        email,
+        now_ms,
+    )
+    .await;
+
+    let mut out = Map::new();
+    out.insert("ok".into(), json!(true));
+    out.insert("usage".into(), usage.clone());
+    out.insert(
+        "quota".into(),
+        usage.get("quota").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "windows".into(),
+        usage.get("windows").cloned().unwrap_or_else(|| json!([])),
+    );
+    out.insert("reset_credits".into(), reset_credits.clone());
+    out.insert("credits".into(), credits.unwrap_or(Value::Null));
+    out.insert("plan_type".into(), json!(plan_type));
+    out.insert("email".into(), json!(email));
+    out.insert(
+        "fetched_at".into(),
+        reset_credits
+            .get("fetched_at")
+            .cloned()
+            .unwrap_or_else(|| json!(CpRoutesState::now_iso())),
+    );
+    Ok(out)
+}
+
+/// Read-only / out-of-band Codex quota probe used by `#4190` cooldown revalidation.
+pub(crate) async fn query_openai_quota_for_slot(cp: &CpRoutesState, vm_id: &str) -> Value {
+    let slot = match load_codex_slot(cp, vm_id) {
+        Ok(s) => s,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "status": e.status,
+                "code": e.code,
+                "error": e.code,
+                "message": e.message,
+            });
+        }
+    };
+    let routing = cp.routing.current();
+    let ua = codex_user_agent_override(&routing);
+    match query_openai_quota_upstream(cp, vm_id, slot, true, ua.as_deref()).await {
+        Ok(map) => Value::Object(map),
+        Err(e) => json!({
+            "ok": false,
+            "status": e.status,
+            "code": e.code,
+            "error": e.code,
+            "message": e.message,
+        }),
+    }
+}
+
+/// `POST /api/panel/vms/:id/openai-quota/refresh`
+async fn openai_quota_refresh(
+    Extension(cp): Extension<Arc<CpRoutesState>>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let _ = read_json_body_or_empty(body, 4096).await;
+    let id = seg4(&meta.path);
+    let slot = match load_codex_slot(&cp, &id) {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    let routing = cp.routing.current();
+    let ua = codex_user_agent_override(&routing);
+    match query_openai_quota_upstream(&cp, &id, slot, true, ua.as_deref()).await {
+        Ok(mut result) => {
+            result.insert("vm_id".into(), json!(id));
+            result.insert("source".into(), json!("openai-wham-usage"));
+            panel_json(StatusCode::OK, &panel_ok(Value::Object(result)))
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /api/panel/vms/:id/openai-quota/reset`
+async fn openai_quota_reset(
+    Extension(cp): Extension<Arc<CpRoutesState>>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let _ = read_json_body_or_empty(body, 4096).await;
+    let id = seg4(&meta.path);
+    let mut slot = match load_codex_slot(&cp, &id) {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    if slot.proxy_url.is_none() && !slot.direct {
+        return QuotaFail::new(400, "proxy_required", "GPT 槽未绑定 SOCKS5").into_response();
+    }
+    let routing = cp.routing.current();
+    let ua = codex_user_agent_override(&routing);
+    let client = match cp.build_http_client(slot.proxy_url.as_deref(), OPENAI_QUOTA_TIMEOUT) {
+        Ok(c) => c,
+        Err(_) => return QuotaFail::new(502, "fetch_failed", "上游请求失败").into_response(),
+    };
+    let redeem_id = Uuid::new_v4().to_string();
+
+    let consume_once = |access: String, acct: String| {
+        let client_c = client.clone();
+        let ua_c = ua.clone();
+        let rid = redeem_id.clone();
+        async move {
+            let headers = build_quota_headers(&access, &acct, ua_c.as_deref(), true);
+            let resp = client_c
+                .post(CHATGPT_RESET_CONSUME_URL)
+                .headers(headers)
+                .json(&json!({ "redeem_request_id": rid }))
+                .send()
+                .await
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        QuotaFail::new(502, "timeout", "上游超时")
+                    } else {
+                        QuotaFail::new(502, "fetch_failed", "上游请求失败")
+                    }
+                })?;
+            let status = resp.status().as_u16();
+            let payload: Value = resp.json().await.unwrap_or(Value::Null);
+            Ok::<(u16, Value), QuotaFail>((status, payload))
+        }
+    };
+
+    let (mut status, mut payload) =
+        match consume_once(slot.access.clone(), slot.account_id.clone()).await {
+            Ok(r) => r,
+            Err(e) => return e.into_response(),
+        };
+    if (status == 401 || status == 403) && !slot.refresh.is_empty() {
+        match refresh_codex_access_token(
+            &cp,
+            &slot.refresh,
+            slot.proxy_url.as_deref(),
+            ua.as_deref(),
+        )
+        .await
+        {
+            Ok(outcome) => {
+                persist_refreshed_codex_tokens(&cp, &id, &outcome);
+                slot.access = outcome.access_token;
+                slot.refresh = outcome.refresh_token;
+                match consume_once(slot.access.clone(), slot.account_id.clone()).await {
+                    Ok(r) => {
+                        status = r.0;
+                        payload = r.1;
+                    }
+                    Err(e) => return e.into_response(),
+                }
+            }
+            Err((code, _)) => {
+                if matches!(
+                    code.as_str(),
+                    "refresh_rejected"
+                        | "refresh_empty"
+                        | "missing_refresh_token"
+                        | "oauth_revoked"
+                ) {
+                    mark_refresh_error(&cp, &id, &code).await;
+                }
+                let msg = if code == "oauth_revoked" {
+                    "GPT OAuth 凭证已被吊销，需重新授权导入"
+                } else {
+                    "GPT OAuth 刷新失败，请重新导入"
+                };
+                return QuotaFail::new(502, code, msg).into_response();
+            }
+        }
+    }
+
+    if status == 401 || status == 403 {
+        return QuotaFail::new(
+            map_upstream_status(status),
+            "upstream_auth",
+            "GPT 凭证已失效，请重新导入",
+        )
+        .into_response();
+    }
+    if !(200..400).contains(&status) {
+        return QuotaFail::new(
+            map_upstream_status(status),
+            "upstream_error",
+            format!("消费重置券失败（{status}）"),
+        )
+        .into_response();
+    }
+
+    let consume_code = payload
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("ok")
+        .to_owned();
+    let windows_reset = num_val(
+        payload
+            .get("windows_reset")
+            .or_else(|| payload.get("windowsReset")),
+    )
+    .map(|n| n.trunc() as i64)
+    .unwrap_or(0);
+
+    let mut out = match query_openai_quota_upstream(&cp, &id, slot, false, ua.as_deref()).await {
+        Ok(after) => after,
+        Err(_) => {
+            let mut m = Map::new();
+            m.insert("ok".into(), json!(true));
+            m.insert("warning".into(), json!("reset_credit_cache_refresh_failed"));
+            m.insert("reset_credits".into(), Value::Null);
+            m.insert("credits".into(), Value::Null);
+            m.insert("usage".into(), Value::Null);
+            m.insert("quota".into(), Value::Null);
+            m.insert("windows".into(), json!([]));
+            m
+        }
+    };
+    out.insert("vm_id".into(), json!(id));
+    out.insert("source".into(), json!("openai-wham-reset"));
+    out.insert("code".into(), json!(consume_code));
+    out.insert("windows_reset".into(), json!(windows_reset));
+    panel_json(StatusCode::OK, &panel_ok(Value::Object(out)))
+}
+
+// ---------------------------------------------------------------------------
+// Unified Linux physical identity helpers (`fingerprint/reset` & `migrate-host`)
+
+fn codex_computer_dir(project_root: &Path, vm_id: &str) -> PathBuf {
+    project_root.join("data").join("computers").join(vm_id)
+}
+
+fn read_computer_profile(computer_dir: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(computer_dir.join("computer-profile.json")).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    parsed.is_object().then_some(parsed)
+}
+
+fn is_uuid_v4(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    b.iter().enumerate().all(|(i, c)| match i {
+        8 | 13 | 18 | 23 => *c == b'-',
+        14 => *c == b'4',
+        19 => matches!(c.to_ascii_lowercase(), b'8' | b'9' | b'a' | b'b'),
+        _ => c.is_ascii_hexdigit(),
+    })
+}
+
+fn deterministic_hex(seed: &str, tag: &str) -> String {
+    sha256_hex(format!("{seed}:{tag}").as_bytes())
+}
+
+fn deterministic_uuid_v4(seed: &str, tag: &str) -> String {
+    let digest = sha256_bytes(format!("{seed}:{tag}").as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(b).to_string()
+}
+
+fn deterministic_mac(seed: &str) -> String {
+    let d = sha256_bytes(format!("{seed}:mac").as_bytes());
+    let b0 = (d[0] & 0xfe) | 0x02;
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        b0, d[1], d[2], d[3], d[4], d[5]
+    )
+}
+
+fn sanitize_codex_profile_for_api(profile: Option<&Value>) -> Value {
+    let Some(obj) = profile.and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let egress = obj.get("egress").and_then(Value::as_object);
+    let geo = egress.and_then(|e| e.get("geo")).and_then(Value::as_object);
+    let device = obj.get("device").and_then(Value::as_object);
+    let account = obj.get("account").and_then(Value::as_object);
+    let clean = |map: Option<&Map<String, Value>>, key: &str| -> Value {
+        map.and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_owned()))
+            .unwrap_or(Value::Null)
+    };
+    let sanitized_geo = geo.map(|g| {
+        json!({
+            "country": clean(Some(g), "country"),
+            "iso3166": clean(Some(g), "iso3166"),
+            "region": clean(Some(g), "region"),
+            "region_code": clean(Some(g), "region_code"),
+            "city": clean(Some(g), "city"),
+            "timezone": clean(Some(g), "timezone"),
+            "locale": clean(Some(g), "locale"),
+            "source": clean(Some(g), "source"),
+        })
+    });
+    let os_rel = device
+        .and_then(|d| d.get("os_release"))
+        .and_then(Value::as_object)
+        .map(|o| {
+            json!({
+                "id": clean(Some(o), "id"),
+                "version_id": clean(Some(o), "version_id"),
+            })
+        });
+    json!({
+        "schema_version": obj.get("schema_version").and_then(Value::as_i64).unwrap_or(2),
+        "provider": "codex",
+        "platform": clean(Some(obj), "platform").as_str().unwrap_or("linux"),
+        "fingerprint_rev": obj.get("fingerprint_rev").and_then(Value::as_i64).unwrap_or(1),
+        "created_at": clean(Some(obj), "created_at"),
+        "updated_at": clean(Some(obj), "updated_at"),
+        "egress": {
+            "bound_ip": clean(egress, "bound_ip"),
+            "request_ip_address": clean(egress, "request_ip_address"),
+            "geo": sanitized_geo,
+        },
+        "device": {
+            "hostname": clean(device, "hostname"),
+            "mac_address": clean(device, "mac_address"),
+            "machine_id": clean(device, "machine_id"),
+            "installation_id": clean(device, "installation_id"),
+            "os_release": os_rel,
+            "arch": clean(device, "arch").as_str().unwrap_or("x86_64"),
+            "platform": clean(device, "platform").as_str().unwrap_or("linux"),
+            "locale": clean(device, "locale"),
+            "posix_locale": clean(device, "posix_locale"),
+            "timezone": clean(device, "timezone"),
+        },
+        "account": {
+            "email": clean(account, "email"),
+            "chatgpt_account_id": clean(account, "chatgpt_account_id"),
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_codex_unified_computer_identity(
+    project_root: &Path,
+    vm_id: &str,
+    bound_ip: Option<&str>,
+    explicit_geo: Option<&Value>,
+    proxy_geo: Option<&Value>,
+    prev_profile: Option<&Value>,
+    rev: i64,
+    preserve_installation_id: Option<&str>,
+    email: Option<&str>,
+    chatgpt_account_id: Option<&str>,
+) -> Result<Value, String> {
+    let computer_dir = codex_computer_dir(project_root, vm_id);
+    std::fs::create_dir_all(&computer_dir)
+        .map_err(|e| format!("failed to create computer dir: {e}"))?;
+
+    let ip_part = bound_ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    let seed_id = format!("{vm_id}:{ip_part}:r{rev}");
+
+    let geo_src = explicit_geo
+        .and_then(Value::as_object)
+        .or_else(|| proxy_geo.and_then(Value::as_object))
+        .or_else(|| {
+            prev_profile
+                .and_then(|p| p.get("egress"))
+                .and_then(|e| e.get("geo"))
+                .and_then(Value::as_object)
+        });
+    let g_str = |k: &str, fallback: &str| -> String {
+        geo_src
+            .and_then(|g| g.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    let tz = g_str("timezone", "America/New_York");
+    let locale = g_str("locale", "en-US");
+    let posix_locale = format!("{}.UTF-8", locale.replace('-', "_"));
+    let geo = json!({
+        "country": g_str("country", "United States"),
+        "iso3166": g_str("iso3166", "US"),
+        "region": g_str("region", "New York"),
+        "region_code": g_str("region_code", "NY"),
+        "city": g_str("city", "New York"),
+        "timezone": tz,
+        "locale": locale,
+        "source": if explicit_geo.is_some() { "explicit" } else if proxy_geo.is_some() { "proxy" } else { "default" },
+    });
+
+    let distros = [("debian", "12"), ("ubuntu", "24.04"), ("fedora", "41")];
+    let hash_bytes = sha256_bytes(seed_id.as_bytes());
+    let (os_id, os_ver) = distros[(hash_bytes[0] as usize) % distros.len()];
+    let hostname = format!("ws-{}", &deterministic_hex(&seed_id, "host")[..8]);
+    let mac = deterministic_mac(&seed_id);
+    let machine_id = deterministic_hex(&seed_id, "machine_id")[..32].to_owned();
+    let boot_id = deterministic_uuid_v4(&seed_id, "boot_id");
+    let installation_id = preserve_installation_id
+        .map(str::trim)
+        .filter(|s| is_uuid_v4(s))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| deterministic_uuid_v4(&seed_id, "installation_id"));
+
+    let now_iso = CpRoutesState::now_iso();
+    let identity_json = json!({
+        "vm_id": seed_id,
+        "hostname": hostname,
+        "mac": mac,
+        "machine_id": machine_id,
+        "boot_id": boot_id,
+        "os": "linux",
+        "os_release": { "id": os_id, "version_id": os_ver },
+        "arch": "x86_64",
+        "timezone": tz,
+        "locale": posix_locale,
+        "updated_at": now_iso,
+    });
+    let identity_bytes = serde_json::to_vec_pretty(&identity_json).map_err(|e| e.to_string())?;
+    vm2_core::routing::atomic_write(&computer_dir.join("identity.json"), &identity_bytes, 0o600)
+        .map_err(|e| format!("failed to write identity.json: {e}"))?;
+
+    let profile = json!({
+        "schema_version": 2,
+        "provider": "codex",
+        "platform": "linux",
+        "env_id": vm_id,
+        "seed_id": seed_id,
+        "fingerprint_rev": rev,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "egress": {
+            "bound_ip": bound_ip,
+            "request_ip_address": bound_ip,
+            "geo": geo,
+        },
+        "device": {
+            "hostname": hostname,
+            "mac_address": mac,
+            "machine_id": machine_id,
+            "boot_id": boot_id,
+            "installation_id": installation_id,
+            "os_release": { "id": os_id, "version_id": os_ver },
+            "arch": "x86_64",
+            "platform": "linux",
+            "locale": locale,
+            "posix_locale": posix_locale,
+            "timezone": tz,
+        },
+        "account": {
+            "email": email,
+            "chatgpt_account_id": chatgpt_account_id,
+        },
+        "telemetry": {
+            "enabled": false,
+            "mode": "inherit",
+        },
+    });
+    let profile_bytes = serde_json::to_vec_pretty(&profile).map_err(|e| e.to_string())?;
+    vm2_core::routing::atomic_write(
+        &computer_dir.join("computer-profile.json"),
+        &profile_bytes,
+        0o600,
+    )
+    .map_err(|e| format!("failed to write computer-profile.json: {e}"))?;
+    Ok(profile)
+}
+
+fn resolve_proxy_bound_ip(vm: &Value) -> Option<String> {
+    let proxy = vm.get("proxy")?;
+    let host = proxy
+        .get("exit_ip")
+        .or_else(|| proxy.get("geo").and_then(|g| g.get("ip")))
+        .or_else(|| proxy.get("host"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))?;
+    Some(host.to_owned())
+}
+
+/// `POST /api/panel/vms/:id/fingerprint/reset`
+async fn fingerprint_reset(
+    Extension(cp): Extension<Arc<CpRoutesState>>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let id = seg4(&meta.path);
+    if !is_valid_vm_id(&id) {
+        return panel_json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": { "code": "invalid_vm_id", "message": "非法槽位 ID" } }),
+        );
+    }
+    let body_json = read_json_body_or_empty(body, 4096).await;
+    let Some(vm_obj) = cp.vm_store.read(&id).ok().flatten() else {
+        return panel_json(
+            StatusCode::NOT_FOUND,
+            &json!({ "ok": false, "error": { "code": "vm_not_found", "message": "vm not found" } }),
+        );
+    };
+    let vm_js = JsValue::Object(vm_obj);
+    if !vm2_slot::kind::is_codex_vm(&vm_js) {
+        return panel_json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": { "code": "codex_slot_only", "message": "仅 OpenAI/Codex 槽位支持重置统一物理机特征" } }),
+        );
+    }
+    let vm = to_serde(&vm_js);
+    let comp_dir = codex_computer_dir(&cp.project_root, &id);
+    let prev_profile = read_computer_profile(&comp_dir);
+    let prev_rev = prev_profile
+        .as_ref()
+        .and_then(|p| p.get("fingerprint_rev"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let next_rev = if prev_rev >= 1 { prev_rev + 1 } else { 2 };
+
+    let bound_ip = resolve_proxy_bound_ip(&vm).or_else(|| {
+        prev_profile
+            .as_ref()
+            .and_then(|p| p.get("egress"))
+            .and_then(|e| e.get("bound_ip"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let explicit_geo = body_json.get("geo").filter(|v| v.is_object());
+    let proxy_geo = vm
+        .get("proxy")
+        .and_then(|p| p.get("geo"))
+        .filter(|v| v.is_object());
+    let email = prev_profile
+        .as_ref()
+        .and_then(|p| p.get("account"))
+        .and_then(|a| a.get("email"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            vm.get("codex")
+                .and_then(|c| c.get("email"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| vm.get("email").and_then(Value::as_str));
+    let chatgpt_account_id = prev_profile
+        .as_ref()
+        .and_then(|p| p.get("account"))
+        .and_then(|a| a.get("chatgpt_account_id"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            vm.get("codex")
+                .and_then(|c| c.get("chatgpt_account_id"))
+                .and_then(Value::as_str)
+        });
+
+    let profile = match create_codex_unified_computer_identity(
+        &cp.project_root,
+        &id,
+        bound_ip.as_deref(),
+        explicit_geo,
+        proxy_geo,
+        prev_profile.as_ref(),
+        next_rev,
+        None,
+        email,
+        chatgpt_account_id,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return panel_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "code": "fingerprint_reset_failed",
+                        "message": e.chars().take(240).collect::<String>(),
+                    }
+                }),
+            );
+        }
+    };
+
+    let next_install_id = profile
+        .get("device")
+        .and_then(|d| d.get("installation_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let next_tz = profile
+        .get("device")
+        .and_then(|d| d.get("timezone"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let next_locale = profile
+        .get("device")
+        .and_then(|d| d.get("locale"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let updated = cp
+        .vm_store
+        .patch(&id, |rec| {
+            if let Some(ref iid) = next_install_id {
+                rec.set("device_id", JsValue::String(iid.clone()));
+                let mut codex = match rec.get("codex") {
+                    Some(JsValue::Object(o)) => o.clone(),
+                    _ => JsObject::new(),
+                };
+                codex.set("installation_id", JsValue::String(iid.clone()));
+                rec.set("codex", JsValue::Object(codex));
+            }
+            if let Some(ref tz) = next_tz {
+                let manual = rec
+                    .get("timezone_source")
+                    .map(JsValue::to_js_string)
+                    .is_some_and(|s| s == "manual");
+                if !manual {
+                    rec.set("timezone", JsValue::String(tz.clone()));
+                }
+            }
+            if let Some(ref loc) = next_locale {
+                rec.set("locale", JsValue::String(loc.clone()));
+            }
+            rec.set("updated_at", JsValue::String(CpRoutesState::now_iso()));
+            Patch::Mutated
+        })
+        .ok()
+        .flatten()
+        .map(|o| to_serde(&JsValue::Object(o)))
+        .unwrap_or(vm);
+
+    // Sync credentials & notify kernel to reload via Wave 3.1 HostCredentialsService
+    // (ClusterRefreshPublisher + local/remote KvmSlotAgentClient + UDS kernel notifier).
+    let slot_dir = cp.project_root.join("vms").join(&id);
+    if let Err(e) = cp.credentials.sync_slot_credentials(&id, &slot_dir).await {
+        tracing::warn!(vm = %id, error = %e, "codex fingerprint/reset credential/kernel sync degraded");
+    }
+    cp.notify_topology_resync("codex_fingerprint_reset", &["vms"]);
+
+    let sanitized = sanitize_codex_profile_for_api(Some(&profile));
+    let routing_cur = cp.routing.current();
+    let mut vm_summary =
+        summarize_vm_with_routing(&updated, CpRoutesState::now_ms() as f64, Some(&routing_cur));
+    if let Some(obj) = vm_summary.as_object_mut() {
+        obj.insert("computer_profile".into(), sanitized.clone());
+    }
+    panel_json(
+        StatusCode::OK,
+        &panel_ok(json!({
+            "ok": true,
+            "computer_profile": sanitized,
+            "vm": vm_summary,
+        })),
+    )
+}
+
+fn read_legacy_installation_id(
+    vm: &Value,
+    project_root: &Path,
+    existing_profile: Option<&Value>,
+) -> Option<String> {
+    let check = |v: Option<&str>| -> Option<String> {
+        let s = v?.trim().to_ascii_lowercase();
+        is_uuid_v4(&s).then_some(s)
+    };
+    if let Some(id) = check(
+        existing_profile
+            .and_then(|p| p.get("device"))
+            .and_then(|d| d.get("installation_id"))
+            .and_then(Value::as_str),
+    ) {
+        return Some(id);
+    }
+    if let Some(id) = check(
+        vm.get("codex")
+            .and_then(|c| c.get("installation_id"))
+            .and_then(Value::as_str),
+    ) {
+        return Some(id);
+    }
+    if let Some(vm_id) = vm.get("id").and_then(Value::as_str) {
+        let file = project_root
+            .join("vms")
+            .join(vm_id)
+            .join("run")
+            .join("codex-installation-id");
+        if let Ok(raw) = std::fs::read_to_string(file) {
+            if let Some(id) = check(Some(&raw)) {
+                return Some(id);
+            }
+        }
+    }
+    check(vm.get("device_id").and_then(Value::as_str))
+}
+
+fn runtime_kind_of(vm: &Value) -> String {
+    vm.get("runtime")
+        .and_then(|r| r.get("type"))
+        .or_else(|| vm.get("runtime_type"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "docker".to_owned())
+}
+
+/// `POST /api/panel/vms/:id/migrate-host`
+async fn migrate_host(
+    Extension(cp): Extension<Arc<CpRoutesState>>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let id = seg4(&meta.path);
+    if !is_valid_vm_id(&id) {
+        return panel_json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": { "code": "invalid_vm_id", "message": "非法槽位 ID" } }),
+        );
+    }
+    let _ = read_json_body_or_empty(body, 4096).await;
+    let Some(vm_obj) = cp.vm_store.read(&id).ok().flatten() else {
+        return panel_json(
+            StatusCode::NOT_FOUND,
+            &json!({ "ok": false, "error": { "code": "vm_not_found", "message": "vm not found" } }),
+        );
+    };
+    let vm_js = JsValue::Object(vm_obj);
+    if !vm2_slot::kind::is_codex_vm(&vm_js) {
+        return panel_json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": { "code": "codex_slot_only", "message": "仅 OpenAI/Codex 槽位支持迁移到宿主机模式" } }),
+        );
+    }
+    let vm = to_serde(&vm_js);
+    let comp_dir = codex_computer_dir(&cp.project_root, &id);
+    let existing_profile = read_computer_profile(&comp_dir);
+    let old_type = runtime_kind_of(&vm);
+
+    if old_type == "host" {
+        let sanitized = sanitize_codex_profile_for_api(existing_profile.as_ref());
+        let routing_cur = cp.routing.current();
+        let mut vm_summary =
+            summarize_vm_with_routing(&vm, CpRoutesState::now_ms() as f64, Some(&routing_cur));
+        if let Some(obj) = vm_summary.as_object_mut() {
+            obj.insert("computer_profile".into(), sanitized.clone());
+        }
+        return panel_json(
+            StatusCode::OK,
+            &panel_ok(json!({
+                "ok": true,
+                "already_host": true,
+                "migrated_from": Value::Null,
+                "container_removed": false,
+                "computer_profile": sanitized,
+                "vm": vm_summary,
+            })),
+        );
+    }
+
+    // Best-effort stop & remove any legacy Docker container (preserving credentials/proxy/stats).
+    let mut container_removed = false;
+    let container_name = vm
+        .get("runtime")
+        .and_then(|r| r.get("container"))
+        .or_else(|| vm.get("container"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if old_type == "docker" {
+        if let Some(ref cname) = container_name {
+            let status = tokio::process::Command::new("docker")
+                .args(["rm", "-f", cname])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+            if let Ok(st) = status {
+                container_removed = st.success();
+            }
+        }
+    }
+
+    let preserved_iid =
+        read_legacy_installation_id(&vm, &cp.project_root, existing_profile.as_ref());
+    let bound_ip = resolve_proxy_bound_ip(&vm);
+    let proxy_geo = vm
+        .get("proxy")
+        .and_then(|p| p.get("geo"))
+        .filter(|v| v.is_object());
+    let email = vm
+        .get("codex")
+        .and_then(|c| c.get("email"))
+        .and_then(Value::as_str)
+        .or_else(|| vm.get("email").and_then(Value::as_str));
+    let chatgpt_account_id = vm
+        .get("codex")
+        .and_then(|c| c.get("chatgpt_account_id"))
+        .and_then(Value::as_str);
+
+    let profile = match create_codex_unified_computer_identity(
+        &cp.project_root,
+        &id,
+        bound_ip.as_deref(),
+        None,
+        proxy_geo,
+        existing_profile.as_ref(),
+        existing_profile
+            .as_ref()
+            .and_then(|p| p.get("fingerprint_rev"))
+            .and_then(Value::as_i64)
+            .unwrap_or(1),
+        preserved_iid.as_deref(),
+        email,
+        chatgpt_account_id,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return panel_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "code": "migrate_host_failed",
+                        "message": e.chars().take(240).collect::<String>(),
+                    }
+                }),
+            );
+        }
+    };
+
+    let installation_id = profile
+        .get("device")
+        .and_then(|d| d.get("installation_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or(preserved_iid);
+    let migrated_at = CpRoutesState::now_iso();
+    let had_desktop = vm.get("desktop").is_some_and(|v| !v.is_null());
+
+    let updated = cp
+        .vm_store
+        .patch(&id, |rec| {
+            let running = rec
+                .get("status")
+                .map(JsValue::to_js_string)
+                .is_some_and(|s| s.eq_ignore_ascii_case("running"));
+            let mut rt = JsObject::new();
+            rt.set("type", JsValue::String("host".into()));
+            rt.set("migrated_from", JsValue::String(old_type.clone()));
+            rt.set("migrated_at", JsValue::String(migrated_at.clone()));
+            rt.set("stopped", JsValue::Bool(!running));
+            if old_type == "docker" && had_desktop {
+                let mut dp = JsObject::new();
+                dp.set(
+                    "container",
+                    container_name
+                        .as_deref()
+                        .map(|s| JsValue::String(s.to_owned()))
+                        .unwrap_or(JsValue::Null),
+                );
+                rt.set("desktop_profile", JsValue::Object(dp));
+            }
+            rec.set("runtime", JsValue::Object(rt));
+            rec.remove("runtime_type");
+            rec.remove("container");
+            rec.remove("machine");
+            rec.remove("desktop");
+            if let Some(ref iid) = installation_id {
+                let mut codex = match rec.get("codex") {
+                    Some(JsValue::Object(o)) => o.clone(),
+                    _ => JsObject::new(),
+                };
+                codex.set("installation_id", JsValue::String(iid.clone()));
+                rec.set("codex", JsValue::Object(codex));
+            }
+            rec.set("updated_at", JsValue::String(migrated_at.clone()));
+            Patch::Mutated
+        })
+        .ok()
+        .flatten()
+        .map(|o| to_serde(&JsValue::Object(o)))
+        .unwrap_or(vm);
+
+    let slot_dir = cp.project_root.join("vms").join(&id);
+    if let Err(e) = cp.credentials.sync_slot_credentials(&id, &slot_dir).await {
+        tracing::warn!(vm = %id, error = %e, "codex migrate-host credential/kernel sync degraded");
+    }
+    cp.notify_topology_resync("codex_migrate_host", &["vms"]);
+
+    let sanitized = sanitize_codex_profile_for_api(Some(&profile));
+    let routing_cur = cp.routing.current();
+    let mut vm_summary =
+        summarize_vm_with_routing(&updated, CpRoutesState::now_ms() as f64, Some(&routing_cur));
+    if let Some(obj) = vm_summary.as_object_mut() {
+        obj.insert("computer_profile".into(), sanitized.clone());
+    }
+    panel_json(
+        StatusCode::OK,
+        &panel_ok(json!({
+            "ok": true,
+            "already_host": false,
+            "migrated_from": old_type,
+            "container_removed": container_removed,
+            "computer_profile": sanitized,
+            "vm": vm_summary,
+        })),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// #4057 Independent Codex Kernel Maintenance (`GET/POST /api/panel/kernels/codex`)
+// 1:1 port of `src/lib/admin/codex-kernel-maintenance.mjs` & `panel-routes.mjs:5572-5587`
+
+const CODEX_CATALOG_URL: &str = "https://raw.githubusercontent.com/dofastted/vm2api/main/src/lib/admin/codex-kernel-updates.json";
+const CODEX_RELEASE_BASE: &str = "https://github.com/dofastted/vm2api/releases/download/";
+const CODEX_SHIPPED_CATALOG_RAW: &str =
+    include_str!("../../../../../src/lib/admin/codex-kernel-updates.json");
+const CODEX_MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+const CODEX_MAX_CATALOG_BYTES: usize = 128 * 1024;
+
+static CODEX_RELEASE_TAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^payload-[\d.]+-[a-z0-9][a-z0-9.-]{0,90}$")
+        .expect("codex release tag regex")
+});
+static CODEX_VERSION_TAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\d{1,6}\.\d{1,6}\.\d{1,6}$").expect("codex version tag regex")
+});
+static CODEX_SHIPPED_CATALOG: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(CODEX_SHIPPED_CATALOG_RAW)
+        .unwrap_or_else(|_| json!({ "schema": 1, "releases": [] }))
+});
+static CODEX_MAINT_PENDING: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct CodexMaintError {
+    status: u16,
+    code: &'static str,
+    message: &'static str,
+}
+
+impl CodexMaintError {
+    fn new(status: u16, code: &'static str, message: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            message,
+        }
+    }
+
+    fn into_response(self) -> Response {
+        panel_json(
+            StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            &json!({
+                "ok": false,
+                "error": {
+                    "code": self.code,
+                    "message": self.message,
+                }
+            }),
+        )
+    }
+}
+
+struct PendingGuard(PathBuf);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        CODEX_MAINT_PENDING.lock().remove(&self.0);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EligibleCodexRelease {
+    sha256: String,
+    size: u64,
+    tag: String,
+    version: String,
+}
+
+struct MaintState {
+    sel: CodexKernelSelectionState,
+    supported: bool,
+}
+
+fn codex_maint_exclusive(cp: &CpRoutesState) -> bool {
+    cp.handover.role() == GatewayRole::Leader && !cp.handover.is_shutting_down()
+}
+
+fn codex_maint_state(cp: &CpRoutesState) -> MaintState {
+    let bundled = bundled_codex_kernel_path(&cp.project_root);
+    let sel = selected_codex_kernel_state(&cp.project_root, &bundled);
+    let supported = codex_maintenance_supported(&cp.project_root, &bundled)
+        && cp.codex_supervisor.mode() == CodexKernelMode::Shared;
+    MaintState { sel, supported }
+}
+
+fn eligible_codex_releases(
+    document: &Value,
+    controller: &str,
+    bundle: &str,
+    active: Option<&str>,
+) -> Result<Vec<EligibleCodexRelease>, CodexMaintError> {
+    if document.get("schema").and_then(Value::as_i64) != Some(1) {
+        return Err(CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        ));
+    }
+    let Some(list) = document.get("releases").and_then(Value::as_array) else {
+        return Err(CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        ));
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in list {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("controller").and_then(Value::as_str) != Some(controller)
+            || obj.get("bundle").and_then(Value::as_str) != Some(bundle)
+            || obj.get("platform").and_then(Value::as_str) != Some("linux-amd64")
+            || obj.get("abi").and_then(Value::as_i64) != Some(2)
+        {
+            continue;
+        }
+        let Some(sha256) = obj.get("sha256").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_codex_digest(sha256)
+            || sha256 == bundle
+            || active == Some(sha256)
+            || seen.contains(sha256)
+        {
+            continue;
+        }
+        let Some(tag) = obj.get("tag").and_then(Value::as_str) else {
+            continue;
+        };
+        if !CODEX_RELEASE_TAG_RE.is_match(tag) {
+            continue;
+        }
+        let Some(version) = obj.get("version").and_then(Value::as_str) else {
+            continue;
+        };
+        if !CODEX_VERSION_TAG_RE.is_match(version) {
+            continue;
+        }
+        let Some(size) = obj.get("size").and_then(Value::as_u64) else {
+            continue;
+        };
+        if !(1..=CODEX_MAX_ASSET_BYTES).contains(&size) {
+            continue;
+        }
+        seen.insert(sha256.to_owned());
+        out.push(EligibleCodexRelease {
+            sha256: sha256.to_owned(),
+            size,
+            tag: tag.to_owned(),
+            version: version.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+fn codex_maintenance_status(cp: &CpRoutesState) -> Value {
+    let st = codex_maint_state(cp);
+    let shared_info = cp.codex_supervisor.shared_kernel_info();
+    let running = shared_info
+        .get("alive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let abi = shared_info.get("abi_version").and_then(Value::as_u64);
+    let bin_digest = shared_info
+        .get("running_digest")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let mut versions = Map::new();
+    let shipped_releases = CODEX_SHIPPED_CATALOG
+        .get("releases")
+        .and_then(Value::as_array);
+    let ids = [
+        st.sel.bundle.as_deref(),
+        st.sel.active.as_deref(),
+        st.sel.previous.as_deref(),
+        bin_digest.as_deref(),
+    ];
+    for id in ids.into_iter().flatten() {
+        if !is_codex_digest(id) {
+            continue;
+        }
+        if let Some(known) = shipped_releases.and_then(|arr| {
+            arr.iter()
+                .find(|entry| entry.get("sha256").and_then(Value::as_str) == Some(id))
+                .and_then(|entry| entry.get("version").and_then(Value::as_str))
+        }) {
+            versions.insert(id.to_owned(), json!(known));
+        } else if let Some(installed) = installed_codex_path(&cp.project_root, id) {
+            let ver_path = PathBuf::from(format!("{}.version", installed.to_string_lossy()));
+            if let Ok(raw) = std::fs::read_to_string(ver_path) {
+                let v = raw.trim();
+                if CODEX_VERSION_TAG_RE.is_match(v) {
+                    versions.insert(id.to_owned(), json!(v));
+                }
+            }
+        }
+    }
+
+    let active = st.sel.active.clone().or_else(|| st.sel.bundle.clone());
+    let busy = !codex_maint_exclusive(cp) || CODEX_MAINT_PENDING.lock().contains(&cp.project_root);
+
+    json!({
+        "versions": versions,
+        "supported": st.supported,
+        "bundle": st.sel.bundle,
+        "active": active,
+        "previous": st.sel.previous,
+        "running": if running { bin_digest } else { None },
+        "abi": if running { abi } else { None },
+        "busy": busy,
+    })
+}
+
+async fn fetch_codex_releases(
+    _cp: &CpRoutesState,
+    current: &MaintState,
+) -> Result<Vec<EligibleCodexRelease>, CodexMaintError> {
+    if !current.supported {
+        return Ok(Vec::new());
+    }
+    let (Some(controller), Some(bundle)) = (
+        current.sel.controller.as_deref(),
+        current.sel.bundle.as_deref(),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let catalog_url = std::env::var("KIN_CODEX_CATALOG_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CODEX_CATALOG_URL.to_owned());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| {
+            CodexMaintError::new(
+                502,
+                "codex_catalog_unavailable",
+                "暂时无法读取 Codex 内核兼容目录",
+            )
+        })?;
+    let mut resp = client.get(&catalog_url).send().await.map_err(|_| {
+        CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        )
+    })?;
+    if resp.status() == StatusCode::NOT_FOUND {
+        return eligible_codex_releases(
+            &CODEX_SHIPPED_CATALOG,
+            controller,
+            bundle,
+            current.sel.active.as_deref(),
+        );
+    }
+    if !resp.status().is_success() {
+        return Err(CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| {
+        CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        )
+    })? {
+        if buf.len().saturating_add(chunk.len()) > CODEX_MAX_CATALOG_BYTES {
+            return Err(CodexMaintError::new(
+                502,
+                "codex_catalog_unavailable",
+                "暂时无法读取 Codex 内核兼容目录",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let doc: Value = serde_json::from_slice(&buf).map_err(|_| {
+        CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        )
+    })?;
+    eligible_codex_releases(&doc, controller, bundle, current.sel.active.as_deref())
+}
+
+async fn codex_kernel_get(
+    Extension(cp): Extension<Arc<CpRoutesState>>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let check = url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
+        .any(|(k, v)| k == "check" && v == "1");
+    if check {
+        let current = codex_maint_state(&cp);
+        match fetch_codex_releases(&cp, &current).await {
+            Ok(releases) => {
+                let arr: Vec<Value> = releases
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "sha256": r.sha256,
+                            "size": r.size,
+                            "tag": r.tag,
+                            "version": r.version,
+                        })
+                    })
+                    .collect();
+                panel_json(StatusCode::OK, &panel_ok(json!({ "releases": arr })))
+            }
+            Err(e) => e.into_response(),
+        }
+    } else {
+        panel_json(StatusCode::OK, &panel_ok(codex_maintenance_status(&cp)))
+    }
+}
+
+async fn codex_kernel_select(cp: &CpRoutesState, body: &Value) -> Result<Value, CodexMaintError> {
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("");
+    let expected = body.get("expected").and_then(Value::as_str).unwrap_or("");
+    let sha256 = body.get("sha256").and_then(Value::as_str).unwrap_or("");
+    if !matches!(action, "install" | "rollback")
+        || !is_codex_digest(expected)
+        || (action == "install" && !is_codex_digest(sha256))
+    {
+        return Err(CodexMaintError::new(
+            400,
+            "codex_kernel_invalid",
+            "请选择有效的 Codex 内核版本",
+        ));
+    }
+    if CODEX_MAINT_PENDING.lock().contains(&cp.project_root) {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_busy",
+            "已有 Codex 内核维护操作",
+        ));
+    }
+    if !codex_maint_exclusive(cp) {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_busy",
+            "控制器正在交接，请稍后重试",
+        ));
+    }
+    let before = codex_maint_state(cp);
+    let (Some(controller), Some(bundle)) = (
+        before.sel.controller.as_deref(),
+        before.sel.bundle.as_deref(),
+    ) else {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_unsupported",
+            "当前部署不支持独立维护 Codex 内核",
+        ));
+    };
+    if !before.supported {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_unsupported",
+            "当前部署不支持独立维护 Codex 内核",
+        ));
+    }
+    if before.sel.active.as_deref().unwrap_or(bundle) != expected {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_changed",
+            "已选择的内核版本发生变化，请刷新后重试",
+        ));
+    }
+
+    {
+        let mut guard = CODEX_MAINT_PENDING.lock();
+        if !guard.insert(cp.project_root.clone()) {
+            return Err(CodexMaintError::new(
+                409,
+                "codex_kernel_busy",
+                "已有 Codex 内核维护操作",
+            ));
+        }
+    }
+    let _pending_guard = PendingGuard(cp.project_root.clone());
+
+    let next: Option<String> = if action == "install" {
+        let releases = fetch_codex_releases(cp, &before).await?;
+        let Some(item) = releases.into_iter().find(|entry| entry.sha256 == sha256) else {
+            return Err(CodexMaintError::new(
+                409,
+                "codex_kernel_incompatible",
+                "该版本未声明与当前应用兼容",
+            ));
+        };
+        let Some(bin) = installed_codex_path(&cp.project_root, &item.sha256) else {
+            return Err(CodexMaintError::new(
+                400,
+                "codex_kernel_invalid",
+                "请选择有效的 Codex 内核版本",
+            ));
+        };
+        let Some(parent) = bin.parent() else {
+            return Err(CodexMaintError::new(
+                502,
+                "codex_kernel_validation_failed",
+                "下载或本地校验失败，当前内核未切换",
+            ));
+        };
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        let temp = parent.join(format!("candidate-{}", Uuid::new_v4()));
+
+        let download_res = async {
+            let release_base = std::env::var("KIN_CODEX_RELEASE_BASE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| CODEX_RELEASE_BASE.to_owned());
+            let url = format!("{release_base}{}/{CODEX_KERNEL_BIN}", item.tag);
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(45))
+                .build()
+                .map_err(|_| ())?;
+            let mut resp = client.get(&url).send().await.map_err(|_| ())?;
+            if !resp.status().is_success() {
+                return Err(());
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&temp)
+                .map_err(|_| ())?;
+            let mut written: u64 = 0;
+            while let Some(chunk) = resp.chunk().await.map_err(|_| ())? {
+                written = written.saturating_add(chunk.len() as u64);
+                if written > item.size {
+                    return Err(());
+                }
+                file.write_all(&chunk).map_err(|_| ())?;
+            }
+            file.flush().map_err(|_| ())?;
+            drop(file);
+            let meta_len = std::fs::metadata(&temp).map_err(|_| ())?.len();
+            if meta_len != item.size {
+                return Err(());
+            }
+            let digest = sha256_file_hex(&temp).map_err(|_| ())?;
+            if digest != item.sha256 {
+                return Err(());
+            }
+            let probe = cp.codex_supervisor.probe_codex_kernel(&temp).await;
+            if !probe.ok || !probe.shared_abi2 {
+                return Err(());
+            }
+            std::fs::rename(&temp, &bin).map_err(|_| ())?;
+            let ver_path = PathBuf::from(format!("{}.version", bin.to_string_lossy()));
+            let _ = vm2_core::routing::atomic_write(&ver_path, item.version.as_bytes(), 0o600);
+            Ok::<(), ()>(())
+        }
+        .await;
+        let _ = std::fs::remove_file(&temp);
+        if download_res.is_err() {
+            return Err(CodexMaintError::new(
+                502,
+                "codex_kernel_validation_failed",
+                "下载或本地校验失败，当前内核未切换",
+            ));
+        }
+        Some(item.sha256)
+    } else {
+        if before.sel.active.is_none() && before.sel.previous.is_none() {
+            return Err(CodexMaintError::new(
+                409,
+                "codex_kernel_no_previous",
+                "没有可回退的 Codex 内核",
+            ));
+        }
+        before.sel.previous.clone()
+    };
+
+    if !codex_maint_exclusive(cp) {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_busy",
+            "控制器正在交接，请稍后重试",
+        ));
+    }
+    let after = codex_maint_state(cp);
+    if after.sel.controller != before.sel.controller
+        || after.sel.bundle != before.sel.bundle
+        || after.sel.active != before.sel.active
+        || after.sel.previous != before.sel.previous
+    {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_changed",
+            "已选择的内核版本发生变化，请刷新后重试",
+        ));
+    }
+    let prev_to_save = if action == "install" {
+        before.sel.active.as_deref()
+    } else {
+        None
+    };
+    write_codex_selection(
+        &cp.project_root,
+        controller,
+        bundle,
+        next.as_deref(),
+        prev_to_save,
+    )
+    .map_err(|_| CodexMaintError::new(500, "codex_kernel_io", "无法保存 Codex 内核选择"))?;
+
+    drop(_pending_guard);
+    Ok(codex_maintenance_status(cp))
+}
+
+async fn codex_kernel_post(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> Response {
+    let body = read_json_body_or_empty(body, 2048).await;
+    match codex_kernel_select(&cp, &body).await {
+        Ok(status) => panel_json(StatusCode::OK, &panel_ok(status)),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_codex_user_agent_matches_0_180_0() {
+        assert_eq!(
+            CODEX_DEFAULT_USER_AGENT,
+            "codex_cli_rs/0.180.0 (linux x86_64)"
+        );
+        assert_eq!(codex_user_agent_override(&json!({})), None);
+        assert_eq!(
+            codex_user_agent_override(&json!({ "codex": { "user_agent": "auto" } })),
+            None
+        );
+        assert_eq!(
+            codex_user_agent_override(&json!({ "codex": { "user_agent": "  AUTO  " } })),
+            None
+        );
+        assert_eq!(
+            codex_user_agent_override(
+                &json!({ "codex": { "user_agent": " codex_cli_rs/0.170.0 (linux x86_64) " } })
+            ),
+            Some("codex_cli_rs/0.170.0 (linux x86_64)".to_owned())
+        );
+    }
+}

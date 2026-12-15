@@ -4,7 +4,7 @@ ARG NODE_IMAGE=node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8
 # The prebuilt Rust payloads require GLIBC_2.39 (Ubuntu 24.04).
 ARG AMD64_RUNTIME_IMAGE=ubuntu:24.04@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b
 # Multi-arch OCI index digest (linux/amd64 + linux/arm64), verified against Docker Hub.
-ARG RUST_IMAGE=rust:1.86-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081
+ARG RUST_IMAGE=rust:1.98-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
 FROM --platform=linux/amd64 ${AMD64_RUNTIME_IMAGE} AS amd64-runtime
 
 FROM --platform=linux/arm64 golang:1.26-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS helpers
@@ -31,9 +31,12 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends musl-tools \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add --toolchain "${RUST_VERSION}" aarch64-unknown-linux-musl
-WORKDIR /src/scheduler
-COPY scheduler/ ./
-COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
+COPY crates/ ./crates/
+COPY config/claude-code-spec.json ./config/claude-code-spec.json
+COPY migrations/ ./migrations/
+COPY src/lib/admin/codex-kernel-updates.json ./src/lib/admin/codex-kernel-updates.json
 # Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`;
 # cluster-bin-amd64 keeps static Go kin-egress as fallback unless the kin-proxy-linux-amd64
 # release asset is staged at /opt/vm2api/cluster-bin-amd64/kin-proxy.
@@ -84,13 +87,15 @@ RUN mkdir /out && cd /src && cp -L ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libg
 FROM --platform=linux/arm64 docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c AS dockercli
 FROM --platform=linux/arm64 ${NODE_IMAGE}
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client \
+    && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client tzdata \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/vm2api
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY src ./src
+COPY config/ /opt/vm2api/config/
+COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
 COPY deploy/payload.json ./deploy/payload.json
@@ -121,7 +126,9 @@ COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
     /opt/vm2api/image-wrap-cli/cli-node \
     && rm -f /opt/vm2api/src/lib/oauth/auth.js \
-    && cp -a /opt/vm2api/src/config /opt/vm2api/image-config \
+    && cp -a /opt/vm2api/config /opt/vm2api/image-config \
+    && mkdir -p /opt/vm2api/src/lib/db/pg \
+    && ln -s /opt/vm2api/migrations /opt/vm2api/src/lib/db/pg/pg-migrations \
     && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share \
     && python3 /opt/vm2api/deploy/check-x86-deps.py /opt/vm2api/image-bin \
        /opt/vm2api/image-wrap-cli /opt/vm2api/image-crag /opt/vm2api/cluster-bin-amd64

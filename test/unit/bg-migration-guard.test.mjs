@@ -20,7 +20,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const GUARD = path.join(ROOT, 'deploy/bluegreen/migration-guard.mjs')
 const BG_DEPLOY = path.join(ROOT, 'deploy/bluegreen/bg-deploy.sh')
 const PG_CONFIG = path.join(ROOT, 'src/lib/db/pg/config.mjs')
-const PG_MIG_DIR = path.join(ROOT, 'src/lib/db/pg/pg-migrations')
+const PG_MIG_DIR = path.join(ROOT, 'migrations')
 
 const pgFiles = (name, sql) => ({ engine: 'postgres', files: [{ name, sql }] })
 
@@ -291,7 +291,7 @@ function runCli(root, names, env = {}) {
 function fixtureRoot(t, pgMigrations = {}, { pgConfig = 'real', envFile = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-mig-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pgMigDir = path.join(root, 'src/lib/db/pg/pg-migrations')
+  const pgMigDir = path.join(root, 'migrations')
   fs.mkdirSync(pgMigDir, { recursive: true })
   for (const [name, sql] of Object.entries(pgMigrations)) fs.writeFileSync(path.join(pgMigDir, name), sql)
   if (pgConfig !== null) {
@@ -455,7 +455,7 @@ test('resolveEngine is PG18-only and fails closed on missing/broken config or sq
 
 test('bg-deploy.sh scans only pg-migrations, passes added migrations as a quoted array, and preserves guard stderr', () => {
   const script = fs.readFileSync(BG_DEPLOY, 'utf8')
-  assert.match(script, /\/opt\/vm2api\/src\/lib\/db\/pg\/pg-migrations/)
+  assert.match(script, /\/opt\/vm2api\/migrations/)
   assert.doesNotMatch(script, /\/opt\/vm2api\/src\/lib\/db\/migrations\b/)
   assert.match(script, /mapfile -t added_args <<<"\$added"/)
   assert.match(script, /--input-type=module - "\$\{added_args\[@\]\}"/)

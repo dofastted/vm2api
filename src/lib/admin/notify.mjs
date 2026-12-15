@@ -64,6 +64,8 @@ export const DEFAULT_NOTIFY = Object.freeze({
   thresholds: Object.freeze({
     anthropic_400_window_min: 10,
     anthropic_400_threshold: 20,
+    account_error_window_min: 5,
+    account_error_threshold: 5,
     platform_error_rate_pct: 15,
     platform_error_min_req: 30,
     cpu_pct: 90,
@@ -100,6 +102,7 @@ export const DEFAULT_NOTIFY = Object.freeze({
     jev_resumed: true,
     jev_http_400_burst: true,
     anthropic_400_burst: true,
+    account_upstream_error_burst: false,
     platform_error_spike: true,
     server_resource_high: true,
     subscription_expiring: true,
@@ -338,6 +341,18 @@ export function normalizeNotifyConfig(raw = {}) {
         10000,
         DEFAULT_NOTIFY.thresholds.anthropic_400_threshold,
       ),
+      account_error_window_min: clampInt(
+        thSrc.account_error_window_min,
+        1,
+        60,
+        DEFAULT_NOTIFY.thresholds.account_error_window_min,
+      ),
+      account_error_threshold: clampInt(
+        thSrc.account_error_threshold,
+        1,
+        10000,
+        DEFAULT_NOTIFY.thresholds.account_error_threshold,
+      ),
       platform_error_rate_pct: clampInt(
         thSrc.platform_error_rate_pct,
         1,
@@ -399,6 +414,7 @@ export function normalizeNotifyConfig(raw = {}) {
       jev_resumed: asBool(evSrc.jev_resumed, true),
       jev_http_400_burst: asBool(evSrc.jev_http_400_burst, true),
       anthropic_400_burst: asBool(evSrc.anthropic_400_burst, true),
+      account_upstream_error_burst: asBool(evSrc.account_upstream_error_burst, false),
       platform_error_spike: asBool(evSrc.platform_error_spike, true),
       server_resource_high: asBool(evSrc.server_resource_high, true),
       subscription_expiring: asBool(evSrc.subscription_expiring, true),
@@ -2616,7 +2632,14 @@ export function createNotifyMonitor(opts = {}) {
               }
             }
           }
-          const { sendBatches, recoveries } = noiseEngine.evaluate(opSignals, { cfg: config, now: started })
+          const { sendBatches, recoveries } = noiseEngine.evaluate(opSignals, {
+            cfg: config,
+            now: started,
+            unavailableEventTypes:
+              config.events.account_upstream_error_burst && next.account_overload_bursts == null
+                ? ['account_upstream_error_burst']
+                : [],
+          })
           for (const batch of sendBatches) {
             const msg = renderIncidentMessage(batch.events, next, config, { baseUrl: opts.baseUrl })
             const primary = batch.events[0]

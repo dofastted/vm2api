@@ -1,7 +1,7 @@
 {
   "claude_version": "2.1.337",
-  "crag_release": "payload-2026.12.13-crag-6.0.23",
-  "crag_version": "6.0.23",
+  "crag_release": "payload-2026.12.14-crag-6.0.24",
+  "crag_version": "6.0.24",
   "authorization_public_key_id": "9dbb4bc2109f1637e64174d80d659168910843b34dbe4870f70a14af49ccb902",
   "payload_key_id": "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a",
   "outbound_messages": {
@@ -38,15 +38,17 @@
       "display": "updates"
     },
     "tools": {
-      "flat_1to1": true,
-      "forbid_mcp_ext_prefix": true,
+      "mcp_ext_bridge": true,
       "zero_tool_array": true,
       "cases": [
-        { "raw": "get_weather", "wire": "get_weather" },
-        { "raw": "bash", "wire": "bash" },
+        { "raw": "get_weather", "wire": "mcp__ext__get_weather" },
+        { "raw": "session_search", "wire": "mcp__ext__session_search" },
+        { "raw": "memory", "wire": "mcp__ext__memory" },
+        { "raw": "bash", "wire": "mcp__ext__bash" },
         { "raw": "mcp__git__status", "wire": "mcp__git__status" },
-        { "raw": "mcp__bad", "wire": "mcp_bad" },
-        { "raw": "a.b", "wire": "a_b" }
+        { "raw": "mcp__hermes__session_search", "wire": "mcp__ext__session_search" },
+        { "raw": "mcp__bad", "wire": "mcp__ext__mcp_bad" },
+        { "raw": "a.b", "wire": "mcp__ext__a_b" }
       ]
     }
   },

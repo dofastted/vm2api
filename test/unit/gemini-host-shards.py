@@ -1,4 +1,7 @@
+import errno
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import tempfile
@@ -2164,8 +2167,57 @@ with tempfile.TemporaryDirectory(prefix="cg-pg18-") as pg_tmp:
 
                 w_env_sh, _ = real_native_mod.consume_pg_worker_env(sh_pg.native_dir, {"PATH": "/usr/bin:/bin"})
                 assert not bs_sh.exists()
-                # Both NativeAgy and CragDaemonShard under same host.directory share deterministic namespace
-                assert w_env_na["CRAGGEMINI_PG_NAMESPACE"] == w_env_sh["CRAGGEMINI_PG_NAMESPACE"]
+                # NativeAgy (per-env) and CragDaemonShard (per-shard) must receive distinct,
+                # deterministic PG18 namespaces rather than sharing a single global host namespace.
+                base_ns = impl.resolve_host_pg_config(pg_host)["namespace"]
+                assert w_env_na["CRAGGEMINI_PG_NAMESPACE"] != w_env_sh["CRAGGEMINI_PG_NAMESPACE"]
+                assert w_env_na["CRAGGEMINI_PG_NAMESPACE"] == impl.scope_pg_namespace(
+                    base_ns,
+                    f"env:{pg_env['id']}",
+                )
+                assert w_env_sh["CRAGGEMINI_PG_NAMESPACE"] == impl.scope_pg_namespace(
+                    base_ns,
+                    f"shard:{sh_pg.shard_id}",
+                )
+                assert impl.scope_pg_namespace("prod:gemini-01", "env:acct-a") != impl.scope_pg_namespace(
+                    "prod:gemini-01", "env:acct-b"
+                )
+                assert len(impl.scope_pg_namespace("x" * 64, "env:acct-a")) <= 64
+
+                # Nested bwrap passthrough + identity mount anchors + bounded /tmp tmpfs on CragDaemonShard
+                assert "--unshare-cgroup-try" in sh_captured_argv
+                tmpfs_idx = sh_captured_argv.index("--tmpfs")
+                assert sh_captured_argv[tmpfs_idx - 2 : tmpfs_idx] == [
+                    "--size",
+                    str(impl.SANDBOX_TMPFS_MAX_BYTES),
+                ]
+                for anchor in (
+                    "/etc/hostname",
+                    "/etc/machine-id",
+                    "/var/lib/dbus/machine-id",
+                    "/etc/timezone",
+                    "/etc/localtime",
+                    "/etc/kin-dmi",
+                    "/etc/kin-hardware",
+                    "/sys/class/dmi/id",
+                ):
+                    assert anchor in sh_captured_argv, f"shard bwrap missing anchor {anchor}"
+                assert "CRAGGEMINI_BWRAP_BIN" in sh_captured_argv
+                # Managed AppArmor bwrap entry resolves to CRAGGEMINI_BWRAP_BIN=/usr/local/lib/vm2api-gemini/exec/bwrap
+                managed_args = impl._sandbox_nested_bwrap_args("/usr/local/lib/vm2api-gemini/exec/bwrap")
+                assert managed_args[-2:] == ["CRAGGEMINI_BWRAP_BIN", "/usr/local/lib/vm2api-gemini/exec/bwrap"]
+                custom_bwrap = pg_root / "custom-bwrap"
+                custom_bwrap.write_text("#!/bin/sh\n", encoding="utf-8")
+                custom_bwrap.chmod(0o755)
+                custom_args = impl._sandbox_nested_bwrap_args(str(custom_bwrap))
+                assert custom_args == [
+                    "--ro-bind",
+                    str(custom_bwrap),
+                    "/opt/craggemini-bwrap",
+                    "--setenv",
+                    "CRAGGEMINI_BWRAP_BIN",
+                    "/opt/craggemini-bwrap",
+                ]
 
                 # Real _launch_native child process test (single-turn mode spawns BOTH worker and agy):
                 # verify worker receives CRAGGEMINI_PG_URL & CRAGGEMINI_PG_NAMESPACE while agy receives NEITHER,
@@ -2446,3 +2498,119 @@ with tempfile.TemporaryDirectory(prefix="gemini-outbound-align-") as oa_tmp:
     host_src = (ROOT / "scripts" / "gemini-host.py").read_text(encoding="utf-8")
     assert "127.0.0.1 12345 127.0.0.1 22" not in host_src
 print("OUTBOUND_ALIGN_HOST_OK")
+
+# 16. Nested bwrap inode preservation hotfix + default_system_prompt_mode + coding-agent validation
+with tempfile.TemporaryDirectory() as tmp_ino:
+    ino_dir = Path(tmp_ino)
+    dir_fd = impl._open_dir_fd_nofollow(ino_dir)
+    try:
+        # 16a. Same-content write preserves exact inode (prevents st_nlink=0 ENOENT in nested bwrap)
+        impl._atomic_write_bytes_in_dir_fd(dir_fd, "timezone", b"UTC\n", mode=0o644)
+        st1 = os.lstat("timezone", dir_fd=dir_fd)
+        impl._atomic_write_bytes_in_dir_fd(dir_fd, "timezone", b"UTC\n", mode=0o644)
+        st2 = os.lstat("timezone", dir_fd=dir_fd)
+        assert st1.st_ino == st2.st_ino, f"expected preserved inode: {st1.st_ino} != {st2.st_ino}"
+
+        # Mode reconciliation on identical bytes still preserves inode
+        impl._atomic_write_bytes_in_dir_fd(dir_fd, "timezone", b"UTC\n", mode=0o640)
+        st3 = os.lstat("timezone", dir_fd=dir_fd)
+        assert st3.st_ino == st1.st_ino
+        assert (st3.st_mode & 0o777) == 0o640
+
+        # Changed content replaces atomically and updates bytes
+        impl._atomic_write_bytes_in_dir_fd(dir_fd, "timezone", b"America/New_York\n", mode=0o644)
+        assert (ino_dir / "timezone").read_bytes() == b"America/New_York\n"
+
+        # Symlink target is still refused with ELOOP
+        (ino_dir / "real-target").write_bytes(b"UTC\n")
+        os.symlink("real-target", ino_dir / "link-tz")
+        try:
+            impl._atomic_write_bytes_in_dir_fd(dir_fd, "link-tz", b"UTC\n", mode=0o644)
+            raise AssertionError("expected ELOOP on symlink target")
+        except OSError as err:
+            assert err.errno == errno.ELOOP, err
+    finally:
+        os.close(dir_fd)
+
+    # 16b. default_system_prompt_mode policy normalization, kernel.json gating, and /internal/v1/policy patch
+    pol_zero = impl.normalize_runtime_policy({"default_system_prompt_mode": "zero"})
+    assert pol_zero["default_system_prompt_mode"] == "zero"
+    pol_off = impl.normalize_runtime_policy({"default_system_prompt_mode": "official_full"})
+    assert pol_off["default_system_prompt_mode"] == "official_full"
+
+    patch_with_cap = impl.runtime_policy_to_kernel_patch(
+        pol_zero, capabilities=["acp_custom_agent_v1"], version="0.6.40"
+    )
+    assert patch_with_cap.get("default_system_prompt_mode") == "zero"
+    patch_without_cap = impl.runtime_policy_to_kernel_patch(
+        pol_zero, capabilities=["acp_admission_v1"], version="0.6.40"
+    )
+    assert "default_system_prompt_mode" not in patch_without_cap
+
+    kcfg_with = {"run_dir": "/tmp/craggemini", "default_system_prompt_mode": "zero"}
+    impl.strip_unsupported_kernel_policy(kcfg_with, "0.6.40", capabilities=["acp_custom_agent_v1"])
+    assert kcfg_with.get("default_system_prompt_mode") == "zero"
+    kcfg_without = {"run_dir": "/tmp/craggemini", "default_system_prompt_mode": "zero"}
+    impl.strip_unsupported_kernel_policy(kcfg_without, "0.6.40", capabilities=["acp_admission_v1"])
+    assert "default_system_prompt_mode" not in kcfg_without
+
+    # 16c. coding-agent and regular slugs accepted; crag* and third-party brand slugs rejected
+    native_loader = importlib.machinery.SourceFileLoader(
+        "gemini_host_native_check", str(ROOT / "scripts" / "gemini_host_native.py")
+    )
+    native_spec = importlib.util.spec_from_loader(native_loader.name, native_loader)
+    native_mod = importlib.util.module_from_spec(native_spec)
+    native_loader.exec_module(native_mod)
+    for ok_slug in ("coding-agent", "helper-bot", "review_agent_2"):
+        assert impl._valid_acp_agent_name(ok_slug), ok_slug
+        assert native_mod._valid_custom_agent_profile(ok_slug), ok_slug
+    for bad_slug in ("crag-software-agent", "crag-terminal-agent", "crag-general-agent", "crag", "claude-bot", "codex-agent", "default", "coordinator-1"):
+        assert not impl._valid_acp_agent_name(bad_slug), bad_slug
+        assert not native_mod._valid_custom_agent_profile(bad_slug), bad_slug
+
+    # 16d. default_custom_agent_profile: shared golden vectors, policy normalization, and the
+    #      acp_custom_agent_profile_v1 gate (PolicyPatch is deny_unknown_fields on older payloads).
+    golden = json.loads(
+        (ROOT / "test" / "fixtures" / "gemini-custom-agent-profile-golden.json").read_text()
+    )
+    assert len(golden["vectors"]) == 15
+    for vec in golden["vectors"]:
+        assert impl.normalize_custom_agent_profile(vec["input"]) == vec["normalized"], vec["id"]
+        assert native_mod._valid_custom_agent_profile(vec["input"]) == (
+            vec["problem"] is None
+        ), vec["id"]
+        pol_vec = impl.normalize_runtime_policy(
+            {"default_custom_agent_profile": vec["input"]}
+        )
+        assert pol_vec["default_custom_agent_profile"] == vec["normalized"], vec["id"]
+    assert impl.normalize_runtime_policy({})["default_custom_agent_profile"] == "coding-agent"
+    assert impl.normalize_runtime_policy(
+        {"default_custom_agent_profile": 7}
+    )["default_custom_agent_profile"] == "coding-agent"
+    pol_named = impl.normalize_runtime_policy(
+        {"default_system_prompt_mode": "zero", "default_custom_agent_profile": "team-helper"}
+    )
+    # A later patch without the key keeps the stored name (base merge).
+    assert impl.normalize_runtime_policy(
+        {"default_system_prompt_mode": "zero"}, base=pol_named
+    )["default_custom_agent_profile"] == "team-helper"
+    patch_named = impl.runtime_policy_to_kernel_patch(
+        pol_named,
+        capabilities=["acp_custom_agent_v1", "acp_custom_agent_profile_v1"],
+        version="0.6.43",
+    )
+    assert patch_named.get("default_custom_agent_profile") == "team-helper"
+    patch_old = impl.runtime_policy_to_kernel_patch(
+        pol_named, capabilities=["acp_custom_agent_v1"], version="0.6.42"
+    )
+    assert "default_custom_agent_profile" not in patch_old
+    assert patch_old.get("default_system_prompt_mode") == "zero"
+    kcfg_named = {"run_dir": "/tmp/craggemini", "default_custom_agent_profile": "team-helper"}
+    impl.strip_unsupported_kernel_policy(
+        kcfg_named, "0.6.43", capabilities=["acp_custom_agent_profile_v1"]
+    )
+    assert kcfg_named.get("default_custom_agent_profile") == "team-helper"
+    kcfg_old = {"run_dir": "/tmp/craggemini", "default_custom_agent_profile": "team-helper"}
+    impl.strip_unsupported_kernel_policy(kcfg_old, "0.6.42", capabilities=["acp_custom_agent_v1"])
+    assert "default_custom_agent_profile" not in kcfg_old
+print("INODE_AND_CODING_AGENT_POLICY_OK")

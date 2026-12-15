@@ -73,7 +73,7 @@ export async function completeGeminiDeletion(
 ) {
   if (result.reclaim_pending) {
     toast.warning(`已删除 ${id}`, {
-      description: 'CRAG 席位已加入待回收队列，权威端恢复后将自动补释放。',
+      description: 'CRAG 授权名额已加入待回收队列，权威端恢复后将自动补释放。',
     })
   } else {
     toast.success(`已删除 ${id}`)

@@ -1,0 +1,50 @@
+[package]
+name = "vm2-crag"
+description = "vm2d CRAG: slot licenses, host subscription (Authority protocol, host_id, H2 seats), runtime inventory, claude store updater, CRAG shop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# All dependencies already sit in the workspace / Cargo.lock (no new third-party crates).
+# - tokio-rustls / rustls / webpki-roots / httparse / flate2: the Node-fetch-compatible HTTPS client
+#   (fetch.rs) — request bytes must equal undici's, which reqwest cannot reproduce.
+# - ed25519-dalek / x25519-dalek / hkdf / aes-gcm / sha2 / hmac: CRAGL1 / CRAGU1 / CRAGH1|2 / CRAGS1
+#   verification and the shop receipt HMAC.
+# - deadpool-postgres / tokio-postgres: the crag_shop_orders repository (same versions as vm2-store).
+# - vm2-jobs: the three shop polling tasks.
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+deadpool-postgres.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+# futures-util (workspace): bounded concurrent slot probes (PANELPERF, Node's worker pools).
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+httparse.workspace = true
+libc.workspace = true
+rustls.workspace = true
+# ryu-js: Number#toString for non-integral JSON numbers (already in the workspace).
+ryu-js.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+# vm2-core (P8): `Date.parse` for the kernel catalogue's updated_at check (workspace crate).
+vm2-core.workspace = true
+vm2-jobs.workspace = true
+vm2-store.workspace = true
+webpki-roots.workspace = true
+x25519-dalek.workspace = true
+
+[lints]
+workspace = true

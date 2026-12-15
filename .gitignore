@@ -1,4 +1,7 @@
 # runtime
+config/test.key
+config/gateway-v2.json
+config/gateway-v2.public.json
 src/config/test.key
 src/config/gateway-v2.json
 src/config/gateway-v2.public.json
@@ -27,9 +30,7 @@ hypervisor/*.env
 !/share/wrap-cli/SAMPLE.json
 .workflow/
 __pycache__/
-crates/
-!/scheduler/crates/
-/scheduler/target
+/target
 patches/*
 !/patches/kernel-6.12/
 .local/
@@ -37,6 +38,7 @@ patches/*
 /skills/
 
 # keep example
+!config/gateway-v2.example.json
 !src/config/gateway-v2.example.json
 
 # local / editor / agent trees — never publish

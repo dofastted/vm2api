@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "Route ownership manifest. owner_default = who answers with kin-gateway on and no dataplane platform enabled; owner_all = who answers with KIN_RUST_DATAPLANE_MODE=all. Values: rust|node|mixed. status: ported (rust in both) | gated (rust only when the dataplane enables it) | partial (alias paths differ) | todo (node). owner_target is the D8 goal (control plane optional, default rust). \"rust\" means Rust answered the probe, not that it answers equivalently: equivalence is the job of the differential test. The `GET /**` row is the static-file fallback: any GET no other row matches is looked up in web/dist by Node; the gateway counts those as catch_all, not unregistered.",
+ "doc": "Route ownership manifest. owner_default = who answers with kin-gateway on and no ownership environment at all (the default: every dataplane platform and every control-plane group on Rust, no hosted Node child; a request no Rust handler answers gets a JSON 404); owner_all = who answers with KIN_RUST_DATAPLANE_MODE=all. KIN_CONTROL_PLANE=node / KIN_ROUTE_OWNER_<GROUP>=node / a narrowed dataplane hand groups back to the hosted Node child (the escape hatch scripts/ci/route-ownership probes in its node mode). Values: rust|node|mixed. status: ported (rust in both) | gated (rust only when the dataplane enables it; enabled by default, KIN_RUST_DATAPLANE_MODE=off hands it back to node) | partial (alias paths differ) | todo (node). owner_target is the D8 goal (control plane optional, default rust). \"rust\" means Rust answered the probe, not that it answers equivalently: equivalence is the job of the differential test. The `GET /**` row is the static-file fallback: any GET no other row matches is looked up in web/dist by Node (Rust in zero-Node mode); the gateway counts those as catch_all, not unregistered.",
  "generated_from": "origin/dev c02719ebc (v2.0.151+); owners measured with scripts/ci/route-ownership against a node stub",
  "routes": [
   {
@@ -11,7 +11,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3144",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -24,7 +24,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3043-3046",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -37,7 +37,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3126（Gemini 组密钥先走 3117-3120 分流）",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -50,9 +50,9 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3129（handleProtocol openai.completions）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -63,7 +63,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3132",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -102,7 +102,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3121-3124；lib/gemini/routes.mjs:517,7731",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -115,7 +115,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3147",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -128,7 +128,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3150",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -141,7 +141,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3153",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -154,7 +154,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3156",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -167,7 +167,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:2833-3018",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -178,7 +178,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:2833-3018",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -191,7 +191,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:2833；lib/gemini/routes.mjs:483（parseGeminiModelGetPath）",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -202,7 +202,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3024",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -235,7 +235,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:468,494",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -246,7 +246,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:468,494",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -257,9 +257,9 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:465,468（正则 `(v1beta\\|v1)`）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -268,9 +268,9 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:465,468",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -279,9 +279,9 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064（isGeminiPublicPath lib/gemini/routes.mjs:494）；lib/gemini/routes.mjs:7757-7759",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -290,9 +290,9 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:7819,7825",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "gated",
    "owner_target": "rust"
   },
   {
@@ -301,9 +301,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:2720",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -312,9 +312,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:2738",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -323,9 +323,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:2738",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -334,9 +334,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:2750",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -345,9 +345,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:2815",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -356,9 +356,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:2882",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -367,9 +367,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:2920",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -378,9 +378,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:2948",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -389,9 +389,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3012",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -400,9 +400,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3037",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -411,9 +411,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3040",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -422,9 +422,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3045",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -433,9 +433,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3052",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -444,9 +444,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3059",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -455,9 +455,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3269",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -466,9 +466,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3269",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -477,9 +477,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3312",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -488,9 +488,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3328",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -499,9 +499,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3338",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -510,9 +510,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3343",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -521,9 +521,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3360",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -532,9 +532,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3370",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -543,9 +543,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3391",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -554,9 +554,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3415",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -565,9 +565,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3441",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -576,9 +576,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3461",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -587,9 +587,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3526",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -598,9 +598,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3611",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -609,9 +609,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3625",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -620,9 +620,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:3822",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -631,9 +631,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4024",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -642,9 +642,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4038",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -653,9 +653,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4053",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -664,9 +664,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4063",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -675,9 +675,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4075",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -686,9 +686,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4088",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -697,9 +697,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4114",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -708,9 +708,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4144",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -719,9 +719,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4199",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -730,9 +730,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4213",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -741,9 +741,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4282",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -752,9 +752,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4308",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -763,9 +763,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4322",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -774,9 +774,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4342",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -785,9 +785,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4342",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -796,9 +796,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4364",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -807,9 +807,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4410",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -818,9 +818,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4450",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -829,9 +829,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4540",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -840,9 +840,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4553",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -851,9 +851,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4611",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -862,9 +862,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4640",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -873,9 +873,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4656",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -884,9 +884,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4669",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -895,9 +895,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4694",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -906,9 +906,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4713",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -917,9 +917,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4725",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -928,9 +928,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4740",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -939,9 +939,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4757",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -950,9 +950,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4796",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -961,9 +961,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4941",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -972,9 +972,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4960",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -983,9 +983,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4972",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -994,9 +994,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4987",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1005,9 +1005,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:5003",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1016,9 +1016,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:5025",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1027,9 +1027,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:5053",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1038,9 +1038,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:5064",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1049,9 +1049,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10658",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1060,9 +1060,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10673",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1071,9 +1071,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10677",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1082,9 +1082,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10720",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1093,9 +1093,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10767",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1104,9 +1104,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10814",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1115,9 +1115,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10875",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1126,9 +1126,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10925",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1137,9 +1137,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10969",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1148,9 +1148,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10986",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1159,9 +1159,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10990",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1170,9 +1170,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:10997",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1181,9 +1181,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11024",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1192,9 +1192,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11045",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1203,9 +1203,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11048",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1214,9 +1214,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11066",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1225,9 +1225,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11084",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1236,9 +1236,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11099",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1247,9 +1247,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11111",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1258,9 +1258,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11127",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1269,9 +1269,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11159",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1280,9 +1280,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11197",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1291,9 +1291,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11224",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1302,9 +1302,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11265",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1313,9 +1313,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11268",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1324,9 +1324,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11290",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1335,9 +1335,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11311",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1346,9 +1346,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11311",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1357,9 +1357,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11337",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1368,9 +1368,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11377",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1379,9 +1379,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11391",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1390,9 +1390,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11406",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1401,9 +1401,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11422",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1412,9 +1412,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11449",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1423,9 +1423,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11486",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1434,9 +1434,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11500",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1445,9 +1445,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11544",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1456,9 +1456,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11577",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1467,9 +1467,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11584",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1478,9 +1478,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11653",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1489,9 +1489,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11661",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1500,9 +1500,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11665",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1511,9 +1511,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11670",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1522,9 +1522,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11727",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1533,9 +1533,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11805",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1544,9 +1544,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11819",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1555,9 +1555,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11840",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1566,9 +1566,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11859",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1577,9 +1577,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11908",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1588,9 +1588,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11924",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1599,9 +1599,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11934",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1610,9 +1610,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:11984",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1621,9 +1621,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:12014",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1632,9 +1632,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4552-4553",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1643,9 +1643,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4593-4594",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1654,9 +1654,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:12079",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1665,9 +1665,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:12082",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1676,9 +1676,9 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:12092",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1687,9 +1687,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/admin/panel-routes.mjs:9970",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1698,9 +1698,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/admin/panel-routes.mjs:10030",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1709,9 +1709,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/admin/panel-routes.mjs:10054",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1720,9 +1720,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/admin/panel-routes.mjs:10199",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1731,9 +1731,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/admin/panel-routes.mjs:10225",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1742,9 +1742,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/admin/panel-routes.mjs:10269",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1753,9 +1753,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/admin/panel-routes.mjs:10353",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1764,9 +1764,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/admin/panel-routes.mjs:12099",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1775,9 +1775,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/admin/panel-routes.mjs:12103",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1786,9 +1786,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/gemini/routes.mjs:6597-6598（OAuth 授权/重授权）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1797,9 +1797,9 @@
    "aliases": [],
    "group": "oauth",
    "node_impl": "lib/gemini/routes.mjs:6597,6623",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1808,9 +1808,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:2756",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1819,9 +1819,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:2762",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1830,9 +1830,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:2772",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1841,9 +1841,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:2778",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1852,9 +1852,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:2784",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1863,9 +1863,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:2802",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1874,9 +1874,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:3474",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1885,9 +1885,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:3477",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1896,9 +1896,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:3492",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1907,9 +1907,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:3509",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1918,9 +1918,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5095",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1929,9 +1929,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5187",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1940,9 +1940,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5241",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1951,9 +1951,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5302",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1962,9 +1962,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5328",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1973,9 +1973,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5332",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1984,9 +1984,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5348",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -1995,9 +1995,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5351",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2006,9 +2006,31 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5362",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/kernels/codex",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "lib/admin/panel-routes.mjs:5572",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/kernels/codex",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "lib/admin/panel-routes.mjs:5572",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2017,9 +2039,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5406",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2028,9 +2050,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5433",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2039,9 +2061,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5468",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2050,9 +2072,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5506",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2061,9 +2083,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5506",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2072,9 +2094,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5577",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2083,9 +2105,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5592",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2094,9 +2116,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5609",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2105,9 +2127,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5620",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2116,9 +2138,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5781",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2127,9 +2149,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5789",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2138,9 +2160,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5803",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2149,9 +2171,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5879",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2160,9 +2182,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5899",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2171,9 +2193,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5911",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2182,9 +2204,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:5940",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2193,9 +2215,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6054",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2204,9 +2226,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6067",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2215,9 +2237,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6081",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2226,9 +2248,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6094",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2237,9 +2259,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6114",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2248,9 +2270,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6120",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2259,9 +2281,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6138",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2270,9 +2292,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6151",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2281,9 +2303,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6265",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2292,9 +2314,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6292",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2303,9 +2325,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6898",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2314,9 +2336,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6926",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2325,9 +2347,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6964",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2336,9 +2358,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:6984",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2347,9 +2369,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7002",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2358,9 +2380,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7014",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2369,9 +2391,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7020",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2380,9 +2402,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7026",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2391,9 +2413,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7032",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2402,9 +2424,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7055",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2413,9 +2435,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7058",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2424,9 +2446,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7061",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2435,9 +2457,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7065",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2446,9 +2468,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7068",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2457,9 +2479,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7071",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2468,9 +2490,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7076",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2479,9 +2501,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7094",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2490,9 +2512,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7158",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2501,9 +2523,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7177",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2512,9 +2534,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7192",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2523,9 +2545,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7201",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2534,9 +2556,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7270",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2545,9 +2567,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7283",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2556,9 +2578,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7295",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2567,9 +2589,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7310",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2578,9 +2600,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7325",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2589,9 +2611,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7337",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2600,9 +2622,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7446",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2611,9 +2633,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7578",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2622,9 +2644,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7791",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2633,9 +2655,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:7907",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2644,9 +2666,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8005",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2655,9 +2677,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8068",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2666,9 +2688,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8092",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2677,9 +2699,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8113",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2688,9 +2710,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8145",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2699,9 +2721,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8379",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2710,9 +2732,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8388",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2721,9 +2743,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8444",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2732,9 +2754,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8457",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2743,9 +2765,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8492",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2754,9 +2776,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8501",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2765,9 +2787,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8561",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2776,9 +2798,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:8715",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2787,9 +2809,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:9477",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2798,9 +2820,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:9574",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2809,9 +2831,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:9586",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2820,9 +2842,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:9629",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2831,9 +2853,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:9706",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2842,9 +2864,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:9774",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2853,9 +2875,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:10570",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2864,9 +2886,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:10585",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2875,9 +2897,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:10608",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2886,9 +2908,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:10636",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2897,9 +2919,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:10646",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2908,9 +2930,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:12035",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2919,9 +2941,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:12122",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2930,9 +2952,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:12128",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2941,9 +2963,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:3147-3170",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2952,9 +2974,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:3147-3170",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2963,9 +2985,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:3192-3200",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2974,9 +2996,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:3192-3200",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2985,9 +3007,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/panel-routes.mjs:4934；lib/admin/slot-inventory-runner.mjs:75",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -2996,9 +3018,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1447（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3007,10 +3029,20 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1492（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/pools/presets/reset",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "owner_target": "rust",
+   "status": "ported"
   },
   {
    "method": "GET",
@@ -3018,9 +3050,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1549（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3029,9 +3061,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1580（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3040,9 +3072,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1649（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3051,9 +3083,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1697（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3062,9 +3094,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1732（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3073,9 +3105,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1780（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3084,9 +3116,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1790（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3095,9 +3127,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1832（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3106,9 +3138,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:1865（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3117,9 +3149,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:2149（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3128,9 +3160,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:2187（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3139,9 +3171,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:2308（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3150,9 +3182,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/admin/scheduler-pools-routes.mjs:2335（入口 lib/admin/panel-routes.mjs:3095）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3161,9 +3193,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:157（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3172,9 +3204,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:172（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3183,9 +3215,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:175（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3194,9 +3226,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:181（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3205,9 +3237,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:191（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3216,9 +3248,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:192（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3227,9 +3259,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:202（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3238,9 +3270,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:198（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3249,9 +3281,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:207（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3260,9 +3292,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:212（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3271,9 +3303,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:218（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3282,9 +3314,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:223（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3293,9 +3325,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:225（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3304,9 +3336,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:229（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3315,9 +3347,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:242（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3326,9 +3358,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:253（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3337,9 +3369,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:261（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3348,9 +3380,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:262（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3359,9 +3391,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:263（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3370,9 +3402,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:267（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3381,9 +3413,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:283（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3392,9 +3424,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:289（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3403,9 +3435,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:302（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3414,9 +3446,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:302（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3425,9 +3457,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:302（入口 lib/admin/panel-routes.mjs:3311）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3436,9 +3468,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/afo/integration-ext.mjs:505-506（入口 lib/admin/panel-routes.mjs:3108）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3447,9 +3479,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/afo/integration-ext.mjs:510",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3458,9 +3490,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/afo/integration-ext.mjs:510",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3469,9 +3501,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/afo/integration-ext.mjs:531",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3480,9 +3512,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/afo/integration-ext.mjs:547-548",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3491,9 +3523,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/afo/integration-ext.mjs:547-548",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3502,9 +3534,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/afo/integration-ext.mjs:611-612",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3513,9 +3545,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/vm/slot-desktop.mjs:49,392（server.mjs:3181）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3524,9 +3556,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/vm/slot-shell.mjs:32,366（server.mjs:3182）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3535,9 +3567,9 @@
    "aliases": [],
    "group": "vm_cluster",
    "node_impl": "lib/cluster/cluster-routes.mjs:29,337（server.mjs:3180）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3546,9 +3578,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:4178",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3557,9 +3589,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:3982",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3568,9 +3600,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:3986",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3579,9 +3611,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:3986",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3590,9 +3622,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:4013",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3601,9 +3633,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:4027",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3612,9 +3644,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:4037",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3623,9 +3655,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:4051",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3634,9 +3666,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:3942",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3645,9 +3677,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:3955",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3656,9 +3688,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/maintenance.mjs:235（入口 lib/gemini/routes.mjs:3925）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3667,9 +3699,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/maintenance.mjs:243（入口 lib/gemini/routes.mjs:3925）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3678,9 +3710,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:4394",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3689,9 +3721,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:4791",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3700,9 +3732,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5042",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3711,9 +3743,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5073",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3722,9 +3754,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6316",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3733,9 +3765,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5382",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3744,9 +3776,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5382",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3755,9 +3787,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5425",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3766,9 +3798,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5701",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3777,9 +3809,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5732",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3788,9 +3820,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5778",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3799,9 +3831,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5894",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3810,9 +3842,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5925",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3821,9 +3853,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5946",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3832,9 +3864,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:5964",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3843,9 +3875,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6024",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3854,9 +3886,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6024",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3865,9 +3897,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6049",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3876,9 +3908,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6060",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3887,9 +3919,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6107",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3898,9 +3930,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6210",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3909,9 +3941,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6217",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3920,9 +3952,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6237",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3931,9 +3963,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6312",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3942,9 +3974,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6353",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3953,9 +3985,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6378",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3964,9 +3996,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6457",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3975,9 +4007,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6502",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3986,9 +4018,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6559",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -3997,9 +4029,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/routes.mjs:6587",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4008,9 +4040,9 @@
    "aliases": [],
    "group": "gemini_host",
    "node_impl": "lib/gemini/terminal.mjs:5,50（server.mjs:3178）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4019,9 +4051,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/panel-routes.mjs:4859",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4030,9 +4062,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/panel-routes.mjs:6181",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4041,9 +4073,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/panel-routes.mjs:6181",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4052,9 +4084,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/panel-routes.mjs:10837",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4063,9 +4095,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/panel-routes.mjs:10841",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4074,9 +4106,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/panel-routes.mjs:10850",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4085,9 +4117,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/panel-routes.mjs:10854",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4096,9 +4128,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:8（入口 lib/admin/panel-routes.mjs:3133）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4107,9 +4139,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:9",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4118,9 +4150,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:11-17",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4129,9 +4161,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:11-17",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4140,9 +4172,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:11-17",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4151,9 +4183,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:11-17",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4162,9 +4194,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:11-17",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4173,9 +4205,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:11-17",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4184,9 +4216,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:11-17",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4195,9 +4227,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-subscription-routes.mjs:6,19-20",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4206,9 +4238,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:136（分发 lib/admin/panel-routes.mjs:2956-2971）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4217,9 +4249,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:137（分发 lib/admin/panel-routes.mjs:2956-2971）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4228,9 +4260,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:138（分发 lib/admin/panel-routes.mjs:2956-2971）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4239,9 +4271,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:139（分发 lib/admin/panel-routes.mjs:2956-2971）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4250,9 +4282,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:140（分发 lib/admin/panel-routes.mjs:2956-2971）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4261,9 +4293,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:140（分发 lib/admin/panel-routes.mjs:2956-2971）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4272,9 +4304,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:166（分发 lib/admin/panel-routes.mjs:2956-2971）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4283,9 +4315,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:26-27,141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4294,9 +4326,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:26-27,141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4305,9 +4337,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:26-27,141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4316,9 +4348,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:26-27,141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4327,9 +4359,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:26-27,141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4338,9 +4370,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:136-141,166（匿名设备结账，分发 lib/admin/panel-routes.mjs:2959）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4349,9 +4381,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:136-141,166（匿名设备结账，分发 lib/admin/panel-routes.mjs:2959）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4360,9 +4392,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:136-141,166（匿名设备结账，分发 lib/admin/panel-routes.mjs:2959）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4371,9 +4403,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:136-141,166（匿名设备结账，分发 lib/admin/panel-routes.mjs:2959）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4382,9 +4414,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:136-141,166（匿名设备结账，分发 lib/admin/panel-routes.mjs:2959）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4393,9 +4425,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4404,9 +4436,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4415,9 +4447,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4426,9 +4458,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4437,9 +4469,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:141-165",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4448,9 +4480,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:119-130（分发 lib/admin/panel-routes.mjs:2973-2986）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4459,9 +4491,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:119-130（分发 lib/admin/panel-routes.mjs:2973-2986）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4470,9 +4502,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:119-130（分发 lib/admin/panel-routes.mjs:2973-2986）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4481,9 +4513,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:119-130（分发 lib/admin/panel-routes.mjs:2973-2986）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4492,9 +4524,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:119-130（分发 lib/admin/panel-routes.mjs:2973-2986）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4503,9 +4535,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:119-130（分发 lib/admin/panel-routes.mjs:2973-2986）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4514,9 +4546,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:28,124-129",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4525,9 +4557,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:28,124-129",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4536,9 +4568,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:28,124-129",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4547,9 +4579,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/crag-shop.mjs:28,124-129",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4558,9 +4590,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/artifact-routes.mjs:44（入口 lib/admin/panel-routes.mjs:3083）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4569,9 +4601,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/artifact-routes.mjs:67",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4580,9 +4612,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/artifact-routes.mjs:82",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4591,9 +4623,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/artifact-routes.mjs:82,87",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4602,9 +4634,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/admin/artifact-routes.mjs:125",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4613,9 +4645,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:4092",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4624,9 +4656,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:4099",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4635,9 +4667,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:4118",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4646,9 +4678,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:4126",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4657,9 +4689,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:4133",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4668,9 +4700,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:4146",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4679,9 +4711,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:4163",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4690,9 +4722,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:4172",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4701,9 +4733,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:4380",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4712,9 +4744,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:6003",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4723,9 +4755,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:6006",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4734,9 +4766,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:6011",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4745,9 +4777,9 @@
    "aliases": [],
    "group": "billing_shop",
    "node_impl": "lib/gemini/routes.mjs:6017",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4756,9 +4788,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:778（入口 lib/admin/panel-routes.mjs:3099）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4767,9 +4799,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:782（入口 lib/admin/panel-routes.mjs:3099）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4778,9 +4810,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:796（入口 lib/admin/panel-routes.mjs:3099）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4789,9 +4821,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:806（入口 lib/admin/panel-routes.mjs:3099）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4800,9 +4832,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:830（入口 lib/admin/panel-routes.mjs:3099）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4811,9 +4843,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:849（入口 lib/admin/panel-routes.mjs:3099）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4822,9 +4854,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:395",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4833,9 +4865,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:395",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4844,9 +4876,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:400",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4855,9 +4887,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:400",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4866,9 +4898,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:410",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4877,9 +4909,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:413",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4888,9 +4920,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:421",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4899,9 +4931,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:424",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4910,9 +4942,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:433",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4921,9 +4953,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:433",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4932,9 +4964,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:439",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4943,9 +4975,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:439",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4954,9 +4986,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:445",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4965,9 +4997,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:453",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4976,9 +5008,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:463",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4987,9 +5019,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:472",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -4998,9 +5030,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:472",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5009,9 +5041,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:476",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5020,9 +5052,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:476",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5031,9 +5063,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:483",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5042,9 +5074,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:483",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5053,9 +5085,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:493",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5064,9 +5096,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:493",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5075,9 +5107,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:513",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5086,9 +5118,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:513",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5097,9 +5129,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:529",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5108,9 +5140,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:544",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5119,9 +5151,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:554",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5130,9 +5162,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:562",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5141,9 +5173,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:565",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5152,9 +5184,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:565",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5163,9 +5195,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:565",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5174,9 +5206,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:569",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5185,9 +5217,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:575",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5196,9 +5228,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:575",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5207,9 +5239,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:600",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5218,9 +5250,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/admin/integration-routes.mjs:600",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5229,9 +5261,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:317",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5240,9 +5272,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:317",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5251,9 +5283,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:317",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5262,9 +5294,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:323",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5273,9 +5305,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:328",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5284,9 +5316,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:332",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5295,9 +5327,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:342",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5306,9 +5338,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:342",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5317,9 +5349,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:352",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5328,9 +5360,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:361",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5339,9 +5371,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:361",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5350,9 +5382,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:361",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5361,9 +5393,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:361",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5372,9 +5404,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:366",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5383,9 +5415,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:371",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5394,9 +5426,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:378",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5405,9 +5437,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:388",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5416,9 +5448,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:398",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5427,9 +5459,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:403",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5438,9 +5470,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:403",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5449,9 +5481,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:413",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5460,9 +5492,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:422",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5471,9 +5503,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:431",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5482,9 +5514,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:440",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5493,9 +5525,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:449",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5504,9 +5536,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:458",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5515,9 +5547,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:458",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5526,9 +5558,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:458",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5537,9 +5569,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:458",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5548,9 +5580,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:458",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5559,9 +5591,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:467",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5570,9 +5602,9 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:467",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5603,9 +5635,9 @@
    "aliases": [],
    "group": "other",
    "node_impl": "server.mjs:2792（`p === \"/\"`）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5638,9 +5670,9 @@
    "aliases": [],
    "group": "other",
    "node_impl": "server.mjs:2681-2683",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5651,9 +5683,9 @@
    ],
    "group": "other",
    "node_impl": "server.mjs:2777-2781；lib/http/web-dist.mjs:79,282",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5662,9 +5694,9 @@
    "aliases": [],
    "group": "other",
    "node_impl": "server.mjs:3019-3023（panel-routes.mjs:2718 显式 return false 让给 server.mjs）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   },
   {
@@ -5676,7 +5708,7 @@
     "/google-ai-plan/v1/models"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5689,7 +5721,7 @@
     "/google-ai-plan/v1beta/models"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5704,7 +5736,7 @@
     "/google-ai-plan/v1/models/:id"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5717,7 +5749,7 @@
     "/google-ai-plan/v1beta/models/:id"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5733,7 +5765,7 @@
     "/v1beta/interactions:createPerUserQuota"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5746,7 +5778,7 @@
     "/google-ai-plan/v1/messages"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5759,7 +5791,7 @@
     "/google-ai-plan/v1/chat/completions"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5772,7 +5804,7 @@
     "/google-ai-plan/v1/responses"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5785,7 +5817,7 @@
     "/google-ai-plan/v1beta/models/{model}:generateContent"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5798,7 +5830,7 @@
     "/google-ai-plan/v1beta/models/{model}:streamGenerateContent"
    ],
    "group": "inference",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5811,7 +5843,7 @@
     "/api/panel/gemini/google-ai-plan"
    ],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5822,7 +5854,7 @@
    "path": "/api/panel/gemini/google-ai-plan/config",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5833,7 +5865,7 @@
    "path": "/api/panel/gemini/google-ai-plan/config",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5844,7 +5876,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5855,7 +5887,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5866,7 +5898,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments/:id",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5877,7 +5909,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments/:id/transport",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5888,7 +5920,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments/:id/transport",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5899,7 +5931,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments/:id/oauth/start",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5912,7 +5944,7 @@
     "/api/panel/gemini/google-ai-plan/environments/:id/oauth"
    ],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5923,7 +5955,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments/:id/oauth/complete",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5934,7 +5966,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments/:id/oauth/refresh",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5945,7 +5977,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments/:id/oauth",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5956,7 +5988,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments/:id/probe",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5967,7 +5999,7 @@
    "path": "/api/panel/gemini/google-ai-plan/environments/:id/test-chat",
    "aliases": [],
    "group": "gemini_host",
-   "node_impl": "rust-only (scheduler/crates/gateway-bin/src/google_ai_plan_routes.rs)",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/google_ai_plan_routes.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5979,9 +6011,9 @@
    "aliases": [],
    "group": "other",
    "node_impl": "lib/http/web-dist.mjs（server.mjs 静态文件兜底：web/dist 下任意文件，找不到再 404）",
-   "owner_default": "node",
-   "owner_all": "node",
-   "status": "todo",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
    "owner_target": "rust"
   }
  ]

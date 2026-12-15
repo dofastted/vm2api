@@ -6,6 +6,7 @@
  *   { ok: false, error: { type, code, message, ... } }
  */
 
+import { codexWindowOverride } from '../pool/openai-quota-policy.mjs'
 import { isBlockableClientId } from '../identity/blocked-clients.mjs'
 import { hostMemoryPressureOf, LOCAL_HOST_KEY } from '../cluster/host-memory-pressure.mjs'
 import { localDisks, readLocalHostStats } from '../cluster/local-status.mjs'
@@ -19,7 +20,9 @@ import { normalizeCredentialHealthPolicy } from '../scheduler/scheduler-runtime.
 import {
   CRAGGEMINI_PERSONA_PRESETS,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  normalizeCragGeminiCustomAgentProfile,
   normalizeCragGeminiSystemPlacement,
+  normalizeCragGeminiSystemPromptTag,
   validateCragGeminiInboundSystemConfig,
 } from '../gemini/system-prompt.mjs'
 import { readSlotProcessStatus } from '../vm/slot-process-status.mjs'
@@ -127,6 +130,7 @@ import { collectLivePanelCredentials } from './panel-live-credentials.mjs'
 import { officialCcHome, readOfficialCcStatus, normalizeOfficialCcConfig } from '../oauth/official-cc-bootstrap.mjs'
 import { normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
+import { normalizeQuotaCooldownRevalidationConfig } from '../scheduler/quota-cooldown-revalidation.mjs'
 import { normalizeWarmupConfig } from '../pool/account-warmup.mjs'
 import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { publicNotifyConfig, summarizePoolAvailability } from './notify.mjs'
@@ -2332,6 +2336,8 @@ function presentCompatibility(compat) {
   out.preserve_thinking_signatures = out.preserve_thinking_signatures === true
   out.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(out.tool_result_prune_cache_mib)
   out.craggemini_system_placement = normalizeCragGeminiSystemPlacement(out.craggemini_system_placement)
+  out.craggemini_system_prompt_tag = normalizeCragGeminiSystemPromptTag(out.craggemini_system_prompt_tag)
+  out.craggemini_custom_agent_profile = normalizeCragGeminiCustomAgentProfile(out.craggemini_custom_agent_profile)
   out.craggemini_preserve_thought_signatures = out.craggemini_preserve_thought_signatures === true
   return out
 }
@@ -2379,6 +2385,7 @@ export async function buildRouting({ routingConfig, schedulerRuntime = null, poo
     oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),
     usage_probe: normalizeUsageProbeConfig(routingConfig?.usage_probe),
+    quota_cooldown_revalidation: normalizeQuotaCooldownRevalidationConfig(routingConfig?.quota_cooldown_revalidation),
     warmup: normalizeWarmupConfig(routingConfig?.warmup),
     dead_slot_reap: normalizeDeadSlotReapConfig(routingConfig?.dead_slot_reap),
     credential_health: normalizeCredentialHealthPolicy(routingConfig),
@@ -2727,7 +2734,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const runtime = findRuntime(accountQuota, v, extras.accountSnap || null, extras.runtimeById || null)
   const liveCred = extras.liveById instanceof Map ? extras.liveById.get(v.id) : extras.liveById?.[v.id]
   const workerCred = liveCred || runtime?.worker_status?.credential || null
-  const quotaOverride = isCodexVm(v) ? null : v.quota_override || null
+  const quotaOverride = isCodexVm(v) ? codexWindowOverride(v) : v.quota_override || null
   const globalQuotaConfig = extras.routingConfig?.quota || accountQuota?.config || {}
   const vmQuotaConfig = applyVmQuotaConfig(globalQuotaConfig, quotaOverride)
   const q = quotaFromAccount(
@@ -2924,11 +2931,21 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         ...extras.routingConfig?.pool,
         default_session_slots: extras.routingConfig?.inference?.session_slots,
       })
+  // Numerator (seats_used) comes from the live seat book, so the denominator
+  // has to come from the same place: the kernel's own seat cap. Falling back to
+  // the static slot sizing made a slot read "1/20" while the seat book allowed
+  // 8 — the two halves of one ratio came from different sources. Family mode is
+  // the exception: it caps primary sessions below the physical seat count, so
+  // the physical live cap must not override limits.seats there.
+  const liveSeatsRaw = Number(seatRow?.seats_max)
+  const liveSeatsMax = Number.isInteger(liveSeatsRaw) && liveSeatsRaw > 0 ? liveSeatsRaw : 0
   const seatsMax = isCodex
     ? null
-    : limits.subagents == null
-      ? resolveSessionSlots(v, extras.routingConfig || {})
-      : limits.seats
+    : limits.subagents != null
+      ? limits.seats
+      : liveSeatsMax > 0
+        ? liveSeatsMax
+        : resolveSessionSlots(v, extras.routingConfig || {})
   const now = Date.now()
   const isAnthropicVm = !isCodex && isAnthropicSessionVm(v)
   const dailyVm =
@@ -3080,6 +3097,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
           fatalWindowHours: extras.routingConfig?.warmup?.fatal_window_hours ?? 0,
         }),
     quota_override: quotaOverride,
+    ...(isCodex
+      ? { openai_quota_inherited: { limit_5h: openAIGlobalPolicy.limit_5h, limit_7d: openAIGlobalPolicy.limit_7d } }
+      : {}),
     quota_policy: isCodex
       ? null
       : vmQuotaView(policy, vmQuotaConfig, { daily_session_limit: inheritedDailySessionLimit }),

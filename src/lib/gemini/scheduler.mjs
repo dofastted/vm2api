@@ -39,6 +39,7 @@ import { resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import {
   canonicalizeInboundForAntigravity,
   clientDeclaredAgyBridgeParam,
+  normalizeCragGeminiPersonaPreset,
   normalizeGeminiOutboundPrompt,
   responsesToolIdentity,
 } from './prompt-normalizer.mjs'
@@ -86,6 +87,7 @@ import {
   prepareDirectNativeTurnBody,
   resolveTargetAcpCapabilities,
   targetSupportsAcpAdmission,
+  targetSupportsAcpCustomAgent,
   targetSupportsCleanAcpText,
   targetSupportsProviderResult,
   targetSupportsWireProtocol,
@@ -194,6 +196,34 @@ function isThinkingDisabledInput(rawBody, parsedIr = null, explicitThinkingDisab
     if (budget === 0) return true
     const level = tc.thinkingLevel ?? tc.thinking_level
     if (typeof level === 'string' && EFFORT_NONE_VALUES.has(level.trim().toLowerCase())) return true
+  }
+  return false
+}
+
+export function shouldUseGeminiWireForImageOutput({
+  target,
+  supportsGeminiWire,
+  inboundProtocol,
+  passthroughInput,
+  resolved,
+  parsedIr,
+}) {
+  if (target !== 'antigravity' || !supportsGeminiWire) return false
+  if (inboundProtocol !== 'openai-responses' && inboundProtocol !== 'openai-chat') return false
+  if (isGeminiDedicatedImageModel(resolved?.upstreamModel) || isGeminiDedicatedImageModel(resolved?.publicId)) {
+    return true
+  }
+  if (
+    Array.isArray(passthroughInput?.tools) &&
+    passthroughInput.tools.some((t) => t && typeof t === 'object' && t.type === 'image_generation')
+  ) {
+    return true
+  }
+  if (
+    Array.isArray(parsedIr?.generationConfig?.responseModalities) &&
+    parsedIr.generationConfig.responseModalities.some((m) => String(m || '').toUpperCase() === 'IMAGE')
+  ) {
+    return true
   }
   return false
 }
@@ -2059,6 +2089,9 @@ async function consumePassthroughStreamResponse(
           }
           return { kind: 'reasoning', item }
         }
+        if (type === 'image_generation_call') {
+          return { kind: 'image', item }
+        }
         let toolName = ''
         if (type === 'function_call' || type === 'custom_tool_call') {
           toolName = typeof item.name === 'string' ? item.name : ''
@@ -2298,6 +2331,15 @@ async function consumePassthroughStreamResponse(
           pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
+        if (res.kind === 'image') {
+          const hasResult = typeof res.item?.result === 'string' && res.item.result.trim().length > 0
+          if (hasResult) {
+            sawImage = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+          pushDownstreamFrame(frameToSend, { substantive: hasResult })
+          return
+        }
         pushDownstreamFrame(frameToSend)
         return
       }
@@ -2351,6 +2393,15 @@ async function consumePassthroughStreamResponse(
           pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
+        if (res.kind === 'image') {
+          const hasResult = typeof item?.result === 'string' && item.result.trim().length > 0
+          if (hasResult) {
+            sawImage = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+          pushDownstreamFrame(frameToSend, { substantive: hasResult })
+          return
+        }
         let itemHasText = false
         if (item?.type === 'message' && Array.isArray(item.content)) {
           for (const part of item.content) {
@@ -2400,6 +2451,9 @@ async function consumePassthroughStreamResponse(
               }
               let it = res.item
               if (it !== rawIt) respChanged = true
+              if (it?.type === 'image_generation_call' && typeof it.result === 'string' && it.result.trim()) {
+                sawImage = true
+              }
               if (it?.type === 'message' && Array.isArray(it.content)) {
                 if (contentTruncated) {
                   it = {
@@ -3874,7 +3928,59 @@ export function createGeminiScheduler({
   const toolContinuationByConvId = new Map()
   const outboundConversationMemory = new Map()
   const responseIdBindings = new Map()
+  const sessionPresetBindings = new Map()
+  const SESSION_PRESET_TTL_MS = 2 * 60 * 60 * 1000
+  const SESSION_PRESET_MAX = 4096
   const geminiToolIdOwners = createToolIdOwnerTracker({ maxEntries: 8192 })
+
+  function pruneSessionPresetBindings(ts) {
+    for (const [k, v] of sessionPresetBindings.entries()) {
+      if (v.expiresAt <= ts || sessionPresetBindings.size > SESSION_PRESET_MAX) {
+        sessionPresetBindings.delete(k)
+      } else {
+        break
+      }
+    }
+  }
+
+  function resolveOrFreezeSessionPreset({ sessionKey = null, conversationId = null, defaultPreset = 'official_full', ts = now() } = {}) {
+    const fallback = normalizeCragGeminiPersonaPreset(defaultPreset)
+    const sk = typeof sessionKey === 'string' && sessionKey.trim() ? `s:${sessionKey.trim()}` : null
+    const ck =
+      typeof conversationId === 'string' && CONV_ID.test(conversationId.trim()) ? `c:${conversationId.trim()}` : null
+    if (!sk && !ck) return fallback
+    const lookup = (key) => {
+      if (!key) return null
+      const entry = sessionPresetBindings.get(key)
+      if (!entry) return null
+      if (entry.expiresAt <= ts) {
+        sessionPresetBindings.delete(key)
+        return null
+      }
+      return entry.preset
+    }
+    const chosen = lookup(ck) || lookup(sk) || fallback
+    const touch = (key) => {
+      if (!key) return
+      sessionPresetBindings.delete(key)
+      sessionPresetBindings.set(key, { preset: chosen, expiresAt: ts + SESSION_PRESET_TTL_MS })
+    }
+    touch(sk)
+    touch(ck)
+    pruneSessionPresetBindings(ts)
+    return chosen
+  }
+
+  function rememberSessionPreset(conversationId, preset, ts = now()) {
+    if (typeof conversationId !== 'string' || !CONV_ID.test(conversationId.trim())) return
+    const key = `c:${conversationId.trim()}`
+    sessionPresetBindings.delete(key)
+    sessionPresetBindings.set(key, {
+      preset: normalizeCragGeminiPersonaPreset(preset),
+      expiresAt: ts + SESSION_PRESET_TTL_MS,
+    })
+    pruneSessionPresetBindings(ts)
+  }
 
   function invalidateCatalogCache() {
     hostListCache = null
@@ -6262,10 +6368,27 @@ export function createGeminiScheduler({
               target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'openai-chat')
             const supportsCleanAcpText = target === 'antigravity' && targetSupportsCleanAcpText(directTarget)
             const supportsAcpAdmission = target === 'antigravity' && targetSupportsAcpAdmission(directTarget)
+            const supportsAcpCustomAgent = target === 'antigravity' && targetSupportsAcpCustomAgent(directTarget)
+            const omitSystemPromptModeForTarget = supportsAcpAdmission && !supportsAcpCustomAgent
             const useProviderResult = target === 'antigravity' && targetSupportsProviderResult(directTarget)
             const effectiveSessionEphemeral =
               supportsAcpAdmission && Boolean(sessionEphemeral) && !continuationBinding && !responseIdBinding
             const targetAcpCaps = target === 'antigravity' ? resolveTargetAcpCapabilities(directTarget) : null
+            const frozenSessionPreset =
+              target === 'antigravity' && !effectiveSessionEphemeral && !(isCompact || isResponsesCompact)
+                ? resolveOrFreezeSessionPreset({
+                    sessionKey: effectiveStickyKey || activeSessionId || null,
+                    conversationId: effectiveContBinding?.conversationId || outboundConversationId || accountCanonicalConvId || null,
+                    defaultPreset: promptPolicy?.preset,
+                    ts: now(),
+                  })
+                : normalizeCragGeminiPersonaPreset(promptPolicy?.preset)
+            const effectivePromptPolicy =
+              promptPolicy && typeof promptPolicy === 'object'
+                ? promptPolicy.preset === frozenSessionPreset
+                  ? promptPolicy
+                  : { ...promptPolicy, preset: frozenSessionPreset }
+                : promptPolicy
             const effectiveTargetAcpPolicy =
               target === 'antigravity'
                 ? resolveEffectiveAgyAcpPolicy({
@@ -6285,11 +6408,11 @@ export function createGeminiScheduler({
             ) {
               const extraKeySig = effectiveTargetAcpPolicy.extraAllowedBodyKeys.join(',')
               const attemptPrefixKey = outboundConversationId || accountCanonicalConvId
-              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${isCompact || isResponsesCompact ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${switchedAccount ? 1 : 0}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}`
+              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${isCompact || isResponsesCompact ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${switchedAccount ? 1 : 0}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}:${frozenSessionPreset}`
               canonicalized = canonicalCache.get(canonKey) || null
               if (!canonicalized) {
                 canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, effectiveRawInboundBody, {
-                  policy: promptPolicy,
+                  policy: effectivePromptPolicy,
                   headers: attemptInboundHeaders,
                   targetSupportsAcpAdmission: supportsAcpAdmission,
                   escapeSlashes: !supportsCleanAcpText,
@@ -6329,6 +6452,14 @@ export function createGeminiScheduler({
             let outboundBody = null
             let outboundBodyMeta = null
             const passthroughInput = canonicalized?.body || effectiveRawInboundBody
+            const requiresGeminiWireForImageOutput = shouldUseGeminiWireForImageOutput({
+              target,
+              supportsGeminiWire,
+              inboundProtocol,
+              passthroughInput,
+              resolved,
+              parsedIr,
+            })
 
             if (
               target === 'antigravity' &&
@@ -6362,6 +6493,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-responses' &&
               supportsOpenAIResponsesWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
@@ -6391,6 +6523,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-chat' &&
               supportsOpenAIChatWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
@@ -6439,7 +6572,10 @@ export function createGeminiScheduler({
                 stripThoughtSignatures: sessionPurified,
               })
               if (preparedGemini) {
-                if (supportsAcpAdmission) delete preparedGemini.system_prompt_mode
+                if (omitSystemPromptModeForTarget) {
+                  delete preparedGemini.system_prompt_mode
+                  delete preparedGemini.custom_agent_profile
+                }
                 wireProtocol = supportsGeminiWire ? 'gemini' : null
                 passthroughProtocol = 'gemini'
                 outboundBody = injectUntieredDefaultEffort(preparedGemini, {
@@ -6472,10 +6608,10 @@ export function createGeminiScheduler({
                 })
                 const normalizedRemoteIr = normalizeGeminiOutboundPrompt(builtRemoteIr, {
                   target: 'antigravity',
-                  policy: promptPolicy,
+                  policy: effectivePromptPolicy,
                   headers: attemptInboundHeaders,
                   escapeSlashes: !supportsCleanAcpText,
-                  omitSystemPromptMode: supportsAcpAdmission,
+                  omitSystemPromptMode: omitSystemPromptModeForTarget,
                   isCompact: isCompact || isResponsesCompact,
                   acpOverrides,
                   targetProtocolCapabilities: targetAcpCaps,
@@ -6509,7 +6645,9 @@ export function createGeminiScheduler({
                       resetFeatures: forceInboundFeatureReset || switchedAccount,
                       resetNonce: featureResetNonce,
                       escapeSlashes: !supportsCleanAcpText,
-                      omitSystemPromptMode: supportsAcpAdmission,
+                      omitSystemPromptMode: omitSystemPromptModeForTarget,
+                      targetProtocolCapabilities: targetAcpCaps,
+                      frozenPreset: frozenSessionPreset,
                     })
                   : fallbackConvId && geminiBody && typeof geminiBody === 'object'
                     ? { ...geminiBody, conversation_id: fallbackConvId }
@@ -6848,6 +6986,14 @@ export function createGeminiScheduler({
                 { accountId: id, conversationId: reportedConvId, sessionId: activeSessionId },
                 finishedAt,
               )
+            }
+            if (
+              target === 'antigravity' &&
+              !effectiveSessionEphemeral &&
+              !(isCompact || isResponsesCompact) &&
+              (reportedConvId || outboundConversationId)
+            ) {
+              rememberSessionPreset(reportedConvId || outboundConversationId, frozenSessionPreset, finishedAt)
             }
             recordToolContinuation(
               id,
@@ -8134,6 +8280,25 @@ export function createGeminiScheduler({
               signal,
             })
             if (outcome.ok) {
+              const hasImageData =
+                Array.isArray(outcome.body?.data) &&
+                outcome.body.data.some(
+                  (row) =>
+                    row &&
+                    typeof row === 'object' &&
+                    ((typeof row.b64_json === 'string' && row.b64_json.trim().length > 0) ||
+                      (typeof row.url === 'string' && row.url.trim().length > 0)),
+                )
+              if (!hasImageData) {
+                const emptyErr = fail(
+                  502,
+                  'gemini_inference_invalid_output',
+                  'Gemini image upstream returned empty data.',
+                )
+                emptyErr.failoverable = true
+                lastUpstreamStatus = 502
+                throw emptyErr
+              }
               lastUpstreamStatus = outcome.status || 200
               await releaseLeaseSafe({ outcome: 'ok' })
               recordAccountUsage(apiKeyRecord, resolved.upstreamModel || effectiveModel, outcome.body?.usage || {}, {
@@ -8158,17 +8323,19 @@ export function createGeminiScheduler({
           } catch (err) {
             lastError = err
             const aborted = Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+            let attemptStatus = null
+            let classifiedPolicy = null
             if (aborted) {
               await releaseLeaseSafe({ outcome: 'aborted' })
             } else {
-              const attemptStatus = Number.isInteger(err?.upstreamStatus)
+              attemptStatus = Number.isInteger(err?.upstreamStatus)
                 ? err.upstreamStatus
                 : Number.isInteger(lastUpstreamStatus)
                   ? lastUpstreamStatus
                   : Number.isInteger(err?.status)
                     ? err.status
                     : null
-              const classifiedPolicy = classifyGeminiFailure(err, {
+              classifiedPolicy = classifyGeminiFailure(err, {
                 attemptUpstreamStatus: attemptStatus,
                 committed: false,
                 model: resolved.publicId,
@@ -8191,12 +8358,28 @@ export function createGeminiScheduler({
                 ...(failureReport.cooldown_scope ? { cooldown_scope: failureReport.cooldown_scope } : {}),
               })
             }
+            const failureCode = String(err?.code || 'gemini_inference_failed')
+            const isIndividualQuota429 = isIndividualQuotaReachedFailure(err)
+            const isUpstream429FailoverBlocked =
+              !err?.localError &&
+              !isIndividualQuota429 &&
+              (attemptStatus === 429 || failureCode === 'gemini_quota_exhausted')
+            const explicitFailoverAllowed =
+              !isUpstream429FailoverBlocked && (err?.failoverable === true || isIndividualQuota429)
+            const explicitFailoverBlocked =
+              isUpstream429FailoverBlocked ||
+              err?.failoverable === false ||
+              classifiedPolicy?.failoverable === false ||
+              isGeminiContextOverflowFailure(err) ||
+              err?.workerCode === 'acp_builtin_tool_denied' ||
+              err?.workerCode === 'partial_output_nonretryable' ||
+              (!explicitFailoverAllowed && (attemptStatus === 400 || attemptStatus === 413 || attemptStatus === 422))
             const canFailover =
-              !signal?.aborted &&
-              err?.failoverable !== false &&
-              err?.localError !== true &&
-              !NON_RETRYABLE_GEMINI_CODES.has(err?.code) &&
-              (err?.status >= 500 || err?.failoverable === true)
+              !aborted &&
+              !explicitFailoverBlocked &&
+              err?.contentRejected !== true &&
+              (explicitFailoverAllowed || shouldContinue(classifiedPolicy) || FAILOVER_ERRORS.has(failureCode)) &&
+              (explicitFailoverAllowed || !NON_RETRYABLE_GEMINI_CODES.has(failureCode))
             if (canFailover && attempts < maxTries) {
               excludedNodeKeys.add(formatNodeKey('gemini_env', id))
               continue

@@ -521,8 +521,8 @@ for (const [label, tag, standalone, latest, expected] of [
     }
     fs.mkdirSync(path.join(root, 'deploy'))
     fs.writeFileSync(path.join(root, 'deploy/payload.json'), JSON.stringify({ crag_release: 'v2.0.0' }))
-    fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
-    fs.writeFileSync(path.join(root, 'src/config/routing.json'), '{}')
+    fs.mkdirSync(path.join(root, 'config'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'config/routing.json'), '{}')
     fs.mkdirSync(path.join(root, 'vms'))
     const before = snapshot(factory)
     const versions = [...releases.keys()]

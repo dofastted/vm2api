@@ -154,9 +154,19 @@ class _FakeOpener:
 
 class AgyCliPatchTests(unittest.TestCase):
     def test_supported_table_is_ordered_immutable_and_self_consistent(self):
-        self.assertEqual(list(patcher.AGY_SUPPORTED), ["1.5.27", "1.5.20"])
+        self.assertEqual(list(patcher.AGY_SUPPORTED), ["1.5.31", "1.5.27", "1.5.20"])
         self.assertEqual(patcher.AGY_DEFAULT_VERSION, "1.5.27")
         self.assertIn(patcher.AGY_DEFAULT_VERSION, patcher.AGY_SUPPORTED)
+        pin_1531 = patcher.AGY_SUPPORTED["1.5.31"]
+        self.assertEqual(pin_1531["binary_size"], 352691176)
+        self.assertEqual(
+            pin_1531["unpatched_sha256"],
+            "e7d3e36a732ab4feca4021f6443ed154999314ae6674a250c7fee2c8acb05aec",
+        )
+        self.assertEqual(
+            pin_1531["patched_sha256"],
+            "d2f2e13412552b4d3a14ae37cfdd7963e3bc1d3e890b23444d9cc065f23a4527",
+        )
         with self.assertRaises(TypeError):
             patcher.AGY_SUPPORTED["1.5.29"] = {}
         for version, pin in patcher.AGY_SUPPORTED.items():
@@ -199,9 +209,12 @@ class AgyCliPatchTests(unittest.TestCase):
         default = patcher.AGY_DEFAULT_VERSION
         fallback = "1.5.20"
         pin = patcher.AGY_SUPPORTED[default]
+        pin_1531 = patcher.AGY_SUPPORTED["1.5.31"]
         cases = (
             (pin["unpatched_sha256"], default, False, "unpatched"),
             (pin["patched_sha256"], default, True, None),
+            (pin_1531["unpatched_sha256"], "1.5.31", False, "unpatched"),
+            (pin_1531["patched_sha256"], "1.5.31", True, None),
             (patcher.AGY_SUPPORTED[fallback]["patched_sha256"], fallback, True, None),
             ("0" * 64, None, None, "unsupported"),
         )
@@ -501,6 +514,39 @@ class AgyCliPatchTests(unittest.TestCase):
                 self.assertEqual(dest.read_bytes(), patched)
                 status = patcher.inspect_agy_patch(dest)
                 self.assertEqual((status["state"], status["arch"], status["offset"]), ("patched", "x64", offset))
+
+    def test_agy_1531_pinned_install_and_v2_4b_eligibility_patch(self):
+        import tarfile
+
+        raw = build_elf64(0x3E, b"\x90" * 32 + sample_x64_v2_unpatched_seq() + b"\xc3")
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as archive:
+            info = tarfile.TarInfo(name="antigravity")
+            info.size = len(raw)
+            archive.addfile(info, io.BytesIO(raw))
+        archive_bytes = tar_buf.getvalue()
+        offset = 0x1000 + 32 + 9
+        patched = raw[:offset] + b"\x48\x85\xc9\x90" + raw[offset + 4:]
+        version = "1.5.31"
+        pin = dict(
+            fetcher.AGY_SUPPORTED[version],
+            archive_size=len(archive_bytes),
+            archive_sha512=hashlib.sha512(archive_bytes).hexdigest(),
+            binary_size=len(raw),
+            unpatched_sha256=hashlib.sha256(raw).hexdigest(),
+            patched_sha256=hashlib.sha256(patched).hexdigest(),
+        )
+        opener = _FakeOpener({pin["url"]: archive_bytes})
+        with patch.object(fetcher, "AGY_SUPPORTED", {version: pin}), tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "agy"
+            for _ in range(2):
+                self.assertEqual(fetcher.install_pinned_agy(dest, version, opener=opener), version)
+                self.assertEqual(dest.read_bytes(), patched)
+                status = patcher.inspect_agy_patch(dest)
+                self.assertEqual(
+                    (status["state"], status["arch"], status["offset"], status["gate"]),
+                    ("patched", "x64", offset, "eligibility off (x64 v2)"),
+                )
 
     def test_host_payload_missing_agy_and_other_failures_remain_distinct(self):
         with tempfile.TemporaryDirectory() as tmp:

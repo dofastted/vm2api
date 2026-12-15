@@ -14,6 +14,18 @@ import {
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { getGptModelPolicy, loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { toCodexResponses } from '../../src/lib/protocol/codex-convert.mjs'
+import {
+  CODEX_APP_VERSION,
+  CODEX_CATALOG_DEFAULT_VERSION,
+  CODEX_USER_AGENT,
+  exchangeCodexAuthorizationCode,
+  fetchChatgptModelCatalog,
+  refreshCodexAccessToken,
+  resolveCodexCatalogVersion,
+} from '../../src/lib/protocol/codex-models.mjs'
+import { codexUserAgentOverride } from '../../src/lib/protocol/codex-route.mjs'
+import { handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 async function withDb(t) {
   const db = await openTestDatabase({ global: true, prefix: 'vm_test_codex' })
@@ -50,7 +62,7 @@ function seedCodexVm(root, id = 'vm-codex-01') {
 }
 
 function seedRouting(root, codex = {}) {
-  const configDir = path.join(root, 'src', 'config')
+  const configDir = path.join(root, 'config')
   fs.mkdirSync(configDir, { recursive: true })
   fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify({ codex }))
   const dataDir = path.join(root, 'data')
@@ -400,8 +412,8 @@ test('ABI 2 shared single-writer: runVmTestChat never refreshes RT or writes cod
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-test-chat-abi2-sw-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedCodexVm(root)
-  fs.mkdirSync(path.join(root, 'src', 'config'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'src', 'config', 'routing.json'), '{}')
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'config', 'routing.json'), '{}')
   const credPath = path.join(root, 'vms', 'vm-codex-01', 'codex-credentials.json')
   const beforeRaw = fs.readFileSync(credPath, 'utf8')
   let loopbackHits = 0
@@ -512,4 +524,110 @@ test('ABI 2 shared single-writer: syncCodexCatalog delegates 401 refresh to shar
   assert.equal(unavailable.error, 'binary_missing')
   assert.equal(oauthCalls, 0)
   assert.equal(fs.readFileSync(credPath, 'utf8'), beforeRaw)
+})
+
+test('Codex default client/catalog version is 0.180.0 and manual user_agent overrides stay effective (#4003)', async (t) => {
+  assert.equal(CODEX_APP_VERSION, '0.180.0')
+  assert.equal(CODEX_CATALOG_DEFAULT_VERSION, '0.180.0')
+  assert.equal(CODEX_USER_AGENT, 'codex_cli_rs/0.180.0 (linux x86_64)')
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-default-ua-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const cachePath = path.join(dir, 'catalog.json')
+  const offline = async () => {
+    throw new Error('offline')
+  }
+
+  const resolved = await resolveCodexCatalogVersion({ cachePath, fetchImpl: offline })
+  assert.deepEqual(resolved, { ok: true, version: '0.180.0', source: 'default' })
+
+  const seenCatalog = []
+  const catalog = await fetchChatgptModelCatalog({
+    accessToken: 'tok-pro',
+    catalogVersionCachePath: cachePath,
+    versionFetchImpl: offline,
+    fetchImpl: async (url, init = {}) => {
+      seenCatalog.push({ url: String(url), headers: init.headers })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ models: [{ slug: 'gpt-6.3-astra', minimal_client_version: '0.180.0' }] }),
+      }
+    },
+  })
+  assert.equal(catalog.ok, true)
+  assert.deepEqual(catalog.ids, ['gpt-6.3-astra'])
+  assert.equal(new URL(seenCatalog[0].url).searchParams.get('client_version'), '0.180.0')
+  assert.equal(seenCatalog[0].headers['user-agent'], 'codex_cli_rs/0.180.0 (linux x86_64)')
+  assert.equal(seenCatalog[0].headers.version, '0.180.0')
+
+  const oauthAgents = []
+  const oauthFetch = async (_url, init = {}) => {
+    oauthAgents.push(init.headers?.['user-agent'])
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ access_token: 'at', refresh_token: 'rt', expires_in: 60 }),
+    }
+  }
+  const autoUa = codexUserAgentOverride({ codex: { user_agent: 'auto' } }) || undefined
+  const manualUa = codexUserAgentOverride({ codex: { user_agent: 'codex_cli_rs/0.181.0 (linux x86_64)' } }) || undefined
+  await refreshCodexAccessToken({ refreshToken: 'rt', fetchImpl: oauthFetch, userAgent: autoUa })
+  await exchangeCodexAuthorizationCode({ code: 'c', codeVerifier: 'v', fetchImpl: oauthFetch, userAgent: autoUa })
+  await refreshCodexAccessToken({ refreshToken: 'rt', fetchImpl: oauthFetch, userAgent: manualUa })
+  assert.deepEqual(oauthAgents, [
+    'codex_cli_rs/0.180.0 (linux x86_64)',
+    'codex_cli_rs/0.180.0 (linux x86_64)',
+    'codex_cli_rs/0.181.0 (linux x86_64)',
+  ])
+})
+
+test('handleCodexSearch falls back to codex_cli_rs/0.180.0 (linux x86_64) for user_agent=auto and honors manual override (#4003)', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-search-ua-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedCodexVm(root)
+
+  const runSearch = async (userAgentSetting) => {
+    const seen = []
+    const res = {}
+    const logBag = {}
+    const stats = { errors: 0, requests: 0, by_route: {} }
+    const out = await handleCodexSearch({
+      req: { headers: { 'user-agent': 'curl/8.0' }, apiKeyKind: 'user' },
+      res,
+      body: { model: 'gpt-6.3-astra', query: 'status' },
+      logBag,
+      stats,
+      json: (_r, status, body) => ({ status, body }),
+      routing: { codex: { user_agent: userAgentSetting } },
+      projectRoot: root,
+      schedulerRuntime: createMockSchedulerRuntime({
+        nodes: [{ node_type: 'codex_vm', node_id: 'vm-codex-01' }],
+      }),
+      ops: {
+        fetchImpl: async (_url, init = {}) => {
+          seen.push(init.headers || {})
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ results: [] }),
+            headers: new Headers(),
+          }
+        },
+      },
+    })
+    assert.equal(out.status, 200)
+    assert.equal(seen.length, 1)
+    return seen[0]
+  }
+
+  const autoHeaders = await runSearch('auto')
+  assert.equal(autoHeaders['user-agent'], 'codex_cli_rs/0.180.0 (linux x86_64)')
+  assert.equal(autoHeaders.originator, 'codex_cli_rs')
+  assert.equal(autoHeaders.version, '0.180.0')
+
+  const manualHeaders = await runSearch('custom_codex/0.181.0 (darwin arm64)')
+  assert.equal(manualHeaders['user-agent'], 'custom_codex/0.181.0 (darwin arm64)')
+  assert.equal(manualHeaders.originator, 'custom_codex')
+  assert.equal(manualHeaders.version, '0.181.0')
 })

@@ -179,7 +179,7 @@ export function StickyPane({
             icon={Link2}
             title='会话绑定'
             value={enabled ? '已启用' : '已停用'}
-            desc='同一会话在 TTL 内优先回到绑定实例；单轮结束即释放并发位'
+            desc='同一会话在 TTL 内优先回到绑定实例；单轮结束即释放会话占位'
             pending={pendingCards ? !!pendingCards.binding : pending}
             disabled={saving}
             buttonRef={(node) => {
@@ -207,7 +207,7 @@ export function StickyPane({
             icon={Clock3}
             title='默认会话粘性 TTL（session_id）'
             value={formatTtlLabel(sessionTtl)}
-            desc='默认 24 小时；仅记忆 session → 实例路由亲和，不占并发位；CLI 空闲进程回收见「协议 → 实例空闲超时」'
+            desc='默认 24 小时；仅记忆 session → 实例路由亲和，不占会话占位；CLI 空闲进程回收见「协议 → 实例空闲超时」'
             pending={pendingCards ? !!pendingCards.ttl : pending}
             disabled={saving}
             buttonRef={(node) => {
@@ -248,7 +248,7 @@ export function StickyPane({
           网关严格遵循 Claude Code 官方纯标准 UUIDv4
           会话格式（不额外注入非标响应头），由调度器对同一会话保持顺序执行；若主节点占满则按“满了就换”策略立即溢出至其他高权重可用节点。设备粘性（默认
           7 天）与会话粘性（默认 24
-          小时）均按分组池与模型家族严格隔离，请求结束后立即释放并发位；CLI
+          小时）均按分组池与模型家族严格隔离，请求结束后立即释放会话占位；CLI
           空闲进程回收可在「设置 → 协议 → 实例空闲超时」调整。
         </p>
       </div>
@@ -286,7 +286,7 @@ export function StickyPane({
                   <Label htmlFor='sticky-dialog-enabled'>启用绑定</Label>
                   <p className='mt-1 text-xs text-muted-foreground'>
                     同一会话在 TTL 内优先回到绑定
-                    实例；单轮请求结束后立即释放并发位，不长期占用。
+                    实例；单轮请求结束后立即释放会话占位，不长期占用。
                   </p>
                 </div>
                 <Switch
@@ -349,7 +349,7 @@ export function StickyPane({
                 />
                 <p className='text-xs leading-5 text-muted-foreground'>
                   仅记忆 session → VM
-                  路由亲和，单轮请求结束即立即释放并发位，不长期占用。原生
+                  路由亲和，单轮请求结束即立即释放会话占位，不长期占用。原生
                   Claude CLI 空闲进程回收由「设置 → 协议 → 实例空闲超时」控制。
                 </p>
               </div>

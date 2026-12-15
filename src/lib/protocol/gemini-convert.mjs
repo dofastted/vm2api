@@ -6178,6 +6178,15 @@ function responsesItemFromToolCall(tc, itemHex = randomHex(10)) {
   }
 }
 
+function imageOutputFormatFromMime(mediaType) {
+  const lower = String(mediaType || '')
+    .trim()
+    .toLowerCase()
+  if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpeg'
+  if (lower === 'image/webp') return 'webp'
+  return 'png'
+}
+
 function markdownImageFor(mediaType, data) {
   return `![image](data:${mediaType || 'image/png'};base64,${data})`
 }
@@ -6302,11 +6311,13 @@ export function renderGeminiProtocolResponse(
       })
     }
     for (let i = 0; i < (collected.images?.length || 0); i++) {
+      const img = collected.images[i]
       output.push({
         id: `ig_${randomHex(8)}_${i}`,
         type: 'image_generation_call',
         status: 'completed',
-        result: collected.images[i].data,
+        result: img.data,
+        output_format: imageOutputFormatFromMime(img.mediaType),
       })
     }
     for (const tc of collected.toolCalls) {
@@ -7223,6 +7234,7 @@ export function createGeminiProtocolStreamEncoder(
           type: 'image_generation_call',
           status: 'completed',
           result: event.data,
+          output_format: imageOutputFormatFromMime(event.mediaType),
         }
         out += sse('response.output_item.added', {
           output_index: index,

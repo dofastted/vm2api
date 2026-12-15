@@ -254,7 +254,7 @@
   animation: save-bar-in var(--motion-slow) var(--ease-out-expo) both;
 }
 
-/* 代理席位图：已绑席位自底向上「落座」。这是代理页唯一的入场动效，列间
+/* 代理槽位绑定图：已绑槽位自底向上「落座」。这是代理页唯一的入场动效，列间
    错峰由组件按列序写 animation-delay；只动 transform，不触发布局。 */
 @keyframes seat-rise {
   from {

@@ -99,7 +99,7 @@ function sameSessions(a: Vm['seat_sessions'], b: Vm['seat_sessions']) {
   })
 }
 
-/** 席位流会改写的查询。列表轮询和这些键共用缓存，旧响应不能盖掉更新的席位帧。 */
+/** 会话占位流会改写的查询。列表轮询和这些键共用缓存，旧响应不能盖掉更新的会话占位帧。 */
 export function isLiveSeatQueryKey(key: readonly unknown[]): boolean {
   if (key[0] !== 'panel') return false
   if (key[1] === 'vms' && key.length === 2) return true
@@ -169,7 +169,7 @@ export function mergeGeminiEnvironmentSeat(
   }
 }
 
-/** 席位快照只覆盖 Claude 行（`seats_max` 非空）的实时字段；缺席即空闲。 */
+/** 会话占位快照只覆盖 Claude 行（`seats_max` 非空）的实时字段；缺席即空闲。 */
 export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   if (vm.gemini || vm.seats_max == null) return vm
   const live = snap.seats[vm.id]
@@ -260,7 +260,7 @@ type VmList = {
 type Dashboard = { vms?: Vm[] }
 
 /**
- * 订阅 `/api/panel/pool/stream`，把席位/在飞/排队与代理健康写进 VM 列表、
+ * 订阅 `/api/panel/pool/stream`，把会话占位/在飞/排队与代理健康写进 VM 列表、
  * 总览和详情缓存。EventSource 不能带 Bearer，所以用 fetch 读流；断线期间
  * 各页照常靠轮询刷新。
  */
@@ -391,7 +391,7 @@ export function usePoolSeatStream() {
       }
     }
 
-    // 列表 / 总览 / 详情的 refetch 整份替换缓存。连接还在时，用最近一帧席位盖回去，
+    // 列表 / 总览 / 详情的 refetch 整份替换缓存。连接还在时，用最近一帧会话占位盖回去，
     // 否则请求进行中会被发出更早的轮询清成 0。setQueryData 自身的通知在 applying 里跳过。
     const unsubscribe = qc.getQueryCache().subscribe((event) => {
       if (applying || !streamOpen) return

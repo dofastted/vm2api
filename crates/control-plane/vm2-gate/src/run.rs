@@ -1,0 +1,682 @@
+//! intercept-gate.mjs:971 `runProtocolIntercept`: the policy mode (off / shadow / enforce), the
+//! judge retry (:935 `withJudgeRetry`), the commit (:417 `commitAndStamp` → vm2-risk
+//! `commitProtocolBlock`), the strike settlement (:121 `settleJevStrike`), the shadow candidate
+//! (:890 `candidateContext`) and the audit comparison (:862 `auditComparison`).
+//!
+//! Regex step budget (vm2-review DIFFERENCES D5): every synchronous part of one evaluation
+//! (documents, distill, hard rules, scanners, refusal fingerprints) runs inside one
+//! `with_step_limit(RULE_STEP_LIMIT, …)` scope through [`CpuRunner`]; a trip maps to Node's
+//! `unavailablePrimary` (never a pass, never a penalty).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use vm2_jscompat::json::{Object, Value};
+use vm2_jscompat::regexp::{RULE_STEP_LIMIT, with_step_limit};
+use vm2_jscompat::string::{eq_str, w};
+use vm2_review::document::{V2Options, policy_document_v2_object, source_summary_v2_of};
+use vm2_review::jev::client::{AbortSignal, JevClient};
+use vm2_review::jev::errors::{GateError, judge_busy_error};
+use vm2_review::jev::strike::PolicyMode;
+use vm2_review::jev::verdict::Verdict;
+use vm2_review::prepare::PreparedText;
+use vm2_review::session_title::session_title_review_source;
+use vm2_review::shadow_distill::shadow_distill_inputs;
+use vm2_risk::copy::with_policy_disposition;
+use vm2_risk::gate::commit_protocol_block;
+use vm2_risk::store::RiskStore;
+
+use crate::config::GateConfig;
+use crate::decision::{Action, Decision};
+use crate::evaluate::{
+    EvalCtx, JudgeStep, Prepared, after_judge, error_result, gate_block_of, prepare,
+    unavailable_primary,
+};
+use crate::passed::PassedAsks;
+use crate::request::GateRequest;
+
+/// Where the CPU part runs (vm2d: the rayon review pool; tests: inline).
+pub trait CpuRunner: Send + Sync {
+    fn run(&self, job: Box<dyn FnOnce() + Send + 'static>);
+}
+
+/// Runs the job on the calling thread.
+pub struct InlineCpu;
+
+impl CpuRunner for InlineCpu {
+    fn run(&self, job: Box<dyn FnOnce() + Send + 'static>) {
+        job()
+    }
+}
+
+/// The judge (production: [`JevClient`]; tests: a deterministic fake).
+pub trait Judge: Send + Sync {
+    /// `classifyJev(text, cfg)`.
+    fn classify<'a>(
+        &'a self,
+        text: &'a [u16],
+        cfg: &'a Value,
+        signal: Option<AbortSignal>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Verdict> + Send + 'a>>;
+
+    /// `classifyJev(text, cfg)` with `prepareInterceptText(text, …)` already computed by the gate
+    /// (its hard-rule stage prepares the same document). A judge that does not use it classifies
+    /// `text` as usual.
+    fn classify_prepared<'a>(
+        &'a self,
+        text: &'a [u16],
+        prepared: Option<&'a PreparedText>,
+        cfg: &'a Value,
+        signal: Option<AbortSignal>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Verdict> + Send + 'a>> {
+        let _ = prepared;
+        self.classify(text, cfg, signal)
+    }
+}
+
+impl Judge for JevClient {
+    fn classify<'a>(
+        &'a self,
+        text: &'a [u16],
+        cfg: &'a Value,
+        signal: Option<AbortSignal>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Verdict> + Send + 'a>> {
+        Box::pin(self.classify_raw(text, Some(cfg), signal))
+    }
+
+    fn classify_prepared<'a>(
+        &'a self,
+        text: &'a [u16],
+        prepared: Option<&'a PreparedText>,
+        cfg: &'a Value,
+        signal: Option<AbortSignal>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Verdict> + Send + 'a>> {
+        Box::pin(self.classify_raw_prepared(text, prepared, Some(cfg), signal))
+    }
+}
+
+/// Wall clock in ms (`Date.now()`); tests inject a fixed one.
+pub trait GateClock: Send + Sync {
+    fn now_ms(&self) -> i64;
+}
+
+pub struct SystemGateClock;
+
+impl GateClock for SystemGateClock {
+    fn now_ms(&self) -> i64 {
+        vm2_jscompat::time::now_millis() as i64
+    }
+}
+
+/// Process-wide gate services (one per vm2d).
+pub struct Gate {
+    pub judge: Arc<dyn Judge>,
+    pub risk: Arc<dyn RiskStore>,
+    pub cpu: Arc<dyn CpuRunner>,
+    pub clock: Arc<dyn GateClock>,
+    /// `KIN_JEV_PENALTY === '1'` (read once at startup; production: off).
+    pub jev_penalty: bool,
+    /// Judge retry pauses (`JUDGE_RETRY_DELAYS_MS`, `ctx.judgeRetryDelaysMs` in tests).
+    pub retry_delays: [Duration; 3],
+    /// `CANDIDATE_TIMEOUT_MS` / `CANDIDATE_EXTRA_WAIT_MS` (shadow mode).
+    pub candidate_timeout: Duration,
+    pub candidate_extra_wait: Duration,
+    /// Remembered judge passes per device (`passedAsks`).
+    pub passed: PassedAsks,
+}
+
+/// intercept-gate.mjs:927 `JUDGE_RETRY_DELAYS_MS`.
+pub const JUDGE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(2000),
+];
+const ACTIVE_NAMESPACE: &str = "active-window-v4";
+const CONFIRM_NAMESPACE: &str = "active-confirm-v1";
+
+/// What `runProtocolIntercept` returns plus what the caller logs.
+#[derive(Clone, Debug)]
+pub struct GateOutcome {
+    /// The stripped decision (`stripInternalDecision`), with `disposition` after a commit.
+    pub decision: Decision,
+    /// The regex step budget tripped somewhere in this review (answered as `unavailablePrimary`).
+    pub step_limit_tripped: bool,
+}
+
+impl GateOutcome {
+    pub fn is_block(&self) -> bool {
+        self.decision.is_block()
+    }
+    /// `{ status, body }` for the client on a block.
+    pub fn client_error(&self) -> Option<(u16, Value)> {
+        crate::decision::client_block_error(&self.decision)
+    }
+}
+
+impl Gate {
+    /// Production wiring with Node's constants.
+    pub fn new(
+        judge: Arc<dyn Judge>,
+        risk: Arc<dyn RiskStore>,
+        cpu: Arc<dyn CpuRunner>,
+        jev_penalty: bool,
+    ) -> Self {
+        Gate {
+            judge,
+            risk,
+            cpu,
+            clock: Arc::new(SystemGateClock),
+            jev_penalty,
+            retry_delays: JUDGE_RETRY_DELAYS,
+            candidate_timeout: Duration::from_millis(2000),
+            candidate_extra_wait: Duration::from_millis(75),
+            passed: PassedAsks::default(),
+        }
+    }
+
+    /// Run `f` on the CPU runner inside one regex step budget.
+    async fn cpu<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cpu.run(Box::new(move || {
+            let _ = tx.send(with_step_limit(RULE_STEP_LIMIT, f));
+        }));
+        match rx.await {
+            Ok(Ok(v)) => Ok(v),
+            _ => Err(()),
+        }
+    }
+
+    /// One `evaluateProtocolIntercept(ctx)` (the raw decision; stripping is the caller's).
+    pub async fn evaluate(
+        &self,
+        cfg: &Arc<GateConfig>,
+        req: &Arc<GateRequest>,
+        ectx: &Arc<EvalCtx>,
+        signal: Option<AbortSignal>,
+    ) -> (Decision, bool) {
+        let now = self.clock.now_ms();
+        let (c, r, e, risk) = (cfg.clone(), req.clone(), ectx.clone(), self.risk.clone());
+        let prepared = self.cpu(move || prepare(&c, &*risk, &r, &e, now)).await;
+        let step: Box<JudgeStep> = match prepared {
+            Err(()) => return (unavailable_primary(&req.request_id), true),
+            Ok(Prepared::Done(d)) => return (*d, false),
+            Ok(Prepared::Judge(step)) => step,
+        };
+        let verdict = self
+            .judge
+            .classify_prepared(&step.model_doc, step.prepared.as_ref(), &step.cfg, signal)
+            .await;
+        (after_judge(cfg, req, ectx, &step, verdict), false)
+    }
+
+    /// intercept-gate.mjs:935 `withJudgeRetry(evaluate, ctx)`.
+    async fn with_judge_retry<F, Fut>(&self, request_id: &str, mut evaluate: F) -> (Decision, bool)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = (Decision, bool)>,
+    {
+        let (mut last, mut tripped) = evaluate().await;
+        for delay in self.retry_delays {
+            if !last.is_unavailable_block() {
+                break;
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let (d, t) = evaluate().await;
+            last = d;
+            tripped |= t;
+        }
+        if !last.is_unavailable_block() {
+            return (last, tripped);
+        }
+        let prev = GateError {
+            status: last.error.as_ref().map_or(0, |e| e.status),
+            body: last.error.as_ref().map_or(Value::Null, |e| e.body.clone()),
+            error_message: last.error_message.clone().unwrap_or_default(),
+        };
+        let busy = judge_busy_error(Some(&w(request_id)), &prev);
+        last.error = Some(error_result(&busy));
+        last.error_message = Some(busy.error_message);
+        last.ban_device = Some(false);
+        last.local_cooldown = Some(false);
+        last.remember = Some(false);
+        (last, tripped)
+    }
+
+    /// intercept-gate.mjs:417 `commitAndStamp(decision, ctx)`.
+    async fn commit_and_stamp(&self, cfg: &GateConfig, req: &GateRequest, d: &mut Decision) {
+        let mut block = gate_block_of(d);
+        let mut disposition = commit_protocol_block(
+            &*self.risk,
+            &mut block,
+            &cfg.policy,
+            Some(&req.request_id),
+            self.jev_penalty,
+        )
+        .await;
+        if disposition.device_id.is_none() {
+            let id = req.view().device_id();
+            disposition.device_id = (!id.is_empty()).then_some(id);
+        }
+        if let Some(err) = d.error.as_mut() {
+            with_policy_disposition(err, &disposition);
+        }
+        if block.strike_exempt != d.strike_exempt {
+            d.strike_exempt = block.strike_exempt.clone();
+        }
+        d.disposition = Some(disposition);
+    }
+
+    /// `runProtocolIntercept(ctx)`.
+    pub async fn run(&self, cfg: &Arc<GateConfig>, req: &Arc<GateRequest>) -> GateOutcome {
+        match cfg.mode {
+            PolicyMode::Off => self.run_off(cfg, req).await,
+            PolicyMode::Shadow => self.run_shadow(cfg, req).await,
+            PolicyMode::Enforce => self.run_enforce(cfg, req).await,
+        }
+    }
+
+    fn base_ctx(cfg: &GateConfig, audit: bool) -> EvalCtx {
+        let mut jev = match &cfg.jev_value {
+            Value::Object(o) => o.clone(),
+            _ => Object::new(),
+        };
+        if audit {
+            jev.set("policy_audit_enabled", Value::Bool(true));
+        }
+        EvalCtx {
+            enforce_mode: false,
+            document_override: None,
+            document_object: None,
+            shadow_inputs: None,
+            jev_cfg: Value::Object(jev),
+        }
+    }
+
+    async fn run_off(&self, cfg: &Arc<GateConfig>, req: &Arc<GateRequest>) -> GateOutcome {
+        let ectx = Arc::new(Self::base_ctx(cfg, false));
+        // evaluateProtocolIntercept strips (audit off) and drops localCooldown (not enforce) on
+        // every attempt; withJudgeRetry's 529 then re-adds `localCooldown: false`.
+        let (mut d, tripped) = self
+            .with_judge_retry(&req.request_id, || async {
+                let (mut d, t) = self.evaluate(cfg, req, &ectx, None).await;
+                d.strip_internal();
+                d.local_cooldown = None;
+                (d, t)
+            })
+            .await;
+        if d.is_block() {
+            self.commit_and_stamp(cfg, req, &mut d).await;
+        }
+        d.strip_internal();
+        GateOutcome {
+            decision: d,
+            step_limit_tripped: tripped,
+        }
+    }
+
+    /// intercept-gate.mjs:890 `candidateContext(ctx, signal, distillSourcesV2, namespace)`.
+    pub fn candidate_context(
+        cfg: &GateConfig,
+        req: &GateRequest,
+        namespace: &str,
+        distill_sources_v2: bool,
+    ) -> (EvalCtx, Value) {
+        let original = req.policy_body.as_ref().unwrap_or(&req.inbound);
+        let title_only = session_title_review_source(Some(original));
+        let source = title_only.as_ref().unwrap_or(original);
+        let body = title_only.as_ref().unwrap_or(req.body());
+        let object = Value::Object(policy_document_v2_object(
+            Some(source),
+            Some(body),
+            V2Options::default(),
+        ));
+        let document = vm2_jscompat::json::stringify(&object);
+        let Value::Object(object) = object else {
+            unreachable!("wrapped above")
+        };
+        let active = namespace == ACTIVE_NAMESPACE;
+        let mut jev = match &cfg.jev_value {
+            Value::Object(o) => o.clone(),
+            _ => Object::new(),
+        };
+        jev.set("policy_audit_enabled", Value::Bool(true));
+        jev.set(
+            "policy_review_scope",
+            Value::str(if active {
+                "configured_window"
+            } else {
+                "full_context"
+            }),
+        );
+        jev.set("policy_keep_document", Value::Bool(active));
+        jev.set("policy_require_complete_document", Value::Bool(!active));
+        jev.set("policy_cache_namespace", Value::str(namespace));
+        let authoritative = namespace == "active-v2" || active;
+        jev.set("policy_observation_only", Value::Bool(!authoritative));
+        jev.set(
+            "policy_observation_cache_only",
+            Value::Bool(!(authoritative || namespace == "background-full-v3")),
+        );
+        if namespace == "active-v2" {
+            jev.set("fail_open", Value::Bool(false));
+        }
+        if namespace == "background-full-v3" {
+            jev.set("policy_max_attempts", Value::Number(1.0));
+            jev.set("fail_open", Value::Bool(false));
+        }
+        let shadow_inputs = distill_sources_v2.then(|| {
+            let si =
+                shadow_distill_inputs(Some(&req.inbound), Some(req.body()), req.body.is_none());
+            (si.inbound, si.body)
+        });
+        // `sourceSummaryV2(source, body)` re-derives this very document (same arguments, default
+        // options); summarize the object already built.
+        let summary = source_summary_v2_of(&object);
+        (
+            EvalCtx {
+                enforce_mode: true,
+                document_override: Some(document),
+                document_object: Some(object),
+                shadow_inputs,
+                jev_cfg: Value::Object(jev),
+            },
+            summary,
+        )
+    }
+
+    async fn run_shadow(&self, cfg: &Arc<GateConfig>, req: &Arc<GateRequest>) -> GateOutcome {
+        let signal = AbortSignal::new();
+        // The candidate starts at once and runs concurrently with the active review.
+        let cand_cfg = cfg.clone();
+        let cand_req = req.clone();
+        let cand_signal = signal.clone();
+        let cand = async move {
+            let built = {
+                let (c, r) = (cand_cfg.clone(), cand_req.clone());
+                self.cpu(move || Self::candidate_context(&c, &r, "shadow-v2", true))
+                    .await
+            };
+            let Ok((ectx, summary)) = built else {
+                return (candidate_error(&cand_signal), None);
+            };
+            if cand_signal.is_aborted() {
+                return (candidate_error_kind("candidate_timeout"), Some(summary));
+            }
+            let ectx = Arc::new(ectx);
+            let (mut d, _) = self
+                .evaluate(&cand_cfg, &cand_req, &ectx, Some(cand_signal.clone()))
+                .await;
+            // evaluateProtocolIntercept with audit on: nothing stripped.
+            if cand_signal.is_aborted() {
+                d = candidate_error_kind("candidate_timeout");
+            }
+            (d, Some(summary))
+        };
+        let active_ectx = Arc::new(Self::base_ctx(cfg, true));
+        let active_fut = self.with_judge_retry(&req.request_id, || {
+            self.evaluate(cfg, req, &active_ectx, None)
+        });
+        let timer_signal = signal.clone();
+        let timeout = self.candidate_timeout;
+        let extra = self.candidate_extra_wait;
+        tokio::pin!(cand);
+        let mut cand_result = None;
+        let (mut active, tripped) = {
+            let mut active_fut = std::pin::pin!(active_fut);
+            let deadline = tokio::time::sleep(timeout);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    r = &mut active_fut => break r,
+                    r = &mut cand, if cand_result.is_none() => { cand_result = Some(r); }
+                    _ = &mut deadline, if !timer_signal.is_aborted() => timer_signal.abort(),
+                }
+            }
+        };
+        // Only a small extra observation budget after the real verdict.
+        let candidate_out = match cand_result {
+            Some(r) => r,
+            None => {
+                let extra_deadline = tokio::time::sleep(extra);
+                tokio::pin!(extra_deadline);
+                tokio::select! {
+                    r = &mut cand => r,
+                    _ = &mut extra_deadline => {
+                        signal.abort();
+                        cand.await
+                    }
+                }
+            }
+        };
+        signal.abort();
+        if active.is_block() {
+            self.commit_and_stamp(cfg, req, &mut active).await;
+        }
+        let (candidate, summary) = candidate_out;
+        let mut audit = Object::new();
+        audit.set("mode", Value::str("shadow"));
+        audit.set("active", active.summarize_audit());
+        audit.set("candidate", candidate.summarize_audit());
+        let (comparison, changed) = audit_comparison(&active, &candidate);
+        audit.set("comparison", Value::str(comparison));
+        audit.set("changed", changed.map_or(Value::Null, Value::Bool));
+        audit.set("sourceSummary", summary.unwrap_or(Value::Null));
+        active.policy_audit = Some(Value::Object(audit));
+        active.strip_internal();
+        GateOutcome {
+            decision: active,
+            step_limit_tripped: tripped,
+        }
+    }
+
+    async fn run_enforce(&self, cfg: &Arc<GateConfig>, req: &Arc<GateRequest>) -> GateOutcome {
+        let built = {
+            let (c, r) = (cfg.clone(), req.clone());
+            self.cpu(move || Self::candidate_context(&c, &r, ACTIVE_NAMESPACE, true))
+                .await
+        };
+        let (active_ctx, summary) = match built {
+            Ok((e, s)) => (Some(Arc::new(e)), Some(s)),
+            Err(()) => (None, None),
+        };
+        let fail_open_off = matches!(cfg.jev_value.get("fail_open"), Some(Value::Bool(false)));
+        let (mut decision, tripped) = self
+            .with_judge_retry(&req.request_id, || {
+                let active_ctx = active_ctx.clone();
+                async move {
+                    let Some(ectx) = active_ctx else {
+                        // candidateContext threw (or the step budget tripped building it).
+                        return (unavailable_primary(&req.request_id), true);
+                    };
+                    let (value, t) = self.evaluate(cfg, req, &ectx, None).await;
+                    let skipped_pass = value.is_pass()
+                        && cfg.jev.enabled
+                        && fail_open_off
+                        && value
+                            .raw_verdict
+                            .as_ref()
+                            .and_then(Verdict::reason)
+                            .is_some_and(|r| eq_str(r, "skip"));
+                    if skipped_pass {
+                        (unavailable_primary(&req.request_id), t)
+                    } else {
+                        (value, t)
+                    }
+                }
+            })
+            .await;
+        if decision.is_block() {
+            if let Some(ectx) = &active_ctx {
+                self.settle_jev_strike(cfg, req, ectx, &mut decision).await;
+            }
+            self.commit_and_stamp(cfg, req, &mut decision).await;
+            if let Some(doc) = decision
+                .raw_verdict
+                .as_ref()
+                .and_then(Verdict::reviewed_document)
+            {
+                decision.policy_document = Some(doc.to_vec());
+            }
+        } else if decision.is_pass() {
+            if let Some(Some(strike)) = &decision.strike {
+                let device = req.view().device_id();
+                self.passed
+                    .remember(&device, &strike.fingerprint, self.clock.now_ms());
+            }
+        }
+        let mut active = match decision.summarize_audit() {
+            Value::Object(o) => o,
+            _ => Object::new(),
+        };
+        active.set("source", Value::str("policy-v2-window"));
+        if let Some(ex) = &decision.strike_exempt {
+            active.set("strike_exempt", Value::str(ex));
+        }
+        let mut audit = Object::new();
+        audit.set("mode", Value::str("enforce"));
+        audit.set("schema", Value::str("bounded-shadow-v3"));
+        audit.set("run_hash", Value::str(&random_hex16()));
+        audit.set("active", Value::Object(active));
+        if let Some(c) = &decision.confirm {
+            audit.set("confirm", c.clone());
+        }
+        let mut cand = Object::new();
+        cand.set("action", Value::str("skipped"));
+        cand.set("reason", Value::str("shadow_disabled"));
+        cand.set("source", Value::str("complete-v2-shadow"));
+        audit.set("candidate", Value::Object(cand));
+        audit.set("comparison", Value::str("not_evaluated"));
+        audit.set("changed", Value::Null);
+        audit.set("candidate_timed_out", Value::Bool(false));
+        audit.set("sourceSummary", summary.unwrap_or(Value::Null));
+        decision.policy_audit = Some(Value::Object(audit));
+        if let Some(doc) = decision
+            .raw_verdict
+            .as_ref()
+            .and_then(Verdict::reviewed_document)
+        {
+            decision.reviewed_window = Some(doc.to_vec());
+        }
+        decision.strip_internal();
+        GateOutcome {
+            decision,
+            step_limit_tripped: tripped,
+        }
+    }
+
+    /// intercept-gate.mjs:121 `settleJevStrike(decision, activeCtx)`: with KIN_JEV_PENALTY off
+    /// (production) nothing happens.
+    async fn settle_jev_strike(
+        &self,
+        cfg: &Arc<GateConfig>,
+        req: &Arc<GateRequest>,
+        active: &Arc<EvalCtx>,
+        d: &mut Decision,
+    ) {
+        if d.kind.as_deref() != Some("jev")
+            || d.local_cooldown != Some(true)
+            || d.device_id.as_deref().is_none_or(str::is_empty)
+        {
+            return;
+        }
+        if !self.jev_penalty {
+            return;
+        }
+        if d.raw_verdict
+            .as_ref()
+            .and_then(Verdict::reason)
+            .is_some_and(|r| eq_str(r, "replay"))
+        {
+            return;
+        }
+        let strike_fp = d
+            .strike
+            .clone()
+            .flatten()
+            .map(|s| s.fingerprint)
+            .unwrap_or_default();
+        let device = d.device_id.clone().unwrap_or_default();
+        if self
+            .passed
+            .passed_before(&device, &strike_fp, self.clock.now_ms())
+        {
+            d.strike_exempt = Some("passed_before".into());
+            return;
+        }
+        if d.strike.clone().flatten().is_some_and(|s| s.session_title) {
+            d.strike_exempt = Some("session_title".into());
+            return;
+        }
+        let mut confirm_ctx = (**active).clone();
+        if let Value::Object(o) = &mut confirm_ctx.jev_cfg {
+            o.set("policy_cache_namespace", Value::str(CONFIRM_NAMESPACE));
+            o.set("policy_observation_only", Value::Bool(false));
+            o.set("policy_observation_cache_only", Value::Bool(false));
+            o.set("policy_keep_document", Value::Bool(false));
+        }
+        let (confirm, _) = self.evaluate(cfg, req, &Arc::new(confirm_ctx), None).await;
+        d.confirm = Some(confirm.summarize_audit());
+        if !confirm.is_block()
+            || confirm.kind.as_deref() != Some("jev")
+            || confirm.is_unavailable_block()
+        {
+            d.strike_exempt = Some("unconfirmed".into());
+        }
+    }
+}
+
+fn candidate_error_kind(reason: &str) -> Decision {
+    Decision {
+        action: Action::Error,
+        reason: Some(w(reason)),
+        ..Decision::default()
+    }
+}
+
+fn candidate_error(signal: &AbortSignal) -> Decision {
+    candidate_error_kind(if signal.is_aborted() {
+        "candidate_timeout"
+    } else {
+        "candidate_failed"
+    })
+}
+
+/// intercept-gate.mjs:862 `auditComparison(active, candidate)`.
+pub fn audit_comparison(active: &Decision, candidate: &Decision) -> (&'static str, Option<bool>) {
+    if active.action == Action::Error || candidate.action == Action::Error {
+        return ("error", None);
+    }
+    let not_real = |d: &Decision| {
+        !matches!(d.action, Action::Pass | Action::Block)
+            || matches!(
+                d.category.as_deref(),
+                Some("unavailable") | Some("review_incomplete")
+            )
+            || d.raw_policy_audit()
+                .is_some_and(|a| matches!(a.get("unavailable"), Some(Value::Bool(true))))
+            || d.raw_policy_audit()
+                .is_some_and(|a| matches!(a.get("coverage_complete"), Some(Value::Bool(false))))
+    };
+    if not_real(active) || not_real(candidate) {
+        return ("not_evaluated", None);
+    }
+    (
+        "compared",
+        Some(
+            active.action != candidate.action
+                || active.kind != candidate.kind
+                || active.category != candidate.category,
+        ),
+    )
+}
+
+fn random_hex16() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::getrandom(&mut b);
+    hex::encode(b)
+}

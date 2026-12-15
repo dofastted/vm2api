@@ -41,6 +41,7 @@ import { RequestAttemptsRepo } from '../db/repos/request-attempts-repo.mjs'
 import { normalizeOfficialCcConfig } from '../oauth/official-cc-bootstrap.mjs'
 import { normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
+import { normalizeQuotaCooldownRevalidationConfig } from '../scheduler/quota-cooldown-revalidation.mjs'
 import { normalizeWarmupConfig } from '../pool/account-warmup.mjs'
 import { mergeCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { mergeNotifyConfig, validateNotifyRoutingPatch } from './notify.mjs'
@@ -56,7 +57,13 @@ import {
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
-import { normalizeCragGeminiSystemPlacement, validateCragGeminiInboundSystemConfig } from '../gemini/system-prompt.mjs'
+import {
+  normalizeCragGeminiCustomAgentProfile,
+  normalizeCragGeminiPersonaPreset,
+  normalizeCragGeminiSystemPlacement,
+  normalizeCragGeminiSystemPromptTag,
+  validateCragGeminiInboundSystemConfig,
+} from '../gemini/system-prompt.mjs'
 import {
   mergeAnthropicRouting,
   normalizeAnthropicRouting,
@@ -104,6 +111,7 @@ export function createRoutingRuntime(ctx) {
   }
   const getHealth = () => (typeof ctx.getHealthMonitor === 'function' ? ctx.getHealthMonitor() : ctx.healthMonitor)
   const getUsage = () => ctx.usageProbeMonitor
+  const getQuotaCooldownRevalidation = () => ctx.quotaCooldownRevalidationMonitor
   const getGeminiUsageProbe = () =>
     typeof ctx.getGeminiUsageProbeMonitor === 'function'
       ? ctx.getGeminiUsageProbeMonitor()
@@ -506,6 +514,21 @@ export function createRoutingRuntime(ctx) {
     if (applyLive) getUsage()?.setConfig(target.usage_probe)
   }
 
+  function applyQuotaCooldownRevalidationRoutingBody(
+    body,
+    previous = null,
+    { target = getRouting(), applyLive = true } = {},
+  ) {
+    if (!body || typeof body !== 'object' || body.quota_cooldown_revalidation == null) return
+    target.quota_cooldown_revalidation = normalizeQuotaCooldownRevalidationConfig({
+      ...(previous && typeof previous === 'object' ? previous : {}),
+      ...(body.quota_cooldown_revalidation && typeof body.quota_cooldown_revalidation === 'object'
+        ? body.quota_cooldown_revalidation
+        : {}),
+    })
+    if (applyLive) getQuotaCooldownRevalidation()?.setConfig(target.quota_cooldown_revalidation)
+  }
+
   function applyWarmupRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
     if (!body || typeof body !== 'object' || body.warmup == null) return
     target.warmup = normalizeWarmupConfig({
@@ -744,6 +767,7 @@ export function createRoutingRuntime(ctx) {
     const prevOfficialCc = draft.official_cc
     const prevHealthProbe = draft.health_probe
     const prevUsageProbe = draft.usage_probe
+    const prevQuotaCooldownRevalidation = draft.quota_cooldown_revalidation
     const prevWarmup = draft.warmup
     const prevCragZombieGuard = draft.crag_zombie_guard
     const prevDeadSlotReap = draft.dead_slot_reap
@@ -756,6 +780,17 @@ export function createRoutingRuntime(ctx) {
     const prevAuditRetention = telemetryAuditRetentionDays(currentRouting)
     const prevDefaultEnabled = telemetryDefaultEnabled(currentRouting)
     const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
+    const prevPersonaPreset = String(
+      currentRouting?.compatibility?.persona_preset || currentRouting?.compatibility?.crag_persona_preset || '',
+    )
+      .trim()
+      .toLowerCase()
+    const prevCragGeminiPreset = normalizeCragGeminiPersonaPreset(
+      currentRouting?.compatibility?.craggemini_persona_preset,
+    )
+    const prevCragGeminiAgentProfile = normalizeCragGeminiCustomAgentProfile(
+      currentRouting?.compatibility?.craggemini_custom_agent_profile,
+    )
 
     if (body.sticky) {
       const patchSticky = body.sticky && typeof body.sticky === 'object' ? body.sticky : {}
@@ -829,6 +864,18 @@ export function createRoutingRuntime(ctx) {
         draft.compatibility.persona_preset = body.compatibility.crag_persona_preset
         delete draft.compatibility.crag_persona_preset
       }
+      // Global zero linkage: transitioning global `persona_preset` into `zero` also turns
+      // `craggemini_persona_preset` to `zero` unless the patch explicitly sets it.
+      const nextPersonaPreset = String(draft.compatibility.persona_preset || '')
+        .trim()
+        .toLowerCase()
+      if (
+        nextPersonaPreset === 'zero' &&
+        prevPersonaPreset !== 'zero' &&
+        !Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_persona_preset')
+      ) {
+        draft.compatibility.craggemini_persona_preset = 'zero'
+      }
       if (
         Object.prototype.hasOwnProperty.call(body.compatibility, 'cch_enabled') ||
         draft.compatibility.cch_enabled == null
@@ -856,6 +903,24 @@ export function createRoutingRuntime(ctx) {
       ) {
         draft.compatibility.craggemini_system_placement = normalizeCragGeminiSystemPlacement(
           draft.compatibility.craggemini_system_placement,
+        )
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_system_prompt_tag') ||
+        draft.compatibility.craggemini_system_prompt_tag == null ||
+        String(draft.compatibility.craggemini_system_prompt_tag).trim() === ''
+      ) {
+        draft.compatibility.craggemini_system_prompt_tag = normalizeCragGeminiSystemPromptTag(
+          draft.compatibility.craggemini_system_prompt_tag,
+        )
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_custom_agent_profile') ||
+        draft.compatibility.craggemini_custom_agent_profile == null ||
+        String(draft.compatibility.craggemini_custom_agent_profile).trim() === ''
+      ) {
+        draft.compatibility.craggemini_custom_agent_profile = normalizeCragGeminiCustomAgentProfile(
+          draft.compatibility.craggemini_custom_agent_profile,
         )
       }
     }
@@ -914,6 +979,10 @@ export function createRoutingRuntime(ctx) {
     applyOfficialCcRoutingBody(body, prevOfficialCc, { target: draft })
     applyHealthProbeRoutingBody(body, prevHealthProbe, { target: draft, applyLive: false })
     applyUsageProbeRoutingBody(body, prevUsageProbe, { target: draft, applyLive: false })
+    applyQuotaCooldownRevalidationRoutingBody(body, prevQuotaCooldownRevalidation, {
+      target: draft,
+      applyLive: false,
+    })
     applyWarmupRoutingBody(body, prevWarmup, { target: draft, applyLive: false })
     applyCragZombieGuardRoutingBody(body, prevCragZombieGuard, { target: draft, applyLive: false })
     applyDeadSlotReapRoutingBody(body, prevDeadSlotReap, { target: draft, applyLive: false })
@@ -973,6 +1042,9 @@ export function createRoutingRuntime(ctx) {
     const routingConfig = commitRoutingSnapshot(draft)
     if (body.health_probe != null) getHealth()?.setConfig(routingConfig.health_probe)
     if (body.usage_probe != null) getUsage()?.setConfig(routingConfig.usage_probe)
+    if (body.quota_cooldown_revalidation != null) {
+      getQuotaCooldownRevalidation()?.setConfig(routingConfig.quota_cooldown_revalidation)
+    }
     if (body.warmup != null) getWarmup()?.setConfig(routingConfig.warmup)
     if (body.crag_zombie_guard != null) getCragZombieGuard()?.setConfig(routingConfig.crag_zombie_guard)
     if (body.dead_slot_reap != null) getDeadSlotReaper()?.setConfig?.(routingConfig.dead_slot_reap)
@@ -1030,6 +1102,19 @@ export function createRoutingRuntime(ctx) {
     if (body.failover) ctx.failoverRunner?.reloadConfig?.(routingConfig.failover || {})
     const kernelReload = await reloadNeeded
     let geminiSync = null
+    const nextCragGeminiPreset = normalizeCragGeminiPersonaPreset(
+      routingConfig?.compatibility?.craggemini_persona_preset,
+    )
+    const nextCragGeminiAgentProfile = normalizeCragGeminiCustomAgentProfile(
+      routingConfig?.compatibility?.craggemini_custom_agent_profile,
+    )
+    const cragGeminiPresetChanged =
+      nextCragGeminiPreset !== prevCragGeminiPreset || nextCragGeminiAgentProfile !== prevCragGeminiAgentProfile
+    const geminiHostPolicy = {
+      ...(routingConfig.gemini && typeof routingConfig.gemini === 'object' ? routingConfig.gemini : {}),
+      default_system_prompt_mode: nextCragGeminiPreset,
+      default_custom_agent_profile: nextCragGeminiAgentProfile,
+    }
     const geminiTouchesHost =
       body.gemini && typeof body.gemini === 'object' && Object.keys(body.gemini).some((key) => key !== 'waf_sanitizer')
     if (geminiTouchesHost) {
@@ -1040,7 +1125,7 @@ export function createRoutingRuntime(ctx) {
       }
       const hostCaller = ctx.callGeminiHost || callGeminiHost
       try {
-        const res = await hostCaller('apply-policy', { policy: routingConfig.gemini })
+        const res = await hostCaller('apply-policy', { policy: geminiHostPolicy })
         geminiSync = {
           ok: true,
           shards_updated: Number(res?.shards_updated || 0),
@@ -1052,6 +1137,20 @@ export function createRoutingRuntime(ctx) {
           code: error?.code || 'gemini_host_unavailable',
         }
       }
+    } else if (cragGeminiPresetChanged) {
+      // Broadcast default_system_prompt_mode / default_custom_agent_profile asynchronously to all
+      // online Gemini slots so craggemini rolling-prewarms the configured zero-inject agent (or
+      // reverts to official_full) without blocking save.
+      const hostCaller = ctx.callGeminiHost || callGeminiHost
+      Promise.resolve()
+        .then(() => hostCaller('apply-policy', { policy: geminiHostPolicy }))
+        .catch((error) => {
+          console.warn(
+            '[gemini-policy-broadcast] apply-policy failed for default_system_prompt_mode=%s: %s',
+            nextCragGeminiPreset,
+            error?.code || error?.message || error,
+          )
+        })
     }
     // A save that does not carry a tier field must not push that field to the slots:
     // editing only `max_rpm` (or a patch with no `tiers` at all, as the usage-profile and
@@ -1113,6 +1212,7 @@ export function createRoutingRuntime(ctx) {
       doc.pool = normalizePoolRouting(doc.pool)
       doc.vm = normalizeVmConfig(doc.vm)
       doc.dead_slot_reap = normalizeDeadSlotReapConfig(doc.dead_slot_reap)
+      doc.quota_cooldown_revalidation = normalizeQuotaCooldownRevalidationConfig(doc.quota_cooldown_revalidation)
       doc.credential_health = normalizeCredentialHealthPolicy(doc)
       doc.quota = {
         ...(doc.quota && typeof doc.quota === 'object' && !Array.isArray(doc.quota) ? doc.quota : {}),
@@ -1125,13 +1225,33 @@ export function createRoutingRuntime(ctx) {
         doc.compatibility &&
         typeof doc.compatibility === 'object' &&
         !Array.isArray(doc.compatibility) &&
-        Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement')
+        (Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement') ||
+          Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_prompt_tag') ||
+          Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_custom_agent_profile'))
       ) {
         doc.compatibility = {
           ...doc.compatibility,
-          craggemini_system_placement: normalizeCragGeminiSystemPlacement(
-            doc.compatibility.craggemini_system_placement,
-          ),
+          ...(Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement')
+            ? {
+                craggemini_system_placement: normalizeCragGeminiSystemPlacement(
+                  doc.compatibility.craggemini_system_placement,
+                ),
+              }
+            : {}),
+          ...(Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_prompt_tag')
+            ? {
+                craggemini_system_prompt_tag: normalizeCragGeminiSystemPromptTag(
+                  doc.compatibility.craggemini_system_prompt_tag,
+                ),
+              }
+            : {}),
+          ...(Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_custom_agent_profile')
+            ? {
+                craggemini_custom_agent_profile: normalizeCragGeminiCustomAgentProfile(
+                  doc.compatibility.craggemini_custom_agent_profile,
+                ),
+              }
+            : {}),
         }
       }
       return doc
@@ -1353,6 +1473,7 @@ export function createRoutingRuntime(ctx) {
     applyOfficialCcRoutingBody,
     applyHealthProbeRoutingBody,
     applyUsageProbeRoutingBody,
+    applyQuotaCooldownRevalidationRoutingBody,
     applyWarmupRoutingBody,
     applyDeadSlotReapRoutingBody,
     applyNotifyRoutingBody,

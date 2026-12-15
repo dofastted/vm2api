@@ -11,6 +11,8 @@
  * `schedule_manual` are derived on every write so older readers keep working.
  */
 
+import { attributeSaturation } from './saturation.mjs'
+
 /** Deterministic failures. Text is the panel label after 「不可调度 ·」. */
 const UNSCHEDULABLE_REASONS = Object.freeze({
   no_credential: '无凭证',
@@ -73,14 +75,17 @@ const RESTRICTED_SLOT = [
   { match: /^worker_unhealthy$/, text: '槽服务异常' },
   { match: /^maintenance$/, text: '维护中' },
   { match: /^rest_period$/, text: '休息时段' },
+  // Saturated concurrency blocks any new request, not just new sessions, so it
+  // is not a new-session-only state.
+  { match: /^concurrency_full$/, text: '同时请求数已满', soft: false },
   { match: /^(cooldown|account_cooldown|restricted)$/, text: '冷却中' },
 ]
 
 /** 受限 · new sessions only. Seated work keeps running on the slot. */
 const RESTRICTED_NEW_SESSION = [
   { match: /^gate_(5h|7d)_draining$/, text: '临近闸线', soft: true },
-  { match: /^seats_full$/, text: '席位满', soft: false },
-  { match: /^sessions_full$/, text: '对话窗口满', soft: false },
+  { match: /^seats_full$/, text: '会话占位已满', soft: false },
+  { match: /^sessions_full$/, text: '窗口已满', soft: false },
   { match: /^daily_session_limit$/, text: '今日新会话上限', soft: false },
   // Machine memory (host-memory-pressure.mjs): tight still takes new conversations when no machine has room.
 ]
@@ -358,6 +363,7 @@ function staleProxyHoldText(vm) {
 
 const CANONICAL_RESTRICT_REASONS = new Set([
   'seats_full',
+  'concurrency_full',
   'rate_limited_429',
   'quota_gate_reached',
   'new_sessions_blocked',
@@ -463,7 +469,7 @@ export function projectTwoStateStatus({ triad = {}, liveNode = null } = {}) {
 
   const rReasons = new Set()
   if (Array.isArray(liveNode?.restrict_reasons)) {
-    for (const r of liveNode.restrict_reasons) {
+    for (const r of attributeSaturation(liveNode.restrict_reasons, liveNode)) {
       if (r) rReasons.add(String(r))
     }
   }

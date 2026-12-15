@@ -212,8 +212,8 @@ test('runVmTestChat requireCodexTerminal rejects 200 JSON without status', async
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-term-json-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedCodexVm(root)
-  fs.mkdirSync(path.join(root, 'src', 'config'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'src', 'config', 'routing.json'), '{}')
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'config', 'routing.json'), '{}')
   const baseUrl = await startCodexLoopback(t, () => ({
     status: 200,
     body: { id: 'x', output_text: 'no-status' },
@@ -244,8 +244,8 @@ test('runVmTestChat requireCodexTerminal applies strict check after OAuth refres
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-term-oauth-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedCodexVm(root)
-  fs.mkdirSync(path.join(root, 'src', 'config'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'src', 'config', 'routing.json'), '{}')
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'config', 'routing.json'), '{}')
   let hits = 0
   const baseUrl = await startCodexLoopback(t, () => {
     hits += 1

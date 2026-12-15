@@ -406,6 +406,29 @@ curl -sS "http://127.0.0.1:8787/v1/me/usage?limit=20&tz=Asia/Shanghai" -H "Autho
 
 因此，这些设置**不保证上游 5h 计费/额度窗口错开**：官方 usage GET 是否会开启窗口没有得到验证，既有 Fable Messages、真实流量及独立 Messages 健康检查也可能触发新窗口。延迟会让面板/额度恢复信息更晚刷新；需要即时查询时使用手动 `/probe`。当前仅提供 routing/API 配置，不新增面板控件。
 
+### Codex 槽额度冷却的带外复核
+
+Codex 槽撞额度窗口后，调度器会给它一张 `quota_exhausted` 节点罚单，到期时刻取自上游响应宣告的重置时间，可能是几天之后。冷却中的槽不进调度候选，而罚单只在「该槽有一次成功流量」时才被清除，所以账号的额度窗口一旦提前恢复，这张罚单要到宣告的时刻才会解除。
+
+`quota_cooldown_revalidation` 定期复核这类罚单：对 Codex 槽上**尚未到期**的 `quota_exhausted` 罚单，用面板 `POST /api/panel/vms/:id/probe` 同款只读用量查询取一份新样本，**仅当**样本时间晚于罚单、且 5h 与 7d 两个窗口都明确未满（均 `< 100`、状态不是 `limited`）时才解除罚单。查询失败、样本不全或任一窗口仍满则保持原状；其它原因的冷却、永久封禁与 Gemini 环境一律不碰。全程不发送任何推理请求。
+
+`PUT /api/panel/routing` 可设置（沿用面板鉴权；下例即默认值）：
+
+```json
+{
+  "quota_cooldown_revalidation": {
+    "enabled": true,
+    "interval_secs": 600,
+    "min_penalty_age_secs": 1800,
+    "min_remaining_secs": 900,
+    "recheck_backoff_secs": 1800,
+    "max_per_tick": 3
+  }
+}
+```
+
+`interval_secs` 为复核周期（`60`–`3600`）；`min_penalty_age_secs` 让刚开出的罚单先交给调度器自行处理；`min_remaining_secs` 以内即将到期的罚单不再探测；`recheck_backoff_secs` 是一次「窗口仍满」的结论之后等待多久再问；`max_per_tick` 限制每轮探测的槽数（串行执行）。时间类取值范围 `0`–`86400`，`max_per_tick` 为 `1`–`50`。每次判定输出一行 `quota_cooldown_revalidation` 事件日志（`action` 为 `cleared` / `skipped` / `tick`）。
+
 ## 健康
 
 ```bash
@@ -494,6 +517,10 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 5. 容器恢复仍失败：停止自动重启，排除该 VM（粘性与诊断 pin 都不能绕过），经配置的通知渠道告警。观察到内核恢复健康后解除故障；运行中的 `cli-node` / CRAG（及历史遗留 `cc-node`）保留原有不重启例外。
 
 VM / 节点下线通知由「设置 → 通知」的 `notify.events.vm_down` 控制，默认开启，并遵循通知总开关及各通道开关。通知监控按 `notify.interval_sec`（默认 60 秒）读取调度器使用的节点 SSH 连通状态、watchdog 终止故障及 VM 运行状态；节点失联、内核恢复预算耗尽，或运行中的 VM 变为 stopped/dead/error 时，经已配置的 Telegram、企业微信群机器人、飞书群自定义机器人、钉钉群自定义机器人及邮件通道发送 VM ID、节点 ID 和原因。它不额外发起模型推理探测。
+
+「设置 → 通知 → GPT 单账号上游过载」默认关闭。开启总通知及 `notify.events.account_upstream_error_burst` 后，Rust 网关和 Node 的 Codex 文本转发路径都按账号记录已确认发送至上游并返回过载的尝试；每次检查最近 `notify.thresholds.account_error_window_min` 分钟（默认 5，范围 1–60），次数达到 `notify.thresholds.account_error_threshold`（默认 5，范围 1–10000）即发告警。通知同时显示过载尝试数与涉及的请求数。例如，同一请求在 A 上过载 5 次、切到 B 后成功，只计入 A 的 5 次过载、1 个请求。流式响应在 HTTP 200 之后明确报过载也计入；不统计只有状态码、发送状态未知、额度不足、本地冷却、客户端取消或仅有临时令牌身份的请求。记录从启用后开始，不需要 debug 日志。关闭请求日志时只保留告警所需的最小尝试记录，不记录原始账号或响应正文。
+
+同站点按归属和上游账号归并，同一账号换槽不会把一次事故拆开，槽位换绑新账号也不会继承旧计数。持续达标只通知一次，使用既有通知通道和免打扰策略；窗口降到阈值以下后可再次触发，不发送恢复通知，也不改变调度。
 
 管理员可在「设置 → 通知 → 飞书 / Lark 群自定义机器人」填写完整 HTTPS Webhook，支持飞书 `open.feishu.cn` 和 Lark `open.larksuite.com` 的群机器人 v2 地址；也可在「钉钉群自定义机器人」填写 `oapi.dingtalk.com/robot/send?access_token=...` 的完整 HTTPS Webhook，按需配置加签密钥与 `@所有人`。保存和发送时均校验地址。「发送测试」可使用尚未保存的配置发送测试消息。启用并保存后，群机器人会接收已开启的通知事件，面板仅显示凭据是否已保存。
 

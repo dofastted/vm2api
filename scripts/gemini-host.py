@@ -47,6 +47,7 @@ from gemini_agy_patch import (
     inspect_agy_patch,
 )
 from gemini_host_apparmor import (
+    GEMINI_BWRAP_ENTRY,
     active_host_root,
     managed_bwrap_entry_configured,
     managed_bwrap_required,
@@ -80,14 +81,15 @@ _ACP_STATUS_PASSTHROUGH_KEYS = (
 
 
 def _load_min_agy_version():
-    spec_path = ROOT / "src/config/agy-acp-spec.json"
-    try:
-        data = json.loads(spec_path.read_text(encoding="utf-8"))
-        val = data.get("min_agy_version") if isinstance(data, dict) else None
-        if isinstance(val, str) and _SEMVER_PARTS.fullmatch(val.strip()):
-            return val.strip()
-    except (OSError, ValueError):
-        pass
+    for rel in ("config/agy-acp-spec.json", "src/config/agy-acp-spec.json"):
+        spec_path = ROOT / rel
+        try:
+            data = json.loads(spec_path.read_text(encoding="utf-8"))
+            val = data.get("min_agy_version") if isinstance(data, dict) else None
+            if isinstance(val, str) and _SEMVER_PARTS.fullmatch(val.strip()):
+                return val.strip()
+        except (OSError, ValueError):
+            continue
     return DEFAULT_MIN_AGY_VERSION
 
 
@@ -202,6 +204,8 @@ SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 MANUAL_RELEASE = Path("/etc/vm2api/gemini-release.json")
 GEMINI_POSTGRES_ENV_FILE = Path("/etc/vm2api/gemini-postgres.env")
 SANDBOX_PG_SOCK_DIR = "/run/kin/crag-pg"
+SANDBOX_TMPFS_MAX_BYTES = 128 * 1024 * 1024
+_SANDBOX_UTC_ZONEINFO = Path("/usr/share/zoneinfo/UTC")
 _NATIVE_ALLOWED_TOP = frozenset(
     {
         "model",
@@ -523,8 +527,11 @@ DEFAULT_RUNTIME_POLICY = {
     "require_shm": True,
     "shm_request_mb": 16,
     "shm_response_mb": 16,
+    "attach_native_side_requests": True,
     "intercept_side_requests": True,
     "side_request_block_list": list(DEFAULT_SIDE_REQUEST_BLOCK_LIST),
+    "default_system_prompt_mode": "official_full",
+    "default_custom_agent_profile": "coding-agent",
 }
 
 # `agy models` lists text/agent models only; image-output models such as
@@ -754,12 +761,29 @@ def normalize_runtime_policy(raw=None, base=None):
         64,
         merged["shm_response_mb"],
     )
-    if isinstance(raw.get("intercept_side_requests"), bool):
-        merged["intercept_side_requests"] = raw["intercept_side_requests"]
+    for key in ("attach_native_side_requests", "intercept_side_requests"):
+        if isinstance(raw.get(key), bool):
+            merged[key] = raw[key]
     if "side_request_block_list" in raw:
         merged["side_request_block_list"] = _normalize_side_request_block_list(
             raw.get("side_request_block_list"), merged["side_request_block_list"]
         )
+    raw_default_spm = pool.get(
+        "default_system_prompt_mode",
+        raw.get("default_system_prompt_mode", raw.get("craggemini_persona_preset")),
+    )
+    if isinstance(raw_default_spm, str) and raw_default_spm.strip():
+        norm_spm = raw_default_spm.strip().lower().replace("_", "-")
+        if norm_spm in ("zero", "0", "replace", "zero-inject", "0-inject", "0inject"):
+            merged["default_system_prompt_mode"] = "zero"
+        elif norm_spm in ("official-full", "official"):
+            merged["default_system_prompt_mode"] = "official_full"
+    raw_agent = pool.get(
+        "default_custom_agent_profile",
+        raw.get("default_custom_agent_profile", raw.get("craggemini_custom_agent_profile")),
+    )
+    if raw_agent is not None:
+        merged["default_custom_agent_profile"] = normalize_custom_agent_profile(raw_agent)
     return merged
 
 
@@ -820,11 +844,22 @@ KERNEL_BASE_CONFIG_FIELDS = frozenset(
     }
 )
 
+CAPABILITY_POLICY_KEYS = {
+    "attach_native_side_requests": "native_side_requests_v1",
+    "intercept_side_requests": "side_request_intercept_v1",
+    "side_request_block_list": "side_request_intercept_v1",
+    "default_system_prompt_mode": "acp_custom_agent_v1",
+    "default_custom_agent_profile": "acp_custom_agent_profile_v1",
+}
+
 KERNEL_CAPABILITY_CONFIG_FIELDS = {
     "acp_process_per_session_v1": frozenset({"max_live_acp_sessions_per_account"}),
+    "native_side_requests_v1": frozenset({"attach_native_side_requests"}),
     "side_request_intercept_v1": frozenset(
         {"intercept_side_requests", "side_request_block_list"}
     ),
+    "acp_custom_agent_v1": frozenset({"default_system_prompt_mode"}),
+    "acp_custom_agent_profile_v1": frozenset({"default_custom_agent_profile"}),
 }
 
 KERNEL_BASE_POLICY_PATCH_FIELDS = frozenset(
@@ -843,9 +878,12 @@ KERNEL_CAPABILITY_POLICY_PATCH_FIELDS = {
     "acp_process_per_session_v1": frozenset(
         {"max_live_acp_sessions_per_account", "session_idle_ttl_secs"}
     ),
+    "native_side_requests_v1": frozenset({"attach_native_side_requests"}),
     "side_request_intercept_v1": frozenset(
         {"intercept_side_requests", "side_request_block_list"}
     ),
+    "acp_custom_agent_v1": frozenset({"default_system_prompt_mode"}),
+    "acp_custom_agent_profile_v1": frozenset({"default_custom_agent_profile"}),
 }
 
 ACCOUNT_BINDING_BASE_FIELDS = frozenset(
@@ -889,7 +927,109 @@ ACCOUNT_BINDING_CAPABILITY_FIELDS = {
             "enable_telemetry",
         }
     ),
+    "acp_custom_agent_v1": frozenset(
+        {
+            "acp_agent_name",
+            "acp_agent_prompt",
+            "acp_agent_tools",
+        }
+    ),
 }
+
+_ACP_AGENT_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+_ACP_AGENT_RESERVED_NAMES = frozenset({"all", "default", "coordinator"})
+# Zero-inject default agent (`routing.compatibility.craggemini_custom_agent_profile`): legacy
+# profile aliases also mean "the default agent" and fall back to `coding-agent`. Shared vectors:
+# test/fixtures/gemini-custom-agent-profile-golden.json.
+DEFAULT_CUSTOM_AGENT_PROFILE = "coding-agent"
+_CUSTOM_AGENT_PROFILE_ALIASES = frozenset(
+    {"zero", "general", "software", "terminal", "shell", "coding"}
+)
+_ACP_AGENT_FORBIDDEN_BRAND_TOKENS = (
+    "claude",
+    "anthropic",
+    "codex",
+    "openai",
+    "chatgpt",
+    "gpt-",
+    "gpt4",
+    "gpt5",
+    "cursor",
+    "cline",
+    "windsurf",
+    "copilot",
+    "aider",
+    "deepseek",
+    "kimi",
+    "qwen",
+    "minimax",
+    "grok",
+    "mistral",
+    "llama",
+    "workbuddy",
+    "opencode",
+    "openclaw",
+    "roocode",
+    "kilocode",
+)
+_ACP_AGENT_ALLOWED_TOOLS = frozenset(
+    {
+        "read_file",
+        "edit_file",
+        "write_file",
+        "run_command",
+        "search_web",
+        "generate_image",
+        "manage_task",
+        "update_steps",
+        "ask_question",
+        "schedule",
+        "send_message",
+        "invoke_subagent",
+        "define_subagent",
+        "manage_subagents",
+        "run_workflow",
+        "swarm",
+    }
+)
+
+
+def _contains_forbidden_acp_agent_brand(text):
+    lower = text.lower()
+    return any(tok in lower for tok in _ACP_AGENT_FORBIDDEN_BRAND_TOKENS)
+
+
+def _valid_acp_agent_name(value):
+    if not isinstance(value, str):
+        return False
+    slug = value.strip()
+    if not _ACP_AGENT_NAME_RE.fullmatch(slug):
+        return False
+    if slug in _ACP_AGENT_RESERVED_NAMES or slug.startswith("coordinator-"):
+        return False
+    if "crag" in slug.lower():
+        return False
+    return not _contains_forbidden_acp_agent_brand(slug)
+
+
+def normalize_custom_agent_profile(value):
+    if not _valid_acp_agent_name(value):
+        return DEFAULT_CUSTOM_AGENT_PROFILE
+    slug = value.strip()
+    if slug in _CUSTOM_AGENT_PROFILE_ALIASES:
+        return DEFAULT_CUSTOM_AGENT_PROFILE
+    return slug
+
+
+def _valid_acp_agent_prompt(value):
+    if not isinstance(value, str):
+        return False
+    raw = value.encode("utf-8", errors="ignore")
+    if len(raw) > 32768:
+        return False
+    if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in value):
+        return False
+    return not _contains_forbidden_acp_agent_brand(value)
 
 _SAFE_TIMEZONE_RE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,3}\Z")
 _SAFE_POSIX_LOCALE_RE = re.compile(
@@ -1377,7 +1517,12 @@ def _open_or_create_dir_fd(target_dir, *, mode=0o755, uid=None, gid=None, anchor
 
 
 def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, gid=None):
-    """Atomically write data to name inside a verified dir_fd without following symlinks."""
+    """Atomically write data to name inside a verified dir_fd without following symlinks.
+
+    When the target already exists as a regular file with byte-identical content, preserve its
+    inode (skip ``os.replace()``) and only reconcile owner/mode in place so active single-file
+    ``bwrap --ro-bind`` mounts (e.g. ``localtime`` / ``timezone``) never become ``st_nlink=0``.
+    """
     _check_safe_component(name)
     try:
         existing = os.lstat(name, dir_fd=dir_fd)
@@ -1388,6 +1533,50 @@ def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, g
             raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}")
         if not stat.S_ISREG(existing.st_mode):
             raise OSError(errno.EPERM, f"Refusing non-regular file target: {name}")
+        if existing.st_size == len(data):
+            try:
+                read_fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dir_fd)
+            except FileNotFoundError:
+                read_fd = None
+            except OSError as err:
+                if err.errno == errno.ELOOP:
+                    raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}") from err
+                raise
+            if read_fd is not None:
+                try:
+                    info = os.fstat(read_fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise OSError(errno.EPERM, f"Refusing non-regular file target: {name}")
+                    if info.st_size == len(data):
+                        chunks = []
+                        remaining = len(data) + 1
+                        while remaining > 0:
+                            chunk = os.read(read_fd, min(65536, remaining))
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            remaining -= len(chunk)
+                        if b"".join(chunks) == data:
+                            target_gid = uid if gid is None else gid
+                            need_chown = (
+                                uid is not None
+                                and os.geteuid() == 0
+                                and (info.st_uid != uid or info.st_gid != target_gid)
+                            )
+                            need_chmod = (
+                                mode is not None
+                                and stat.S_IMODE(info.st_mode) != mode
+                            )
+                            if need_chown or need_chmod:
+                                _set_fd_owner_mode(
+                                    read_fd,
+                                    mode=mode if need_chmod else None,
+                                    uid=uid if need_chown else None,
+                                    gid=target_gid if need_chown else None,
+                                )
+                            return
+                finally:
+                    os.close(read_fd)
 
     tmp_name = f".{name}.{secrets.token_hex(8)}"
     fd = os.open(tmp_name, _FILE_CREATE_FLAGS, 0o600, dir_fd=dir_fd)
@@ -1933,6 +2122,27 @@ def strip_unsupported_account_binding(
         "rules_text" in binding and not _valid_account_rules_text(binding.get("rules_text"))
     ):
         binding.pop("rules_text", None)
+    if "acp_agent_name" in binding:
+        raw_agent = binding.get("acp_agent_name")
+        if not _valid_acp_agent_name(raw_agent):
+            binding.pop("acp_agent_name", None)
+        else:
+            binding["acp_agent_name"] = raw_agent.strip()
+    if "acp_agent_prompt" in binding and not _valid_acp_agent_prompt(
+        binding.get("acp_agent_prompt")
+    ):
+        binding.pop("acp_agent_prompt", None)
+    if "acp_agent_tools" in binding:
+        raw_tools = binding.get("acp_agent_tools")
+        if not isinstance(raw_tools, list):
+            binding.pop("acp_agent_tools", None)
+        else:
+            clean_tools = [
+                t.strip()
+                for t in raw_tools
+                if isinstance(t, str) and t.strip() in _ACP_AGENT_ALLOWED_TOOLS
+            ]
+            binding["acp_agent_tools"] = clean_tools
     return binding
 
 
@@ -1970,11 +2180,9 @@ def runtime_policy_to_kernel_patch(policy, *, capabilities=None, version=None):
             "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
         )
         patch["session_idle_ttl_secs"] = pol["session_idle_ttl_secs"]
-    if "side_request_intercept_v1" in caps:
-        patch["intercept_side_requests"] = bool(pol.get("intercept_side_requests", True))
-        patch["side_request_block_list"] = list(
-            pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
-        )
+    for key, required in CAPABILITY_POLICY_KEYS.items():
+        if required in caps:
+            patch[key] = pol[key]
     return strip_unsupported_policy_patch(patch, version=version, capabilities=caps)
 
 
@@ -3506,6 +3714,7 @@ class Agy:
             "group": f"agy:x:{self.uid}:\n",
             "nsswitch.conf": "passwd: files\ngroup: files\nhosts: files dns\n",
             "hosts": f"127.0.0.1 localhost {hostname}\n::1 localhost\n",
+            "hostname": f"{hostname}\n",
         }
         identity = []
         for name, contents in files.items():
@@ -3517,21 +3726,93 @@ class Agy:
         # host-locked env_dir/machine-id so CRAGM1 license binding never drifts.
         # Per-computer machine-id stays under computer/system/etc/machine-id for
         # agy child process isolation via computer_system_dir.
+        # Also mount regular-file/directory anchors for /var/lib/dbus/machine-id,
+        # /etc/timezone, /etc/localtime, /sys/class/dmi/id, /etc/kin-dmi, and
+        # /etc/kin-hardware so inner craggemini bwrap identity mounts never skip.
         machine_id = self.host.ensure_env_machine_id(self.environment)
-        identity += ["--ro-bind", str(machine_id), "/etc/machine-id"]
+        identity += [
+            "--ro-bind",
+            str(machine_id),
+            "/etc/machine-id",
+            "--dir",
+            "/var",
+            "--dir",
+            "/var/lib",
+            "--dir",
+            "/var/lib/dbus",
+            "--ro-bind",
+            str(machine_id),
+            "/var/lib/dbus/machine-id",
+        ]
+        tz_bound = False
+        lt_bound = False
+        dmi_bound = False
+        hw_bound = False
         if has_computer_system:
             tz_file = system_dir / "etc" / "timezone"
             if tz_file.is_file() and not tz_file.is_symlink():
                 identity += ["--ro-bind", str(tz_file), "/etc/timezone"]
+                tz_bound = True
             lt_file = system_dir / "etc" / "localtime"
             if lt_file.is_file() and not lt_file.is_symlink():
                 identity += ["--ro-bind", str(lt_file), "/etc/localtime"]
+                lt_bound = True
             dmi_dir = system_dir / "dmi" / "id"
             if dmi_dir.is_dir() and not dmi_dir.is_symlink():
-                identity += ["--dir", "/etc/kin-dmi", "--ro-bind", str(dmi_dir), "/etc/kin-dmi"]
+                identity += [
+                    "--dir",
+                    "/etc/kin-dmi",
+                    "--ro-bind",
+                    str(dmi_dir),
+                    "/etc/kin-dmi",
+                    "--dir",
+                    "/sys",
+                    "--dir",
+                    "/sys/class",
+                    "--dir",
+                    "/sys/class/dmi",
+                    "--dir",
+                    "/sys/class/dmi/id",
+                    "--ro-bind",
+                    str(dmi_dir),
+                    "/sys/class/dmi/id",
+                ]
+                dmi_bound = True
             hw_dir = system_dir / "hardware"
             if hw_dir.is_dir() and not hw_dir.is_symlink():
                 identity += ["--dir", "/etc/kin-hardware", "--ro-bind", str(hw_dir), "/etc/kin-hardware"]
+                hw_bound = True
+        if not tz_bound:
+            tz_anchor = self.directory / "timezone"
+            tz_anchor.write_text("UTC\n", encoding="ascii")
+            tz_anchor.chmod(0o644)
+            identity += ["--ro-bind", str(tz_anchor), "/etc/timezone"]
+        if not lt_bound:
+            lt_anchor = self.directory / "localtime"
+            lt_bytes = b""
+            try:
+                if _SANDBOX_UTC_ZONEINFO.is_file() and not _SANDBOX_UTC_ZONEINFO.is_symlink():
+                    lt_bytes = _SANDBOX_UTC_ZONEINFO.read_bytes()
+            except OSError:
+                lt_bytes = b""
+            lt_anchor.write_bytes(lt_bytes)
+            lt_anchor.chmod(0o644)
+            identity += ["--ro-bind", str(lt_anchor), "/etc/localtime"]
+        if not dmi_bound:
+            identity += [
+                "--dir",
+                "/etc/kin-dmi",
+                "--dir",
+                "/sys",
+                "--dir",
+                "/sys/class",
+                "--dir",
+                "/sys/class/dmi",
+                "--dir",
+                "/sys/class/dmi/id",
+            ]
+        if not hw_bound:
+            identity += ["--dir", "/etc/kin-hardware"]
         if computer_dir.is_dir() and not computer_dir.is_symlink():
             identity += [
                 "--dir",
@@ -3730,11 +4011,13 @@ class Agy:
                     stage="egress_start",
                     reason=_classify_failure_reason(err),
                 ) from err
+        bwrap_bin = resolve_bwrap_argv0(host_root=active_host_root())
         sandbox = [
-            resolve_bwrap_argv0(host_root=active_host_root()),
+            bwrap_bin,
             "--unshare-pid",
             "--unshare-ipc",
             "--unshare-uts",
+            "--unshare-cgroup-try",
             "--hostname",
             hostname,
             "--die-with-parent",
@@ -3751,6 +4034,7 @@ class Agy:
             "--ro-bind-try",
             "/bin",
             "/bin",
+            *_sandbox_nested_bwrap_args(bwrap_bin),
             *_sandbox_ca_cert_mounts(),
             *identity,
             "--ro-bind",
@@ -3766,6 +4050,8 @@ class Agy:
             "/dev",
             "--proc",
             "/proc",
+            "--size",
+            str(SANDBOX_TMPFS_MAX_BYTES),
             "--tmpfs",
             "/tmp",
             "--chdir",
@@ -4761,7 +5047,58 @@ class _PgUnixRelay:
         shutil.rmtree(self.sock_dir, ignore_errors=True)
 
 
-def _attach_pg_passthrough(host, uid, native_dir, crag_mounts, *, env_map=None):
+def _sandbox_nested_bwrap_args(bwrap_bin):
+    """Expose the AppArmor-authorized bwrap binary and set CRAGGEMINI_BWRAP_BIN inside outer bwrap.
+
+    On Ubuntu 24.04 (`apparmor_restrict_unprivileged_userns=1` + `bwrap-userns-restrict`),
+    the `vm2api-gemini` profile grants `ix` to `/usr/local/lib/vm2api-gemini/exec/bwrap`.
+    Without `CRAGGEMINI_BWRAP_BIN`, inner `craggemini` resolves `/usr/bin/bwrap` via PATH,
+    hitting AppArmor mediation and silently degrading child `agy` OS-view isolation.
+    """
+    if not isinstance(bwrap_bin, str):
+        return []
+    trimmed = bwrap_bin.strip()
+    if not trimmed.startswith("/"):
+        return []
+    managed = str(GEMINI_BWRAP_ENTRY)
+    candidate = Path(trimmed)
+    if trimmed == managed:
+        if candidate.is_file():
+            return ["--ro-bind", trimmed, managed, "--setenv", "CRAGGEMINI_BWRAP_BIN", managed]
+        return ["--setenv", "CRAGGEMINI_BWRAP_BIN", managed]
+    if trimmed.startswith("/usr/"):
+        return ["--setenv", "CRAGGEMINI_BWRAP_BIN", trimmed]
+    if candidate.is_file():
+        return [
+            "--ro-bind",
+            trimmed,
+            "/opt/craggemini-bwrap",
+            "--setenv",
+            "CRAGGEMINI_BWRAP_BIN",
+            "/opt/craggemini-bwrap",
+        ]
+    return ["--setenv", "CRAGGEMINI_BWRAP_BIN", trimmed]
+
+
+def scope_pg_namespace(base_namespace, scope_id):
+    """Derive a deterministic per-environment/per-shard PG18 namespace within 64 chars."""
+    native_mod = native_module()
+    sanitize_fn = getattr(native_mod, "sanitize_pg_namespace", None)
+    clean_base = (
+        sanitize_fn(base_namespace)
+        if callable(sanitize_fn)
+        else (base_namespace.strip() if isinstance(base_namespace, str) else None)
+    )
+    if not clean_base:
+        return None
+    if not isinstance(scope_id, str) or not scope_id.strip():
+        return clean_base
+    suffix = hashlib.sha256(scope_id.strip().encode("utf-8")).hexdigest()[:12]
+    scoped = f"{clean_base[:51]}_{suffix}"
+    return sanitize_fn(scoped) if callable(sanitize_fn) else scoped
+
+
+def _attach_pg_passthrough(host, uid, native_dir, crag_mounts, *, env_map=None, scope_id=None):
     pg_cfg = resolve_host_pg_config(host, env_map=env_map)
     if pg_cfg is None:
         return None
@@ -4773,12 +5110,13 @@ def _attach_pg_passthrough(host, uid, native_dir, crag_mounts, *, env_map=None):
     sandbox_url = rewrite_fn(pg_cfg["target"], SANDBOX_PG_SOCK_DIR, sandbox_port=5432)
     if not sandbox_url:
         return None
+    effective_ns = scope_pg_namespace(pg_cfg["namespace"], scope_id) or pg_cfg["namespace"]
     relay = _PgUnixRelay(pg_cfg["target"], uid, native_dir)
     try:
         bootstrap_path = Path(native_dir) / bootstrap_name
         private_json(
             bootstrap_path,
-            {"pg_url": sandbox_url, "pg_namespace": pg_cfg["namespace"]},
+            {"pg_url": sandbox_url, "pg_namespace": effective_ns},
         )
         os.chown(bootstrap_path, uid, uid)
         crag_mounts.extend(
@@ -4863,10 +5201,7 @@ class NativeAgy(Agy):
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
-            "intercept_side_requests": bool(pol.get("intercept_side_requests", True)),
-            "side_request_block_list": list(
-                pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
-            ),
+            **{key: pol[key] for key in CAPABILITY_POLICY_KEYS},
             "max_live_acp_sessions_per_account": pol.get(
                 "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
             ),
@@ -4970,7 +5305,11 @@ class NativeAgy(Agy):
                 ]
             )
         self._pg_relay = _attach_pg_passthrough(
-            self.host, self.uid, self.native_dir, crag_mounts
+            self.host,
+            self.uid,
+            self.native_dir,
+            crag_mounts,
+            scope_id=f"env:{self.environment['id']}",
         )
 
         argv.extend(
@@ -5818,10 +6157,7 @@ class CragDaemonShard:
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
-            "intercept_side_requests": bool(pol.get("intercept_side_requests", True)),
-            "side_request_block_list": list(
-                pol.get("side_request_block_list", DEFAULT_SIDE_REQUEST_BLOCK_LIST)
-            ),
+            **{key: pol[key] for key in CAPABILITY_POLICY_KEYS},
             "max_live_acp_sessions_per_account": pol.get(
                 "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
             ),
@@ -5849,12 +6185,18 @@ class CragDaemonShard:
         os.chown(license_dir, self.uid, self.uid)
 
         hostname = f"ws-{self.shard_id}"
+        shard_machine_id = hashlib.sha256(
+            f"vm2api-gemini-shard:{self.shard_id}".encode("utf-8")
+        ).hexdigest()[:32]
         identity_files = {
             "resolv.conf": _host_resolv_conf(),
             "passwd": f"agy:x:{self.uid}:{self.uid}:Antigravity:/accounts:/bin/sh\n",
             "group": f"agy:x:{self.uid}:\n",
             "nsswitch.conf": "passwd: files\ngroup: files\nhosts: files dns\n",
             "hosts": f"127.0.0.1 localhost {hostname}\n::1 localhost\n",
+            "hostname": f"{hostname}\n",
+            "machine-id": f"{shard_machine_id}\n",
+            "timezone": "UTC\n",
         }
         identity = []
         for name, contents in identity_files.items():
@@ -5862,6 +6204,42 @@ class CragDaemonShard:
             target.write_text(contents, encoding="utf-8")
             target.chmod(0o644)
             identity += ["--ro-bind", str(target), "/etc/" + name]
+        shard_lt_anchor = self.directory / "localtime"
+        shard_lt_bytes = b""
+        try:
+            if _SANDBOX_UTC_ZONEINFO.is_file() and not _SANDBOX_UTC_ZONEINFO.is_symlink():
+                shard_lt_bytes = _SANDBOX_UTC_ZONEINFO.read_bytes()
+        except OSError:
+            shard_lt_bytes = b""
+        shard_lt_anchor.write_bytes(shard_lt_bytes)
+        shard_lt_anchor.chmod(0o644)
+        # Provide mount anchors so inner per-account craggemini bwrap overrides take effect.
+        identity += [
+            "--ro-bind",
+            str(shard_lt_anchor),
+            "/etc/localtime",
+            "--dir",
+            "/var",
+            "--dir",
+            "/var/lib",
+            "--dir",
+            "/var/lib/dbus",
+            "--ro-bind",
+            str(self.directory / "machine-id"),
+            "/var/lib/dbus/machine-id",
+            "--dir",
+            "/etc/kin-dmi",
+            "--dir",
+            "/etc/kin-hardware",
+            "--dir",
+            "/sys",
+            "--dir",
+            "/sys/class",
+            "--dir",
+            "/sys/class/dmi",
+            "--dir",
+            "/sys/class/dmi/id",
+        ]
 
         crag_mounts = [
             "--dir",
@@ -5899,9 +6277,14 @@ class CragDaemonShard:
                 ]
             )
         self._pg_relay = _attach_pg_passthrough(
-            self.host, self.uid, self.native_dir, crag_mounts
+            self.host,
+            self.uid,
+            self.native_dir,
+            crag_mounts,
+            scope_id=f"shard:{self.shard_id}",
         )
 
+        bwrap_bin = resolve_bwrap_argv0(host_root=active_host_root())
         argv = [
             "setpriv",
             "--reuid",
@@ -5913,10 +6296,11 @@ class CragDaemonShard:
             "--inh-caps=-all",
             "--ambient-caps=-all",
             "--bounding-set=-all",
-            resolve_bwrap_argv0(host_root=active_host_root()),
+            bwrap_bin,
             "--unshare-pid",
             "--unshare-ipc",
             "--unshare-uts",
+            "--unshare-cgroup-try",
             "--hostname",
             hostname,
             "--die-with-parent",
@@ -5933,6 +6317,7 @@ class CragDaemonShard:
             "--ro-bind-try",
             "/bin",
             "/bin",
+            *_sandbox_nested_bwrap_args(bwrap_bin),
             *_sandbox_ca_cert_mounts(),
             *identity,
             *crag_mounts,
@@ -5954,6 +6339,8 @@ class CragDaemonShard:
             "/dev",
             "--proc",
             "/proc",
+            "--size",
+            str(SANDBOX_TMPFS_MAX_BYTES),
             "--tmpfs",
             "/tmp",
             "--dir",
@@ -6280,7 +6667,9 @@ class CragDaemonShard:
             "shm_enabled": bool(self.policy.get("require_shm", True)),
             "shm_ring_stats": pool.get("shm_ring_stats") or None,
             "pg_accel": _sanitize_pg_accel_telemetry(pool.get("pg_accel")),
-            "policy": pool.get("policy") or runtime_policy_to_kernel_patch(self.policy),
+            "policy": pool.get("policy") or runtime_policy_to_kernel_patch(
+                self.policy, capabilities=_worker_effective_capabilities(self)
+            ),
             "accounts": pool.get("accounts") if isinstance(pool.get("accounts"), list) else [],
             "fault_isolated": bool(fault_meta and fault_meta.get("isolated")),
             "restart_count": int(fault_meta.get("restarts", 0)) if fault_meta else 0,
@@ -7217,12 +7606,18 @@ class Host:
         total = 0
         for shard in list(self.daemon_shards.values()):
             total += 1
-            if shard.apply_policy(self.runtime_policy):
-                updated += 1
+            try:
+                if shard.apply_policy(self.runtime_policy):
+                    updated += 1
+            except OSError:
+                pass
         for session in list(self.native_sessions.values()):
             total += 1
-            if session.apply_policy(self.runtime_policy):
-                updated += 1
+            try:
+                if session.apply_policy(self.runtime_policy):
+                    updated += 1
+            except OSError:
+                pass
         if (
             prev_per_daemon != self.runtime_policy["accounts_per_daemon"]
             and not self._use_sharded_daemon()
@@ -7312,7 +7707,10 @@ class Host:
                     "shm_ring_stats": shm_stats,
                     "pg_accel": _sanitize_pg_accel_telemetry(pool.get("pg_accel")),
                     "policy": pool.get("policy")
-                    or runtime_policy_to_kernel_patch(self.runtime_policy),
+                    or runtime_policy_to_kernel_patch(
+                        self.runtime_policy,
+                        capabilities=_worker_effective_capabilities(session, host=self),
+                    ),
                     "accounts": pool.get("accounts")
                     if isinstance(pool.get("accounts"), list)
                     else [],
@@ -11379,6 +11777,7 @@ class Host:
             proxy_url,
             "oauth_import",
             oauth_token=credential,
+            timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
             **extra,
         )
 

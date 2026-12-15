@@ -7,6 +7,7 @@ export type PoolAvailabilityState = 'available' | 'unavailable'
 export type RestrictReason =
   | 'seats_full'
   | 'rate_limited_429'
+  | 'concurrency_full'
   | 'quota_gate_reached'
   | 'new_sessions_blocked'
   | 'active_hours_rest'

@@ -14,12 +14,13 @@
 import { execFile, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { nodeEgressProxyUrl } from '../cluster/node-egress-socks.mjs'
 import { vmNodeId } from '../cluster/placement.mjs'
-import { maxRequestBytes } from '../core/config.mjs'
+import { maxRequestBytes, resolveProjectRoot } from '../core/config.mjs'
 import { deferUntilExclusive, handoverRole, isOverlap } from '../core/handover.mjs'
 import * as unifiedIdentity from '../identity/unified-identity.mjs'
 import { computedUpstreamTransport, normalizeCodexRouting } from '../protocol/codex-route.mjs'
@@ -43,6 +44,7 @@ import {
   recordCodexKernelHealthCache,
   upsertCodexAccount,
 } from './codex-kernel-client.mjs'
+import { selectedCodexKernel } from './codex-kernel-selection.mjs'
 
 const DEFAULT_HEALTH_CACHE_TTL_MS = 5_000
 const DEFAULT_MAX_ACCOUNTS = 1024
@@ -126,7 +128,7 @@ function existingBin(candidate) {
   }
 }
 
-export function codexKernelBinPath() {
+export function bundledCodexKernelPath() {
   const env = existingBin(process.env.KIN_CODEX_KERNEL_BIN)
   if (env) return env
   const kernel = String(process.env.KIN_KERNEL_BIN || process.env.KIN_API_KERNEL_BIN || '').trim()
@@ -134,7 +136,37 @@ export function codexKernelBinPath() {
     const sibling = existingBin(path.join(path.dirname(kernel), 'kin-codex-kernel'))
     if (sibling) return sibling
   }
-  return existingBin(path.resolve('bin/kin-codex-kernel'))
+  return existingBin(path.join(resolveProjectRoot(), 'bin', 'kin-codex-kernel'))
+}
+
+export function codexKernelBinPath() {
+  const bin = bundledCodexKernelPath()
+  if (getCodexKernelMode() !== 'shared') return bin
+  const root = resolveProjectRoot()
+  if (!bin || path.resolve(bin) !== path.join(root, 'bin', 'kin-codex-kernel')) return bin
+  return selectedCodexKernel(bin, codexKernelBinDigest).bin
+}
+
+// Exercise only the local ABI, on a private socket with no registered accounts.
+export async function probeCodexKernel(bin) {
+  const vmsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-check-'))
+  const paths = sharedCodexKernelPaths({ vmsDir })
+  let child
+  try {
+    const { secret } = writeSharedKernelConfig(paths)
+    const target = { mode: 'shared', socketPath: paths.socketPath, token: secret }
+    child = spawn(bin, ['--shared', paths.configPath], { stdio: 'ignore', env: { PATH: process.env.PATH } })
+    await new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('spawn', resolve)
+    })
+    if (!(await waitForSharedHealth(target, child, 5000)).ok) return false
+    const info = await describeCodexKernel(target, { timeoutMs: 2000 })
+    return Number(info.abi ?? info.abi_version) === 2 && kernelSupportsSharedAbi2(info)
+  } finally {
+    if (child?.pid) await finishCodexRecycle(child, paths.socketPath)
+    fs.rmSync(vmsDir, { recursive: true, force: true })
+  }
 }
 
 function normalizeDistroId(raw) {
@@ -641,8 +673,26 @@ export function stopPerSlotCodexKernel(exec, opts = {}) {
     const paths = typeof exec === 'object' ? codexKernelPaths(exec) : { socketPath: null, configPath: null }
     if (!child) {
       if (!paths.socketPath || !fs.existsSync(paths.socketPath)) return { ok: true, stopped: false }
+      let original = null
+      try {
+        original = fs.statSync(paths.socketPath)
+      } catch {
+        original = null
+      }
       const health = await codexKernelHealth(exec, { timeoutMs: 500 })
-      if (health.code === 'ENOENT' || health.code === 'ECONNREFUSED') return { ok: true, stopped: false }
+      if (['ENOENT', 'ECONNREFUSED', 'ENOTSOCK'].includes(health.code)) {
+        // Stale socket file with no listener: remove it so hasResidualPerSlotKernel
+        // stops reporting a residual kernel that does not exist. CAS-guarded like
+        // stopDetachedKernel: never unlink a file a spawning kernel re-created.
+        try {
+          if (original) {
+            const current = fs.statSync(paths.socketPath)
+            if (current.dev === original.dev && current.ino === original.ino) fs.unlinkSync(paths.socketPath)
+          }
+        } catch {}
+        clearCodexKernelSocketCache(paths.socketPath)
+        return { ok: true, stopped: false, cleanedStaleSocket: true }
+      }
       // Verify the detached owner; do not interrupt the draining controller.
       if (isOverlap() || handoverRole() !== 'leader') return { ok: false, reason: 'controller_overlap' }
       return stopDetachedKernel(paths, opts)
@@ -814,6 +864,8 @@ async function ensureSharedCodexKernelOnce(
   paths,
   {
     timeoutMs = 8000,
+    requestLease,
+    requestVmId,
     healthCacheTtlMs = DEFAULT_HEALTH_CACHE_TTL_MS,
     forceHealthCheck = false,
     token,
@@ -850,7 +902,8 @@ async function ensureSharedCodexKernelOnce(
   const trackedAlive = Boolean(state?.child && !childHasExited(state.child))
   const stampedBinDigest = (trackedAlive && state?.binDigest) || readStampFile(paths.binStampPath)
   const binChanged = Boolean(binDigest && stampedBinDigest && binDigest !== stampedBinDigest)
-  if (binChanged && getTotalCodexKernelInFlight() === 0 && !isOverlap() && handoverRole() === 'leader') {
+  const ownSeat = ownsCodexKernelInFlight(requestVmId, requestLease) ? 1 : 0
+  if (binChanged && getTotalCodexKernelInFlight() <= ownSeat && !isOverlap() && handoverRole() === 'leader') {
     const stopped = await stopSharedCodexKernel({
       vmsDir: paths.vmsDir,
       configPath: paths.configPath,
@@ -1188,6 +1241,18 @@ function hasResidualPerSlotKernel(projectRoot, vmId) {
 async function ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts = {}) {
   const vmId = String(vm?.id || '').trim()
   if (!vmId || !hasResidualPerSlotKernel(projectRoot, vmId)) return { ok: true, stopped: false }
+  const perSlotExec = {
+    vmId,
+    homeDir: path.join(projectRoot, 'vms', vmId, 'cli-home'),
+    vm: vm || { id: vmId },
+  }
+  // Untracked slot whose residual socket has no listener: the file is inert garbage
+  // left by a crashed or recycled ABI 1 kernel. The in-flight gate below exists to
+  // drain a LIVE per-slot kernel; gating on traffic here only re-arms per_slot_busy
+  // on every reconcile while the slot serves normally through the shared kernel.
+  if (!starts.has(vmId) && (await isStalePerSlotSocket(perSlotExec))) {
+    return { ok: true, stopped: false, cleanedStaleSocket: true }
+  }
   const inFlight = effectiveCodexInFlight(vmId)
   const ownSeat = ownsCodexKernelInFlight(vmId, opts.requestLease) ? 1 : 0
   if (inFlight > ownSeat) {
@@ -1196,12 +1261,35 @@ async function ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts = {}) {
   if (!starts.has(vmId) && (isOverlap() || handoverRole() !== 'leader')) {
     return { ok: false, reason: 'controller_overlap' }
   }
-  const perSlotExec = {
-    vmId,
-    homeDir: path.join(projectRoot, 'vms', vmId, 'cli-home'),
-    vm: vm || { id: vmId },
-  }
   return stopPerSlotCodexKernel(perSlotExec, opts)
+}
+
+/**
+ * True when the slot has an untracked codex-kernel.sock with no live listener.
+ * Such a file is removed on detection: a kernel re-spawn re-creates it on bind,
+ * so unlinking cannot race a starting kernel, while leaving it in place makes
+ * `hasResidualPerSlotKernel` report a kernel that does not exist.
+ */
+async function isStalePerSlotSocket(exec) {
+  const paths = codexKernelPaths(exec)
+  if (!paths.socketPath || !fs.existsSync(paths.socketPath)) return false
+  let original = null
+  try {
+    original = fs.statSync(paths.socketPath)
+  } catch {
+    return false
+  }
+  const health = await codexKernelHealth(exec, { timeoutMs: 500 }).catch(() => null)
+  if (!['ENOENT', 'ECONNREFUSED', 'ENOTSOCK'].includes(health?.code)) return false
+  try {
+    // CAS-guard the unlink: a kernel (re)spawn between probe and unlink replaces
+    // the file with a fresh inode — never remove that one.
+    const current = fs.statSync(paths.socketPath)
+    if (current.dev === original.dev && current.ino === original.ino) fs.unlinkSync(paths.socketPath)
+  } catch {}
+  clearCodexKernelSocketCache(paths.socketPath)
+  invalidateCodexKernelHealthCache(exec?.vmId)
+  return true
 }
 
 const HARD_DOWN_CODEX_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
@@ -1221,10 +1309,33 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
     token: shared.token,
   }
 
-  // Single-writer red line: stop any residual ABI 1 per-slot processes before registering accounts.
+  let listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5000 })
+  const liveRefs = new Set(
+    (listed.ok ? listed.accounts : []).map((row) => String(row?.ref || '').trim()).filter(Boolean),
+  )
+
+  // Single-writer red line: stop any residual ABI 1 per-slot processes before
+  // registering accounts. A slot that cannot be drained right now (live per-slot
+  // kernel serving traffic, or an overlapping controller owns the stop) is SKIPPED
+  // instead of aborting the whole reconcile: an aborted boot reconcile leaves every
+  // account unregistered and 404ing `account_unknown` until an operator re-runs it.
+  // Reconcile replaces the registry with the submitted set, so a busy slot whose
+  // account is ALREADY registered stays in the payload — dropping it would evict a
+  // live account; an unregistered one is simply left for on-demand upsert.
+  const skipped = []
+  const registeredVms = []
   for (const vm of activeVms) {
     const stopped = await ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts)
-    if (!stopped.ok) return { ok: false, reason: stopped.reason, vmId: vm.id }
+    if (stopped.ok) {
+      registeredVms.push(vm)
+    } else if (liveRefs.has(String(vm.id).trim())) {
+      registeredVms.push(vm)
+    } else {
+      skipped.push({ ref: String(vm.id).trim(), reason: stopped.reason })
+    }
+  }
+  if (registeredVms.length === 0 && activeVms.length > 0) {
+    return { ok: false, reason: 'all_slots_busy', skipped, socketPath: shared.socketPath }
   }
 
   const buildListWithKernelGens = (listedAccounts = []) => {
@@ -1235,7 +1346,7 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
       }
     }
     const built = []
-    for (const vm of activeVms) {
+    for (const vm of registeredVms) {
       const ref = String(vm.id).trim()
       const cached = sharedAccountState.get(ref)
       const kernelGen = kernelGens.get(ref) || 0
@@ -1250,7 +1361,6 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
     return built
   }
 
-  let listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5000 })
   let revision = listed.ok ? listed.registry_revision : undefined
   let built = buildListWithKernelGens(listed.ok ? listed.accounts : [])
   let ack = await reconcileCodexAccounts(
@@ -1302,6 +1412,7 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
     mode: 'shared',
     registryState: ack.registry_state || 'ready',
     accounts: ack.accounts ?? built.length,
+    skipped,
     socketPath: shared.socketPath,
     tokenPath: shared.tokenPath,
     token: shared.token,
@@ -1368,7 +1479,7 @@ export async function upsertSharedCodexAccount(vm, opts = {}) {
   const ref = String(vm.id).trim()
   const projectRoot = resolveProjectRootFromExecOrOpts(opts.exec || null, opts)
   const vmsDir = resolveVmsDir(opts, opts.exec || null)
-  const shared = await ensureSharedCodexKernel({ ...opts, vmsDir })
+  const shared = await ensureSharedCodexKernel({ ...opts, vmsDir, requestVmId: ref })
   if (!shared.ok) return shared
 
   // Single-writer red line: stop any residual ABI 1 per-slot kernel before registering in ABI 2.
@@ -1647,7 +1758,7 @@ async function ensurePerSlotCodexKernelOnce(
     const stopped = await stopping
     if (!stopped.ok) return stopped
   }
-  const bin = codexKernelBinPath()
+  const bin = bundledCodexKernelPath()
   if (!bin) return { ok: false, reason: 'bin_missing' }
   const paths = codexKernelPaths(exec)
   if (!paths.configPath) return { ok: false, reason: 'config_missing' }
@@ -1805,7 +1916,8 @@ export async function recycleStaleCodexKernels({
     else if (!res.ok) failed.push('shared')
   }
 
-  // 2. Check ABI 1 per-slot kernels.
+  // ABI 1 slots always use the bundled binary.
+  const perSlotDigest = codexKernelBinDigest(bundledCodexKernelPath())
   const candidates = new Map([...startedMeta].map(([vmId, meta]) => [vmId, { ...meta }]))
   if (projectRoot) {
     let ids = []
@@ -1826,7 +1938,7 @@ export async function recycleStaleCodexKernels({
     }
   }
   for (const [vmId, meta] of candidates) {
-    if (meta.binDigest === currentDigest) continue
+    if (!perSlotDigest || meta.binDigest === perSlotDigest) continue
     const inFlight = Math.max(
       getCodexKernelInFlight(vmId),
       typeof getInFlight === 'function' ? getInFlight(vmId) : effectiveCodexInFlight(vmId),

@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import {
+  findCrossDirRustIncludes,
+  findUncoveredRustIncludes,
+  SCHEDULER_DOCKERFILES,
+} from '../../scripts/ci/check-contracts.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -68,14 +74,70 @@ test('docker entrypoint honors KIN_RUST_DATAPLANE_MODE=all and KIN_RUST_DATAPLAN
       encoding: 'utf8',
     })
 
-  assert.equal(evalFlag({}), '0')
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'off' }), '0')
+  assert.equal(evalFlag({}), '1')
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'off' }), '1')
   assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'all' }), '1')
   assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'ALL' }), '1')
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: '   ' }), '0')
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: '   ' }), '1')
   for (const offVal of ['off', 'OFF', 'none', 'NONE', '0', 'false', 'FALSE']) {
-    assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: offVal }), '0', `expected ${offVal} to stay 0`)
+    assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: offVal }), '1', `expected ${offVal} to stay 1`)
   }
   assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: 'all' }), '1')
   assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: 'anthropic,codex' }), '1')
+})
+
+test('control-plane Dockerfiles cover every cross-directory Rust include_str!/include_bytes!', () => {
+  const includes = findCrossDirRustIncludes(root)
+  const repoRels = new Set(includes.map((entry) => entry.repoRel))
+  assert.ok(repoRels.has('config/claude-code-spec.json'), 'expected claude-code-spec.json include')
+  assert.ok(repoRels.has('src/lib/admin/codex-kernel-updates.json'), 'expected codex-kernel-updates.json include')
+  assert.ok(
+    [...repoRels].some((p) => p.startsWith('migrations/')),
+    'expected migrations include',
+  )
+
+  const uncovered = findUncoveredRustIncludes(root, SCHEDULER_DOCKERFILES)
+  assert.deepEqual(uncovered, [], `missing Dockerfile COPY for cross-dir Rust includes: ${JSON.stringify(uncovered)}`)
+})
+
+test('findUncoveredRustIncludes flags missing Dockerfile COPY and ignores #[cfg(test)] includes', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-docker-includes-'))
+  try {
+    fs.mkdirSync(path.join(tmp, 'crates/gateway/demo/src'), { recursive: true })
+    fs.mkdirSync(path.join(tmp, 'src/lib/admin'), { recursive: true })
+    fs.mkdirSync(path.join(tmp, 'test/fixtures'), { recursive: true })
+    fs.writeFileSync(path.join(tmp, 'src/lib/admin/a.json'), '{}')
+    fs.writeFileSync(path.join(tmp, 'src/lib/admin/b.json'), '{}')
+    fs.writeFileSync(path.join(tmp, 'test/fixtures/only-test.json'), '{}')
+    fs.writeFileSync(
+      path.join(tmp, 'crates/gateway/demo/src/lib.rs'),
+      [
+        'const A: &str = include_str!("../../../../src/lib/admin/a.json");',
+        'const B: &[u8] = include_bytes!("../../../../src/lib/admin/b.json");',
+        '#[cfg(test)]',
+        'mod tests {',
+        '  const T: &str = include_str!("../../../../test/fixtures/only-test.json");',
+        '}',
+      ].join('\n'),
+    )
+    fs.writeFileSync(
+      path.join(tmp, 'Dockerfile'),
+      [
+        'FROM rust:1.98-bookworm AS scheduler',
+        'WORKDIR /src',
+        'COPY crates/ ./crates/',
+        'COPY src/lib/admin/a.json ./src/lib/admin/a.json',
+      ].join('\n'),
+    )
+    const missing = findUncoveredRustIncludes(tmp, ['Dockerfile'])
+    assert.deepEqual(missing, [
+      {
+        dockerfile: 'Dockerfile',
+        rsFile: 'crates/gateway/demo/src/lib.rs',
+        repoRel: 'src/lib/admin/b.json',
+      },
+    ])
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })

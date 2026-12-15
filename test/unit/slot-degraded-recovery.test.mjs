@@ -6,6 +6,7 @@ import test from 'node:test'
 import { diagnoseSlotServices } from '../../src/lib/vm/slot-recovery.mjs'
 import { kernelFaults, rustKernelNeedsRestart } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { FailoverRunner, vmTimeoutTracker } from '../../src/lib/pool/failover-runner.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 const SOCKS = { id: 'px-a', host: '203.0.113.7', port: 1080, url: 'socks5://u:p@203.0.113.7:1080' }
 
@@ -206,3 +207,79 @@ test('vmTimeoutTracker: success resets consecutive timeout counter', () => {
   assert.equal(vmTimeoutTracker.counts.has(vmId), false)
   assert.equal(kernelFaults.has(vmId), false)
 })
+
+for (const repairable of [true, false]) {
+  const label = repairable
+    ? 'retries after removing unpaired MCP history'
+    : 'returns the original 400 on a no-op repair'
+  test(`#4183: FailoverRunner ${label}`, async () => {
+    const model = 'claude-opus-5-5'
+    const mcpUse = { type: 'mcp_tool_use', id: 'call_valid', name: 'webReader', server_name: 'web_reader', input: {} }
+    const mcpPair = [
+      mcpUse,
+      { type: 'mcp_tool_result', tool_use_id: mcpUse.id, content: [{ type: 'text', text: 'found' }] },
+    ]
+    const malformed = [
+      { ...mcpUse, id: 'call_missing' },
+      {
+        type: 'web_fetch_tool_result',
+        tool_use_id: 'call_missing',
+        content: { type: 'web_fetch_tool_result_error', error_code: 'unavailable' },
+      },
+      { ...mcpUse, id: 'call_isolated' },
+    ]
+    const requestBody = {
+      model,
+      mcp_servers: [{ type: 'url', name: 'web_reader', url: 'https://example.com' }],
+      messages: [
+        { role: 'user', content: 'first' },
+        { role: 'assistant', content: repairable ? [...mcpPair, ...malformed] : mcpPair },
+        { role: 'user', content: 'next' },
+      ],
+    }
+    const errorBody = {
+      type: 'error',
+      error: {
+        type: 'invalid_request_error',
+        message:
+          'messages.1: `mcp_tool_use` with id `call_missing` was found without a corresponding `mcp_tool_result` block',
+      },
+    }
+    const runner = new FailoverRunner({
+      scheduler: {},
+      schedulerRuntime: createMockSchedulerRuntime({ nodes: ['claude_vm:vm-mcp-repair'] }),
+    })
+    const attempts = []
+    const result = await runner.run({
+      requestId: 'req-mcp-pair',
+      model,
+      canonicalBody: requestBody,
+      callAttempt: async ({ body, candidate }) => {
+        attempts.push({ content: body.messages[1].content, vmId: candidate.vmId })
+        if (attempts.length === 1 || !repairable || body.messages[1].content.length !== mcpPair.length) {
+          return { ok: false, status: 400, body: errorBody }
+        }
+        return {
+          ok: true,
+          status: 200,
+          committed: true,
+          terminalState: 'verified',
+          sawMessageStop: true,
+          body: { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+        }
+      },
+    })
+    if (repairable) {
+      assert.equal(result.status, 200)
+      assert.deepEqual(attempts, [
+        { content: [...mcpPair, ...malformed], vmId: 'vm-mcp-repair' },
+        { content: mcpPair, vmId: 'vm-mcp-repair' },
+      ])
+      return
+    }
+    assert.equal(result.status, 400)
+    assert.equal(result.body, errorBody)
+    assert.deepEqual(attempts, [{ content: mcpPair, vmId: 'vm-mcp-repair' }])
+    assert.equal(result.policy.reason, 'tool_pair_repairable')
+  })
+}

@@ -289,6 +289,31 @@ function placeholderContent(role) {
   ]
 }
 
+/** MCP pairing is within an assistant turn and requires an MCP result, not another provider result type. */
+function dropUnpairedMcpToolUses(body) {
+  if (!Array.isArray(body.messages)) return body
+  const messages = body.messages.map((message) => {
+    if (message?.role !== 'assistant' || !Array.isArray(message.content)) return message
+    const { content } = message
+    const paired = new Set(
+      content.filter((block) => block?.type === 'mcp_tool_result').map((block) => block.tool_use_id),
+    )
+    const orphanIds = new Set(
+      content
+        .filter((block) => block?.type === 'mcp_tool_use' && typeof block.id === 'string' && !paired.has(block.id))
+        .map((block) => block.id),
+    )
+    if (!orphanIds.size) return message
+    const serverIds = new Set(content.filter((block) => block?.type === 'server_tool_use').map((block) => block.id))
+    const kept = content.filter((block) => {
+      if (block?.type === 'mcp_tool_use') return !orphanIds.has(block.id)
+      return !orphanIds.has(block?.tool_use_id) || serverIds.has(block.tool_use_id)
+    })
+    return { ...message, content: kept.length ? kept : placeholderContent(message.role) }
+  })
+  return { ...body, messages }
+}
+
 /** First-pass unofficial fix: schema, plus replayed server search the caller no longer declares. */
 export function rectifyUnofficialRequest(body = {}) {
   return flattenUndeclaredSearchHistory(ensureOutputConfigSchema(stripIllegalCacheControlFields(clone(body))))
@@ -300,6 +325,7 @@ export function rectifyUnofficialRequestForRetry(body = {}) {
   out = stripIllegalCacheControlFields(out)
   out = ensureOutputConfigSchema(out)
   out = pairMissingToolResults(out)
+  out = dropUnpairedMcpToolUses(out)
   out = ensureConversationEndsWithUser(out)
   return out
 }

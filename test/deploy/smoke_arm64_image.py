@@ -42,8 +42,9 @@ for name in ('kin-worker', 'kin-egress'):
     elf(root / 'cluster-bin-amd64' / name, 62, static=True)
 elf(root / 'image-bin' / 'kin-api-kernel', 183, static=True)
 elf(root / 'image-bin' / 'kin-proxy', 183, static=True)
-# Rust kin-scheduler links dynamically against bookworm glibc (not static).
+# Rust kin-scheduler / kin-gateway link dynamically against bookworm glibc (not static).
 elf(root / 'image-bin' / 'kin-scheduler', 183)
+elf(root / 'image-bin' / 'kin-gateway', 183)
 elf(Path('/usr/local/bin/docker'), 183, static=True)
 subprocess.run(['docker', '--version'], check=True, timeout=10)
 for name in ('kin-kernel', 'kin-codex-kernel', 'kin-oauth-auth', 'kin-computer'):
@@ -92,8 +93,17 @@ try:
         except (urllib.error.URLError, TimeoutError):
             assert time.monotonic() < deadline, 'health readiness timeout'
             time.sleep(0.5)
-    with urllib.request.urlopen('http://127.0.0.1:18787/console', timeout=5) as response:
-        assert response.status == 200
+    # kin-gateway (default PID 1) answers /health itself; /console and /api/panel are served by the
+    # hosted Node child, which can still be starting: wait for it within the same deadline.
+    while True:
+        assert server.poll() is None, 'control plane exited before the console became ready'
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:18787/console', timeout=5) as response:
+                assert response.status == 200
+            break
+        except (urllib.error.URLError, TimeoutError):
+            assert time.monotonic() < deadline, 'console readiness timeout'
+            time.sleep(0.5)
     if expected.get('db_mode') == 'postgres':
         req = urllib.request.Request(
             'http://127.0.0.1:18787/api/panel/database/metrics',

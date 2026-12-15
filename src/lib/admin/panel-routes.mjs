@@ -342,6 +342,7 @@ import {
   startHostUpgrade,
 } from './release.mjs'
 import { downloadReleaseKernel, kernelReleaseHttpStatus, listKernelReleaseVersions } from './release-kernel.mjs'
+import { createCodexKernelMaintenance } from './codex-kernel-maintenance.mjs'
 import { cragReleasePin, describeKernelCatalog, geminiReleasePin, pullKernelRelease } from './kernel-catalog.mjs'
 import {
   hasKernelInstallSafetyHold,
@@ -358,7 +359,7 @@ import { withSlotMaintenance } from '../vm/slot-maintenance.mjs'
 import { clearActiveVmFromDb, removeVmFromDb } from '../vm/vm-db-sync.mjs'
 import { renameVmIdAsync } from '../vm/vm-rename.mjs'
 import { normalizeCredentialMode } from '../oauth/credential-mode.mjs'
-import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm } from '../core/config.mjs'
+import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm, resolveProjectConfigFile } from '../core/config.mjs'
 import {
   OS_CATALOG,
   kernelForIndex,
@@ -1193,6 +1194,7 @@ function reserveVmId(vmsDir, id) {
 }
 
 export function createPanelHandler(ctx) {
+  const codexMaintenance = createCodexKernelMaintenance({ fetchImpl: ctx.fetchImpl })
   let slotInventoryRunner = null
   const json = (res, status, ...args) => {
     if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = status
@@ -1751,7 +1753,7 @@ export function createPanelHandler(ctx) {
   }
 
   function rulesFile() {
-    return path.join(cfg.paths.root, 'config', 'intercept-rules.json')
+    return resolveProjectConfigFile('intercept-rules.json', cfg?.paths?.project || cfg?.paths?.root)
   }
 
   function reloadRules() {
@@ -1765,8 +1767,8 @@ export function createPanelHandler(ctx) {
   }
 
   function distillFile() {
-    const base = cfg?.paths?.root || cfg?.paths?.project
-    return base ? path.join(base, 'config', 'distill-rules.json') : null
+    const base = cfg?.paths?.project || cfg?.paths?.root
+    return base ? resolveProjectConfigFile('distill-rules.json', base) : null
   }
 
   async function reloadDistill() {
@@ -2356,6 +2358,7 @@ export function createPanelHandler(ctx) {
     ctx.routingConfig = previous
     ctx.healthMonitor?.setConfig(ctx.routingConfig.health_probe)
     ctx.usageProbeMonitor?.setConfig(ctx.routingConfig.usage_probe)
+    ctx.quotaCooldownRevalidationMonitor?.setConfig(ctx.routingConfig.quota_cooldown_revalidation)
     ctx.warmupMonitor?.setConfig(ctx.routingConfig.warmup)
     ctx.cragZombieGuard?.setConfig(ctx.routingConfig.crag_zombie_guard)
     ctx.deadSlotReaper?.setConfig?.(ctx.routingConfig.dead_slot_reap)
@@ -5727,6 +5730,22 @@ export function createPanelHandler(ctx) {
         }
         return json(res, 200, panel.ok(report))
       }
+      if (p === '/api/panel/kernels/codex' && ['GET', 'POST'].includes(req.method)) {
+        const root = cfg.paths.project
+        const body = req.method === 'POST' ? await readBody(req, 2048) : null
+        try {
+          if (req.method === 'POST') return json(res, 200, panel.ok(await codexMaintenance.select(root, body ?? {})))
+          if (url.searchParams.get('check') === '1') {
+            return json(res, 200, panel.ok({ releases: await codexMaintenance.releases(root) }))
+          }
+          return json(res, 200, panel.ok(codexMaintenance.status(root)))
+        } catch (err) {
+          if (err.status && String(err.code).startsWith('codex_')) {
+            return json(res, err.status, { ok: false, error: { code: err.code, message: err.message } })
+          }
+          return json(res, 500, { ok: false, error: { code: 'codex_kernel_io', message: '无法保存 Codex 内核选择' } })
+        }
+      }
       if (req.method === 'GET' && p === '/api/panel/kernels') {
         const vms = keyScopeVms(req).filter((vm) => !isCodexVm(vm))
         const licenses = Object.create(null)
@@ -6865,7 +6884,10 @@ export function createPanelHandler(ctx) {
             return json(res, 400, { ok: false, error: { message: parsedQuotaOverride.error } })
           }
           if (parsedQuotaOverride) {
-            if (isCodexVm(currentVm)) {
+            if (
+              isCodexVm(currentVm) &&
+              Object.keys(parsedQuotaOverride.value || {}).some((key) => key !== 'limit_5h' && key !== 'limit_7d')
+            ) {
               return json(res, 400, {
                 ok: false,
                 error: { code: 'gpt_quota_override_forbidden', message: 'GPT slots do not use Claude quota tiers' },

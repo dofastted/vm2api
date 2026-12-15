@@ -316,7 +316,7 @@ export const PROXY_HEALTH_LABEL: Record<ProxyHealthKey, string> = {
   off: '已禁用',
 }
 
-/** 列表筛选：健康档 + 两个席位档。左侧席位图图例与右侧工具条共用这一套。 */
+/** 列表筛选：健康档 + 两个槽位绑定档。左侧槽位绑定图图例与右侧工具条共用这一套。 */
 export type ProxyFilter = 'all' | ProxyHealthKey | 'open' | 'full'
 
 export function proxyInFilter(
