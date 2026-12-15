@@ -388,7 +388,8 @@ pub fn migrations(
 
 /// `backupService.onRestored`: reloads proxy pool, settings-backed host stores, kernel routing,
 /// PG `vms` mirror (pending deletes stay deleted), `vm2-store` + `GatewayStore` L1/Redis caches,
-/// `RoutingRuntime`, and triggers scheduler topology resync.
+/// `RoutingRuntime`, `RestoreHot` (logging/retention/gate rebuild), and triggers scheduler
+/// topology resync.
 pub struct FullReload {
     pub store: vm2_store::Store,
     pub gateway_store: Arc<gateway_store::GatewayStore>,
@@ -397,6 +398,7 @@ pub struct FullReload {
     pub routing: Arc<RoutingRuntime>,
     pub on_resync: ResyncCallback,
     pub reloads: Arc<AtomicU64>,
+    pub hot: Option<Arc<crate::cp_wire::hot::RestoreHot>>,
 }
 
 #[async_trait::async_trait]
@@ -411,7 +413,9 @@ impl vm2_panel::backup::RestoreHook for FullReload {
             Err(e) => tracing::warn!(error = %e, "[backup-restore] proxy pool reload failed"),
         }
         self.host.reload_stores().await;
-        if let Ok(doc) = vm2_core::routing::load_routing_config(&self.routing.path) {
+        if let Some(hot) = &self.hot {
+            hot.restored().await;
+        } else if let Ok(doc) = vm2_core::routing::load_routing_config(&self.routing.path) {
             self.routing.replace_for_test(doc.clone());
             *self.host.kernel_routing.cur.write() = doc;
         } else {

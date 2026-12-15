@@ -10,7 +10,8 @@
   },
   "account_lifetime_usage_archive": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "account_runtime": {

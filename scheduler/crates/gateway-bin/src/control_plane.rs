@@ -4,7 +4,7 @@
 //! inside `kin-gateway` behind `RouteOwnership` and blue-green `HandoverCoordinator`.
 //!
 //! Architectural invariants:
-//! - Instantiated **only** when `route_ownership.any_control_plane_rust()` is `true` (default
+//! - Instantiated **only** when `route_ownership.any_rust_mounted()` is `true` (default
 //!   deployments keep 0 control-plane overhead and 100% unchanged behavior).
 //! - Shares the **single `Arc<SchedulerEngine>`**, the **single `GatewayStore` PostgreSQL pool**
 //!   via `vm2_store::Store::from_gateway(&wired.store)`, the **single `PriceCatalog`**, the
@@ -12,10 +12,12 @@
 //! - Strictly Leader-gated via `HandoverCoordinator` + `vm2_core::role::RoleCell`:
 //!   - Standby rejects control-plane requests (`503 controller_standby`), runs 0 side-effect jobs,
 //!     and binds 0 cluster relay sockets.
-//!   - `SIGUSR1` demotion flips panel lifecycle to `Draining`, cancels Leader jobs, demotes
-//!     cluster relays, and closes all active panel SSE streams and terminal WebSockets (`1001`).
+//!   - `SIGUSR1` demotion flips panel lifecycle to `Draining`, cancels cancellable Leader jobs,
+//!     waits for `must_finish` jobs (`wait_must_finish`), flushes stores/flushers, demotes cluster
+//!     relays, and closes all active panel SSE streams and terminal WebSockets (`1001`).
 //!   - `SIGUSR2` promotion promotes `RoleCell`, panel lifecycle, cluster relays (`promote_to_leader`),
-//!     reconciles Codex slots, runs `panelwb::boot`, and triggers an immediate topology resync.
+//!     reloads PG-backed host/Gemini stores and test schedules, reconciles Codex slots, runs
+//!     `panelwb::boot`, and triggers an immediate topology resync.
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
 use crate::codex_supervisor::{CodexKernelSupervisor, spawn_startup_shared_reconcile};
@@ -26,30 +28,33 @@ use crate::cp_routes::integration_v1::IntegrationRuntime;
 use crate::cp_routes::jev_ops::{GatewayJevModelLister, GatewayJevRuntime};
 use crate::cp_routes::other_routes::WebDistServer;
 use crate::cp_wire::catalog::PgPolicySettings;
+use crate::cp_wire::gemini::{GeminiInputs, GeminiPlane};
 use crate::cp_wire::host::{HostInputs, HostPlane};
+use crate::cp_wire::hot::{GateRebuild, HotDeps, ProcessRoutingHooks, RestoreHot};
+use crate::cp_wire::jobs::JobRegisterInputs;
+use crate::cp_wire::monitors::{LateMonitors, MonitorInputs, Monitors, PanelMonitors};
 use crate::cp_wire::notify::{ProcessNotify, ProcessPorts};
 use crate::cp_wire::p6::FullReload;
 use crate::cp_wire::p6r::{AccountQuotaBook, P6Inputs, P6Runtime};
-use crate::cp_wire::p10live::{apply_boot_routing_defaults, sticky_stats};
-use crate::cp_wire::panel::{PanelInputs, resolve_panel_max_body_bytes};
+use crate::cp_wire::p10live::apply_boot_routing_defaults;
+use crate::cp_wire::panel::{
+    PanelInputs, build_shop_auth, resolve_panel_max_body_bytes, slot_account_id,
+};
 use crate::cp_wire::panel_facts::spawn_event_forwarder;
 use crate::cp_wire::panelwb::GatewayPriceEngine;
-use crate::cp_wire::slots::{
-    KernelWatchView, ResyncCallback, SlotAssembleInputs, SlotPlane, slot_env,
-};
-use crate::cp_wire::telemetry::{LiveSources, WorkerHealthCache, build_pool_health};
-use crate::cp_wire::usage::Usage;
+use crate::cp_wire::retention::{Retention, RetentionConfig};
+use crate::cp_wire::slots::{ResyncCallback, SlotAssembleInputs, SlotPlane, slot_env};
+use crate::cp_wire::telemetry::{LiveSources, WorkerHealthCache};
 use crate::handover::{GatewayRole, HandoverCoordinator};
-use crate::proxy::GatewayRuntimeMeta;
+use crate::proxy::{GatewayHttpState, GatewayRuntimeMeta, build_gateway_router};
+use crate::route_manifest::RouteOwnership;
 use crate::wiring::WiredGatewayRuntime;
-use async_trait::async_trait;
 use axum::Router;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use reqwest::Client as ReqwestClient;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::{NodeKey, UnrestRequest};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -61,16 +66,9 @@ use tracing::{info, warn};
 use vm2_catalog::PolicyStore;
 use vm2_cluster::manager::ClusterManager;
 use vm2_core::role::{Role as Vm2Role, RoleCell};
-use vm2_gemini_admin::collab::{NoScheduler, SchedulerView as GeminiSchedulerView};
-use vm2_gemini_admin::gemini_host::host::{HostCallOptions, HostClient, HostOp};
-use vm2_gemini_admin::gemini_host::maintenance::MaintenanceClient;
-use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps};
 use vm2_gemini_admin::terminal::TerminalBridge;
-use vm2_gemini_admin::terminal_ws::PanelTerminalTickets;
 use vm2_hostports::credentials::HostCredentialsService;
-use vm2_hostports::stores::GeminiSupplierTags;
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
-use vm2_kernelops::installer::SharedRouting;
 use vm2_notify::monitor::Monitor as NotifyMonitor;
 use vm2_notify::noise::PgAudit;
 use vm2_panel::PanelState;
@@ -79,25 +77,18 @@ use vm2_panel::handlers::slots::list::prewarm_admin_list;
 use vm2_panel::lifecycle::HandoverRole;
 use vm2_panel::mutation::MutationPlan;
 use vm2_panel::notify::NotifyService;
-use vm2_panel::routing::{RoutingHooks, RoutingRuntime};
+use vm2_panel::routing::RoutingRuntime;
 use vm2_panel::services::MutationObserver;
 use vm2_panel::streams::SchedulerEventHub;
 use vm2_panel::usage::UsageDeps;
-use vm2_proxyprobe::anthropic::Target as AnthropicProbeTarget;
-use vm2_proxyprobe::geo::{GeoEnv, HttpGeo};
-use vm2_proxyprobe::latency::HttpsTtfb;
-use vm2_proxyprobe::nodeio::SystemDialer;
-use vm2_proxyprobe::probe::{NoEgress, NoNodes, ProbeDeps, ProbeLoop};
-use vm2_proxyprobe::tls::Trust as ProbeTrust;
 use vm2_review::jev::health::JudgeHealth;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::to_serde;
 use vm2_slot::vm_file::{VmStore, scan_vm_records};
 use vm2_slotjobs::common::KernelFaults;
 use vm2_slotjobs::host_memory::{HostMemoryPressure, read_local_meminfo};
-use vm2_slotjobs::misc::PoolHealthPort as _;
 use vm2_store::Store as Vm2Store;
-use vm2_store::flushers::QuotaFlusher;
+use vm2_store::flushers::{LifecycleFlusher, QuotaFlusher};
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -137,7 +128,7 @@ fn panel_config_root(project_root: &Path) -> std::path::PathBuf {
 }
 
 // ---------------------------------------------------------------------------
-// Shared Store / Topology / Cache / Scheduler bridges
+// Shared Store / Topology / Cache bridges
 
 struct GatewayTopologyTrigger {
     gateway_store: Arc<gateway_store::GatewayStore>,
@@ -198,114 +189,6 @@ impl MutationObserver for GatewayMutationObserver {
     }
 }
 
-struct GatewayRoutingHooks {
-    engine: Arc<SchedulerEngine>,
-    trigger: Arc<GatewayTopologyTrigger>,
-    cooldown_revalidator: Arc<CodexCooldownRevalidator>,
-    kernel_routing: Arc<OnceLock<Arc<SharedRouting>>>,
-    usage_plane: Arc<OnceLock<Arc<Usage>>>,
-    gemini_host: Arc<HostClient>,
-}
-
-#[async_trait]
-impl RoutingHooks for GatewayRoutingHooks {
-    fn usage_probe(&self, cfg: &Value) {
-        if let Some(u) = self.usage_plane.get() {
-            u.monitor().set_config(Some(cfg), true);
-        }
-    }
-
-    fn scheduler_reload(&self, routing: &Value, _pool_scheduler_config: &Value) {
-        if let Some(kr) = self.kernel_routing.get() {
-            *kr.cur.write() = routing.clone();
-        }
-        self.trigger.trigger("panel_routing_save", &["routing"]);
-    }
-
-    fn quota_cooldown_revalidation(&self, cfg: &Value) {
-        self.cooldown_revalidator.set_config(cfg);
-    }
-
-    async fn gemini_apply(&self, policy: &Value) -> Result<(f64, f64), String> {
-        let res = self
-            .gemini_host
-            .call(
-                HostOp::ApplyPolicy,
-                &json!({ "policy": policy }),
-                &HostCallOptions::default(),
-            )
-            .await
-            .map_err(|e| e.code)?;
-        let updated = res
-            .get("shards_updated")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let total = res
-            .get("shards_total")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        Ok((updated, total))
-    }
-
-    fn gemini_default_prompt_mode_changed(&self, mode: &str, gemini_policy: &Value) {
-        let host = Arc::clone(&self.gemini_host);
-        let mode_owned = mode.to_owned();
-        let policy = gemini_policy.clone();
-        tokio::spawn(async move {
-            if let Err(err) = host
-                .call(
-                    HostOp::ApplyPolicy,
-                    &json!({ "policy": policy }),
-                    &HostCallOptions::default(),
-                )
-                .await
-            {
-                warn!(
-                    mode = %mode_owned,
-                    code = %err.code,
-                    "background gemini apply-policy broadcast failed"
-                );
-            }
-        });
-    }
-
-    fn scheduler_telemetry(&self) {
-        self.trigger
-            .trigger("panel_routing_telemetry", &["routing"]);
-    }
-
-    async fn sticky_stats(&self, routing: &Value) -> Value {
-        sticky_stats(&self.engine, routing)
-    }
-}
-
-struct EmbeddedGeminiScheduler {
-    engine: Arc<SchedulerEngine>,
-    trigger: Arc<GatewayTopologyTrigger>,
-}
-
-#[async_trait]
-impl GeminiSchedulerView for EmbeddedGeminiScheduler {
-    async fn clear_restriction(&self, env_id: &str) {
-        self.unrest_env(env_id, false).await;
-    }
-
-    async fn unrest_env(&self, env_id: &str, clear_ban: bool) {
-        let node_key = format!("gemini_env:{env_id}");
-        let _ = self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(node_key.as_str()),
-            model_scope: None,
-            permanent_only: false,
-            clear_ban,
-            credential_replaced: false,
-        });
-    }
-
-    async fn sync_config_now(&self, reason: &str) {
-        self.trigger.trigger(reason, &["gemini", "scheduler_pools"]);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // ControlPlaneRuntime
 
@@ -319,6 +202,11 @@ pub struct ControlPlaneRuntime {
     jobs: Arc<JobRunner>,
     slots: Arc<SlotPlane>,
     host: Arc<HostPlane>,
+    gemini_plane: Arc<GeminiPlane>,
+    monitors: Arc<Monitors>,
+    retention: Arc<Retention>,
+    quota_flusher: QuotaFlusher,
+    lifecycle_flusher: LifecycleFlusher,
     cluster: Arc<ClusterManager>,
     credentials: Arc<HostCredentialsService>,
     codex_supervisor: Arc<CodexKernelSupervisor>,
@@ -337,12 +225,14 @@ pub struct ControlPlaneRuntime {
 impl ControlPlaneRuntime {
     /// Assemble and start the in-process Rust control plane sharing `wired.store` (single PG
     /// pool), `engine` (single `SchedulerEngine`), `wired.price_catalog`, `wired.spec_registry`,
-    /// and `handover` (single blue-green Leader coordinator).
+    /// `wired.vm2_risk_engine()`, and `handover` (single blue-green Leader coordinator).
     pub async fn start(
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
         wired: &WiredGatewayRuntime,
         handover: Arc<HandoverCoordinator>,
+        route_ownership: Arc<RouteOwnership>,
+        restoring: Arc<AtomicBool>,
     ) -> Arc<Self> {
         let initial_gw_role = handover.role();
         let role = Arc::new(RoleCell::new(vm2_role_from_gateway(initial_gw_role)));
@@ -352,9 +242,30 @@ impl ControlPlaneRuntime {
         let tokio_handle = tokio::runtime::Handle::current();
         let clock_fn: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(now_ms);
         let config_root = panel_config_root(&cfg.project_root);
+        let runtime_meta = GatewayRuntimeMeta::from_config(cfg);
+        let public_base_url = runtime_meta.base_url.clone();
+        let master_api_key = gateway_store::auth::resolve_master_api_key(None);
+
+        // Internal dataplane-only Axum router for in-process loopback (Claude test-chat,
+        // count-tokens, health-probe, and Gemini test-chat). Keeps `control_plane: None` to
+        // eliminate any circular `Arc` reference while executing the full Rust dataplane stack.
+        let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
+        let loopback_state = GatewayHttpState::new(
+            Arc::clone(&handover),
+            cfg.dataplane_mode,
+            node_addr,
+            Some(wired.dataplane.clone()),
+        )
+        .with_dataplane_platforms(cfg.dataplane_platforms)
+        .with_max_body_bytes(cfg.max_body_bytes)
+        .with_restoring(Arc::clone(&restoring))
+        .with_runtime_meta(runtime_meta)
+        .with_route_ownership(route_ownership);
+        let loopback_router = build_gateway_router(loopback_state);
 
         // 1. Single shared PG pool via `vm2_store::Store::from_gateway(&wired.store)`.
         let vm2_store = Vm2Store::from_gateway(&wired.store);
+        let lifecycle_flusher = LifecycleFlusher::new(vm2_store.clone());
 
         let trigger = Arc::new(GatewayTopologyTrigger {
             gateway_store: Arc::clone(&wired.store),
@@ -364,12 +275,17 @@ impl ControlPlaneRuntime {
         let on_resync: ResyncCallback = Arc::new(move |reason: &str| {
             trigger_for_slots.trigger(
                 reason,
-                &["vms", "cluster_nodes", "scheduler_pools", "settings"],
+                &[
+                    "vms",
+                    "cluster_nodes",
+                    "scheduler_pools",
+                    "settings",
+                    "routing",
+                ],
             );
         });
 
-        // 2. Shared model policy store (`PgPolicySettings` with real awaited PG writes + cache
-        //    invalidation) + persistent GPT policy cache (`GptPolicyCache`, PR #4294).
+        // 2. Shared model policy store (`PgPolicySettings`) + persistent GPT policy cache (PR #4294).
         let cat_settings = PgPolicySettings::load(&vm2_store, Arc::clone(&wired.store)).await;
         let policy_store = Arc::new(PolicyStore::load(
             cat_settings,
@@ -379,8 +295,8 @@ impl ControlPlaneRuntime {
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
         let codex_supervisor = Arc::new(CodexKernelSupervisor::new(cfg.project_root.clone()));
 
-        // 3. Shared `UsageDeps` with `GatewayPriceEngine` (for `/pricing/reprice`) + PR #4294
-        //    `codex_metrics` (`codex_runtime`, `codex_kernel_supervisor`, `codex_kernel_shared`).
+        // 3. Shared `UsageDeps` with `GatewayPriceEngine`, PR #4294 `codex_metrics`, and live
+        //    `mode_sink` syncing `GatewayStore::runtime_view`.
         let usage_deps = Arc::new(
             UsageDeps::new(vm2_store.clone()).with_price_engine(Arc::new(GatewayPriceEngine(
                 Arc::clone(&wired.price_catalog),
@@ -391,9 +307,16 @@ impl ControlPlaneRuntime {
             *usage_deps.codex_metrics.write() =
                 Some(Arc::new(move || sup_for_metrics.dbmetrics_bundle()));
         }
+        {
+            let rv = Arc::clone(&wired.store.runtime_view);
+            let _ = usage_deps.mode_sink.set(Arc::new(move |_mode: &str| {
+                rv.refresh_files_now();
+            }));
+        }
 
-        // 4. Routing runtime (`cfg.routing_file`) with boot defaults, full body/idle/capacity
-        //    limits (128 MiB default), `usage`, and five-channel `notify` (`cp_wire::notify`).
+        // 4. Routing runtime (`cfg.routing_file`) backed by real `ProcessRoutingHooks` (hot
+        //    kernel persona/idle reload, tier concurrency/RPM/session-slots, monitors, usage
+        //    probe, Codex cooldown revalidation, retention, and Gemini apply-policy).
         let routing_path = cfg.routing_file.clone();
         let mut routing_doc =
             vm2_core::routing::load_routing_config(&routing_path).unwrap_or_else(|_| json!({}));
@@ -405,20 +328,17 @@ impl ControlPlaneRuntime {
                 Arc::clone(&notify_backend) as Arc<dyn vm2_panel::notify::NotifyBackend>,
             ),
         );
-        let routing_kernel_cell: Arc<OnceLock<Arc<SharedRouting>>> = Arc::new(OnceLock::new());
-        let routing_usage_cell: Arc<OnceLock<Arc<Usage>>> = Arc::new(OnceLock::new());
-        let gemini_host_client = Arc::new(HostClient::from_env());
+        let routing_hooks = Arc::new(ProcessRoutingHooks::new(
+            Arc::clone(&engine),
+            Arc::clone(&wired.store),
+            Arc::clone(&on_resync),
+            Arc::clone(&cooldown_revalidator),
+            routing_path.clone(),
+        ));
         let mut routing_rt = RoutingRuntime::new(
             routing_path,
             routing_doc.clone(),
-            Arc::new(GatewayRoutingHooks {
-                engine: Arc::clone(&engine),
-                trigger: Arc::clone(&trigger),
-                cooldown_revalidator: Arc::clone(&cooldown_revalidator),
-                kernel_routing: Arc::clone(&routing_kernel_cell),
-                usage_plane: Arc::clone(&routing_usage_cell),
-                gemini_host: Arc::clone(&gemini_host_client),
-            }),
+            Arc::clone(&routing_hooks) as Arc<dyn vm2_panel::routing::RoutingHooks>,
         );
         routing_rt.max_body_bytes = resolve_panel_max_body_bytes(&env_map, cfg.max_body_bytes);
         routing_rt.stream_idle_fallback_ms = vm2_core::config::env_stream_idle_fallback(&env_map);
@@ -431,6 +351,21 @@ impl ControlPlaneRuntime {
         let live_routing: Arc<dyn Fn() -> Value + Send + Sync> =
             Arc::new(move || (*routing_for_live.current()).clone());
 
+        // 4b. Request-log retention & lifetime account usage archive (`cp_wire::retention`).
+        let retention = Arc::new(Retention::new(&env_map, vm2_store.clone(), &cfg.data_dir));
+        retention.set_config(&RetentionConfig::logging_patch(routing_doc.get("logging")));
+        {
+            let u = Arc::clone(&usage_deps);
+            *retention.on_cleaned.write() = Some(Arc::new(move |res: &Value| {
+                if res.get("usage_logs").and_then(Value::as_i64).unwrap_or(0) > 0 {
+                    for ns in vm2_panel::aggregator::INVALIDATE_NAMESPACES {
+                        u.cache.invalidate_namespace(ns);
+                    }
+                    u.agg.mark_dirty();
+                }
+            }));
+        }
+
         // 5. Real `SlotPlane` (VmStore, SlotTrash, PgVmMirror, Docker Engine, ProxyService +
         //    ProxyExit + HostEgress, ClusterManager + LocalEgressSync, SlotIdentity, TrackerSink,
         //    HoldsWatchdog, EngineSlotRuntime, SlotLifecycle).
@@ -442,7 +377,7 @@ impl ControlPlaneRuntime {
                 project_root: cfg.project_root.clone(),
                 data_dir: cfg.data_dir.clone(),
                 store: &vm2_store,
-                lifecycle_flusher: vm2_store::flushers::LifecycleFlusher::new(vm2_store.clone()),
+                lifecycle_flusher: lifecycle_flusher.clone(),
                 sched: Arc::clone(&engine),
                 role: Arc::clone(&role),
                 on_resync: Arc::clone(&on_resync),
@@ -451,13 +386,8 @@ impl ControlPlaneRuntime {
             .await
             .unwrap_or_else(|e| panic!("failed to assemble Rust slot control plane: {e}")),
         );
-        let _ = slot_plane.kernel_watch.set(KernelWatchView {
-            faults: Arc::clone(&kernel_faults),
-            watchdog: std::sync::Weak::new(),
-        });
         let vm_store = Arc::clone(&slot_plane.vm_store);
         let cluster = Arc::clone(&slot_plane.cluster);
-        let proxy_service = Arc::clone(&slot_plane.proxies);
 
         // 6. Real `HostPlane` attached to `SlotPlane` + model policy attachment.
         let slots_cache_slot: Arc<OnceLock<Arc<ListCache>>> = Arc::new(OnceLock::new());
@@ -498,7 +428,6 @@ impl ControlPlaneRuntime {
             .await,
         );
         crate::cp_wire::catalog::attach(&policy_store, &host_plane);
-        let _ = routing_kernel_cell.set(Arc::clone(&host_plane.kernel_routing));
         crate::cp_wire::host::attach(&slot_plane, &host_plane);
 
         let afo_store = Arc::clone(&host_plane.afo);
@@ -545,59 +474,24 @@ impl ControlPlaneRuntime {
         wired.attach_live_sources(Arc::clone(&live_sources));
         wired.notify_topology_resync();
 
-        // 6c. Proxy probe loop (`ProbeLoop`) attached to `SlotPlane` & `EngineSlotRuntime`.
-        let dialer: Arc<dyn vm2_proxyprobe::nodeio::Dialer> = Arc::new(SystemDialer);
-        let probe_trust = ProbeTrust::system();
-        let vm_store_for_probe = Arc::clone(&vm_store);
+        // 6c. Real proxy probe loop (`cp_wire::probe::build`: HelperCheck + ClusterProbeNodes +
+        //     uses_host_egress + on_cascade) attached to `SlotPlane` & `EngineSlotRuntime`.
         let trigger_for_probe = Arc::clone(&trigger);
-        let probe_loop = ProbeLoop::new(
-            Arc::clone(&proxy_service),
-            ProbeDeps {
-                dialer: Arc::clone(&dialer),
-                trust: probe_trust.clone(),
-                latency: Arc::new(HttpsTtfb {
-                    dialer: Arc::clone(&dialer),
-                    trust: probe_trust.clone(),
-                    now: Arc::clone(&clock_fn),
-                }),
-                geo: Arc::new(HttpGeo {
-                    dialer: Arc::clone(&dialer),
-                    trust: probe_trust,
-                    env: GeoEnv::from_env(|k| std::env::var(k).ok()),
-                }),
-                egress: Arc::new(NoEgress),
-                nodes: Arc::new(NoNodes),
-                vm_site: Arc::new(move |vm_id: &str| {
-                    let vm = vm_store_for_probe.read(vm_id).ok().flatten()?;
-                    let node_id = vm
-                        .get("runtime")
-                        .and_then(|r| r.get("node_id"))
-                        .or_else(|| vm.get("node_id"))
-                        .map(JsValue::to_js_string)
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty());
-                    Some(node_id)
-                }),
-                uses_host_egress: Arc::new(|_, _| false),
-                anthropic_target: AnthropicProbeTarget::default(),
-                dns_id: Arc::new(|| (now_ms() & 0xffff) as u16),
-                now: Arc::clone(&clock_fn),
-                stagger: Duration::from_millis(0),
-                on_change: Arc::new(move || {
-                    trigger_for_probe.trigger("proxy_probe_changed", &["proxies"]);
-                }),
-                warn: Arc::new(|m| warn!(message = %m, "proxy probe warning")),
-                on_cascade: Arc::new(|_| {}),
-            },
-        );
-        let _ = slot_plane.probe_net.inner.set(Arc::clone(&probe_loop));
-        let _ = slot_plane.runtime.probe.set(Arc::clone(&probe_loop));
-        let _ = slot_plane.probe.set(probe_loop);
+        let probe_on_change: ResyncCallback = Arc::new(move |reason: &str| {
+            trigger_for_probe.trigger(reason, &["proxies"]);
+        });
+        let _probe_loop = crate::cp_wire::probe::build(&slot_plane, &env_map, probe_on_change);
 
-        // 7. P6Runtime + Usage plane (official Claude usage probe, monitor, reset cards) +
-        //    PR #4294 Codex credential runtime delegation.
+        // 7. P6Runtime + AccountQuotaBook (hydrated from PG) + Usage plane + PR #4294 Codex.
         let quota_flusher = QuotaFlusher::new(vm2_store.clone());
         let account_quota_book = AccountQuotaBook::new(Some(quota_flusher.clone()));
+        if let Ok(rows) = vm2_store.accounts().list().await {
+            for row in rows {
+                if let Ok(Value::Object(m)) = serde_json::to_value(&row) {
+                    account_quota_book.load(m);
+                }
+            }
+        }
         let codex_cred = Arc::new(GatewaySlotCredRuntime::new(
             cfg.project_root.clone(),
             Arc::clone(&vm_store),
@@ -614,46 +508,64 @@ impl ControlPlaneRuntime {
             engine: Arc::clone(&engine),
             on_resync: Arc::clone(&on_resync),
             store: vm2_store.clone(),
-            quota: account_quota_book,
-            quota_flusher,
+            quota: Arc::clone(&account_quota_book),
+            quota_flusher: quota_flusher.clone(),
             credentials: Arc::clone(&credentials),
             codex_cred,
             gpt_policy: Arc::clone(&gpt_policy),
             crs_mock,
         });
         let usage_plane = p6_runtime.usage_plane();
-        let _ = routing_usage_cell.set(Arc::clone(&usage_plane));
+        let _ = routing_hooks.usage_plane.set(Arc::clone(&usage_plane));
         {
             let uc = Arc::clone(&usage_plane.cache);
             *usage_deps.usage_cache_stats.write() = Some(Arc::new(move || uc.stats()));
         }
 
-        // 8. Gemini admin panel (`vm2-gemini-admin`), JEV runtime, and outer `cp_routes/*` state.
-        let gemini_host: Arc<dyn vm2_gemini_admin::host_api::HostApi> =
-            Arc::clone(&gemini_host_client) as Arc<dyn vm2_gemini_admin::host_api::HostApi>;
-        let gemini_maint = Arc::new(MaintenanceClient::from_env());
-        let mut gemini_deps = GeminiPanelDeps::new(gemini_host_client, gemini_maint);
-        gemini_deps.scheduler = Arc::new(EmbeddedGeminiScheduler {
-            engine: Arc::clone(&engine),
-            trigger: Arc::clone(&trigger),
-        });
-        gemini_deps.supplier_tags = Some(Arc::new(GeminiSupplierTags(Arc::clone(&supplier_tags))));
-        gemini_deps.routing = Arc::clone(&live_routing);
-        let gemini_subscription = crate::cp_wire::panel::build_gemini_crag_subscription(
-            &env_map,
-            &cfg.project_root,
-            &cfg.data_dir,
-            &host_plane,
-            Arc::clone(&gemini_host),
-        );
-        if let Some(ref sub) = gemini_subscription {
-            gemini_deps.crag = Some(sub.clone());
-            gemini_deps.subscription = Some(sub.clone());
+        // 8. Shared `BillingStats` + `PanelShopAuth` + full `GeminiPlane` (`cp_wire::gemini`).
+        let billing = vm2_panel::billing_stats::BillingStats::new(Arc::clone(&usage_deps));
+        {
+            let vm_store_b = Arc::clone(&vm_store);
+            let root_b = cfg.project_root.clone();
+            billing.set_slot_accounts(Arc::new(move || {
+                scan_vm_records(&vm_store_b.vms_dir())
+                    .0
+                    .into_iter()
+                    .map(|(id, vm)| {
+                        let v = vm_value(&vm);
+                        let acc = slot_account_id(&v, &root_b, &id);
+                        (id, acc)
+                    })
+                    .collect()
+            }));
         }
-        let gemini_panel = Arc::new(GeminiPanel::new(gemini_deps));
-        let gemini_terminal = TerminalBridge::for_panel(Arc::clone(&gemini_panel));
-        let _ = NoScheduler;
-        let _panel_tickets_type: Option<PanelTerminalTickets> = None;
+        let shop_auth = build_shop_auth(&env_map, &vm2_store);
+        let panel_state_slot: Arc<OnceLock<PanelState>> = Arc::new(OnceLock::new());
+        let gemini_plane = Arc::new(
+            crate::cp_wire::gemini::build(GeminiInputs {
+                env: &env_map,
+                project_root: cfg.project_root.clone(),
+                data_dir: cfg.data_dir.clone(),
+                listen_host: cfg.listen_host.clone(),
+                listen_port: cfg.listen_port,
+                public_base_url: public_base_url.clone(),
+                api_key: master_api_key.clone(),
+                store: vm2_store.clone(),
+                gateway_store: Arc::clone(&wired.store),
+                slots: Arc::clone(&slot_plane),
+                host: Arc::clone(&host_plane),
+                engine: Arc::clone(&engine),
+                on_resync: Arc::clone(&on_resync),
+                routing: Arc::clone(&live_routing),
+                policy_store: Arc::clone(&policy_store),
+                loopback_router: loopback_router.clone(),
+                panel_state: Arc::clone(&panel_state_slot),
+                billing: Arc::clone(&billing),
+                shop_auth: Some(Arc::clone(&shop_auth)),
+            })
+            .await,
+        );
+        let gemini_terminal = Arc::clone(&gemini_plane.terminal);
 
         let jev_builtins =
             gateway_risk::load_jev_builtins_graceful(&cfg.project_root, &cfg.data_dir);
@@ -664,8 +576,6 @@ impl ControlPlaneRuntime {
             .build()
             .unwrap_or_else(|_| ReqwestClient::new());
 
-        let runtime_meta = GatewayRuntimeMeta::from_config(cfg);
-        let public_base_url = runtime_meta.base_url.clone();
         let cp_routes_state = Arc::new(CpRoutesState {
             project_root: cfg.project_root.clone(),
             data_dir: cfg.data_dir.clone(),
@@ -687,11 +597,19 @@ impl ControlPlaneRuntime {
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
         });
 
-        // 9. Scheduler event hub + full `cp_wire::panel::build` assembly.
+        // 9. Scheduler event hub, `GateRebuild` mutation observer, `LateMonitors`, and full
+        //    `cp_wire::panel::build` assembly.
         let sched_hub = Arc::new(SchedulerEventHub::new(engine.health().epoch.to_string()));
         let event_bridge =
             spawn_event_forwarder(&tokio_handle, Arc::clone(&engine), Arc::clone(&sched_hub));
-        let restoring = Arc::new(AtomicBool::new(false));
+        let late_monitors = Arc::new(LateMonitors::default());
+        let gate_rebuild = Arc::new(GateRebuild::new(
+            Arc::new(GatewayMutationObserver {
+                trigger: Arc::clone(&trigger),
+            }),
+            Arc::clone(&wired.store),
+            wired.vm2_risk_engine(),
+        ));
         let database_url = cfg
             .database_url
             .clone()
@@ -717,7 +635,7 @@ impl ControlPlaneRuntime {
             restoring,
             routing: Arc::clone(&routing),
             routing_doc,
-            live_routing,
+            live_routing: Arc::clone(&live_routing),
             notify: Arc::clone(&notify_svc),
             usage: Arc::clone(&usage_deps),
             p6r: Arc::clone(&p6_runtime),
@@ -731,21 +649,59 @@ impl ControlPlaneRuntime {
             jev_builtins,
             jev_runtime: Arc::new(GatewayJevRuntime::new(Arc::clone(&jev_health))),
             jev_models: Arc::new(GatewayJevModelLister::new(http_direct.clone())),
-            mutations: Arc::new(GatewayMutationObserver {
-                trigger: Arc::clone(&trigger),
-            }),
-            gemini_panel,
-            gemini_host,
+            mutations: gate_rebuild,
+            gemini_panel: Arc::clone(&gemini_plane.panel),
+            gemini_host: Arc::clone(&gemini_plane.host),
             gemini_terminal: Arc::clone(&gemini_terminal),
-            gemini_prefs: None,
-            gemini_subscription,
+            gemini_prefs: Some(Arc::clone(&gemini_plane.prefs)),
+            gemini_shop: gemini_plane.shop.clone(),
+            billing,
+            shop_auth,
+            monitors: Arc::clone(&late_monitors),
+            panel_state_slot,
             cp_routes_state: Arc::clone(&cp_routes_state),
             sched_events: Arc::clone(&sched_hub),
             http_client: http_direct,
             pg_notify_active,
         });
 
-        // Attach backup restore full-reload hook.
+        // 9b. Build monitors (`WarmupMonitor`, `VmTestScheduleRunner`, `HealthProbeMonitor`,
+        //     `InProcessChat` loopback) and wire late-bound hooks into panel, P6Runtime,
+        //     ProcessRoutingHooks, SlotPlane, and FullReload.
+        let monitors = Arc::new(
+            crate::cp_wire::monitors::build(MonitorInputs {
+                plane: Arc::clone(&slot_plane),
+                routing: Arc::clone(&live_routing),
+                loopback_router,
+                api_key: master_api_key.unwrap_or_default(),
+                quota: account_quota_book,
+                engine: Arc::clone(&engine),
+                on_resync: Arc::clone(&on_resync),
+                store: vm2_store.clone(),
+                policy: Arc::clone(&policy_store),
+            })
+            .await,
+        );
+        let _ = p6_runtime.test_chat.set(monitors.shared.clone());
+        let _ = p6_runtime.monitors.set(Arc::clone(&late_monitors));
+        late_monitors.attach(Arc::new(PanelMonitors {
+            monitors: Arc::clone(&monitors),
+            routing: Arc::clone(&live_routing),
+            policy: Arc::clone(&policy_store),
+            gpt_policy: Arc::clone(&gpt_policy),
+        }));
+        let _ = routing_hooks.monitors.set(Arc::clone(&late_monitors));
+        let _ = routing_hooks.deps.set(HotDeps {
+            slots: Arc::clone(&slot_plane),
+            host: Arc::clone(&host_plane),
+            p6r: Arc::clone(&p6_runtime),
+            retention: Arc::clone(&retention),
+            gemini_host: Arc::clone(&gemini_plane.host),
+            routing: Arc::clone(&routing),
+        });
+        *slot_plane.panel_port.schedule.write() = Some(Arc::clone(&monitors.schedule));
+
+        // Attach backup restore full-reload + RestoreHot hook.
         *panel_parts.backup.on_restored.write() = Some(Arc::new(FullReload {
             store: vm2_store.clone(),
             gateway_store: Arc::clone(&wired.store),
@@ -754,6 +710,13 @@ impl ControlPlaneRuntime {
             routing: Arc::clone(&routing),
             on_resync,
             reloads: Arc::new(AtomicU64::new(0)),
+            hot: Some(Arc::new(RestoreHot {
+                routing: Arc::clone(&routing),
+                hooks: Arc::clone(&routing_hooks),
+                retention: Arc::clone(&retention),
+                gateway_store: Arc::clone(&wired.store),
+                risk_engine: wired.vm2_risk_engine(),
+            })),
         }));
 
         if let Some(ref svc) = panel_parts.state.slots {
@@ -766,27 +729,43 @@ impl ControlPlaneRuntime {
             .set_role(panel_role_from_gateway(initial_gw_role));
         let router = panel_parts.router;
 
-        // 10. Leader-gated background job runner (`vm2-jobs`).
+        // 10. Complete Leader-gated background job runner (`vm2-jobs`):
+        //     S9/S9b/S9c/PROBE slot loops + CRAG shop + 4 Gemini loops + usage-probe-monitor +
+        //     dashboard aggregator + backup scheduler + cluster jobs + lifecycle flush + slot
+        //     trash + PG delete retry + request-log-retention + notify-monitor (PR #4288) +
+        //     codex-cooldown-revalidation (PR #4294). Scheduler drain/topology/upkeep remain
+        //     exclusively owned by `wiring.rs` & `scheduler-daemon`.
         let jobs = JobRunner::new(tokio_handle, role.subscribe(), Duration::from_secs(2));
-        let role_for_job = Arc::clone(&role);
-        let trigger_for_job = Arc::clone(&trigger);
-        jobs.register(
-            JobSpec::leader("control-plane-heartbeat", Duration::from_secs(60))
-                .initial_delay(Duration::from_secs(15))
-                .timeout(Duration::from_secs(15)),
-            job(move |_ctx| {
-                let role_ref = Arc::clone(&role_for_job);
-                let trig = Arc::clone(&trigger_for_job);
-                async move {
-                    if role_ref.is_leader() {
-                        trig.trigger("control_plane_periodic_sync", &["scheduler_pools"]);
-                    }
-                    Ok(JobOutcome::Done)
-                }
-            }),
+        let s9_registered = crate::cp_wire::jobs::register(
+            &jobs,
+            JobRegisterInputs {
+                env: &env_map,
+                role: Arc::clone(&role),
+                slots: Arc::clone(&slot_plane),
+                host: Arc::clone(&host_plane),
+                engine: Arc::clone(&engine),
+                store: vm2_store.clone(),
+                gateway_store: Arc::clone(&wired.store),
+                price_catalog: Arc::clone(&wired.price_catalog),
+                live_sources: Arc::clone(&live_sources),
+                host_memory: Arc::clone(&host_memory),
+                live_routing,
+                panel_state: &panel_state,
+                usage_deps: Arc::clone(&usage_deps),
+                usage_plane,
+                backup: Arc::clone(&panel_parts.backup),
+                shop: panel_parts.shop.clone(),
+                gemini_plane: &gemini_plane,
+                monitors: Arc::clone(&monitors),
+                lifecycle_flusher: lifecycle_flusher.clone(),
+                crs_mock,
+            },
         );
 
-        // 10a. Pool notify monitor (`notify-monitor`).
+        // Request-log retention & lifetime account usage archive (Leader-only).
+        crate::cp_wire::retention::register(&jobs, Arc::clone(&retention));
+
+        // Pool notify monitor (`notify-monitor`, PR #4288).
         let notify_monitor = Arc::new(NotifyMonitor::new(
             &notify_svc.config(),
             Arc::new(ProcessPorts {
@@ -805,7 +784,7 @@ impl ControlPlaneRuntime {
         notify_backend.attach(notify_monitor);
         crate::cp_wire::notify::register(&jobs, Arc::clone(&notify_backend));
 
-        // 10b. `#4190` Codex quota cooldown out-of-band revalidation.
+        // `#4190` Codex quota cooldown out-of-band revalidation (PR #4294).
         let cp_for_reval = Arc::clone(&cp_routes_state);
         jobs.register(
             JobSpec::leader("codex-cooldown-revalidation", Duration::from_secs(30))
@@ -823,89 +802,7 @@ impl ControlPlaneRuntime {
             }),
         );
 
-        // 10c. Official Claude usage probe monitor (`usage-probe-monitor`).
-        let usage_for_job = Arc::clone(&usage_plane);
-        let probe_interval =
-            Duration::from_secs(usage_for_job.monitor().config().interval_sec.max(60) as u64);
-        jobs.register(
-            JobSpec::leader("usage-probe-monitor", probe_interval)
-                .initial_delay(Duration::from_secs(25))
-                .timeout(Duration::from_secs(120)),
-            job(move |_ctx| {
-                let u = Arc::clone(&usage_for_job);
-                async move {
-                    let _ = u.monitor().run_once().await;
-                    Ok(JobOutcome::Done)
-                }
-            }),
-        );
-
-        // 10d. CRAG shop polling & subscription expiry refresh (Leader-only).
-        if let Some(ref shop) = panel_parts.shop {
-            vm2_crag::shop::jobs::register(
-                &jobs,
-                Arc::clone(shop),
-                panel_parts.gemini_shop.clone(),
-                crs_mock,
-            );
-        }
-        vm2_crag::shop::jobs::register_subscription_refresh(
-            &jobs,
-            Arc::clone(&host_plane.subscription),
-        );
-
-        // 10e. Live telemetry producers feeding `LiveSources` → `wiring.rs` 238 node gate.
-        let hm_job = Arc::clone(&host_memory);
-        jobs.register(
-            JobSpec::leader("host-memory-pressure", Duration::from_secs(15))
-                .initial_delay(Duration::from_secs(5))
-                .timeout(Duration::from_secs(10)),
-            job(move |_ctx| {
-                let hm = Arc::clone(&hm_job);
-                async move {
-                    hm.refresh();
-                    Ok(JobOutcome::Done)
-                }
-            }),
-        );
-        let routing_for_health = Arc::clone(&routing);
-        let pool_health = build_pool_health(
-            cfg.project_root.clone(),
-            &live_sources,
-            Arc::new(move || (*routing_for_health.current()).clone()),
-            Arc::clone(&engine),
-        );
-        let slots_for_health = Arc::clone(&slot_plane);
-        jobs.register(
-            JobSpec::leader("pool-maintenance", Duration::from_secs(5))
-                .initial_delay(Duration::from_secs(2))
-                .timeout(Duration::from_secs(15)),
-            job(move |_ctx| {
-                let ph = Arc::clone(&pool_health);
-                let sp = Arc::clone(&slots_for_health);
-                async move {
-                    ph.housekeeping().await;
-                    for rec in sp.records() {
-                        let status = rec
-                            .get("status")
-                            .map(JsValue::to_js_string)
-                            .unwrap_or_default()
-                            .to_lowercase();
-                        if status != "running" {
-                            continue;
-                        }
-                        if vm2_slot::kind::is_codex_vm(&JsValue::Object(rec.clone())) {
-                            continue;
-                        }
-                        if ph.node_offline(&rec) {
-                            continue;
-                        }
-                        ph.refresh(&rec).await;
-                    }
-                    Ok(JobOutcome::Done)
-                }
-            }),
-        );
+        let all_job_names = jobs.names();
         jobs.start();
 
         if is_leader {
@@ -926,7 +823,10 @@ impl ControlPlaneRuntime {
 
         info!(
             role = ?initial_gw_role,
-            "in-process Rust control plane mounted (single PG pool + SchedulerEngine + full P6/P6b/P8/P10 + dual-Redis dbmetrics + GitHub ReleaseSource)"
+            s9_jobs = s9_registered.len(),
+            total_jobs = all_job_names.len(),
+            jobs = ?all_job_names,
+            "in-process Rust control plane mounted (monitors + test-chat/count-tokens loopback + full Gemini plane/4 loops + hot routing + proxy probe + retention archive + Leader JobRunner)"
         );
 
         let rt = Arc::new(Self {
@@ -938,6 +838,11 @@ impl ControlPlaneRuntime {
             jobs,
             slots: slot_plane,
             host: host_plane,
+            gemini_plane,
+            monitors,
+            retention,
+            quota_flusher,
+            lifecycle_flusher,
             cluster,
             credentials,
             codex_supervisor,
@@ -1026,6 +931,10 @@ impl ControlPlaneRuntime {
         &self.live_sources
     }
 
+    pub fn retention(&self) -> &Arc<Retention> {
+        &self.retention
+    }
+
     pub async fn dispatch_integration(&self, req: Request) -> Response {
         self.integration.dispatch(req).await
     }
@@ -1098,13 +1007,16 @@ impl ControlPlaneRuntime {
 
     pub async fn finish_handover_demote(&self) {
         self.role.set_role(Vm2Role::Draining);
+        let _ = self.quota_flusher.flush().await;
+        let _ = self.lifecycle_flusher.flush().await;
         self.host.flush_stores().await;
+        self.gemini_plane.flush_stores().await;
         self.cluster.set_leader(false);
         self.cluster.demote_relays(false);
         self.panel_state.streams.close_all();
         self.gemini_terminal.close();
         info!(
-            "Rust control plane demoted for blue-green handover (SSE + terminal WS closed 1001, relays demoted)"
+            "Rust control plane demoted for blue-green handover (SSE + terminal WS closed 1001, stores flushed, relays demoted)"
         );
     }
 
@@ -1119,6 +1031,8 @@ impl ControlPlaneRuntime {
         self.role.set_role(Vm2Role::Leader);
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);
         self.host.reload_stores().await;
+        self.gemini_plane.reload_stores(&self.vm2_store).await;
+        self.monitors.schedule.reload();
         self.cluster.set_leader(true);
         if let Err(e) = self.cluster.promote_to_leader().await {
             warn!(error = %e, "cluster relay promotion after SIGUSR2 reported error");
@@ -1132,7 +1046,7 @@ impl ControlPlaneRuntime {
         self.host_memory.refresh();
         self.spawn_leader_activation_tasks(false);
         info!(
-            "Rust control plane promoted to Leader (relays, Codex reconcile, activation hooks & Leader jobs active)"
+            "Rust control plane promoted to Leader (relays, stores, monitors, Codex reconcile, activation hooks & Leader jobs active)"
         );
     }
 
@@ -1195,7 +1109,10 @@ impl ControlPlaneRuntime {
         }
         let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
         self.codex_supervisor.stop_all_codex_kernels().await;
+        let _ = self.quota_flusher.flush().await;
+        let _ = self.lifecycle_flusher.flush().await;
         self.host.flush_stores().await;
+        self.gemini_plane.flush_stores().await;
         self.cluster.set_leader(false);
         self.cluster.stop(false).await;
     }

@@ -171,14 +171,113 @@ pub fn evidence_store(
 
 // ------------------------------------------------------------------------------ pricing catalog & engine
 
-/// Resolve the `models.dev` catalog URL from env (`VM2API_MODELS_DEV_URL` or default).
+/// Resolve the `models.dev` catalog URL from env (`VM2API_MODELS_DEV_URL` /
+/// `VM2D_MODELS_DEV_URL` / `MODELS_DEV_URL` or default).
 pub fn models_dev_url(env: &vm2_core::EnvMap) -> String {
     env.get("VM2API_MODELS_DEV_URL")
+        .or_else(|| env.get("VM2D_MODELS_DEV_URL"))
         .or_else(|| env.get("MODELS_DEV_URL"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| DEFAULT_MODELS_DEV_URL.to_owned())
+}
+
+/// Shared `ApplyModelsDev` callback updating the authoritative `PriceCatalog`, persisting
+/// `price_catalog_modelsdev` to PG `settings`, and invalidating `GatewayStore`'s L1/Redis caches.
+pub fn models_dev_apply(
+    prices: Arc<PriceCatalog>,
+    store: vm2_store::Store,
+    gateway_store: Arc<GatewayStore>,
+) -> vm2_jobports::catalog::ApplyModelsDev {
+    Arc::new(move |fetched| {
+        let (prices, store, gw) = (prices.clone(), store.clone(), gateway_store.clone());
+        Box::pin(async move {
+            let now = now_iso();
+            let prev = prices.snapshot();
+            let (next_raw, status) = match &fetched {
+                Ok(raw) => {
+                    let parsed = parse_models_dev_json(raw);
+                    let mut root = Map::new();
+                    root.insert("fetched_at".into(), json!(now));
+                    root.insert("status".into(), json!("ok"));
+                    root.insert("error".into(), Value::Null);
+                    let mut total = 0usize;
+                    for (plat_idx, plat) in PricingPlatform::ALL.into_iter().enumerate() {
+                        let mut pm = Map::new();
+                        for (id, row) in &parsed.by_platform[plat_idx] {
+                            let mut entry = Map::new();
+                            if let Some(name) = &row.name {
+                                entry.insert("name".into(), json!(name));
+                            }
+                            if let Some(ctx) = row.context {
+                                entry.insert("context".into(), json!(ctx));
+                            }
+                            if let Some(p) = &row.price {
+                                if let Ok(pv) = serde_json::to_value(p) {
+                                    entry.insert("price".into(), pv);
+                                }
+                            }
+                            pm.insert(id.clone(), Value::Object(entry));
+                            total += 1;
+                        }
+                        root.insert(plat.as_str().into(), Value::Object(pm));
+                    }
+                    let snap_v = Value::Object(root);
+                    let st = json!({
+                        "ok": true,
+                        "status": "ok",
+                        "fetched_at": now,
+                        "models": total,
+                        "error": null,
+                    });
+                    (snap_v, st)
+                }
+                Err(err) => {
+                    let mut root = prev
+                        .models_dev_raw
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    root.insert("status".into(), json!("error"));
+                    root.insert("error".into(), json!(err));
+                    let snap_v = Value::Object(root);
+                    let st = json!({
+                        "ok": false,
+                        "status": "error",
+                        "fetched_at": prev
+                            .models_dev_raw
+                            .as_ref()
+                            .and_then(|v| v.get("fetched_at"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "error": err,
+                    });
+                    (snap_v, st)
+                }
+            };
+
+            prices.update_snapshot(PriceCatalogSnapshot {
+                overrides_raw: prev.overrides_raw.clone(),
+                models_dev_raw: Some(next_raw.clone()),
+            });
+            if let Err(e) = store
+                .settings()
+                .set(SETTINGS_KEY_MODELS_DEV, &next_raw)
+                .await
+            {
+                tracing::warn!(error = %e, "[pricing] models.dev snapshot not persisted");
+            }
+            let prefixes = vec!["settings".to_owned()];
+            let _ = gw
+                .cache
+                .invalidate_prefixes_async(&prefixes, Some("models_dev_sync"))
+                .await;
+            gw.cache.publish_invalidation(&prefixes, Some(&gw.db)).await;
+            status
+        })
+    })
 }
 
 fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<T> {
@@ -347,92 +446,11 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
     }
 
     async fn sync_models_dev(&self) -> Value {
-        let prices = self.prices.clone();
-        let store = self.store.clone();
-        let gw = self.gateway_store.clone();
-        let apply: vm2_jobports::catalog::ApplyModelsDev = Arc::new(move |fetched| {
-            let (prices, store, gw) = (prices.clone(), store.clone(), gw.clone());
-            Box::pin(async move {
-                let now = now_iso();
-                let prev = prices.snapshot();
-                let (next_raw, status) = match &fetched {
-                    Ok(raw) => {
-                        let parsed = parse_models_dev_json(raw);
-                        let mut root = Map::new();
-                        root.insert("fetched_at".into(), json!(now));
-                        root.insert("status".into(), json!("ok"));
-                        root.insert("error".into(), Value::Null);
-                        let mut total = 0usize;
-                        for (plat_idx, plat) in PricingPlatform::ALL.into_iter().enumerate() {
-                            let mut pm = Map::new();
-                            for (id, row) in &parsed.by_platform[plat_idx] {
-                                let mut entry = Map::new();
-                                if let Some(name) = &row.name {
-                                    entry.insert("name".into(), json!(name));
-                                }
-                                if let Some(ctx) = row.context {
-                                    entry.insert("context".into(), json!(ctx));
-                                }
-                                if let Some(p) = &row.price {
-                                    if let Ok(pv) = serde_json::to_value(p) {
-                                        entry.insert("price".into(), pv);
-                                    }
-                                }
-                                pm.insert(id.clone(), Value::Object(entry));
-                                total += 1;
-                            }
-                            root.insert(plat.as_str().into(), Value::Object(pm));
-                        }
-                        let snap_v = Value::Object(root);
-                        let st = json!({
-                            "ok": true,
-                            "status": "ok",
-                            "fetched_at": now,
-                            "models": total,
-                            "error": null,
-                        });
-                        (snap_v, st)
-                    }
-                    Err(err) => {
-                        let mut root = prev
-                            .models_dev_raw
-                            .as_ref()
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        root.insert("status".into(), json!("error"));
-                        root.insert("error".into(), json!(err));
-                        let snap_v = Value::Object(root);
-                        let st = json!({
-                            "ok": false,
-                            "status": "error",
-                            "fetched_at": prev.models_dev_raw.as_ref().and_then(|v| v.get("fetched_at")).cloned().unwrap_or(Value::Null),
-                            "error": err,
-                        });
-                        (snap_v, st)
-                    }
-                };
-
-                prices.update_snapshot(PriceCatalogSnapshot {
-                    overrides_raw: prev.overrides_raw.clone(),
-                    models_dev_raw: Some(next_raw.clone()),
-                });
-                if let Err(e) = store
-                    .settings()
-                    .set(SETTINGS_KEY_MODELS_DEV, &next_raw)
-                    .await
-                {
-                    tracing::warn!(error = %e, "[pricing] models.dev snapshot not persisted");
-                }
-                let prefixes = vec!["settings".to_owned()];
-                let _ = gw
-                    .cache
-                    .invalidate_prefixes_async(&prefixes, Some("models_dev_sync"))
-                    .await;
-                gw.cache.publish_invalidation(&prefixes, Some(&gw.db)).await;
-                status
-            })
-        });
+        let apply = models_dev_apply(
+            self.prices.clone(),
+            self.store.clone(),
+            self.gateway_store.clone(),
+        );
         let mut sync = vm2_jobports::catalog::CatalogSync::new(apply);
         sync.url = self.models_dev_url.clone();
         sync.models_dev().await

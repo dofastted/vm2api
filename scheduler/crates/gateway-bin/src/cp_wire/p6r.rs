@@ -265,6 +265,83 @@ impl AccountQuotaBook {
         }
         Some((saved, outcome))
     }
+
+    /// `recordLastProbe(accountId, probe)` on a loaded account: a test probe never overwrites a
+    /// newer good non-test probe; otherwise `last_probe` (and `unified.last_probe`) becomes
+    /// `{ at, ok, source, error, transport, status }` and the row is queued on `QuotaFlusher`.
+    pub fn record_last_probe(&self, id: &str, probe: &Value) -> Option<Map<String, Value>> {
+        const TEST_SOURCES: [&str; 4] = [
+            "test-chat",
+            "kin-console-test",
+            "health-probe",
+            "kin-health-probe",
+        ];
+        let is_test = |p: Option<&Value>| {
+            let s = p
+                .and_then(|p| p.get("source"))
+                .filter(|v| truthy_v(Some(v)))
+                .map(|v| vm2_core::jscompat_local::value::to_js_string(Some(v)))
+                .unwrap_or_default();
+            TEST_SOURCES.contains(&s.trim().to_lowercase().as_str())
+        };
+        if id.is_empty() {
+            return None;
+        }
+        let entry = self.slot_lock(id)?;
+        let mut g = entry.lock();
+        let acc = &mut g.acc;
+        let prev = acc
+            .get("last_probe")
+            .filter(|v| truthy_v(Some(v)))
+            .or_else(|| {
+                acc.get("unified")
+                    .and_then(|u| u.get("last_probe"))
+                    .filter(|v| truthy_v(Some(v)))
+            })
+            .cloned();
+        if is_test(Some(probe))
+            && prev.as_ref().and_then(|p| p.get("ok")) == Some(&Value::Bool(true))
+            && !is_test(prev.as_ref())
+        {
+            return Some(acc.clone());
+        }
+        let or_null = |k: &str| {
+            probe
+                .get(k)
+                .filter(|v| truthy_v(Some(v)))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let at = probe
+            .get("at")
+            .filter(|v| truthy_v(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| Value::String(window::iso(vm2_jscompat::time::now_millis())));
+        let lp = json!({
+            "at": at,
+            "ok": truthy_v(probe.get("ok")),
+            "source": probe.get("source").filter(|v| truthy_v(Some(v))).cloned().unwrap_or(json!("test-chat")),
+            "error": or_null("error"),
+            "transport": truthy_v(probe.get("transport")),
+            "status": or_null("status"),
+        });
+        acc.insert("last_probe".into(), lp.clone());
+        match acc.get_mut("unified") {
+            Some(Value::Object(u)) => {
+                u.insert("last_probe".into(), lp);
+            }
+            _ => {
+                let mut u = Map::new();
+                u.insert("last_probe".into(), lp);
+                acc.insert("unified".into(), Value::Object(u));
+            }
+        }
+        let saved = acc.clone();
+        if let Some(f) = &self.flusher {
+            f.account(saved.clone());
+        }
+        Some(saved)
+    }
 }
 
 fn truthy_v(v: Option<&Value>) -> bool {
@@ -1459,6 +1536,10 @@ pub struct P6Runtime {
     pub usage: OnceLock<Arc<crate::cp_wire::usage::Usage>>,
     /// The model policy store behind `/test-models` & `/platform-catalog`.
     pub models: OnceLock<Arc<vm2_catalog::PolicyStore>>,
+    /// Shared `runVmTestChat` / `count_tokens_loopback` runner bound once `monitors::build` finishes.
+    pub test_chat: OnceLock<crate::cp_wire::monitors::Shared>,
+    /// Shared `LateMonitors` fallback for `MonitorRuntime` methods if invoked via `SlotOpsRuntime`.
+    pub monitors: OnceLock<Arc<crate::cp_wire::monitors::LateMonitors>>,
 }
 
 /// Inputs of [`P6Runtime::new`].
@@ -1547,6 +1628,8 @@ impl P6Runtime {
             crs_mock: i.crs_mock,
             usage: OnceLock::new(),
             models: OnceLock::new(),
+            test_chat: OnceLock::new(),
+            monitors: OnceLock::new(),
         })
     }
 
@@ -2327,11 +2410,11 @@ fn claude_reset_answer(vm_id: &str, r: Value, source: &str) -> Answer {
     Answer::ok(json!({ "ok": true, "data": Value::Object(data) }))
 }
 
-fn test_schedule_unavailable() -> OpsError {
+fn monitors_not_ready() -> OpsError {
     OpsError {
-        status: 500,
-        code: String::new(),
-        message: "VM test schedule settings store is unavailable".into(),
+        status: 503,
+        code: "monitors_unavailable".into(),
+        message: "background monitors are not assembled yet".into(),
     }
 }
 
@@ -2440,22 +2523,50 @@ impl SlotOpsRuntime for P6Runtime {
         }
         (self.on_resync)("account_limits");
     }
-    fn test_schedule_get(&self, _vm_id: &str) -> Value {
-        Value::Null
+    fn test_schedule_get(&self, vm_id: &str) -> Value {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .map_or(Value::Null, |m| m.test_schedule_get(vm_id))
     }
-    fn test_schedule_save(&self, _vm_id: &str, _body: &Value) -> Result<Value, OpsError> {
-        Err(test_schedule_unavailable())
+    fn test_schedule_save(&self, vm_id: &str, body: &Value) -> Result<Value, OpsError> {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .ok_or_else(monitors_not_ready)?
+            .test_schedule_save(vm_id, body)
     }
-    fn test_schedule_remove(&self, _vm_id: &str) {}
+    fn test_schedule_remove(&self, vm_id: &str) {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        if let Some(m) = self.monitors.get() {
+            m.test_schedule_remove(vm_id);
+        }
+    }
     fn test_schedule_default(&self) -> Value {
-        Value::Null
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .map_or(Value::Null, |m| m.test_schedule_default())
     }
-    fn test_schedule_save_default(&self, _schedule: &Value) -> Result<Value, OpsError> {
-        Err(test_schedule_unavailable())
+    fn test_schedule_save_default(&self, schedule: &Value) -> Result<Value, OpsError> {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .ok_or_else(monitors_not_ready)?
+            .test_schedule_save_default(schedule)
     }
-    fn test_schedule_clear_default(&self) {}
-    fn test_schedule_sync(&self, _body: &Value) -> Result<Value, OpsError> {
-        Err(test_schedule_unavailable())
+    fn test_schedule_clear_default(&self) {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        if let Some(m) = self.monitors.get() {
+            m.test_schedule_clear_default();
+        }
+    }
+    fn test_schedule_sync(&self, body: &Value) -> Result<Value, OpsError> {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .ok_or_else(monitors_not_ready)?
+            .test_schedule_sync(body)
     }
     async fn lifecycles(&self, filters: &Value, with_summary: bool) -> Option<Value> {
         let f = crate::cp_wire::panelwb::with_name_search(&self.store, filters).await;
@@ -2700,16 +2811,27 @@ impl SlotOpsRuntime for P6Runtime {
         }
     }
     fn health_monitor_config(&self) -> Option<Value> {
-        None
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors.get().and_then(|m| m.health_monitor_config())
     }
     fn health_monitor_snapshot(&self) -> Option<Value> {
-        None
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .and_then(|m| m.health_monitor_snapshot())
     }
     fn health_monitor_snapshots(&self) -> Option<Value> {
-        None
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .and_then(|m| m.health_monitor_snapshots())
     }
-    async fn health_monitor_run(&self, _platform: &str, _model: Option<&str>) -> Value {
-        json!({ "ok": false, "error": "health_probe_unwired" })
+    async fn health_monitor_run(&self, platform: &str, model: Option<&str>) -> Value {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        match self.monitors.get() {
+            Some(m) => m.health_monitor_run(platform, model).await,
+            None => Value::Null,
+        }
     }
     async fn platform_catalog(&self) -> Value {
         let (anthropic, google) = match self.models.get() {
@@ -2744,22 +2866,28 @@ impl SlotOpsRuntime for P6Runtime {
     async fn create_options(&self) -> Value {
         self.p6.create_options().await
     }
-    async fn test_chat(&self, vm_id: &str, _args: &Value) -> Value {
-        json!({
-            "ok": false,
-            "vm_id": vm_id,
-            "error": { "code": "monitors_unavailable", "message": "slot test chat is not wired yet" },
-            "log": [],
-            "duration_ms": 0,
-        })
+    async fn test_chat(&self, vm_id: &str, args: &Value) -> Value {
+        match self.test_chat.get() {
+            Some(s) => s.panel_test_chat(vm_id, args).await,
+            None => json!({
+                "ok": false,
+                "vm_id": vm_id,
+                "error": { "code": "monitors_unavailable", "message": "slot test chat is not wired yet" },
+                "log": [],
+                "duration_ms": 0,
+            }),
+        }
     }
-    async fn count_tokens(&self, _vm_id: &str, _body: &Value, _timeout_ms: f64) -> Value {
-        json!({
-            "ok": false,
-            "status": 503,
-            "body": { "error": { "code": "missing_api_key", "message": "gateway loopback unavailable" } },
-            "via": "v1-loopback",
-        })
+    async fn count_tokens(&self, vm_id: &str, body: &Value, timeout_ms: f64) -> Value {
+        match self.test_chat.get() {
+            Some(s) => s.count_tokens_loopback(vm_id, body, timeout_ms).await,
+            None => json!({
+                "ok": false,
+                "status": 503,
+                "body": { "error": { "code": "missing_api_key", "message": "gateway loopback unavailable" } },
+                "via": "v1-loopback",
+            }),
+        }
     }
     async fn desktop_status(&self, vm: &Value) -> Result<Value, String> {
         self.p6.desktop_status(vm).await
