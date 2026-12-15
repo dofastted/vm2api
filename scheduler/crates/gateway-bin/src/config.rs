@@ -30,18 +30,21 @@ pub const DEFAULT_SCHEDULER_REAP_INTERVAL_MS: u64 = 5_000;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TopologyOwner {
-    /// Hosted Node `SchedulerRuntime` bootstraps / syncs the engine (legacy, default).
-    #[default]
+    /// Hosted Node `SchedulerRuntime` bootstraps / syncs the engine (legacy, opt-in via
+    /// `KIN_SCHEDULER_TOPOLOGY_OWNER=node`).
     Node,
-    /// `kin-gateway` builds the snapshot with `vm2-schedcfg` and Node backs off.
+    /// `kin-gateway` builds the snapshot with `vm2-schedcfg` and Node backs off (default).
+    #[default]
     Rust,
 }
 
 impl TopologyOwner {
+    /// Only an explicit `node` falls back to the legacy Node owner; unset, blank or anything else
+    /// is `rust`.
     pub fn parse_env(raw: Option<&str>) -> Self {
         match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-            "rust" => Self::Rust,
-            _ => Self::Node,
+            "node" => Self::Node,
+            _ => Self::Rust,
         }
     }
 
@@ -92,8 +95,32 @@ impl DataplaneMode {
     }
 }
 
+/// Resolve `KIN_RUST_DATAPLANE_MODE` + `KIN_RUST_DATAPLANE_PLATFORMS` into the effective mode and
+/// per-platform switches. Both unset/blank means the default: every platform on Rust (`all`). An
+/// explicit value always wins, including `off` / `none` (which never falls back to `all`).
+pub fn resolve_dataplane(
+    mode_raw: Option<&str>,
+    platforms_raw: Option<&str>,
+) -> (DataplaneMode, DataplanePlatforms) {
+    let is_blank = |v: Option<&str>| v.is_none_or(|s| s.trim().is_empty());
+    if is_blank(mode_raw) && is_blank(platforms_raw) {
+        return (DataplaneMode::All, DataplanePlatforms::all());
+    }
+    let mut mode = DataplaneMode::parse_env(mode_raw);
+    let platforms = DataplanePlatforms::parse_env(platforms_raw, mode);
+    if mode == DataplaneMode::Off && platforms.any_enabled() {
+        mode = if platforms == DataplanePlatforms::all() {
+            DataplaneMode::All
+        } else {
+            DataplaneMode::Anthropic
+        };
+    }
+    (mode, platforms)
+}
+
 /// Per-platform Rust dataplane cutover switches (`KIN_RUST_DATAPLANE_PLATFORMS`).
-/// Defaults to all `false` (`off`) so production traffic remains 100% on hosted Node unless opted in.
+/// `Default` is all `false`; the process default (both env vars unset) is `all`, see
+/// [`resolve_dataplane`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DataplanePlatforms {
     pub anthropic: bool,
@@ -268,7 +295,8 @@ pub struct GatewayConfig {
     pub scheduler_config_barrier_timeout_ms: u64,
     /// Embedded scheduler lease reaper period (`KIN_SCHEDULER_REAP_INTERVAL_MS`).
     pub scheduler_reap_interval_ms: u64,
-    /// `KIN_SCHEDULER_TOPOLOGY_OWNER` (`node` | `rust`, default `node`).
+    /// `KIN_SCHEDULER_TOPOLOGY_OWNER` (`node` | `rust`, default `rust`). Forced to `rust` when no
+    /// route needs the Node child (see [`GatewayConfig::enforce_zero_node_topology`]).
     pub topology_owner: TopologyOwner,
 }
 
@@ -316,12 +344,23 @@ impl Default for GatewayConfig {
             scheduler_lease_ttl_ms: DEFAULT_SCHEDULER_LEASE_TTL_MS,
             scheduler_config_barrier_timeout_ms: DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS,
             scheduler_reap_interval_ms: DEFAULT_SCHEDULER_REAP_INTERVAL_MS,
-            topology_owner: TopologyOwner::Node,
+            topology_owner: TopologyOwner::Rust,
         }
     }
 }
 
 impl GatewayConfig {
+    /// Zero-Node invariant: with no hosted Node child (`!needs_node`) nothing else can own the
+    /// scheduler topology, so it is locked to `rust`. Returns `true` when a `node` owner was
+    /// overridden (the caller logs it).
+    pub fn enforce_zero_node_topology(&mut self, needs_node: bool) -> bool {
+        if needs_node || self.topology_owner == TopologyOwner::Rust {
+            return false;
+        }
+        self.topology_owner = TopologyOwner::Rust;
+        true
+    }
+
     /// `EngineOptions` from `KIN_SCHEDULER_LEASE_TTL_MS` / `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS`,
     /// both fields explicit (the same knobs `kin-scheduler` honours).
     pub fn engine_options(&self) -> scheduler_core::EngineOptions {
@@ -396,21 +435,12 @@ impl GatewayConfig {
             })
             .unwrap_or_else(generate_ephemeral_token);
 
-        let mut dataplane_mode =
-            DataplaneMode::parse_env(std::env::var("KIN_RUST_DATAPLANE_MODE").ok().as_deref());
-        let dataplane_platforms = DataplanePlatforms::parse_env(
+        let (dataplane_mode, dataplane_platforms) = resolve_dataplane(
+            std::env::var("KIN_RUST_DATAPLANE_MODE").ok().as_deref(),
             std::env::var("KIN_RUST_DATAPLANE_PLATFORMS")
                 .ok()
                 .as_deref(),
-            dataplane_mode,
         );
-        if dataplane_mode == DataplaneMode::Off && dataplane_platforms.any_enabled() {
-            dataplane_mode = if dataplane_platforms == DataplanePlatforms::all() {
-                DataplaneMode::All
-            } else {
-                DataplaneMode::Anthropic
-            };
-        }
         let database_url = resolve_pg_database_url_from_env();
         let redis_url = resolve_redis_url_from_env();
         let redis_state_url = resolve_redis_state_url_from_env();

@@ -127,7 +127,7 @@
    "id": "I1-inference",
    "phase": 1,
    "title": "Inference dataplane (Anthropic, OpenAI Chat/Responses, Gemini, Google AI Plan)",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["inference"],
    "tables": [
     "request_attempts",
@@ -178,7 +178,7 @@
    "id": "I2-scheduler-controller",
    "phase": 1,
    "title": "Scheduler controller (ConfigSnapshot compilation, telemetry loop, persistence drain)",
-   "state": "node",
+   "state": "rust",
    "route_groups": [],
    "tables": [
     "scheduler_credential_health_states",
@@ -227,7 +227,6 @@
     "src/lib/http/web-dist.mjs"
    ],
    "rust_crates": ["vm2-panel"],
-   "rust_planned_crates": ["cp-common", "cp-core"],
    "web_features": ["auth", "welcome", "overview", "account"]
   },
   {
@@ -246,7 +245,6 @@
     "src/lib/db/repos/settings-repo.mjs"
    ],
    "rust_crates": ["vm2-catalog"],
-   "rust_planned_crates": ["cp-config"],
    "web_features": ["settings", "specs", "models"]
   },
   {
@@ -297,7 +295,6 @@
     "src/lib/db/repos/usage-logs-view.mjs"
    ],
    "rust_crates": ["gateway-store"],
-   "rust_planned_crates": ["cp-logs"],
    "web_features": ["logs", "statistics", "errors", "risk"]
   },
   {
@@ -326,7 +323,6 @@
     "src/lib/db/repos/users-repo.mjs"
    ],
    "rust_crates": ["gateway-store"],
-   "rust_planned_crates": ["cp-access"],
    "web_features": ["users", "keys"]
   },
   {
@@ -366,7 +362,6 @@
     "src/lib/db/repos/proxies-repo.mjs"
    ],
    "rust_crates": ["vm2-monitors", "vm2-proxyprobe"],
-   "rust_planned_crates": ["cp-accounts"],
    "web_features": ["proxies", "api-endpoints", "anthropic"]
   },
   {
@@ -396,7 +391,6 @@
     "src/lib/db/repos/notify-audit-repo.mjs"
    ],
    "rust_crates": ["vm2-notify"],
-   "rust_planned_crates": ["cp-ops"],
    "web_features": ["database", "system", "wrap"]
   },
   {
@@ -420,7 +414,6 @@
     "src/lib/db/repos/credential-lifecycles-repo.mjs"
    ],
    "rust_crates": ["vm2-oauth"],
-   "rust_planned_crates": ["cp-oauth"],
    "web_features": ["import", "lifecycles"]
   },
   {
@@ -435,7 +428,6 @@
     "src/lib/db/repos/gemini-owners-repo.mjs"
    ],
    "rust_crates": ["gateway-bin", "vm2-gemini-admin"],
-   "rust_planned_crates": ["cp-gemini"],
    "web_features": []
   },
   {
@@ -460,7 +452,6 @@
     "src/lib/db/repos/redeem-codes-repo.mjs"
    ],
    "rust_crates": ["vm2-crag"],
-   "rust_planned_crates": ["cp-billing"],
    "web_features": ["billing"]
   },
   {
@@ -505,7 +496,6 @@
     "vm2-hostports",
     "vm2-jobports"
    ],
-   "rust_planned_crates": ["cp-vm", "cp-cluster"],
    "web_features": ["vm", "fleet", "cluster", "afo"]
   }
  ]
