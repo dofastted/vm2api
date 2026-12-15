@@ -495,6 +495,7 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
             || path.starts_with("/v1beta/")
             || path == "/messages"
             || path == "/chat/completions"
+            || path == "/completions"
             || path == "/responses")
     {
         return restore_in_progress_429_response();
@@ -557,9 +558,16 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         }
     }
 
-    // 4b'. Native Rust Control Plane (`/api/panel/*`, `/admin/*`, static `web/dist`) dispatched
-    //      strictly according to `RouteOwnership` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`).
+    // 4b'. Native Rust Control Plane (`/api/integration/*`, `/api/panel/*`, `/admin/*`, static
+    //      `web/dist`) dispatched strictly according to `RouteOwnership`
+    //      (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`).
     if let Some(cp) = state.control_plane.as_ref() {
+        if (path == "/api/integration" || path.starts_with("/api/integration/"))
+            && state.route_ownership.owner_of("integration") == crate::route_manifest::Owner::Rust
+        {
+            let _inflight = inflight;
+            return cp.dispatch_integration(req).await;
+        }
         if state
             .route_ownership
             .should_serve_control_plane_http_in_rust(method.as_str(), &path)
@@ -723,8 +731,28 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         }
     }
 
+    // 5e. Wave 4.2 native Rust inference routes:
+    //     - `POST /v1/completions` | `/completions` (OpenAI legacy text completions bridge)
+    //     - `POST /v1/gemini/sessions/:sessionId` (Gemini sticky session turn)
+    if state.dataplane_platforms.any_enabled() && method == Method::POST {
+        if path == "/v1/completions" || path == "/completions" {
+            return crate::cp_routes::inference_extra::handle_openai_completions_http(
+                &state, req, inflight,
+            )
+            .await;
+        }
+        if let Some(session_id) =
+            crate::cp_routes::inference_extra::parse_gemini_session_path(&path)
+        {
+            return crate::cp_routes::inference_extra::handle_gemini_session_post(
+                &state, session_id, req, inflight,
+            )
+            .await;
+        }
+    }
+
     // 6. Full-protocol unified Rust dataplane dispatch across Anthropic, OpenAI Chat,
-    //    OpenAI Responses (+ count_tokens / input_tokens), Gemini `/v1beta/models/*`,
+    //    OpenAI Responses (+ count_tokens / input_tokens), Gemini `/v1beta/models/*` & `/v1/models/*`,
     //    AND standalone `/v1/google-ai-plan/*` (or explicit `x-vm2api-gemini-transport: google_ai_plan`).
     let is_explicit_gap =
         crate::google_ai_plan_routes::is_explicit_google_ai_plan_request(&path, req.headers());
@@ -1293,7 +1321,10 @@ fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndp
         "/v1/responses/input_tokens" | "/responses/input_tokens" => {
             Some(InboundEndpointKind::OpenAiResponsesInputTokens)
         }
-        _ if path.starts_with("/v1beta/models/") || path.starts_with("/models/") => {
+        _ if path.starts_with("/v1beta/models/")
+            || path.starts_with("/v1/models/")
+            || path.starts_with("/models/") =>
+        {
             if path.ends_with(":generateContent")
                 || path.ends_with(":streamGenerateContent")
                 || path.ends_with(":countTokens")
@@ -2133,7 +2164,7 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
     }
 }
 
-async fn handle_unified_http(
+pub(crate) async fn handle_unified_http(
     state: &GatewayHttpState,
     endpoint_kind: InboundEndpointKind,
     req: Request,

@@ -8,6 +8,8 @@
 pub mod api_endpoints;
 pub mod artifacts;
 pub mod codex_catalog;
+pub mod inference_extra;
+pub mod integration_v1;
 pub mod jev_ops;
 pub mod other_routes;
 pub mod vm_codex;

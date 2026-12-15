@@ -81,6 +81,8 @@ pub struct RouteEntry {
     pub aliases: Vec<String>,
     pub group: String,
     pub status: RouteStatus,
+    #[serde(default)]
+    pub owner_default: Option<Owner>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,12 +270,13 @@ impl RouteManifest {
 #[derive(Debug, Clone, Default)]
 pub struct OwnerConfig {
     control_plane: Option<Owner>,
+    dataplane_all: bool,
     groups: BTreeMap<String, Owner>,
 }
 
 impl OwnerConfig {
-    /// `vars` is the process environment (or a test double): only `KIN_CONTROL_PLANE` and
-    /// `KIN_ROUTE_OWNER_<GROUP>` are read.
+    /// `vars` is the process environment (or a test double): `KIN_CONTROL_PLANE`,
+    /// `KIN_RUST_DATAPLANE_MODE`, and `KIN_ROUTE_OWNER_<GROUP>` are read.
     pub fn from_vars<I: IntoIterator<Item = (String, String)>>(
         manifest: &RouteManifest,
         vars: I,
@@ -288,6 +291,8 @@ impl OwnerConfig {
                 cfg.control_plane = Some(Owner::parse(&value).ok_or_else(|| {
                     format!("KIN_CONTROL_PLANE must be `rust` or `node`, got `{value}`")
                 })?);
+            } else if key == "KIN_RUST_DATAPLANE_MODE" {
+                cfg.dataplane_all = value.trim().eq_ignore_ascii_case("all");
             } else if let Some(suffix) = key.strip_prefix("KIN_ROUTE_OWNER_") {
                 if value.trim().is_empty() {
                     continue;
@@ -313,10 +318,17 @@ impl OwnerConfig {
 
     /// The owner an operator asked for, or `None` when the group was left alone.
     fn requested(&self, group: &str) -> Option<Owner> {
-        self.groups.get(group).copied().or_else(|| {
-            self.control_plane
-                .filter(|_| CONTROL_PLANE_GROUPS.contains(&group))
-        })
+        if let Some(owner) = self.groups.get(group).copied() {
+            return Some(owner);
+        }
+        if group == "inference" && self.dataplane_all {
+            return Some(Owner::Rust);
+        }
+        if group == "other" && self.dataplane_all && self.control_plane == Some(Owner::Rust) {
+            return Some(Owner::Rust);
+        }
+        self.control_plane
+            .filter(|_| CONTROL_PLANE_GROUPS.contains(&group))
     }
 
     /// Effective owner: an explicit request, otherwise `node` (today's behaviour).
@@ -390,10 +402,14 @@ impl RouteOwnership {
         Err(msg)
     }
 
-    /// True while any route that Rust does not itself serve is owned by Node.
+    /// True while any route is still owned by Node (unported, explicitly pinned to `node`, or a
+    /// default-Node route whose group was not switched to `rust`).
     pub fn needs_node(&self) -> bool {
         self.manifest.entries().iter().any(|e| {
-            self.owners.owner_of(&e.group) == Owner::Node && e.status != RouteStatus::Ported
+            self.owners.owner_of(&e.group) == Owner::Node
+                && (e.status != RouteStatus::Ported
+                    || self.owners.requested(&e.group) == Some(Owner::Node)
+                    || e.owner_default == Some(Owner::Node))
         })
     }
 
@@ -739,10 +755,15 @@ mod tests {
 
     #[test]
     fn a_group_cannot_be_flipped_to_rust_while_routes_are_unported() {
-        let m = RouteManifest::embedded();
+        let rows = format!(
+            "{},{}",
+            row("GET", "/api/integration/v1/ping", "integration", "todo"),
+            row("GET", "/api/panel/vms", "vm_cluster", "ported")
+        );
+        let m = manifest(&rows);
         let owners =
             OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_INTEGRATION", "rust")])).unwrap();
-        let err = RouteOwnership::new(RouteManifest::embedded(), owners)
+        let err = RouteOwnership::new(manifest(&rows), owners)
             .validate()
             .unwrap_err();
         assert!(err.contains("group `integration` is set to rust"), "{err}");

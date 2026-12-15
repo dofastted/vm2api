@@ -81,7 +81,7 @@ pub const INTEGRATION_SCOPES: &[&str] = &[
     "keys:write",
     "keys:global",
 ];
-const DEFAULT_SCOPES: &[&str] = &[
+pub const DEFAULT_SCOPES: &[&str] = &[
     "overview:read",
     "vms:read",
     "vms:write",
@@ -184,7 +184,7 @@ fn normalize_scopes(input: Option<&Value>) -> Result<Vec<String>, IntError> {
 }
 
 /// `normalizeRemoteIp(raw)`.
-fn normalize_remote_ip(raw: &str) -> String {
+pub fn normalize_remote_ip(raw: &str) -> String {
     let mut addr = js_trim(raw).to_owned();
     if addr.is_empty() {
         return addr;
@@ -201,7 +201,7 @@ fn normalize_remote_ip(raw: &str) -> String {
 }
 
 /// `net.isIP(s) === 4` (dotted quad, no leading zeros beyond a single 0).
-fn is_ipv4(s: &str) -> bool {
+pub fn is_ipv4(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
     parts.len() == 4
         && parts.iter().all(|p| {
@@ -214,7 +214,7 @@ fn is_ipv4(s: &str) -> bool {
 }
 
 /// `net.isIP(s) !== 0`.
-fn is_ip(s: &str) -> bool {
+pub fn is_ip(s: &str) -> bool {
     is_ipv4(s) || (s.contains(':') && s.parse::<IpAddr>().is_ok())
 }
 
@@ -299,7 +299,7 @@ struct Store<'a> {
 }
 
 /// The token hash secret (`IntegrationTokenStore` constructor, integration-tokens.mjs:211-223).
-fn hash_secret(env: &crate::config::Env) -> String {
+pub fn hash_secret(env: &crate::config::Env) -> String {
     for k in [
         "VM2API_INTEGRATION_HASH_SECRET",
         "VM2API_API_KEY_HASH_SECRET",
@@ -317,7 +317,7 @@ fn hash_secret(env: &crate::config::Env) -> String {
 }
 
 /// `_hash(token)`: HMAC-SHA256 hex.
-fn hmac_hex(secret: &str, token: &str) -> String {
+pub fn hmac_hex(secret: &str, token: &str) -> String {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
         .unwrap_or_else(|_| unreachable!("HMAC accepts keys of any length"));
     mac.update(token.as_bytes());
