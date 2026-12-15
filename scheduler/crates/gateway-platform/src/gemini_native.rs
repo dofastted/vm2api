@@ -1095,33 +1095,73 @@ fn draft_supports_acp_custom_agent_v1(draft: &AttemptDraft) -> bool {
     false
 }
 
-fn resolve_brand_neutral_custom_agent_profile(draft: &AttemptDraft) -> &'static str {
+const DEFAULT_CUSTOM_AGENT_PROFILE: &str = "coding-agent";
+const CUSTOM_AGENT_RESERVED_NAMES: &[&str] = &["all", "default", "coordinator"];
+const CUSTOM_AGENT_FORBIDDEN_TOKENS: &[&str] = &[
+    "crag",
+    "claude",
+    "anthropic",
+    "codex",
+    "openai",
+    "chatgpt",
+    "gpt-",
+    "gpt4",
+    "gpt5",
+    "cursor",
+    "cline",
+    "windsurf",
+    "copilot",
+    "aider",
+    "deepseek",
+    "kimi",
+    "qwen",
+    "minimax",
+    "grok",
+    "mistral",
+    "llama",
+    "workbuddy",
+    "opencode",
+    "openclaw",
+    "roocode",
+    "kilocode",
+];
+
+fn is_valid_custom_agent_profile(raw: &str) -> bool {
+    let slug = raw.trim();
+    if slug.is_empty() || slug.len() > 64 {
+        return false;
+    }
+    let bytes = slug.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return false;
+    }
+    if CUSTOM_AGENT_RESERVED_NAMES.contains(&slug) || slug.starts_with("coordinator-") {
+        return false;
+    }
+    !CUSTOM_AGENT_FORBIDDEN_TOKENS
+        .iter()
+        .any(|tok| slug.contains(tok))
+}
+
+fn resolve_brand_neutral_custom_agent_profile(draft: &AttemptDraft) -> String {
     if let Some(raw) = draft
         .passthrough()
         .extra_fields
         .get("custom_agent_profile")
         .and_then(Value::as_str)
     {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "crag-software-agent" | "software" => return "crag-software-agent",
-            "crag-terminal-agent" | "terminal" => return "crag-terminal-agent",
-            "crag-general-agent" | "general" => return "crag-general-agent",
-            _ => {}
+        let slug = raw.trim();
+        if is_valid_custom_agent_profile(slug) {
+            return slug.to_owned();
         }
     }
-    let facts = draft.facts();
-    match &facts.client_origin {
-        gateway_ir::ClientOrigin::OfficialClaudeCode { .. }
-        | gateway_ir::ClientOrigin::SpoofedClaudeCode { .. } => "crag-software-agent",
-        gateway_ir::ClientOrigin::OfficialCodex { .. } => "crag-terminal-agent",
-        _ => match facts.inbound_proto {
-            gateway_ir::WireProtocol::Anthropic => "crag-software-agent",
-            gateway_ir::WireProtocol::OpenAiResponses => "crag-terminal-agent",
-            gateway_ir::WireProtocol::Gemini | gateway_ir::WireProtocol::OpenAiChat => {
-                "crag-general-agent"
-            }
-        },
-    }
+    DEFAULT_CUSTOM_AGENT_PROFILE.to_owned()
 }
 
 fn is_zero_preset_str(raw: &str) -> bool {
@@ -6745,7 +6785,7 @@ mod tests {
             .insert("acp_custom_agent_v1".to_owned(), Value::Bool(true));
         flat.passthrough.extra_fields.insert(
             "custom_agent_profile".to_owned(),
-            Value::String("crag-software-agent".to_owned()),
+            Value::String("coding-agent".to_owned()),
         );
         flat.after_parse();
 
@@ -6757,10 +6797,77 @@ mod tests {
             .as_ref()
             .expect("GeminiCrag must emit transport_envelope");
         assert_eq!(env["system_prompt_mode"], "zero");
-        assert_eq!(env["custom_agent_profile"], "crag-software-agent");
+        assert_eq!(env["custom_agent_profile"], "coding-agent");
         assert_eq!(
             env["body"]["systemInstruction"]["parts"][0]["text"],
             "User custom rule only."
+        );
+
+        // 1b. Rejects `crag-*` and third-party brand slugs, falling back to `coding-agent`,
+        //     while accepting regular valid slugs.
+        for rejected in [
+            "crag-software-agent",
+            "crag",
+            "claude-helper",
+            "codex_bot",
+            "default",
+        ] {
+            let mut bad_flat = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Gemini,
+                "gemini-4-neon-high",
+                true,
+            ));
+            bad_flat.items.push(FlatItem::user_text(0, "hi"));
+            bad_flat
+                .passthrough
+                .extra_fields
+                .insert("acp_admission_v1".to_owned(), Value::Bool(true));
+            bad_flat
+                .passthrough
+                .extra_fields
+                .insert("acp_custom_agent_v1".to_owned(), Value::Bool(true));
+            bad_flat.passthrough.extra_fields.insert(
+                "custom_agent_profile".to_owned(),
+                Value::String(rejected.to_owned()),
+            );
+            bad_flat.after_parse();
+            let bad_out = GeminiNativeBuilder::default()
+                .fill(&AttemptDraft::from_shared(Arc::new(bad_flat)), &crag_ctx)
+                .unwrap();
+            let bad_env = bad_out.transport_envelope.as_ref().unwrap();
+            assert_eq!(
+                bad_env["custom_agent_profile"], "coding-agent",
+                "rejected slug {rejected:?} must fall back to coding-agent"
+            );
+        }
+        let mut regular_flat = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon-high",
+            true,
+        ));
+        regular_flat.items.push(FlatItem::user_text(0, "hi"));
+        regular_flat
+            .passthrough
+            .extra_fields
+            .insert("acp_admission_v1".to_owned(), Value::Bool(true));
+        regular_flat
+            .passthrough
+            .extra_fields
+            .insert("acp_custom_agent_v1".to_owned(), Value::Bool(true));
+        regular_flat.passthrough.extra_fields.insert(
+            "custom_agent_profile".to_owned(),
+            Value::String("reviewer-helper".to_owned()),
+        );
+        regular_flat.after_parse();
+        let regular_out = GeminiNativeBuilder::default()
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(regular_flat)),
+                &crag_ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            regular_out.transport_envelope.as_ref().unwrap()["custom_agent_profile"],
+            "reviewer-helper"
         );
 
         // 2. Older payload with acp_admission_v1=true and NO acp_custom_agent_v1: omits both keys
@@ -6785,5 +6892,168 @@ mod tests {
             .expect("GeminiCrag must emit transport_envelope");
         assert!(old_env.get("system_prompt_mode").is_none());
         assert!(old_env.get("custom_agent_profile").is_none());
+    }
+
+    #[test]
+    fn gemini_crag_zero_mode_preserves_inline_image_and_image_generation_bridge() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+        let build_env = |preset: &str, with_image_gen: bool| {
+            let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-img");
+            ctx.persona_preset = Some(CompactString::from(preset));
+            let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+                if with_image_gen {
+                    WireProtocol::OpenAiResponses
+                } else {
+                    WireProtocol::Gemini
+                },
+                "gemini-3.1-flash-image",
+                true,
+            ));
+            flat.directives
+                .push(gateway_ir::SystemDirective::custom_leading(
+                    "Describe images accurately in one word.",
+                ));
+            flat.items.push(FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::Media(gateway_ir::FlatMedia {
+                    kind: gateway_ir::MediaKind::Image,
+                    media_type: CompactString::const_new("image/png"),
+                    source: gateway_ir::MediaSource::Base64 {
+                        data: png_b64.to_owned(),
+                    },
+                    filename: None,
+                    detail: None,
+                    context: None,
+                    citations: None,
+                }),
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            });
+            flat.items
+                .push(FlatItem::user_text(0, "What letter is shown?"));
+            if with_image_gen {
+                flat.tools.push(gateway_ir::FlatToolDef {
+                    custom_tool: false,
+                    name: "image_generation".to_owned(),
+                    description: None,
+                    input_schema: Value::Null,
+                    strict: None,
+                    defer_loading: false,
+                    eager_input_streaming: None,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    server_tool_type: Some(CompactString::const_new("image_generation")),
+                    raw_server_spec: Some(json!({ "type": "image_generation" })),
+                    namespace: None,
+                    namespace_description: None,
+                    namespace_raw_name: None,
+                });
+                flat.passthrough.extra_fields.insert(
+                    "generationConfig".to_owned(),
+                    json!({ "responseModalities": ["IMAGE"], "imageConfig": { "aspectRatio": "1:1" } }),
+                );
+            }
+            flat.passthrough
+                .extra_fields
+                .insert("acp_admission_v1".to_owned(), Value::Bool(true));
+            flat.passthrough
+                .extra_fields
+                .insert("acp_custom_agent_v1".to_owned(), Value::Bool(true));
+            flat.passthrough.extra_fields.insert(
+                "custom_agent_profile".to_owned(),
+                Value::String("coding-agent".to_owned()),
+            );
+            flat.after_parse();
+            GeminiNativeBuilder::default()
+                .fill(&AttemptDraft::from_shared(Arc::new(flat)), &ctx)
+                .unwrap()
+                .transport_envelope
+                .unwrap()
+        };
+
+        // 1. Multimodal inlineData input + custom system prompt in zero vs official_full
+        let off_img = build_env("official_full", false);
+        let zero_img = build_env("zero", false);
+        assert_eq!(zero_img["system_prompt_mode"], "zero");
+        assert_eq!(zero_img["custom_agent_profile"], "coding-agent");
+        assert_eq!(
+            zero_img["body"]["contents"], off_img["body"]["contents"],
+            "zero mode must preserve inlineData contents identically to official_full"
+        );
+        assert_eq!(
+            zero_img["body"]["contents"][0]["parts"][0]["inlineData"]["data"],
+            png_b64
+        );
+
+        // 2. OpenAI `image_generation` tool bridge in zero vs official_full (`["TEXT", "IMAGE"]`)
+        let off_gen = build_env("official_full", true);
+        let zero_gen = build_env("zero", true);
+        assert_eq!(zero_gen["system_prompt_mode"], "zero");
+        assert_eq!(zero_gen["custom_agent_profile"], "coding-agent");
+        assert_eq!(
+            zero_gen["body"]["generationConfig"], off_gen["body"]["generationConfig"],
+            "zero mode must bridge image_generation identically to official_full"
+        );
+        assert_eq!(
+            zero_gen["body"]["generationConfig"]["responseModalities"],
+            json!(["TEXT", "IMAGE"])
+        );
+        assert!(
+            zero_gen["body"].get("tools").is_none(),
+            "image_generation server tool must not leak into Gemini tools[]"
+        );
+
+        // 3. Explicit Gemini `responseModalities: ["IMAGE"]` + `imageConfig` in zero vs official_full
+        let build_explicit_img = |preset: &str| {
+            let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-img-explicit");
+            ctx.persona_preset = Some(CompactString::from(preset));
+            let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Gemini,
+                "gemini-3.1-flash-image",
+                true,
+            ));
+            flat.directives
+                .push(gateway_ir::SystemDirective::custom_leading(
+                    "Draw a crisp red letter A.",
+                ));
+            flat.items.push(FlatItem::user_text(0, "Generate now."));
+            flat.passthrough.gemini_generation_config = Some(json!({
+                "responseModalities": ["IMAGE"],
+                "imageConfig": { "aspectRatio": "1:1" }
+            }));
+            flat.passthrough
+                .extra_fields
+                .insert("acp_admission_v1".to_owned(), Value::Bool(true));
+            flat.passthrough
+                .extra_fields
+                .insert("acp_custom_agent_v1".to_owned(), Value::Bool(true));
+            flat.passthrough.extra_fields.insert(
+                "custom_agent_profile".to_owned(),
+                Value::String("coding-agent".to_owned()),
+            );
+            flat.after_parse();
+            GeminiNativeBuilder::default()
+                .fill(&AttemptDraft::from_shared(Arc::new(flat)), &ctx)
+                .unwrap()
+                .transport_envelope
+                .unwrap()
+        };
+        let off_explicit = build_explicit_img("official_full");
+        let zero_explicit = build_explicit_img("zero");
+        assert_eq!(zero_explicit["system_prompt_mode"], "zero");
+        assert_eq!(zero_explicit["custom_agent_profile"], "coding-agent");
+        assert_eq!(
+            zero_explicit["body"]["generationConfig"],
+            off_explicit["body"]["generationConfig"]
+        );
+        assert_eq!(
+            zero_explicit["body"]["generationConfig"]["responseModalities"],
+            json!(["IMAGE"])
+        );
     }
 }

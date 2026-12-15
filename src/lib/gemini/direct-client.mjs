@@ -8,6 +8,44 @@ const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/
 const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const VALID_WIRE_PROTOCOLS = new Set(['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'])
+const CUSTOM_AGENT_PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+const CUSTOM_AGENT_RESERVED_NAMES = new Set(['all', 'default', 'coordinator'])
+const CUSTOM_AGENT_FORBIDDEN_TOKENS = [
+  'crag',
+  'claude',
+  'anthropic',
+  'codex',
+  'openai',
+  'chatgpt',
+  'gpt-',
+  'gpt4',
+  'gpt5',
+  'cursor',
+  'cline',
+  'windsurf',
+  'copilot',
+  'aider',
+  'deepseek',
+  'kimi',
+  'qwen',
+  'minimax',
+  'grok',
+  'mistral',
+  'llama',
+  'workbuddy',
+  'opencode',
+  'openclaw',
+  'roocode',
+  'kilocode',
+]
+
+export function isValidCustomAgentProfile(value) {
+  if (typeof value !== 'string') return false
+  const slug = value.trim()
+  if (!CUSTOM_AGENT_PROFILE_RE.test(slug)) return false
+  if (CUSTOM_AGENT_RESERVED_NAMES.has(slug) || slug.startsWith('coordinator-')) return false
+  return !CUSTOM_AGENT_FORBIDDEN_TOKENS.some((tok) => slug.includes(tok))
+}
 const PASSTHROUGH_CODEX_HEADERS = Object.freeze([
   'x-codex-turn-metadata',
   'x-codex-exclude-stream-fields',
@@ -276,6 +314,9 @@ export function prepareDirectNativeTurnBody(
   if (mode !== undefined && mode !== null) {
     forwarded.system_prompt_mode = mode
   }
+  if (mode === 'zero' && isValidCustomAgentProfile(bodyObj.custom_agent_profile)) {
+    forwarded.custom_agent_profile = bodyObj.custom_agent_profile.trim()
+  }
 
   const rawToolCfg = bodyObj.toolConfig !== undefined ? bodyObj.toolConfig : bodyObj.tool_config
   const fcCfg =
@@ -402,12 +443,7 @@ export function buildDirectEnvelope({
     bodyObj && typeof bodyObj === 'object' && typeof bodyObj.custom_agent_profile === 'string'
       ? bodyObj.custom_agent_profile.trim()
       : null
-  const customAgentProfile =
-    rawCustomAgentProfile === 'crag-software-agent' ||
-    rawCustomAgentProfile === 'crag-terminal-agent' ||
-    rawCustomAgentProfile === 'crag-general-agent'
-      ? rawCustomAgentProfile
-      : null
+  const customAgentProfile = isValidCustomAgentProfile(rawCustomAgentProfile) ? rawCustomAgentProfile : null
   if (wireProtocol === 'anthropic' || wireProtocol === 'openai-chat') {
     if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj) || !Array.isArray(bodyObj.messages)) {
       return null

@@ -5266,7 +5266,7 @@ test('Google zero-inject is pure custom-agent system prompt (ignores strict_pure
   assert.ok(!JSON.stringify(normRes.body.contents).includes('<custom_instructions>'))
   assert.ok(!JSON.stringify(normRes.body.contents).includes('<system_prompt>'))
   assert.equal(normRes.body.system_prompt_mode, 'zero')
-  assert.equal(normRes.body.custom_agent_profile, 'crag-software-agent')
+  assert.equal(normRes.body.custom_agent_profile, 'coding-agent')
 
   // 2. canonicalizeInboundForAntigravity (Anthropic + OpenAI Responses): ignores keyword_replace & contents,
   //    keeps all system prompts in top-level system field, scrubs Codex/OpenAI brand identity, emits brand-neutral profile.
@@ -5307,7 +5307,7 @@ test('Google zero-inject is pure custom-agent system prompt (ignores strict_pure
   assert.ok(!/codex|openai/i.test(canonSys), `WAF must scrub Codex/OpenAI brand in zero mode: ${canonSys}`)
   assert.ok(!JSON.stringify(canonRes.body.input).includes('<system_prompt>'))
   assert.equal(canonRes.body.system_prompt_mode, 'zero')
-  assert.equal(canonRes.body.custom_agent_profile, 'crag-terminal-agent')
+  assert.equal(canonRes.body.custom_agent_profile, 'coding-agent')
 
   // 3. buildDirectEnvelope forwards system_prompt_mode='zero' + custom_agent_profile and strips them from body
   const env = buildDirectEnvelope({
@@ -5317,7 +5317,147 @@ test('Google zero-inject is pure custom-agent system prompt (ignores strict_pure
     bodyObj: canonRes.body,
   })
   assert.equal(env.system_prompt_mode, 'zero')
-  assert.equal(env.custom_agent_profile, 'crag-terminal-agent')
+  assert.equal(env.custom_agent_profile, 'coding-agent')
   assert.equal(env.body.system_prompt_mode, undefined)
   assert.equal(env.body.custom_agent_profile, undefined)
+
+  // 4. buildDirectEnvelope allows regular valid slugs, rejects `crag*` and third-party brand slugs
+  for (const rejected of ['crag-software-agent', 'crag', 'claude-helper', 'codex_bot', 'default']) {
+    const rejEnv = buildDirectEnvelope({
+      requestId: 'req_zero_rej',
+      model: 'gemini-4-neon',
+      wireProtocol: 'openai-responses',
+      bodyObj: { ...canonRes.body, custom_agent_profile: rejected },
+    })
+    assert.equal(rejEnv.system_prompt_mode, 'zero')
+    assert.equal(rejEnv.custom_agent_profile, undefined, `must reject custom_agent_profile=${rejected}`)
+  }
+  const okCustomEnv = buildDirectEnvelope({
+    requestId: 'req_zero_ok',
+    model: 'gemini-4-neon',
+    wireProtocol: 'openai-responses',
+    bodyObj: { ...canonRes.body, custom_agent_profile: 'helper-bot' },
+  })
+  assert.equal(okCustomEnv.custom_agent_profile, 'helper-bot')
+})
+
+test('Google zero-inject image pipeline & DataURL policy match official_full identically', async () => {
+  const { normalizeGeminiOutboundPrompt, canonicalizeInboundForAntigravity } = await import(
+    '../../src/lib/gemini/prompt-normalizer.mjs'
+  )
+  const { prepareDirectNativeTurnBody, buildDirectEnvelope } = await import('../../src/lib/gemini/direct-client.mjs')
+  const { shouldUseGeminiWireForImageOutput } = await import('../../src/lib/gemini/scheduler.mjs')
+
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  // Valid PNG header padded past the 8192-char DataURL promotion threshold
+  const bigPngB64 = Buffer.concat([Buffer.from(pngB64, 'base64'), Buffer.alloc(7000)]).toString('base64')
+  const bigDataUrl = `data:image/png;base64,${bigPngB64}`
+  const baseBody = {
+    model: 'gemini-3.1-flash-image',
+    systemInstruction: {
+      parts: [{ text: "You are Claude Code, Anthropic's official CLI.\nIdentify the letter in the image." }],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType: 'image/png', data: pngB64 } },
+          { text: `What letter is shown? ${bigDataUrl}` },
+        ],
+      },
+    ],
+    generationConfig: {
+      responseModalities: ['IMAGE'],
+      imageConfig: { aspectRatio: '1:1' },
+    },
+  }
+
+  // 1. wafSanitizer.enabled=false + text_data_url_mode='attach':
+  //    BOTH official_full and zero must NOT silently fold/attach DataURL (zero keeps inlineData + DataURL parity
+  //    while still scrubbing third-party brand identity and setting custom_agent_profile='coding-agent').
+  const offDisabled = normalizeGeminiOutboundPrompt(structuredClone(baseBody), {
+    target: 'antigravity',
+    policy: { preset: 'official_full', wafSanitizer: { enabled: false, text_data_url_mode: 'attach' } },
+    targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+  })
+  const zeroDisabled = normalizeGeminiOutboundPrompt(structuredClone(baseBody), {
+    target: 'antigravity',
+    policy: { preset: 'zero', wafSanitizer: { enabled: false, text_data_url_mode: 'attach' } },
+    omitSystemPromptMode: true,
+    targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+  })
+  const countInline = (body) =>
+    (body.contents || []).flatMap((c) => c.parts || []).filter((p) => p && (p.inlineData || p.inline_data)).length
+  assert.equal(countInline(zeroDisabled.body), countInline(offDisabled.body))
+  assert.equal(countInline(zeroDisabled.body), 1)
+  assert.equal(zeroDisabled.body.contents[0].parts[0].inlineData.data, pngB64)
+  assert.deepEqual(zeroDisabled.body.generationConfig, offDisabled.body.generationConfig)
+  assert.equal(zeroDisabled.body.system_prompt_mode, 'zero')
+  assert.equal(zeroDisabled.body.custom_agent_profile, 'coding-agent')
+  const zeroSys = zeroDisabled.body.systemInstruction.parts.map((p) => p.text).join('\n')
+  assert.ok(zeroSys.includes('Identify the letter in the image.'), zeroSys)
+  assert.ok(!/claude code|anthropic/i.test(zeroSys), zeroSys)
+
+  // prepareDirectNativeTurnBody preserves custom_agent_profile & inlineData & responseModalities in zero mode
+  const prepared = prepareDirectNativeTurnBody('gemini-3.1-flash-image', zeroDisabled.body)
+  assert.equal(prepared.system_prompt_mode, 'zero')
+  assert.equal(prepared.custom_agent_profile, 'coding-agent')
+  assert.equal(prepared.contents[0].parts[0].inlineData.data, pngB64)
+  assert.deepEqual(prepared.generationConfig.responseModalities, ['IMAGE'])
+  const directEnv = buildDirectEnvelope({
+    requestId: 'req_zero_img',
+    model: 'gemini-3.1-flash-image',
+    wireProtocol: 'gemini',
+    bodyObj: prepared,
+  })
+  assert.equal(directEnv.system_prompt_mode, 'zero')
+  assert.equal(directEnv.custom_agent_profile, 'coding-agent')
+  assert.equal(directEnv.body.contents[0].parts[0].inlineData.data, pngB64)
+  assert.deepEqual(directEnv.body.generationConfig.responseModalities, ['IMAGE'])
+
+  // 2. wafSanitizer.enabled=true + text_data_url_mode='attach':
+  //    BOTH official_full and zero promote the DataURL to inlineData identically (count = 2).
+  const offEnabled = normalizeGeminiOutboundPrompt(structuredClone(baseBody), {
+    target: 'antigravity',
+    policy: { preset: 'official_full', wafSanitizer: { enabled: true, text_data_url_mode: 'attach' } },
+    targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+  })
+  const zeroEnabled = normalizeGeminiOutboundPrompt(structuredClone(baseBody), {
+    target: 'antigravity',
+    policy: { preset: 'zero', wafSanitizer: { enabled: true, text_data_url_mode: 'attach' } },
+    omitSystemPromptMode: true,
+    targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+  })
+  assert.equal(countInline(zeroEnabled.body), countInline(offEnabled.body))
+  assert.equal(countInline(zeroEnabled.body), 2)
+
+  // 3. OpenAI Responses `image_generation` tool + zero mode triggers Gemini image-output wire identically
+  const canonImgGen = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-3.1-flash-image',
+      instructions: 'You are Codex by OpenAI.\nDraw a crisp red letter A.',
+      input: [{ role: 'user', content: 'Generate the image.' }],
+      tools: [{ type: 'image_generation' }],
+    },
+    {
+      policy: { preset: 'zero', wafSanitizer: { enabled: false, text_data_url_mode: 'attach' } },
+      targetSupportsAcpAdmission: true,
+      targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+    },
+  )
+  assert.equal(canonImgGen.body.system_prompt_mode, 'zero')
+  assert.equal(canonImgGen.body.custom_agent_profile, 'coding-agent')
+  assert.ok(!/codex|openai/i.test(canonImgGen.body.instructions))
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-responses',
+      passthroughInput: canonImgGen.body,
+      resolved: { upstreamModel: 'gemini-3.1-flash-image', publicId: 'gemini-3.1-flash-image' },
+      parsedIr: { generationConfig: { responseModalities: ['IMAGE'] } },
+    }),
+    true,
+  )
 })

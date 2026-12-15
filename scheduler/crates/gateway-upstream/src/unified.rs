@@ -906,6 +906,172 @@ fn append_collected_blocks_to_items(items: &mut Vec<FlatItem>, blocks: &[FlatBlo
 
 const GEMINI_TOOL_CONTINUATION_TTL: Duration = Duration::from_secs(30 * 60);
 const GEMINI_TOOL_CONTINUATION_MAX: usize = 2048;
+const GEMINI_SESSION_PRESET_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const GEMINI_SESSION_PRESET_MAX: usize = 4096;
+
+fn normalize_frozen_gemini_preset(raw: Option<&str>) -> CompactString {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .as_str()
+    {
+        "zero" | "0" | "replace" | "zero-inject" | "0-inject" | "0inject" | "override" => {
+            CompactString::const_new("zero")
+        }
+        _ => CompactString::const_new("official_full"),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StoredSessionPreset {
+    preset: CompactString,
+    updated_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct GeminiSessionPresetInner {
+    next_seq: u64,
+    entries: HashMap<String, StoredSessionPreset>,
+    order: VecDeque<(String, u64)>,
+}
+
+impl GeminiSessionPresetInner {
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((key, seq)) = self.order.front() {
+            match self.entries.get(key) {
+                None => {
+                    self.order.pop_front();
+                }
+                Some(stored) if stored.seq != *seq => {
+                    self.order.pop_front();
+                }
+                Some(stored)
+                    if now.duration_since(stored.updated_at) > GEMINI_SESSION_PRESET_TTL
+                        || self.entries.len() > GEMINI_SESSION_PRESET_MAX =>
+                {
+                    let (k, _) = self.order.pop_front().unwrap();
+                    self.entries.remove(&k);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn get_fresh(&mut self, key: &str, now: Instant) -> Option<CompactString> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|s| now.duration_since(s.updated_at) > GEMINI_SESSION_PRESET_TTL);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let preset = self.entries.get(key)?.preset.clone();
+        let seq = self.bump_seq();
+        self.entries.insert(
+            key.to_owned(),
+            StoredSessionPreset {
+                preset: preset.clone(),
+                updated_at: now,
+                seq,
+            },
+        );
+        self.order.push_back((key.to_owned(), seq));
+        self.prune(now);
+        Some(preset)
+    }
+
+    fn upsert(&mut self, key: String, preset: CompactString, now: Instant) {
+        let seq = self.bump_seq();
+        self.entries.insert(
+            key.clone(),
+            StoredSessionPreset {
+                preset,
+                updated_at: now,
+                seq,
+            },
+        );
+        self.order.push_back((key, seq));
+        self.prune(now);
+    }
+}
+
+/// Per-session frozen CRAGGemini prompt preset (`"official_full"` vs `"zero"`).
+/// Turn 1 freezes the active global preset so in-flight sessions keep their original mode
+/// across multi-turn chats & tool continuations when the operator toggles the global mode,
+/// while brand-new sessions pick up the latest global mode.
+#[derive(Default)]
+pub struct GeminiSessionPresetStore {
+    inner: Mutex<GeminiSessionPresetInner>,
+}
+
+impl GeminiSessionPresetStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolve a previously frozen preset for `(session_key, conv_id)` or freeze `default_preset`.
+    pub fn resolve_or_freeze(
+        &self,
+        session_key: Option<&str>,
+        conv_id: Option<&str>,
+        default_preset: Option<&str>,
+    ) -> CompactString {
+        let fallback = normalize_frozen_gemini_preset(default_preset);
+        let sk = session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("s:{s}"));
+        let ck = conv_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("c:{s}"));
+        if sk.is_none() && ck.is_none() {
+            return fallback;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return fallback;
+        };
+        let now = Instant::now();
+        let existing = ck
+            .as_deref()
+            .and_then(|k| guard.get_fresh(k, now))
+            .or_else(|| sk.as_deref().and_then(|k| guard.get_fresh(k, now)));
+        let chosen = existing.unwrap_or(fallback);
+        if let Some(k) = sk {
+            guard.upsert(k, chosen.clone(), now);
+        }
+        if let Some(k) = ck {
+            guard.upsert(k, chosen.clone(), now);
+        }
+        chosen
+    }
+
+    /// Mirror a turn's frozen preset onto a newly reported upstream `conversation_id`.
+    pub fn remember_conv_id(&self, conv_id: &str, preset: Option<&str>) {
+        let trimmed = conv_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        guard.upsert(
+            format!("c:{trimmed}"),
+            normalize_frozen_gemini_preset(preset),
+            now,
+        );
+    }
+}
 
 /// Sticky tool-continuation binding recorded when CRAGGemini emits tool call(s)
 /// with `awaiting_tool_results: true`. Lets subsequent zero-token local tool-drain
@@ -8934,6 +9100,28 @@ impl FailoverRunner {
                         .filter(|s| !s.is_empty())
                         .or(effective_pre_session_id.as_deref())
                 };
+                if target_channel == TargetChannel::GeminiCrag && !is_ephemeral_probe {
+                    let freeze_session_key = prefix_session_seed.map(|seed| {
+                        format!(
+                            "{}:{}:{}:{}",
+                            ctx.api_key.id,
+                            origin_pool_id,
+                            slot_ctx.reset_generation,
+                            seed.trim()
+                        )
+                    });
+                    let freeze_conv_id = attempt_continuation_binding
+                        .as_ref()
+                        .map(|b| b.conversation_id.as_str());
+                    if freeze_session_key.is_some() || freeze_conv_id.is_some() {
+                        let frozen = self.gemini_session_presets().resolve_or_freeze(
+                            freeze_session_key.as_deref(),
+                            freeze_conv_id,
+                            slot_ctx.persona_preset.as_deref(),
+                        );
+                        slot_ctx.persona_preset = Some(frozen);
+                    }
+                }
                 if target_channel == TargetChannel::GeminiCrag
                     && !turn_binding.is_some_and(|entry| entry.api_key)
                     && !gemini_waf_cfg.waf_enabled
@@ -11026,6 +11214,18 @@ impl FailoverRunner {
                                 .and_then(|m| m.conversation_id.as_deref())
                                 .and_then(|s| session_id_for_log(Some(s)))
                                 .or_else(|| attempt_outbound_session_id.clone());
+                            if target_channel == TargetChannel::GeminiCrag
+                                && !is_ephemeral_probe
+                                && !is_gemini_compact
+                            {
+                                if let Some(cid) = effective_outbound_session_id
+                                    .as_deref()
+                                    .filter(|s| is_valid_gemini_conversation_id(s))
+                                {
+                                    self.gemini_session_presets()
+                                        .remember_conv_id(cid, slot_ctx.persona_preset.as_deref());
+                                }
+                            }
                             let gemini_log_action = finalize_gemini_tool_continuation(
                                 self.gemini_tool_continuations(),
                                 target_channel,
@@ -12593,6 +12793,9 @@ impl FailoverRunner {
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
                     let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
+                    let gemini_preset_store = Arc::clone(self.gemini_session_presets());
+                    let stream_frozen_preset = slot_ctx.persona_preset.clone();
+                    let stream_is_ephemeral_probe = is_ephemeral_probe;
                     let stream_continuation_binding = attempt_continuation_binding;
                     let stream_continuation_call_ids = attempt_continuation_call_ids.clone();
                     let stream_has_trailing_tool_results = has_trailing_tool_results;
@@ -13197,6 +13400,18 @@ impl FailoverRunner {
                                 &usage,
                             )
                         };
+                        if target_channel == TargetChannel::GeminiCrag
+                            && !stream_is_ephemeral_probe
+                            && !is_gemini_compact
+                        {
+                            if let Some(cid) = effective_outbound_session
+                                .as_deref()
+                                .filter(|s| is_valid_gemini_conversation_id(s))
+                            {
+                                gemini_preset_store
+                                    .remember_conv_id(cid, stream_frozen_preset.as_deref());
+                            }
+                        }
                         match gemini_log_action {
                             GeminiTurnLogAction::Normal => {
                                 record_usage_and_billing_standalone(
@@ -27859,5 +28074,33 @@ mod tests {
         });
 
         srv.abort();
+    }
+
+    #[test]
+    fn gemini_session_preset_store_freezes_existing_session_and_uses_latest_for_new() {
+        let store = GeminiSessionPresetStore::new();
+        // Turn 1 of Session A starts while global preset is official_full -> frozen to official_full
+        let turn1 = store.resolve_or_freeze(Some("k1:pool1:0:sess-a"), None, Some("official_full"));
+        assert_eq!(turn1.as_str(), "official_full");
+        // Upstream reports conversation_id for Session A
+        store.remember_conv_id("conv_session_a_01", Some(turn1.as_str()));
+
+        // Operator flips global preset to "zero"
+        // Turn 2 of Session A (by session key) keeps frozen official_full
+        let turn2 = store.resolve_or_freeze(Some("k1:pool1:0:sess-a"), None, Some("zero"));
+        assert_eq!(turn2.as_str(), "official_full");
+
+        // Tool-continuation of Session A (by conversation_id only) also keeps frozen official_full
+        let tool_cont = store.resolve_or_freeze(None, Some("conv_session_a_01"), Some("zero"));
+        assert_eq!(tool_cont.as_str(), "official_full");
+
+        // Brand-new Session B picks up and freezes the new global preset "zero"
+        let sess_b = store.resolve_or_freeze(Some("k1:pool1:0:sess-b"), None, Some("zero"));
+        assert_eq!(sess_b.as_str(), "zero");
+
+        // Subsequent flip back to official_full does not affect Session B
+        let sess_b_turn2 =
+            store.resolve_or_freeze(Some("k1:pool1:0:sess-b"), None, Some("official_full"));
+        assert_eq!(sess_b_turn2.as_str(), "zero");
     }
 }

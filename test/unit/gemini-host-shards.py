@@ -2495,3 +2495,73 @@ with tempfile.TemporaryDirectory(prefix="gemini-outbound-align-") as oa_tmp:
     host_src = (ROOT / "scripts" / "gemini-host.py").read_text(encoding="utf-8")
     assert "127.0.0.1 12345 127.0.0.1 22" not in host_src
 print("OUTBOUND_ALIGN_HOST_OK")
+
+# 16. Nested bwrap inode preservation hotfix + default_system_prompt_mode + coding-agent validation
+with tempfile.TemporaryDirectory() as tmp_ino:
+    ino_dir = Path(tmp_ino)
+    dir_fd = impl._open_dir_fd_nofollow(ino_dir)
+    try:
+        # 16a. Same-content write preserves exact inode (prevents st_nlink=0 ENOENT in nested bwrap)
+        impl._atomic_write_bytes_in_dir_fd(dir_fd, "timezone", b"UTC\n", mode=0o644)
+        st1 = os.lstat("timezone", dir_fd=dir_fd)
+        impl._atomic_write_bytes_in_dir_fd(dir_fd, "timezone", b"UTC\n", mode=0o644)
+        st2 = os.lstat("timezone", dir_fd=dir_fd)
+        assert st1.st_ino == st2.st_ino, f"expected preserved inode: {st1.st_ino} != {st2.st_ino}"
+
+        # Mode reconciliation on identical bytes still preserves inode
+        impl._atomic_write_bytes_in_dir_fd(dir_fd, "timezone", b"UTC\n", mode=0o640)
+        st3 = os.lstat("timezone", dir_fd=dir_fd)
+        assert st3.st_ino == st1.st_ino
+        assert (st3.st_mode & 0o777) == 0o640
+
+        # Changed content replaces atomically and updates bytes
+        impl._atomic_write_bytes_in_dir_fd(dir_fd, "timezone", b"America/New_York\n", mode=0o644)
+        assert (ino_dir / "timezone").read_bytes() == b"America/New_York\n"
+
+        # Symlink target is still refused with ELOOP
+        (ino_dir / "real-target").write_bytes(b"UTC\n")
+        os.symlink("real-target", ino_dir / "link-tz")
+        try:
+            impl._atomic_write_bytes_in_dir_fd(dir_fd, "link-tz", b"UTC\n", mode=0o644)
+            raise AssertionError("expected ELOOP on symlink target")
+        except OSError as err:
+            assert err.errno == errno.ELOOP, err
+    finally:
+        os.close(dir_fd)
+
+    # 16b. default_system_prompt_mode policy normalization, kernel.json gating, and /internal/v1/policy patch
+    pol_zero = impl.normalize_runtime_policy({"default_system_prompt_mode": "zero"})
+    assert pol_zero["default_system_prompt_mode"] == "zero"
+    pol_off = impl.normalize_runtime_policy({"default_system_prompt_mode": "official_full"})
+    assert pol_off["default_system_prompt_mode"] == "official_full"
+
+    patch_with_cap = impl.runtime_policy_to_kernel_patch(
+        pol_zero, capabilities=["acp_custom_agent_v1"], version="0.6.40"
+    )
+    assert patch_with_cap.get("default_system_prompt_mode") == "zero"
+    patch_without_cap = impl.runtime_policy_to_kernel_patch(
+        pol_zero, capabilities=["acp_admission_v1"], version="0.6.40"
+    )
+    assert "default_system_prompt_mode" not in patch_without_cap
+
+    kcfg_with = {"run_dir": "/tmp/craggemini", "default_system_prompt_mode": "zero"}
+    impl.strip_unsupported_kernel_policy(kcfg_with, "0.6.40", capabilities=["acp_custom_agent_v1"])
+    assert kcfg_with.get("default_system_prompt_mode") == "zero"
+    kcfg_without = {"run_dir": "/tmp/craggemini", "default_system_prompt_mode": "zero"}
+    impl.strip_unsupported_kernel_policy(kcfg_without, "0.6.40", capabilities=["acp_admission_v1"])
+    assert "default_system_prompt_mode" not in kcfg_without
+
+    # 16c. coding-agent and regular slugs accepted; crag* and third-party brand slugs rejected
+    native_loader = importlib.machinery.SourceFileLoader(
+        "gemini_host_native_check", str(ROOT / "scripts" / "gemini_host_native.py")
+    )
+    native_spec = importlib.util.spec_from_loader(native_loader.name, native_loader)
+    native_mod = importlib.util.module_from_spec(native_spec)
+    native_loader.exec_module(native_mod)
+    for ok_slug in ("coding-agent", "helper-bot", "review_agent_2"):
+        assert impl._valid_acp_agent_name(ok_slug), ok_slug
+        assert native_mod._valid_custom_agent_profile(ok_slug), ok_slug
+    for bad_slug in ("crag-software-agent", "crag-terminal-agent", "crag-general-agent", "crag", "claude-bot", "codex-agent", "default", "coordinator-1"):
+        assert not impl._valid_acp_agent_name(bad_slug), bad_slug
+        assert not native_mod._valid_custom_agent_profile(bad_slug), bad_slug
+print("INODE_AND_CODING_AGENT_POLICY_OK")

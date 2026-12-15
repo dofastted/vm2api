@@ -373,6 +373,7 @@ export function SystemPromptWorkspace({
           onChange({
             ...compat,
             persona_preset: 'zero',
+            craggemini_persona_preset: 'zero',
             persona_templates: personaTemplatesPayload(drafts),
           })
         }
