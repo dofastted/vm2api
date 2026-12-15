@@ -3791,6 +3791,7 @@ export class SchedulerRuntime {
       codex_quota: {
         limit_5h: codexQuota.limit_5h,
         limit_7d: codexQuota.limit_7d,
+        ...(codexQuota.new_session_ratio ? { new_session_ratio: codexQuota.new_session_ratio } : {}),
       },
       anthropic_quota: anthropicQuota,
       credential_health: normalizeCredentialHealthPolicy(routing),

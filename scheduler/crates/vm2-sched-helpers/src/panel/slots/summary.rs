@@ -703,13 +703,20 @@ pub fn normalize_openai_quota_policy(raw: Option<&Value>) -> Value {
             _ => def,
         }
     };
-    json!({
+    let mut result = json!({
         "limit_5h": num(ratio("limit_5h", 1.0)),
         "limit_7d": num(ratio("limit_7d", 1.0)),
         "max_concurrency": num(int_clamp("max_concurrency", 1.0, 256.0, 2.0)),
         "max_rpm": num(int_clamp("max_rpm", 0.0, 1_000_000.0, 0.0)),
         "max_sessions": num(int_clamp("max_sessions", 0.0, 256.0, 0.0)),
-    })
+    });
+    if let Some(value) = at(src, "new_session_ratio")
+        .and_then(Value::as_f64)
+        .filter(|v| (0.3..=1.0).contains(v))
+    {
+        result["new_session_ratio"] = num(value);
+    }
+    result
 }
 
 /// `effectiveOpenAIPolicy(vm, globalPolicy)` (`src/lib/pool/openai-quota-policy.mjs:161`).

@@ -1096,7 +1096,8 @@ export function computePendingCards(
         ),
       gates:
         dqOpenai.limit_5h !== sqOpenai.limit_5h ||
-        dqOpenai.limit_7d !== sqOpenai.limit_7d,
+        dqOpenai.limit_7d !== sqOpenai.limit_7d ||
+        (dqOpenai.new_session_ratio ?? 0) !== (sqOpenai.new_session_ratio ?? 0),
       concurrency: dqOpenai.max_concurrency !== sqOpenai.max_concurrency,
       rpm: dqOpenai.max_rpm !== sqOpenai.max_rpm,
       sessions: dqOpenai.max_sessions !== sqOpenai.max_sessions,

@@ -784,7 +784,14 @@ pub fn codex_quota(routing: &Value) -> Value {
             _ => 1.0,
         }
     };
-    json!({ "limit_5h": n(limit("limit_5h")), "limit_7d": n(limit("limit_7d")) })
+    let mut result = json!({ "limit_5h": n(limit("limit_5h")), "limit_7d": n(limit("limit_7d")) });
+    if let Some(value) = prop(src, "new_session_ratio")
+        .and_then(Value::as_f64)
+        .filter(|v| (0.3..=1.0).contains(v))
+    {
+        result["new_session_ratio"] = n(value);
+    }
+    result
 }
 
 /// `buildAnthropicQuotaPolicy(routing, dailyGateOverride)` (:774).

@@ -212,6 +212,18 @@ pub fn websocket(body: &Value) -> VResult {
         };
         for (k, v) in qm {
             match k.as_str() {
+                "new_session_ratio" => {
+                    if !v
+                        .as_f64()
+                        .as_ref()
+                        .is_some_and(|v| *v == 0.0 || (0.3..=1.0).contains(v))
+                    {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.new_session_ratio is invalid",
+                        ));
+                    }
+                }
                 "limit_5h" | "limit_7d" => {
                     let ok = matches!(v, Value::Number(n) if n.as_f64().is_some_and(|f| f.is_finite() && (0.3..=1.0).contains(&f)));
                     if !ok {

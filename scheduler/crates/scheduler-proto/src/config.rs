@@ -115,6 +115,9 @@ fn default_prompt_preset() -> CompactString {
 /// Serde field defaults (0.95) preserve legacy Rust admission when JSON omits the object.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodexQuotaPolicy {
+    /// Optional cutoff for new conversations only. Zero keeps legacy admission.
+    #[serde(default)]
+    pub new_session_ratio: f64,
     #[serde(default = "default_codex_quota_limit_5h")]
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
@@ -132,6 +135,7 @@ fn default_codex_quota_limit_7d() -> f64 {
 impl Default for CodexQuotaPolicy {
     fn default() -> Self {
         Self {
+            new_session_ratio: 0.0,
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
         }

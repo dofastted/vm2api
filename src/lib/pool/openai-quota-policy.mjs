@@ -60,6 +60,10 @@ export function normalizeOpenAIQuotaPolicy(raw = {}, { strict = false } = {}) {
       out[key] = normalizedValue(key, source[key], { strict })
     else out[key] = normalizedValue(key, source[key] ?? OPENAI_QUOTA_DEFAULTS[key], { strict: false })
   }
+  const ratio = finite(source.new_session_ratio)
+  if (ratio != null && ratio >= 0.3 && ratio <= 1) out.new_session_ratio = ratio
+  else if (strict && source.new_session_ratio != null && ratio !== 0)
+    throw new RangeError('codex.quota.new_session_ratio must be 0 or between 0.3 and 1')
   return out
 }
 
@@ -69,6 +73,13 @@ export function validateOpenAIQuotaPatch(raw = {}) {
   }
   const out = {}
   for (const key of Object.keys(raw)) {
+    if (key === 'new_session_ratio') {
+      const ratio = finite(raw[key])
+      if (ratio == null || (ratio !== 0 && (ratio < 0.3 || ratio > 1)))
+        throw new RangeError('codex.quota.new_session_ratio must be 0 or between 0.3 and 1')
+      out[key] = raw[key]
+      continue
+    }
     if (!FIELDS.includes(key)) throw new TypeError(`codex.quota.${key} is not supported`)
     out[key] = normalizedValue(key, raw[key], { strict: true })
   }
