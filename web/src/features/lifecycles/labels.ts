@@ -117,7 +117,7 @@ export const LIFECYCLE_END_REASON_ZH: Record<string, string> = {
   active: '正常可用',
   rate_limited_429: '429 限流',
   quota_gate_reached: '额度触线',
-  seats_full: '席位已满',
+  seats_full: '会话占位已满',
   quota_cooldown: '配额冷却',
   upstream_cooldown: '上游冷却',
   pool_throttled: '号池限流',

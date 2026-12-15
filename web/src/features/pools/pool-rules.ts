@@ -872,7 +872,7 @@ const EXCLUDED_REASON_LABELS: Record<string, string> = {
   key_scope: '超出 API Key 权限范围',
   tenant_mismatch: '租户隔离不匹配',
   member_disabled: '池成员已停用',
-  capacity_full: '并发/席位已满',
+  capacity_full: '请求/会话占位已满',
   new_session_blocked: '暂停接新会话（每日上限 / 保护区）',
   new_sessions_blocked: '暂停接新会话（每日上限 / 保护区）',
   daily_session_limit: '今日新会话上限',

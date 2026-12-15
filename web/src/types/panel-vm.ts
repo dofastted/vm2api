@@ -740,7 +740,7 @@ export type Vm = {
   /** 受限原因文案（后端归因表）。 */
   restriction_text?: string | null
   restriction_until?: number | null
-  /** `new_session`：只拦新会话，已入座会话照常（席位满、临近闸线）。 */
+  /** `new_session`：只拦新会话，已入座会话照常（会话占位已满、临近闸线）。 */
   restriction_scope?: 'slot' | 'new_session' | null
   /** 软受限：全池没有「开」的槽时新会话仍可落上来。 */
   restriction_soft?: boolean
@@ -893,7 +893,7 @@ export type Vm = {
   /** true = 本槽钉住 RPM；false = 跟随本平台全局默认。 */
   rpm_override?: boolean
   max_sessions_override?: boolean
-  /** Claude CLI native 执行位热准入上限，也是预调度的席位上限；内核固定预开 20。 */
+  /** Claude CLI native 会话占位热准入上限，也是预调度的会话占位上限；内核固定预开 20。 */
   session_slots?: number | null
   session_slots_override?: boolean
   /** Claude family mode root-session cap. */
@@ -1019,7 +1019,7 @@ export type Vm = {
   official_cc?: OfficialCcStatus
   /**
    * Codex 会话上限快照；`session_active`/`session_max` 是它的扁平化镜像。
-   * Claude 行不带这三项，席位看 `seats_*`。
+   * Claude 行不带这三项，会话占位看 `seats_*`。
    */
   sessions?: { active?: number; max?: number }
   session_active?: number
@@ -1032,13 +1032,13 @@ export type Vm = {
     target_rpm: number
     last_fatal_at: string | null
   } | null
-  /** 预调度席位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
+  /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   seats_used?: number | null
-  /** 席位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
+  /** 会话占位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
   seats_max?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
-  /** 在该 VM 上排队的请求数（等席位、并发、冷却 / RPM）。 */
+  /** 在该 VM 上排队的请求数（等会话占位、并发、冷却 / RPM）。 */
   queue_depth?: number | null
   /** Rust 调度器给出的实时候选排序名次（1 为下一席，null 表示未入池 / 不可用）。 */
   schedule_rank?: number | null
@@ -1079,7 +1079,7 @@ export type VmsListResponse = {
   main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
 }
 
-/** 单台 VM 的实时席位；缺席的 VM 表示空闲（全 0）。 */
+/** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
 export type PoolSeatLive = {
   seats_used: number
   seats_max: number
@@ -1090,7 +1090,7 @@ export type PoolSeatLive = {
   restricted?: boolean
   restrict_reasons?: string[]
   unavailable_reasons?: string[]
-  /** 正在这台 VM 上执行的请求数（含无席位探测与 pin）。 */
+  /** 正在这台 VM 上执行的请求数（含无会话占位探测与 pin）。 */
   inflight?: number
   /** 占着槽位的 session；旧帧可能没有。 */
   sessions?: SeatOccupant[]
@@ -1374,7 +1374,7 @@ export type VmActiveHours = {
   days?: number[]
 }
 
-/** VM 并发 / RPM / 席位上限跟随时的取值：并发与 RPM 来自分档，席位来自 `inference.session_slots`。 */
+/** VM 并发 / RPM / 会话占位上限跟随时的取值：并发与 RPM 来自分档，会话占位来自 `inference.session_slots`。 */
 export type VmSchedulingInherited = {
   max_concurrency: number
   max_rpm: number

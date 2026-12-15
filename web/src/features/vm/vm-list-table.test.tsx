@@ -461,16 +461,16 @@ describe('VM row interaction and health', () => {
           <VmSchedulingBlock vm={{ id: 'legacy' }} />
         </QueryClientProvider>
       )
-    ).toContain('关闭(子代理各占一个执行位)')
+    ).toContain('关闭(子代理各占一个会话占位)')
     const editor = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <VmSchedulingEditor vm={vm} />
       </QueryClientProvider>
     )
-    expect(editor).toContain('控制每台 VM 的物理执行位数')
+    expect(editor).toContain('控制每台 VM 的会话占位数')
     expect(editor).toContain('已成功对话在空闲窗口内保持粘性占座')
     expect(editor).toContain('跟随 · 6')
-    expect(editor).toMatch(/<select[^>]*aria-label="每会话子代理上限"/)
+    expect(editor).toMatch(/<select[^>]*aria-label="每个主会话的子代理上限"/)
     expect(editor).toContain('<option value="20">20</option>')
   })
   it('opens detail from a left button and exposes a separate expand control', () => {

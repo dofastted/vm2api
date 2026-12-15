@@ -88,7 +88,7 @@ function RackHeader({
             <dt className='text-[11.5px] text-muted-foreground'>
               {rack.vms.every((vm) => vm.gemini || isCodexVm(vm))
                 ? '在途请求'
-                : '执行位/在途'}
+                : '会话占位/在途'}
             </dt>
             <dd className='m-0 text-[15px] font-[620] tracking-[-0.015em] tabular-nums'>
               {t.seatsUnknown ? '—' : t.seatsUsed}/{t.seatsMax}

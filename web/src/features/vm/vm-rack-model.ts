@@ -16,7 +16,7 @@ import { fableRow } from '@/features/vm/usage-meter'
 
 /**
  * 顶层二态分区（可用 / 不可用）：
- * 受限（席位满 / 429 / 额度触线 / 冷却 / 熔断 / 休息时段）保留在「可用」内自动沉底，不拆独立区。
+ * 受限（会话占位已满 / 429 / 额度触线 / 冷却 / 熔断 / 休息时段）保留在「可用」内自动沉底，不拆独立区。
  */
 export type VmZone = PoolAvailabilityState
 export type VmZoneFilter = VmZone | 'all'

@@ -466,7 +466,7 @@ function extractError(result, { wrapHop = true } = {}) {
   ) {
     message = '本地 cli-hop 内核未就绪，请检查实例运行状态或尝试「恢复服务」；为避免触发 OAuth 额外计费未降级直连。'
   } else if (wrapHop && /no free slot|slot_busy/i.test(blob)) {
-    message = '实例本地并发已占满（非 Anthropic 上游故障），通常因前序中断会话尚未释放并发位所致。'
+    message = '实例本地并发已占满（非 Anthropic 上游故障），通常因前序中断会话尚未释放会话占位所致。'
   } else if (wrapHop && /provider error:.*connection error/i.test(blob)) {
     message = '实例本地内核连接失败（非 Anthropic 上游故障），已清理异常进程，可直接重试。'
   } else if (
