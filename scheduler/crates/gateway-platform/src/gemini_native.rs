@@ -1610,7 +1610,6 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
         "title",
         "description",
         "nullable",
-        "enum",
         "maxItems",
         "minItems",
         "properties",
@@ -1698,13 +1697,57 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
             }
         }
     }
-    if !out.contains_key("type")
-        && !out.contains_key("anyOf")
-        && (out.contains_key("properties") || depth == 0)
-    {
+    if !out.contains_key("type") && out.contains_key("properties") && !out.contains_key("anyOf") {
+        out.insert("type".into(), json!("object"));
+    }
+    string_only_enum(obj, &mut out);
+    if !out.contains_key("type") && !out.contains_key("anyOf") && depth == 0 {
         out.insert("type".to_owned(), Value::String("object".to_owned()));
     }
     Value::Object(out)
+}
+
+// Gemini rejects the entire function declaration if even a nested enum is not STRING.
+fn string_only_enum(schema: &Map<String, Value>, out: &mut Map<String, Value>) {
+    let constant;
+    let values = match (schema.get("enum"), schema.get("const")) {
+        (Some(Value::Array(values)), _) => values.as_slice(),
+        (None, Some(v @ (Value::String(_) | Value::Bool(_) | Value::Number(_)))) => {
+            constant = Value::String(v.as_str().map_or_else(|| v.to_string(), str::to_owned));
+            std::slice::from_ref(&constant)
+        }
+        _ => return,
+    };
+    if out
+        .get("type")
+        .and_then(Value::as_str)
+        .is_none_or(|t| t.eq_ignore_ascii_case("string"))
+    {
+        let strings: Vec<_> = values.iter().filter(|v| v.is_string()).cloned().collect();
+        if !strings.is_empty() {
+            out.entry("type").or_insert_with(|| json!("string"));
+            out.insert("enum".into(), Value::Array(strings));
+            return;
+        }
+    }
+    let allowed: Vec<_> = values
+        .iter()
+        .filter_map(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+            _ => None,
+        })
+        .take(16)
+        .collect();
+    if allowed.is_empty() {
+        return;
+    }
+    let hint = format!("Allowed values: {}", allowed.join(" | "));
+    let description = match out.get("description").and_then(Value::as_str) {
+        Some(desc) if !desc.is_empty() => format!("{desc} ({hint})"),
+        _ => hint,
+    };
+    out.insert("description".into(), Value::String(description));
 }
 
 fn forces_specific_tool(draft: &AttemptDraft) -> bool {

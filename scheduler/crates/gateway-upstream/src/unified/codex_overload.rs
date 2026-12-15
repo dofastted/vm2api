@@ -122,15 +122,24 @@ pub(super) fn enqueue_attempt(
             };
         }
         row.error_scope = Some("codex_upstream_overload".to_owned());
-        let mut details = json!({"overload_account": hit.account_hash, "upstream_code": hit.code});
+    } else if !logging {
+        return;
+    }
+    if overload.is_some() || upstream_body.is_some() {
+        let mut details = row
+            .error_details_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        if let Some(hit) = overload {
+            details["overload_account"] = Value::from(hit.account_hash.clone());
+            details["upstream_code"] = Value::from(hit.code);
+        }
         if let Some(body) = upstream_body.filter(|_| logging) {
             details["upstream_body"] = Value::from(body);
         }
         row.error_details_json = Some(details.to_string());
-    } else if !logging {
-        return;
-    } else if let Some(body) = upstream_body {
-        row.error_details_json = Some(json!({"upstream_body": body}).to_string());
     }
     sink.enqueue_attempt(row);
 }
