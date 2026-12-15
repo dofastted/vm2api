@@ -32,6 +32,9 @@ pub struct OpsInputs {
     pub api_keys: Option<Vec<Value>>,
     pub crag_licenses: Option<Vec<Value>>,
     pub efficiency_24h: Option<Value>,
+    /// #3846 `queryAccountOverloadBursts`: `None` = not queried (key absent), `Some(Null)` = the
+    /// read failed (a missing observation must not resolve a firing incident), else the rows.
+    pub account_overload_bursts: Option<Value>,
 }
 
 /// Internal snapshot keys Node keeps non-enumerable (`raw_vms`, pools' `all_members`).
@@ -262,6 +265,9 @@ pub fn build_operational_snapshot(
     out.insert("periods".into(), Value::Object(periods));
     out.insert("rpm".into(), inp.rpm.clone());
     out.insert("recent_5m".into(), inp.recent_5m.clone());
+    if let Some(b) = &inp.account_overload_bursts {
+        out.insert("account_overload_bursts".into(), b.clone());
+    }
     out.insert(
         "anthropic_400_recent".into(),
         a400.get("anthropic_400").cloned().unwrap_or(Value::Null),
@@ -1091,7 +1097,16 @@ impl Monitor {
                     }
                 }
                 if let Some(n) = self.noise() {
-                    let ev = n.evaluate(&op, &cfg, started).await;
+                    let unavailable: &[&str] = if cfg
+                        .pointer("/events/account_upstream_error_burst")
+                        == Some(&Value::Bool(true))
+                        && is_nullish(next_v.get("account_overload_bursts"))
+                    {
+                        &["account_upstream_error_burst"]
+                    } else {
+                        &[]
+                    };
+                    let ev = n.evaluate(&op, &cfg, started, unavailable).await;
                     for b in &ev.send_batches {
                         let msg = render_incident_message(&b.events, &cfg, &self.base_url);
                         let primary = &b.events[0];

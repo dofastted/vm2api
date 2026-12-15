@@ -866,11 +866,11 @@ pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
     la.cmp(&lb).then_with(|| b.cmp(a))
 }
 
-fn fmt_usd(v: Js<'_>) -> String {
+pub fn fmt_usd(v: Js<'_>) -> String {
     format!("${}", to_fixed(num0(v), 2))
 }
 
-fn fmt_tok(v: Js<'_>) -> String {
+pub fn fmt_tok(v: Js<'_>) -> String {
     let x = num0(v);
     if x >= 1_000_000.0 {
         return format!("{}m", to_fixed(x / 1_000_000.0, 1));
