@@ -44,9 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(run_gateway(cfg, route_ownership))
 }
 
-/// Leader: `apply_migrations` (refuses to start on failure, like Node's `applyPgMigrations`).
-/// Standby: `verify_migrations` under the same `pg_try_advisory_lock` key (waits out a leader or
-/// Node that is migrating, never writes); a checksum mismatch refuses to start, pending files warn.
+/// `applyPgMigrations` on boot for both roles, like Node's `openDatabaseAsync`: a leader and a
+/// blue-green standby (or a Node process) serialise on the same `pg_try_advisory_lock` key, so the
+/// one that gets it second finds nothing pending; a standby promoted later never runs on a schema
+/// missing its migrations. Checksum / registry failures refuse to start.
 async fn run_schema_migrations(cfg: &GatewayConfig) -> Result<(), Box<dyn std::error::Error>> {
     let store_cfg = cfg.to_store_config();
     if store_cfg
@@ -58,29 +59,13 @@ async fn run_schema_migrations(cfg: &GatewayConfig) -> Result<(), Box<dyn std::e
         return Ok(());
     }
     let opts = vm2_store::migrations::MigrateOptions::default();
-    if cfg.standby_start {
-        let report = vm2_store::migrations::verify_migrations(&store_cfg, &opts).await?;
-        if report.pending.is_empty() {
-            info!(
-                verified = report.verified,
-                non_canonical = report.non_canonical.len(),
-                "standby verified pg schema migrations"
-            );
-        } else {
-            warn!(
-                verified = report.verified,
-                pending = ?report.pending,
-                "standby found pending pg schema migrations; the leader applies them"
-            );
-        }
-    } else {
-        let applied = vm2_store::migrations::apply_migrations(&store_cfg, &opts).await?;
-        info!(
-            applied = applied.len(),
-            files = ?applied,
-            "pg schema migrations up to date"
-        );
-    }
+    let applied = vm2_store::migrations::apply_migrations(&store_cfg, &opts).await?;
+    info!(
+        standby = cfg.standby_start,
+        applied = applied.len(),
+        files = ?applied,
+        "pg schema migrations up to date"
+    );
     Ok(())
 }
 
