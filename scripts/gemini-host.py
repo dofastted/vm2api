@@ -11776,6 +11776,7 @@ class Host:
             proxy_url,
             "oauth_import",
             oauth_token=credential,
+            timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
             **extra,
         )
 

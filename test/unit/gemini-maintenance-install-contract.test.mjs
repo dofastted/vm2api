@@ -260,7 +260,7 @@ assert body['validation_url'] == 'https://forms.gle/test123', body
 maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
 patch_mod = load_mod('gemini_agy_patch_contract', 'scripts/gemini_agy_patch.py')
 assert patch_mod.AGY_DEFAULT_VERSION == '1.5.27'
-assert list(patch_mod.AGY_SUPPORTED) == ['1.5.27', '1.5.20']
+assert list(patch_mod.AGY_SUPPORTED) == ['1.5.31', '1.5.27', '1.5.20']
 assert maint_mod.classify_agy.__module__ == host_mod.classify_agy.__module__ == 'gemini_agy_patch'
 import tempfile
 with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:
