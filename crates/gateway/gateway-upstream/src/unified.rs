@@ -466,6 +466,18 @@ fn inbound_body_has_tools(val: &Value) -> bool {
     }
 }
 
+/// `true` when the attempt carries `video/*` media (top-level or inside a tool result); used to
+/// weight the Gemini first-byte budget for slow video sampling.
+fn draft_has_video(draft: &AttemptDraft) -> bool {
+    draft.items().iter().any(|it| match &it.block {
+        FlatBlock::Media(m) => m.kind == gateway_ir::MediaKind::Video,
+        FlatBlock::ToolResult { attachments, .. } => attachments
+            .iter()
+            .any(|m| m.kind == gateway_ir::MediaKind::Video),
+        _ => false,
+    })
+}
+
 const MAX_PREV_RESPONSES: usize = 2_048;
 const PREV_RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -14628,11 +14640,13 @@ impl FailoverRunner {
         {
             let (fb, idle) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
             // `timeout-scope.mjs`: long-context turns get a larger first-byte budget (never
-            // below the configured value).
+            // below the configured value), and video turns get the 2x video weight on top.
             let tokens =
                 crate::gemini_timeout_scope::estimate_input_tokens_from_raw(ctx.raw_body.as_ref());
+            let adaptive_fb =
+                crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens);
             (
-                crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens),
+                FailoverConfig::weight_gemini_first_byte_ms(adaptive_fb, draft_has_video(draft)),
                 idle,
             )
         } else {
@@ -17948,6 +17962,83 @@ fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gemini first-byte weighting: every inbound wire's real video shape (Gemini `inlineData`
+    /// / `fileData`, Chat `video_url`, Responses `input_file` video, tool-result video) flags the
+    /// attempt as video; audio-only and image turns keep the unweighted 180s-class budget.
+    #[test]
+    fn draft_has_video_detects_video_from_every_inbound_wire_shape() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::gemini::GeminiWireParser;
+        use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let headers = HeaderMap::new();
+        let has_video = |norm: NormalizedFlatRequest| {
+            draft_has_video(&AttemptDraft::from_shared(Arc::new(norm)))
+        };
+        let gem = |parts: Value| {
+            GeminiWireParser::new(Some("gemini-3-flash".to_owned()), false)
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({"contents": [{"role": "user", "parts": parts}]}))
+                        .unwrap(),
+                    &headers,
+                )
+                .unwrap()
+        };
+        let chat = |content: Value| {
+            OpenAiChatWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({"model": "gemini-3-flash",
+                        "messages": [{"role": "user", "content": content}]}))
+                    .unwrap(),
+                    &headers,
+                )
+                .unwrap()
+        };
+        let resp = |input: Value| {
+            OpenAiResponsesWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({"model": "gemini-3-flash", "input": input}))
+                        .unwrap(),
+                    &headers,
+                )
+                .unwrap()
+        };
+
+        assert!(has_video(gem(
+            json!([{"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}])
+        )));
+        assert!(has_video(gem(
+            json!([{"fileData": {"mimeType": "video/webm", "fileUri": "https://e.test/v.webm"}}])
+        )));
+        assert!(has_video(chat(
+            json!([{"type": "video_url", "video_url": {"url": "https://e.test/v.mp4"}}])
+        )));
+        assert!(has_video(chat(
+            json!([{"type": "file", "file": {"file_data": "data:video/mp4;base64,AAAA"}}])
+        )));
+        assert!(has_video(resp(
+            json!([{"type": "message", "role": "user", "content": [
+                {"type": "input_file", "filename": "clip.mov", "file_id": "file_v"}
+            ]}])
+        )));
+        assert!(has_video(resp(json!([
+            {"type": "function_call", "call_id": "c1", "name": "cam", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_file", "file_data": "data:video/mp4;base64,AAAA"}
+            ]}
+        ]))));
+
+        assert!(!has_video(gem(
+            json!([{"inlineData": {"mimeType": "audio/wav", "data": "AAAA"}}])
+        )));
+        assert!(!has_video(chat(json!([
+            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]))));
+        assert!(!has_video(resp(json!("plain text"))));
+    }
 
     /// The conversion encoder is the path a Responses stream actually takes today (the raw
     /// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both

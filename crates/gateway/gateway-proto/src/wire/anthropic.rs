@@ -288,6 +288,114 @@ pub(crate) fn split_data_url(url: &str) -> Option<(CompactString, String)> {
     Some((CompactString::from(mime), payload.to_owned()))
 }
 
+/// Builds an audio/video [`FlatMedia`] from an OpenAI-style reference (`data:` URL, remote
+/// `http(s)` URL, or bare base64 with an optional declared format / MIME). Local file references
+/// (`file://`, absolute/relative paths) are rejected: the multi-tenant server never reads disk.
+pub(crate) fn av_media_from_reference(
+    kind: MediaKind,
+    raw: &str,
+    declared: Option<&str>,
+    filename: Option<String>,
+) -> Option<FlatMedia> {
+    let src = raw.trim();
+    if src.is_empty() || gateway_ir::is_local_file_reference(src) {
+        return None;
+    }
+    let normalize = |m: &str| match kind {
+        MediaKind::Video => gateway_ir::normalize_gemini_video_mime(m),
+        _ => CompactString::from(normalize_inbound_audio_mime(m)),
+    };
+    let declared = declared.map(str::trim).filter(|s| !s.is_empty());
+    let (media_type, source) = if let Some((mime, data)) = split_data_url(src) {
+        let mime = if mime.contains('/') && mime != "application/octet-stream" {
+            mime
+        } else {
+            declared.map_or_else(|| normalize(""), normalize)
+        };
+        (normalize(&mime), MediaSource::Base64 { data })
+    } else if gateway_ir::is_remote_http_url_str(src) {
+        let mime = declared.map(normalize).unwrap_or_else(|| {
+            gateway_ir::audio_video_mime_from_name(src)
+                .filter(|(k, _)| *k == kind)
+                .map_or_else(|| normalize(""), |(_, m)| CompactString::const_new(m))
+        });
+        (
+            mime,
+            MediaSource::Url {
+                url: src.to_owned(),
+            },
+        )
+    } else if src.contains("://") {
+        return None;
+    } else {
+        (
+            declared.map_or_else(|| normalize(""), normalize),
+            MediaSource::Base64 {
+                data: src.to_owned(),
+            },
+        )
+    };
+    Some(FlatMedia {
+        kind,
+        media_type,
+        source,
+        detail: None,
+        filename,
+        context: None,
+        citations: None,
+        video_metadata: None,
+        media_resolution: None,
+    })
+}
+
+/// Inbound audio MIME: a bare OpenAI `format` token (`wav`, `mp3`, `m4a`, ...) becomes the
+/// matching `audio/*` MIME; full MIME strings are kept (lower-cased, parameters stripped).
+fn normalize_inbound_audio_mime(raw: &str) -> String {
+    let m = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if m.is_empty() {
+        return "audio/wav".to_owned();
+    }
+    if m.contains('/') {
+        return m;
+    }
+    match m.as_str() {
+        "mp3" | "mpga" => "audio/mpeg".to_owned(),
+        "m4a" => "audio/mp4".to_owned(),
+        "opus" | "oga" => "audio/ogg".to_owned(),
+        other => format!("audio/{other}"),
+    }
+}
+
+/// Classifies an OpenAI `file` / `input_file` attachment by declared MIME, then filename
+/// extension; anything that is not audio/video stays a `Document` (the historical default).
+pub(crate) fn classify_file_attachment(
+    mime: Option<&str>,
+    filename: Option<&str>,
+) -> (MediaKind, CompactString) {
+    if let Some(m) = mime.map(str::trim).filter(|m| m.contains('/')) {
+        let kind = gateway_ir::media_kind_from_mime(m);
+        if m != "application/octet-stream" || filename.is_none() {
+            return (kind, CompactString::from(m));
+        }
+    }
+    if let Some((kind, m)) = filename.and_then(gateway_ir::audio_video_mime_from_name) {
+        return (kind, CompactString::const_new(m));
+    }
+    (
+        MediaKind::Document,
+        CompactString::from(
+            mime.map(str::trim)
+                .filter(|m| m.contains('/'))
+                .unwrap_or("application/pdf"),
+        ),
+    )
+}
+
 /// Infers an image MIME type from a URL path extension, defaulting to `image/png`.
 pub(crate) fn guess_image_media_type(url: &str) -> CompactString {
     let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
@@ -2750,6 +2858,8 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         filename,
         context,
         citations,
+        video_metadata: None,
+        media_resolution: None,
     })
 }
 

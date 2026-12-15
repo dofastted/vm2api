@@ -3538,40 +3538,59 @@ fn wrap_gemini_function_response_object(output_text: &str, is_error: bool) -> Va
 }
 
 fn flat_media_to_gemini_part(media: &FlatMedia) -> Value {
-    let mime = if media.media_type.is_empty() {
-        match media.kind {
-            MediaKind::Image => "image/png",
-            MediaKind::Document => "application/pdf",
-            MediaKind::Audio => "audio/wav",
-            MediaKind::Video => "video/mp4",
-        }
-    } else {
-        media.media_type.as_str()
+    let raw = media.media_type.trim();
+    let mime: CompactString = match media.kind {
+        MediaKind::Audio => gateway_ir::normalize_gemini_audio_mime(raw),
+        MediaKind::Video => gateway_ir::normalize_gemini_video_mime(raw),
+        MediaKind::Image if raw.is_empty() => CompactString::const_new("image/png"),
+        MediaKind::Document if raw.is_empty() => CompactString::const_new("application/pdf"),
+        _ => CompactString::from(raw),
     };
 
-    match &media.source {
+    let mut part = match &media.source {
         MediaSource::Base64 { data } => json!({
             "inlineData": {
-                "mimeType": mime,
+                "mimeType": mime.as_str(),
                 "data": data,
             }
         }),
-        MediaSource::Text { data } => json!({
-            "text": data,
-        }),
-        MediaSource::Url { url } => json!({
+        MediaSource::Text { data } => {
+            return json!({
+                "text": data,
+            });
+        }
+        // Multi-tenant LFI guard: a local file URI is never forwarded as a `fileUri`.
+        MediaSource::Url { url: uri } | MediaSource::FileId { file_id: uri }
+            if gateway_ir::is_local_file_reference(uri) =>
+        {
+            return json!({ "text": format!("[Attached {mime}: local file reference rejected]") });
+        }
+        MediaSource::Url { url: uri } | MediaSource::FileId { file_id: uri } => json!({
             "fileData": {
-                "mimeType": mime,
-                "fileUri": url,
+                "mimeType": mime.as_str(),
+                "fileUri": uri,
             }
         }),
-        MediaSource::FileId { file_id } => json!({
-            "fileData": {
-                "mimeType": mime,
-                "fileUri": file_id,
+    };
+    if let Some(obj) = part.as_object_mut() {
+        if let Some(vm) = media.video_metadata.as_ref().filter(|v| !v.is_empty()) {
+            obj.insert(
+                "videoMetadata".to_owned(),
+                json!({
+                    "startOffset": vm.start_offset.as_deref(),
+                    "endOffset": vm.end_offset.as_deref(),
+                    "fps": vm.fps,
+                }),
+            );
+            if let Some(Value::Object(vmo)) = obj.get_mut("videoMetadata") {
+                vmo.retain(|_, v| !v.is_null());
             }
-        }),
+        }
+        if let Some(res) = &media.media_resolution {
+            obj.insert("mediaResolution".to_owned(), res.clone());
+        }
     }
+    part
 }
 
 fn build_gemini_direct_tools_and_config(
@@ -4355,6 +4374,8 @@ mod tests {
                 filename: Some("notes.txt".to_owned()),
                 context: None,
                 citations: None,
+                video_metadata: None,
+                media_resolution: None,
             }),
             block_boundary: true,
             cache_ttl: None,
@@ -4475,6 +4496,44 @@ mod tests {
             gem_json["contents"][0]["parts"][0],
             json!({ "text": "plain text doc body" })
         );
+    }
+
+    /// Gemini API-Direct from the real Gemini wire: audio/video MIME aliases normalize, Part-level
+    /// `videoMetadata` / `mediaResolution` pass through, and a `file://` `fileData` never leaves.
+    #[test]
+    fn gemini_api_direct_forwards_audio_video_parts_and_rejects_local_file_uris() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::gemini::GeminiWireParser;
+
+        let norm = GeminiWireParser::new(Some("gemini-3-flash".to_owned()), false)
+            .parse_normalized(
+                &serde_json::to_vec(&json!({"contents": [{"role": "user", "parts": [
+                    {"text": "watch"},
+                    {"inlineData": {"mimeType": "audio/x-wav", "data": "UklGRg=="}},
+                    {"fileData": {"mimeType": "video/mov", "fileUri": "https://e.test/v.mov"},
+                     "videoMetadata": {"startOffset": "2s", "fps": 1},
+                     "mediaResolution": "MEDIA_RESOLUTION_LOW"},
+                    {"fileData": {"mimeType": "video/mp4", "fileUri": "file:///etc/passwd"}}
+                ]}]}))
+                .unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap();
+        let out = GeminiApiDirectBuilder::new()
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(norm)),
+                &SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "ep-gem"),
+            )
+            .unwrap();
+        let parts = serde_json::to_value(&out.payload).unwrap()["contents"][0]["parts"].clone();
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "audio/wav");
+        assert_eq!(parts[2]["fileData"]["mimeType"], "video/quicktime");
+        assert_eq!(
+            parts[2]["videoMetadata"],
+            json!({"startOffset": "2s", "fps": 1})
+        );
+        assert_eq!(parts[2]["mediaResolution"], "MEDIA_RESOLUTION_LOW");
+        assert!(!parts.to_string().contains("/etc/passwd"), "{parts}");
     }
 
     #[test]

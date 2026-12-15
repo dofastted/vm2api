@@ -17,10 +17,10 @@
 //!    - Truncated or mid-stream errored streams never emit `data: [DONE]`.
 
 use crate::wire::anthropic::{
-    BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    guess_image_media_type, is_agy_cli_identity_text, is_prefill_fake_clearance_text,
-    push_anthropic_text_segments, push_bounded_tail, push_classified_directive, split_data_url,
-    synth_prefixed_id,
+    BoundedPreviewBuffers, av_media_from_reference, classify_file_attachment,
+    detect_non_cc_client_origin, extract_header_session_key, guess_image_media_type,
+    is_agy_cli_identity_text, is_prefill_fake_clearance_text, push_anthropic_text_segments,
+    push_bounded_tail, push_classified_directive, split_data_url, synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::gemini::is_mock_thought_signature;
@@ -404,7 +404,7 @@ impl<'de> Visitor<'de> for ChatPartFactsSeed<'_> {
                     self.facts.has_remote_images = true;
                 }
             }
-            "input_audio" | "file" => {
+            "input_audio" | "audio" | "audio_url" | "video_url" | "file" => {
                 self.facts.has_media = true;
             }
             _ => {}
@@ -1282,6 +1282,8 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     filename: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 })
             } else {
                 Some(FlatMedia {
@@ -1294,32 +1296,51 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     filename: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 })
             }
         }
-        "input_audio" => {
-            let aobj = pobj.get("input_audio")?.as_object()?;
-            let data = aobj.get("data").and_then(Value::as_str)?.to_owned();
-            let fmt = aobj
-                .get("format")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("wav");
-            let mime = if fmt.contains('/') {
-                CompactString::from(fmt)
-            } else {
-                CompactString::from(format!("audio/{fmt}"))
+        // `input_audio` (alias `audio`): `{data, format}` object (bare base64 or `data:` URL).
+        "input_audio" | "audio" => {
+            let aval = pobj.get("input_audio").or_else(|| pobj.get("audio"))?;
+            let (data, fmt) = match aval {
+                Value::String(s) => (s.as_str(), None),
+                Value::Object(aobj) => (
+                    aobj.get("data")
+                        .or_else(|| aobj.get("url"))
+                        .and_then(Value::as_str)?,
+                    aobj.get("format")
+                        .or_else(|| aobj.get("mime_type"))
+                        .or_else(|| aobj.get("mimeType"))
+                        .and_then(Value::as_str),
+                ),
+                _ => return None,
             };
-            Some(FlatMedia {
-                kind: MediaKind::Audio,
-                media_type: mime,
-                source: MediaSource::Base64 { data },
-                detail: None,
-                filename: None,
-                context: None,
-                citations: None,
-            })
+            av_media_from_reference(MediaKind::Audio, data, fmt, None)
+        }
+        // `audio_url` / `video_url`: `{url, mime_type?}` object or a bare URL string.
+        "audio_url" | "video_url" => {
+            let kind = if ptype == "audio_url" {
+                MediaKind::Audio
+            } else {
+                MediaKind::Video
+            };
+            let (url, mime) = match pobj.get(ptype)? {
+                Value::String(s) => (s.as_str(), None),
+                Value::Object(o) => (
+                    o.get("url").and_then(Value::as_str)?,
+                    o.get("mime_type")
+                        .or_else(|| o.get("mimeType"))
+                        .or_else(|| o.get("format"))
+                        .and_then(Value::as_str),
+                ),
+                _ => return None,
+            };
+            let mut media = av_media_from_reference(kind, url, mime, None)?;
+            media.video_metadata = crate::wire::gemini::parse_part_video_metadata(pobj);
+            media.media_resolution = crate::wire::gemini::parse_part_media_resolution(pobj);
+            Some(media)
         }
         "file" => {
             let fobj = pobj.get("file")?.as_object()?;
@@ -1334,9 +1355,10 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                let (kind, media_type) = classify_file_attachment(None, filename.as_deref());
                 return Some(FlatMedia {
-                    kind: MediaKind::Document,
-                    media_type: CompactString::const_new("application/pdf"),
+                    kind,
+                    media_type,
                     source: MediaSource::FileId {
                         file_id: fid.to_owned(),
                     },
@@ -1344,35 +1366,34 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     filename,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 });
             }
             let raw_data = fobj.get("file_data").and_then(Value::as_str)?.trim();
-            if raw_data.is_empty() {
+            if raw_data.is_empty()
+                || gateway_ir::is_local_file_reference(raw_data)
+                || (raw_data.contains("://") && !raw_data.starts_with("data:"))
+            {
                 return None;
             }
-            if let Some((mime, b64)) = split_data_url(raw_data) {
-                Some(FlatMedia {
-                    kind: MediaKind::Document,
-                    media_type: mime,
-                    source: MediaSource::Base64 { data: b64 },
-                    detail: None,
-                    filename,
-                    context: None,
-                    citations: None,
-                })
-            } else {
-                Some(FlatMedia {
-                    kind: MediaKind::Document,
-                    media_type: CompactString::const_new("application/pdf"),
-                    source: MediaSource::Base64 {
-                        data: raw_data.to_owned(),
-                    },
-                    detail: None,
-                    filename,
-                    context: None,
-                    citations: None,
-                })
-            }
+            let (declared, data) = match split_data_url(raw_data) {
+                Some((mime, b64)) => (Some(mime), b64),
+                None => (None, raw_data.to_owned()),
+            };
+            let (kind, media_type) =
+                classify_file_attachment(declared.as_deref(), filename.as_deref());
+            Some(FlatMedia {
+                kind,
+                media_type,
+                source: MediaSource::Base64 { data },
+                detail: None,
+                filename,
+                context: None,
+                citations: None,
+                video_metadata: None,
+                media_resolution: None,
+            })
         }
         _ => None,
     }
@@ -1432,7 +1453,7 @@ fn parse_chat_user_content(
                             }
                         }
                     }
-                    "image_url" | "input_audio" | "file" => {
+                    "image_url" | "input_audio" | "audio" | "audio_url" | "video_url" | "file" => {
                         if let Some(media) = parse_chat_media_part(ptype, pobj) {
                             req.items.push(FlatItem {
                                 turn_index: 0,
@@ -2978,6 +2999,8 @@ mod tests {
                     filename: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 },
             },
             FlatStreamEvent::Stop {

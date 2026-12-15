@@ -66,6 +66,8 @@ pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
 pub const DEFAULT_MAX_ACCOUNTS_PER_REQUEST: usize = 4;
 pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
 pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
+/// Gemini sampling/encoding of `video/*` input delays the first byte far beyond text turns.
+pub const GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER: u64 = 2;
 pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
@@ -377,6 +379,20 @@ impl FailoverConfig {
             .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
             .unwrap_or(self.stream_idle_timeout_ms);
         (fb, idle)
+    }
+
+    /// Video-weighted Gemini first-byte budget: a turn carrying `video/*` media gets
+    /// `GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER`x the resolved budget (e.g. 180s -> 360s), capped at
+    /// `STREAM_IDLE_TIMEOUT_MAX_MS`; anything else keeps the configured budget unchanged.
+    pub fn weight_gemini_first_byte_ms(first_byte_ms: u64, has_video: bool) -> u64 {
+        if has_video {
+            first_byte_ms
+                .saturating_mul(GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER)
+                .min(STREAM_IDLE_TIMEOUT_MAX_MS)
+                .max(first_byte_ms)
+        } else {
+            first_byte_ms
+        }
     }
 
     /// Resolve `max_account_switches` for Gemini: inherit `settings/pool` (`routing.failover`)

@@ -134,6 +134,22 @@ const ALLOWED_PART_KEYS: &[&str] = &[
     "codeExecutionResult",
 ];
 
+/// Native Gemini / Google AI Plan additionally accept Part-level media hints. CRAGGemini rejects
+/// any part key outside [`ALLOWED_PART_KEYS`] with a 400, so these stay off the CRAG channel.
+const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
+    "text",
+    "inlineData",
+    "fileData",
+    "functionCall",
+    "functionResponse",
+    "thought",
+    "thoughtSignature",
+    "executableCode",
+    "codeExecutionResult",
+    "videoMetadata",
+    "mediaResolution",
+];
+
 const ALLOWED_TOOL_KEYS: &[&str] = &[
     "functionDeclarations",
     "googleSearch",
@@ -390,8 +406,13 @@ impl PlatformBuilder for GeminiNativeBuilder {
 
         // 3. Convert `items[]` into strictly alternating `"user"` / `"model"` `contents[]`
         let mut raw_turns: Vec<(String, Vec<Value>)> = Vec::new();
+        let part_keys = if is_crag {
+            ALLOWED_PART_KEYS
+        } else {
+            ALLOWED_PART_KEYS_NATIVE
+        };
         let push_part = |turns: &mut Vec<(String, Vec<Value>)>, role: &str, part: Value| {
-            let clean_part = filter_allowed_keys(part, ALLOWED_PART_KEYS);
+            let clean_part = filter_allowed_keys(part, part_keys);
             let Some(obj) = clean_part.as_object() else {
                 return;
             };
@@ -1507,60 +1528,73 @@ fn clean_undefined_value(val: Value, depth: usize) -> Value {
 }
 
 fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
-    let mime = if media.media_type.is_empty() {
-        "application/octet-stream"
-    } else {
-        media.media_type.as_str()
+    let raw_mime = media.media_type.trim();
+    let mime: CompactString = match media.kind {
+        // Audio/video MIME aliases (`mp3`, `audio/mpeg`, `x-m4a`, `mov`, ...) fold onto the
+        // Gemini-supported set so `inlineData` / `fileData` never carries an unknown alias.
+        MediaKind::Audio => gateway_ir::normalize_gemini_audio_mime(raw_mime),
+        MediaKind::Video => gateway_ir::normalize_gemini_video_mime(raw_mime),
+        _ if raw_mime.is_empty() => CompactString::const_new("application/octet-stream"),
+        _ => CompactString::from(raw_mime),
     };
-    match &media.source {
+    let mut part = match &media.source {
         MediaSource::Base64 { data } => {
             if data.trim().is_empty() {
                 return None;
             }
-            Some(json!({
+            json!({
                 "inlineData": {
-                    "mimeType": mime,
+                    "mimeType": mime.as_str(),
                     "data": data
                 }
-            }))
+            })
         }
         MediaSource::Text { data } => {
             if data.is_empty() {
                 return None;
             }
-            Some(json!({ "text": data }))
+            return Some(json!({ "text": data }));
         }
-        MediaSource::Url { url } => {
-            if url.trim().is_empty() {
+        MediaSource::Url { url } | MediaSource::FileId { file_id: url } => {
+            if url.trim().is_empty() || gateway_ir::is_local_file_reference(url) {
                 return None;
             }
             if is_crag {
-                Some(json!({ "text": format!("[Attached {mime}: {url}]") }))
-            } else {
-                Some(json!({
-                    "fileData": {
-                        "mimeType": mime,
-                        "fileUri": url
-                    }
-                }))
+                // CRAGGemini rejects `fileData` (external URI references) outright, so a remote
+                // reference degrades to an explicit text marker instead of a 400 or a silent drop.
+                return Some(json!({
+                    "text": format!(
+                        "[Attached {mime} by reference (not fetched by this channel): {url}]"
+                    )
+                }));
             }
+            json!({
+                "fileData": {
+                    "mimeType": mime.as_str(),
+                    "fileUri": url
+                }
+            })
         }
-        MediaSource::FileId { file_id } => {
-            if file_id.trim().is_empty() {
-                return None;
+    };
+    if let Some(obj) = part.as_object_mut() {
+        if let Some(vm) = media.video_metadata.as_ref().filter(|v| !v.is_empty()) {
+            let mut out = Map::new();
+            if let Some(s) = &vm.start_offset {
+                out.insert("startOffset".to_owned(), Value::String(s.to_string()));
             }
-            if is_crag {
-                Some(json!({ "text": format!("[Attached {mime}: {file_id}]") }))
-            } else {
-                Some(json!({
-                    "fileData": {
-                        "mimeType": mime,
-                        "fileUri": file_id
-                    }
-                }))
+            if let Some(e) = &vm.end_offset {
+                out.insert("endOffset".to_owned(), Value::String(e.to_string()));
             }
+            if let Some(fps) = &vm.fps {
+                out.insert("fps".to_owned(), Value::Number(fps.clone()));
+            }
+            obj.insert("videoMetadata".to_owned(), Value::Object(out));
+        }
+        if let Some(res) = &media.media_resolution {
+            obj.insert("mediaResolution".to_owned(), res.clone());
         }
     }
+    Some(part)
 }
 
 fn ensure_thought_parts_first(parts: &mut Vec<Value>) {
@@ -3652,6 +3686,8 @@ impl GeminiUpstreamEventDecoder {
                             filename: None,
                             context: None,
                             citations: None,
+                            video_metadata: None,
+                            media_resolution: None,
                         },
                     });
                 }
@@ -4150,6 +4186,161 @@ mod tests {
     };
     use std::sync::Arc;
 
+    /// Production entry (Gemini / OpenAI Chat / OpenAI Responses wire -> `GeminiNativeBuilder`):
+    /// audio/video MIME aliases fold onto the Gemini set, Part-level `videoMetadata` /
+    /// `mediaResolution` survive, CRAG keeps `audio/*` + `video/*` `inlineData`, and CRAG turns a
+    /// remote reference into an explicit marker (CRAGGemini 400s on `fileData`) while non-CRAG
+    /// Gemini keeps `fileData`. Local file references never reach any outbound part.
+    #[test]
+    fn gemini_builder_carries_audio_video_parts_across_inbound_wires_and_channels() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::gemini::GeminiWireParser;
+        use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let headers = HeaderMap::new();
+        let gemini = GeminiWireParser::new(Some("gemini-3-flash".to_owned()), false)
+            .parse_normalized(
+                &serde_json::to_vec(&json!({"contents": [{"role": "user", "parts": [
+                    {"text": "describe"},
+                    {"inlineData": {"mimeType": "video/mov", "data": "AAAAGGZ0eXA="},
+                     "videoMetadata": {"startOffset": "1.5s", "endOffset": "9s", "fps": 2},
+                     "mediaResolution": {"level": "MEDIA_RESOLUTION_LOW"}},
+                    {"inline_data": {"mime_type": "audio/mpeg", "data": "SUQz"}},
+                    {"fileData": {"mimeType": "video/mp4", "fileUri": "https://e.test/clip.mp4"},
+                     "video_metadata": {"start_offset": "3s"}}
+                ]}]}))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+        let chat = OpenAiChatWireParser
+            .parse_normalized(
+                &serde_json::to_vec(&json!({"model": "gemini-3-flash", "messages": [
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "video_url", "video_url": {"url": "data:video/quicktime;base64,AAAAGGZ0eXA="},
+                         "videoMetadata": {"startOffset": "1.5s", "endOffset": "9s", "fps": 2},
+                         "mediaResolution": {"level": "MEDIA_RESOLUTION_LOW"}},
+                        {"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}},
+                        {"type": "video_url", "video_url": "https://e.test/clip.mp4",
+                         "video_metadata": {"start_offset": "3s"}},
+                        {"type": "audio_url", "audio_url": {"url": "file:///etc/passwd"}},
+                        {"type": "video_url", "video_url": "/var/lib/secret.mp4"}
+                    ]}
+                ]}))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+        let responses = OpenAiResponsesWireParser
+            .parse_normalized(
+                &serde_json::to_vec(&json!({"model": "gemini-3-flash", "input": [
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "describe"},
+                        {"type": "input_file", "filename": "a.mov", "file_data": "data:video/quicktime;base64,AAAAGGZ0eXA="},
+                        {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,SUQz"},
+                        {"type": "video_url", "video_url": {"url": "https://e.test/clip.mp4"},
+                         "videoMetadata": {"startOffset": "3s"}},
+                        {"type": "input_file", "file_url": "file:///etc/shadow"}
+                    ]}
+                ]}))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+
+        for (label, norm) in [("gemini", gemini), ("chat", chat), ("responses", responses)] {
+            let draft = AttemptDraft::from_shared(Arc::new(norm));
+            let mut crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+            crag_ctx.account_id = CompactString::const_new("acct-1");
+            let crag = GeminiNativeBuilder::default()
+                .fill(&draft, &crag_ctx)
+                .unwrap();
+            let parts = crag.payload.contents[0]["parts"].as_array().unwrap();
+            let rendered = serde_json::to_string(parts).unwrap();
+            assert!(!rendered.contains("/etc/"), "{label}: local path leaked");
+            assert!(
+                !rendered.contains("secret.mp4"),
+                "{label}: local path leaked"
+            );
+            assert_eq!(parts.len(), 4, "{label}: {rendered}");
+            assert_eq!(
+                parts[1]["inlineData"]["mimeType"], "video/quicktime",
+                "{label}"
+            );
+            assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/mp3", "{label}");
+            assert_eq!(parts[2]["inlineData"]["data"], "SUQz", "{label}");
+            // CRAGGemini 400s on unknown part keys: Part-level hints never reach it.
+            assert!(parts[1].get("videoMetadata").is_none(), "{label}");
+            assert!(parts[1].get("mediaResolution").is_none(), "{label}");
+            assert!(
+                parts[3].get("fileData").is_none(),
+                "{label}: CRAG must not get fileData"
+            );
+            assert!(
+                parts[3]["text"].as_str().is_some_and(
+                    |t| t.contains("https://e.test/clip.mp4") && t.contains("video/mp4")
+                ),
+                "{label}: {}",
+                parts[3]
+            );
+
+            let direct_ctx = SlotContext::new(TargetChannel::GoogleAiPlan, "slot-1");
+            let direct = GeminiNativeBuilder::default()
+                .fill(&draft, &direct_ctx)
+                .unwrap();
+            let dparts = direct.payload.contents[0]["parts"].as_array().unwrap();
+            assert_eq!(
+                dparts[1]["inlineData"]["mimeType"], "video/quicktime",
+                "{label}"
+            );
+            if label != "responses" {
+                assert_eq!(
+                    dparts[1]["videoMetadata"],
+                    json!({"startOffset": "1.5s", "endOffset": "9s", "fps": 2}),
+                    "{label}"
+                );
+                assert_eq!(
+                    dparts[1]["mediaResolution"],
+                    json!({"level": "MEDIA_RESOLUTION_LOW"}),
+                    "{label}"
+                );
+            }
+            assert_eq!(
+                dparts[3]["fileData"]["fileUri"], "https://e.test/clip.mp4",
+                "{label}"
+            );
+            assert_eq!(dparts[3]["fileData"]["mimeType"], "video/mp4", "{label}");
+            assert_eq!(
+                dparts[3]["videoMetadata"],
+                json!({"startOffset": "3s"}),
+                "{label}"
+            );
+        }
+
+        // Native Gemini `fileData` is not filtered by the wire parser, so the builder itself must
+        // drop local file URIs on every channel (never forward `file://` as a `fileUri`).
+        let local = GeminiWireParser::new(Some("gemini-3-flash".to_owned()), false)
+            .parse_normalized(
+                &serde_json::to_vec(&json!({"contents": [{"role": "user", "parts": [
+                    {"text": "see"},
+                    {"fileData": {"mimeType": "video/mp4", "fileUri": "file:///etc/passwd"}}
+                ]}]}))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(local));
+        for channel in [TargetChannel::GeminiCrag, TargetChannel::GoogleAiPlan] {
+            let mut ctx = SlotContext::new(channel, "slot-1");
+            ctx.account_id = CompactString::const_new("acct-1");
+            let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+            let rendered = serde_json::to_string(&out.payload.contents).unwrap();
+            assert!(!rendered.contains("/etc/passwd"), "{channel:?}: {rendered}");
+        }
+    }
+
     #[test]
     fn builder_fills_craggemini_envelope_tool_response_object_thinking_and_none_tools() {
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
@@ -4215,6 +4406,8 @@ mod tests {
                     filename: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 }],
                 is_error: false,
                 loaded_tools: Vec::new(),
@@ -6722,6 +6915,8 @@ mod tests {
                 filename: None,
                 context: None,
                 citations: None,
+                video_metadata: None,
+                media_resolution: None,
             }),
             block_boundary: true,
             cache_ttl: None,
@@ -7095,6 +7290,8 @@ mod tests {
                     detail: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 }),
                 block_boundary: true,
                 cache_ttl: None,

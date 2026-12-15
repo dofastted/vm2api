@@ -4975,3 +4975,208 @@ fn agent_sdk_web_search_side_query_shared_golden() {
         );
     }
 }
+
+/// Inbound audio/video parsing across OpenAI Chat, OpenAI Responses (official Codex shapes) and
+/// Gemini: kind classification, MIME normalization, Part-level metadata, `has_media` facts, and
+/// a multi-tenant LFI guard where every rejected reference violates exactly one rule.
+#[test]
+fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
+    use crate::wire::InboundParser;
+    use crate::wire::gemini::GeminiWireParser;
+    use crate::wire::openai_chat::OpenAiChatWireParser;
+    use crate::wire::openai_responses::OpenAiResponsesWireParser;
+    use gateway_ir::{FlatBlock, FlatMedia, MediaKind, MediaSource};
+
+    let headers = HeaderMap::new();
+    let media_of = |items: &[gateway_ir::FlatItem]| -> Vec<FlatMedia> {
+        items
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Media(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let chat = |content: serde_json::Value| {
+        let raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": content}]
+        }))
+        .unwrap();
+        let facts = OpenAiChatWireParser.extract_facts(&raw, &headers).unwrap();
+        let norm = OpenAiChatWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        (facts.has_media, media_of(&norm.items))
+    };
+
+    // Chat: `input_audio` (bare base64 + data URL), `audio` alias, `audio_url`, `video_url`.
+    let (has_media, m) = chat(json!([
+        {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+        {"type": "input_audio", "input_audio": {"data": "data:audio/mpeg;base64,SUQz"}},
+        {"type": "audio", "audio": {"data": "T2dnUw==", "format": "opus"}},
+        {"type": "audio_url", "audio_url": {"url": "https://e.test/a.m4a?sig=1"}},
+        {"type": "video_url", "video_url": {"url": "https://e.test/v.mov"}},
+        {"type": "video_url", "video_url": "data:video/webm;base64,GkXfow=="}
+    ]));
+    assert!(has_media);
+    let summary: Vec<(MediaKind, &str)> =
+        m.iter().map(|x| (x.kind, x.media_type.as_str())).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (MediaKind::Audio, "audio/wav"),
+            (MediaKind::Audio, "audio/mpeg"),
+            (MediaKind::Audio, "audio/ogg"),
+            (MediaKind::Audio, "audio/mp4"),
+            (MediaKind::Video, "video/quicktime"),
+            (MediaKind::Video, "video/webm"),
+        ]
+    );
+    assert_eq!(
+        m[1].source,
+        MediaSource::Base64 {
+            data: "SUQz".to_owned()
+        }
+    );
+    // `extract_facts` alone (streaming visitor) must flag `audio_url` / `video_url` as media.
+    assert!(chat(json!([{"type": "audio_url", "audio_url": {"url": "https://e.test/a.mp3"}}])).0);
+    assert!(chat(json!([{"type": "video_url", "video_url": {"url": "https://e.test/v.mp4"}}])).0);
+
+    // Chat `file`: classified by declared MIME, then filename; else stays Document.
+    let (_, m) = chat(json!([
+        {"type": "file", "file": {"file_data": "data:audio/wav;base64,UklGRg=="}},
+        {"type": "file", "file": {"file_data": "data:video/mp4;base64,AAAA"}},
+        {"type": "file", "file": {"file_id": "file_1", "filename": "talk.mp3"}},
+        {"type": "file", "file": {"file_id": "file_2", "filename": "clip.mkv"}},
+        {"type": "file", "file": {"file_id": "file_3", "filename": "report.pdf"}},
+        {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0="}}
+    ]));
+    let kinds: Vec<(MediaKind, &str)> = m.iter().map(|x| (x.kind, x.media_type.as_str())).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (MediaKind::Audio, "audio/wav"),
+            (MediaKind::Video, "video/mp4"),
+            (MediaKind::Audio, "audio/mpeg"),
+            (MediaKind::Video, "video/x-matroska"),
+            (MediaKind::Document, "application/pdf"),
+            (MediaKind::Document, "application/pdf"),
+        ]
+    );
+
+    // LFI guard: each reference below violates exactly one rule and must be dropped.
+    for local in [
+        "file:///etc/passwd",
+        "FILE:/etc/passwd",
+        "/etc/passwd",
+        "./secret.wav",
+        "../secret.wav",
+        "~/secret.wav",
+        "C:\\secret.wav",
+        "\\\\host\\share\\a.wav",
+        "ftp://e.test/a.wav",
+    ] {
+        let (_, m) = chat(json!([
+            {"type": "audio_url", "audio_url": {"url": local}},
+            {"type": "video_url", "video_url": {"url": local}},
+            {"type": "file", "file": {"file_data": local, "filename": "a.wav"}}
+        ]));
+        assert!(m.is_empty(), "local reference leaked: {local} -> {m:?}");
+    }
+
+    // Responses: official Codex `{audio_url}` / `{file_id}`, legacy Chat-style, and tool output.
+    let raw = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_audio", "audio_url": "data:audio/x-wav;base64,UklGRg=="},
+                {"type": "input_audio", "file_id": "file_a"},
+                {"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}},
+                {"type": "audio_url", "audio_url": {"url": "https://e.test/a.ogg"}},
+                {"type": "video_url", "video_url": {"url": "https://e.test/v.webm"}},
+                {"type": "input_file", "filename": "clip.mov", "file_data": "data:application/octet-stream;base64,AAAA"},
+                {"type": "input_file", "file_url": "file:///etc/hosts"}
+            ]},
+            {"type": "function_call", "call_id": "c1", "name": "rec", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_audio", "audio_url": "data:audio/ogg;base64,T2dnUw=="}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let facts = OpenAiResponsesWireParser
+        .extract_facts(&raw, &headers)
+        .unwrap();
+    assert!(facts.has_media);
+    let norm = OpenAiResponsesWireParser
+        .parse_normalized(&raw, &headers)
+        .unwrap();
+    let m = media_of(&norm.items);
+    let kinds: Vec<(MediaKind, &str)> = m.iter().map(|x| (x.kind, x.media_type.as_str())).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (MediaKind::Audio, "audio/x-wav"),
+            (MediaKind::Audio, "audio/wav"),
+            (MediaKind::Audio, "audio/mpeg"),
+            (MediaKind::Audio, "audio/ogg"),
+            (MediaKind::Video, "video/webm"),
+            (MediaKind::Video, "video/quicktime"),
+        ]
+    );
+    assert_eq!(
+        m[1].source,
+        MediaSource::FileId {
+            file_id: "file_a".to_owned()
+        }
+    );
+    let tool_audio = norm
+        .items
+        .iter()
+        .find_map(|it| match &it.block {
+            FlatBlock::ToolResult { attachments, .. } => attachments.first().cloned(),
+            _ => None,
+        })
+        .expect("function_call_output audio attachment");
+    assert_eq!(tool_audio.kind, MediaKind::Audio);
+    assert_eq!(tool_audio.media_type, "audio/ogg");
+
+    // Gemini: Part-level `videoMetadata` / `mediaResolution` (camel + snake) are preserved.
+    let raw = serde_json::to_vec(&json!({"contents": [{"role": "user", "parts": [
+        {"inlineData": {"mimeType": "video/mp4", "data": "AAAA"},
+         "videoMetadata": {"startOffset": "1s", "endOffset": "4.5s", "fps": 0.5},
+         "mediaResolution": "MEDIA_RESOLUTION_HIGH"},
+        {"file_data": {"mime_type": "video/webm", "file_uri": "https://e.test/v.webm"},
+         "video_metadata": {"start_offset": "2s"},
+         "media_resolution": {"level": "MEDIA_RESOLUTION_LOW"}},
+        {"inlineData": {"mimeType": "audio/wav", "data": "UklGRg=="}}
+    ]}]}))
+    .unwrap();
+    let parser = GeminiWireParser::new(Some("gemini-3-flash".to_owned()), false);
+    assert!(parser.extract_facts(&raw, &headers).unwrap().has_media);
+    let m = media_of(&parser.parse_normalized(&raw, &headers).unwrap().items);
+    assert_eq!(m.len(), 3);
+    let vm0 = m[0].video_metadata.as_ref().unwrap();
+    assert_eq!(vm0.start_offset.as_deref(), Some("1s"));
+    assert_eq!(vm0.end_offset.as_deref(), Some("4.5s"));
+    assert_eq!(vm0.fps.as_ref().and_then(|n| n.as_f64()), Some(0.5));
+    assert_eq!(m[0].media_resolution, Some(json!("MEDIA_RESOLUTION_HIGH")));
+    assert_eq!(
+        m[1].video_metadata
+            .as_ref()
+            .unwrap()
+            .start_offset
+            .as_deref(),
+        Some("2s")
+    );
+    assert_eq!(
+        m[1].media_resolution,
+        Some(json!({"level": "MEDIA_RESOLUTION_LOW"}))
+    );
+    assert_eq!(m[2].kind, MediaKind::Audio);
+    assert!(m[2].video_metadata.is_none() && m[2].media_resolution.is_none());
+    // Media without metadata serializes byte-identically to before (no new keys).
+    let ser = serde_json::to_value(&m[2]).unwrap();
+    assert!(ser.get("video_metadata").is_none() && ser.get("media_resolution").is_none());
+}

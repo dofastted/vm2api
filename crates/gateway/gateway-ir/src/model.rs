@@ -543,6 +543,160 @@ impl MediaSource {
     }
 }
 
+/// Classifies a MIME type into a [`MediaKind`] (`image/*`, `audio/*`, `video/*`, else document).
+pub fn media_kind_from_mime(mime: &str) -> MediaKind {
+    let lower = mime.trim();
+    let starts = |p: &str| {
+        lower
+            .get(..p.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(p))
+    };
+    if starts("image/") {
+        MediaKind::Image
+    } else if starts("audio/") {
+        MediaKind::Audio
+    } else if starts("video/") {
+        MediaKind::Video
+    } else {
+        MediaKind::Document
+    }
+}
+
+/// Infers `(kind, mime)` for audio/video file names or URL paths by extension
+/// (query/fragment stripped). Returns `None` for every other extension.
+pub fn audio_video_mime_from_name(name: &str) -> Option<(MediaKind, &'static str)> {
+    let path = name.split(['?', '#']).next().unwrap_or(name);
+    let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "wav" => "audio/wav",
+        "mp3" | "mpga" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aif" | "aiff" => "audio/aiff",
+        "weba" => "audio/webm",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "mkv" => "video/x-matroska",
+        "3gp" => "video/3gpp",
+        "mpeg" | "mpg" => "video/mpeg",
+        _ => return None,
+    };
+    Some((media_kind_from_mime(mime), mime))
+}
+
+/// Canonical Codex / Responses `input_audio` MIME (the five forms accepted by the official
+/// Codex `utils/audio` `canonical_audio_mime`). `None` means Responses cannot ingest it inline.
+pub fn canonical_codex_audio_mime(mime: &str) -> Option<&'static str> {
+    let m = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let bare = m.strip_prefix("audio/").unwrap_or(&m);
+    match bare {
+        "wav" | "x-wav" | "wave" | "vnd.wave" => Some("audio/wav"),
+        "mpeg" | "mp3" | "mpga" => Some("audio/mpeg"),
+        "mp4" | "m4a" | "x-m4a" => Some("audio/mp4"),
+        "webm" => Some("audio/webm"),
+        "ogg" | "opus" | "oga" => Some("audio/ogg"),
+        _ => None,
+    }
+}
+
+/// Normalizes an audio MIME / OpenAI `format` token onto the Gemini-supported audio MIME set.
+pub fn normalize_gemini_audio_mime(raw: &str) -> CompactString {
+    let m = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let bare = m.strip_prefix("audio/").unwrap_or(&m);
+    let canon = match bare {
+        "mp3" | "mpeg" | "mpga" => "audio/mp3",
+        "wav" | "wave" | "x-wav" | "vnd.wave" => "audio/wav",
+        "m4a" | "aac" | "mp4" | "x-m4a" => "audio/aac",
+        "ogg" | "opus" | "oga" => "audio/ogg",
+        "flac" | "x-flac" => "audio/flac",
+        "aiff" | "aif" | "x-aiff" => "audio/aiff",
+        "webm" => "audio/webm",
+        "" => "audio/wav",
+        other => return CompactString::from(format!("audio/{other}")),
+    };
+    CompactString::const_new(canon)
+}
+
+/// Normalizes a video MIME / extension token onto the Gemini-supported video MIME set.
+pub fn normalize_gemini_video_mime(raw: &str) -> CompactString {
+    let m = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let bare = m.strip_prefix("video/").unwrap_or(&m);
+    let canon = match bare {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" | "quicktime" => "video/quicktime",
+        "avi" | "x-msvideo" => "video/x-msvideo",
+        "wmv" | "x-ms-wmv" => "video/x-ms-wmv",
+        "flv" | "x-flv" => "video/x-flv",
+        "mkv" | "x-matroska" => "video/x-matroska",
+        "3gp" | "3gpp" => "video/3gpp",
+        "mpeg" | "mpg" => "video/mpeg",
+        "" => "video/mp4",
+        other => return CompactString::from(format!("video/{other}")),
+    };
+    CompactString::const_new(canon)
+}
+
+/// Multi-tenant LFI guard: `true` for `file:` URIs and bare filesystem paths (absolute,
+/// relative, home, or Windows drive / UNC). The server never reads such references from disk.
+pub fn is_local_file_reference(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) {
+        return true;
+    }
+    let b = s.as_bytes();
+    s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("~/")
+        || s.starts_with("\\\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+}
+
+/// Gemini Part-level `videoMetadata` (`startOffset` / `endOffset` Duration strings + `fps`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FlatVideoMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_offset: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_offset: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<serde_json::Number>,
+}
+
+impl FlatVideoMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.start_offset.is_none() && self.end_offset.is_none() && self.fps.is_none()
+    }
+}
+
 /// Isolated multimodal asset (`Image` / `Document` / `Audio` / `Video`).
 /// Physically separated from `String` text blocks so base64/URLs are never touched by regexes.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -556,6 +710,12 @@ pub struct FlatMedia {
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub citations: Option<Value>,
+    /// Gemini Part-level `videoMetadata` (clip offsets / sampling fps), carried losslessly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_metadata: Option<FlatVideoMetadata>,
+    /// Gemini Part-level `mediaResolution` (string enum or `{level}` object), carried verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_resolution: Option<Value>,
 }
 
 /// Non-text inline tool protocol operations (CC `2.1.337` `tool_addition` / `tool_removal` / `tool_reference`).
