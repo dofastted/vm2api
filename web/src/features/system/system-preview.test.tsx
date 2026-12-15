@@ -130,8 +130,8 @@ describe('SystemPromptPage brand labels', () => {
       'data-testid="google-contents-placement-callout"'
     )
     expect(contentsHtml).toContain('&lt;system_prompt&gt;')
-    expect(contentsHtml).toContain('.systemPrompt.append · 全局保留')
-    expect(contentsHtml).toContain('contents[0] · 首条用户消息前部（WAF 后）')
+    expect(contentsHtml).toContain('系统提示词区 · 追加')
+    expect(contentsHtml).toContain('首条用户消息前部 · 已清洗')
     expect(contentsHtml).not.toMatch(
       /crag|antigravity|cli-node|cli-hop|\bagy\b/i
     )

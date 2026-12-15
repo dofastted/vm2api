@@ -29,13 +29,13 @@ export function systemPromptSaveToast(
 ): string {
   if (brand === 'google') {
     if (cragGeminiPersonaFromCompat(compat) === 'zero') {
-      return '已保存 · Google · 0注入'
+      return '已保存 · Google · 零注入'
     }
     const inboundMode = cragGeminiInboundModeFromCompat(compat)
     const placement = cragGeminiSystemPlacementFromCompat(compat)
     const inboundSuffix =
       inboundMode === 'strict_pure'
-        ? ' · 严格纯净模式'
+        ? ' · 严格纯净'
         : inboundMode === 'keyword_replace'
           ? ' · 关键字过滤'
           : ''

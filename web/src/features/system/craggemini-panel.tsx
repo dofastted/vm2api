@@ -13,7 +13,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { PREVIEW_CALLER_SYSTEM, estimateTokens } from '@/lib/persona-template'
+import { estimateTokens } from '@/lib/persona-template'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -27,6 +27,7 @@ import {
   CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT,
   CRAGGEMINI_SYSTEM_PROMPT_TAG_RE,
   DEFAULT_GEMINI_WAF_CONFIG,
+  GOOGLE_PREVIEW_CALLER_SYSTEM,
   applyCragGeminiPreviewRules,
   buildGoogleRawJsonPayload,
   canonicalizeCragGeminiSystemPromptTagInput,
@@ -62,13 +63,13 @@ const GOOGLE_MODE_OPTIONS: readonly {
   {
     value: 'official_full',
     label: '官方提示词',
-    description: '保留官方基础提示词，追加全局与调用方 system',
+    description:
+      '保留 Google 官方系统提示词，并按下方规则处理全局与调用方提示词',
   },
   {
     value: 'zero',
-    label: '0注入',
-    description:
-      '不注入官方提示词；全部系统提示词经 WAF 清洗后写入 custom agent 系统提示词',
+    label: '零注入',
+    description: '不注入官方提示词，所有系统提示词经第三方身份清洗后直接下发',
   },
 ]
 
@@ -82,21 +83,19 @@ const INBOUND_MODE_OPTIONS: readonly {
     value: 'default',
     label: '默认保留',
     shortLabel: '默认',
-    description: '保留各 CLI 请求传入的用户系统提示词，交由下方落位通道处理。',
+    description: '按下方位置保留调用方提供的系统提示词。',
   },
   {
     value: 'strict_pure',
-    label: '严格纯净模式',
+    label: '严格纯净',
     shortLabel: '严格纯净',
-    description:
-      '纯净剥离所有 CLI 入站系统提示词（仅保留 Google 基础策略或全局提示词），同时覆盖落位通道。',
+    description: '移除调用方系统提示词，仅保留 Google 官方提示词和全局提示词。',
   },
   {
     value: 'keyword_replace',
-    label: '关键字匹配替换/移除',
+    label: '关键字过滤',
     shortLabel: '关键字过滤',
-    description:
-      '按规则改写或移除命中内容后保留，仅作用于请求的 system 提示词，不影响用户或工具消息。',
+    description: '按规则替换或移除匹配内容，仅影响调用方系统提示词。',
   },
 ]
 
@@ -108,17 +107,16 @@ const SYSTEM_PLACEMENT_OPTIONS: readonly {
 }[] = [
   {
     value: 'contents',
-    label: '首条用户消息内嵌（contents · 默认）',
-    shortLabel: 'contents 内嵌',
+    label: '首条用户消息内嵌（推荐）',
+    shortLabel: '首条用户消息内嵌',
     description:
-      '默认策略：经 WAF 净化后以内嵌 <system_prompt>（可自定义标签）放入首条用户消息前部，保持官方 systemInstruction 纯净；首轮超 190 KB 或 compact 自动回退 .systemPrompt.append。',
+      '把调用方提示词放在首条用户消息前，保护官方系统提示词；内容过长或触发压缩时自动调整位置。',
   },
   {
     value: 'system_prompt_append',
-    label: '系统提示词追加（.systemPrompt.append）',
-    shortLabel: '.systemPrompt.append',
-    description:
-      '写入 .systemPrompt.append，兼容旧行为且支持最大 4 MB；全局系统提示词与调用方 system 均保留在系统提示词槽位。',
+    label: '系统提示词区追加',
+    shortLabel: '系统提示词区追加',
+    description: '追加在系统提示词末尾，适合超大上下文。',
   },
 ]
 
@@ -170,9 +168,7 @@ function GooglePromptPreview({
     layers.push({
       id: 'google_official',
       label: '官方提示词',
-      placement: effectiveContents
-        ? 'systemInstruction · 锁定原样'
-        : 'system · 锁定原样',
+      placement: '系统提示词区 · 原样保留',
       tone: 'bg-ok-1 text-ok-5 border-ok-2/60 dark:bg-ok-1/70',
       text: '保留 Google 官方系统提示词与工作区规则原样出站。',
     })
@@ -182,18 +178,16 @@ function GooglePromptPreview({
       id: 'google_global',
       label: '全局系统提示词',
       placement: isZero
-        ? 'custom agent 系统提示词 · 前置（WAF 后）'
-        : effectiveContents
-          ? '.systemPrompt.append · 全局保留'
-          : 'system · 追加',
+        ? '系统提示词区 · 前置（已清洗）'
+        : '系统提示词区 · 追加',
       tone: 'bg-select-surface text-select-fg border-select-border/40',
       text: globalPrompt,
     })
   }
   const filteredCaller =
     effectiveInboundMode === 'keyword_replace'
-      ? applyCragGeminiPreviewRules(PREVIEW_CALLER_SYSTEM, rules)
-      : PREVIEW_CALLER_SYSTEM
+      ? applyCragGeminiPreviewRules(GOOGLE_PREVIEW_CALLER_SYSTEM, rules)
+      : GOOGLE_PREVIEW_CALLER_SYSTEM
   const callerRemovedByRules =
     withCaller &&
     effectiveInboundMode === 'keyword_replace' &&
@@ -208,14 +202,14 @@ function GooglePromptPreview({
       id: 'caller_system',
       label: '调用方提示词',
       placement: isZero
-        ? 'custom agent 系统提示词 · 直通（WAF 后）'
+        ? '系统提示词区 · 直通（已清洗）'
         : effectiveContents
           ? effectiveInboundMode === 'keyword_replace'
-            ? 'contents[0] · 首条用户消息前部（规则过滤 + WAF 后）'
-            : 'contents[0] · 首条用户消息前部（WAF 后）'
+            ? '首条用户消息前部 · 过滤并清洗'
+            : '首条用户消息前部 · 已清洗'
           : effectiveInboundMode === 'keyword_replace'
-            ? 'system · 规则过滤（仅作用于 system）'
-            : 'system · 追加',
+            ? '系统提示词区 · 过滤并清洗'
+            : '系统提示词区 · 追加并清洗',
       tone: 'bg-caution-1 text-caution-5 border-caution-2/60 dark:bg-caution-1/75',
       text: effectiveContents
         ? `<${systemPromptTag}>\n${filteredCaller}\n</${systemPromptTag}>`
@@ -238,7 +232,7 @@ function GooglePromptPreview({
           <Layers className='size-4 text-primary' aria-hidden />
           <h3 className='text-base font-semibold tracking-tight'>出站预览</h3>
           <Badge variant='secondary' className='font-normal'>
-            {mode === 'zero' ? '0注入' : '官方提示词'}
+            {mode === 'zero' ? '零注入' : '官方提示词'}
           </Badge>
           {effectiveInboundMode !== 'default' && inboundOption ? (
             <Badge variant='outline' className='font-normal'>
@@ -299,36 +293,31 @@ function GooglePromptPreview({
           >
             <div className='flex items-center gap-2 text-sm font-medium text-ok-5'>
               <ShieldCheck className='size-4 shrink-0' aria-hidden />
-              <span>0注入直通模式</span>
+              <span>零注入</span>
             </div>
             <p className='mt-1.5 text-xs leading-5 text-foreground/85'>
-              所有系统提示词均经 WAF 清洗去除第三方厂牌身份后，直接写入 custom
-              agent 系统提示词字段。
+              所有系统提示词先清理第三方身份信息，再直接发送。
             </p>
             <div className='mt-2.5 grid gap-2 text-xs sm:grid-cols-3'>
               <div className='rounded-lg bg-card/80 px-2.5 py-2'>
                 <span className='block text-[11px] text-muted-foreground'>
                   官方基座
                 </span>
-                <span className='font-medium text-foreground'>
-                  0注入（已关闭）
-                </span>
+                <span className='font-medium text-foreground'>已关闭</span>
               </div>
               <div className='rounded-lg bg-card/80 px-2.5 py-2'>
                 <span className='block text-[11px] text-muted-foreground'>
                   全局提示词
                 </span>
                 <span className='font-medium text-foreground'>
-                  {trimmedGlobal ? '已配置（custom agent）' : '未配置'}
+                  {trimmedGlobal ? '已配置' : '未配置'}
                 </span>
               </div>
               <div className='rounded-lg bg-card/80 px-2.5 py-2'>
                 <span className='block text-[11px] text-muted-foreground'>
-                  业务 system
+                  第三方身份清洗
                 </span>
-                <span className='font-medium text-foreground'>
-                  经 WAF 清洗直入 custom agent
-                </span>
+                <span className='font-medium text-foreground'>强制开启</span>
               </div>
             </div>
           </div>
@@ -344,11 +333,7 @@ function GooglePromptPreview({
               aria-hidden
             />
             <span>
-              严格纯净模式已开启：所有 CLI
-              入站系统提示词将被直接移除，不会改写用户消息。
-              {placement === 'contents'
-                ? `（已配置的 contents 落位通道当前被严格纯净模式覆盖，不会生成空的 <${systemPromptTag}> 块。）`
-                : ''}
+              严格纯净已开启：调用方系统提示词不会发送，已保留全局与官方提示词。
             </span>
           </div>
         ) : null}
@@ -363,13 +348,8 @@ function GooglePromptPreview({
               aria-hidden
             />
             <span>
-              落位通道已设为 contents：全局系统提示词保留在{' '}
-              <code>.systemPrompt.append</code>
-              ；调用方 system 经策略与 WAF 净化后，若非空则包裹为{' '}
-              <code>&lt;{systemPromptTag}&gt;</code>{' '}
-              独立块放入首条用户消息前部，保持官方{' '}
-              <code>systemInstruction</code> 纯净（首轮超 190 KB 或 compact
-              请求自动回退 <code>.systemPrompt.append</code>）。
+              调用方提示词经规则过滤和安全清理后放在首条用户消息前，保护 Google
+              官方系统提示词；内容过长或触发压缩时自动调整位置。
             </span>
           </div>
         ) : null}
@@ -385,11 +365,8 @@ function GooglePromptPreview({
             />
             <span>
               关键字过滤已开启（{enabledRuleCount} / {rules.length}{' '}
-              条启用）：按顺序仅对请求的 system
-              提示词执行替换/移除，不影响用户、助手与工具消息。
-              {callerRemovedByRules
-                ? ' 当前示例调用方 system 已被规则清空。'
-                : ''}
+              条启用）：按顺序仅对调用方系统提示词执行替换或移除，不影响用户、助手与工具消息。
+              {callerRemovedByRules ? ' 当前调用方提示词已被规则清空。' : ''}
             </span>
           </div>
         ) : null}
@@ -446,10 +423,10 @@ function GooglePromptPreview({
         ) : (
           <div className='rounded-xl border border-dashed border-border/70 px-4 py-6 text-center text-xs text-muted-foreground'>
             {isZero
-              ? '全局与调用方提示词均为空，出站将向 custom agent 系统提示词发送空串。'
+              ? '没有可发送的系统提示词内容。'
               : effectiveInboundMode === 'strict_pure'
-                ? '严格纯净模式下入站系统提示词已移除，且未配置全局提示词，出站将发送空系统提示词。'
-                : '全局与调用方提示词均为空，出站将发送空系统提示词。'}
+                ? '调用方系统提示词已移除，且未配置全局提示词。'
+                : '没有可发送的系统提示词内容。'}
           </div>
         )}
       </div>
@@ -593,7 +570,7 @@ export function CragGeminiPanel({
           <div className='overflow-hidden rounded-2xl border border-border/75 bg-card'>
             <div className='flex items-center justify-between gap-2 border-b border-border/60 px-5 py-4'>
               <h3 className='text-base font-semibold tracking-tight'>
-                {active === 'zero' ? '0注入' : '官方提示词'}
+                {active === 'zero' ? '零注入' : '官方提示词'}
               </h3>
               <span className='rounded-full bg-ok-1 px-2.5 py-0.5 text-[11px] font-medium text-ok-5 dark:bg-ok-1/80'>
                 当前生效
@@ -644,8 +621,8 @@ export function CragGeminiPanel({
                   aria-invalid={overLimit || undefined}
                   placeholder={
                     active === 'official_full'
-                      ? '留空仅保留 Google 官方提示词并追加调用方 system；填写后将与调用方 system 一并追加。'
-                      : '留空则直接发送经 WAF 清洗后的调用方 system；填写后将与调用方 system 一并经 WAF 清洗写入 custom agent 系统提示词。'
+                      ? '留空时保留 Google 官方提示词；填写后按下方规则处理全局与调用方提示词。'
+                      : '填写后与调用方系统提示词合并，并清理第三方身份信息后发送。'
                   }
                   onChange={(e) =>
                     onChange({
@@ -668,7 +645,7 @@ export function CragGeminiPanel({
                   <div className='space-y-1'>
                     <div className='flex flex-wrap items-center justify-between gap-2'>
                       <Label className='text-sm font-medium'>
-                        入站系统提示词模式（内容策略）
+                        调用方系统提示词处理
                       </Label>
                       <Badge
                         variant='secondary'
@@ -678,14 +655,13 @@ export function CragGeminiPanel({
                       </Badge>
                     </div>
                     <p className='text-xs text-muted-foreground'>
-                      决定进入 Google 账号模型的 CLI 入站 system
-                      提示词如何保留、改写或剥离。
+                      设置如何保留、过滤或移除调用方提供的系统提示词。
                     </p>
                   </div>
 
                   <div
                     role='radiogroup'
-                    aria-label='入站系统提示词模式'
+                    aria-label='调用方系统提示词处理'
                     className='space-y-2'
                   >
                     {INBOUND_MODE_OPTIONS.map((option) => {
@@ -983,7 +959,7 @@ export function CragGeminiPanel({
                   <div className='space-y-1'>
                     <div className='flex flex-wrap items-center justify-between gap-2'>
                       <Label className='text-sm font-medium'>
-                        入站系统提示词落位通道
+                        系统提示词注入位置
                       </Label>
                       <Badge
                         variant={placementOverridden ? 'outline' : 'secondary'}
@@ -993,13 +969,12 @@ export function CragGeminiPanel({
                         {placementOverridden
                           ? '已被严格纯净覆盖'
                           : placement === 'contents'
-                            ? 'contents 内嵌'
-                            : '.systemPrompt.append'}
+                            ? '首条用户消息内嵌'
+                            : '系统提示词区追加'}
                       </Badge>
                     </div>
                     <p className='text-xs text-muted-foreground'>
-                      控制保留或过滤后的调用方 system
-                      最终写入系统槽位还是首条用户消息前部；与上方内容策略正交。
+                      选择调用方系统提示词的放置位置。
                     </p>
                   </div>
 
@@ -1008,18 +983,17 @@ export function CragGeminiPanel({
                       data-testid='google-placement-overridden-notice'
                       className='rounded-xl border border-caution-2/70 bg-caution-1/40 px-3.5 py-2.5 text-[11px] leading-5 text-caution-5 dark:bg-caution-1/25'
                     >
-                      当前内容策略为「严格纯净模式」，调用方入站 system
-                      已完全剥离，落位通道暂不生效（已保留配置「
+                      当前已选择「严格纯净」，此位置暂不生效（已保留「
                       {placement === 'contents'
-                        ? '首条用户消息内嵌（contents）'
-                        : '系统提示词追加（.systemPrompt.append）'}
-                      」，切回保留或过滤模式后立即恢复）。
+                        ? '首条用户消息内嵌'
+                        : '系统提示词区追加'}
+                      」；切换处理方式后恢复）。
                     </div>
                   ) : null}
 
                   <div
                     role='radiogroup'
-                    aria-label='入站系统提示词落位通道'
+                    aria-label='系统提示词注入位置'
                     aria-disabled={placementOverridden || undefined}
                     className='space-y-2'
                   >
@@ -1078,74 +1052,60 @@ export function CragGeminiPanel({
                     })}
                   </div>
 
-                  <div className='space-y-2 border-t border-border/60 pt-3.5'>
-                    <Label
-                      htmlFor='google-system-prompt-tag'
-                      className='text-xs font-medium text-foreground'
-                    >
-                      系统提示词包装标签
-                    </Label>
-                    <Input
-                      id='google-system-prompt-tag'
-                      data-testid='google-system-prompt-tag-input'
-                      value={systemPromptTagDraft}
-                      placeholder={CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT}
-                      aria-invalid={systemPromptTagProblem ? true : undefined}
-                      aria-describedby='google-system-prompt-tag-hint'
-                      onChange={(e) =>
-                        onChange({
-                          ...compat,
-                          craggemini_system_prompt_tag: e.target.value,
-                        })
-                      }
-                      className={cn(
-                        'font-mono text-xs',
-                        systemPromptTagProblem && 'border-danger-3'
-                      )}
-                    />
-                    {systemPromptTagProblem ? (
+                  {placement === 'contents' && !placementOverridden ? (
+                    <div className='space-y-2 border-t border-border/60 pt-3.5'>
+                      <Label
+                        htmlFor='google-system-prompt-tag'
+                        className='text-xs font-medium text-foreground'
+                      >
+                        系统提示词包装标签
+                      </Label>
+                      <Input
+                        id='google-system-prompt-tag'
+                        data-testid='google-system-prompt-tag-input'
+                        value={systemPromptTagDraft}
+                        placeholder={CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT}
+                        aria-invalid={systemPromptTagProblem ? true : undefined}
+                        aria-describedby='google-system-prompt-tag-hint'
+                        onChange={(e) =>
+                          onChange({
+                            ...compat,
+                            craggemini_system_prompt_tag: e.target.value,
+                          })
+                        }
+                        className={cn(
+                          'font-mono text-xs',
+                          systemPromptTagProblem && 'border-danger-3'
+                        )}
+                      />
+                      {systemPromptTagProblem ? (
+                        <p
+                          data-testid='google-system-prompt-tag-problem'
+                          className='text-danger-5 text-[11px] leading-4'
+                        >
+                          {systemPromptTagProblem}
+                        </p>
+                      ) : null}
                       <p
-                        data-testid='google-system-prompt-tag-problem'
-                        className='text-danger-5 text-[11px] leading-4'
+                        id='google-system-prompt-tag-hint'
+                        className='text-[11px] leading-4 text-muted-foreground'
                       >
-                        {systemPromptTagProblem}
+                        设置调用方提示词外层标签。默认使用{' '}
+                        <code
+                          className='font-mono'
+                          data-testid='google-system-prompt-tag-effective'
+                        >
+                          &lt;{systemPromptTag}&gt;
+                        </code>
+                        。标签需以字母开头，最多 64 个字符，且不能使用保留名称。
                       </p>
-                    ) : null}
-                    <p
-                      id='google-system-prompt-tag-hint'
-                      className='text-[11px] leading-4 text-muted-foreground'
-                    >
-                      contents 落位时包裹调用方 system 的 XML 标签，当前生效：
-                      <code
-                        className='font-mono'
-                        data-testid='google-system-prompt-tag-effective'
-                      >
-                        &lt;{systemPromptTag}&gt;
-                      </code>
-                      。可填 <code className='font-mono'>system_prompt</code> 或{' '}
-                      <code className='font-mono'>&lt;system_prompt&gt;</code>
-                      ；需字母开头，仅含字母、数字、下划线或连字符，最长 64
-                      字符，且不能与平台内部保留的结构化标签重名（重名会被拒绝保存）。留空按默认{' '}
-                      <code className='font-mono'>system_prompt</code> 处理。
-                    </p>
-                  </div>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 
               <div className='space-y-2 border-t border-border/60 pt-4 text-xs leading-5 text-muted-foreground'>
-                <p>
-                  {isZero
-                    ? '零注入模式不注入 Google 官方系统提示词；全局系统提示词与调用方传入的 system / systemInstruction / instructions / developer 消息经 WAF 清洗去除其他厂牌身份识别后，全部写入 custom agent 系统提示词。'
-                    : inboundMode === 'strict_pure'
-                      ? '当前启用严格纯净模式：所有调用方传入的 system / systemInstruction / developer 消息均被剥离，仅保留官方基础策略或全局系统提示词。'
-                      : placement === 'contents'
-                        ? `保留 Google 官方系统提示词（systemInstruction）纯净；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <${systemPromptTag}> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。`
-                        : '保留 Google 官方系统提示词不作改动；调用方传入的 system / systemInstruction 经安全清洗后追加到末尾。'}
-                </p>
-                <p>
-                  统一汇总请求中的 system、systemInstruction、instructions 与
-                  system/developer 消息。
-                </p>
+                <p>自动汇总请求中的各类系统指令字段。</p>
               </div>
             </div>
           </div>
