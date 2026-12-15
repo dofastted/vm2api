@@ -3134,6 +3134,11 @@ mod tests {
                 node_key: CompactString::const_new("claude_vm:vm1"),
                 account_id: Some(CompactString::const_new("acc-crag")),
                 dataplane: CompactString::const_new("crag"),
+                // CRAG 6.0.x kernel: `body.crag_*` rolling-compat fields are gated on these.
+                kernel_capabilities: vec![
+                    CompactString::const_new(gateway_store::CAP_HEADLESS_CLAUDE_BRIDGE_V1),
+                    CompactString::const_new(gateway_store::CAP_PROMPT_SPEC_V1),
+                ],
                 kernel_socket: Some(sock_guard.0.clone()),
                 worker_token_file: Some(token_path),
                 ..Default::default()
@@ -7250,6 +7255,7 @@ mod tests {
                     "url": "socks5://alice:s3cr3t@10.1.2.3:1080/x?y=1"
                 }
             }),
+            &json!({}),
         )
         .expect("vm record parses");
         assert_eq!(parsed.proxy_id.as_deref(), Some("px-managed"));
@@ -7892,7 +7898,8 @@ mod tests {
                 "kernel_socket": expected_sock.to_string_lossy()
             }
         });
-        let vm = gateway_store::parse_vm_runtime_record(&tmp, &raw).expect("parsed vm");
+        let vm = gateway_store::parse_vm_runtime_record(&tmp, &raw, &serde_json::json!({}))
+            .expect("parsed vm");
         assert_eq!(vm.worker_token_file, None);
 
         let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore::default());

@@ -691,9 +691,63 @@ pub struct VmRuntimeRecord {
     /// Persisted per-slot session epoch (`vm.slot_epoch`, default 0).
     #[serde(default)]
     pub slot_epoch: u64,
+    /// Kernel runtime capabilities reported by the slot record (`kernel_installation`,
+    /// `workerStatus` / `worker_status`, `runtime`, top-level `capabilities`, plus
+    /// `headless_claude_bridge_v1` implied by `transport == "headless_bridge"`), and for
+    /// `gemini_env` records any `capabilities` / `protocol_capabilities` the host advertises.
+    /// Empty means "unknown" and is treated fail-safe (no `body.crag_*` rolling-compat fields).
+    #[serde(default)]
+    pub kernel_capabilities: Vec<CompactString>,
+}
+
+/// CRAG V2 headless bridge capability (`isHeadlessBridgeCaps`).
+pub const CAP_HEADLESS_CLAUDE_BRIDGE_V1: &str = "headless_claude_bridge_v1";
+/// CRAG `prompt_spec` v1 capability (`isPromptSpecV1Caps`).
+pub const CAP_PROMPT_SPEC_V1: &str = "prompt_spec_v1";
+
+/// Which CRAG rolling-compat `body.crag_*` fields a Claude slot kernel accepts
+/// (Rust parity of Node `gateCragBody` in `src/lib/transport/go-worker-client.mjs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CragBodyCaps {
+    /// `headless_claude_bridge_v1`: `crag_persona_preset` / `crag_prompt_version` / `crag_env`.
+    pub headless_bridge: bool,
+    /// `prompt_spec_v1`: `crag_prompt_spec` and `official` / `custom` `crag_persona_preset`.
+    pub prompt_spec_v1: bool,
+}
+
+impl CragBodyCaps {
+    /// Current CRAG 6.0.x kernels (`headless_claude_bridge_v1` + `prompt_spec_v1`).
+    pub const ALL: Self = Self {
+        headless_bridge: true,
+        prompt_spec_v1: true,
+    };
 }
 
 impl VmRuntimeRecord {
+    pub fn has_kernel_capability(&self, cap: &str) -> bool {
+        self.kernel_capabilities.iter().any(|c| c.as_str() == cap)
+    }
+
+    /// Rolling-compat `body.crag_*` gating for this Claude slot. Only `dataplane == "crag"`
+    /// kernels ever parse `body.crag_*`; `wrap` / `cc` / `shm` (`bin/kin-kernel`, `cli-node`)
+    /// and CRAG kernels that do not advertise the capability get none (fail-safe).
+    pub fn crag_body_caps(&self) -> CragBodyCaps {
+        self.crag_body_caps_with_runtime(&BTreeMap::new())
+    }
+
+    /// [`Self::crag_body_caps`] also honoring the scheduler's live per-node
+    /// `runtime_capabilities` (kernel `/health` cache, record lists and the installed CRAG
+    /// manifest pushed by control-plane telemetry).
+    pub fn crag_body_caps_with_runtime(&self, runtime: &BTreeMap<String, bool>) -> CragBodyCaps {
+        if !self.dataplane.eq_ignore_ascii_case("crag") {
+            return CragBodyCaps::default();
+        }
+        let has = |cap: &str| self.has_kernel_capability(cap) || runtime.get(cap) == Some(&true);
+        CragBodyCaps {
+            headless_bridge: has(CAP_HEADLESS_CLAUDE_BRIDGE_V1),
+            prompt_spec_v1: has(CAP_PROMPT_SPEC_V1),
+        }
+    }
     /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
     /// in `model_states` at `now_ms`.
     pub fn is_model_denied_or_cooling(&self, model: &str, now_ms: u64) -> bool {

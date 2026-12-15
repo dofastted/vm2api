@@ -7,7 +7,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use gateway_proto::SseMode;
 use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier};
-use gateway_store::{FleetSnapshotStore, VmRuntimeRecord};
+use gateway_store::{CragBodyCaps, FleetSnapshotStore, VmRuntimeRecord};
 use http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -451,18 +451,59 @@ pub(crate) fn thread_dom_reparse_count() -> usize {
     THREAD_DOM_REPARSE_COUNT.with(std::cell::Cell::get)
 }
 
+/// Rolling-compat `body.crag_*` keys that only CRAG kernels advertising the matching capability
+/// parse; every other kernel (`bin/kin-kernel` wrap/shm, `cli-node`, legacy CRAG) rejects them
+/// (`crag_persona_preset: Extra inputs are not permitted`).
+pub const CRAG_ROLLING_COMPAT_BODY_KEYS: [&str; 4] = [
+    "crag_persona_preset",
+    "crag_prompt_version",
+    "crag_prompt_spec",
+    "crag_env",
+];
+
+/// Which rolling-compat tail fields a kernel with `caps` accepts for `spec`
+/// (Rust parity of Node `gateCragBody`):
+/// - `crag_persona_preset` / `crag_env` need `headless_claude_bridge_v1`;
+/// - `crag_prompt_spec` needs `prompt_spec_v1`;
+/// - `official` / `custom` `crag_persona_preset` additionally need `prompt_spec_v1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RollingCompatPlan {
+    persona_preset: bool,
+    prompt_spec: bool,
+    env: bool,
+}
+
+fn rolling_compat_plan(spec: &CragPromptSpec, caps: CragBodyCaps) -> RollingCompatPlan {
+    let preset_needs_spec_v1 = matches!(
+        spec.mode,
+        CragPromptSpecMode::Official | CragPromptSpecMode::Custom
+    );
+    RollingCompatPlan {
+        persona_preset: !spec.passthrough
+            && caps.headless_bridge
+            && (caps.prompt_spec_v1 || !preset_needs_spec_v1),
+        prompt_spec: caps.prompt_spec_v1,
+        env: caps.headless_bridge,
+    }
+}
+
 /// Serializes a strongly-typed outbound body struct in a single pass, optionally appending
 /// CRAG `6.0.7` rolling-compatibility `crag_persona_preset` / `crag_prompt_spec` / `crag_env`
-/// tail fields directly onto the JSON object buffer without any secondary `serde_json::Value`
-/// DOM deserialization or `#[serde(flatten)]` buffering.
+/// tail fields (gated by the target kernel's `caps`) directly onto the JSON object buffer
+/// without any secondary `serde_json::Value` DOM deserialization or `#[serde(flatten)]` buffering.
 pub fn serialize_crag_body_once_with_rolling_compat<T: Serialize>(
     payload: &T,
     clean_spec: Option<&CragPromptSpec>,
+    caps: CragBodyCaps,
 ) -> Result<Bytes, GatewayError> {
     let mut buf = serde_json::to_vec(payload)
         .map_err(|e| GatewayError::Upstream(format!("serialize outbound payload: {e}")))?;
     if let Some(spec) = clean_spec {
-        if buf.first() == Some(&b'{') && buf.last() == Some(&b'}') {
+        let plan = rolling_compat_plan(spec, caps);
+        if plan != RollingCompatPlan::default()
+            && buf.first() == Some(&b'{')
+            && buf.last() == Some(&b'}')
+        {
             buf.pop();
             let mut need_comma = buf.iter().skip(1).any(|b| !b.is_ascii_whitespace());
             let mut push_key = |buf: &mut Vec<u8>, key_json_prefix: &[u8]| {
@@ -472,16 +513,19 @@ pub fn serialize_crag_body_once_with_rolling_compat<T: Serialize>(
                 buf.extend_from_slice(key_json_prefix);
                 need_comma = true;
             };
-            if !spec.passthrough {
+            if plan.persona_preset {
                 push_key(&mut buf, br#""crag_persona_preset":"#);
                 serde_json::to_writer(&mut buf, spec.mode.as_str()).map_err(|e| {
                     GatewayError::Upstream(format!("serialize crag_persona_preset: {e}"))
                 })?;
             }
-            push_key(&mut buf, br#""crag_prompt_spec":"#);
-            serde_json::to_writer(&mut buf, spec)
-                .map_err(|e| GatewayError::Upstream(format!("serialize crag_prompt_spec: {e}")))?;
-            if let Some(crag_env) = spec.derive_crag_env() {
+            if plan.prompt_spec {
+                push_key(&mut buf, br#""crag_prompt_spec":"#);
+                serde_json::to_writer(&mut buf, spec).map_err(|e| {
+                    GatewayError::Upstream(format!("serialize crag_prompt_spec: {e}"))
+                })?;
+            }
+            if let Some(crag_env) = spec.derive_crag_env().filter(|_| plan.env) {
                 push_key(&mut buf, br#""crag_env":"#);
                 serde_json::to_writer(&mut buf, &crag_env)
                     .map_err(|e| GatewayError::Upstream(format!("serialize crag_env: {e}")))?;
@@ -521,18 +565,19 @@ pub struct CragDispatchRequest {
 
 impl CragDispatchRequest {
     pub fn build_envelope_bytes(&self) -> Result<Bytes, GatewayError> {
-        self.build_envelope_bytes_with_prompt_spec(None, false)
+        self.build_envelope_bytes_with_prompt_spec(None, None)
     }
 
     /// Build the UDS JSON envelope, optionally attaching CRAG 6.0.5 `prompt_spec` v1
-    /// (`#3053` / `#3057`) at top-level `envelope.prompt_spec` and (when
-    /// `attach_to_body_as_crag_prompt_spec` is true) embedding `crag_prompt_spec`,
-    /// `crag_persona_preset`, and `crag_env` inside `body` (removing `body.system` when
-    /// `caller_system.policy == Replace` in fixed `official` / `official_full` mode).
+    /// (`#3053` / `#3057`) at top-level `envelope.prompt_spec` and (when `body_caps` is `Some`)
+    /// rewriting `body` for the target kernel: removing `body.system` when
+    /// `caller_system.policy == Replace` in fixed `official` / `official_full` mode, dropping any
+    /// caller-supplied rolling-compat `crag_*` keys, and re-adding only the `crag_prompt_spec` /
+    /// `crag_persona_preset` / `crag_env` fields the kernel's capabilities accept.
     pub fn build_envelope_bytes_with_prompt_spec(
         &self,
         prompt_spec: Option<&CragPromptSpec>,
-        attach_to_body_as_crag_prompt_spec: bool,
+        body_caps: Option<CragBodyCaps>,
     ) -> Result<Bytes, GatewayError> {
         #[derive(Serialize)]
         struct EnvelopePrefix<'a> {
@@ -596,8 +641,9 @@ impl CragDispatchRequest {
         }
         buf.extend_from_slice(br#","body":"#);
 
-        if attach_to_body_as_crag_prompt_spec {
+        if let Some(caps) = body_caps {
             if let Some(ref spec) = clean_spec {
+                let plan = rolling_compat_plan(spec, caps);
                 #[cfg(test)]
                 THREAD_DOM_REPARSE_COUNT.with(|c| c.set(c.get() + 1));
                 let raw_trimmed = trim_ascii_whitespace(&self.raw_body_bytes);
@@ -623,19 +669,24 @@ impl CragDispatchRequest {
                             strip_official_boilerplate_from_body_system(obj);
                         }
                     }
-                    if !spec.passthrough {
+                    for key in CRAG_ROLLING_COMPAT_BODY_KEYS {
+                        obj.remove(key);
+                    }
+                    if plan.persona_preset {
                         obj.insert(
                             "crag_persona_preset".to_owned(),
                             serde_json::Value::String(spec.mode.as_str().to_owned()),
                         );
                     }
-                    obj.insert(
-                        "crag_prompt_spec".to_owned(),
-                        serde_json::to_value(spec).map_err(|e| {
-                            GatewayError::Upstream(format!("serialize crag_prompt_spec: {e}"))
-                        })?,
-                    );
-                    if let Some(crag_env) = spec.derive_crag_env() {
+                    if plan.prompt_spec {
+                        obj.insert(
+                            "crag_prompt_spec".to_owned(),
+                            serde_json::to_value(spec).map_err(|e| {
+                                GatewayError::Upstream(format!("serialize crag_prompt_spec: {e}"))
+                            })?,
+                        );
+                    }
+                    if let Some(crag_env) = spec.derive_crag_env().filter(|_| plan.env) {
                         obj.insert(
                             "crag_env".to_owned(),
                             serde_json::to_value(crag_env).map_err(|e| {
@@ -1200,18 +1251,20 @@ impl CragUdsClient {
         vm: &VmRuntimeRecord,
         req: &CragDispatchRequest,
     ) -> Result<CragStreamResponse, GatewayError> {
-        self.dispatch_messages_with_prompt_spec(vm, req, None, false)
+        self.dispatch_messages_with_prompt_spec(vm, req, None, None)
             .await
     }
 
     /// Dispatch a streaming or non-streaming request to `kin-kernel` over UDS with optional
-    /// CRAG 6.0.5 `prompt_spec` v1 (`#3053` / `#3057`) assembly.
+    /// CRAG 6.0.5 `prompt_spec` v1 (`#3053` / `#3057`) assembly. `body_caps` (when `Some`)
+    /// rewrites `body` and attaches only the rolling-compat `crag_*` fields the target kernel
+    /// accepts (see [`CragBodyCaps`]); `None` splices the raw body untouched.
     pub async fn dispatch_messages_with_prompt_spec(
         &self,
         vm: &VmRuntimeRecord,
         req: &CragDispatchRequest,
         prompt_spec: Option<&CragPromptSpec>,
-        attach_to_body_as_crag_prompt_spec: bool,
+        body_caps: Option<CragBodyCaps>,
     ) -> Result<CragStreamResponse, GatewayError> {
         let now_sec = req.now_sec.unwrap_or_else(current_unix_sec);
         // 1. Fail-closed CRAG license gate BEFORE any socket connect or token read.
@@ -1220,14 +1273,11 @@ impl CragUdsClient {
         let socket_path = self.resolve_socket_path(vm);
         let token = self.read_internal_token(vm, &socket_path)?;
         #[cfg(test)]
-        if attach_to_body_as_crag_prompt_spec && prompt_spec.is_some() {
+        if body_caps.is_some() && prompt_spec.is_some() {
             self.dom_reparse_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let payload = req.build_envelope_bytes_with_prompt_spec(
-            prompt_spec,
-            attach_to_body_as_crag_prompt_spec,
-        )?;
+        let payload = req.build_envelope_bytes_with_prompt_spec(prompt_spec, body_caps)?;
 
         let request_path = if req.request_path.is_empty() {
             DEFAULT_CRAG_MESSAGES_PATH
@@ -1674,7 +1724,7 @@ mod tests {
             },
         );
         let bytes = req
-            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), true)
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), Some(CragBodyCaps::ALL))
             .unwrap();
         let env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(env["prompt_spec"]["version"], 1);
@@ -1718,7 +1768,7 @@ mod tests {
         // 3. Passthrough preserves `body.system`, sets `passthrough: true`, and emits no `crag_env`.
         let pt_spec = CragPromptSpec::passthrough(CragPromptSpecMode::OfficialFull);
         let pt_bytes = req
-            .build_envelope_bytes_with_prompt_spec(Some(&pt_spec), true)
+            .build_envelope_bytes_with_prompt_spec(Some(&pt_spec), Some(CragBodyCaps::ALL))
             .unwrap();
         let pt_env: serde_json::Value = serde_json::from_slice(&pt_bytes).unwrap();
         assert_eq!(pt_env["body"]["system"][0]["text"], "stale");
@@ -1733,7 +1783,7 @@ mod tests {
         // 4. Zero mode preserves `body.system` and sets `crag_persona_preset == "zero"`.
         let zero_spec = CragPromptSpec::zero(None);
         let zero_bytes = req
-            .build_envelope_bytes_with_prompt_spec(Some(&zero_spec), true)
+            .build_envelope_bytes_with_prompt_spec(Some(&zero_spec), Some(CragBodyCaps::ALL))
             .unwrap();
         let zero_env: serde_json::Value = serde_json::from_slice(&zero_bytes).unwrap();
         assert_eq!(zero_env["body"]["system"][0]["text"], "stale");
@@ -1980,7 +2030,7 @@ mod tests {
         let mut ct_req = sample_req(raw_body);
         ct_req.request_path = DEFAULT_CRAG_COUNT_TOKENS_PATH.to_owned();
         let ct_env = ct_req
-            .build_envelope_bytes_with_prompt_spec(Some(&fixed_c1), true)
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_c1), Some(CragBodyCaps::ALL))
             .unwrap();
         let ct_json: serde_json::Value = serde_json::from_slice(&ct_env).unwrap();
         assert!(
@@ -1991,14 +2041,14 @@ mod tests {
         // 2. Normal `/v1/messages` with `Replace` removes `body.system` (delegated to CRAG).
         let msg_req = sample_req(raw_body);
         let msg_env = msg_req
-            .build_envelope_bytes_with_prompt_spec(Some(&fixed_c1), true)
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_c1), Some(CragBodyCaps::ALL))
             .unwrap();
         let msg_json: serde_json::Value = serde_json::from_slice(&msg_env).unwrap();
         assert!(msg_json["body"].get("system").is_none());
 
         // 3. `Zero` with `Preserve` strips official boilerplate from `body.system` while keeping custom text.
         let zero_env = msg_req
-            .build_envelope_bytes_with_prompt_spec(Some(&zero), true)
+            .build_envelope_bytes_with_prompt_spec(Some(&zero), Some(CragBodyCaps::ALL))
             .unwrap();
         let zero_json: serde_json::Value = serde_json::from_slice(&zero_env).unwrap();
         let zero_sys = zero_json["body"]["system"].as_array().unwrap();
@@ -2042,7 +2092,7 @@ mod tests {
         )
         .sanitized();
         let fast_escape_bytes = escape_req
-            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), false)
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), None)
             .unwrap();
         assert_eq!(thread_dom_reparse_count(), 0);
         assert!(
@@ -2074,8 +2124,12 @@ mod tests {
             max_tokens: 64_000,
             stream: true,
         };
-        let slim_body_bytes =
-            serialize_crag_body_once_with_rolling_compat(&slim_payload, Some(&fixed_spec)).unwrap();
+        let slim_body_bytes = serialize_crag_body_once_with_rolling_compat(
+            &slim_payload,
+            Some(&fixed_spec),
+            CragBodyCaps::ALL,
+        )
+        .unwrap();
         assert!(
             slim_body_bytes.len() > 1_600_000,
             "expected >1.6 MiB (~400K tokens) payload, got {}",
@@ -2084,7 +2138,7 @@ mod tests {
         let mut fast_req = sample_req(b"{}");
         fast_req.raw_body_bytes = slim_body_bytes;
         let fast_env_bytes = fast_req
-            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), false)
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), None)
             .unwrap();
         assert_eq!(
             thread_dom_reparse_count(),
@@ -2104,7 +2158,7 @@ mod tests {
         let mut legacy_req = sample_req(b"{}");
         legacy_req.raw_body_bytes = Bytes::from(serde_json::to_vec(&legacy_payload).unwrap());
         let legacy_env_bytes = legacy_req
-            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), true)
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), Some(CragBodyCaps::ALL))
             .unwrap();
         assert_eq!(thread_dom_reparse_count(), 1);
 
@@ -2124,7 +2178,7 @@ mod tests {
         ctrl_req.is_tool_continuation = Some(true);
         reset_thread_dom_reparse_count();
         let ctrl_bytes = ctrl_req
-            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), false)
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), None)
             .unwrap();
         assert_eq!(thread_dom_reparse_count(), 0);
         let ctrl_val: serde_json::Value = serde_json::from_slice(&ctrl_bytes).unwrap();
@@ -2135,6 +2189,124 @@ mod tests {
         assert_eq!(ctrl_val["first_user_prefix"], "Inspect repo layout");
         assert_eq!(ctrl_val["slot_switched"], true);
         assert_eq!(ctrl_val["is_tool_continuation"], true);
+    }
+
+    #[test]
+    fn rolling_compat_crag_body_fields_are_gated_by_kernel_caps_on_both_serialization_paths() {
+        let env_sections = CragPromptSectionsSpec {
+            core_prompt: true,
+            behavior_guidance: true,
+            environment: CragEnvironmentSectionSpec {
+                enabled: true,
+                timezone: true,
+                timezone_value: Some("Asia/Shanghai".to_owned()),
+                ..Default::default()
+            },
+        };
+        let official =
+            CragPromptSpec::fixed_official(CragPromptSpecMode::Official, env_sections.clone());
+        let official_full =
+            CragPromptSpec::fixed_official(CragPromptSpecMode::OfficialFull, env_sections);
+        let zero = CragPromptSpec::zero(None);
+        let none = CragBodyCaps::default();
+        let headless_only = CragBodyCaps {
+            headless_bridge: true,
+            prompt_spec_v1: false,
+        };
+        let crag_keys = |body: &serde_json::Value| -> Vec<&'static str> {
+            CRAG_ROLLING_COMPAT_BODY_KEYS
+                .into_iter()
+                .filter(|k| body.get(*k).is_some())
+                .collect()
+        };
+        // Caller-forged `crag_*` keys in the raw body (failover DOM path) must never survive.
+        let forged: &'static [u8] = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}],"crag_persona_preset":"zero","crag_prompt_spec":{"version":1},"crag_prompt_version":"x","crag_env":{"timezone":"UTC"}}"#;
+
+        // (spec, caps) -> expected body keys, identical for the single-pass and DOM paths.
+        let cases: [(&CragPromptSpec, CragBodyCaps, &[&str]); 9] = [
+            // wrap / shm / cc / unknown kernels: nothing.
+            (&official_full, none, &[]),
+            (&zero, none, &[]),
+            // legacy CRAG with `headless_claude_bridge_v1` only: zero / official_full preset +
+            // env, never `crag_prompt_spec`, never an `official` / `custom` preset.
+            (
+                &official_full,
+                headless_only,
+                &["crag_persona_preset", "crag_env"],
+            ),
+            (&zero, headless_only, &["crag_persona_preset"]),
+            (&official, headless_only, &["crag_env"]),
+            // CRAG 6.0.x (`headless_claude_bridge_v1` + `prompt_spec_v1`): everything.
+            (
+                &official_full,
+                CragBodyCaps::ALL,
+                &["crag_persona_preset", "crag_prompt_spec", "crag_env"],
+            ),
+            (
+                &official,
+                CragBodyCaps::ALL,
+                &["crag_persona_preset", "crag_prompt_spec", "crag_env"],
+            ),
+            (
+                &zero,
+                CragBodyCaps::ALL,
+                &["crag_persona_preset", "crag_prompt_spec"],
+            ),
+            // `prompt_spec_v1` without the headless bridge: spec only.
+            (
+                &official_full,
+                CragBodyCaps {
+                    headless_bridge: false,
+                    prompt_spec_v1: true,
+                },
+                &["crag_prompt_spec"],
+            ),
+        ];
+        #[derive(Serialize)]
+        struct Stub<'a> {
+            model: &'a str,
+            stream: bool,
+        }
+        for (spec, caps, expected) in cases {
+            let single = serialize_crag_body_once_with_rolling_compat(
+                &Stub {
+                    model: "claude-sonnet-4-6",
+                    stream: true,
+                },
+                Some(spec),
+                caps,
+            )
+            .unwrap();
+            let single: serde_json::Value = serde_json::from_slice(&single).unwrap();
+            assert_eq!(
+                crag_keys(&single),
+                expected,
+                "single-pass {caps:?} {:?}",
+                spec.mode
+            );
+            assert_eq!(single["model"], "claude-sonnet-4-6");
+
+            let env: serde_json::Value = serde_json::from_slice(
+                &sample_req(forged)
+                    .build_envelope_bytes_with_prompt_spec(Some(spec), Some(caps))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                crag_keys(&env["body"]),
+                expected,
+                "dom {caps:?} {:?}",
+                spec.mode
+            );
+            // The top-level envelope `prompt_spec` (read by `bin/kin-kernel`) is always kept.
+            assert_eq!(env["prompt_spec"]["mode"], spec.mode.as_str());
+            if expected.contains(&"crag_persona_preset") {
+                assert_eq!(env["body"]["crag_persona_preset"], spec.mode.as_str());
+            }
+            if expected.contains(&"crag_prompt_spec") {
+                assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
+            }
+        }
     }
 
     #[test]

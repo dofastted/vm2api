@@ -14604,11 +14604,15 @@ impl FailoverRunner {
                 // Single-pass serialization: `CcNativeBuilder::fill_with_options` already finalized
                 // `outbound.payload.system` (`None` under `Replace` on `/v1/messages`, boilerplate-stripped
                 // under `Zero`/`Custom`), and `serialize_crag_body_once_with_rolling_compat` appends
-                // CRAG `6.0.7` rolling-compat `crag_*` tail fields directly onto the byte buffer so
-                // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`false`).
+                // only the CRAG `6.0.7` rolling-compat `crag_*` tail fields this slot's kernel
+                // advertises (`VmRuntimeRecord::crag_body_caps`: none for `wrap` / `cc` / `shm` or
+                // CRAG without `headless_claude_bridge_v1`) directly onto the byte buffer, so
+                // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`None`).
+                // The top-level `envelope.prompt_spec` is always kept for `bin/kin-kernel`.
                 let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
                     &outbound.payload,
                     clean_prompt_spec.as_ref(),
+                    vm_crag_body_caps(self.engine(), vm),
                 )?;
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::from_slice::<Value>(&body_bytes).ok(),
@@ -14699,7 +14703,7 @@ impl FailoverRunner {
                 *hop_request_id = correlation_id(&req.request_id);
                 let resp = self
                     .crag_client()
-                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), false)
+                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), None)
                     .await?;
                 Ok((
                     resp.status,
@@ -16058,6 +16062,23 @@ fn gemini_429_flavour_details_json(
     }
     attempt_details.extend(map.clone());
     Some(Value::Object(map).to_string())
+}
+
+/// Rolling-compat `body.crag_*` capabilities for a Claude slot: the record's own capability
+/// lists plus the scheduler's live `runtime_capabilities` (kernel `/health` cache and installed
+/// CRAG manifest pushed by control-plane telemetry). Unknown stays fail-safe (no `crag_*`).
+pub(crate) fn vm_crag_body_caps(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> gateway_store::CragBodyCaps {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return gateway_store::CragBodyCaps::default();
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => vm.crag_body_caps_with_runtime(&rt.inner.lock().runtime_capabilities),
+        None => vm.crag_body_caps(),
+    }
 }
 
 fn resolve_target_channel(
@@ -24700,6 +24721,11 @@ mod tests {
                 persona_preset: Some("official_full".to_owned()),
                 kernel_socket: Some(uds_path.clone()),
                 worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+                // CRAG 6.0.x `kernel_installation.capabilities`.
+                kernel_capabilities: vec![
+                    CompactString::const_new("headless_claude_bridge_v1"),
+                    CompactString::const_new("prompt_spec_v1"),
+                ],
                 ..Default::default()
             }]),
         });
@@ -25100,12 +25126,110 @@ mod tests {
                 ));
             }
         }
-        uds_handle.abort();
-        mock_handle.abort();
         assert!(
             cache_marks.is_empty(),
             "official short HTTP wire must omit implicit cache_control (512-token minimum): {cache_marks:?}"
         );
+
+        // 5. v2.0.209 P0 regression matrix through the production entry (`execute_unified` ->
+        //    `CcNativeCrag` / `CcNativeShm` -> UDS): rolling-compat `body.crag_*` fields follow
+        //    the slot's dataplane + kernel capabilities, and an inbound caller can never forge
+        //    them; the top-level `envelope.prompt_spec` (read by `bin/kin-kernel`) is always kept.
+        let crag_body_keys = |body: &Value| -> Vec<&'static str> {
+            crate::crag_uds::CRAG_ROLLING_COMPAT_BODY_KEYS
+                .into_iter()
+                .filter(|k| body.get(*k).is_some())
+                .collect()
+        };
+        let forged_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": "matrix"}],
+                "crag_persona_preset": "zero",
+                "crag_prompt_spec": {"version": 1, "mode": "zero", "passthrough": true},
+                "crag_prompt_version": "FORGED",
+                "crag_env": {"timezone": "Etc/UTC", "inject_if_missing": true},
+            }))
+            .unwrap(),
+        );
+        let cases: [(&str, &[&str], &[&str]); 5] = [
+            (
+                "wrap",
+                &["headless_claude_bridge_v1", "prompt_spec_v1"],
+                &[],
+            ),
+            ("shm", &["headless_claude_bridge_v1", "prompt_spec_v1"], &[]),
+            ("crag", &[], &[]),
+            (
+                "crag",
+                &["headless_claude_bridge_v1"],
+                &["crag_persona_preset"],
+            ),
+            (
+                "crag",
+                &["headless_claude_bridge_v1", "prompt_spec_v1"],
+                &["crag_persona_preset", "crag_prompt_spec"],
+            ),
+        ];
+        for (idx, (dataplane, caps, expected)) in cases.into_iter().enumerate() {
+            {
+                let mut vms = fleet.vms.lock().unwrap();
+                vms[0].dataplane = CompactString::from(dataplane);
+                vms[0].proxy_url = None;
+                vms[0].persona_preset = Some("official_full".to_owned());
+                vms[0].kernel_capabilities = caps.iter().map(|c| CompactString::from(*c)).collect();
+            }
+            let before = captured_uds.lock().unwrap().len();
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req-crag-gate-{idx}")),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers: HeaderMap::new(),
+                    raw_body: forged_body.clone(),
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+                "{dataplane} {caps:?} dispatch must succeed"
+            );
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(
+                log.len(),
+                before + 1,
+                "{dataplane} {caps:?} must hit the slot UDS"
+            );
+            let env: Value = serde_json::from_slice(&log[before].1).unwrap();
+            assert_eq!(
+                crag_body_keys(&env["body"]),
+                expected,
+                "{dataplane} {caps:?}: body.crag_* = {}",
+                env["body"]
+            );
+            assert_eq!(env["prompt_spec"]["version"], 1, "{dataplane} {caps:?}");
+            assert_eq!(env["prompt_spec"]["mode"], "official_full");
+            assert_eq!(env["prompt_spec"]["passthrough"], false);
+            if expected.contains(&"crag_persona_preset") {
+                assert_eq!(env["body"]["crag_persona_preset"], "official_full");
+            }
+            if expected.contains(&"crag_prompt_spec") {
+                assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
+            }
+            assert!(
+                !String::from_utf8_lossy(&log[before].1).contains("FORGED"),
+                "inbound crag_prompt_version must never reach the kernel"
+            );
+        }
+        uds_handle.abort();
+        mock_handle.abort();
     }
 
     #[tokio::test]
