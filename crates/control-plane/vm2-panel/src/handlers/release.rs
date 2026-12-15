@@ -61,8 +61,6 @@ pub struct LatestRelease {
 pub enum UpgradeStart {
     /// Not a recognisable Compose deployment (`host_upgrade_required`).
     NoDeployment,
-    /// Host self-update intentionally deferred in favour of `deploy/install.sh` / blue-green scripts.
-    Deferred { message: String },
     /// A helper is already running (`upgrade_in_progress`), with its status.
     InProgress(Value),
     /// Started; the helper container name (`log_command: docker logs <helper>`).
@@ -608,19 +606,6 @@ async fn update(State(state): State<PanelState>, body: Body) -> Response {
                 "ok": false,
                 "error": {
                     "message": "当前控制面不是可识别的 Docker Compose 服务，请到宿主机更新并重启实际提供接口的后端",
-                    "code": "host_upgrade_required",
-                    "command": command,
-                    "target": target,
-                },
-                "data": with(&[]),
-            }),
-        ),
-        UpgradeStart::Deferred { message } => json(
-            StatusCode::CONFLICT,
-            &json!({
-                "ok": false,
-                "error": {
-                    "message": message,
                     "code": "host_upgrade_required",
                     "command": command,
                     "target": target,
