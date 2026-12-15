@@ -23,10 +23,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
-    let cfg = GatewayConfig::from_env()?;
+    let mut cfg = GatewayConfig::from_env()?;
     // Refuse to start on an owner request the code cannot honour (e.g. KIN_CONTROL_PLANE=rust while
     // control-plane routes are still Node-only), before any port is bound or child spawned.
     let route_ownership = Arc::new(RouteOwnership::from_env().map_err(std::io::Error::other)?);
+    // Zero-Node invariant: without a hosted Node child nothing else can own the scheduler topology.
+    // Must run before `WiredGatewayRuntime` opens (it reads `topology_owner`).
+    if cfg.enforce_zero_node_topology(route_ownership.needs_node()) {
+        warn!(
+            "KIN_SCHEDULER_TOPOLOGY_OWNER=node ignored: no route needs the hosted Node child \
+             (zero-Node mode), so the scheduler topology owner is forced to rust"
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)

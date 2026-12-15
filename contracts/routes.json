@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "Route ownership manifest. owner_default = who answers with kin-gateway on and no dataplane platform enabled; owner_all = who answers with KIN_RUST_DATAPLANE_MODE=all. Values: rust|node|mixed. status: ported (rust in both) | gated (rust only when the dataplane enables it) | partial (alias paths differ) | todo (node). owner_target is the D8 goal (control plane optional, default rust). \"rust\" means Rust answered the probe, not that it answers equivalently: equivalence is the job of the differential test. The `GET /**` row is the static-file fallback: any GET no other row matches is looked up in web/dist by Node; the gateway counts those as catch_all, not unregistered.",
+ "doc": "Route ownership manifest. owner_default = who answers with kin-gateway on and KIN_RUST_DATAPLANE_MODE / KIN_RUST_DATAPLANE_PLATFORMS unset (the default: every dataplane platform on Rust, control plane on hosted Node); owner_all = who answers with KIN_RUST_DATAPLANE_MODE=all. Values: rust|node|mixed. status: ported (rust in both) | gated (rust only when the dataplane enables it; enabled by default, KIN_RUST_DATAPLANE_MODE=off hands it back to node) | partial (alias paths differ) | todo (node). owner_target is the D8 goal (control plane optional, default rust). \"rust\" means Rust answered the probe, not that it answers equivalently: equivalence is the job of the differential test. The `GET /**` row is the static-file fallback: any GET no other row matches is looked up in web/dist by Node; the gateway counts those as catch_all, not unregistered.",
  "generated_from": "origin/dev c02719ebc (v2.0.151+); owners measured with scripts/ci/route-ownership against a node stub",
  "routes": [
   {
@@ -11,7 +11,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3144",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -24,7 +24,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3043-3046",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -37,7 +37,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3126（Gemini 组密钥先走 3117-3120 分流）",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -50,7 +50,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3129（handleProtocol openai.completions）",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -63,7 +63,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3132",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -102,7 +102,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3121-3124；lib/gemini/routes.mjs:517,7731",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -115,7 +115,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3147",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -128,7 +128,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3150",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -141,7 +141,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3153",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -154,7 +154,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:3156",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -167,7 +167,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:2833-3018",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -178,7 +178,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:2833-3018",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -191,7 +191,7 @@
    ],
    "group": "inference",
    "node_impl": "server.mjs:2833；lib/gemini/routes.mjs:483（parseGeminiModelGetPath）",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -202,7 +202,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3024",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -235,7 +235,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:468,494",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -246,7 +246,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:468,494",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -257,7 +257,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:465,468（正则 `(v1beta\\|v1)`）",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -268,7 +268,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:465,468",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -279,7 +279,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064（isGeminiPublicPath lib/gemini/routes.mjs:494）；lib/gemini/routes.mjs:7757-7759",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"
@@ -290,7 +290,7 @@
    "aliases": [],
    "group": "inference",
    "node_impl": "server.mjs:3064；lib/gemini/routes.mjs:7819,7825",
-   "owner_default": "node",
+   "owner_default": "rust",
    "owner_all": "rust",
    "status": "gated",
    "owner_target": "rust"

@@ -68,13 +68,13 @@ test('docker entrypoint honors KIN_RUST_DATAPLANE_MODE=all and KIN_RUST_DATAPLAN
       encoding: 'utf8',
     })
 
-  assert.equal(evalFlag({}), '0')
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'off' }), '0')
+  assert.equal(evalFlag({}), '1')
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'off' }), '1')
   assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'all' }), '1')
   assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'ALL' }), '1')
-  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: '   ' }), '0')
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: '   ' }), '1')
   for (const offVal of ['off', 'OFF', 'none', 'NONE', '0', 'false', 'FALSE']) {
-    assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: offVal }), '0', `expected ${offVal} to stay 0`)
+    assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: offVal }), '1', `expected ${offVal} to stay 1`)
   }
   assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: 'all' }), '1')
   assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: 'anthropic,codex' }), '1')
