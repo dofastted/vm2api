@@ -23,8 +23,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vm2_catalog::PolicyStore;
 use vm2_hostports::credentials::HostCredentialsService;
+use vm2_hostports::egress::VmEgress as _;
 use vm2_panel::routing::RoutingRuntime;
-use vm2_slot::jscompat_local::json::JsValue;
+use vm2_slot::exit_control::SlotRecords as _;
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 
 /// P6 `SlotPatchRuntime` wired to `HostPlane`, `PolicyStore`, `GptPolicyCache`, and
@@ -58,6 +60,94 @@ impl HostPatchRuntime {
             }
         }
         None
+    }
+
+    async fn patch_schedule(
+        &self,
+        vm_id: &str,
+        mutate: impl FnOnce(&mut JsObject, i64) -> bool + Send + 'static,
+    ) {
+        let now = vm2_jscompat::time::now_millis() as i64;
+        let _ = self
+            .slots
+            .lifecycle
+            .patch_record(vm_id, move |vm| {
+                vm2_slot::schedule_state::migrate_schedule_record(vm);
+                if mutate(vm, now) {
+                    vm2_slot::vm_file::Patch::Mutated
+                } else {
+                    vm2_slot::vm_file::Patch::Skip
+                }
+            })
+            .await;
+    }
+
+    async fn restore_schedulable_if_ready(&self, vm_id: &str, by: &str) {
+        use vm2_slot::schedule_state as ss;
+        self.patch_schedule(vm_id, |vm, now| {
+            let reason = vm
+                .get("schedule_hold")
+                .and_then(|h| h.get("reason"))
+                .and_then(JsValue::as_str);
+            if reason != Some(ss::HOLD_MAINTENANCE) {
+                return false;
+            }
+            ss::apply_clear_hold(vm, ss::HOLD_MAINTENANCE, None, now);
+            true
+        })
+        .await;
+        let has_cred = self
+            .slots
+            .vm_store
+            .read(vm_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| {
+                crate::cp_wire::slotexec::has_schedulable_credential(
+                    &self.host.project_root,
+                    &to_serde(&JsValue::Object(r)),
+                )
+            });
+        if !has_cred {
+            self.patch_schedule(vm_id, |vm, now| {
+                let same = vm
+                    .get("unschedulable")
+                    .and_then(|u| u.get("reason"))
+                    .and_then(JsValue::as_str)
+                    == Some("no_credential");
+                !same && ss::apply_unschedulable(vm, "no_credential", None, now).is_ok()
+            })
+            .await;
+            return;
+        }
+        let by_owned = by.to_owned();
+        self.patch_schedule(vm_id, move |vm, now| {
+            vm.get("unschedulable").is_some_and(JsValue::truthy)
+                && ss::apply_clear_unschedulable(vm, &by_owned, now).is_ok()
+        })
+        .await;
+    }
+
+    async fn teardown_if_unused(&self, proxy_id: &str, pool_config: &JsObject) {
+        if proxy_id.is_empty() || vm2_slot::naming::is_local_egress_id(proxy_id) {
+            return;
+        }
+        let net_name = vm2_slot::naming::network_name(proxy_id);
+        if self.proxies.egress.live() && !net_name.is_empty() {
+            match self.host.egress.network(&net_name).await {
+                Ok(Some(view)) => {
+                    if !vm2_hostports::egress::slots_on_network(&view).is_empty() {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
+        self.host
+            .egress
+            .stop_proxy(proxy_id, Some(pool_config))
+            .await;
     }
 }
 
@@ -226,12 +316,31 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         Ok((tz, changed))
     }
 
-    async fn raise_memory(&self, _vm: &Value, _memory: &Value) -> Value {
-        json!({
-            "ok": false,
-            "code": "memory_raise_unwired",
-            "error": "kin-gateway: live Docker memory raise is not wired"
-        })
+    async fn raise_memory(&self, vm: &Value, memory: &Value) -> Value {
+        let JsValue::Object(vm_obj) = from_serde(vm) else {
+            return json!({
+                "ok": false,
+                "code": "vm_not_found",
+                "message": "vm not found",
+            });
+        };
+        let requested = {
+            let js = from_serde(memory);
+            if js.truthy() {
+                js.to_js_string()
+            } else {
+                String::new()
+            }
+        };
+        let routing = from_serde(&self.routing());
+        vm2_jobports::cgroup::raise_docker_slot_memory(
+            self.host.docker.as_ref(),
+            self.slots.lifecycle.as_ref(),
+            &vm_obj,
+            &requested,
+            &routing,
+        )
+        .await
     }
 
     fn proxy_row(&self, proxy_id: &str) -> Option<Value> {
@@ -257,8 +366,242 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         }
     }
 
-    async fn rebind_exit(&self, _vm_id: &str, _proxy_id: Option<&str>) -> Result<(), String> {
-        Err("exit_rebind_unwired".into())
+    async fn rebind_exit(&self, vm_id: &str, proxy_id: Option<&str>) -> Result<(), String> {
+        let Some(vm) = self.slots.vm_store.read(vm_id).ok().flatten() else {
+            return Err("vm_not_found".to_owned());
+        };
+        let vm_val = JsValue::Object(vm.clone());
+        let is_node_slot = vm
+            .get("node_id")
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string)
+            .map(|s| s.trim().to_owned())
+            .is_some_and(|s| !s.is_empty());
+        if is_node_slot {
+            return Err("remote_egress_unsupported".to_owned());
+        }
+        let is_host_codex = vm2_slot::kind::is_codex_vm(&vm_val)
+            && vm2_slot::kind::runtime_kind(&vm_val) == vm2_slot::kind::RuntimeKind::Host;
+        let was_running = vm.get("status").and_then(JsValue::as_str) == Some("running");
+        let prev_proxy_id = vm2_slot::exit::bound_proxy_id(&vm_val);
+
+        match proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pid) => {
+                let (bound_id, bound_row, pool_config) = {
+                    let mut ctl = self.proxies.ctl.lock().await;
+                    let out = ctl
+                        .explicit_bind(pid, vm_id, "slot_patch")
+                        .map_err(|e| e.to_string())?;
+                    for audit in &out.audits {
+                        (self.proxies.audit)(audit);
+                    }
+                    self.proxies
+                        .persistence
+                        .save(ctl.pool.rows(), &ctl.pool.config)
+                        .await
+                        .map_err(|e| format!("proxy_save_failed: {e}"))?;
+                    let row = out.row.clone();
+                    let id = row
+                        .as_ref()
+                        .and_then(|r| r.get("id"))
+                        .map(JsValue::to_js_string)
+                        .unwrap_or_else(|| pid.to_owned());
+                    let cfg = ctl.pool.config.clone();
+                    (id, row, cfg)
+                };
+
+                if !is_host_codex {
+                    let proxy_js = bound_row.clone().map(JsValue::Object).unwrap_or_else(|| {
+                        JsValue::Object(JsObject::new().with("id", bound_id.as_str()))
+                    });
+                    if let Err(err) = self
+                        .host
+                        .egress
+                        .ensure_proxy(&proxy_js, Some(&pool_config))
+                        .await
+                    {
+                        tracing::warn!(
+                            vm_id,
+                            proxy_id = %bound_id,
+                            error = %err,
+                            "[slot-patch] ensure_proxy failed during exit rebind"
+                        );
+                    }
+                }
+
+                // Follow proxy geo timezone before reloading a running slot (unless pinned manually).
+                let follow_tz =
+                    pool_config.get("follow_proxy_timezone") != Some(&JsValue::Bool(false));
+                if follow_tz {
+                    if let Some(ref row) = bound_row {
+                        let raw_tz = row
+                            .get("geo")
+                            .and_then(|g| g.get("timezone"))
+                            .or_else(|| row.get("geo_timezone"))
+                            .or_else(|| row.get("timezone"))
+                            .map(JsValue::to_js_string)
+                            .unwrap_or_default();
+                        let tz = vm2_core::routing::tz::valid_timezone_str(&raw_tz);
+                        if !tz.is_empty() {
+                            let tz_set = tz.clone();
+                            let _ = self
+                                .slots
+                                .lifecycle
+                                .patch_record(vm_id, move |r| {
+                                    if r.get("timezone_source").and_then(JsValue::as_str)
+                                        == Some("manual")
+                                        || r.get("timezone").and_then(JsValue::as_str)
+                                            == Some(tz_set.as_str())
+                                    {
+                                        return vm2_slot::vm_file::Patch::Skip;
+                                    }
+                                    r.set("timezone", tz_set.as_str());
+                                    r.set("timezone_source", "proxy_geo");
+                                    vm2_slot::vm_file::Patch::Mutated
+                                })
+                                .await;
+                        }
+                    }
+                }
+
+                // Reload already-running local slot on its current serial queue (avoid `execute` deadlock).
+                if was_running && self.proxies.egress.live() {
+                    self.patch_schedule(vm_id, |vm, now| {
+                        vm2_slot::schedule_state::apply_hold(
+                            vm,
+                            vm2_slot::schedule_state::HOLD_MAINTENANCE,
+                            Some(JsValue::Object(
+                                JsObject::new().with("tag", "proxy_rebind_worker_reload"),
+                            )),
+                            now,
+                        )
+                        .is_ok()
+                    })
+                    .await;
+                    let reload_ok = self
+                        .slots
+                        .lifecycle
+                        .run(vm_id, vm2_slot::lifecycle::SlotCmd::Reload)
+                        .await
+                        .is_ok();
+                    let follows = self.host.egress.container_follows(vm_id, &bound_id).await;
+                    if follows.get("ok") == Some(&Value::Bool(false)) {
+                        self.patch_schedule(vm_id, |vm, now| {
+                            vm2_slot::schedule_state::apply_hold(
+                                vm,
+                                vm2_slot::schedule_state::HOLD_MAINTENANCE,
+                                Some(JsValue::Object(
+                                    JsObject::new().with("tag", "proxy_rebind_egress_stale"),
+                                )),
+                                now,
+                            )
+                            .is_ok()
+                        })
+                        .await;
+                    } else if reload_ok {
+                        self.restore_schedulable_if_ready(vm_id, "proxy_rebind")
+                            .await;
+                    }
+                }
+
+                if let Some(prev) = prev_proxy_id.as_deref().filter(|p| *p != bound_id.as_str()) {
+                    let prev_empty = {
+                        let ctl = self.proxies.ctl.lock().await;
+                        ctl.pool
+                            .pool
+                            .row(prev)
+                            .is_some_and(|r| vm2_slot::exit::bound_vm_ids_of(r).is_empty())
+                    };
+                    if prev_empty {
+                        self.teardown_if_unused(prev, &pool_config).await;
+                    }
+                }
+
+                (self.on_resync)("exit_rebind");
+                Ok(())
+            }
+            None => {
+                let (to_stop, pool_config) = {
+                    let mut ctl = self.proxies.ctl.lock().await;
+                    let pool_proxy_ids: Vec<String> = ctl
+                        .pool
+                        .rows()
+                        .iter()
+                        .filter(|r| {
+                            vm2_slot::exit::bound_vm_ids_of(r)
+                                .iter()
+                                .any(|v| v == vm_id)
+                        })
+                        .filter_map(|r| r.get("id").map(JsValue::to_js_string))
+                        .collect();
+                    let mut to_stop = Vec::new();
+                    let mut audits = Vec::new();
+                    let mut unbound_via_controller = false;
+                    for pid in pool_proxy_ids {
+                        if let Ok(out) = ctl.explicit_unbind(&pid, Some(vm_id), "slot_patch") {
+                            if !out.audits.is_empty() {
+                                unbound_via_controller = true;
+                            }
+                            audits.extend(out.audits);
+                            for action in out.egress {
+                                if let vm2_slot::exit_control::EgressAction::Stop(stop_id) = action
+                                {
+                                    if !to_stop.contains(&stop_id) {
+                                        to_stop.push(stop_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !unbound_via_controller && prev_proxy_id.is_some() {
+                        ctl.pool.pool.unbind_vm(vm_id);
+                        if let Some(mut cur_vm) = ctl.slots.get(vm_id) {
+                            let from = prev_proxy_id.clone().unwrap_or_default();
+                            vm2_slot::exit::apply_bind_vm_proxy(&mut cur_vm, None);
+                            let now = (ctl.now_ms)();
+                            let _ = vm2_slot::schedule_state::apply_unschedulable(
+                                &mut cur_vm,
+                                "proxy_required",
+                                Some(JsValue::from(format!(
+                                    "{}{from}",
+                                    vm2_slot::exit_control::EXIT_RELEASED_PREFIX
+                                ))),
+                                now,
+                            );
+                            ctl.write_vm(vm_id, cur_vm, vm2_slot::exit::ExitChange::Explicit)
+                                .map_err(|e| e.to_string())?;
+                            let audit = vm2_slot::exit_control::ExitAudit {
+                                vm_id: vm_id.to_owned(),
+                                kind: "explicit_unbind",
+                                from: prev_proxy_id.clone(),
+                                to: None,
+                                exit_changed: true,
+                                actor: "slot_patch".to_owned(),
+                                at_ms: now,
+                                detail: String::new(),
+                            };
+                            ctl.audit.push(audit.clone());
+                            audits.push(audit);
+                        }
+                    }
+                    for audit in &audits {
+                        (self.proxies.audit)(audit);
+                    }
+                    self.proxies
+                        .persistence
+                        .save(ctl.pool.rows(), &ctl.pool.config)
+                        .await
+                        .map_err(|e| format!("proxy_save_failed: {e}"))?;
+                    (to_stop, ctl.pool.config.clone())
+                };
+
+                for stop_id in to_stop {
+                    self.teardown_if_unused(&stop_id, &pool_config).await;
+                }
+                (self.on_resync)("exit_rebind");
+                Ok(())
+            }
+        }
     }
 
     fn user_exists(&self, id: &str) -> bool {

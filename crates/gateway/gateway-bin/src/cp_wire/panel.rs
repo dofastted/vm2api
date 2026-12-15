@@ -933,12 +933,12 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     // Apply boot-time request-log configuration (`logging.mode` / `KIN_REQUEST_LOG_MODE` / muted).
     apply_boot_logging(i.env, &i.routing_doc, &usage);
 
-    // Online GitHub release & changelog source (host upgrade deferred to install.sh / blue-green).
+    // Online GitHub release & changelog source + Docker Compose one-click self-upgrade.
     let release = Arc::new(ReleaseDeps::new(
         i.project_root.clone(),
         i.project_root.clone(),
         &|k| i.env.get(k).map(str::to_owned),
-        GitHubReleaseSource::from_env(i.env),
+        GitHubReleaseSource::from_env(i.env, i.project_root.clone()),
     ));
 
     // P5 BackupService.
