@@ -165,7 +165,8 @@ pub struct RoutingRuntime {
     log: Mutex<Vec<Value>>,
 }
 
-const GEMINI_WAF_ENV_NOTE: &str = "若进程环境变量 ABV_TEXT_DATA_URL_MODE 已显式设置，线上流量优先使用环境变量；未设置时使用面板配置的 gemini.waf_sanitizer.text_data_url_mode。";
+const GEMINI_WAF_ENV_NOTE: &str =
+    "若服务端已配置环境变量覆盖项，线上流量会优先使用环境变量；未配置时按面板当前选项生效。";
 
 fn catalogs() -> &'static Value {
     static C: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
@@ -564,6 +565,10 @@ impl RoutingRuntime {
             prop(c, "compatibility"),
             "craggemini_persona_preset",
         ));
+        let prev_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
+            prop(c, "compatibility"),
+            "craggemini_custom_agent_profile",
+        ));
 
         if let Some(st) = prop(b, "sticky").filter(|v| truthy(Some(v))) {
             let patch = plain_object(Some(st)).cloned().unwrap_or_default();
@@ -693,6 +698,14 @@ impl RoutingRuntime {
                     nc.get("craggemini_system_placement"),
                 );
                 set(&mut nc, "craggemini_system_placement", s(v));
+            }
+            let ca = nc.get("craggemini_custom_agent_profile");
+            if cpm.contains_key("craggemini_custom_agent_profile")
+                || is_nullish(ca)
+                || trim(&to_js_string(ca)).is_empty()
+            {
+                let v = normalize_craggemini_custom_agent_profile(ca);
+                set(&mut nc, "craggemini_custom_agent_profile", s(&v));
             }
             draft.insert("compatibility".into(), Value::Object(nc));
         }
@@ -885,6 +898,7 @@ impl RoutingRuntime {
                 prev_default_enabled,
                 prev_disable_ne,
                 prev_craggemini_preset,
+                &prev_craggemini_agent,
                 next_session_slots,
             )
             .await)
@@ -902,6 +916,7 @@ impl RoutingRuntime {
         prev_default_enabled: bool,
         prev_disable_ne: bool,
         prev_craggemini_preset: &str,
+        prev_craggemini_agent: &str,
         next_session_slots: f64,
     ) -> Applied {
         let b = Some(body);
@@ -1049,13 +1064,23 @@ impl RoutingRuntime {
             prop(rv, "compatibility"),
             "craggemini_persona_preset",
         ));
-        let craggemini_preset_changed = next_craggemini_preset != prev_craggemini_preset;
+        let next_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
+            prop(rv, "compatibility"),
+            "craggemini_custom_agent_profile",
+        ));
+        let craggemini_preset_changed = next_craggemini_preset != prev_craggemini_preset
+            || next_craggemini_agent != prev_craggemini_agent;
         let gemini_policy_with_mode = {
             let mut m = spread(r.get("gemini").filter(|v| is_objlike(Some(v))));
             set(
                 &mut m,
                 "default_system_prompt_mode",
                 s(next_craggemini_preset),
+            );
+            set(
+                &mut m,
+                "default_custom_agent_profile",
+                s(&next_craggemini_agent),
             );
             Value::Object(m)
         };
@@ -1081,7 +1106,10 @@ impl RoutingRuntime {
                 );
                 self.record(
                     "gemini_prompt_mode_broadcast",
-                    json!({ "default_system_prompt_mode": next_craggemini_preset }),
+                    json!({
+                        "default_system_prompt_mode": next_craggemini_preset,
+                        "default_custom_agent_profile": next_craggemini_agent,
+                    }),
                 );
             }
             Value::Null
@@ -1113,6 +1141,13 @@ pub fn normalize_craggemini_persona_preset(v: Js<'_>) -> &'static str {
     } else {
         "official_full"
     }
+}
+
+/// inbound-system-policy.mjs `normalizeCragGeminiCustomAgentProfile` (non-strings fall back too).
+pub fn normalize_craggemini_custom_agent_profile(v: Js<'_>) -> String {
+    gateway_sanitize::gemini_waf::normalize_custom_agent_profile(
+        v.and_then(Value::as_str).unwrap_or(""),
+    )
 }
 
 /// routing-runtime.mjs:1147 `poolSchedulerConfig()`.
@@ -1195,6 +1230,8 @@ fn present_compatibility(compat: Js<'_>) -> Value {
         out.get("craggemini_system_placement"),
     );
     set(&mut out, "craggemini_system_placement", s(pl));
+    let ca = normalize_craggemini_custom_agent_profile(out.get("craggemini_custom_agent_profile"));
+    set(&mut out, "craggemini_custom_agent_profile", s(&ca));
     Value::Object(out)
 }
 
@@ -1303,6 +1340,97 @@ mod tests {
             json!("official_full")
         );
         assert_eq!(hooks.broadcasts.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn craggemini_custom_agent_profile_validates_normalizes_presents_and_broadcasts() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-routing-agent-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hooks = Arc::new(RecordingHooks {
+            broadcasts: StdMutex::new(Vec::new()),
+        });
+        let seed = json!({
+            "compatibility": { "craggemini_persona_preset": "zero" },
+            "gemini": {}
+        });
+        let rt = RoutingRuntime::new(dir.join("routing.json"), seed, hooks.clone());
+
+        // Unset name presents as the backward-compatible default.
+        assert_eq!(
+            present_compatibility(Some(&json!({})))["craggemini_custom_agent_profile"],
+            json!("coding-agent")
+        );
+
+        // Name-only change is persisted and broadcast to the Gemini host for rolling prewarm.
+        rt.persist_patch(&json!({
+            "compatibility": { "craggemini_custom_agent_profile": " team-helper " }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.current()["compatibility"]["craggemini_custom_agent_profile"],
+            json!("team-helper")
+        );
+        {
+            let b = hooks.broadcasts.lock().unwrap();
+            assert_eq!(b.len(), 1);
+            assert_eq!(b[0].1["default_system_prompt_mode"], json!("zero"));
+            assert_eq!(b[0].1["default_custom_agent_profile"], json!("team-helper"));
+        }
+
+        // Unrelated save does not re-broadcast; blank restores the default and broadcasts it.
+        rt.persist_patch(&json!({ "compatibility": { "cache_ttl": "1h" } }))
+            .await
+            .unwrap();
+        assert_eq!(hooks.broadcasts.lock().unwrap().len(), 1);
+        rt.persist_patch(&json!({
+            "compatibility": { "craggemini_custom_agent_profile": "" }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.current()["compatibility"]["craggemini_custom_agent_profile"],
+            json!("coding-agent")
+        );
+        {
+            let b = hooks.broadcasts.lock().unwrap();
+            assert_eq!(b.len(), 2);
+            assert_eq!(
+                b[1].1["default_custom_agent_profile"],
+                json!("coding-agent")
+            );
+        }
+
+        // Save path rejects each invalid rule with 400 and leaves the stored name untouched.
+        for bad in ["My-Helper", "general", "coordinator-2", "claude-helper"] {
+            let err = rt
+                .persist(&json!({
+                    "compatibility": { "craggemini_custom_agent_profile": bad }
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_persona_template", "{bad}");
+            assert!(
+                err.message.contains("craggemini_custom_agent_profile"),
+                "{bad}"
+            );
+        }
+        assert!(
+            rt.persist_patch(&json!({
+                "compatibility": { "craggemini_custom_agent_profile": 7 }
+            }))
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            rt.current()["compatibility"]["craggemini_custom_agent_profile"],
+            json!("coding-agent")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

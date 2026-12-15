@@ -32,7 +32,20 @@ VALID_WIRE_PROTOCOLS = frozenset(
     {"raw", "gemini", "anthropic", "openai-responses", "openai-chat"}
 )
 _CUSTOM_AGENT_PROFILE_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
-_CUSTOM_AGENT_RESERVED_NAMES = frozenset({"all", "default", "coordinator"})
+# Shared vectors: test/fixtures/gemini-custom-agent-profile-golden.json (aliases mean "default agent").
+_CUSTOM_AGENT_RESERVED_NAMES = frozenset(
+    {
+        "all",
+        "default",
+        "coordinator",
+        "zero",
+        "general",
+        "software",
+        "terminal",
+        "shell",
+        "coding",
+    }
+)
 _CUSTOM_AGENT_FORBIDDEN_TOKENS = (
     "crag",
     "claude",

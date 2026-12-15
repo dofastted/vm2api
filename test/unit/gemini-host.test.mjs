@@ -5341,6 +5341,169 @@ test('Google zero-inject is pure custom-agent system prompt (ignores strict_pure
   assert.equal(okCustomEnv.custom_agent_profile, 'helper-bot')
 })
 
+test('craggemini_custom_agent_profile: shared golden vectors, zero-mode emission, save validation and host broadcast', async (t) => {
+  const golden = JSON.parse(
+    await (await import('node:fs/promises')).readFile(
+      fileURLToPath(new URL('../fixtures/gemini-custom-agent-profile-golden.json', import.meta.url)),
+      'utf8',
+    ),
+  )
+  const {
+    CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT,
+    cragGeminiCustomAgentProfileProblem,
+    normalizeCragGeminiCustomAgentProfile,
+    validateCragGeminiInboundSystemConfig,
+  } = await import('../../src/lib/gemini/inbound-system-policy.mjs')
+  const { resolveCragGeminiPromptPolicy } = await import('../../src/lib/gemini/system-prompt.mjs')
+  const { isValidCustomAgentProfile } = await import('../../src/lib/gemini/direct-client.mjs')
+  const { normalizeGeminiOutboundPrompt } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const { createRoutingRuntime } = await import('../../src/lib/admin/routing-runtime.mjs')
+
+  // 1. Every Node copy agrees with the shared vectors (one counterexample per rule).
+  assert.equal(golden.default, CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT)
+  assert.equal(golden.vectors.length, 15)
+  for (const v of golden.vectors) {
+    assert.equal(normalizeCragGeminiCustomAgentProfile(v.input), v.normalized, `normalize ${v.id}`)
+    assert.equal(cragGeminiCustomAgentProfileProblem(v.input), v.problem, `problem ${v.id}`)
+    assert.equal(isValidCustomAgentProfile(v.input), v.problem === null, `direct-client ${v.id}`)
+    assert.equal(
+      resolveCragGeminiPromptPolicy({ compatibility: { craggemini_custom_agent_profile: v.input } }).customAgentProfile,
+      v.normalized,
+      `policy ${v.id}`,
+    )
+    const problems = validateCragGeminiInboundSystemConfig({ craggemini_custom_agent_profile: v.input })
+    assert.equal(problems.length, v.problem && v.input.trim() ? 1 : 0, `save-path ${v.id}`)
+  }
+  assert.equal(resolveCragGeminiPromptPolicy({ compatibility: {} }).customAgentProfile, 'coding-agent')
+  assert.equal(validateCragGeminiInboundSystemConfig({ craggemini_custom_agent_profile: 7 }).length, 1)
+
+  // 2. Production outbound path: zero preset + acp_custom_agent_v1 emits the configured name.
+  const emit = (customAgentProfile) =>
+    normalizeGeminiOutboundPrompt(
+      {
+        model: 'gemini-4-neon',
+        systemInstruction: { parts: [{ text: 'Keep diffs small.' }] },
+        contents: [{ role: 'user', parts: [{ text: 'Inspect package.json.' }] }],
+      },
+      {
+        target: 'antigravity',
+        policy: resolveCragGeminiPromptPolicy({
+          compatibility: {
+            craggemini_persona_preset: 'zero',
+            ...(customAgentProfile === undefined ? {} : { craggemini_custom_agent_profile: customAgentProfile }),
+          },
+        }),
+        omitSystemPromptMode: true,
+        targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+      },
+    ).body.custom_agent_profile
+  assert.equal(emit('team-helper'), 'team-helper')
+  assert.equal(emit(undefined), 'coding-agent', 'unset name keeps backward-compatible coding-agent')
+  assert.equal(emit('claude-helper'), 'coding-agent')
+
+  // 3. Save path: normalizes, rejects bad names with 400, broadcasts name-only changes to the host.
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'gemini-agent-name-'))
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+  const routingConfigPath = path.join(dir, 'routing.json')
+  await writeFile(routingConfigPath, '{}', 'utf8')
+  let routingConfig = {
+    tiers: {},
+    quota: {},
+    concurrency: {},
+    compatibility: { craggemini_persona_preset: 'zero' },
+    gemini: {},
+  }
+  const hostCalls = []
+  const rt = createRoutingRuntime({
+    cfg: { paths: { project: dir } },
+    routingConfigPath,
+    getRoutingConfig: () => routingConfig,
+    setRoutingConfig: (next) => {
+      routingConfig = next
+    },
+    callGeminiHost: async (op, payload) => {
+      hostCalls.push({ op, payload })
+      return { shards_updated: 0, shards_total: 0 }
+    },
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: {
+      repo: { get: () => null },
+      reloadConfig() {},
+      applyTierConcurrency() {},
+      applyTierRpm() {},
+    },
+  })
+  const flush = () => new Promise((resolve) => setImmediate(resolve))
+  await rt.persistRoutingPatch({ compatibility: { craggemini_custom_agent_profile: ' team-helper ' } })
+  await flush()
+  assert.equal(routingConfig.compatibility.craggemini_custom_agent_profile, 'team-helper')
+  assert.equal(hostCalls.length, 1)
+  assert.equal(hostCalls[0].op, 'apply-policy')
+  assert.equal(hostCalls[0].payload.policy.default_system_prompt_mode, 'zero')
+  assert.equal(hostCalls[0].payload.policy.default_custom_agent_profile, 'team-helper')
+
+  await rt.persistRoutingPatch({ compatibility: { cache_ttl: '1h' } })
+  await flush()
+  assert.equal(hostCalls.length, 1, 'unrelated save must not re-broadcast')
+
+  await rt.persistRoutingPatch({ compatibility: { craggemini_custom_agent_profile: '' } })
+  await flush()
+  assert.equal(routingConfig.compatibility.craggemini_custom_agent_profile, 'coding-agent')
+  assert.equal(hostCalls.at(-1).payload.policy.default_custom_agent_profile, 'coding-agent')
+
+  for (const bad of ['My-Helper', 'general', 'coordinator-2', 'claude-helper']) {
+    await assert.rejects(rt.persistRoutingPatch({ compatibility: { craggemini_custom_agent_profile: bad } }), {
+      code: 'invalid_persona_template',
+      status: 400,
+    })
+  }
+  assert.equal(routingConfig.compatibility.craggemini_custom_agent_profile, 'coding-agent')
+
+  // 4. WAF rule catalog copy parity between Node SSOT and Rust vm2-panel catalogs.json + clean copy guard.
+  const fsPromises = await import('node:fs/promises')
+  const { GEMINI_WAF_CATALOG, getGeminiWafCatalog } = await import('../../src/lib/gemini/waf-prompt-sanitizer.mjs')
+  const rustCatalogs = JSON.parse(
+    await fsPromises.readFile(
+      fileURLToPath(new URL('../../scheduler/crates/vm2-panel/src/routing/catalogs.json', import.meta.url)),
+      'utf8',
+    ),
+  )
+  assert.deepEqual(rustCatalogs.gemini_waf, GEMINI_WAF_CATALOG, 'Rust vm2-panel catalogs.json must match Node SSOT')
+  const rustRoutingMod = await fsPromises.readFile(
+    fileURLToPath(new URL('../../scheduler/crates/vm2-panel/src/routing/mod.rs', import.meta.url)),
+    'utf8',
+  )
+  const envNote = getGeminiWafCatalog().env_precedence.text_data_url_mode
+  assert.ok(rustRoutingMod.includes(envNote), 'Rust GEMINI_WAF_ENV_NOTE must match Node env_precedence copy')
+  const userFacingCopy = [
+    ...GEMINI_WAF_CATALOG.tracks.flatMap((tr) => [tr.name, tr.scope, tr.description]),
+    ...GEMINI_WAF_CATALOG.rule_groups.flatMap((g) => [g.title, g.summary, ...(g.examples || [])]),
+    GEMINI_WAF_CATALOG.custom_rule_limits.matching_semantics,
+    GEMINI_WAF_CATALOG.relationship_note,
+    envNote,
+  ].join('\n')
+  for (const forbidden of [
+    /#\d+/,
+    /functionDeclarations/i,
+    /#\s*Harness/i,
+    /codem0de/i,
+    /Data\s+URL/i,
+    /\bSchema\b/i,
+    /thoughtSignature/i,
+    /contents_attachment/i,
+    /CRAGGemini/i,
+    /Antigravity/i,
+  ]) {
+    assert.equal(
+      forbidden.test(userFacingCopy),
+      false,
+      `WAF catalog user-facing copy must not contain ${forbidden}: ${userFacingCopy.match(forbidden)?.[0]}`,
+    )
+  }
+})
+
 test('Google zero-inject image pipeline & DataURL policy match official_full identically', async () => {
   const { normalizeGeminiOutboundPrompt, canonicalizeInboundForAntigravity } = await import(
     '../../src/lib/gemini/prompt-normalizer.mjs'

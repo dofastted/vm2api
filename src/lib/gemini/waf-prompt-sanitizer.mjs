@@ -3112,37 +3112,34 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
   tracks: Object.freeze([
     Object.freeze({
       id: 'header',
-      name: 'Header 轨（全量消息与工具描述）',
-      scope: 'systemInstruction + contents[] + tools[].description',
+      name: '全量文本与工具说明',
+      scope: '系统提示词、全部对话消息与工具说明',
       code_protection: 'fenced_only',
       description:
-        '仅在 CRAGGemini 账号通道作用于所有文本段与工具描述（Google API Key 直连完全豁免 WAF）；保护多行围栏代码块（``` / ~~~），放开行内反引号以净化行内触发词（如 `codemode`、`tools.opencode.session-move`）。',
+        '仅对 Google 账号通道生效（Google API Key 直连完全豁免）；会自动保护多行代码块，避免误改代码内容，同时处理行内高频触发词。',
     }),
     Object.freeze({
       id: 'system',
-      name: 'System 轨（系统指令与首轮前缀）',
-      scope: 'systemInstruction 与首个 model 轮次之前的前导 user 注入块',
+      name: '系统指令与首轮前缀',
+      scope: '系统提示词与首轮对话前置指令',
       code_protection: 'fenced_and_inline',
       description:
-        '仅在 CRAGGemini 账号通道运行；处理第三方 CLI 身份声明、竞品归属句与流水线分隔标记，围栏与行内代码均完全豁免，并冻结首轮边界以保证 KV-Cache 前缀稳定。',
+        '仅对 Google 账号通道生效；清理第三方工具身份与模型归属声明，多行与行内代码均完全保护，并保持首轮缓存前缀稳定。',
     }),
     Object.freeze({
       id: 'anchored',
-      name: 'Anchored 轨（标签锚定区间）',
-      scope:
-        '首个 model 轮次前最后一条 user 文本中的成对 <system*> / <identity*> / <handoff> / <instructions> / <user_instructions> / <agent_instructions> / <permissions instructions> 标签内',
+      name: '系统说明标签区间',
+      scope: '首轮用户消息中成对闭合的系统说明标签内部',
       code_protection: 'fenced_and_inline',
-      description:
-        '严格限定在成对闭合的系统载体标签内部净化，绝不触碰 <environment*> / <environment_details> 或周围用户正文。',
+      description: '仅在成对闭合的系统说明标签内部执行清理，绝不改动环境信息区块或普通用户正文。',
     }),
   ]),
   rule_groups: Object.freeze([
     Object.freeze({
       id: 'billing_telemetry_headers',
       track: 'header',
-      title: '计费 / 遥测伪请求头与工具返回清洗',
-      summary:
-        '移除 x-anthropic-billing-header、cc_version/cch 遥测行、第三方 CLI 归因头、独立计费文本分片以及工具返回（functionResponse / tool_result）中的跨厂商遥测标记，避免触发上游 WAF 429。',
+      title: '计费与客户端遥测头清理',
+      summary: '移除请求文本和工具返回中夹带的第三方计费头、版本统计标记与归因信息，减少触发上游风控限流的概率。',
       rule_ids: Object.freeze(['waf_billing_header', 'waf_billing_part_dropped', 'waf_tool_output_billing']),
       config_key: 'strip_billing_headers',
       channels: Object.freeze(['craggemini']),
@@ -3151,8 +3148,8 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'sdk_intro_lines',
       track: 'header',
-      title: 'Claude Agent SDK 引导句清洗',
-      summary: '移除 Claude Agent SDK / Claude Code 官方引导句，消除多 CLI 混入的系统指纹。',
+      title: '第三方客户端引导句清理',
+      summary: '移除其他编程客户端自动附带的官方开场引导句，避免混入多余的客户端身份特征。',
       rule_ids: Object.freeze(['waf_sdk_intro']),
       config_key: 'enabled',
       channels: Object.freeze(['craggemini']),
@@ -3161,20 +3158,19 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'ctf_security_policy',
       track: 'header',
-      title: 'CTF / 安全测试声明块清洗（#3781）',
+      title: '安全测试声明段清理',
       summary:
-        '清洗高风控安全测试 / CTF 声明段；默认 auto 在紧邻 # Harness 时移除整段并对独立模板句脱敏（保留正当安全拒绝与授权要求），strict / all 模式移除全部安全测试声明段，也可显式指定 harness_only / off。',
+        '清理容易触发风控的安全测试与攻防演练声明段；默认自动模式会在保留正当安全边界的前提下移除高风险片段，也可按需改为仅清理模板头、全部移除或关闭。',
       rule_ids: Object.freeze(['waf_ctf_policy']),
       config_key: 'strip_ctf_policy',
       channels: Object.freeze(['craggemini']),
-      examples: Object.freeze(['IMPORTANT: Assist with authorized security testing ... # Harness']),
+      examples: Object.freeze(['IMPORTANT: Assist with authorized security testing ...']),
     }),
     Object.freeze({
       id: 'agent_tool_guidelines',
       track: 'header',
-      title: 'Agent 工具规范与语义指令同义改写（#3965/#3969/#3975）',
-      summary:
-        '将易触发上游拦截的 read_file/edit_file 模板句、operational directives、tools.opencode.* 命名空间及前导 OVERRIDE / SessionStart hook 指令头改写为等价自然语言。',
+      title: '工具使用指引与指令头改写',
+      summary: '将易触发拦截的工具调用模板句、操作指令头和特定客户端命名空间改写为自然语言表达，不改变原意。',
       rule_ids: Object.freeze(['waf_agent_tool_guidelines', 'waf_semantic_directive']),
       config_key: 'rewrite_agent_guidelines',
       channels: Object.freeze(['craggemini']),
@@ -3186,8 +3182,8 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'workbuddy_codex_context',
       track: 'header',
-      title: 'WorkBuddy / Codex 上下文改写（#3982）',
-      summary: '同义改写 This conversation is powered by ...、# Codex Desktop Context 与 as Codex: 角色前缀。',
+      title: '第三方桌面客户端上下文改写',
+      summary: '将部分编程客户端自带的上下文标题与角色前缀改写为中性表述，避免命中上游拦截规则。',
       rule_ids: Object.freeze(['waf_workbuddy_codex']),
       config_key: 'rewrite_agent_guidelines',
       channels: Object.freeze(['craggemini']),
@@ -3196,8 +3192,8 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'dsh_browser_context',
       track: 'header',
-      title: 'DSH 浏览器上下文短语改写（#3983）',
-      summary: '同义改写 DSH 固定的无隐式 DOM/路由/截图上下文声明，避免命中上游 WAF 指纹。',
+      title: '浏览器上下文提示语改写',
+      summary: '将固定的浏览器环境提示短语改写为等价自然语言，避免触发上游规则误判。',
       rule_ids: Object.freeze(['waf_dsh_browser_context']),
       config_key: 'rewrite_agent_guidelines',
       channels: Object.freeze(['craggemini']),
@@ -3206,19 +3202,18 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'pi_codemode_budget',
       track: 'header',
-      title: 'Pi codemode 20k 预算改写',
-      summary: '在单请求前 20,000 字符窗口内将独立词 codemode 改写为 codem0de（提示词与工具描述独立计算 20k 预算）。',
+      title: '高频敏感模式词温和改写',
+      summary: '在单次请求前 20,000 字符范围内对易触发限流的特定模式词做温和替换（提示词与工具说明分别计算扫描范围）。',
       rule_ids: Object.freeze(['waf_pi_codemode']),
       config_key: 'rewrite_codemode',
       channels: Object.freeze(['craggemini']),
-      examples: Object.freeze(['codemode -> codem0de']),
+      examples: Object.freeze(['特定模式词温和替换']),
     }),
     Object.freeze({
       id: 'deep_clean_undefined',
       track: 'payload',
-      title: '"[undefined]" 深度清理',
-      summary:
-        '递归移除请求体中值为字面量 "[undefined]" 的键（如 Cherry Studio 序列化残留），写时复制且最大递归 10 层。',
+      title: '异常占位值深度清理',
+      summary: '自动清理客户端序列化残留的 "[undefined]" 无效字段，避免异常键值导致上游报错。',
       rule_ids: Object.freeze(['waf_deep_clean_undefined']),
       config_key: 'enabled',
       channels: Object.freeze(['craggemini']),
@@ -3226,9 +3221,9 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'text_data_url',
       track: 'payload',
-      title: '内联 Base64 Data URL 处理',
+      title: '超长内嵌编码文本处理',
       summary:
-        '对文本中嵌入的超长 Base64 Data URL（默认 ≥8192 字符）执行提升为去重媒体附件（attach）、折叠为长度占位（omit）或原样保留（keep）。',
+        '对正文中嵌入的超长编码文本（默认 8,192 字符以上），可选择自动转为媒体附件、替换为简洁占位说明或原样保留。',
       rule_ids: Object.freeze(['waf_text_data_url']),
       config_key: 'text_data_url_mode',
       channels: Object.freeze(['craggemini']),
@@ -3236,9 +3231,9 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'identity_and_brand_provenance',
       track: 'system',
-      title: '第三方身份与开源/竞品大模型厂牌归属净化',
+      title: '第三方身份与模型品牌归属清理',
       summary:
-        '仅在 CRAGGemini 账号通道的 System / Anchored 轨将冲突的第三方 CLI、开源/第三方大模型自称与归属句中的厂牌词（如 DeepSeek、Kimi/月之暗面、MiniMax、GLM/智谱、Meta Llama、Qwen、Mistral、Grok 等）中和，绝不误伤技术文档与代码正文。',
+        '仅对 Google 账号通道生效；中和系统提示词与首轮指令中冲突的第三方工具自称或其他模型品牌归属句，绝不误伤普通技术文档与代码正文。',
       rule_ids: Object.freeze([
         'waf_identity_structured',
         'waf_identity_broad',
@@ -3251,9 +3246,8 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'tools_description_hygiene',
       track: 'header',
-      title: '工具描述前置净化',
-      summary:
-        '清洗工具描述与嵌套参数 description 文案（自定义规则仅作用于顶层工具描述），绝不修改工具 name、参数键名与 schema 结构字段（type/enum/required/const/default/pattern）。',
+      title: '工具说明文本前置清理',
+      summary: '仅清理工具和参数的文字说明（自定义规则仅作用于顶层工具说明），绝不修改工具名称、参数名及参数结构定义。',
       rule_ids: Object.freeze([
         'waf_billing_header',
         'waf_agent_tool_guidelines',
@@ -3266,9 +3260,8 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'signed_thought_protection',
       track: 'invariant',
-      title: '签名 Thought 块只读保护与前置排序',
-      summary:
-        '含 thought: true、thoughtSignature 或 thought_signature 的分片字节不可变且永不裁剪，并将显式 thought 块稳定置于首位。',
+      title: '签名思考内容只读保护',
+      summary: '带签名的思考内容分片保持完全原样、绝不修改或裁剪，并稳定排在回复内容最前面。',
       rule_ids: Object.freeze(['waf_thought_block_first']),
       config_key: null,
       channels: Object.freeze(['craggemini']),
@@ -3276,9 +3269,9 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'google_direct_zero_antigravity_identity',
       track: 'invariant',
-      title: 'Google API Key 直连完全豁免 WAF 与零 Antigravity 身份保证',
+      title: 'Google API Key 直连完全豁免',
       summary:
-        'Google API Key 直连通道完全豁免 WAF 429 前置清洗与自定义规则，请求体原样字节透传，绝不改写提示词/消息/工具，也绝不注入 Antigravity 官方身份文案或 system_prompt_mode。',
+        '使用 Google API Key 直连通道时完全跳过前置清洗与自定义规则，所有请求内容原样直发，也不会注入额外官方身份文本。',
       rule_ids: Object.freeze([]),
       config_key: null,
       channels: Object.freeze(['google_direct']),
@@ -3300,10 +3293,10 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     max_replacement_length: GEMINI_WAF_CUSTOM_RULE_LIMITS.maxReplacementLength,
     scopes: GEMINI_WAF_CUSTOM_RULE_SCOPES,
     matching_semantics:
-      '线性时间无 ReDoS 行内通配匹配：* 仅匹配单行内任意字符（不跨换行），大小写不敏感，支持 \\n、\\r、\\t、\\\\、\\* 转义；围栏代码块与签名 thought 块免疫；留空 replacement 表示直接删除。',
+      '支持单行通配匹配：* 可匹配当前行内的任意字符（不跨行），不区分大小写，支持 \\n、\\r、\\t、\\\\、\\* 转义；自动保护多行代码块与签名思考内容；替换内容留空表示直接删除命中文本。',
   }),
   relationship_note:
-    'WAF 429 前置净化（gemini.waf_sanitizer）与入站系统提示词策略（craggemini_inbound_system_mode / craggemini_system_prompt_rules）均仅作用于 CRAGGemini 账号通道；Google API Key 直连通道完全豁免 WAF 与身份改写，所有请求体原样透传。在 CRAGGemini 账号通道内，后者先于全局提示词合并处理入站 system 原文（支持正则），前者随后对系统提示词、对话消息与工具描述做跨协议前置清洗，两者职责正交、互不冲突。',
+    '请求清洗与上方的入站系统提示词策略均仅作用于 Google 账号通道；Google API Key 直连通道完全豁免，所有请求原样透传。处理顺序上，先按上方规则整理入站系统提示词，再对系统提示词、对话消息与工具说明做统一防拦截清洗，两者各司其职、互不冲突。',
 })
 
 /**
@@ -3314,8 +3307,7 @@ export function getGeminiWafCatalog() {
   return {
     ...GEMINI_WAF_CATALOG,
     env_precedence: {
-      text_data_url_mode:
-        '若进程环境变量 ABV_TEXT_DATA_URL_MODE 已显式设置，线上流量优先使用环境变量；未设置时使用面板配置的 gemini.waf_sanitizer.text_data_url_mode。',
+      text_data_url_mode: '若服务端已配置环境变量覆盖项，线上流量会优先使用环境变量；未配置时按面板当前选项生效。',
       text_data_url_env_active: envVal || null,
     },
   }

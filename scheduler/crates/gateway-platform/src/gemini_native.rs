@@ -1096,7 +1096,19 @@ fn draft_supports_acp_custom_agent_v1(draft: &AttemptDraft) -> bool {
 }
 
 const DEFAULT_CUSTOM_AGENT_PROFILE: &str = "coding-agent";
-const CUSTOM_AGENT_RESERVED_NAMES: &[&str] = &["all", "default", "coordinator"];
+/// Mirrors `gateway-sanitize::gemini_waf` (no crate edge); shared vectors:
+/// `test/fixtures/gemini-custom-agent-profile-golden.json`.
+const CUSTOM_AGENT_RESERVED_NAMES: &[&str] = &[
+    "all",
+    "default",
+    "coordinator",
+    "zero",
+    "general",
+    "software",
+    "terminal",
+    "shell",
+    "coding",
+];
 const CUSTOM_AGENT_FORBIDDEN_TOKENS: &[&str] = &[
     "crag",
     "claude",
@@ -6869,6 +6881,34 @@ mod tests {
             regular_out.transport_envelope.as_ref().unwrap()["custom_agent_profile"],
             "reviewer-helper"
         );
+
+        // 1c. Shared golden vectors (`test/fixtures/gemini-custom-agent-profile-golden.json`):
+        //     this crate keeps its own copy of the validator, so it must agree with the SSOT.
+        let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../test/fixtures/gemini-custom-agent-profile-golden.json");
+        let golden: Value =
+            serde_json::from_str(&std::fs::read_to_string(&fixture_path).unwrap()).unwrap();
+        for v in golden["vectors"].as_array().unwrap() {
+            let input = v["input"].as_str().unwrap();
+            let mut gf = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Gemini,
+                "gemini-4-neon-high",
+                true,
+            ));
+            gf.items.push(FlatItem::user_text(0, "hi"));
+            gf.passthrough
+                .extra_fields
+                .insert("custom_agent_profile".to_owned(), json!(input));
+            gf.after_parse();
+            assert_eq!(
+                resolve_brand_neutral_custom_agent_profile(&AttemptDraft::from_shared(Arc::new(
+                    gf
+                ))),
+                v["normalized"].as_str().unwrap(),
+                "golden vector {}",
+                v["id"]
+            );
+        }
 
         // 2. Older payload with acp_admission_v1=true and NO acp_custom_agent_v1: omits both keys
         let mut old_flat = NormalizedFlatRequest::new(RoutingFacts::new(

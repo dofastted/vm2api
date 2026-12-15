@@ -1582,6 +1582,31 @@ pub fn craggemini_inbound(compat: &Value) -> Vec<String> {
             )),
         }
     }
+    let ca = c.get("craggemini_custom_agent_profile");
+    if !is_nullish(ca) {
+        match ca {
+            Some(Value::String(raw)) => {
+                let t = trim(raw);
+                match gateway_sanitize::gemini_waf::custom_agent_profile_problem(t) {
+                    _ if t.is_empty() => {}
+                    Some("format") => problems.push(format!(
+                        "craggemini_custom_agent_profile 必须匹配 ^[a-z0-9][a-z0-9_-]{{0,63}}$（小写字母或数字开头，仅含小写字母/数字/下划线/连字符，最长 64 字符），收到 {t}"
+                    )),
+                    Some("reserved") => problems.push(format!(
+                        "craggemini_custom_agent_profile 不能使用保留名称，收到 {t}"
+                    )),
+                    Some(_) => problems.push(format!(
+                        "craggemini_custom_agent_profile 不能包含第三方品牌名，收到 {t}"
+                    )),
+                    None => {}
+                }
+            }
+            other => problems.push(format!(
+                "craggemini_custom_agent_profile 必须是字符串，收到 {}",
+                tpl(other)
+            )),
+        }
+    }
     let rules = c.get("craggemini_system_prompt_rules");
     if !is_nullish(rules) {
         match rules {
