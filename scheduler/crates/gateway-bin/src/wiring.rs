@@ -1,5 +1,6 @@
 use crate::cache_bridge::StoreCacheInvalidationSink;
 use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig, TopologyOwner};
+use crate::cp_wire::telemetry::{LiveSources, data_path_of};
 use crate::handover::{
     GatewayRole, HandoverCoordinator, drain_and_persist_scheduler_state,
     hydrate_scheduler_state_from_store,
@@ -34,8 +35,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
@@ -772,6 +773,7 @@ struct DiskTopologyScan {
     raw_by_id: HashMap<String, Value>,
     records_fingerprint: u64,
     worker_files: HashMap<String, (vm2_schedcfg::gate::WorkerProxy, String)>,
+    slot_account_uuids: HashMap<String, String>,
     external_in_flight: Map<String, Value>,
 }
 
@@ -788,6 +790,7 @@ struct GatheredTopology {
     raw_by_id: HashMap<String, Value>,
     by_account: Vec<(String, SnapEntry)>,
     worker_files: HashMap<String, (vm2_schedcfg::gate::WorkerProxy, String)>,
+    slot_account_uuids: HashMap<String, String>,
     external_in_flight: Map<String, Value>,
     proxy_rows: Vec<JsObject>,
     ipv6_enabled: bool,
@@ -834,6 +837,7 @@ fn scan_disk_topology(
     let mut raw_vms = Vec::with_capacity(entries.len());
     let mut raw_by_id = HashMap::with_capacity(entries.len());
     let mut worker_files = HashMap::with_capacity(entries.len());
+    let mut slot_account_uuids = HashMap::with_capacity(entries.len());
     let project_str = project_root.to_string_lossy();
 
     for (name, path) in entries {
@@ -864,6 +868,16 @@ fn scan_disk_topology(
             .filter(|s| !s.is_empty())
         {
             worker_files.insert(id.to_owned(), read_worker_files(&project_str, id, run_root));
+            let home = project_root.join("vms").join(id).join("cli-home");
+            if let Some(uuid) =
+                vm2_oauth::credfile::read_worker_credential_file(&home).and_then(|c| {
+                    c.get("account_uuid")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            {
+                slot_account_uuids.insert(id.to_owned(), uuid);
+            }
             raw_by_id.insert(id.to_owned(), doc.clone());
         }
         raw_vms.push(doc);
@@ -875,6 +889,7 @@ fn scan_disk_topology(
         raw_by_id,
         records_fingerprint: fp,
         worker_files,
+        slot_account_uuids,
         external_in_flight,
     }
 }
@@ -1043,6 +1058,7 @@ struct RustTopologyInner {
     store: Arc<GatewayStore>,
     direct_dialer: Arc<ClusterDirectDialer>,
     google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
+    live_sources: OnceLock<Arc<LiveSources>>,
     version: AtomicU64,
     last: Mutex<Option<LastTopologyBuild>>,
     auto_tier_checked_at: AtomicU64,
@@ -1077,6 +1093,7 @@ impl RustTopologyController {
                 store,
                 direct_dialer,
                 google_ai_plan_store,
+                live_sources: OnceLock::new(),
                 version: AtomicU64::new(initial_ver),
                 last: Mutex::new(None),
                 auto_tier_checked_at: AtomicU64::new(0),
@@ -1085,6 +1102,11 @@ impl RustTopologyController {
                 sync_lock: tokio::sync::Mutex::new(()),
             }),
         }
+    }
+
+    fn attach_live_sources(&self, live: Arc<LiveSources>) {
+        let _ = self.inner.live_sources.set(live);
+        self.inner.pushed.lock().reset();
     }
 
     async fn gather(&self, config_version: u64) -> GatheredTopology {
@@ -1150,6 +1172,7 @@ impl RustTopologyController {
             raw_by_id: HashMap::new(),
             records_fingerprint: 0,
             worker_files: HashMap::new(),
+            slot_account_uuids: HashMap::new(),
             external_in_flight: Map::new(),
         });
 
@@ -1282,7 +1305,11 @@ impl RustTopologyController {
             project_root: self.inner.project_root.to_string_lossy().into_owned(),
             slot_env: self.inner.slot_env.clone(),
             manifest_fs: self.inner.manifest_fs.clone(),
-            kernel_health: None,
+            kernel_health: self
+                .inner
+                .live_sources
+                .get()
+                .and_then(|ls| ls.health.snapshot_map_nonempty()),
             config_version,
             now_ms: now_f64,
         };
@@ -1294,6 +1321,7 @@ impl RustTopologyController {
             raw_by_id: disk.raw_by_id,
             by_account,
             worker_files: disk.worker_files,
+            slot_account_uuids: disk.slot_account_uuids,
             external_in_flight: disk.external_in_flight,
             proxy_rows,
             ipv6_enabled,
@@ -1347,6 +1375,10 @@ impl RustTopologyController {
             rows: &gathered.proxy_rows,
             ipv6_enabled: gathered.ipv6_enabled,
         });
+        let live_sources = self.inner.live_sources.get();
+        let foreign_external = live_sources
+            .and_then(|ls| (ls.foreign)())
+            .and_then(|s| s.get("vms").and_then(Value::as_object).cloned());
         let slot_live = |vm: &Value| -> SlotLive {
             let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
             let codex = vm2_schedcfg::codex::is_codex_vm(vm);
@@ -1354,26 +1386,66 @@ impl RustTopologyController {
                 if codex { "codex_vm" } else { "claude_vm" },
                 id,
             );
-            let ext = gathered
-                .external_in_flight
-                .get(id)
-                .or_else(|| gathered.external_in_flight.get(&node_key))
+            let ext = foreign_external
+                .as_ref()
+                .and_then(|m| m.get(id).or_else(|| m.get(&node_key)))
+                .filter(|v| !v.is_null())
                 .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+                .unwrap_or_else(|| {
+                    gathered
+                        .external_in_flight
+                        .get(id)
+                        .or_else(|| gathered.external_in_flight.get(&node_key))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                });
+            let health = live_sources.and_then(|ls| ls.health.get(id));
+            let unreachable_at_ms = live_sources.and_then(|ls| ls.health.unreachable_at(id));
+            let kernel_faulted = live_sources.is_some_and(|ls| ls.faults.has(id));
+            let host_memory_critical = live_sources.is_some_and(|ls| {
+                let raw = gathered.raw_by_id.get(id).unwrap_or(vm);
+                ls.host_memory_critical_for_value(raw)
+            });
+            let kernel_health = health.as_ref().map(|h| h.value.clone());
             let gate = if !codex {
                 gathered.raw_by_id.get(id).map(|raw| {
-                    let (account, state) = resolve_gate_entry(id, raw, None, &gathered.by_account);
+                    let slot_account_uuid = gathered.slot_account_uuids.get(id).map(String::as_str);
+                    let (account, state) =
+                        resolve_gate_entry(id, raw, slot_account_uuid, &gathered.by_account);
                     let (worker_proxy, egress_mode) =
                         gathered.worker_files.get(id).cloned().unwrap_or_default();
-                    let data_path = self.data_path_for(raw, &gathered.cluster_node_statuses);
+                    let data_path = match live_sources {
+                        Some(ls) => match data_path_of(&ls.cluster, raw) {
+                            DataPath::Offline => {
+                                if let Some(node_id) = raw
+                                    .get("node_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if ls.cluster.link(node_id).is_none()
+                                        && self.inner.direct_dialer.get_link(node_id).is_some()
+                                    {
+                                        DataPath::Direct
+                                    } else {
+                                        DataPath::Offline
+                                    }
+                                } else {
+                                    DataPath::Offline
+                                }
+                            }
+                            dp => dp,
+                        },
+                        None => self.data_path_for(raw, &gathered.cluster_node_statuses),
+                    };
                     SlotGate {
                         raw: raw.clone(),
                         account: account.cloned(),
                         state: state.cloned(),
                         live: GateLive {
-                            health: None,
-                            unreachable_at_ms: None,
-                            kernel_faulted: false,
+                            health,
+                            unreachable_at_ms,
+                            kernel_faulted,
                             worker_proxy,
                             egress_mode,
                             data_path,
@@ -1397,10 +1469,10 @@ impl RustTopologyController {
             };
             SlotLive {
                 gate,
-                host_memory_critical: false,
+                host_memory_critical,
                 crag_admitted: None,
                 external_in_flight: ext,
-                kernel_health: None,
+                kernel_health,
                 daily_sessions_used,
             }
         };
@@ -2085,6 +2157,15 @@ impl WiredGatewayRuntime {
     pub fn notify_topology_resync(&self) {
         if let Some(ref wake) = self.topology_resync_wake {
             wake.notify_one();
+        }
+    }
+
+    /// Attach live control-plane telemetry sources (`WorkerHealthCache`, `KernelFaults`,
+    /// `HostMemoryPressure`, `ClusterManager`) so the 238 node gate in `RustTopologyController`
+    /// reads real kernel health, faults, data path, and host memory pressure.
+    pub fn attach_live_sources(&self, live: Arc<LiveSources>) {
+        if let Some(ref controller) = self.rust_topology_controller {
+            controller.attach_live_sources(live);
         }
     }
 

@@ -387,7 +387,7 @@ async fn run_gateway(
                             },
                             async move {
                                 if let Some(cp) = cp_demote {
-                                    cp.finish_handover_demote();
+                                    cp.finish_handover_demote().await;
                                 }
                             },
                         )

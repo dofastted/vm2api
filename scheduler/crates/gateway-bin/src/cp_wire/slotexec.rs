@@ -1,0 +1,908 @@
+//! I1b: the slot execution layer behind vm2-slot's lifecycle (`SlotRuntime`).
+//!
+//! `startSlotReady` / `reloadSlotReady` (slot-runtime.mjs:65/157) run inside the CRAG runtime
+//! admission of the process's one `HostSubscription`; node slots go to vm2-cluster's
+//! `NodeSlotRuntime` (S10b over vm2-hostports' `HostNodeBootEnv`), local slots to [`LocalSlots`]:
+//!
+//! * start (`startVmRuntimeAdmitted`, vm-runtime.mjs:1940-2390): license gate, Docker CPU
+//!   validation, KVM accelerator, the slot's exit through the egress executor (kept, never
+//!   rebound), the rebuild decision of vm2-slot (`recreate::evaluate`; an unpinned KVM runner is
+//!   never rebuilt for an image change), layout + worker files, then `docker start` of the
+//!   existing container or a new one from vm2-slot's `build_spec`. A replaced runner's image goes
+//!   through `runner_image::resolve_runner_image` only; a missing catalog image is refused, never
+//!   pulled.
+//! * then `attachInferenceRuntime`: eager kernel start through vm2-hostports' `KernelSupervisor`
+//!   (health first; restart only when not ready), `no_credential` skip like Node.
+//! * reload (`reloadSlotWorker`): a stopped / missing container boots like a start; a running one
+//!   gets fresh worker files and a kernel restart; the rebuild reasons of the reload op
+//!   (network moved) rebuild through the start path.
+//! * destroy: with `reclaim_seat` through `HostSubscription::teardown` + vm2-kernelops'
+//!   `destroy_callback` (seat released only after an Engine 404), else the plain confirmed destroy.
+//! * seed (`seedFreshCliHome`) is vm2-hostports H-7.
+
+use crate::cp_wire::boot::LocalSlots;
+use crate::cp_wire::host::HostPlane;
+use crate::cp_wire::telemetry::WorkerHealthCache;
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{NodeKey, UnrestRequest};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use vm2_slot::docker_engine::{Engine, UnixConnector};
+use vm2_slot::env::SlotEnv;
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_slot::json_bridge::{from_serde, to_serde};
+use vm2_slot::lifecycle::{
+    Boot, BoxFut, Destroy, Diagnosis, Halt, Reloaded, SlotRuntime, StartOpts, StepError,
+};
+
+/// 503 of a step whose owner has not been attached yet (startup race only).
+pub const SLOT_RUNTIME_UNWIRED: &str = crate::cp_wire::slots::SLOT_RUNTIME_UNWIRED;
+
+fn now_ms() -> i64 {
+    vm2_jscompat::time::now_millis() as i64
+}
+
+fn val(o: &JsObject) -> Value {
+    to_serde(&JsValue::Object(o.clone()))
+}
+
+fn obj(v: &Value) -> JsObject {
+    match from_serde(v) {
+        JsValue::Object(o) => o,
+        _ => JsObject::new(),
+    }
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_owned()
+}
+
+// ----------------------------------------------------------------------------- small ports
+
+/// `waitForSlotDrain(poolScheduler, [id])` (vm-registry.mjs:1182, 120 s): the embedded engine's
+/// in-flight count of the slot's node reaches 0.
+pub async fn wait_slot_drain(sched: &SchedulerEngine, id: &str) -> bool {
+    let key = format!("claude_vm:{id}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        if sched.node_inflight(&key) == 0 {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// `clearRustHealthCache(id)` + `healthCache.delete(id)` + `unrestVmNode(id)`.
+pub fn reset_slot_health(sched: &SchedulerEngine, health: &WorkerHealthCache, id: &str) {
+    health.forget(id);
+    let node_key = format!("claude_vm:{id}");
+    let _ = sched.unrest(UnrestRequest {
+        node_key: NodeKey::from(node_key.as_str()),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: false,
+        credential_replaced: false,
+    });
+}
+
+/// `vmHasSchedulableCredential(record, projectRoot)`.
+pub fn has_schedulable_credential(root: &Path, vm: &Value) -> bool {
+    if vm.pointer("/claude/has_access") == Some(&Value::Bool(true)) || vm["has_token"] == true {
+        return true;
+    }
+    let id = s(vm, "id");
+    if id.is_empty() {
+        return false;
+    }
+    let base = root.join("vms").join(&id).join("cli-home").join(".claude");
+    ["credentials.json", ".credentials.json"].iter().any(|f| {
+        std::fs::metadata(base.join(f))
+            .map(|m| m.len() > 8)
+            .unwrap_or(false)
+    })
+}
+
+/// The image id a local slot's container should run (`resolveLocalImageId(<target tag>)`);
+/// `None` = unknown (never "outdated").
+pub fn local_target_image_id(
+    engine: &Arc<Engine<UnixConnector>>,
+    vm: &Value,
+    env: &SlotEnv,
+) -> Option<String> {
+    if vm2_hostports::host::node_id(vm).is_some() {
+        return None;
+    }
+    let js = from_serde(vm);
+    let choice = vm2_slot::spec::start_image(&js, env);
+    let engine = engine.clone();
+    let run = move || {
+        tokio::runtime::Handle::current()
+            .block_on(async move { engine.image_id_or_null(&choice.image).await.ok().flatten() })
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(run)
+        }
+        _ => None,
+    }
+}
+
+/// Desktop records over the slot files (+ PG mirror).
+pub struct RecordsDesktop {
+    pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
+    pub mirror: Arc<vm2_slot::pg_mirror::PgVmMirror>,
+}
+
+impl vm2_hostports::desktop::DesktopRecords for RecordsDesktop {
+    fn get(&self, id: &str) -> Option<Value> {
+        self.vm_store.read(id).ok().flatten().map(|o| val(&o))
+    }
+    fn patch_desktop<'a>(
+        &'a self,
+        id: &'a str,
+        desktop: Value,
+    ) -> vm2_hostports::BoxFut<'a, Option<Value>> {
+        Box::pin(async move {
+            let d = from_serde(&desktop);
+            let out = self
+                .vm_store
+                .patch(id, |vm| {
+                    let mut o = vm.clone();
+                    o.set("desktop", d.clone());
+                    vm2_slot::vm_file::Patch::Assign(o)
+                })
+                .ok()
+                .flatten()?;
+            let _ = vm2_slot::lifecycle::VmPgMirror::upsert(self.mirror.as_ref(), &out).await;
+            Some(val(&out))
+        })
+    }
+}
+
+/// Host facts the container spec reads (Node probes them at call time).
+pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFacts {
+    let exists = |p: &str| Path::new(p).exists();
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let root = project_root.to_string_lossy().to_string();
+    let kernel_bin = env.trimmed("KIN_KERNEL_BIN");
+    vm2_slot::spec::HostFacts {
+        project_root: root.clone(),
+        cwd: "/".into(),
+        host_map: Vec::new(),
+        // SAFETY: getuid / getgid have no preconditions.
+        running_as_root: unsafe { libc::getuid() } == 0,
+        gid: unsafe { libc::getgid() },
+        seccomp_dir: format!("{root}/src/lib/vm"),
+        linux: cfg!(target_os = "linux"),
+        apparmor_enabled: read(concat!("/sys/module", "/apparmor/parameters/enabled")).trim()
+            == "Y",
+        userns_restricted: read(concat!(
+            "/proc/sys",
+            "/kernel/apparmor_restrict_unprivileged_userns"
+        ))
+        .trim()
+            == "1",
+        vhost_vsock_usable: std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(concat!("/dev", "/vhost-vsock"))
+            .is_ok(),
+        vsock_device: exists(concat!("/dev", "/vsock")),
+        lxcfs_files: ["cpuinfo", "meminfo", "stat", "uptime"]
+            .iter()
+            .all(|f| exists(&format!("{}/{f}", concat!("/var/lib", "/lxcfs/proc")))),
+        // vm2-slot D22: `kin-worker` is not staged for local slots any more, so it does not make
+        // the guest-bin mount on its own (Node: `fs.existsSync(WORKER_BIN)`).
+        worker_bin: false,
+        kernel_bin: !kernel_bin.is_empty() && exists(&kernel_bin),
+        oauth_helper: project_root.join("bin/kin-oauth-auth").exists(),
+    }
+}
+
+impl HostPlane {
+    /// `materializeResolvedKernel(projectRoot, vm, { uid, gid, routing })`.
+    pub fn exec_deps_layout(
+        &self,
+        vm: &Value,
+        dataplane: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Value {
+        let lic = self.license.clone();
+        let check = move |v: &Value| lic.check_license(v, "crag", false);
+        let ctx = vm2_hostports::materialize::LayoutCtx {
+            project_root: &self.project_root,
+            wrap: &self.wrap,
+            package: &self.package,
+            check_license: &check,
+        };
+        vm2_hostports::materialize::materialize_dataplane(&ctx, vm, dataplane, uid, gid)
+    }
+}
+
+// ----------------------------------------------------------------------------- the runtime
+
+/// vm2-slot's `SlotRuntime` for every slot of the process (see module docs).
+pub struct EngineSlotRuntime {
+    /// PROBE: exit geo for `fill_timezone` (set once the probe loop exists).
+    pub probe: OnceLock<Arc<vm2_proxyprobe::probe::ProbeLoop>>,
+    pub engine: Arc<Engine<UnixConnector>>,
+    pub identity: Arc<vm2_slot::identity::source::SlotIdentity>,
+    pub project_root: PathBuf,
+    pub sched: Arc<SchedulerEngine>,
+    pub env: SlotEnv,
+    /// Set once the host plane exists (it reads the lifecycle this runtime belongs to).
+    pub host: OnceLock<Arc<HostPlane>>,
+    pub local: OnceLock<Arc<LocalSlots>>,
+    pub node: OnceLock<Arc<vm2_cluster::node_runtime::NodeSlotRuntime>>,
+    /// The credential single writer (`prepare_kernel_start` of a kernel start; set by `cp_wire::slots`).
+    pub refresh: OnceLock<Arc<vm2_oauth::refresh::RefreshCoordinator>>,
+    /// S9's idle-reload queue (`requestKernelReloadWhenIdle`).
+    pub idle_reload: OnceLock<Arc<vm2_slotjobs::idle_reload::IdleReload>>,
+}
+
+/// [`crate::cp_wire::inference::InferenceHost`] of the process.
+struct HostInference<'a> {
+    host: &'a HostPlane,
+    rt: &'a EngineSlotRuntime,
+}
+
+impl crate::cp_wire::inference::InferenceHost for HostInference<'_> {
+    fn check_license(&self, vm: &Value, dataplane: &str) -> Value {
+        self.host.license.check_license(vm, dataplane, true)
+    }
+    fn installed_crag_entry(&self, vm: &Value) -> Value {
+        use crate::cp_wire::boot::BootHost as _;
+        match self.rt.host.get() {
+            Some(h) => crate::cp_wire::boot::HostBoot(h.clone()).installed_crag_entry(vm),
+            None => json!({ "ok": false, "code": "crag_v2_package_missing" }),
+        }
+    }
+    fn materialize(&self, vm: &Value, dataplane: &str) -> Value {
+        self.host.exec_deps_layout(vm, dataplane, None, None)
+    }
+    /// `containerHasKernelMount(name)`: a mount at `/usr/local/bin/kin-kernel` or `/usr/local/bin`.
+    fn container_has_kernel_mount<'b>(&'b self, vm: &'b Value) -> vm2_hostports::BoxFut<'b, bool> {
+        Box::pin(async move {
+            let name = vm2_slot::naming::container_name(&s(vm, "id"));
+            let Ok(Some(doc)) = self.rt.engine.inspect_container(&name).await else {
+                return false;
+            };
+            let dests: Vec<String> = match doc.get("Mounts") {
+                Some(JsValue::Array(a)) => a
+                    .iter()
+                    .filter_map(|m| m.get("Destination").map(JsValue::to_js_string))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let bin = concat!("/usr", "/local/bin");
+            dests
+                .iter()
+                .any(|d| d == bin || *d == format!("{bin}/kin-kernel"))
+        })
+    }
+    fn prepare_credentials<'b>(
+        &'b self,
+        vm: &'b Value,
+        tier: Option<Value>,
+        source: Option<String>,
+    ) -> vm2_hostports::BoxFut<'b, ()> {
+        Box::pin(async move {
+            let Some(refresh) = self.rt.refresh.get() else {
+                return;
+            };
+            let id = s(vm, "id");
+            let slot = vm2_oauth::refresh::SlotRef {
+                home_dir: self.rt.project_root.join("vms").join(&id).join("cli-home"),
+                vm_id: id,
+                egress: vm2_oauth::worker::EgressView::Unbound,
+            };
+            let _ = refresh
+                .prepare_kernel_start(&slot, tier.as_ref(), source.as_deref())
+                .await;
+        })
+    }
+    fn health<'b>(&'b self, vm: &'b Value, timeout_ms: u64) -> vm2_hostports::BoxFut<'b, Value> {
+        Box::pin(self.host.supervisor.health(vm, timeout_ms))
+    }
+    /// The kernel's own `/health` counters decide `occupied`.
+    fn hop_inflight(&self, _vm: &Value) -> f64 {
+        0.0
+    }
+    fn overlap(&self) -> bool {
+        false
+    }
+    fn request_idle_reload(&self, vm: &Value) {
+        if let Some(r) = self.rt.idle_reload.get() {
+            // Fire and forget (Node does not await `done` either).
+            drop(r.request(obj(vm), false, None));
+        }
+    }
+    fn reconcile<'b>(&'b self, vm: &'b Value) -> vm2_hostports::BoxFut<'b, Value> {
+        Box::pin(self.host.supervisor.reconcile(vm))
+    }
+    fn launch<'b>(
+        &'b self,
+        vm: &'b Value,
+        o: vm2_hostports::kernel::LaunchOpts,
+        _facts: Value,
+    ) -> vm2_hostports::BoxFut<'b, Value> {
+        Box::pin(async move { self.host.supervisor.start(vm, &o).await })
+    }
+    fn ensure_codex_kernel<'b>(
+        &'b self,
+        vm: &'b Value,
+        routing: &'b Value,
+    ) -> vm2_hostports::BoxFut<'b, Option<Value>> {
+        Box::pin(async move {
+            Some(ensure_codex_via_supervisor(&self.host.codex_supervisor, vm, routing).await)
+        })
+    }
+}
+
+async fn ensure_codex_via_supervisor(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm: &Value,
+    routing: &Value,
+) -> Value {
+    match sup.ensure_codex_kernel(vm, routing).await {
+        Ok(handle) => json!({
+            "ok": true,
+            "engine": "codex",
+            "kernel": {
+                "ok": true,
+                "mode": handle.mode.as_str(),
+                "socket_path": handle.socket_path.to_string_lossy(),
+                "account_ref": handle.account_ref,
+                "env_generation": handle.env_generation,
+                "pid": handle.pid,
+                "abi_version": handle.abi_version,
+            }
+        }),
+        Err(err) => json!({
+            "ok": false,
+            "code": "codex_kernel_start_failed",
+            "error": err,
+            "engine": "codex",
+        }),
+    }
+}
+
+fn unwired_boot() -> Boot {
+    Boot {
+        ok: false,
+        status: Some(503),
+        code: Some(SLOT_RUNTIME_UNWIRED.into()),
+        error: Some("kin-gateway: the slot execution layer is not attached yet".into()),
+        ..Boot::default()
+    }
+}
+
+/// `startSlotReady`'s result object → the lifecycle's [`Boot`].
+pub fn boot_of(r: &Value) -> Boot {
+    let ok = r["ok"] == true;
+    let rust = r.get("rust");
+    let rust_failed =
+        r["rust_ok"] == false || rust.is_some_and(|x| x["ok"] == false && x["skipped"] != true);
+    let runtime = r
+        .get("runtime")
+        .or_else(|| r.pointer("/docker/runtime"))
+        .filter(|v| v.is_object())
+        .map(obj);
+    Boot {
+        ok,
+        status: (!ok).then(|| r["status"].as_u64().map_or(500, |n| n as u16)),
+        code: r["code"].as_str().map(str::to_owned),
+        error: r["error"].as_str().map(str::to_owned),
+        runtime,
+        kernel_ok: rust_failed.then_some(false),
+        kernel_code: rust.and_then(|x| x["code"].as_str()).map(str::to_owned),
+        kernel_error: rust.and_then(|x| x["error"].as_str()).map(str::to_owned),
+        kernel_skipped: rust
+            .filter(|x| x["skipped"] == true)
+            .and_then(|x| x["reason"].as_str())
+            .map(str::to_owned),
+        public_view: vm2_slot::lifecycle::public_slot_boot(&from_serde(r)),
+    }
+}
+
+impl EngineSlotRuntime {
+    fn parts(&self) -> Option<(&Arc<HostPlane>, &Arc<LocalSlots>)> {
+        Some((self.host.get()?, self.local.get()?))
+    }
+
+    fn is_node(vm: &Value) -> bool {
+        is_node_slot(vm)
+    }
+
+    /// `ensureSlotInferenceRuntimeAdmitted` (slot-runtime.mjs:253) after a boot.
+    async fn attach_inference(
+        &self,
+        host: &HostPlane,
+        vm: &Value,
+        boot: Value,
+        force_restart: bool,
+        attach: &crate::cp_wire::inference::AttachOpts,
+    ) -> Value {
+        if !force_restart {
+            let mut v = vm.clone();
+            let mut out = crate::cp_wire::inference::attach_inference_runtime(
+                &HostInference { host, rt: self },
+                &self.project_root,
+                &self.env,
+                &mut v,
+                &(host.routing)(),
+                boot,
+                attach,
+            )
+            .await;
+            if let (Some(w), Some(rt)) = (
+                v.pointer("/runtime/worker").cloned(),
+                out.get_mut("runtime").filter(|r| r.is_object()),
+            ) {
+                rt["worker"] = w;
+            }
+            return out;
+        }
+        let routing = (host.routing)();
+        let rjs = from_serde(&routing);
+        let js = from_serde(vm);
+        let lic = host.license.check_license(
+            vm,
+            vm2_slot::engine::resolve_kernel_dataplane(&js, &rjs).unwrap_or(""),
+            true,
+        );
+        let rust = if lic.get("ok") == Some(&Value::Bool(false)) {
+            lic
+        } else if routing.pointer("/inference/eager_start") == Some(&Value::Bool(false)) {
+            if vm2_slot::kind::is_codex_vm(&js) {
+                json!({ "ok": true, "skipped": true, "reason": "eager_start_off", "engine": "codex" })
+            } else {
+                json!({ "ok": true, "skipped": true, "reason": "eager_start_off" })
+            }
+        } else if vm2_slot::kind::is_codex_vm(&js) {
+            if vm2_hostports::host::node_id(vm).is_none() {
+                ensure_codex_via_supervisor(&host.codex_supervisor, vm, &routing).await
+            } else {
+                json!({ "ok": true, "skipped": true, "reason": "engine_not_rust", "engine": null })
+            }
+        } else if !has_schedulable_credential(&self.project_root, vm) {
+            json!({ "ok": true, "skipped": true, "reason": "no_credential", "engine": "rust" })
+        } else {
+            let healthy = !force_restart && {
+                let h = host.supervisor.health(vm, 1500).await;
+                vm2_hostports::kernel::runtime_ready(&h, false)
+            };
+            if healthy {
+                json!({ "ok": true, "engine": "rust", "action": "already-running" })
+            } else {
+                let r = host.supervisor.restart(vm, 30_000, false).await;
+                if r["ok"] == true {
+                    json!({ "ok": true, "engine": "rust", "rust": r })
+                } else {
+                    let reason = r["reason"].as_str().unwrap_or("");
+                    json!({
+                        "ok": false,
+                        "code": if reason == "health_timeout" { "kernel_health_timeout" } else { "kernel_start_failed" },
+                        "error": r["error"].as_str().or(r["reason"].as_str()).unwrap_or("Rust kernel failed to start"),
+                        "rust": r,
+                    })
+                }
+            }
+        };
+        let mut out = boot;
+        let rust_ok = rust["ok"] != false || rust["skipped"] == true;
+        out["rust"] = rust;
+        out["rust_ok"] = json!(rust_ok);
+        out
+    }
+
+    async fn start_value(&self, vm: &JsObject, opts: &StartOpts) -> Value {
+        let Some((host, local)) = self.parts() else {
+            return json!({ "ok": false, "status": 503, "code": SLOT_RUNTIME_UNWIRED });
+        };
+        let mut v = val(vm);
+        let sub = host.subscription.clone();
+        let bind = opts.bind_subscription;
+        let desired = v.clone();
+        let attach = crate::cp_wire::inference::AttachOpts {
+            allow_missing_credential: opts.allow_missing_credential,
+            use_installed_crag: opts.use_installed_crag,
+            ..Default::default()
+        };
+        let run = async {
+            if Self::is_node(&desired) {
+                let Some(node) = self.node.get() else {
+                    return json!({ "ok": false, "status": 503, "code": SLOT_RUNTIME_UNWIRED });
+                };
+                let r = node
+                    .start(
+                        vm,
+                        &vm2_cluster::node_boot::StartArgs {
+                            recreate: opts.recreate,
+                            pinned_image_id: opts.pinned_image_id.clone(),
+                        },
+                    )
+                    .await;
+                let boot = json!({ "ok": r.ok, "code": r.code, "error": r.error, "action": r.action, "runtime": r.runtime });
+                if !r.ok {
+                    return boot;
+                }
+                if let Some(rt) = r.runtime.clone() {
+                    v["runtime"] = rt;
+                }
+                return self.attach_inference(host, &v, boot, false, &attach).await;
+            }
+            let boot = local
+                .start_with(&mut v, opts.recreate, opts.use_installed_crag)
+                .await;
+            if boot["ok"] != true {
+                return boot;
+            }
+            self.attach_inference(host, &v, boot, false, &attach).await
+        };
+        admitted(host, &sub, &desired, bind, run).await
+    }
+}
+
+/// `withCragRuntimeAdmission` (slot-runtime-admission.mjs:16): only a slot whose resolved data
+/// plane is CRAG goes through the subscription's runtime admission.
+async fn admitted<F: std::future::Future<Output = Value>>(
+    host: &HostPlane,
+    sub: &vm2_crag::subscription::HostSubscription,
+    vm: &Value,
+    bind: bool,
+    run: F,
+) -> Value {
+    let crag =
+        vm2_slot::engine::resolve_kernel_dataplane(&from_serde(vm), &from_serde(&(host.routing)()))
+            == Some("crag");
+    if !crag {
+        return run.await;
+    }
+    sub.with_runtime_admission(vm, false, bind, || run).await
+}
+
+impl SlotRuntime for EngineSlotRuntime {
+    fn start_ready<'a>(&'a self, vm: &'a JsObject, opts: StartOpts) -> BoxFut<'a, Boot> {
+        Box::pin(async move {
+            if self.parts().is_none() {
+                return unwired_boot();
+            }
+            let r = self.start_value(vm, &opts).await;
+            boot_of(&r)
+        })
+    }
+
+    fn stop<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Halt> {
+        Box::pin(async move {
+            let v = val(vm);
+            if Self::is_node(&v) {
+                if let Some(n) = self.node.get() {
+                    return n.stop(vm).await;
+                }
+            }
+            if let Some(host) = self.host.get() {
+                if v.pointer("/desktop/enabled") == Some(&Value::Bool(true)) {
+                    let _ = host.desktop.stop_vm(&v).await;
+                }
+            }
+            let js = JsValue::Object(vm.clone());
+            match vm2_slot::teardown::stop_slot(self.engine.as_ref(), &js).await {
+                Ok(o) => Halt {
+                    ok: true,
+                    error: None,
+                    action: match o {
+                        vm2_slot::teardown::StopOutcome::Absent => "absent",
+                        vm2_slot::teardown::StopOutcome::AlreadyStopped => "already-stopped",
+                        vm2_slot::teardown::StopOutcome::Stopped => "stopped",
+                    }
+                    .into(),
+                    runtime: None,
+                    public_view: None,
+                },
+                Err(e) => Halt {
+                    ok: false,
+                    error: Some(e.to_string()),
+                    action: String::new(),
+                    runtime: None,
+                    public_view: None,
+                },
+            }
+        })
+    }
+
+    fn reload<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
+        Box::pin(async move {
+            let Some((host, local)) = self.parts() else {
+                return Reloaded {
+                    ok: false,
+                    code: Some(SLOT_RUNTIME_UNWIRED.into()),
+                    error: Some("kin-gateway: the slot execution layer is not attached yet".into()),
+                    action: String::new(),
+                    runtime: None,
+                };
+            };
+            let mut v = val(vm);
+            let desired = v.clone();
+            let run = async {
+                if Self::is_node(&desired) {
+                    let Some(node) = self.node.get() else {
+                        return json!({ "ok": false, "code": SLOT_RUNTIME_UNWIRED });
+                    };
+                    let r = node.reload_node(vm).await;
+                    let boot = json!({ "ok": r.ok, "code": r.code, "error": r.error, "action": r.action, "runtime": r.runtime });
+                    if !r.ok {
+                        return boot;
+                    }
+                    if let Some(rt) = r.runtime.clone() {
+                        v["runtime"] = rt;
+                    }
+                    let mut out = self
+                        .attach_inference(host, &v, boot, false, &Default::default())
+                        .await;
+                    if out["rust_ok"] == false {
+                        out["ok"] = json!(false);
+                        out["code"] = out["rust"]["code"].clone();
+                        out["error"] = out["rust"]["error"].clone();
+                    }
+                    return out;
+                }
+                let boot = local.reload(&mut v).await;
+                if boot["ok"] != true {
+                    return boot;
+                }
+                let restart = boot["restart_kernel"] == true;
+                let mut out = self
+                    .attach_inference(host, &v, boot, restart, &Default::default())
+                    .await;
+                if let Value::Object(m) = &mut out {
+                    m.remove("restart_kernel");
+                }
+                if out["rust_ok"] == false {
+                    out["ok"] = json!(false);
+                    out["code"] = out["rust"]["code"].clone();
+                    out["error"] = out["rust"]["error"].clone();
+                }
+                out
+            };
+            let r = admitted(host, &host.subscription, &desired, false, run).await;
+            Reloaded {
+                ok: r["ok"] == true,
+                code: r["code"].as_str().map(str::to_owned),
+                error: r["error"].as_str().map(str::to_owned),
+                action: r["action"].as_str().unwrap_or("").to_owned(),
+                runtime: r.get("runtime").filter(|v| v.is_object()).map(obj),
+            }
+        })
+    }
+
+    /// Confirmed teardown only: `ok` after an Engine 404 (removed or absent). With
+    /// `reclaim_seat` the CRAG H2 seat is released by the subscription only after that.
+    fn destroy<'a>(&'a self, vm: &'a JsObject, reclaim_seat: bool) -> BoxFut<'a, Destroy> {
+        Box::pin(async move {
+            let v = val(vm);
+            if let Some(host) = self.host.get() {
+                if v.get("desktop").is_some() {
+                    let _ = host.desktop.destroy_vm(&v).await;
+                }
+            }
+            if Self::is_node(&v) {
+                if let Some(n) = self.node.get() {
+                    return n.destroy(vm, reclaim_seat).await;
+                }
+            }
+            let r = match (reclaim_seat, self.host.get()) {
+                (true, Some(host)) => {
+                    let cb =
+                        vm2_kernelops::teardown::destroy_callback(self.engine.clone(), v.clone());
+                    match host.subscription.teardown(&v, cb).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return Destroy {
+                                ok: false,
+                                http_status: Some(e.status.unwrap_or(500)),
+                                code: Some(e.code),
+                                error: Some(e.message),
+                                action: String::new(),
+                                reclaim_pending: false,
+                            };
+                        }
+                    }
+                }
+                _ => vm2_kernelops::teardown::destroy_confirmed(self.engine.as_ref(), &v).await,
+            };
+            let ok = r.ok && r.teardown_confirmed;
+            Destroy {
+                ok,
+                http_status: (!ok).then_some(500),
+                code: r
+                    .extra
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                error: r
+                    .extra
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                action: r
+                    .extra
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                reclaim_pending: r.reclaim_pending,
+            }
+        })
+    }
+
+    /// `diagnoseSlotServices`: the container and the kernel's authenticated `/health`.
+    fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
+        Box::pin(async move {
+            let v = val(vm);
+            if Self::is_node(&v) {
+                if let Some(n) = self.node.get() {
+                    return n.diagnose(vm).await;
+                }
+            }
+            let name = vm2_slot::naming::container_name(&s(&v, "id"));
+            let running = matches!(
+                self.engine.inspect_container(&name).await,
+                Ok(Some(d)) if d.get("State").and_then(|x| x.get("Running")).is_some_and(|r| r.truthy())
+            );
+            let mut checks = vec![(
+                "container".to_owned(),
+                if running { "ok" } else { "error" }.to_owned(),
+                (!running).then(|| "container_not_running".to_owned()),
+            )];
+            let mut kernel_ok = false;
+            if let Some(host) = self.host.get() {
+                let h = host.supervisor.health(&v, 3000).await;
+                kernel_ok = vm2_hostports::kernel::runtime_ready(&h, true);
+                checks.push((
+                    "kernel".into(),
+                    if kernel_ok { "ok" } else { "error" }.into(),
+                    (!kernel_ok).then(|| "kernel_unhealthy".into()),
+                ));
+            }
+            let ok = running && kernel_ok;
+            Diagnosis {
+                ok,
+                checks,
+                raw: from_serde(&json!({ "ok": ok })),
+            }
+        })
+    }
+
+    /// `seedFreshCliHome(projectRoot, vm, { routing })` (vm2-hostports, I2b).
+    fn seed_fresh_home<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+        self.seed_fresh_home_with(vm, false)
+    }
+
+    /// `seedFreshCliHome(projectRoot, vm, { routing, preinstallBoth })` of a create.
+    fn seed_fresh_home_with<'a>(
+        &'a self,
+        vm: &'a JsObject,
+        preinstall_both: bool,
+    ) -> BoxFut<'a, Result<(), StepError>> {
+        Box::pin(async move {
+            let Some(host) = self.host.get() else {
+                return Err(StepError::new(
+                    503,
+                    SLOT_RUNTIME_UNWIRED,
+                    "kin-gateway: host plane not attached",
+                ));
+            };
+            host.exec_deps
+                .seed_fresh_home(&val(vm), preinstall_both)
+                .map_err(|(code, msg)| StepError::new(500, &code, &msg))
+        })
+    }
+
+    fn check_crag_license(&self, vm: &JsObject) -> Result<(), StepError> {
+        let Some(host) = self.host.get() else {
+            return Ok(());
+        };
+        let v = val(vm);
+        let dp = vm2_slot::engine::resolve_kernel_dataplane(
+            &from_serde(&v),
+            &from_serde(&(host.routing)()),
+        )
+        .unwrap_or("")
+        .to_owned();
+        let r = host.license.check_license(&v, &dp, true);
+        if r.get("ok") == Some(&Value::Bool(false)) {
+            return Err(StepError::new(
+                r["status"].as_u64().map_or(409, |n| n as u16),
+                r["code"].as_str().unwrap_or("crag_license_required"),
+                r["error"].as_str().unwrap_or("CRAG license check failed"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `fillVmTimezoneFromExit(projectRoot, proxyPool, id)` (proxy-timezone.mjs:94): a slot with a
+    /// bound exit and no valid zone takes the exit's (`timezone_source: 'proxy_geo'`).
+    fn fill_timezone<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let Some(lp) = self.probe.get() else {
+                return;
+            };
+            let store = vm2_slot::vm_file::VmStore::new(
+                self.project_root.to_string_lossy().into_owned(),
+                Arc::new(vm2_slot::util::SystemClock),
+            );
+            let Some(vm) = store.read(vm_id).ok().flatten() else {
+                return;
+            };
+            let Some(zone) = vm2_proxyprobe::wiring::timezone_from_exit(lp, &vm).await else {
+                return;
+            };
+            let z = zone.clone();
+            let _ = store.patch(vm_id, move |r| {
+                r.set("timezone", z.clone());
+                r.set("timezone_source", "proxy_geo");
+                if let Some(JsValue::Object(fp)) = r.get_mut("fingerprint") {
+                    fp.set("timezone", z.clone());
+                }
+                let loc = r.get("locale").cloned();
+                if let Some(JsValue::Object(mp)) = r.get_mut("machine_profile") {
+                    mp.set("timezone", z.clone());
+                    if let Some(l) = loc.filter(JsValue::truthy) {
+                        mp.set("locale", l);
+                    }
+                }
+                vm2_slot::vm_file::Patch::Mutated
+            });
+            tracing::info!(vm = %vm_id, timezone = %zone, "[slot-timezone] filled from exit geo");
+        })
+    }
+
+    fn wait_drained<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+        Box::pin(async move {
+            let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+            if wait_slot_drain(&self.sched, &id).await {
+                Ok(())
+            } else {
+                Err(StepError::new(
+                    409,
+                    "slot_drain_timeout",
+                    "slot still has requests in flight",
+                ))
+            }
+        })
+    }
+
+    fn validate_machine(&self, vm: &JsObject) -> Result<(), StepError> {
+        let js = JsValue::Object(vm.clone());
+        if vm2_slot::kind::is_kvm_runtime(&js) {
+            return Ok(());
+        }
+        vm2_slot::capacity::slot_docker_cpus(&js)
+            .map(|_| ())
+            .map_err(|e| StepError::new(400, "invalid_machine", &e.to_string()))
+    }
+}
+
+#[allow(dead_code)]
+fn _now() -> i64 {
+    now_ms()
+}
+
+/// `vmNodeId(vm) !== null` (placement.mjs:55: any truthy `node_id`, numbers and blank strings
+/// included): the slot belongs to the cluster path. A record with a `node_id` the cluster cannot
+/// resolve then fails there instead of booting on this host.
+pub fn is_node_slot(vm: &Value) -> bool {
+    match vm.get("node_id") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Some(_) => true,
+    }
+}
