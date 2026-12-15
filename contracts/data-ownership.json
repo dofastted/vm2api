@@ -4,7 +4,8 @@
  "tables": {
   "account_allocations": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "account_lifetime_usage_archive": {
@@ -14,12 +15,14 @@
   },
   "account_runtime": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "accounts": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "api_endpoint_keys": {
@@ -30,17 +33,20 @@
   },
   "api_endpoint_models": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "api_endpoints": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "api_key_pool_bindings": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "api_keys": {
@@ -51,37 +57,44 @@
   },
   "auth_cache_invalidation_outbox": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "backup_records": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "cluster_node_direct_links": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "cluster_nodes": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "codex_slot_runtime": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "crag_shop_orders": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "credential_lifecycle_events": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "credential_lifecycles": {
@@ -98,12 +111,14 @@
   },
   "gemini_environment_owners": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "groups": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "jev_usage_events": {
@@ -120,17 +135,20 @@
   },
   "notify_deliveries": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "notify_incident_state": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "panel_sessions": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "policy_device_cooldowns": {
@@ -140,12 +158,14 @@
   },
   "proxies": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "redeem_codes": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "refusal_device_blocks": {
@@ -156,7 +176,8 @@
   },
   "refusal_evidence_logs": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "refusal_guards": {
@@ -203,17 +224,20 @@
   },
   "scheduler_outbox": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "scheduler_pool_members": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "scheduler_pools": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "scheduler_sticky_bindings": {
@@ -230,52 +254,62 @@
   },
   "slot_identities": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "sticky_sessions": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "thinking_signature_owners": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_aggregation_watermark": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_daily": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_daily_users": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_hourly": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_hourly_accounts": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_hourly_models": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_dashboard_hourly_users": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "usage_logs": {
@@ -286,7 +320,8 @@
   },
   "users": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "vm_daily_session_creations": {
@@ -297,22 +332,26 @@
   },
   "vm_daily_session_reservations": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "vm_pool_members": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "vm_pools": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "vms": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   }
  }

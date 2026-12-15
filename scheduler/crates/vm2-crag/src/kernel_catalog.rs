@@ -1,0 +1,981 @@
+//! Kernel package catalogue (P8): `describeKernelCatalog` (admin/kernel-catalog.mjs:661-739) with
+//! `publicProduct` (:613), `selectedReleaseInfo` (:645), `releaseInfo` (:606), `elfFile` (:595),
+//! `verifiedPackage` (:571), `releasePayload` (:1208), `cragReleasePin` (:1220), `geminiReleasePin`
+//! (:1234), and the wrap-cli payload locations it reads (`wrapCliTemplateDir` :1732,
+//! `describeKernelPayload` :1816, `configuredKernelPath` :1783, `hasCustomKernelOverride` :1776).
+//! The table of pinned CRAG releases (`CRAG_PINNED_RELEASES`) is generated from the Node array.
+//!
+//! Read-only: this module never writes the cache (pull / select / install stay with the installer).
+
+use crate::package::{DigestCache, PackageEnv, VerifyOpts, verify_crag_v2_tree};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+/// One entry of `CRAG_PINNED_RELEASES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedRelease {
+    pub tag: &'static str,
+    pub label: Option<&'static str>,
+    pub size: u64,
+    pub manifest_sha256: &'static str,
+    pub sha256: &'static str,
+}
+
+/// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
+pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
+    PinnedRelease {
+        tag: "payload-2026.12.10-crag-6.0.13",
+        label: Some(
+            "6.0.13（推荐）修复 Bun SEA 遥测 env.node_version 残留 v24.3.0 与 X-Stainless-Runtime-Version (v26.12.1) 不一致 + 裸 ephemeral cache_control 继承 1h 纵深防护，含 2.1.337 CLI 1:1 全流量重建，密钥零轮换",
+        ),
+        size: 204050029,
+        manifest_sha256: "e0351a1627780dad8cddacb16b89d1ba616077c05b9be94164fd87ecd74eb0e5",
+        sha256: "c20f92058229b2b4971ebc256324b2308349a21338464030dd89b1ac729072d1",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.10-crag-6.0.12",
+        label: Some(
+            "6.0.12（历史）修复 Claude 4.x messages[1] per-turn-control 400 + 修复超长首条 user prompt 致 first_user_prefix 撑爆 128 KiB SHM RequestHead 并隔离 DataTxWriterActor 协议错误，含全流量 2.1.337 CLI 流式 1:1 重建，密钥零轮换",
+        ),
+        size: 204016268,
+        manifest_sha256: "4f7eaf6d79af5643f7c785f779a02dd83894623ac15af8253b26062e8f33adae",
+        sha256: "291e41aeded8c9c6b641c9286efb17aad35360272e52d147b16ac7b76e215cfd",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.10-crag-6.0.10",
+        label: Some(
+            "6.0.10（历史）CRAGSHM6 零 DOM 热路径 + 全流量 2.1.337 CLI 流式 1:1 重建（preserve_order、规范 beta/块键序、fp3/计费状态机与空 profile device_id 兜底），密钥零轮换",
+        ),
+        size: 204016459,
+        manifest_sha256: "c99ecf63e11bf304c3a6d1a12cf6821b0ba2e95f6e0fc89aca49615c6f56af1b",
+        sha256: "2dcad9526b71067e6c00793050e8d56aec856ef5ae8a6cc7a798ca324aef1f2f",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.08-crag-6.0.7",
+        label: Some(
+            "6.0.7（历史）补齐 CC 2.1.337 全链路对齐（Config 1/2 提示词分段与锁、Haiku 4.5 11-beta、结构化输出/Compaction/Advisor/Subagent 透传与零双重前缀），密钥零轮换",
+        ),
+        size: 203419742,
+        manifest_sha256: "5f26e23d000c60325020b11f464f29a8ad1417f7de909909a91973263b48ad9f",
+        sha256: "f305926b177d2bcbf9126c64a29077caf0a60a3757faa1a7408315933b40ea64",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.07-crag-6.0.6",
+        label: Some(
+            "6.0.6（历史）内置 Claude Code 2.1.337、三层动态 protocol-spec 热重载与 x-claude-1p-* 线序对齐，密钥零轮换",
+        ),
+        size: 203360673,
+        manifest_sha256: "293038cd3a1d49fcb96c7cb1c620ad18146c45ed02670707b292dc4ecbdcf937",
+        sha256: "aa419e79131eabc706c0fd9795dc46e7b12c890ff50c97534a3513c1b7b4cd16",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.06-crag-6.0.5",
+        label: Some(
+            "6.0.5（历史）修复全模型中段 role:system 误提升篡改 system 致缓存止步 ~27.2K、修复 Haiku 4.5/5m 超 4 断点误裁 system[2] 静态前缀、修复 total_tokens 递减重复注入 sys[3] 与中段消息误抓 Environment，密钥零轮换",
+        ),
+        size: 166601955,
+        manifest_sha256: "d31b106b2410247e58a0b7ac9ed3db655a6714ed9af0223173e8e1e5aff678fc",
+        sha256: "639dd54a2f1f5a0475b8df6e3ded3adee48396aa3ab04f2e18da5a36b917c6b5",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.06-crag-6.0.4",
+        label: Some(
+            "6.0.4（历史）移除 V6 工具名 mcp__crag__ 强行改名恢复与 V5/vm2api 透传对齐，修复 ToolSearch tool_reference 与第三方工具双重前缀 400，密钥零轮换",
+        ),
+        size: 166615933,
+        manifest_sha256: "c47300d978d892699bd9749485c9ca631d1691e6093702320a5486226223d523",
+        sha256: "74be07a55b18b6248e409d15c54817a4bbf5ba0b6142076910bc11ce10ae940b",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.06-crag-6.0.3",
+        label: Some(
+            "6.0.3（历史）对齐 vm2api 调度器契约（503 slot_busy 过载回退、effective_max_builders 动态并发、轮转 recovering:true 200 健康态、流式三条件租约与零依赖脱敏观测），密钥零轮换",
+        ),
+        size: 166622910,
+        manifest_sha256: "5d11c801eb30eeb6caa7fa25f3f2fbc94298cbbfe11e555dc39269701bc642a8",
+        sha256: "66e14aff5a40f12425620e2c7e7543c76cff35972fab71d677b91de0adf5bf07",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.05-crag-6.0.2",
+        label: Some(
+            "6.0.2（历史）修复 KVM 遥测审计日志 EACCES、新增内存遥测运行态与 /internal/v1/telemetry/log 可观测性、修复 opt-out 解析与 SIGTERM 关闭竞态，密钥零轮换",
+        ),
+        size: 166415385,
+        manifest_sha256: "80aa102a8020e5dc12a85a27d447537f54eec59355e73b4f022cd23b40133090",
+        sha256: "2e3c8a799ab728373a6e527385a4c69489c5092566ab7c3297a4a5fdcdc93884",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.05-crag-6.0.1",
+        label: Some(
+            "6.0.1（历史）修复 V6 单 CC set_model 非流式校验探针导致 4.x 模型未加载完整官方系统提示词的问题，补防缓存污染与 agent_session 对齐，密钥零轮换",
+        ),
+        size: 166394349,
+        manifest_sha256: "50b93e474e789dfac877defeea7b6aa7b34bb8dab9a453f097558965ade7bf2b",
+        sha256: "35d2baa5730fae6c3dd8a42242092db5373475f87c3c863a33e28e40d53257f2",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.05-crag-6.0.0",
+        label: Some(
+            "6.0.0（历史）V6 单 CC 进程 SHM 架构、按模型族真实 2.1.321 采样、版本封顶降级对齐与 KVM UserNS 沙箱修复，密钥零轮换",
+        ),
+        size: 166400194,
+        manifest_sha256: "82c262bd35524f21fb00871a94e488f7b3ae57f20d353e21af1e7a675cd61245",
+        sha256: "8111e115a373e759c1d8869431f39783a80f952eccbbae8922ba7fc7538cc160",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.05-crag-5.0.8",
+        label: Some(
+            "5.0.8（历史）保留共享内存传输，修复系统指导重复注入，保留调用方上下文与缓存边界，密钥零轮换",
+        ),
+        size: 167003719,
+        manifest_sha256: "980efbc381d72a30cd3900963e4fab60e7a637f226e3a9f790e97e28fe1938fc",
+        sha256: "26cbda164ea8a2269fc35ef5701bc51796b89a1f767dcd3cdf197047938aa2c7",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.04-crag-5.0.7",
+        label: Some(
+            "5.0.7（历史）保真 2.1.321 # Harness 前导换行、修复关行为指引时 environment 断点丢失、超 4 断点优先保护 global 前缀与 5m 去 global scope（wire/Mode B SSOT），密钥零轮换",
+        ),
+        size: 166996682,
+        manifest_sha256: "cf9e842503e152173fff589865eb55bc235b506f51a26d070ee4149b1fd4f67b",
+        sha256: "58537fd7ffb31aad4bb2745fdb495f3a6b98a45a031a5f1186be24c10ce67bb6",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.04-crag-5.0.6",
+        label: Some(
+            "5.0.6（历史）修复 Beta 门控与 count_tokens 一致性，保留 5.0.5 构建基线，密钥零轮换",
+        ),
+        size: 167000088,
+        manifest_sha256: "cee888c4ce9895c7feb6f8a1a53b6c60ba284f8d83c171e8f01744c1f9734dfd",
+        sha256: "7f7015421da515d64158fbb34d767d8b5ccdda2e2df308ab62da44ba1ee885ac",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.02-crag-5.0.3",
+        label: Some(
+            "5.0.3（历史）加固三平台槽位环境防宿主穿透、子进程 SHELL & LC_ALL 可用性回退、Mode A 大包流式对齐与 manifest 能力声明，密钥零轮换",
+        ),
+        size: 166905386,
+        manifest_sha256: "e9869cb12215f0e8c570110ff014f619673ba526e7f8672a7354d011d89a8c29",
+        sha256: "65e7686811b0600c1ebff61a7ffcd650cef1f89d082187ac56c4f4e16844be8b",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.02-crag-5.0.2",
+        label: Some(
+            "5.0.2（历史）合入零注入动态计费头（5.0.1）、三平台槽位机器画像、3 类内核泄漏隔离与 /internal/v1/slot/reset，密钥零轮换",
+        ),
+        size: 166854868,
+        manifest_sha256: "94a551052b112567286fadb78213a4c9ad86dbb5a63669b2c63c138ca46d2a20",
+        sha256: "0fc6b7ab1dfef5094afb9341d96f50d0d799e9425270fac27c373ae37bc3dd0b",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.01-crag-5.0.1",
+        label: Some("5.0.1（历史）bug fix"),
+        size: 166709243,
+        manifest_sha256: "26a35d0619124281a1c852c9e09c4a0971da4bf178703da9ffdfa40491d03a5f",
+        sha256: "d70d6965320d4d790061454f6af0cb99277f12ff608f4992f187146ab8cb759c",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.01-crag-5.0.0",
+        label: Some(
+            "5.0.0（历史）授权字段 AAD 绑定与兼容桥（签发端默认 legacy，存量授权继续有效）、定向 VMP、fat LTO，密钥零轮换",
+        ),
+        size: 166711241,
+        manifest_sha256: "fa4bb2be3991efb0f7d4a0bcc38aa63a6747d745832f4f73fcb21bd9e102f285",
+        sha256: "0834b9bad7abc991385ed268a600dacaabfbb5b66a0ee2da6f8d185d37316632",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.30-crag-4.0.5",
+        label: Some(
+            "4.0.5（历史）修复 Mode B 零注入缺失 billing header prompt_version=、对齐 cli/human 入口与 PromptSpec SSOT",
+        ),
+        size: 169916088,
+        manifest_sha256: "48da0b148da0605d444b431fff97e1f1bfa9c39a545c5fe36eb5ba7aa1ce2667",
+        sha256: "fed4fb5d741506eafff6e11ef2dac3fbaa03b1df2ced322ebf61ac251ee76763",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.30-crag-4.0.4",
+        label: Some(
+            "4.0.4（历史）内嵌 2.1.321 协议规范 SSOT（Mode B 零注入缺失 billing header prompt_version=）",
+        ),
+        size: 170015568,
+        manifest_sha256: "322d7b63cf6be816784b5937a6c9d2730c7927d4d7be156c63d43ccba1918a67",
+        sha256: "8d8671687ac2ef442e13dc5a79a382e7a6acddef94472975ff6228b0ef802445",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.30-crag-4.0.3",
+        label: Some(
+            "4.0.3（历史）修复 Mode B 缺失 safeguards 及 15+ 请求体 Beta 推导并保留调用方 anthropic-beta",
+        ),
+        size: 169907349,
+        manifest_sha256: "aa3d9fcb1a852d6c0331ad3414101d4e9f2b835bc1674e494349b75f3faf8dde",
+        sha256: "8a882eebcf84ca0a1c1b0b8b8000acc4ee9aed54f16e83b08198ec854737d4dd",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.30-crag-4.0.2",
+        label: Some(
+            "4.0.2（历史）默认 native_multisession 与 KVM 沙箱加固（Mode B 缺 safeguards 等请求体 Beta 推导）",
+        ),
+        size: 169904599,
+        manifest_sha256: "4c3c84480621f77b0592eab3511602c61a152eed27af39154c79c3fdc5c5c481",
+        sha256: "6b9527c48362e43bc84fb720ea3a8327d249dafa58111dcf9d54779b5bf29fa8",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.30-crag-4.0.1",
+        label: Some(
+            "4.0.1（历史）修复 crag-debian13 KVM `/run` noexec 下原生资产回退至可执行 `work_dir`",
+        ),
+        size: 169747934,
+        manifest_sha256: "90f10cd63537fc33587de57d9c436496f50df8ab20b7427f9d439eab876300c7",
+        sha256: "3a194c5c9755b7a0c08ce3b2e7c67a505eba82038cbdaf784e4940cf4afa17fa",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.30-crag-4.0.0",
+        label: Some("4.0.0（历史）V5.1 native_shm 双平面接管（KVM 缺 noexec 资产目录回退）"),
+        size: 169859835,
+        manifest_sha256: "4cd3395f31a65066b437221d40e12f2a725a721c6849565132e27bd9e7c070c2",
+        sha256: "9d9f63cdd545099cf7f605c21888cdf91f7606581cc6d1c6d0bc495c0169c66a",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.28-crag-3.1.31",
+        label: Some(
+            "3.1.31（历史·V4 Headless Bridge）收口 wire.rs Beta SSOT、门控 diagnostics 注入并移除重复 runtime beta 推导",
+        ),
+        size: 168956657,
+        manifest_sha256: "270fcd28e6e61e597d5425f861c4c7dcda532b7991c31fabcf35ffb552c81cd0",
+        sha256: "58ef8c34d2a8d13451ad221113b7eb17288dfa3600f6fd740e41601c843c51a9",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.28-crag-3.1.30",
+        label: Some("3.1.30（历史）缺 diagnostics 门控与模板 scope/extra_betas 防护"),
+        size: 168939626,
+        manifest_sha256: "129dde38496b20ea8d9d8582551a0138ffaa02bba3f751e9c4de360388bbd33c",
+        sha256: "46d3fced7991064275770f9143475e6d5c28d449e7579e5698c463b84a15c1bd",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.28-crag-3.1.29",
+        label: Some(
+            "3.1.29（历史）缺 3.1.30–3.1.31 顶层缓存/Haiku 5.5/count_tokens 与 beta SSOT 修复",
+        ),
+        size: 168929186,
+        manifest_sha256: "b035d4e6824c3c15f53be8d58bed3b37192ef1fe44bcd2f5e6f9a9af72fc24a5",
+        sha256: "2c780520df6f3301e267cc1d521167964c0d96371847b738c37f18068e61371e",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.28-crag-3.1.27",
+        label: Some("3.1.27（历史·含 409/inline-tools 缺陷）统一 PromptSpec v1"),
+        size: 168930962,
+        manifest_sha256: "6b8ad1e85df367c37f22cfc7661a67e51d8ccba72a21408d64efef8e02162c2e",
+        sha256: "31d94d341061789bdda7f34f115cf35037b913c43b55c8df65ae1f7061388ecb",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.28-crag-3.1.26",
+        label: Some("3.1.26（历史·含 409/inline-tools 缺陷）原生 V4 Headless Bridge"),
+        size: 168863735,
+        manifest_sha256: "e8a6cd7e0481622c48c03fb50ab039f9d3ccd87a5c5534770570a4f5181959b9",
+        sha256: "cad5fe5ebb7c35d7c8eec54265d346c7faad7a09358c859cd3d4d8fe4bed14e5",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.27-crag-3.1.25",
+        label: Some("3.1.25 修复空串 crag_prompt replace 静默回退官方提示词"),
+        size: 171332562,
+        manifest_sha256: "7d95b8f9228ce3248536193c995cd8ca6f39ad3742fdcf08681fb9202e26b09f",
+        sha256: "005a664e9358a78d94b216d7648d099ddfa7ddebc14f725e41ce248edffd121f",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.27-crag-3.1.24",
+        label: Some("3.1.24 修复工具续接拒答后追问死锁 409"),
+        size: 171335019,
+        manifest_sha256: "c6dc588ef37a575673258bafa1db7d2ef8901daccd991890fc58bb7bf8fb601a",
+        sha256: "f6342c577784159a89352c0aab8fb4ea86f0cc55a024c59904c530dbdbcad934",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.26-crag-3.1.23",
+        label: Some("3.1.23 Advisor 用量 iterations 透传与输入归一化"),
+        size: 171335938,
+        manifest_sha256: "52ec5b674d8df1da42c81d823b75f37245ee43e327018e99d5a5f4b514737daf",
+        sha256: "701a1d9e3799fd34729941c6b942c47d365da629c2a465fe72045eeacc16da00",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.26-crag-3.1.22",
+        label: Some("3.1.22 Advisor 工具多余 input_schema 归一化透传"),
+        size: 171330504,
+        manifest_sha256: "af6d6808a500f48d0138d71606e59fc38697c2762e708ba21b6306d669fc3c82",
+        sha256: "2f1bfef54f50902cce8ca62c6ae0a986017e2e28d8ca7cf430e9e006982237cc",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.26-crag-3.1.21",
+        label: Some("3.1.21 原生遥测真实上传观测与验证"),
+        size: 171328602,
+        manifest_sha256: "5fb232bcaeb15bb2025afd6efcd0cb0c8ae7b3cc5caac9e2b063e008f30816d3",
+        sha256: "288d4120768c984fc01df90303da27d8755898046db9954c4312e8fa0e6dc469",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.25-crag-3.1.20",
+        label: Some("3.1.20 转录文件回收、401续跑重试与 OAuth 用量转发"),
+        size: 171286019,
+        manifest_sha256: "b34b3574bd4e2232c28706d56d5c1ff7524a65df630c10b3a4f16746ffd5e09b",
+        sha256: "8b0d2bd3d9a3944f9f4532f1f2b260003f2337380a6d35420a5e670be2fe8aa6",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.25-crag-3.1.18",
+        label: Some("3.1.18 中断工具续接冷却恢复与审查结果透传"),
+        size: 171194028,
+        manifest_sha256: "b45291ebb3d336b1c66e2a1338a056f877dd6423bedcb02dc8b2717608fbb569",
+        sha256: "007837bfaf155c9e5897dfddc7d4e29d5a993689c3cfc7faec595f78edfd7c8b",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.24-crag-3.1.17",
+        label: Some("3.1.17 Auto Mode 审查结果透传修复"),
+        size: 171083280,
+        manifest_sha256: "1dfcbc08d475cbc6872e03b207389be01d6207366e3f27530cb97586f6a66ed8",
+        sha256: "207fb45bf6799a91b39957f2cb42e00b61e9457b7804d30d321cc9fece84b1ab",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.23-crag-3.1.14",
+        label: Some("3.1.14 MCP 续接恢复修复"),
+        size: 171094224,
+        manifest_sha256: "a7a053d0b2eb54472000cba576b7364042b838a9c75f65605d5529b8634afe1b",
+        sha256: "d0b52089efd324fe23f6189b6863a763b6b1ac4f47250561819cdbc4ad6189c8",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.21-crag-3.1.12",
+        label: Some("3.1.12 Datadog 遥测修复"),
+        size: 171069832,
+        manifest_sha256: "f5c00bd6fdafd23a9ef01ba0c449177da630235121b1f96eef2dc3abb74ef670",
+        sha256: "222a323858fe60f4092f10ebbef391db86e9cbb14212199578303a33e9ce1eba",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.21-crag-3.1.11",
+        label: Some("3.1.11 MCP 等待与恢复"),
+        size: 171061071,
+        manifest_sha256: "433bf13fe6cd188af60e152d3a60971372cfabb11168e46641c23870269f0279",
+        sha256: "ad1cdc6483f71e5c47eb0fa7abb2d1486e19ee705640d6be5139566d1a1db602",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.20-crag-3.1.10",
+        label: Some("3.1.10 遥测修复"),
+        size: 171058868,
+        manifest_sha256: "1e78af225e07e2b4adf0ba6074f32c313b725f5a15ae7156735622bf5ecbd71b",
+        sha256: "faafd0011dbfd8d4d136eaf3056b57520d5e00777f37bd2d864edc81b4c49026",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.20-crag-3.1.9",
+        label: Some("3.1.9 子代理槽位调度"),
+        size: 170999424,
+        manifest_sha256: "aa67bb6214d3931a73cfbcfcdb8327d510cacb7ed8a83c006464a41563fa6c2c",
+        sha256: "68fe21ab5f1f19cb3482749a63a37d71328eaad967ede3ccff03337a54291614",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.20-crag-3.1.8",
+        label: Some("3.1.8 账号变更续接恢复"),
+        size: 170992580,
+        manifest_sha256: "8efbbf765967631a5c5d1f1c809f34264c1acd945b08db61d0aecbbf9ca93822",
+        sha256: "890b7d5bbfbac5ad4d1c01a70df0f549ce2e739d3a5f2d52c2954a8ba95e7c87",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.19-crag-3.1.7",
+        label: Some("3.1.7 固定 CLI 入口"),
+        size: 171009876,
+        manifest_sha256: "2bd7ce44f2dcabc6f0b08a4561966f5c5e17a8ae3b8c3e91c635b509c1573ec7",
+        sha256: "9a2866473b0a8be9cd64be6f00dab41aa8e2b8310ab0899613cdfdd99cf34911",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.18-crag-3.1.6",
+        label: Some("3.1.6 原生遥测控制"),
+        size: 170991467,
+        manifest_sha256: "f1e687b7d256afee53438a4ce35c75b08851c57460065fbf20995cda36fe5aac",
+        sha256: "6846f67eb52c12d35514ec7d51a77b4ab9526368a2d4f1c701ca2517374ace92",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.18-crag-3.1.5",
+        label: Some("3.1.5 标准版"),
+        size: 170849999,
+        manifest_sha256: "62a1ba1a006d011e07fc62fa1e1ee4950cd498d6be8ec3cc19358025c08471ec",
+        sha256: "931f1eb0e0dc5cce9b0cd80f68fd818772d5db9b710e66c204b75a003daeb1b5",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.17-crag-3.1.4",
+        label: Some("3.1.4 标准版"),
+        size: 170833337,
+        manifest_sha256: "67224bbec4d1db42b7c446b22a674702d41d2ed0aaf61f26ab60764a5085a235",
+        sha256: "295e40ba1b1830c0e8b58540d96633b1aa6f2c52f6a437c09e6c976d9f21238c",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.17-crag-3.1.3",
+        label: Some("3.1.3 Compact 修复版"),
+        size: 170786978,
+        manifest_sha256: "b96330de47eac3e6977f419db9387ffa2346a4c394af09b680025f5d2d2691ad",
+        sha256: "49d87f716494d5ef8eeac8e579c88ac2a5d6971cf30341df50e4ae6a4526e6a6",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.16-crag-3.1.3",
+        label: Some("3.1.3（原发行）"),
+        size: 170914192,
+        manifest_sha256: "6c9273c7629d3f017c361df1000766b89e10eabd3e18db41aae66060bd3316d2",
+        sha256: "2643dd84b8dd641645aff692983f2825d043264590844d520aefe293150c08b9",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.16-crag-3.1.2",
+        label: Some("3.1.2"),
+        size: 170881721,
+        manifest_sha256: "e5c65d050b322f907518943ad6340330a51e0b7f2aa97c459fab49a10c120067",
+        sha256: "74e9ba52f18a52126fe61a3d95a89fe854972387459aed1def83bf3714cba8c3",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.16-crag-3.1.2-legacy",
+        label: None,
+        size: 170897634,
+        manifest_sha256: "c38f0dece88c0ada665c544f0c16d4295784e7b230de316ea6297532b4abca61",
+        sha256: "29035f48824ff83d1e9fbfb84a9236e245938387c7f39d4ff9c4ffff7d9a770b",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.16-crag-3.1.1",
+        label: None,
+        size: 170863146,
+        manifest_sha256: "3c6ee46a9eea024273f2377bd8fa544230899c690c2bc46ff7dd205bcf12fa1d",
+        sha256: "9ed1a4fe2931d44c946aef5288dfc3665f877451b73f0fc55338dc93f135f720",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.16-crag-3.1.0",
+        label: None,
+        size: 170903030,
+        manifest_sha256: "9e406141c6fb796c7f47faefc6b603b6f386fe0cb4eff31e1dc4f69021fd75e5",
+        sha256: "009678bf98c1c1d1707105ca19a37a9b05a2859bc4582fd1f16fd0b245f16e25",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.16-crag-3.0.9",
+        label: None,
+        size: 169637207,
+        manifest_sha256: "2fa0fa5ec860563855659a9209bdb686ba04e37b267ba57f4890494fd898ed73",
+        sha256: "dab028d2041dc29ac07a6afc6d1d12e73dd33f1417b22a56dbe19a94ac2cc0cd",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.16-crag-3.0.9-legacy",
+        label: None,
+        size: 169718051,
+        manifest_sha256: "9c608280cfbfb38463f44a5a0125edd84279bd469d18607d9a07bce2e2960ef8",
+        sha256: "95b320100f188ac868a9b8d801c1795ddea03b4fcdb7a311cb53c7912739bd18",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.15-crag-3.0.8",
+        label: None,
+        size: 169316226,
+        manifest_sha256: "ba6582b37790ab2ffca20c366c08318c4c909df6e7470699b8d81aa403b6cea2",
+        sha256: "a5a386056dff5852e2902d809301aa1cdd4003a3067721d97db9abb1bcf0f079",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.15-crag-3.0.8-legacy",
+        label: None,
+        size: 169274806,
+        manifest_sha256: "1893360f958668f1940c86081a0e7a7b72be67704a5c287d94bfc3dd550b91aa",
+        sha256: "c5cb88603a0c5eb73f3b9a9c2de5cdaa204d6a9935fabbaa45aa9805ec8f8b13",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.15-crag-3.0.7",
+        label: None,
+        size: 169204324,
+        manifest_sha256: "c3e56d9e31e446963501e8ed5a9dde09a93879907c8914e6f6c0a84e4f4967be",
+        sha256: "609de350d1f60f53d9b5505766cdea60e6059d8cc2bb0693cde8baac18deccb5",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.15-crag-3.0.7-legacy",
+        label: None,
+        size: 169150379,
+        manifest_sha256: "0c2e6f6e7033386da8896ae0e46c78ff2001b3cc0a24da8001f9de3043b6a18c",
+        sha256: "6836caf31d718b838419c126605bbc53e8761cd26922f1278b0eafdd8fb3fb53",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.15-crag-3.0.6",
+        label: None,
+        size: 168091665,
+        manifest_sha256: "6caedda497d59914ca1c341854c94bde8c53991f81a8ad5e12903b891cb59a4e",
+        sha256: "9ea3a73c38ad72ef15c702990131ca8aa4907616f8bfbb349c537c0c7e5845c6",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.15-crag-3.0.6-legacy",
+        label: None,
+        size: 167962811,
+        manifest_sha256: "a88e9315f05fe8315d107a070ffc0494b0fcf9e66adea09e29e35c8be50fb028",
+        sha256: "ca21ae8863ba94c7e99226d369ab7ee92056a5c04a07d16aa0a551828b41a785",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.15-crag-3.0.5",
+        label: None,
+        size: 168090914,
+        manifest_sha256: "ec9b706591e9e147059e1be5f689f6ae59ee1e630f97fef07169f53133fba917",
+        sha256: "428b07b65586480473b3f5ebf1fe0a6c3c1444d1a45c611faad40737d22b818a",
+    },
+    PinnedRelease {
+        tag: "payload-2026.11.15-crag-3.0.5-legacy",
+        label: None,
+        size: 167961689,
+        manifest_sha256: "3677550ac1a2f24ee44e52a004b2092a7ed36e22c2d0e41e38c326e304f4dd34",
+        sha256: "547347000e8597a05bb3917a966b4f4c5bfcc5a9cc0a408565ffccc6077d35f0",
+    },
+];
+
+/// Paths and env the catalogue reads.
+#[derive(Clone, Debug)]
+pub struct CatalogEnv {
+    pub package: PackageEnv,
+    /// `KIN_WRAP_CLI_ROOT`.
+    pub wrap_cli_root: String,
+    /// `KIN_KERNEL_BIN`.
+    pub kernel_bin: String,
+}
+
+fn trim(s: &str) -> String {
+    crate::host_id::js_trim(s).to_string()
+}
+
+fn is_file(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_file())
+}
+
+/// `jsonFile(file, max)`: lstat regular file ≤ max, JSON.
+fn json_file(file: &Path, max: u64) -> Option<Value> {
+    let st = fs::symlink_metadata(file).ok()?;
+    if !st.is_file() || st.len() > max {
+        return None;
+    }
+    crate::js::parse(&fs::read_to_string(file).ok()?)
+}
+
+/// `isReleaseTag(value)`: `/^v\d+\.\d+\.\d+$/` (trimmed).
+pub fn is_release_tag(v: &str) -> bool {
+    let t = trim(v);
+    t.strip_prefix('v').is_some_and(|r| {
+        let p: Vec<&str> = r.split('.').collect();
+        p.len() == 3
+            && p.iter()
+                .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn date_ok(b: &[u8]) -> bool {
+    b.len() == 10
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'.'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'.'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn semver3(v: &str) -> bool {
+    let p: Vec<&str> = v.split('.').collect();
+    p.len() == 3
+        && p.iter()
+            .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `isCragPayloadTag(tag)`.
+pub fn is_crag_payload_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix("payload-") else {
+        return false;
+    };
+    if rest.len() < 10 || !date_ok(&rest.as_bytes()[..10]) {
+        return false;
+    }
+    let Some(v) = rest[10..].strip_prefix("-crag-") else {
+        return false;
+    };
+    semver3(v.strip_suffix("-legacy").unwrap_or(v))
+}
+
+/// `geminiPayloadVersion(tag)` (`''` when not a Gemini payload tag).
+pub fn gemini_payload_version(tag: &str) -> String {
+    let Some(rest) = tag.strip_prefix("payload-") else {
+        return String::new();
+    };
+    if rest.len() < 10 || !date_ok(&rest.as_bytes()[..10]) {
+        return String::new();
+    }
+    let Some(v) = rest[10..].strip_prefix("-gemini-") else {
+        return String::new();
+    };
+    let (core, rc) = match v.split_once("-rc.") {
+        Some((c, n)) => (c, Some(n)),
+        None => (v, None),
+    };
+    let rc_ok = rc.is_none_or(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if semver3(core) && rc_ok {
+        v.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// The catalogue cannot read its cache selection (`kernel_cache_invalid`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheInvalid;
+
+impl CatalogEnv {
+    fn root(&self) -> &Path {
+        &self.package.project_root
+    }
+
+    /// `releasePayload(projectRoot)`: `deploy/payload.json` (missing → `None`; unreadable → `Err`).
+    fn release_payload(&self) -> Result<Option<Value>, CacheInvalid> {
+        let f = self.root().join("deploy/payload.json");
+        match fs::symlink_metadata(&f) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(CacheInvalid),
+            Ok(_) => json_file(&f, 64 * 1024).map(Some).ok_or(CacheInvalid),
+        }
+    }
+
+    /// `cragReleasePin(projectRoot)`.
+    pub fn crag_release_pin(&self) -> Value {
+        let Ok(doc) = self.release_payload() else {
+            return Value::Null;
+        };
+        let Some(tag) = doc
+            .as_ref()
+            .and_then(|d| d.get("crag_release"))
+            .and_then(Value::as_str)
+        else {
+            return Value::Null;
+        };
+        if !is_crag_payload_tag(tag) {
+            return Value::Null;
+        }
+        let mut o = Map::new();
+        o.insert("tag".into(), json!(tag));
+        if let Some(l) = CRAG_PINNED_RELEASES
+            .iter()
+            .find(|e| e.tag == tag)
+            .and_then(|e| e.label)
+        {
+            o.insert("label".into(), json!(l));
+        }
+        Value::Object(o)
+    }
+
+    /// `geminiReleasePin(projectRoot)`.
+    pub fn gemini_release_pin(&self) -> Value {
+        let Ok(doc) = self.release_payload() else {
+            return Value::Null;
+        };
+        let Some(tag) = doc
+            .as_ref()
+            .and_then(|d| d.get("geminiDefaultLinuxAmd64"))
+            .and_then(|g| g.get("tag"))
+            .and_then(Value::as_str)
+        else {
+            return Value::Null;
+        };
+        let version = gemini_payload_version(tag);
+        if version.is_empty() {
+            return Value::Null;
+        }
+        json!({ "tag": tag, "version": version })
+    }
+
+    /// `hasCustomKernelOverride(projectRoot)`.
+    fn has_custom_kernel_override(&self) -> bool {
+        let k = trim(&self.kernel_bin);
+        !k.is_empty()
+            && crate::fsx::resolve(Path::new(&k))
+                != crate::fsx::resolve(&self.root().join("bin").join("kin-kernel"))
+    }
+
+    /// `cachedPackageRoot(<root>/share/wrap-cli-releases, 'amd64')`.
+    fn wrap_cached(&self) -> Result<Option<PathBuf>, CacheInvalid> {
+        crate::package::cached_package_root_pub(
+            &self.root().join("share/wrap-cli-releases"),
+            "amd64",
+        )
+        .map_err(|_| CacheInvalid)
+    }
+
+    /// `wrapCliTemplateDir(projectRoot)` (`Err` = `kernel_cache_invalid`).
+    pub fn wrap_cli_template_dir(&self) -> Result<PathBuf, CacheInvalid> {
+        let env = trim(&self.wrap_cli_root);
+        if !env.is_empty() {
+            return Ok(PathBuf::from(env));
+        }
+        if let Some(c) = self.wrap_cached()? {
+            if !is_file(&c.join("kin-kernel.bin")) || !is_file(&c.join("cli-node")) {
+                return Err(CacheInvalid);
+            }
+            return Ok(c);
+        }
+        Ok(self.root().join("share").join("wrap-cli"))
+    }
+
+    /// `configuredKernelPath(projectRoot)`.
+    fn configured_kernel_path(&self) -> Result<Option<PathBuf>, CacheInvalid> {
+        if !self.has_custom_kernel_override() && trim(&self.wrap_cli_root).is_empty() {
+            if let Some(c) = self.wrap_cached()? {
+                if !is_file(&c.join("kin-kernel.bin")) {
+                    return Err(CacheInvalid);
+                }
+                return Ok(Some(c.join("kin-kernel.bin")));
+            }
+        }
+        let env = PathBuf::from(trim(&self.kernel_bin));
+        if !self.kernel_bin.trim().is_empty() && is_file(&env) {
+            return Ok(Some(env));
+        }
+        let bundled = self.root().join("bin").join("kin-kernel");
+        Ok(is_file(&bundled).then_some(bundled))
+    }
+
+    /// `describeKernelPayload(projectRoot).path`.
+    fn kernel_payload_path(&self, dir: &Path) -> Result<Option<PathBuf>, CacheInvalid> {
+        if let Some(c) = self.configured_kernel_path()? {
+            return Ok(Some(c));
+        }
+        for name in ["kin-kernel.bin", "kin-kernel"] {
+            let p = dir.join(name);
+            if is_file(&p) {
+                return Ok(Some(p));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `selectedReleaseInfo(projectRoot, 'crag', root, arch)`.
+    fn selected_release_info(&self, root: &Path, arch: &str) -> Map<String, Value> {
+        let base = self.root().join("share/crag/kernels/v2");
+        let Some(p) = json_file(&base.join(format!("current-{arch}.json")), 4096) else {
+            return Map::new();
+        };
+        let pkg = p.get("package").and_then(Value::as_str).unwrap_or("");
+        if base.join(pkg) != root {
+            return Map::new();
+        }
+        let mut o = Map::new();
+        let rel = p.get("release");
+        for (k, v) in [
+            ("tag", rel.and_then(|r| r.get("tag"))),
+            ("version", rel.and_then(|r| r.get("version"))),
+            ("updated_at", p.get("updated_at")),
+            ("payload_tag", rel.and_then(|r| r.get("payload_tag"))),
+        ] {
+            if let Some(v) = v {
+                o.insert(k.into(), v.clone());
+            }
+        }
+        o
+    }
+
+    /// `describeKernelCatalog(projectRoot)` → `[cli-node, crag]`.
+    pub fn describe(&self, digests: &DigestCache) -> Value {
+        json!([self.describe_cli(), self.describe_crag(digests)])
+    }
+
+    fn describe_cli(&self) -> Value {
+        let attempt = || -> Result<Value, CacheInvalid> {
+            let root = self.wrap_cli_template_dir()?;
+            let mut meta = json_file(&root.join("RELEASE.json"), 64 * 1024)
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            if !crate::js::truthy(meta.get("version")) {
+                if let Some(sample) = json_file(&root.join("SAMPLE.json"), 64 * 1024) {
+                    let tag = sample
+                        .get("release_tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    meta = json!({
+                        "version": if is_release_tag(tag) && tag.starts_with('v') && tag.trim() == tag { Value::String(tag[1..].to_string()) } else { Value::Null },
+                        "updated_at": sample.get("captured_at").cloned().unwrap_or(Value::Null),
+                    });
+                }
+            }
+            let kernel = self.kernel_payload_path(&root)?;
+            let ready = kernel.as_deref().is_some_and(elf_file) && elf_file(&root.join("cli-node"));
+            Ok(public_product(
+                "cli-node",
+                ready,
+                &meta,
+                Some("cli_node_package_missing"),
+            ))
+        };
+        attempt().unwrap_or_else(|_| {
+            public_product("cli-node", false, &json!({}), Some("kernel_cache_invalid"))
+        })
+    }
+
+    fn describe_crag(&self, digests: &DigestCache) -> Value {
+        let arch = self.package.target_arch();
+        let root = match self.package.package_root(&arch) {
+            Ok(r) => r,
+            Err(_) => {
+                return public_product("crag", false, &json!({}), Some("kernel_cache_invalid"));
+            }
+        };
+        let verified = match &root {
+            Some(r) => verified_package(r, &arch, digests),
+            None => Err("crag_v2_package_missing".to_string()),
+        };
+        let mut release = root
+            .as_ref()
+            .map(|r| self.selected_release_info(r, &arch))
+            .unwrap_or_default();
+        if let (Ok(manifest), Some(r)) = (&verified, &root) {
+            if !release.contains_key("payload_tag")
+                || release
+                    .get("payload_tag")
+                    .is_some_and(|v| !crate::js::truthy(Some(v)))
+            {
+                let sha = fs::read(r.join("manifest.json"))
+                    .map(|b| hex::encode(Sha256::digest(&b)))
+                    .unwrap_or_default();
+                let sv = manifest
+                    .get("software_version")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if let Some(known) = CRAG_PINNED_RELEASES
+                    .iter()
+                    .find(|e| e.manifest_sha256 == sha)
+                {
+                    release.insert("version".into(), sv);
+                    release.insert("payload_tag".into(), json!(known.tag));
+                } else if let Ok(Some(doc)) = self.release_payload() {
+                    let want = format!("share/crag/kernels/v2/{arch}/manifest.json");
+                    let entry = doc.get("files").and_then(Value::as_array).and_then(|f| {
+                        f.iter()
+                            .find(|x| x.get("path").and_then(Value::as_str) == Some(want.as_str()))
+                    });
+                    let tag = doc
+                        .get("crag_release")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if entry.and_then(|e| e.get("sha256")).and_then(Value::as_str)
+                        == Some(sha.as_str())
+                        && is_crag_payload_tag(tag)
+                    {
+                        release.insert("version".into(), sv);
+                        release.insert("payload_tag".into(), json!(tag));
+                    }
+                }
+            }
+        }
+        let mut meta = Map::new();
+        if let Ok(m) = &verified {
+            let v = m
+                .get("software_version")
+                .filter(|v| crate::js::truthy(Some(v)))
+                .or_else(|| m.get("version"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            meta.insert("version".into(), v);
+            if let Some(c) = m
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .filter(|c| !c.is_empty())
+            {
+                meta.insert("capabilities".into(), Value::Array(c.clone()));
+            }
+            if let Some(g) = m
+                .get("kernel_generation")
+                .filter(|g| crate::js::is_integer(g))
+            {
+                meta.insert("kernel_generation".into(), g.clone());
+            }
+        }
+        for (k, v) in release {
+            meta.insert(k, v);
+        }
+        let code = verified.as_ref().err().cloned();
+        public_product(
+            "crag",
+            verified.is_ok(),
+            &Value::Object(meta),
+            code.as_deref(),
+        )
+    }
+}
+
+/// `elfFile(file)`: executable regular file with a Linux amd64 ELF64 LE header.
+fn elf_file(file: &Path) -> bool {
+    let Ok(st) = fs::symlink_metadata(file) else {
+        return false;
+    };
+    if !st.is_file() || st.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    let Ok(b) = fs::read(file) else { return false };
+    b.len() >= 64
+        && b[..4] == [0x7f, 0x45, 0x4c, 0x46]
+        && b[4] == 2
+        && b[5] == 1
+        && u16::from_le_bytes([b[18], b[19]]) == 62
+}
+
+/// `verifiedPackage(root, arch)` → the manifest, or the refusal code.
+fn verified_package(root: &Path, arch: &str, digests: &DigestCache) -> Result<Value, String> {
+    let opts = VerifyOpts::new(arch);
+    match verify_crag_v2_tree(root, &opts, digests) {
+        Ok(v) => Ok(v.manifest),
+        Err(e) => Err(e.code),
+    }
+}
+
+/// `publicProduct(id, ready, meta, code)`.
+pub fn public_product(id: &str, ready: bool, meta: &Value, code: Option<&str>) -> Value {
+    let s = |k: &str| meta.get(k).and_then(Value::as_str);
+    let mut o = Map::new();
+    o.insert("id".into(), json!(id));
+    o.insert(
+        "name".into(),
+        json!(if id == "crag" { "CRAG" } else { "cli-node" }),
+    );
+    o.insert("paid".into(), json!(id == "crag"));
+    o.insert("ready".into(), json!(ready));
+    o.insert(
+        "version".into(),
+        s("version")
+            .filter(|v| v.encode_utf16().count() <= 80)
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null),
+    );
+    if s("tag").is_some_and(is_release_tag) {
+        o.insert("release_tag".into(), meta["tag"].clone());
+    }
+    let updated = s("updated_at")
+        .filter(|v| vm2_core::jscompat_local::time::date_parse(v).is_some_and(f64::is_finite))
+        .map(|v| json!(v))
+        .unwrap_or(Value::Null);
+    o.insert("updated_at".into(), updated);
+    if id == "crag" {
+        let opts: Vec<Value> = CRAG_PINNED_RELEASES
+            .iter()
+            .filter_map(|e| e.label.map(|l| json!({ "tag": e.tag, "label": l })))
+            .collect();
+        o.insert("release_options".into(), Value::Array(opts));
+    }
+    if s("payload_tag").is_some_and(is_crag_payload_tag) {
+        o.insert("payload_tag".into(), meta["payload_tag"].clone());
+    }
+    if let Some(c) = meta
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .filter(|c| !c.is_empty())
+    {
+        o.insert("capabilities".into(), Value::Array(c.clone()));
+    }
+    if let Some(g) = meta
+        .get("kernel_generation")
+        .filter(|g| crate::js::is_integer(g))
+    {
+        o.insert("kernel_generation".into(), g.clone());
+    }
+    if !ready {
+        let code = code.unwrap_or("");
+        o.insert("code".into(), json!(code));
+        let error = if code == "kernel_cache_invalid" {
+            "内核缓存选择无效，请重新拉取"
+        } else if id == "crag" {
+            "CRAG 签名加密包未就绪，请拉取正式授权包"
+        } else {
+            "cli-node 或 kin-kernel 未就绪，请重新拉取"
+        };
+        o.insert("error".into(), json!(error));
+    }
+    Value::Object(o)
+}

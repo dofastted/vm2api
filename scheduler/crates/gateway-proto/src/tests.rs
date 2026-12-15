@@ -1246,6 +1246,106 @@ fn cli_2_1_346_naming_shared_golden() {
 }
 
 #[test]
+fn cli_2_1_346_haiku_subagent_and_zero_tool_shared_golden() {
+    let fixture = official_cc_compatibility_fixture();
+    let spec = &fixture["cli21346Subagent"];
+    let version = spec["version"].as_str().unwrap();
+    let entrypoint = spec["entrypoint"].as_str().unwrap();
+    let default_ua = spec["userAgent"].as_str().unwrap();
+    let agent_id_val = spec["agentId"].as_str().unwrap();
+    let prompt = spec["prompt"].as_str().unwrap();
+    let fp3 = compute_fingerprint_from_text_utf16(prompt, version);
+    let session = "11111111-2222-4333-8444-555555555555";
+    let user_id = json!({
+        "device_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90".repeat(2),
+        "account_uuid": "",
+        "session_id": session,
+    });
+    let routing = json!({
+        "compatibility": { "claude_code_only": true, "detect_proxied_official_cc": true }
+    });
+
+    for case in spec["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut headers = build_headers_with_ua(default_ua, session, true);
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219"),
+        );
+        if case["agentId"] == true {
+            headers.insert(
+                "x-claude-code-agent-id",
+                HeaderValue::from_str(agent_id_val).unwrap(),
+            );
+        }
+        if let Some(overrides) = case["headers"].as_object() {
+            for (key, value) in overrides {
+                headers.insert(
+                    http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value.as_str().unwrap()).unwrap(),
+                );
+            }
+        }
+        let subagent_seg = if case["subagentFlag"] == true {
+            " cc_is_subagent=true;"
+        } else {
+            ""
+        };
+        let mut tools = case
+            .get("tools")
+            .unwrap_or_else(|| &spec["tools"])
+            .as_array()
+            .unwrap()
+            .clone();
+        if let Some(extra_tool) = case.get("extraTool") {
+            tools.push(extra_tool.clone());
+        }
+        let body = json!({
+            "model": case["model"],
+            "max_tokens": 4096,
+            "stream": true,
+            "system": [
+                {
+                    "type": "text",
+                    "text": format!(
+                        "x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint}; cch=00000;{subagent_seg}"
+                    )
+                },
+                {
+                    "type": "text",
+                    "text": case["systemIdentity"]
+                }
+            ],
+            "tools": tools,
+            "metadata": { "user_id": user_id.to_string() },
+            "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
+        });
+        let req = parse_anthropic_inbound(seal_cch_in_raw_json(&body.to_string())).unwrap();
+        let failure = case["failure"].as_str();
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (_, actual) => panic!("{name}: expected {failure:?}, got {actual:?}"),
+        };
+        let tier = match case["tier"].as_str() {
+            Some("official_direct") => OfficialCcTier::OfficialDirect,
+            Some("official_proxied") => OfficialCcTier::OfficialProxied,
+            None => OfficialCcTier::SpoofedCc,
+            other => panic!("unexpected tier {other:?}"),
+        };
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{name}"
+        );
+        assert_eq!(verdict.tier, tier, "{name}");
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(verdict.allow_passthrough, failure.is_none(), "{name}");
+    }
+}
+
+#[test]
 fn proxied_entrypoint_compatibility_and_t3_code_block() {
     let fixture = official_cc_compatibility_fixture();
     let cases = fixture["proxiedEntrypoints"].as_array().unwrap();

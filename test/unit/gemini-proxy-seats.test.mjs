@@ -124,7 +124,7 @@ test('create, PATCH, re-import and PUT /proxy refuse a row whose Gemini seat ano
     const res = await run(method, pathname, body)
     assert.equal(res.status, 409, `${method} ${pathname}`)
     assert.equal(res.body.error.code, 'gemini_proxy_seat_taken', `${method} ${pathname}`)
-    assert.equal(res.body.error.message, '这条代理的 Gemini 席位已满，请换一条有空位的代理')
+    assert.equal(res.body.error.message, '这条代理的 Gemini 环境名额已满，请换一条有空位的代理')
   }
   assert.deepEqual(
     operations.filter((op) => op !== 'get' && op !== 'list'),

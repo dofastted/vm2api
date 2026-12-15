@@ -660,6 +660,9 @@ pub enum UnifiedExecutionOutcome {
 struct StoredResponseTurn {
     directives: Vec<SystemDirective>,
     items: Vec<FlatItem>,
+    tools: Vec<FlatToolDef>,
+    custom_tool_call_ids: BTreeSet<String>,
+    custom_tool_names: BTreeSet<String>,
     root_session_id: Option<CompactString>,
     stored_at: Instant,
 }
@@ -690,6 +693,31 @@ impl PreviousResponseStore {
         items: Vec<FlatItem>,
         root_session_id: Option<CompactString>,
     ) {
+        self.record_turn(
+            response_id,
+            directives,
+            items,
+            Vec::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            root_session_id,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Stores full lossless Responses continuation context across turns"
+    )]
+    pub fn record_turn(
+        &self,
+        response_id: impl Into<String>,
+        directives: Vec<SystemDirective>,
+        items: Vec<FlatItem>,
+        tools: Vec<FlatToolDef>,
+        custom_tool_call_ids: BTreeSet<String>,
+        custom_tool_names: BTreeSet<String>,
+        root_session_id: Option<CompactString>,
+    ) {
         let id = response_id.into();
         if id.trim().is_empty() {
             return;
@@ -713,6 +741,9 @@ impl PreviousResponseStore {
             StoredResponseTurn {
                 directives,
                 items,
+                tools,
+                custom_tool_call_ids,
+                custom_tool_names,
                 root_session_id: root_session_id.filter(|s| !s.trim().is_empty()),
                 stored_at: now,
             },
@@ -763,20 +794,65 @@ impl PreviousResponseStore {
         else {
             return false;
         };
-        let Some((prev_dirs, mut prev_items)) = self.lookup(&prev_id) else {
+        let prev_turn = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            let now = Instant::now();
+            if let Some(entry) = guard.0.get(&prev_id) {
+                if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
+                    Some(entry.clone())
+                } else {
+                    guard.0.remove(&prev_id);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let Some(mut prev_turn) = prev_turn else {
             return false;
         };
-        if req.directives.is_empty() && !prev_dirs.is_empty() {
-            req.directives = prev_dirs;
+        if req.directives.is_empty() && !prev_turn.directives.is_empty() {
+            req.directives = prev_turn.directives;
         }
-        prev_items.append(&mut req.items);
-        req.items = prev_items;
+        if req.tools.is_empty() && !prev_turn.tools.is_empty() {
+            req.tools = prev_turn.tools;
+            req.facts.has_tools = !req.tools.is_empty();
+        }
+        req.passthrough
+            .custom_tool_call_ids
+            .extend(prev_turn.custom_tool_call_ids);
+        req.passthrough
+            .custom_tool_names
+            .extend(prev_turn.custom_tool_names);
+        prev_turn.items.append(&mut req.items);
+        req.items = prev_turn.items;
         // Clear `previous_response_id` once materialized into full flat items so cross-protocol
         // targets (Anthropic / Gemini / Chat) receive the complete conversation without error.
         req.passthrough.previous_response_id = None;
         req.after_parse();
         true
     }
+}
+
+fn collect_response_custom_call_ids(
+    base_ids: &BTreeSet<String>,
+    custom_tool_names: &BTreeSet<String>,
+    collected: &CollectedFlatResponse,
+) -> BTreeSet<String> {
+    let mut out = base_ids.clone();
+    for (idx, blk) in collected.blocks.iter().enumerate() {
+        if let FlatBlock::ToolCall { call_id, name, .. } = blk {
+            if !call_id.is_empty()
+                && (collected.custom_tool_blocks.contains(&idx)
+                    || custom_tool_names.contains(name.as_str()))
+            {
+                out.insert(call_id.clone());
+            }
+        }
+    }
+    out
 }
 
 fn append_collected_blocks_to_items(items: &mut Vec<FlatItem>, blocks: &[FlatBlock]) {
@@ -1688,6 +1764,7 @@ fn decode_nonstreaming_upstream_json(
                                 call_id: cid.clone(),
                                 name,
                                 signature: None,
+                                is_custom: false,
                             });
                             out.push(FlatStreamEvent::ToolCallArgsDelta {
                                 index: idx,
@@ -1893,6 +1970,7 @@ fn decode_nonstreaming_upstream_json(
                                 call_id: cid.clone(),
                                 name,
                                 signature: tc_sig,
+                                is_custom: false,
                             });
                             out.push(FlatStreamEvent::ToolCallArgsDelta {
                                 index: next_idx,
@@ -3608,6 +3686,7 @@ fn parse_normalized_for_endpoint(
 fn make_client_stream_encoder(
     kind: &InboundEndpointKind,
     user_agent: &str,
+    custom_tool_names: &BTreeSet<String>,
 ) -> Box<dyn ClientStreamEncoder> {
     match kind {
         InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
@@ -3616,12 +3695,16 @@ fn make_client_stream_encoder(
         InboundEndpointKind::OpenAiChatCompletions => Box::new(OpenAiChatStreamEncoder::default()),
         InboundEndpointKind::OpenAiResponsesHttp
         | InboundEndpointKind::OpenAiResponsesCompact
-        | InboundEndpointKind::OpenAiResponsesInputTokens => {
-            Box::new(OpenAiResponsesStreamEncoder::new_sse().with_user_agent(user_agent))
-        }
-        InboundEndpointKind::OpenAiResponsesWs => {
-            Box::new(OpenAiResponsesStreamEncoder::new_websocket().with_user_agent(user_agent))
-        }
+        | InboundEndpointKind::OpenAiResponsesInputTokens => Box::new(
+            OpenAiResponsesStreamEncoder::new_sse()
+                .with_user_agent(user_agent)
+                .with_custom_tools(custom_tool_names.iter().cloned()),
+        ),
+        InboundEndpointKind::OpenAiResponsesWs => Box::new(
+            OpenAiResponsesStreamEncoder::new_websocket()
+                .with_user_agent(user_agent)
+                .with_custom_tools(custom_tool_names.iter().cloned()),
+        ),
         InboundEndpointKind::Gemini { path_and_query } => {
             let (_, alt_sse, _) = parse_gemini_endpoint_path(path_and_query);
             Box::new(GeminiStreamEncoder::new(alt_sse))
@@ -3975,6 +4058,7 @@ fn render_nonstream_for_endpoint(
     kind: &InboundEndpointKind,
     collected: &CollectedFlatResponse,
     service_tier: Option<&str>,
+    custom_tool_names: &BTreeSet<String>,
 ) -> Result<RenderedClientResponse, WireError> {
     match kind {
         InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
@@ -3985,7 +4069,7 @@ fn render_nonstream_for_endpoint(
         InboundEndpointKind::OpenAiResponsesHttp
         | InboundEndpointKind::OpenAiResponsesWs
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
-            OpenAiResponsesResponseRenderer.render(collected)
+            OpenAiResponsesResponseRenderer.render_with_custom_tools(collected, custom_tool_names)
         }
         InboundEndpointKind::Gemini { .. } => GeminiResponseRenderer.render(collected),
     }
@@ -10376,6 +10460,7 @@ impl FailoverRunner {
                                 }
                             }
 
+                            let custom_tool_names = shared_flat.effective_custom_tool_names();
                             if inbound_proto == WireProtocol::OpenAiResponses
                                 && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact
                             {
@@ -10384,10 +10469,18 @@ impl FailoverRunner {
                                     &mut full_items,
                                     &collected.blocks,
                                 );
-                                self.previous_responses().record_with_session(
+                                let full_custom_ids = collect_response_custom_call_ids(
+                                    &shared_flat.passthrough.custom_tool_call_ids,
+                                    &custom_tool_names,
+                                    &collected,
+                                );
+                                self.previous_responses().record_turn(
                                     collected.message_id.clone(),
                                     shared_flat.directives.clone(),
                                     full_items,
+                                    shared_flat.tools.clone(),
+                                    full_custom_ids,
+                                    custom_tool_names.clone(),
                                     effective_pre_session_id.clone(),
                                 );
                             }
@@ -10482,6 +10575,7 @@ impl FailoverRunner {
                                 &ctx.endpoint_kind,
                                 &collected,
                                 up_service_tier.as_deref(),
+                                &custom_tool_names,
                             )
                             .map_err(|e| {
                                 GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -11985,12 +12079,14 @@ impl FailoverRunner {
                         m.ttft_ms = Some(generic_first_byte_ms);
                     });
 
+                    let stream_custom_tool_names = shared_flat.effective_custom_tool_names();
                     let mut encoder = make_client_stream_encoder(
                         &ctx.endpoint_kind,
                         ctx.headers
                             .get("user-agent")
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or(""),
+                        &stream_custom_tool_names,
                     );
                     encoder.set_service_tier(decoder.upstream_service_tier());
                     let resp_content_type = encoder.content_type();
@@ -12027,6 +12123,8 @@ impl FailoverRunner {
                         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact;
                     let base_dirs = shared_flat.directives.clone();
                     let base_items = shared_flat.items.clone();
+                    let base_tools = shared_flat.tools.clone();
+                    let base_custom_call_ids = shared_flat.passthrough.custom_tool_call_ids.clone();
                     let auth_store = Arc::clone(self.auth_store());
                     let log_sink = Arc::clone(self.log_sink());
                     let pre_dispatch = Arc::clone(self.pre_dispatch());
@@ -12150,6 +12248,7 @@ impl FailoverRunner {
                         let mut truncated = false;
                         let mut saw_error_event = false;
                         let mut stream_error_code = None;
+                        let mut transport_error = None;
                         let mut saw_refusal = false;
                         let mut first_token_ms: Option<i64> = None;
                         let mut observed_stop_reason: Option<String> = None;
@@ -12373,7 +12472,8 @@ impl FailoverRunner {
                                             break;
                                         }
                                     }
-                                    Some(Err(_)) => {
+                                    Some(Err(err)) => {
+                                        transport_error = Some(err.kind);
                                         // Upstream TCP/UDS truncated mid-stream (#22 Rule 6):
                                         // NEVER fabricate terminal frame!
                                         truncated = true;
@@ -12484,10 +12584,18 @@ impl FailoverRunner {
                                     &mut full_items,
                                     &collected.blocks,
                                 );
-                                prev_store.record_with_session(
+                                let full_custom_ids = collect_response_custom_call_ids(
+                                    &base_custom_call_ids,
+                                    &stream_custom_tool_names,
+                                    &collected,
+                                );
+                                prev_store.record_turn(
                                     collected.message_id,
                                     base_dirs,
                                     full_items,
+                                    base_tools,
+                                    full_custom_ids,
+                                    stream_custom_tool_names,
                                     scheduler_session_clone.as_deref().map(CompactString::from),
                                 );
                             }
@@ -12567,16 +12675,11 @@ impl FailoverRunner {
                             .map(|s| s.to_string())
                             .or(initial_service_tier);
                         let total_ms = started_at.elapsed().as_millis() as i64;
-                        let final_state = if truncated || saw_error_event {
-                            "incomplete"
-                        } else {
-                            "verified"
-                        };
-                        let error_code = if truncated || saw_error_event {
-                            Some("upstream_stream_error".to_owned())
-                        } else {
-                            None
-                        };
+                        let (final_state, error_code) = committed_stream_log_outcome(
+                            truncated || saw_error_event,
+                            transport_error,
+                            stream_error_code.as_deref(),
+                        );
                         let effective_outbound_session = decoder
                             .gemini_provider_result_meta()
                             .and_then(|m| m.conversation_id.as_deref())
@@ -15454,6 +15557,25 @@ struct UnifiedUsageLogMeta {
     response_capture: Option<DebugResponseCapture>,
 }
 
+fn committed_stream_log_outcome(
+    incomplete: bool,
+    transport_error: Option<crate::error::UpstreamTransportKind>,
+    event_code: Option<&str>,
+) -> (&'static str, Option<String>) {
+    use crate::error::UpstreamTransportKind::{IdleTimeout, Timeout};
+    if !incomplete {
+        return ("verified", None);
+    }
+    let code = if matches!(transport_error, Some(Timeout | IdleTimeout))
+        || event_code == Some("stream_timeout")
+    {
+        "stream_timeout"
+    } else {
+        "upstream_stream_error"
+    };
+    ("incomplete", Some(code.to_owned()))
+}
+
 fn observe_stream_events_for_log(
     events: &[FlatStreamEvent],
     started_at: Instant,
@@ -16125,7 +16247,7 @@ mod tests {
     #[test]
     fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
         let keepalive = |kind: &InboundEndpointKind, user_agent: &str| {
-            let mut encoder = make_client_stream_encoder(kind, user_agent);
+            let mut encoder = make_client_stream_encoder(kind, user_agent, &BTreeSet::new());
             let mut out = BytesMut::new();
             encoder.keepalive(&mut out);
             String::from_utf8(out.to_vec()).unwrap()
@@ -16142,6 +16264,35 @@ mod tests {
                 "{label}: {other:?}"
             );
         }
+    }
+
+    #[test]
+    fn committed_stream_log_distinguishes_timeouts_from_other_truncation() {
+        use crate::error::UpstreamTransportKind::{IdleTimeout, StreamReset, Timeout};
+        for (kind, code) in [
+            (Some(Timeout), None),
+            (Some(IdleTimeout), None),
+            (None, Some("stream_timeout")),
+        ] {
+            assert_eq!(
+                committed_stream_log_outcome(true, kind, code),
+                ("incomplete", Some("stream_timeout".to_owned()))
+            );
+        }
+        for (kind, code) in [
+            (Some(StreamReset), None),
+            (None, None),
+            (None, Some("generic_failure")),
+        ] {
+            assert_eq!(
+                committed_stream_log_outcome(true, kind, code),
+                ("incomplete", Some("upstream_stream_error".to_owned()))
+            );
+        }
+        assert_eq!(
+            committed_stream_log_outcome(false, None, None),
+            ("verified", None)
+        );
     }
 
     struct TailOutput {
@@ -19641,6 +19792,67 @@ mod tests {
             Some("root-sess-codex-1")
         );
         assert_eq!(store.lookup_session_root("resp_unknown"), None);
+
+        // 1b. PreviousResponseStore preserves custom tools & custom_tool_call_ids across turns.
+        let mut custom_tool_def = FlatToolDef::function(
+            "exec",
+            None,
+            json!({"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]}),
+        );
+        custom_tool_def.custom_tool = true;
+        custom_tool_def.raw_server_spec = Some(json!({"type": "custom", "name": "exec"}));
+        store.record_turn(
+            "resp_ctc_1",
+            vec![],
+            vec![
+                FlatItem::user_text(0, "Run 1+1"),
+                FlatItem {
+                    turn_index: 1,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::ToolCall {
+                        call_id: "call_ctc_1".to_owned(),
+                        name: "exec".to_owned(),
+                        args_json: "{\"input\":\"1+1\"}".to_owned(),
+                        signature: None,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: false,
+                },
+            ],
+            vec![custom_tool_def],
+            BTreeSet::from(["call_ctc_1".to_owned()]),
+            BTreeSet::from(["exec".to_owned()]),
+            Some(root),
+        );
+        let turn2_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_ctc_1",
+            "input": [{
+                "type": "custom_tool_call_output",
+                "call_id": "call_ctc_1",
+                "output": "2"
+            }]
+        }))
+        .unwrap();
+        let mut turn2_parsed = parse_normalized_for_endpoint(
+            &InboundEndpointKind::OpenAiResponsesHttp,
+            &turn2_raw,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert!(store.expand_into_request(&mut turn2_parsed));
+        assert_eq!(turn2_parsed.tools.len(), 1);
+        assert!(turn2_parsed.tools[0].custom_tool);
+        assert!(
+            turn2_parsed
+                .passthrough
+                .custom_tool_call_ids
+                .contains("call_ctc_1")
+        );
+        assert!(turn2_parsed.effective_custom_tool_names().contains("exec"));
 
         // 2. Gemini URL `requested_model` participates in v2 seed and strips -thinking suffix.
         let api_key = ApiKeyAuthRecord {

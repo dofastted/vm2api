@@ -1,0 +1,33 @@
+[package]
+name = "vm2-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "vm2 PostgreSQL storage layer (Rust rewrite); schema/migrations/data formats shared with the Node build"
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+deadpool-postgres.workspace = true
+gateway-store.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+regex.workspace = true
+serde.workspace = true
+# float_roundtrip: parse JSON numbers exactly like JS `JSON.parse` (default serde_json can be 1 ULP off,
+# which would change stored JSON text such as settings values on rewrite).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+url.workspace = true
+# Committed<T> / Invalidation: the write-result type shared by every vm2d service (plan F4).
+vm2-core.workspace = true
+
+[lints]
+workspace = true

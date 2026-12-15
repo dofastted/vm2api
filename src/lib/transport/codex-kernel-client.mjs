@@ -1173,6 +1173,16 @@ export async function callCodexAccountOp(target, ref, op, body = null, opts = {}
       upstreamSent: '0',
     }
   }
+  // Account operations bypass the regular response stream's admission lease.
+  const release = acquireCodexKernelInFlight(accountRef)
+  try {
+    return await dispatchAccountOp(target, accountRef, opName, body, opts, envGeneration)
+  } finally {
+    release()
+  }
+}
+
+async function dispatchAccountOp(target, accountRef, opName, body, opts, envGeneration) {
   const isImageOp = opName === 'images_generate' || opName === 'images_edit'
   const requestBody = {
     env_generation: envGeneration,

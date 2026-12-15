@@ -1,0 +1,1657 @@
+//! Container specs of slot containers — the structured form of the
+//! `docker run` argv the Node control plane builds (2.0.148.2):
+//!
+//! * Docker slots: `startVmRuntimeAdmitted` `vm/vm-runtime.mjs:1996-2011,2241-2354`
+//!   with `dockerSlotResourceArgs` :1850, `dockerSlotUserArgs` :1559,
+//!   `cragDockerSandboxArgs` :584, `cragDockerAppArmorProfile` :178,
+//!   `cragCustomOsDockerMountArgs` :608, `computerDockerArgs` :1526,
+//!   `slotGuestBinMountArgs` :1480, `cragSlotProfileEnvArgs` :1839,
+//!   `slotContainerCommand` :751 (`kernelCpuCommand`, `vm/kernel-cpu.mjs`),
+//!   `dockerLxcfsMountArgs` (`vm/custom-os-runtime.mjs:236`),
+//!   `slotNetworkArgs` (`vm/egress.mjs:2914`).
+//! * KVM runners: `buildKvmRunArgs` :1623 with `kvmEnvPairs` :1233,
+//!   `kvmMachineFields` (`vm/kvm-machine.mjs:157`), `readFingerprintSmbios`
+//!   :1293, `kvmVsockSecurityArgs` :693, `kvmContainerMemory` :189.
+//!   Legacy 9p is what production runs (33 of 33 slots); the custom-erofs
+//!   branch is ported but **not used in production**.
+//!
+//! The spec keeps Node's argument order ([`ContainerSpec::to_run_argv`] is
+//! byte-identical to the Node argv) and exposes typed accessors for the later
+//! Engine API mapping. Everything Node probes on the host (files, AppArmor,
+//! vsock, uid) is an explicit input ([`HostFacts`], [`SlotFacts`]), so the
+//! builder is a pure function. Codex/GPT records are refused.
+
+use std::sync::OnceLock;
+
+use crate::capacity::{
+    InvalidMachine, memory_mib, slot_creation_limits, slot_disk_gb, slot_docker_cpus, slot_memory,
+};
+use crate::engine::{
+    CragOpts, NATIVE_MULTISESSION_PROFILE, is_crag_v2, is_headless_bridge_slot,
+    is_native_multisession_slot, resolve_kernel_dataplane, uses_kernel_cpu_limit,
+};
+use crate::env::SlotEnv;
+use crate::host_path::{MountEntry, map_host_path};
+use crate::jscompat_local::json::{
+    self as jsjson, JsObject, JsValue, js_number_to_string, js_string_to_number, js_trim,
+};
+use crate::jscompat_local::path as jspath;
+use crate::kind::{
+    ModeOpts, RuntimeKind, is_codex_vm, is_crag_debian13_kernel, is_custom_kvm_mode,
+    is_custom_os_slot, runtime_kind, slot_guest_uid_gid, slot_user, str_or_empty, trimmed,
+};
+use crate::naming::{
+    CRAG_HOST_MOUNT, container_name, crag_subscription_public_dir, display_name,
+    guest_machine_id_path, image_for_kernel, is_local_egress_proxy, is_shared_mode_vm,
+    kvm_image_for_kernel, os_spec, pinned_kvm_image, slot_guest_bin_dir, slot_network_for_vm,
+    slot_paths,
+};
+use crate::owner::{runtime_user, socks_uid_for};
+
+// ---------------------------------------------------------------------------
+// Constants (vm-runtime.mjs / custom-os-runtime.mjs)
+
+pub const KVM_CAPS: [&str; 6] = [
+    "SETUID",
+    "SETGID",
+    "SETPCAP",
+    "CHOWN",
+    "FOWNER",
+    "DAC_OVERRIDE",
+];
+pub const KVM_MEMORY_OVERHEAD_MIB: f64 = 512.0;
+pub const KVM_STOP_TIMEOUT_SECS: u32 = 30;
+pub const STANDARD_LOCALE: &str = "en_US.UTF-8";
+pub const DOCKER_HOME_TMPFS_OPTS: &str = "rw,noexec,nosuid,nodev,mode=0755,size=4m";
+pub const CUSTOM_OS_BRIDGE_TMPFS_DIR: &str = "/run/kin/bridge";
+pub const CUSTOM_OS_BRIDGE_TMPFS_OPTS: &str = "rw,noexec,nosuid,nodev,size=16m,mode=1777";
+pub const CUSTOM_OS_STORE_GUEST_DIR: &str = "/opt/kin/store";
+pub const CUSTOM_OS_MANAGED_SETTINGS_D: &str =
+    concat!("/", "etc", "/claude-code", "/managed-settings.d");
+pub const CUSTOM_OS_ASSETS_GUEST_DIR: &str = "/opt/kin-os/crag-debian13";
+pub const CUSTOM_OS_EROFS_FILENAME: &str = "kin-kvm-debian-13.erofs";
+pub const DEFAULT_KVM_VSOCK_PORT: u32 = 7070;
+pub const DEFAULT_KVM_AGENT_VSOCK_PORT: u32 = 7071;
+pub const DEFAULT_KVM_STORE_MODE: &str = "auto";
+pub const LXCFS_PROC_DIR: &str = "/var/lib/lxcfs/proc";
+pub const LXCFS_PROC_FILES: [&str; 4] = ["cpuinfo", "meminfo", "stat", "uptime"];
+pub const DOCKER_GUEST_BIN_DIR: &str = "/usr/local/bin";
+pub const KVM_GUEST_BIN_DIR: &str = "/opt/kin-guest/usr/local/bin";
+pub const CRAG_V2_SECCOMP_FILE: &str = "crag-v2-seccomp.json";
+pub const KVM_VSOCK_SECCOMP_FILE: &str = "kvm-vsock-seccomp.json";
+
+/// `docker/kin-kvm/guest/kin-kernel-cpu` (the CPU wrapper of non-CRAG kin-kernel).
+pub const KERNEL_CPU_SCRIPT: &str = include_str!("../data/slotdrv/kin-kernel-cpu");
+const CRAG_V2_SECCOMP_TEXT: &str = include_str!("../data/slotdrv/crag-v2-seccomp.json");
+const KVM_VSOCK_SECCOMP_TEXT: &str = include_str!("../data/slotdrv/kvm-vsock-seccomp.json");
+
+/// A seccomp profile shipped with the control plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeccompProfile {
+    /// `crag-v2-seccomp.json`: CRAG v2 Docker slots (user namespaces).
+    CragV2,
+    /// `kvm-vsock-seccomp.json`: custom-erofs runners with vhost-vsock (Docker default + AF_VSOCK).
+    KvmVsock,
+}
+
+impl SeccompProfile {
+    pub fn file_name(self) -> &'static str {
+        match self {
+            SeccompProfile::CragV2 => CRAG_V2_SECCOMP_FILE,
+            SeccompProfile::KvmVsock => KVM_VSOCK_SECCOMP_FILE,
+        }
+    }
+
+    /// The profile file bytes (the Docker CLI sends the *content*; so must the Engine API).
+    pub fn text(self) -> &'static str {
+        match self {
+            SeccompProfile::CragV2 => CRAG_V2_SECCOMP_TEXT,
+            SeccompProfile::KvmVsock => KVM_VSOCK_SECCOMP_TEXT,
+        }
+    }
+
+    /// Parsed profile (for comparing with what `docker inspect` reports).
+    pub fn json(self) -> &'static JsValue {
+        static CRAG: OnceLock<JsValue> = OnceLock::new();
+        static VSOCK: OnceLock<JsValue> = OnceLock::new();
+        let cell = match self {
+            SeccompProfile::CragV2 => &CRAG,
+            SeccompProfile::KvmVsock => &VSOCK,
+        };
+        cell.get_or_init(|| jsjson::parse(self.text()).expect("bundled seccomp profile is JSON"))
+    }
+}
+
+/// One `--security-opt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecurityOpt {
+    NoNewPrivileges,
+    /// `seccomp=<path>`: Node passes the host path of the bundled file.
+    Seccomp {
+        profile: SeccompProfile,
+        path: String,
+    },
+    AppArmor(String),
+}
+
+impl SecurityOpt {
+    /// The `docker run --security-opt` value (what Node passes to the CLI).
+    pub fn render(&self) -> String {
+        match self {
+            SecurityOpt::NoNewPrivileges => "no-new-privileges".into(),
+            SecurityOpt::Seccomp { path, .. } => format!("seccomp={path}"),
+            SecurityOpt::AppArmor(p) => format!("apparmor={p}"),
+        }
+    }
+
+    /// The `HostConfig.SecurityOpt` value for the Engine API: the Docker CLI
+    /// replaces `seccomp=<file>` by `seccomp=<compact JSON of the file>`
+    /// (`parseSecurityOpts`, `json.Compact`), which is also what `docker
+    /// inspect` reports back and what the rebuild check compares.
+    pub fn engine_value(&self) -> String {
+        match self {
+            SecurityOpt::Seccomp { profile, .. } => {
+                format!("seccomp={}", json_compact(profile.text()))
+            }
+            other => other.render(),
+        }
+    }
+}
+
+/// Go `json.Compact`: drop insignificant whitespace, keep everything else byte for byte.
+pub fn json_compact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_str, mut esc) = (false, false);
+    for c in text.chars() {
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// One element of the `docker run` command line, in Node's order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunArg {
+    Detach,
+    Name(String),
+    Hostname(String),
+    Network(String),
+    Ip(String),
+    Restart(String),
+    StopTimeout(u32),
+    Memory(String),
+    MemorySwap(String),
+    MemoryReservation(String),
+    PidsLimit(String),
+    Cpus(String),
+    User(String),
+    GroupAdd(String),
+    ReadOnly,
+    Tmpfs {
+        path: String,
+        opts: String,
+    },
+    SecurityOpt(SecurityOpt),
+    Init,
+    CapDrop(String),
+    CapAdd(String),
+    Device(String),
+    Label {
+        key: String,
+        value: String,
+    },
+    /// `-v src:dst[:ro]`.
+    Volume {
+        source: String,
+        target: String,
+        readonly: bool,
+    },
+    /// `--mount type=bind,source=…,target=…[,readonly]`.
+    BindMount {
+        source: String,
+        target: String,
+        readonly: bool,
+    },
+    MacAddress(String),
+    Env(String),
+    AddHost(String),
+    Dns(String),
+    DnsOpt(String),
+    Workdir(String),
+}
+
+impl RunArg {
+    fn render(&self, out: &mut Vec<String>) {
+        let mut flag = |f: &str, v: String| {
+            out.push(f.to_string());
+            out.push(v);
+        };
+        match self {
+            RunArg::Detach => out.push("-d".into()),
+            RunArg::Name(v) => flag("--name", v.clone()),
+            RunArg::Hostname(v) => flag("--hostname", v.clone()),
+            RunArg::Network(v) => flag("--network", v.clone()),
+            RunArg::Ip(v) => flag("--ip", v.clone()),
+            RunArg::Restart(v) => flag("--restart", v.clone()),
+            RunArg::StopTimeout(v) => flag("--stop-timeout", v.to_string()),
+            RunArg::Memory(v) => flag("--memory", v.clone()),
+            RunArg::MemorySwap(v) => flag("--memory-swap", v.clone()),
+            RunArg::MemoryReservation(v) => flag("--memory-reservation", v.clone()),
+            RunArg::PidsLimit(v) => flag("--pids-limit", v.clone()),
+            RunArg::Cpus(v) => flag("--cpus", v.clone()),
+            RunArg::User(v) => flag("--user", v.clone()),
+            RunArg::GroupAdd(v) => flag("--group-add", v.clone()),
+            RunArg::ReadOnly => out.push("--read-only".into()),
+            RunArg::Tmpfs { path, opts } => flag("--tmpfs", format!("{path}:{opts}")),
+            RunArg::SecurityOpt(o) => flag("--security-opt", o.render()),
+            RunArg::Init => out.push("--init".into()),
+            RunArg::CapDrop(v) => flag("--cap-drop", v.clone()),
+            RunArg::CapAdd(v) => flag("--cap-add", v.clone()),
+            RunArg::Device(v) => flag("--device", v.clone()),
+            RunArg::Label { key, value } => flag("--label", format!("{key}={value}")),
+            RunArg::Volume {
+                source,
+                target,
+                readonly,
+            } => flag(
+                "-v",
+                format!("{source}:{target}{}", if *readonly { ":ro" } else { "" }),
+            ),
+            RunArg::BindMount {
+                source,
+                target,
+                readonly,
+            } => flag(
+                "--mount",
+                format!(
+                    "type=bind,source={source},target={target}{}",
+                    if *readonly { ",readonly" } else { "" }
+                ),
+            ),
+            RunArg::MacAddress(v) => flag("--mac-address", v.clone()),
+            RunArg::Env(v) => flag("-e", v.clone()),
+            RunArg::AddHost(v) => flag("--add-host", v.clone()),
+            RunArg::Dns(v) => flag("--dns", v.clone()),
+            RunArg::DnsOpt(v) => flag("--dns-opt", v.clone()),
+            RunArg::Workdir(v) => flag("-w", v.clone()),
+        }
+    }
+}
+
+/// What the container is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecKind {
+    DockerSlot,
+    KvmRunner,
+}
+
+/// Where the image reference came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageSource {
+    /// Catalog tag (`imageForKernel` / `kvmImageForKernel`): mutable.
+    Catalog,
+    /// `vm.machine.kvm_image_id` (Node: compat point 8).
+    Pinned,
+    /// Image ID of the runner being replaced (Rust-only, DIFFERENCES.md D11).
+    InheritedFromRunner,
+}
+
+/// The image a container is created from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageChoice {
+    pub image: String,
+    pub source: ImageSource,
+}
+
+/// A mount as Docker sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountView<'a> {
+    pub source: &'a str,
+    pub target: &'a str,
+    pub readonly: bool,
+}
+
+/// A slot container to create.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerSpec {
+    pub kind: SpecKind,
+    pub args: Vec<RunArg>,
+    pub image: ImageChoice,
+    pub cmd: Vec<String>,
+}
+
+impl ContainerSpec {
+    /// `docker run …` argv without the leading `docker` (byte-identical to Node).
+    pub fn to_run_argv(&self) -> Vec<String> {
+        let mut out = vec!["run".to_string()];
+        for a in &self.args {
+            a.render(&mut out);
+        }
+        out.push(self.image.image.clone());
+        out.extend(self.cmd.iter().cloned());
+        out
+    }
+
+    fn find<'s, T: 's>(&'s self, f: impl Fn(&'s RunArg) -> Option<T>) -> Option<T> {
+        self.args.iter().find_map(f)
+    }
+
+    pub fn name(&self) -> &str {
+        self.find(|a| match a {
+            RunArg::Name(v) => Some(v.as_str()),
+            _ => None,
+        })
+        .unwrap_or("")
+    }
+
+    pub fn network(&self) -> &str {
+        self.find(|a| match a {
+            RunArg::Network(v) => Some(v.as_str()),
+            _ => None,
+        })
+        .unwrap_or("")
+    }
+
+    pub fn memory(&self) -> Option<&str> {
+        self.find(|a| match a {
+            RunArg::Memory(v) => Some(v.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn env(&self) -> Vec<&str> {
+        self.args
+            .iter()
+            .filter_map(|a| match a {
+                RunArg::Env(v) => Some(v.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Value of an env var (last wins, like Docker).
+    pub fn env_value(&self, key: &str) -> Option<&str> {
+        self.env()
+            .into_iter()
+            .rev()
+            .find_map(|e| e.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+    }
+
+    pub fn labels(&self) -> Vec<(&str, &str)> {
+        self.args
+            .iter()
+            .filter_map(|a| match a {
+                RunArg::Label { key, value } => Some((key.as_str(), value.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn mounts(&self) -> Vec<MountView<'_>> {
+        self.args
+            .iter()
+            .filter_map(|a| match a {
+                RunArg::Volume {
+                    source,
+                    target,
+                    readonly,
+                }
+                | RunArg::BindMount {
+                    source,
+                    target,
+                    readonly,
+                } => Some(MountView {
+                    source,
+                    target,
+                    readonly: *readonly,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn security_opts(&self) -> Vec<&SecurityOpt> {
+        self.args
+            .iter()
+            .filter_map(|a| match a {
+                RunArg::SecurityOpt(o) => Some(o),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The canonical JSON form used by the golden tests (same shape as the
+    /// generator's `normalizeRun`).
+    pub fn normalized(&self) -> JsValue {
+        let mut o = JsObject::new();
+        let one = |f: &dyn Fn(&RunArg) -> Option<String>| -> JsValue {
+            self.args
+                .iter()
+                .filter_map(f)
+                .last()
+                .map(JsValue::from)
+                .unwrap_or(JsValue::Null)
+        };
+        let many = |f: &dyn Fn(&RunArg) -> Option<String>| -> JsValue {
+            JsValue::Array(self.args.iter().filter_map(f).map(JsValue::from).collect())
+        };
+        o.set(
+            "name",
+            one(&|a| matches!(a, RunArg::Name(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "hostname",
+            one(&|a| matches!(a, RunArg::Hostname(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "network",
+            one(&|a| matches!(a, RunArg::Network(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "ip",
+            one(&|a| matches!(a, RunArg::Ip(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "restart",
+            one(&|a| matches!(a, RunArg::Restart(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "stop_timeout",
+            one(&|a| matches!(a, RunArg::StopTimeout(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "memory",
+            one(&|a| matches!(a, RunArg::Memory(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "memory_swap",
+            one(&|a| matches!(a, RunArg::MemorySwap(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "memory_reservation",
+            one(&|a| matches!(a, RunArg::MemoryReservation(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "pids_limit",
+            one(&|a| matches!(a, RunArg::PidsLimit(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "cpus",
+            one(&|a| matches!(a, RunArg::Cpus(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "user",
+            one(&|a| matches!(a, RunArg::User(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "group_add",
+            many(&|a| matches!(a, RunArg::GroupAdd(_)).then(|| render_value(a))),
+        );
+        o.set("read_only", self.args.contains(&RunArg::ReadOnly));
+        o.set("init", self.args.contains(&RunArg::Init));
+        o.set(
+            "tmpfs",
+            many(&|a| matches!(a, RunArg::Tmpfs { .. }).then(|| render_value(a))),
+        );
+        o.set(
+            "security_opt",
+            many(&|a| matches!(a, RunArg::SecurityOpt(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "cap_drop",
+            many(&|a| matches!(a, RunArg::CapDrop(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "cap_add",
+            many(&|a| matches!(a, RunArg::CapAdd(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "devices",
+            many(&|a| matches!(a, RunArg::Device(_)).then(|| render_value(a))),
+        );
+        let mut labels = JsObject::new();
+        for (k, v) in self.labels() {
+            labels.set(k, v);
+        }
+        o.set("labels", labels);
+        o.set(
+            "mounts",
+            JsValue::Array(
+                self.args
+                    .iter()
+                    .filter_map(|a| match a {
+                        RunArg::Volume {
+                            source,
+                            target,
+                            readonly,
+                        }
+                        | RunArg::BindMount {
+                            source,
+                            target,
+                            readonly,
+                        } => {
+                            let mut m = JsObject::new();
+                            m.set("type", "bind");
+                            m.set("source", source.clone());
+                            m.set("target", target.clone());
+                            m.set("readonly", *readonly);
+                            Some(JsValue::Object(m))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+        );
+        o.set(
+            "env",
+            many(&|a| matches!(a, RunArg::Env(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "add_host",
+            many(&|a| matches!(a, RunArg::AddHost(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "dns",
+            many(&|a| matches!(a, RunArg::Dns(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "dns_opt",
+            many(&|a| matches!(a, RunArg::DnsOpt(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "workdir",
+            one(&|a| matches!(a, RunArg::Workdir(_)).then(|| render_value(a))),
+        );
+        o.set(
+            "mac_address",
+            one(&|a| matches!(a, RunArg::MacAddress(_)).then(|| render_value(a))),
+        );
+        o.set("detach", self.args.contains(&RunArg::Detach));
+        o.set("image", self.image.image.clone());
+        o.set(
+            "cmd",
+            JsValue::Array(self.cmd.iter().cloned().map(JsValue::from).collect()),
+        );
+        JsValue::Object(o)
+    }
+}
+
+fn render_value(a: &RunArg) -> String {
+    let mut v = Vec::new();
+    a.render(&mut v);
+    v.pop().unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Inputs
+
+/// Host-level facts Node probes at call time.
+#[derive(Clone, Debug)]
+pub struct HostFacts {
+    /// Project root as the control plane sees it (Node `projectRoot`).
+    pub project_root: String,
+    /// Working directory for `path.resolve` (the control plane runs with `/`).
+    pub cwd: String,
+    /// Container → host path map (`hostMapEntries`, see [`crate::host_path`]).
+    pub host_map: Vec<MountEntry>,
+    /// `process.getuid() === 0`.
+    pub running_as_root: bool,
+    /// `process.getgid()` (only used when not root: `--group-add`).
+    pub gid: u32,
+    /// Directory holding `crag-v2-seccomp.json` / `kvm-vsock-seccomp.json` on the
+    /// host (Node: the module directory `src/lib/vm`).
+    pub seccomp_dir: String,
+    /// `process.platform === 'linux'`.
+    pub linux: bool,
+    /// `/sys/module/apparmor/parameters/enabled` is `Y`.
+    pub apparmor_enabled: bool,
+    /// `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is `1`.
+    pub userns_restricted: bool,
+    /// `/dev/vhost-vsock` opens read-write.
+    pub vhost_vsock_usable: bool,
+    /// `/dev/vsock` exists.
+    pub vsock_device: bool,
+    /// All four `/var/lib/lxcfs/proc/*` files exist.
+    pub lxcfs_files: bool,
+    /// `fs.existsSync(WORKER_BIN)`. vm2d passes `false`: `kin-worker` is not staged for local
+    /// slots (D22); kept so the Node goldens replay unchanged.
+    pub worker_bin: bool,
+    /// `KIN_KERNEL_BIN` is set and exists (`mountKernel`).
+    pub kernel_bin: bool,
+    /// `oauthAuthBinPath(projectRoot)` exists.
+    pub oauth_helper: bool,
+}
+
+impl HostFacts {
+    pub fn host_of(&self, p: &str) -> String {
+        map_host_path(p, &self.host_map, &self.cwd)
+    }
+
+    fn seccomp(&self, profile: SeccompProfile) -> SecurityOpt {
+        SecurityOpt::Seccomp {
+            profile,
+            path: jspath::join(&[&self.seccomp_dir, profile.file_name()]),
+        }
+    }
+}
+
+/// Per-slot facts gathered by the driver before building.
+#[derive(Clone, Debug, Default)]
+pub struct SlotFacts {
+    /// `ensureSlotComputer` result: MAC (Docker slots) and hostname.
+    pub computer_mac: String,
+    pub computer_hostname: String,
+    /// `vms/<id>/cli-home/.kin/kin-kernel` exists (wrap CLI sample).
+    pub wrap_kernel: bool,
+    /// The image carries `org.vm2api.regular-etc-targets=1`.
+    pub regular_etc_targets: bool,
+    /// Which of `os-release`, `localtime`, `timezone` under the computer's
+    /// `system/etc` are regular (non-symlink) files.
+    pub etc_regular_files: Vec<String>,
+    /// `activeCragManifestForSlot(...).capabilities` (raw).
+    pub active_crag_caps: Option<JsValue>,
+    /// Contents of `vms/<id>/kvm/fingerprint/qemu-smbios.args`.
+    pub smbios_args: Option<String>,
+    /// Value Node would get from `crypto.randomUUID()` for an invalid SMBIOS UUID.
+    pub fallback_uuid: String,
+    /// Resolved accelerator of a KVM runner (`kvm` | `tcg`).
+    pub accel: String,
+    /// custom-erofs / custom-OS facts (not used in production).
+    pub custom: CustomFacts,
+}
+
+/// Facts only the custom-OS branches read (production runs none of them).
+#[derive(Clone, Debug, Default)]
+pub struct CustomFacts {
+    /// The shared store dir ([`shared_store_dir`]) exists after the shared-store sync.
+    pub store_dir: bool,
+    /// Files present in [`crag_debian13_os_dir`].
+    pub os_assets: Vec<String>,
+    /// `<computer>/system/etc/claude-code/managed-settings.d` exists.
+    pub managed_settings: bool,
+    /// `ensureSlotAgentToken(kvmDir)`.
+    pub agent_token: String,
+    /// `allocateCid(vm.id)` when vhost-vsock is usable.
+    pub vsock_cid: Option<u32>,
+}
+
+/// Why no spec could be built (each maps to a Node failure).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SpecError {
+    #[error("Codex/GPT slots are not supported by the Rust control plane")]
+    CodexUnsupported,
+    #[error("{0}")]
+    InvalidMachine(#[from] InvalidMachine),
+    #[error("bound SOCKS5 network required; refusing host/bridge fallback")]
+    NetworkMissing,
+    #[error("shared_ip_missing")]
+    SharedIpMissing,
+    #[error("computer MAC missing")]
+    ComputerMacMissing,
+    #[error("projectRoot required")]
+    ProjectRootRequired,
+    #[error("vm id required")]
+    VmIdRequired,
+}
+
+/// Inputs of [`build_spec`].
+pub struct SpecInput<'a> {
+    /// The record after [`prepare_for_start`].
+    pub vm: &'a JsValue,
+    pub routing: &'a JsValue,
+    pub env: &'a SlotEnv,
+    pub host: &'a HostFacts,
+    pub slot: &'a SlotFacts,
+    /// `validTimezone(vm.timezone)` from [`prepare_for_start`].
+    pub zone: &'a str,
+    pub image: ImageChoice,
+}
+
+/// What [`prepare_for_start`] did to the record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    pub zone: String,
+}
+
+/// The record mutations `startVmRuntimeAdmitted` makes before building argv
+/// (vm-runtime.mjs:1999-2003, :2030): catalog kernel, valid time zone,
+/// default locale, shared-egress address.
+pub fn prepare_for_start(vm: &mut JsValue, shared_ip: Option<&str>) -> Prepared {
+    let JsValue::Object(o) = vm else {
+        return Prepared {
+            zone: String::new(),
+        };
+    };
+    let kernel = match o.get("kernel") {
+        Some(k) if k.truthy() && os_spec(&k.to_js_string()).is_some() => k.clone(),
+        _ => JsValue::from("ubuntu-24.04"),
+    };
+    o.set("kernel", kernel);
+    let zone = crate::machine_profile::valid_timezone(&str_or_empty(o.get("timezone")));
+    if !zone.is_empty() {
+        o.set("timezone", zone.clone());
+    }
+    if !o.get("locale").is_some_and(JsValue::truthy) {
+        o.set("locale", STANDARD_LOCALE);
+    }
+    if let Some(ip) = shared_ip.filter(|ip| !ip.is_empty()) {
+        let mut runtime = match o.get("runtime") {
+            Some(JsValue::Object(r)) => r.clone(),
+            _ => JsObject::new(),
+        };
+        runtime.set("egress_mode", "shared");
+        runtime.set("shared_ip", ip);
+        o.set("runtime", runtime);
+    }
+    Prepared { zone }
+}
+
+/// The image `startVmRuntimeAdmitted` starts from (vm-runtime.mjs:2007-2011).
+pub fn start_image(vm: &JsValue, env: &SlotEnv) -> ImageChoice {
+    if let Some(pin) = pinned_kvm_image(vm) {
+        return ImageChoice {
+            image: pin,
+            source: ImageSource::Pinned,
+        };
+    }
+    let kernel = str_or_empty(vm.get("kernel"));
+    let image = if crate::kind::is_kvm_runtime(vm) {
+        kvm_image_for_kernel(&kernel, env)
+    } else {
+        image_for_kernel(&kernel, env)
+    };
+    ImageChoice {
+        image,
+        source: ImageSource::Catalog,
+    }
+}
+
+/// `slotRestartPolicy(vm, routing)`.
+pub fn slot_restart_policy(vm: &JsValue, routing: &JsValue) -> &'static str {
+    if resolve_kernel_dataplane(vm, routing) == Some("crag")
+        || !is_local_egress_proxy(vm.get("proxy"))
+    {
+        "no"
+    } else {
+        "unless-stopped"
+    }
+}
+
+/// `slotNetworkArgs(vm)` + the host/bridge refusal of the start path.
+pub fn slot_network_args(vm: &JsValue) -> Result<(String, Option<String>), SpecError> {
+    let network = slot_network_for_vm(vm);
+    if network.is_empty() {
+        return Err(SpecError::NetworkMissing);
+    }
+    let ip = if is_shared_mode_vm(vm) {
+        let ip = trimmed(vm.get("runtime").and_then(|r| r.get("shared_ip")));
+        if ip.is_empty() {
+            return Err(SpecError::SharedIpMissing);
+        }
+        Some(ip)
+    } else {
+        None
+    };
+    if network == "host" || network == "bridge" {
+        return Err(SpecError::NetworkMissing);
+    }
+    Ok((network, ip))
+}
+
+/// `cragDockerAppArmorProfile(options)` from the two host probes.
+pub fn crag_docker_apparmor_profile(
+    apparmor_enabled: bool,
+    userns_restricted: bool,
+) -> Option<&'static str> {
+    if userns_restricted {
+        Some("vm2api-crag-docker")
+    } else if apparmor_enabled {
+        Some("unconfined")
+    } else {
+        None
+    }
+}
+
+/// `isV4CustomOsDockerSlot(vm, routing, { capabilities })`.
+pub fn is_v4_custom_os_docker_slot(
+    vm: &JsValue,
+    routing: &JsValue,
+    caps: Option<&JsValue>,
+    env: &SlotEnv,
+) -> bool {
+    if !is_custom_os_slot(vm, &ModeOpts::default(), env) {
+        return false;
+    }
+    if !matches!(vm, JsValue::Object(_)) || crate::kind::is_kvm_runtime(vm) || is_codex_vm(vm) {
+        return false;
+    }
+    if !is_crag_v2(vm, routing) {
+        return false;
+    }
+    if is_headless_bridge_slot(Some(vm), &CragOpts::caps(caps)) {
+        return true;
+    }
+    let explicit_caps = matches!(caps, Some(JsValue::Array(a)) if !a.is_empty());
+    is_crag_debian13_kernel(&str_or_empty(vm.get("kernel"))) && !explicit_caps
+}
+
+/// `slotContainerCommand(vm, { wrapKernel, routing })` (Claude only).
+pub fn slot_container_command(
+    vm: &JsValue,
+    routing: &JsValue,
+    wrap_kernel: bool,
+    env: &SlotEnv,
+) -> Vec<String> {
+    let exe = if wrap_kernel {
+        format!(
+            "{}/.kin/kin-kernel",
+            crate::kind::slot_home(vm, &ModeOpts::default(), env)
+        )
+    } else {
+        "/usr/local/bin/kin-kernel".to_string()
+    };
+    let argv = vec![
+        exe,
+        "--gateway-worker".into(),
+        "--config".into(),
+        "/run/kin/kernel.json".into(),
+    ];
+    if uses_kernel_cpu_limit(vm, routing) {
+        let mut cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".into(),
+            KERNEL_CPU_SCRIPT.into(),
+            "kin-kernel-cpu".into(),
+        ];
+        cmd.extend(argv);
+        cmd
+    } else {
+        argv
+    }
+}
+
+fn vol(source: String, target: &str, readonly: bool) -> RunArg {
+    RunArg::Volume {
+        source,
+        target: target.to_string(),
+        readonly,
+    }
+}
+
+fn label_args(id: &str, kernel: &str, kvm: bool) -> Vec<RunArg> {
+    vec![
+        RunArg::Label {
+            key: "kin.vm".into(),
+            value: "1".into(),
+        },
+        RunArg::Label {
+            key: "kin.vm.id".into(),
+            value: id.to_string(),
+        },
+        RunArg::Label {
+            key: "kin.vm.name".into(),
+            value: display_name(id),
+        },
+        RunArg::Label {
+            key: "kin.vm.os".into(),
+            value: kernel.to_string(),
+        },
+        RunArg::Label {
+            key: "kin.vm.runtime".into(),
+            value: if kvm { "kvm" } else { "docker" }.into(),
+        },
+    ]
+}
+
+fn guest_bin_args(h: &HostFacts, guest_dir: &str) -> Vec<RunArg> {
+    if !(h.worker_bin || h.kernel_bin || h.oauth_helper) {
+        return Vec::new();
+    }
+    vec![vol(
+        h.host_of(&slot_guest_bin_dir(&h.project_root)),
+        guest_dir,
+        true,
+    )]
+}
+
+fn dns_args(env: &SlotEnv, out: &mut Vec<RunArg>) {
+    if env.get("KIN_VM_HOST_GATEWAY") == Some("1") {
+        out.push(RunArg::AddHost("host.docker.internal:host-gateway".into()));
+    }
+    out.push(RunArg::Dns("8.8.8.8".into()));
+    out.push(RunArg::DnsOpt("use-vc".into()));
+}
+
+fn native_profile_env(
+    vm: &JsValue,
+    routing: &JsValue,
+    opts: &CragOpts,
+    env: &SlotEnv,
+) -> Vec<String> {
+    if is_codex_vm(vm) || !is_native_multisession_slot(vm, routing, opts) {
+        return Vec::new();
+    }
+    let limits = slot_creation_limits(vm, routing, opts, env);
+    let mut out = vec![format!("CRAG_SHM_PROFILE={NATIVE_MULTISESSION_PROFILE}")];
+    if let Some(high) = limits.memory_high_mib.filter(|m| *m != 0.0 && !m.is_nan()) {
+        out.push(format!(
+            "CRAG_MEMORY_HIGH_MIB={}",
+            js_number_to_string(high)
+        ));
+    }
+    out
+}
+
+/// `resolveHostSharedStoreDir(projectRoot)`: `KIN_SHARED_STORE_DIR` or `<project>/store`.
+pub fn shared_store_dir(h: &HostFacts, env: &SlotEnv) -> String {
+    let explicit = env.trimmed("KIN_SHARED_STORE_DIR");
+    if explicit.is_empty() {
+        jspath::resolve(&h.cwd, &[&h.project_root, "store"])
+    } else {
+        jspath::resolve(&h.cwd, &[&explicit])
+    }
+}
+
+/// `resolveHostCragDebian13OsDir(projectRoot)`: `KIN_CRAG_DEBIAN13_OS_DIR` or `<project>/share/os/crag-debian13`.
+pub fn crag_debian13_os_dir(h: &HostFacts, env: &SlotEnv) -> String {
+    let explicit = env.trimmed("KIN_CRAG_DEBIAN13_OS_DIR");
+    if explicit.is_empty() {
+        jspath::resolve(&h.cwd, &[&h.project_root, "share", "os", "crag-debian13"])
+    } else {
+        jspath::resolve(&h.cwd, &[&explicit])
+    }
+}
+
+/// Fingerprint directory of a slot (`fingerprintDir`).
+pub fn fingerprint_dir(project_root: &str, vm_id: &str) -> String {
+    jspath::join(&[project_root, "vms", vm_id, "kvm", "fingerprint"])
+}
+
+/// `ensureGuestMachineIdFile` path when the record carries a valid guest machine-id.
+pub fn guest_machine_id_file(project_root: &str, vm: &JsValue) -> Option<String> {
+    let id = trimmed(
+        vm.get("fingerprint")
+            .and_then(|f| f.get("guest_machine_id")),
+    );
+    let vm_id = str_or_empty(vm.get("id"));
+    let valid = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    (valid && !vm_id.is_empty() && !project_root.is_empty())
+        .then(|| guest_machine_id_path(project_root, &vm_id))
+}
+
+/// Build the container spec for a local slot (Docker slot or KVM runner).
+pub fn build_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
+    if is_codex_vm(i.vm) {
+        return Err(SpecError::CodexUnsupported);
+    }
+    if i.host.project_root.is_empty() {
+        return Err(SpecError::ProjectRootRequired);
+    }
+    if str_or_empty(i.vm.get("id")).is_empty() {
+        return Err(SpecError::VmIdRequired);
+    }
+    match runtime_kind(i.vm) {
+        RuntimeKind::Kvm => kvm_runner_spec(i),
+        _ => docker_slot_spec(i),
+    }
+}
+
+fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
+    let (vm, routing, env, h, s) = (i.vm, i.routing, i.env, i.host, i.slot);
+    let cpus = slot_docker_cpus(vm)?;
+    let id = str_or_empty(vm.get("id"));
+    let kernel = str_or_empty(vm.get("kernel"));
+    let paths = slot_paths(&h.project_root, &id, vm, env);
+    let home = paths.home_dir.clone();
+    let (network, ip) = slot_network_args(vm)?;
+    if s.computer_mac.is_empty() {
+        return Err(SpecError::ComputerMacMissing);
+    }
+    let crag = resolve_kernel_dataplane(vm, routing) == Some("crag");
+    let caps = if crag {
+        s.active_crag_caps.as_ref()
+    } else {
+        None
+    };
+    let opts = CragOpts::caps(caps);
+    let mode = ModeOpts::default();
+
+    let mut a = vec![
+        RunArg::Detach,
+        RunArg::Name(container_name(&id)),
+        RunArg::Hostname(s.computer_hostname.clone()),
+    ];
+    a.push(RunArg::Network(network));
+    if let Some(ip) = ip {
+        a.push(RunArg::Ip(ip));
+    }
+    a.push(RunArg::Restart(slot_restart_policy(vm, routing).into()));
+    // dockerSlotResourceArgs
+    let limits = slot_creation_limits(vm, routing, &opts, env);
+    a.push(RunArg::Memory(limits.memory.clone()));
+    a.push(RunArg::MemorySwap(limits.memory.clone()));
+    if let Some(high) = limits.memory_high() {
+        a.push(RunArg::MemoryReservation(high));
+    }
+    a.push(RunArg::PidsLimit(js_number_to_string(limits.pids)));
+    if cpus > 0.0 {
+        a.push(RunArg::Cpus(js_number_to_string(cpus)));
+    }
+    a.push(RunArg::User(runtime_user(vm, env)));
+    if !h.running_as_root {
+        a.push(RunArg::GroupAdd(h.gid.to_string()));
+    }
+    a.push(RunArg::ReadOnly);
+    let native = is_native_multisession_slot(vm, routing, &opts);
+    a.push(RunArg::Tmpfs {
+        path: "/tmp".into(),
+        opts: format!(
+            "rw,noexec,nosuid,size={}",
+            if native { "64m" } else { "32m" }
+        ),
+    });
+    // cragDockerSandboxArgs
+    a.push(RunArg::SecurityOpt(SecurityOpt::NoNewPrivileges));
+    if is_crag_v2(vm, routing) {
+        a.push(RunArg::Init);
+        if !(is_v4_custom_os_docker_slot(vm, routing, caps, env) && !native) {
+            a.push(RunArg::SecurityOpt(h.seccomp(SeccompProfile::CragV2)));
+            if let Some(p) = crag_docker_apparmor_profile(h.apparmor_enabled, h.userns_restricted) {
+                a.push(RunArg::SecurityOpt(SecurityOpt::AppArmor(p.into())));
+            }
+        }
+    }
+    a.push(RunArg::CapDrop("ALL".into()));
+    a.extend(label_args(&id, &kernel, false));
+    // dockerSlotUserArgs
+    let user = slot_user(vm, &mode, env);
+    let user_home = format!("/home/{user}");
+    let claude_dir = format!("{user_home}/.claude");
+    if user != crate::kind::DEFAULT_SLOT_USER {
+        a.push(RunArg::Tmpfs {
+            path: "/home".into(),
+            opts: DOCKER_HOME_TMPFS_OPTS.into(),
+        });
+        a.push(vol(h.host_of(&home), &user_home, false));
+        let etc = jspath::join(&[&fingerprint_dir(&h.project_root, &id), "runtime-etc"]);
+        a.push(vol(
+            h.host_of(&jspath::join(&[&etc, "passwd"])),
+            "/etc/passwd",
+            true,
+        ));
+        a.push(vol(
+            h.host_of(&jspath::join(&[&etc, "group"])),
+            "/etc/group",
+            true,
+        ));
+    } else {
+        a.push(vol(h.host_of(&home), "/home/kincli", false));
+    }
+    a.push(vol(h.host_of(&paths.run_dir), "/run/kin", false));
+    a.extend(guest_bin_args(h, DOCKER_GUEST_BIN_DIR));
+    // machineMounts
+    if let Some(file) = guest_machine_id_file(&h.project_root, vm) {
+        a.push(vol(h.host_of(&file), "/etc/machine-id", true));
+        a.push(vol(h.host_of(&file), "/var/lib/dbus/machine-id", true));
+    }
+    if h.linux && !vm.get("node_id").is_some_and(JsValue::truthy) && is_crag_v2(vm, routing) {
+        let dir = crag_subscription_public_dir(&h.project_root, env, &h.cwd);
+        a.push(RunArg::BindMount {
+            source: h.host_of(&dir),
+            target: CRAG_HOST_MOUNT.into(),
+            readonly: true,
+        });
+    }
+    // computerDockerArgs
+    let computer_dir = fingerprint_dir(&h.project_root, &id);
+    let etc = jspath::join(&[&computer_dir, "system", "etc"]);
+    a.push(RunArg::MacAddress(s.computer_mac.clone()));
+    a.push(vol(h.host_of(&computer_dir), "/var/lib/kin-persona", true));
+    a.push(vol(
+        h.host_of(&jspath::join(&[&etc, "hostname"])),
+        "/etc/hostname",
+        true,
+    ));
+    a.push(vol(
+        h.host_of(&jspath::join(&[&etc, "kin-computer"])),
+        "/etc/kin-computer",
+        true,
+    ));
+    a.push(vol(
+        h.host_of(&jspath::join(&[&computer_dir, "system", "dmi", "id"])),
+        "/etc/kin-dmi",
+        true,
+    ));
+    a.push(vol(
+        h.host_of(&jspath::join(&[&computer_dir, "system", "hardware"])),
+        "/etc/kin-hardware",
+        true,
+    ));
+    if s.regular_etc_targets {
+        for name in ["os-release", "localtime", "timezone"] {
+            if s.etc_regular_files.iter().any(|f| f == name) {
+                a.push(vol(
+                    h.host_of(&jspath::join(&[&etc, name])),
+                    &format!("/etc/{name}"),
+                    true,
+                ));
+            }
+        }
+    }
+    // cragCustomOsDockerMountArgs (custom OS — not used in production)
+    if is_v4_custom_os_docker_slot(vm, routing, caps, env) {
+        a.push(RunArg::Tmpfs {
+            path: CUSTOM_OS_BRIDGE_TMPFS_DIR.into(),
+            opts: CUSTOM_OS_BRIDGE_TMPFS_OPTS.into(),
+        });
+        if s.custom.store_dir {
+            let store = shared_store_dir(h, env);
+            a.push(RunArg::BindMount {
+                source: h.host_of(&store),
+                target: CUSTOM_OS_STORE_GUEST_DIR.into(),
+                readonly: true,
+            });
+        }
+        if s.custom.managed_settings {
+            let dir = jspath::join(&[
+                &computer_dir,
+                "system",
+                "etc",
+                "claude-code",
+                "managed-settings.d",
+            ]);
+            a.push(RunArg::BindMount {
+                source: h.host_of(&dir),
+                target: CUSTOM_OS_MANAGED_SETTINGS_D.into(),
+                readonly: true,
+            });
+        }
+    }
+    // dockerLxcfsMountArgs
+    let lxcfs = js_trim(env.get_or_empty("KIN_DOCKER_LXCFS")).to_lowercase();
+    if matches!(lxcfs.as_str(), "1" | "true" | "yes") && h.lxcfs_files {
+        for f in LXCFS_PROC_FILES {
+            a.push(vol(
+                h.host_of(&format!("{LXCFS_PROC_DIR}/{f}")),
+                &format!("/proc/{f}"),
+                true,
+            ));
+        }
+    }
+    a.push(RunArg::Env(format!("HOME={user_home}")));
+    a.push(RunArg::Env(format!("USER={user}")));
+    a.push(RunArg::Env(format!("LOGNAME={user}")));
+    a.push(RunArg::Env(format!("CLAUDE_CONFIG_DIR={claude_dir}")));
+    let locale = str_or_empty(vm.get("locale"));
+    a.push(RunArg::Env(format!(
+        "TZ={}",
+        if i.zone.is_empty() { "UTC" } else { i.zone }
+    )));
+    a.push(RunArg::Env(format!("LANG={locale}")));
+    a.push(RunArg::Env(format!("LC_ALL={locale}")));
+    a.push(RunArg::Env(format!("KIN_VM_ID={id}")));
+    a.push(RunArg::Env(format!("KIN_VM_NAME={}", display_name(&id))));
+    a.push(RunArg::Env(format!("KIN_VM_OS={kernel}")));
+    a.extend(
+        native_profile_env(vm, routing, &opts, env)
+            .into_iter()
+            .map(RunArg::Env),
+    );
+    dns_args(env, &mut a);
+    a.push(RunArg::Workdir(user_home));
+    Ok(ContainerSpec {
+        kind: SpecKind::DockerSlot,
+        args: a,
+        image: i.image.clone(),
+        cmd: slot_container_command(vm, routing, s.wrap_kernel, env),
+    })
+}
+
+/// SMBIOS type-1 identity of a runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Smbios {
+    pub manufacturer: String,
+    pub product: String,
+    pub version: String,
+    pub family: String,
+    pub serial: String,
+    pub uuid: String,
+}
+
+/// `coerceRfc4122Uuid(value)`; `fallback` stands in for `crypto.randomUUID()`.
+pub fn coerce_rfc4122_uuid(value: &str, fallback: &str) -> String {
+    let s = js_trim(value);
+    let b = s.as_bytes();
+    let valid = s != "-"
+        && b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    if valid {
+        s.to_lowercase()
+    } else {
+        fallback.to_string()
+    }
+}
+
+/// `splitSmbios(body)`: `,` separates, `,,` is a literal comma.
+pub fn split_smbios(body: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut it = body.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == ',' {
+            if it.peek() == Some(&',') {
+                it.next();
+                cur.push(',');
+            } else {
+                parts.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    parts.push(cur);
+    parts
+}
+
+/// `readFingerprintSmbios(kvmDir)` on the file contents.
+pub fn read_fingerprint_smbios(text: &str, fallback_uuid: &str) -> Option<Smbios> {
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .map(js_trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut uuid = "";
+    let mut type1 = "";
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i] == "-uuid" && lines.get(i + 1).is_some_and(|n| !n.starts_with('-')) {
+            i += 1;
+            uuid = lines[i];
+        } else if lines[i] == "-smbios"
+            && lines.get(i + 1).is_some_and(|n| n.starts_with("type=1,"))
+        {
+            i += 1;
+            type1 = lines[i];
+        }
+        i += 1;
+    }
+    if type1.is_empty() && uuid.is_empty() {
+        return None;
+    }
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for part in split_smbios(type1) {
+        if let Some(eq) = part.find('=').filter(|e| *e > 0) {
+            let (k, v) = (part[..eq].to_string(), part[eq + 1..].to_string());
+            if let Some(slot) = fields.iter_mut().find(|(fk, _)| *fk == k) {
+                slot.1 = v;
+            } else {
+                fields.push((k, v));
+            }
+        }
+    }
+    let field = |k: &str| {
+        fields
+            .iter()
+            .find(|(fk, _)| fk == k)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
+    let pick = |k: &str| {
+        let v = js_trim(field(k));
+        if v.is_empty() {
+            "-".to_string()
+        } else {
+            v.to_string()
+        }
+    };
+    let raw_uuid = if field("uuid").is_empty() {
+        uuid
+    } else {
+        field("uuid")
+    };
+    Some(Smbios {
+        manufacturer: pick("manufacturer"),
+        product: pick("product"),
+        version: pick("version"),
+        family: pick("family"),
+        serial: pick("serial"),
+        uuid: coerce_rfc4122_uuid(js_trim(raw_uuid), fallback_uuid),
+    })
+}
+
+/// `macOk(value)`: lower-cased `xx:xx:xx:xx:xx:xx` or `""`.
+pub fn mac_ok(v: Option<&JsValue>) -> String {
+    let text = match v {
+        None | Some(JsValue::Null) => return String::new(),
+        Some(v) => js_trim(&v.to_js_string()).to_lowercase(),
+    };
+    let b = text.as_bytes();
+    let ok = b.len() == 17
+        && b.iter().enumerate().all(|(i, c)| {
+            if i % 3 == 2 {
+                *c == b':'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    if ok { text } else { String::new() }
+}
+
+/// `diskSerialOk(value)`: 1–64 printable ASCII, no comma, or `""`.
+pub fn disk_serial_ok(v: Option<&JsValue>) -> String {
+    let text = match v {
+        None | Some(JsValue::Null) => return String::new(),
+        Some(v) => js_trim(&v.to_js_string()).to_string(),
+    };
+    let ok = !text.is_empty()
+        && text.len() <= 64
+        && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && !text.contains(',');
+    if ok { text } else { String::new() }
+}
+
+fn truthy_str(v: Option<&JsValue>, fallback: &str) -> String {
+    match v {
+        Some(v) if v.truthy() => v.to_js_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+/// `kvmMachineFields(vm, routing)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvmMachineFields {
+    pub vcpus: String,
+    pub disk_gb: String,
+    pub cpu_model: String,
+    pub mac: String,
+    pub smbios: Smbios,
+    pub disk_serial: String,
+}
+
+pub fn kvm_machine_fields(vm: &JsValue, routing: &JsValue) -> KvmMachineFields {
+    let m = vm
+        .get("machine")
+        .filter(|m| m.truthy() && matches!(m, JsValue::Object(_) | JsValue::Array(_)));
+    let sm = m
+        .and_then(|m| m.get("smbios"))
+        .filter(|s| s.truthy() && matches!(s, JsValue::Object(_) | JsValue::Array(_)));
+    let g = |k: &str| m.and_then(|m| m.get(k));
+    let sg = |k: &str| sm.and_then(|s| s.get(k));
+    let vcpus = match g("vcpus") {
+        Some(JsValue::Number(n)) if n.is_finite() && n.fract() == 0.0 => js_number_to_string(*n),
+        _ => "2".to_string(),
+    };
+    KvmMachineFields {
+        vcpus,
+        disk_gb: js_number_to_string(slot_disk_gb(vm, routing)),
+        cpu_model: truthy_str(g("cpu_model"), "host"),
+        mac: mac_ok(g("mac")),
+        smbios: Smbios {
+            manufacturer: truthy_str(sg("manufacturer"), "Dell Inc."),
+            product: truthy_str(sg("product"), "OptiPlex 7090"),
+            version: truthy_str(sg("version"), "1.0"),
+            family: truthy_str(sg("family"), "OptiPlex"),
+            serial: truthy_str(sg("serial"), ""),
+            uuid: truthy_str(sg("uuid"), ""),
+        },
+        disk_serial: disk_serial_ok(g("disk_serial")),
+    }
+}
+
+fn kvm_track(vm: &JsValue, env: &SlotEnv) -> &'static str {
+    if trimmed(vm.get("node_id")).is_empty() {
+        let runtime_track = vm.get("runtime").and_then(|r| r.get("kernel_track"));
+        let raw = match runtime_track {
+            None | Some(JsValue::Null) => match vm.get("kernel_track") {
+                None | Some(JsValue::Null) => env.get_or_empty("KIN_KVM_KERNEL_TRACK").to_string(),
+                Some(v) => v.to_js_string(),
+            },
+            Some(v) => v.to_js_string(),
+        };
+        if js_trim(&raw).to_lowercase() == "custom" {
+            return "custom";
+        }
+    }
+    "official"
+}
+
+fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
+    let (vm, routing, env, h, s) = (i.vm, i.routing, i.env, i.host, i.slot);
+    let id = str_or_empty(vm.get("id"));
+    let kernel = str_or_empty(vm.get("kernel"));
+    let paths = slot_paths(&h.project_root, &id, vm, env);
+    let kvm_dir = jspath::join(&[&h.project_root, "vms", &id, "kvm"]);
+    let (network, ip) = slot_network_args(vm)?;
+    let memory = slot_memory(vm, routing);
+    let mem_mb = memory_mib(&memory);
+    let container_mem = format!("{}m", js_number_to_string(mem_mb + KVM_MEMORY_OVERHEAD_MIB));
+    let fp = vm.get("fingerprint");
+    let machine_id = {
+        let a = fp.and_then(|f| f.get("guest_machine_id"));
+        let v = if a.is_some_and(JsValue::truthy) {
+            a
+        } else {
+            fp.and_then(|f| f.get("machine_id"))
+        };
+        trimmed(v)
+    };
+    let mode = ModeOpts::default();
+    let custom = is_custom_kvm_mode(vm, &mode, env);
+    let has_vhost = custom && s.accel == "kvm" && h.vhost_vsock_usable;
+    let cid = if has_vhost {
+        s.custom.vsock_cid.filter(|c| *c >= 1000)
+    } else {
+        None
+    };
+    let vsock_active = has_vhost && cid.is_some();
+
+    // kvmEnvPairs
+    let m = kvm_machine_fields(vm, routing);
+    let smbios = s
+        .smbios_args
+        .as_deref()
+        .and_then(|t| read_fingerprint_smbios(t, &s.fallback_uuid))
+        .unwrap_or_else(|| m.smbios.clone());
+    let uid = js_number_to_string(js_string_to_number(&socks_uid_for(vm, env)));
+    let gid = js_number_to_string(match env.get("KIN_VM_GID") {
+        Some(v) if !v.is_empty() => js_string_to_number(v),
+        _ => 987.0,
+    });
+    let tz = {
+        let mp = vm.get("machine_profile");
+        [
+            vm.get("timezone"),
+            fp.and_then(|f| f.get("timezone")),
+            mp.and_then(|p| p.get("timezone")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .unwrap_or_else(|| "UTC".into())
+    };
+    let lang = {
+        let mp = vm.get("machine_profile");
+        [
+            vm.get("locale"),
+            fp.and_then(|f| f.get("locale")),
+            mp.and_then(|p| p.get("locale")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .unwrap_or_else(|| STANDARD_LOCALE.into())
+    };
+    let mut envs = vec![
+        format!("KIN_VM_ID={id}"),
+        format!("KIN_VM_NAME={}", display_name(&id)),
+        format!("KIN_VM_OS={kernel}"),
+        format!("TZ={tz}"),
+        format!("LANG={lang}"),
+        format!("KIN_KVM_UID={uid}"),
+        format!("KIN_KVM_GID={gid}"),
+        format!("KIN_KVM_MEMORY_MB={}", js_number_to_string(mem_mb)),
+        format!("KIN_KVM_VCPUS={}", m.vcpus),
+        format!("KIN_KVM_DISK_GB={}", m.disk_gb),
+        format!("KIN_KVM_CPU_MODEL={}", m.cpu_model),
+        format!("KIN_KVM_MAC={}", m.mac),
+        format!("KIN_KVM_SMBIOS_MANUFACTURER={}", smbios.manufacturer),
+        format!("KIN_KVM_SMBIOS_PRODUCT={}", smbios.product),
+        format!("KIN_KVM_SMBIOS_VERSION={}", smbios.version),
+        format!("KIN_KVM_SMBIOS_FAMILY={}", smbios.family),
+        format!("KIN_KVM_SMBIOS_SERIAL={}", smbios.serial),
+        format!(
+            "KIN_KVM_SMBIOS_UUID={}",
+            coerce_rfc4122_uuid(&smbios.uuid, &s.fallback_uuid)
+        ),
+        format!("KIN_KVM_DISK_SERIAL={}", m.disk_serial),
+        format!("KIN_KVM_HOSTNAME={}", s.computer_hostname),
+        format!("KIN_KVM_MACHINE_ID={machine_id}"),
+        format!("KIN_KVM_ACCEL={}", s.accel),
+        "KIN_KVM_SHARES=home,run".to_string(),
+    ];
+    if uses_kernel_cpu_limit(vm, routing) {
+        envs.push("KIN_KVM_KERNEL_CPU_LIMIT=1".into());
+    }
+    envs.extend(native_profile_env(vm, routing, &CragOpts::none(), env));
+
+    // custom-erofs (ported, not used in production)
+    let mut custom_mounts = Vec::new();
+    if custom {
+        let (guest_uid, guest_gid) = slot_guest_uid_gid(vm, &mode, env);
+        let track = kvm_track(vm, env);
+        let (kernel_file, initrd_file) = if track == "custom" {
+            ("vmlinuz-custom", "initrd.img-custom")
+        } else {
+            ("vmlinuz", "initrd.img")
+        };
+        envs.push("KIN_KVM_MODE=custom-erofs".into());
+        envs.push(format!("KIN_SLOT_USER={}", slot_user(vm, &mode, env)));
+        envs.push(format!("KIN_SLOT_UID={guest_uid}"));
+        envs.push(format!("KIN_SLOT_GID={guest_gid}"));
+        envs.push(format!("KIN_KVM_KERNEL_TRACK={track}"));
+        envs.push(format!("KIN_KVM_VSOCK_PORT={DEFAULT_KVM_VSOCK_PORT}"));
+        envs.push(format!(
+            "KIN_KVM_AGENT_VSOCK_PORT={DEFAULT_KVM_AGENT_VSOCK_PORT}"
+        ));
+        // `storeMode` defaults to 'auto' in buildKvmRunArgs, so KIN_KVM_STORE_MODE never applies here.
+        envs.push(format!("KIN_KVM_STORE_MODE={DEFAULT_KVM_STORE_MODE}"));
+        envs.push(format!("KIN_KVM_STORE_DIR={CUSTOM_OS_STORE_GUEST_DIR}"));
+        envs.push("KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args".into());
+        envs.push("KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json".into());
+        envs.push("KIN_KVM_AGENT_SOCK=/slot/kvm/agent.sock".into());
+        envs.push("KIN_KVM_KERNEL_SOCK=/slot/run/kernel.sock".into());
+        if let (true, Some(c)) = (vsock_active, cid) {
+            envs.push(format!("KIN_KVM_VSOCK_CID={c}"));
+        }
+        let blk = js_trim(env.get_or_empty("KIN_KVM_STORE_BLK_IMAGE")).to_string();
+        if !blk.is_empty() {
+            envs.push(format!("KIN_KVM_STORE_BLK_IMAGE={blk}"));
+        }
+        let token = js_trim(&s.custom.agent_token);
+        if !token.is_empty() {
+            envs.push(format!("KIN_AGENT_TOKEN={token}"));
+        }
+        if s.custom.store_dir {
+            let store = shared_store_dir(h, env);
+            custom_mounts.push(vol(h.host_of(&store), CUSTOM_OS_STORE_GUEST_DIR, true));
+        }
+        let assets = crag_debian13_os_dir(h, env);
+        let has = |f: &str| s.custom.os_assets.iter().any(|a| a == f);
+        if has(CUSTOM_OS_EROFS_FILENAME) && has(kernel_file) {
+            custom_mounts.push(vol(h.host_of(&assets), CUSTOM_OS_ASSETS_GUEST_DIR, true));
+            envs.push(format!(
+                "KIN_KVM_EROFS_IMAGE={CUSTOM_OS_ASSETS_GUEST_DIR}/{CUSTOM_OS_EROFS_FILENAME}"
+            ));
+            envs.push(format!(
+                "KIN_KVM_KERNEL={CUSTOM_OS_ASSETS_GUEST_DIR}/{kernel_file}"
+            ));
+            if track == "custom" || has(initrd_file) {
+                envs.push(format!(
+                    "KIN_KVM_INITRD={CUSTOM_OS_ASSETS_GUEST_DIR}/{initrd_file}"
+                ));
+            }
+        }
+    }
+
+    let limits = slot_creation_limits(vm, routing, &CragOpts::none(), env);
+    let mut a = vec![
+        RunArg::Detach,
+        RunArg::Name(container_name(&id)),
+        RunArg::Hostname(s.computer_hostname.clone()),
+        RunArg::Network(network),
+    ];
+    if let Some(ip) = ip {
+        a.push(RunArg::Ip(ip));
+    }
+    a.push(RunArg::Restart(slot_restart_policy(vm, routing).into()));
+    a.push(RunArg::StopTimeout(KVM_STOP_TIMEOUT_SECS));
+    a.push(RunArg::Memory(container_mem.clone()));
+    a.push(RunArg::MemorySwap(container_mem));
+    a.push(RunArg::PidsLimit(js_number_to_string(limits.pids)));
+    a.push(RunArg::SecurityOpt(SecurityOpt::NoNewPrivileges));
+    if vsock_active {
+        a.push(RunArg::SecurityOpt(h.seccomp(SeccompProfile::KvmVsock)));
+        if h.apparmor_enabled {
+            a.push(RunArg::SecurityOpt(SecurityOpt::AppArmor(
+                "unconfined".into(),
+            )));
+        }
+    }
+    a.push(RunArg::CapDrop("ALL".into()));
+    a.extend(KVM_CAPS.iter().map(|c| RunArg::CapAdd((*c).into())));
+    if s.accel == "kvm" {
+        a.push(RunArg::Device("/dev/kvm".into()));
+    }
+    if vsock_active {
+        a.push(RunArg::Device("/dev/vhost-vsock".into()));
+        if h.vsock_device {
+            a.push(RunArg::Device("/dev/vsock".into()));
+        }
+    }
+    a.extend(label_args(&id, &kernel, true));
+    a.push(vol(h.host_of(&paths.home_dir), "/slot/home", false));
+    a.push(vol(h.host_of(&paths.run_dir), "/slot/run", false));
+    a.push(vol(h.host_of(&kvm_dir), "/slot/kvm", false));
+    a.extend(custom_mounts);
+    a.extend(guest_bin_args(h, KVM_GUEST_BIN_DIR));
+    a.extend(envs.into_iter().map(RunArg::Env));
+    dns_args(env, &mut a);
+    Ok(ContainerSpec {
+        kind: SpecKind::KvmRunner,
+        args: a,
+        image: i.image.clone(),
+        cmd: Vec::new(),
+    })
+}
+
+/// Whether a KVM slot runs the custom-erofs mode (for callers outside this module).
+pub fn is_custom_erofs(vm: &JsValue, env: &SlotEnv) -> bool {
+    is_custom_kvm_mode(vm, &ModeOpts::default(), env)
+}
+
+/// `isCragDebian13Kernel` for callers outside this module.
+pub fn crag_debian13(vm: &JsValue) -> bool {
+    is_crag_debian13_kernel(&str_or_empty(vm.get("kernel")))
+}

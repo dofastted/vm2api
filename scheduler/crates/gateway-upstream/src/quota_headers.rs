@@ -322,7 +322,10 @@ pub fn parse_body_retry_and_reset_ms(
 
     let mut retry_ms: Option<u64> = None;
     let mut resets_at_ms: Option<u64> = None;
-    let mut failoverable: Option<bool> = err_obj.get("failoverable").and_then(|v| v.as_bool());
+    let mut failoverable: Option<bool> = err_obj
+        .get("failoverable")
+        .and_then(|v| v.as_bool())
+        .or_else(|| val.get("failoverable").and_then(|v| v.as_bool()));
 
     let mut consider_retry_ms = |ms: u64| {
         if ms > 0 {
@@ -1107,6 +1110,15 @@ pub fn classify_upstream_http_response(
     }
 
     match code {
+        400 if gateway_proto::wire::error_localize::is_context_length_exceeded_message(raw) => {
+            UpstreamHttpClassification {
+                error_class: ErrorClass::ContextTooLong,
+                reason: CompactString::const_new("context_length_exceeded"),
+                retryable: false,
+                retry_same_account: false,
+                ..Default::default()
+            }
+        }
         400 => UpstreamHttpClassification {
             error_class: if text_lower.contains("prompt is too long")
                 || text_lower.contains("context length")
@@ -2093,6 +2105,38 @@ mod tests {
             Some(6)
         );
         assert_eq!(parse_google_retry_after_sec("no delay here"), None);
+    }
+
+    #[test]
+    fn http_context_overflow_matches_stream_code_without_retry() {
+        for message in [
+            "Your input exceeds the context window of this model.",
+            "context_length_exceeded",
+            "maximum context length",
+        ] {
+            let result = classify_upstream_http_response(
+                StatusCode::BAD_REQUEST,
+                &HeaderMap::new(),
+                Some(message),
+                0,
+            );
+            assert_eq!(result.reason.as_str(), "context_length_exceeded");
+            assert_eq!(result.error_class, ErrorClass::ContextTooLong);
+            assert!(!result.retryable && !result.retry_same_account);
+        }
+        for message in [
+            "invalid context window setting",
+            "uploaded file exceeds the maximum file size of 20 MB",
+            "unsupported image format",
+        ] {
+            let invalid = classify_upstream_http_response(
+                StatusCode::BAD_REQUEST,
+                &HeaderMap::new(),
+                Some(message),
+                0,
+            );
+            assert_eq!(invalid.reason.as_str(), "upstream_400");
+        }
     }
 
     #[test]

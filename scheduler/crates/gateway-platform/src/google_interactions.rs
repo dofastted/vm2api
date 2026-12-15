@@ -1783,6 +1783,7 @@ impl UpstreamEventDecoder for GoogleInteractionsUpstreamEventDecoder {
                             call_id: call_id.clone(),
                             name,
                             signature: None,
+                            is_custom: false,
                         });
                         let mut emitted_args = false;
                         if let Some(args_val) = step.get("arguments") {

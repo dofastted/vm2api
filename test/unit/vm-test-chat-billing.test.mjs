@@ -163,7 +163,7 @@ test('runVmTestChat loopbacks /v1/messages with x-kin-vm pin and never calls a w
 
 for (const [label, codex, expectedUa] of [
   ['follows the panel codex.user_agent', { user_agent: 'panel-ua/9.9.9 (x)' }, 'panel-ua/9.9.9 (x)'],
-  ['keeps the built-in User-Agent for auto', { user_agent: 'auto' }, CODEX_USER_AGENT],
+  ['keeps the built-in User-Agent for auto', { user_agent: 'auto' }, 'codex_cli_rs/0.180.0 (linux x86_64)'],
 ]) {
   test(`runVmTestChat Codex slot 401 token refresh ${label}`, async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-codex-401-ua-'))

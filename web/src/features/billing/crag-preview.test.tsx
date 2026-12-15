@@ -491,7 +491,7 @@ describe('draft canvas shared presentation', () => {
       />
     )
     expect(geminiHtml).toContain('CRAGGemini 订阅')
-    expect(geminiHtml).toContain('CRAGGemini 订阅与席位概况')
+    expect(geminiHtml).toContain('CRAGGemini 订阅与授权名额概况')
     expect(geminiHtml).toContain('CRAGGemini 云端鉴权下载')
     expect(geminiHtml).toContain('一键下载并安装到系统')
     expect(geminiHtml).toContain('下载完整安装包 (.tar.gz)')

@@ -757,7 +757,7 @@ const SELECTION_REASON_LABELS: Record<string, string> = {
   'family-affinity': '家族亲和',
   'device-affinity': '设备 / machine 所在 VM',
   'priority-load': '优先级负载',
-  'seat-held': '已占席位',
+  'seat-held': '占用会话占位',
   balanced: '平衡',
   fill: '填充',
   queued: '排队授予',

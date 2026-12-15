@@ -6,7 +6,7 @@ use compact_str::CompactString;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use thiserror::Error;
 
@@ -715,9 +715,38 @@ pub struct FlatToolDef {
     pub cache_ttl: Option<CacheTtl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<CompactString>,
+    /// True when the tool is an OpenAI freeform custom tool (`{"type": "custom", ...}`).
+    /// Non-Responses upstreams still see the synthesized `{"input": string}` `input_schema`,
+    /// while Responses builders preserve `"type": "custom"` (and optional `"format"` grammar).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_tool: bool,
     /// Present for Anthropic/OpenAI built-in server tools (e.g. `web_search_20250305`).
     pub server_tool_type: Option<CompactString>,
     pub raw_server_spec: Option<Value>,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// Unwraps the freeform string payload from a normalized `custom_tool_call` `args_json`
+/// (`{"input": "<raw>"}`), preserving non-wrapped payloads without loss.
+pub fn extract_custom_tool_raw_input(args_json: &str) -> String {
+    let trimmed = args_json.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return String::new();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => match map.get("input") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) => String::new(),
+            Some(other) => other.to_string(),
+            None if map.is_empty() => String::new(),
+            None => args_json.to_owned(),
+        },
+        Ok(Value::String(s)) => s,
+        _ => args_json.to_owned(),
+    }
 }
 
 impl FlatToolDef {
@@ -735,6 +764,7 @@ impl FlatToolDef {
             eager_input_streaming: None,
             cache_ttl: None,
             cache_scope: None,
+            custom_tool: false,
             server_tool_type: None,
             raw_server_spec: None,
         }
@@ -815,6 +845,13 @@ pub struct PlatformPassthrough {
     pub gemini_google_tools: Vec<Value>,
     pub gemini_safety_settings: Option<Value>,
     pub safeguards: Option<Value>,
+    /// Call IDs observed as inbound `custom_tool_call` / `custom_tool_call_output` (or Chat
+    /// `type: "custom"` tool_calls) so Responses history builders preserve custom call framing.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub custom_tool_call_ids: BTreeSet<String>,
+    /// Tool names declared as `"type": "custom"` or observed in `custom_tool_call` history.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub custom_tool_names: BTreeSet<String>,
     pub extra_fields: BTreeMap<String, Value>,
 }
 
@@ -865,5 +902,17 @@ impl NormalizedFlatRequest {
             }
         }
         None
+    }
+
+    /// Client-facing names of freeform custom tools (`{"type": "custom", ...}`) declared on
+    /// `tools` or observed in inbound `custom_tool_call` history.
+    pub fn effective_custom_tool_names(&self) -> BTreeSet<String> {
+        let mut out = self.passthrough.custom_tool_names.clone();
+        for tool in &self.tools {
+            if tool.custom_tool && !tool.name.trim().is_empty() {
+                out.insert(tool.name.trim().to_owned());
+            }
+        }
+        out
     }
 }

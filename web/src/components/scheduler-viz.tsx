@@ -5,11 +5,11 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 
-/** 内核固定预开的 native 位，也是并发位上限的硬上限。 */
+/** 内核固定预开的 native 位，也是会话占位上限的硬上限。 */
 export const SEAT_CAP_MAX = 20
 
 /**
- * 并发位格：实心 = 请求进行中，绿虚线 = 优先分配，空格 = 空闲可用并发位。请求结束后不占格。
+ * 会话占位格：实心 = 请求进行中，绿虚线 = 优先分配，空格 = 空闲可用会话占位。请求结束后不占格。
  */
 export function SeatCells({
   used,
@@ -31,7 +31,7 @@ export function SeatCells({
   return (
     <div
       role='img'
-      aria-label={`并发位 ${u}/${cap}`}
+      aria-label={`会话占位 ${u}/${cap}`}
       className={cn('flex flex-wrap gap-[3px]', className)}
     >
       {Array.from({ length: cap }, (_, i) => {

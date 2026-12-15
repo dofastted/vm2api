@@ -763,6 +763,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
             call_id: "toolu_feistel_1".to_owned(),
             name: "git_status".to_owned(),
             signature: None,
+            is_custom: false,
         },
         FlatStreamEvent::ToolCallArgsDelta {
             index: 3,
@@ -779,6 +780,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
             call_id: "toolu_nameless".to_owned(),
             name: String::new(),
             signature: None,
+            is_custom: false,
         },
         FlatStreamEvent::ToolCallEnd {
             index: 4,
@@ -852,6 +854,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
         call_id: "call_1".to_owned(),
         name: "Read".to_owned(),
         signature: None,
+        is_custom: false,
     });
     truncated.push(FlatStreamEvent::Stop {
         reason: FlatStopReason::ToolUse,
@@ -942,6 +945,7 @@ fn reverse_mappings_restore_git_shas_without_cyclic_double_rewrite_and_collector
             call_id: "call_up".to_owned(),
             name: "git_show".to_owned(),
             signature: None,
+            is_custom: false,
         },
         FlatStreamEvent::ToolCallArgsDelta {
             index: 2,

@@ -147,20 +147,20 @@ test('the create form only offers rows with a free Gemini seat', () => {
   )
   expect(html).toContain('<option value="px-free">px-free</option>')
   expect(html).not.toContain('value="px-full"')
-  expect(html).not.toContain('Gemini 席位都已占用')
+  expect(html).not.toContain('Gemini 环境名额都已占用')
 
   const allTaken = renderCreateForm(
     client([row('px-full')], [env('gemini-a', 'px-full')])
   )
   expect(allTaken).not.toContain('value="px-full"')
-  expect(allTaken).toContain('每条代理的 Gemini 席位都已占用（每条 1 个）。')
+  expect(allTaken).toContain('每条代理的 Gemini 环境名额都已占用（每条 1 个）。')
 
   // An older server without the cap keeps every row and shows no seat note.
   const oldServer = renderCreateForm(
     client([row('px-full'), row('px-free')], [env('gemini-a', 'px-full')], null)
   )
   expect(oldServer).toContain('value="px-full"')
-  expect(oldServer).not.toContain('Gemini 席位都已占用')
+  expect(oldServer).not.toContain('Gemini 环境名额都已占用')
 })
 
 const me = {
@@ -223,7 +223,7 @@ test('the change-proxy picker says so when every other row is taken', () => {
     </QueryClientProvider>
   )
   expect(html).not.toContain('data-item="px-full"')
-  expect(html).toContain('每条代理的 Gemini 席位都已占用（每条 1 个）。')
+  expect(html).toContain('每条代理的 Gemini 环境名额都已占用（每条 1 个）。')
   // Without seats (older server) the other row is offered as before.
   const unknown = renderToStaticMarkup(
     <QueryClientProvider

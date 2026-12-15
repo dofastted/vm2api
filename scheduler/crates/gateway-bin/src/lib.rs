@@ -1,5 +1,7 @@
 pub mod cache_bridge;
 pub mod config;
+pub mod control_plane;
+pub mod cp_routes;
 pub mod decompress;
 pub mod google_ai_plan_routes;
 pub mod handover;
@@ -13,6 +15,7 @@ pub mod wiring;
 
 pub use cache_bridge::*;
 pub use config::*;
+pub use control_plane::*;
 pub use decompress::*;
 pub use google_ai_plan_routes::*;
 pub use handover::*;

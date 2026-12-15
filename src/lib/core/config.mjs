@@ -7,7 +7,10 @@ import { loadDistillRules } from './distill-detect.mjs'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // this file lives at src/lib/core/ — the gateway root is src/
 const ROOT = path.resolve(__dirname, '..', '..')
-const PROJECT = path.resolve(process.env.KIN_PROJECT_ROOT || path.resolve(ROOT, '..'))
+export function resolveProjectRoot() {
+  return path.resolve(process.env.KIN_PROJECT_ROOT || path.resolve(ROOT, '..'))
+}
+const PROJECT = resolveProjectRoot()
 
 const STREAM_IDLE_TIMEOUT_MIN_MS = 30_000
 const STREAM_IDLE_TIMEOUT_MAX_MS = 3_600_000

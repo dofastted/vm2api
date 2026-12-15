@@ -1,0 +1,40 @@
+[package]
+name = "vm2-kernelops"
+description = "vm2d slot-side kernel execution (plan S6c): kernel health UDS client, kernel installer, release pull/download, wrap-cli sample, dataplane batch switch, CRAG subscription host glue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No new third-party crates: everything below is already in the workspace / Cargo.lock.
+# - hyper / hyper-util / http / http-body-util / bytes: HTTP/1.1 over the slot kernel's Unix socket
+#   (`workerRequest` of go-worker-client.mjs), as vm2-dataplane's kernel client.
+# - flate2: gunzip of the CRAG release archive (`pullKernelRelease`).
+# - vm2-panel: the P8 traits implemented here (`KernelInstaller`, `KernelHealth`, `RemoteGrant`).
+# - vm2-crag / vm2-slot / vm2-oauth: the CRAG, slot and credential layers driven.
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+vm2-cluster.workspace = true
+vm2-crag.workspace = true
+vm2-oauth.workspace = true
+vm2-panel.workspace = true
+vm2-slot.workspace = true
+
+[lints]
+workspace = true
