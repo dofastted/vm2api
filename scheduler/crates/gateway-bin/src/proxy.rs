@@ -2881,6 +2881,229 @@ impl AgentSessionBillingCtx {
     }
 }
 
+#[async_trait::async_trait]
+trait AgentSessionOutcomeRecorder: Send {
+    async fn record_outcome(
+        &self,
+        status: u16,
+        usage: Option<&AgentSessionTerminalUsage>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        response_capture: Option<DebugResponseCapture>,
+    );
+}
+
+#[async_trait::async_trait]
+impl AgentSessionOutcomeRecorder for AgentSessionBillingCtx {
+    async fn record_outcome(
+        &self,
+        status: u16,
+        usage: Option<&AgentSessionTerminalUsage>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        response_capture: Option<DebugResponseCapture>,
+    ) {
+        AgentSessionBillingCtx::record_outcome(
+            self,
+            status,
+            usage,
+            error_code,
+            error_message,
+            response_capture,
+        )
+        .await;
+    }
+}
+
+struct AgentStreamState<B: AgentSessionOutcomeRecorder> {
+    rx: tokio::sync::mpsc::Receiver<AgentSessionStreamEvent>,
+    pending_first_event: Option<AgentSessionStreamEvent>,
+    first_chunk_ms: Option<u64>,
+    guard: Option<LeaseGuard>,
+    exit_id: Option<String>,
+    _inflight: InflightGuard,
+    _conc_permit: gateway_store::ConcurrencyPermit,
+    billing: B,
+    started_at: Instant,
+    debug_resp_tap: Option<DebugResponseCapture>,
+    status: u16,
+    billed: bool,
+    finished: bool,
+}
+
+#[inline]
+fn agent_stream_initial_first_chunk_ms(
+    first_event: Option<&AgentSessionStreamEvent>,
+    started_at: Instant,
+) -> Option<u64> {
+    matches!(first_event, Some(AgentSessionStreamEvent::Chunk(_)))
+        .then(|| started_at.elapsed().as_millis() as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agent_session_body_stream<B: AgentSessionOutcomeRecorder + 'static>(
+    rx: tokio::sync::mpsc::Receiver<AgentSessionStreamEvent>,
+    pending_first_event: Option<AgentSessionStreamEvent>,
+    first_chunk_ms: Option<u64>,
+    guard: LeaseGuard,
+    exit_id: Option<String>,
+    inflight: InflightGuard,
+    conc_permit: gateway_store::ConcurrencyPermit,
+    billing: B,
+    started_at: Instant,
+    debug_resp_tap: Option<DebugResponseCapture>,
+    status: u16,
+) -> Body {
+    let init_state = AgentStreamState {
+        rx,
+        pending_first_event,
+        first_chunk_ms,
+        guard: Some(guard),
+        exit_id,
+        _inflight: inflight,
+        _conc_permit: conc_permit,
+        billing,
+        started_at,
+        debug_resp_tap,
+        status,
+        billed: false,
+        finished: false,
+    };
+
+    let body_stream = stream::unfold(init_state, |mut st| async move {
+        if st.finished {
+            return None;
+        }
+        loop {
+            let next_ev = if let Some(ev) = st.pending_first_event.take() {
+                Some(ev)
+            } else {
+                st.rx.recv().await
+            };
+            match next_ev {
+                Some(AgentSessionStreamEvent::Chunk(bytes)) => {
+                    if st.first_chunk_ms.is_none() {
+                        st.first_chunk_ms = Some(st.started_at.elapsed().as_millis() as u64);
+                    }
+                    if let Some(tap) = st.debug_resp_tap.as_mut() {
+                        tap.push_bytes(&bytes);
+                    }
+                    return Some((Ok::<Bytes, Infallible>(bytes), st));
+                }
+                Some(AgentSessionStreamEvent::TerminalUsage(usage)) => {
+                    if !st.billed {
+                        st.billed = true;
+                        let ttft_ms = st.first_chunk_ms;
+                        if let Some(g) = st.guard.take() {
+                            if usage.is_error || st.status >= 400 {
+                                let _ = g.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status: st.status,
+                                        error_class: ErrorClass::Server5xx,
+                                        error_signature: Some(
+                                            "agent_session_terminal_error".to_owned(),
+                                        ),
+                                        error_message: usage.subtype.clone(),
+                                        retry_after_sec: None,
+                                        quota_headers: None,
+                                        cooldown_scope: None,
+                                        exit_id: st.exit_id.clone(),
+                                        ..Default::default()
+                                    },
+                                    ttft_ms,
+                                );
+                            } else {
+                                let total_tok = usage.input_tokens
+                                    + usage.output_tokens
+                                    + usage.cache_read_tokens
+                                    + usage.cache_creation_tokens;
+                                let _ = g.release_ok(ttft_ms, Some(total_tok), None);
+                            }
+                        }
+                        st.billing
+                            .record_outcome(
+                                st.status,
+                                Some(&usage),
+                                usage.is_error.then_some("agent_session_error"),
+                                None,
+                                st.debug_resp_tap.take(),
+                            )
+                            .await;
+                    }
+                }
+                Some(AgentSessionStreamEvent::Error {
+                    status: err_status,
+                    code,
+                    message,
+                }) => {
+                    st.finished = true;
+                    let frame = format!(
+                        "{}\n",
+                        json!({
+                            "type": "error",
+                            "error": { "code": code, "message": message }
+                        })
+                    );
+                    if let Some(tap) = st.debug_resp_tap.as_mut() {
+                        tap.status = err_status;
+                        tap.push_bytes(frame.as_bytes());
+                    }
+                    if !st.billed {
+                        st.billed = true;
+                        if let Some(g) = st.guard.take() {
+                            let _ = g.release_failure(
+                                ReleaseOutcome::Error,
+                                FailureReport {
+                                    http_status: err_status,
+                                    error_class: ErrorClass::Server5xx,
+                                    error_signature: Some(code.to_string()),
+                                    error_message: Some(message.clone()),
+                                    retry_after_sec: None,
+                                    quota_headers: None,
+                                    cooldown_scope: None,
+                                    exit_id: st.exit_id.clone(),
+                                    ..Default::default()
+                                },
+                                None,
+                            );
+                        }
+                        st.billing
+                            .record_outcome(
+                                err_status,
+                                None,
+                                Some(code.as_str()),
+                                Some(message.as_str()),
+                                st.debug_resp_tap.take(),
+                            )
+                            .await;
+                    }
+                    return Some((Ok::<Bytes, Infallible>(Bytes::from(frame)), st));
+                }
+                None => {
+                    st.finished = true;
+                    if let Some(g) = st.guard.take() {
+                        if (200..300).contains(&st.status) {
+                            let _ = g.release_ok(st.first_chunk_ms, None, None);
+                        } else {
+                            let _ = g.release_aborted(Some("agent stream eof".to_owned()));
+                        }
+                    }
+                    if !st.billed {
+                        st.billed = true;
+                        st.billing
+                            .record_outcome(st.status, None, None, None, st.debug_resp_tap.take())
+                            .await;
+                    }
+                    return None;
+                }
+            }
+        }
+    });
+
+    Body::from_stream(body_stream)
+}
+
 pub(crate) fn is_model_allowed_by_key(allowed_models: &[CompactString], requested: &str) -> bool {
     if allowed_models.is_empty() || requested.trim().is_empty() {
         return true;
@@ -3863,20 +4086,6 @@ async fn handle_agent_sessions_http_inner(
                 let content_type = stream_resp.content_type.clone();
                 let resp_headers = stream_resp.headers.clone();
 
-                struct AgentStreamState {
-                    rx: tokio::sync::mpsc::Receiver<AgentSessionStreamEvent>,
-                    pending_first_event: Option<AgentSessionStreamEvent>,
-                    guard: Option<LeaseGuard>,
-                    exit_id: Option<String>,
-                    _inflight: InflightGuard,
-                    _conc_permit: gateway_store::ConcurrencyPermit,
-                    billing: AgentSessionBillingCtx,
-                    debug_resp_tap: Option<DebugResponseCapture>,
-                    status: u16,
-                    billed: bool,
-                    finished: bool,
-                }
-
                 let debug_resp_tap = billing_ctx.log_cfg.is_debug().then(|| {
                     DebugResponseCapture::new(
                         status,
@@ -3884,156 +4093,22 @@ async fn handle_agent_sessions_http_inner(
                         billing_ctx.log_cfg.max_debug_body_chars,
                     )
                 });
-                let init_state = AgentStreamState {
-                    rx: stream_resp.rx,
-                    pending_first_event: first_event,
-                    guard: Some(guard),
-                    exit_id: vm_exit_id.clone(),
-                    _inflight: inflight_opt.take().expect("inflight guard present"),
-                    _conc_permit: conc_permit_opt.take().expect("conc permit present"),
-                    billing: billing_ctx,
+                let started_at = billing_ctx.started_at;
+                let initial_first_chunk_ms =
+                    agent_stream_initial_first_chunk_ms(first_event.as_ref(), started_at);
+                let stream_body = build_agent_session_body_stream(
+                    stream_resp.rx,
+                    first_event,
+                    initial_first_chunk_ms,
+                    guard,
+                    vm_exit_id.clone(),
+                    inflight_opt.take().expect("inflight guard present"),
+                    conc_permit_opt.take().expect("conc permit present"),
+                    billing_ctx,
+                    started_at,
                     debug_resp_tap,
                     status,
-                    billed: false,
-                    finished: false,
-                };
-
-                let body_stream = stream::unfold(init_state, |mut st| async move {
-                    if st.finished {
-                        return None;
-                    }
-                    loop {
-                        let next_ev = if let Some(ev) = st.pending_first_event.take() {
-                            Some(ev)
-                        } else {
-                            st.rx.recv().await
-                        };
-                        match next_ev {
-                            Some(AgentSessionStreamEvent::Chunk(bytes)) => {
-                                if let Some(tap) = st.debug_resp_tap.as_mut() {
-                                    tap.push_bytes(&bytes);
-                                }
-                                return Some((Ok::<Bytes, Infallible>(bytes), st));
-                            }
-                            Some(AgentSessionStreamEvent::TerminalUsage(usage)) => {
-                                if !st.billed {
-                                    st.billed = true;
-                                    let ttft_ms =
-                                        st.billing.started_at.elapsed().as_millis() as u64;
-                                    if let Some(g) = st.guard.take() {
-                                        if usage.is_error || st.status >= 400 {
-                                            let _ = g.release_failure(
-                                                ReleaseOutcome::Error,
-                                                FailureReport {
-                                                    http_status: st.status,
-                                                    error_class: ErrorClass::Server5xx,
-                                                    error_signature: Some(
-                                                        "agent_session_terminal_error".to_owned(),
-                                                    ),
-                                                    error_message: usage.subtype.clone(),
-                                                    retry_after_sec: None,
-                                                    quota_headers: None,
-                                                    cooldown_scope: None,
-                                                    exit_id: st.exit_id.clone(),
-                                                    ..Default::default()
-                                                },
-                                                Some(ttft_ms),
-                                            );
-                                        } else {
-                                            let total_tok = usage.input_tokens
-                                                + usage.output_tokens
-                                                + usage.cache_read_tokens
-                                                + usage.cache_creation_tokens;
-                                            let _ =
-                                                g.release_ok(Some(ttft_ms), Some(total_tok), None);
-                                        }
-                                    }
-                                    st.billing
-                                        .record_outcome(
-                                            st.status,
-                                            Some(&usage),
-                                            usage.is_error.then_some("agent_session_error"),
-                                            None,
-                                            st.debug_resp_tap.take(),
-                                        )
-                                        .await;
-                                }
-                            }
-                            Some(AgentSessionStreamEvent::Error {
-                                status: err_status,
-                                code,
-                                message,
-                            }) => {
-                                st.finished = true;
-                                let frame = format!(
-                                    "{}\n",
-                                    json!({
-                                        "type": "error",
-                                        "error": { "code": code, "message": message }
-                                    })
-                                );
-                                if let Some(tap) = st.debug_resp_tap.as_mut() {
-                                    tap.status = err_status;
-                                    tap.push_bytes(frame.as_bytes());
-                                }
-                                if !st.billed {
-                                    st.billed = true;
-                                    if let Some(g) = st.guard.take() {
-                                        let _ = g.release_failure(
-                                            ReleaseOutcome::Error,
-                                            FailureReport {
-                                                http_status: err_status,
-                                                error_class: ErrorClass::Server5xx,
-                                                error_signature: Some(code.to_string()),
-                                                error_message: Some(message.clone()),
-                                                retry_after_sec: None,
-                                                quota_headers: None,
-                                                cooldown_scope: None,
-                                                exit_id: st.exit_id.clone(),
-                                                ..Default::default()
-                                            },
-                                            None,
-                                        );
-                                    }
-                                    st.billing
-                                        .record_outcome(
-                                            err_status,
-                                            None,
-                                            Some(code.as_str()),
-                                            Some(message.as_str()),
-                                            st.debug_resp_tap.take(),
-                                        )
-                                        .await;
-                                }
-                                return Some((Ok::<Bytes, Infallible>(Bytes::from(frame)), st));
-                            }
-                            None => {
-                                st.finished = true;
-                                if let Some(g) = st.guard.take() {
-                                    if (200..300).contains(&st.status) {
-                                        let _ = g.release_ok(None, None, None);
-                                    } else {
-                                        let _ =
-                                            g.release_aborted(Some("agent stream eof".to_owned()));
-                                    }
-                                }
-                                if !st.billed {
-                                    st.billed = true;
-                                    st.billing
-                                        .record_outcome(
-                                            st.status,
-                                            None,
-                                            None,
-                                            None,
-                                            st.debug_resp_tap.take(),
-                                        )
-                                        .await;
-                                }
-                                return None;
-                            }
-                        }
-                    }
-                });
+                );
 
                 let mut builder = Response::builder()
                     .status(status)
@@ -4055,7 +4130,7 @@ async fn handle_agent_sessions_http_inner(
                     builder = builder.header("x-claude-code-session-id", hv);
                 }
                 return builder
-                    .body(Body::from_stream(body_stream))
+                    .body(stream_body)
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(dispatch_err) => {
@@ -5052,5 +5127,242 @@ mod tests {
                 "expected {raw} NOT to match Agent Sessions"
             );
         }
+    }
+
+    struct NoopAgentOutcomeRecorder;
+
+    #[async_trait::async_trait]
+    impl AgentSessionOutcomeRecorder for NoopAgentOutcomeRecorder {
+        async fn record_outcome(
+            &self,
+            _status: u16,
+            _usage: Option<&AgentSessionTerminalUsage>,
+            _error_code: Option<&str>,
+            _error_message: Option<&str>,
+            _response_capture: Option<DebugResponseCapture>,
+        ) {
+        }
+    }
+
+    fn boot_single_vm_engine(node_key: &str) -> Arc<SchedulerEngine> {
+        let eng = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        eng.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-proxy-test"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: scheduler_proto::ConfigSnapshot {
+                config_version: 1,
+                pools: vec![scheduler_proto::PoolConfig {
+                    id: CompactString::const_new("pool_agent"),
+                    members: vec![scheduler_proto::PoolMemberConfig {
+                        node_key: CompactString::from(node_key),
+                        node_type: scheduler_proto::NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm1"),
+                        enabled: true,
+                        member_role: scheduler_proto::MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                nodes: vec![scheduler_proto::BackendNodeConfig {
+                    node_key: CompactString::from(node_key),
+                    node_type: scheduler_proto::NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm1"),
+                    provider: scheduler_proto::Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+                    weight_tier: 8,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: scheduler_proto::NodeCapacityConfig {
+                        max_concurrency: 4,
+                        max_rpm: Some(100),
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        eng
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_stream_ttft_records_first_chunk_not_total_duration() {
+        let node_key = "claude_vm:vm1";
+        let eng = boot_single_vm_engine(node_key);
+        let acq = eng
+            .acquire(AcquireRequest {
+                request_id: CompactString::const_new("req-agent-ttft-1"),
+                origin_pool_id: CompactString::const_new("pool_agent"),
+                model: CompactString::const_new("claude-sonnet-4"),
+                model_family: ModelFamily::Claude,
+                session_id: CompactString::const_new("s-agent-ttft-1"),
+                api_key_scope: ApiKeyScope {
+                    api_key_id: CompactString::const_new("key-1"),
+                    allowed_pool_ids: vec![CompactString::const_new("pool_agent")],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let guard = LeaseGuard::with_node(
+            Arc::clone(&eng),
+            acq.lease_id.clone(),
+            acq.selected_node.node_key.clone(),
+        );
+        let _ = guard.commit();
+
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let inflight = handover.track_request();
+        let conc_permit = ConcurrencyPermit::new("key-1", "slot-1", None);
+        let started_at = Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+
+        let producer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tx.send(AgentSessionStreamEvent::Chunk(Bytes::from_static(
+                b"data: {\"type\":\"assistant\"}\n\n",
+            )))
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+            tx.send(AgentSessionStreamEvent::TerminalUsage(
+                AgentSessionTerminalUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+            tx.send(AgentSessionStreamEvent::Chunk(Bytes::from_static(
+                b"data: {\"type\":\"result\"}\n\n",
+            )))
+            .await
+            .unwrap();
+        });
+
+        let first_event = rx.recv().await;
+        let initial_first_chunk_ms =
+            agent_stream_initial_first_chunk_ms(first_event.as_ref(), started_at);
+        let body = build_agent_session_body_stream(
+            rx,
+            first_event,
+            initial_first_chunk_ms,
+            guard,
+            None,
+            inflight,
+            conc_permit,
+            NoopAgentOutcomeRecorder,
+            started_at,
+            None,
+            200,
+        );
+        let collected = body.collect().await.unwrap().to_bytes();
+        assert!(!collected.is_empty());
+        producer.await.unwrap();
+
+        let q = eng
+            .node_quality(node_key)
+            .expect("terminal usage must report node quality");
+        let ttft = q
+            .ttft_ms
+            .expect("first chunk arrival must record a positive TTFT sample");
+        assert!(
+            ttft < 90.0,
+            "ttft_ms ({ttft}ms) must reflect first Chunk delay (~20ms), not total stream duration (~160ms)"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_stream_without_chunk_does_not_fabricate_ttft_from_total_duration() {
+        let node_key = "claude_vm:vm1";
+        let eng = boot_single_vm_engine(node_key);
+        let acq = eng
+            .acquire(AcquireRequest {
+                request_id: CompactString::const_new("req-agent-ttft-2"),
+                origin_pool_id: CompactString::const_new("pool_agent"),
+                model: CompactString::const_new("claude-sonnet-4"),
+                model_family: ModelFamily::Claude,
+                session_id: CompactString::const_new("s-agent-ttft-2"),
+                api_key_scope: ApiKeyScope {
+                    api_key_id: CompactString::const_new("key-2"),
+                    allowed_pool_ids: vec![CompactString::const_new("pool_agent")],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let guard = LeaseGuard::with_node(
+            Arc::clone(&eng),
+            acq.lease_id.clone(),
+            acq.selected_node.node_key.clone(),
+        );
+        let _ = guard.commit();
+
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let inflight = handover.track_request();
+        let conc_permit = ConcurrencyPermit::new("key-2", "slot-1", None);
+        let started_at = Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+
+        let producer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            tx.send(AgentSessionStreamEvent::TerminalUsage(
+                AgentSessionTerminalUsage {
+                    input_tokens: 10,
+                    output_tokens: 0,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        });
+
+        let first_event = rx.recv().await;
+        let initial_first_chunk_ms =
+            agent_stream_initial_first_chunk_ms(first_event.as_ref(), started_at);
+        let body = build_agent_session_body_stream(
+            rx,
+            first_event,
+            initial_first_chunk_ms,
+            guard,
+            None,
+            inflight,
+            conc_permit,
+            NoopAgentOutcomeRecorder,
+            started_at,
+            None,
+            200,
+        );
+        let _ = body.collect().await.unwrap();
+        producer.await.unwrap();
+
+        let q = eng
+            .node_quality(node_key)
+            .expect("terminal usage must record sample");
+        assert_eq!(q.samples, 1);
+        assert_eq!(
+            q.ttft_ms, None,
+            "stream with TerminalUsage and no prior Chunk must not fabricate TTFT from total duration"
+        );
     }
 }

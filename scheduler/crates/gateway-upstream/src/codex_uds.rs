@@ -130,7 +130,7 @@ struct ResolvedCodexTarget {
     is_shared: bool,
 }
 
-fn is_codex_per_slot_mode() -> bool {
+pub fn is_codex_per_slot_mode() -> bool {
     std::env::var("KIN_CODEX_KERNEL_MODE")
         .ok()
         .map(|s| {
@@ -140,6 +140,163 @@ fn is_codex_per_slot_mode() -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+/// Response from an internal JSON control/admin call against `kin-codex-kernel` over UDS
+/// (used by `CodexKernelSupervisor` for `/internal/health`, `/internal/v1/describe`,
+/// `/internal/v1/accounts*`, credential push, and refresh ops).
+#[derive(Clone, Debug)]
+pub struct CodexUdsJsonResponse {
+    pub status: u16,
+    pub ok: bool,
+    pub json: Option<serde_json::Value>,
+    pub raw: String,
+    pub error: Option<String>,
+}
+
+impl CodexUdsJsonResponse {
+    pub fn transport_err(msg: impl Into<String>) -> Self {
+        Self {
+            status: 0,
+            ok: false,
+            json: None,
+            raw: String::new(),
+            error: Some(msg.into()),
+        }
+    }
+}
+
+/// Read an internal bearer/token file (`internal.token` / `codex-shared-kernel.token`),
+/// returning the trimmed non-empty token string.
+pub fn read_codex_token_file(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Perform a bounded JSON HTTP/1.1 request over a `kin-codex-kernel` Unix Domain Socket.
+/// Reuses the exact header contract (`x-kin-internal-token` + `x-internal-token`) and
+/// bounded body collection of `CodexUdsClient`.
+pub async fn codex_uds_json_request(
+    sock_path: &Path,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+) -> CodexUdsJsonResponse {
+    let connect_fut = UnixStream::connect(sock_path);
+    let stream = match tokio::time::timeout(timeout, connect_fut).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return CodexUdsJsonResponse::transport_err(format!("uds connect failed: {e}"));
+        }
+        Err(_) => {
+            return CodexUdsJsonResponse::transport_err(format!(
+                "uds connect timed out after {}ms",
+                timeout.as_millis()
+            ));
+        }
+    };
+
+    let (mut sender, conn) = match tokio::time::timeout(
+        timeout,
+        http1::Builder::new().handshake(TokioIo::new(stream)),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            return CodexUdsJsonResponse::transport_err(format!("uds handshake failed: {e}"));
+        }
+        Err(_) => {
+            return CodexUdsJsonResponse::transport_err(format!(
+                "uds handshake timed out after {}ms",
+                timeout.as_millis()
+            ));
+        }
+    };
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let payload_bytes = match body {
+        Some(v) => match serde_json::to_vec(v) {
+            Ok(b) => Bytes::from(b),
+            Err(e) => {
+                return CodexUdsJsonResponse::transport_err(format!("serialize json failed: {e}"));
+            }
+        },
+        None => Bytes::new(),
+    };
+
+    let mut req_builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, "localhost")
+        .header(CONNECTION, "close");
+    if !payload_bytes.is_empty() {
+        req_builder = req_builder
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, payload_bytes.len().to_string());
+    }
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(hv) = HeaderValue::from_str(tok) {
+            req_builder = req_builder
+                .header(HEADER_KIN_INTERNAL_TOKEN, hv.clone())
+                .header(HEADER_INTERNAL_TOKEN, hv);
+        }
+    }
+
+    let req = match req_builder.body(Full::new(payload_bytes)) {
+        Ok(r) => r,
+        Err(e) => {
+            return CodexUdsJsonResponse::transport_err(format!("build request failed: {e}"));
+        }
+    };
+
+    let resp = match tokio::time::timeout(timeout, sender.send_request(req)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return CodexUdsJsonResponse::transport_err(format!("uds request failed: {e}"));
+        }
+        Err(_) => {
+            return CodexUdsJsonResponse::transport_err(format!(
+                "uds request timed out after {}ms",
+                timeout.as_millis()
+            ));
+        }
+    };
+
+    let status = resp.status().as_u16();
+    let mut body_stream = CodexBodyStream::Uds {
+        incoming: resp.into_body(),
+        idle_timeout: timeout,
+        finished: false,
+    };
+    let bytes = match body_stream.collect_bounded(MAX_ACCOUNT_LIST_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            return CodexUdsJsonResponse::transport_err(format!("uds read failed: {e}"));
+        }
+    };
+    let raw = String::from_utf8_lossy(&bytes).into_owned();
+    let json = if raw.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(&raw).ok()
+    };
+    CodexUdsJsonResponse {
+        status,
+        ok: (200..300).contains(&status),
+        json,
+        raw,
+        error: None,
+    }
 }
 
 fn extract_token_from_text(raw: &str) -> Option<Arc<str>> {

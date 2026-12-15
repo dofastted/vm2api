@@ -73,12 +73,37 @@ pub async fn refresh(
     };
     let rt = Arc::clone(&cx.rt);
     if vm2_slot::kind::is_codex_vm(&from_serde(&vm)) {
-        // Codex slots are out of scope (P6-05); Node's answer for a GPT slot without a refresh token.
-        return err(
-            400,
-            "credential_mode_unsupported",
-            "GPT 槽没有 refresh_token，请重新导入 OAuth",
-        );
+        return match rt.codex_refresh_credential(&vm).await {
+            Ok(data) => {
+                rt.invalidate_live_credentials();
+                let acct = path(Some(&vm), &["codex", "chatgpt_account_id"])
+                    .filter(|v| truthy(Some(v)))
+                    .map(|v| string_or_empty(Some(v)))
+                    .unwrap_or_else(|| id.clone());
+                rt.clear_auth_cooldowns(&id, &acct);
+                rt.lifecycle(TrackerCall::CredentialRefresh {
+                    slot_id: id.clone(),
+                    provider: "openai".into(),
+                    ok: true,
+                });
+                ok(data)
+            }
+            Err(e) => {
+                rt.lifecycle(TrackerCall::CredentialRefresh {
+                    slot_id: id.clone(),
+                    provider: "openai".into(),
+                    ok: false,
+                });
+                if let Some(data) = e.data {
+                    json(
+                        super::st(e.status),
+                        &json!({ "ok": false, "error": { "code": e.code, "message": e.message }, "data": data }),
+                    )
+                } else {
+                    err(e.status, &e.code, &e.message)
+                }
+            }
+        };
     }
     let mode = string_or_empty(path(Some(&vm), &["claude", "mode"]));
     if is_api_key_mode(&mode) {

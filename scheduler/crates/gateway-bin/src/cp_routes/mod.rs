@@ -8,12 +8,16 @@
 pub mod api_endpoints;
 pub mod artifacts;
 pub mod codex_catalog;
+pub mod codex_cred_runtime;
 pub mod inference_extra;
 pub mod integration_v1;
 pub mod jev_ops;
 pub mod other_routes;
 pub mod vm_codex;
 
+use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
+use crate::codex_supervisor::CodexKernelSupervisor;
+use crate::handover::HandoverCoordinator;
 use axum::routing::MethodRouter;
 use reqwest::Client;
 use scheduler_core::SchedulerEngine;
@@ -50,6 +54,9 @@ pub struct CpRoutesState {
     pub jev_health: Arc<JudgeHealth>,
     pub resync_wake: Option<Arc<Notify>>,
     pub http_direct: Client,
+    pub codex_supervisor: Arc<CodexKernelSupervisor>,
+    pub handover: Arc<HandoverCoordinator>,
+    pub cooldown_revalidator: Arc<CodexCooldownRevalidator>,
 }
 
 impl CpRoutesState {

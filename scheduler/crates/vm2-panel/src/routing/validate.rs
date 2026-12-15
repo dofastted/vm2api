@@ -70,19 +70,199 @@ pub fn notify(body: &Value) -> VResult {
     Ok(())
 }
 
-/// codex-route.mjs:97 `validateInferenceWebsocketPatch` (the `codex` half is not ported: Codex
-/// is dropped, DIFFERENCES.md P5-R1).
+fn validate_enabled_toggle(raw: Option<&Value>, path: &str, code: &str) -> VResult {
+    let Some(obj) = plain_object(raw) else {
+        return Err(bad(code, format!("{path} 必须是对象")));
+    };
+    if obj.contains_key("enabled") && !is_bool(obj.get("enabled")) {
+        return Err(bad(code, format!("{path}.enabled 必须是布尔")));
+    }
+    Ok(())
+}
+
+fn is_codex_semver3(raw: &str) -> bool {
+    let stripped = raw
+        .strip_prefix('v')
+        .or_else(|| raw.strip_prefix('V'))
+        .unwrap_or(raw);
+    let parts: Vec<&str> = stripped.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// codex-route.mjs:124 `validateInferenceWebsocketPatch` (both `websocket` and `codex` sections).
 pub fn websocket(body: &Value) -> VResult {
     let Some(b) = plain_object(Some(body)) else {
         return Ok(());
     };
     if b.contains_key("websocket") {
-        let ws = b.get("websocket");
-        let Some(w) = plain_object(ws) else {
-            return Err(bad("invalid_websocket", "websocket 必须是对象"));
+        validate_enabled_toggle(b.get("websocket"), "websocket", "invalid_websocket")?;
+    }
+    if !b.contains_key("codex") {
+        return Ok(());
+    }
+    let Some(codex) = plain_object(b.get("codex")) else {
+        return Err(bad("invalid_codex_websocket", "codex 必须是对象"));
+    };
+    if codex.contains_key("skip_session_gate") && !is_bool(codex.get("skip_session_gate")) {
+        return Err(bad(
+            "invalid_codex_skip_session_gate",
+            "codex.skip_session_gate 必须是布尔",
+        ));
+    }
+    if codex.contains_key("official_passthrough") && !is_bool(codex.get("official_passthrough")) {
+        return Err(bad(
+            "invalid_codex_passthrough",
+            "codex.official_passthrough 必须是布尔",
+        ));
+    }
+    if codex.contains_key("websocket") {
+        validate_enabled_toggle(
+            codex.get("websocket"),
+            "codex.websocket",
+            "invalid_codex_websocket",
+        )?;
+    }
+    if let Some(tr) = codex.get("upstream_transport") {
+        if !matches!(tr, Value::String(s) if matches!(s.as_str(), "prefer_websocket" | "http")) {
+            return Err(bad(
+                "invalid_upstream_transport",
+                "codex.upstream_transport 必须是 prefer_websocket 或 http",
+            ));
+        }
+    }
+    if let Some(ver) = codex.get("catalog_client_version") {
+        let Some(s) = ver.as_str() else {
+            return Err(bad(
+                "invalid_catalog_client_version",
+                "codex.catalog_client_version 必须是字符串",
+            ));
         };
-        if w.contains_key("enabled") && !is_bool(w.get("enabled")) {
-            return Err(bad("invalid_websocket", "websocket.enabled 必须是布尔"));
+        let t = trim(s);
+        if t.is_empty() || (!t.eq_ignore_ascii_case("auto") && !is_codex_semver3(t)) {
+            return Err(bad(
+                "invalid_catalog_client_version",
+                "codex.catalog_client_version 必须是 auto 或语义版本号（例如 0.170.0 / v0.170.0）",
+            ));
+        }
+    }
+    if let Some(ua_val) = codex.get("user_agent") {
+        let Some(s) = ua_val.as_str() else {
+            return Err(bad(
+                "invalid_user_agent",
+                "codex.user_agent 必须是非空字符串",
+            ));
+        };
+        let ua = trim(s);
+        if ua.is_empty() {
+            return Err(bad(
+                "invalid_user_agent",
+                "codex.user_agent 必须是非空字符串",
+            ));
+        }
+        let bad_ctrl = ua
+            .bytes()
+            .any(|b| b <= 0x08 || (0x0a..=0x1f).contains(&b) || b == 0x7f);
+        if ua.len() > 512 || bad_ctrl {
+            return Err(bad(
+                "invalid_user_agent",
+                "codex.user_agent 包含非法字符或超过 512 字节",
+            ));
+        }
+    }
+    if codex.contains_key("client_features") {
+        validate_enabled_toggle(
+            codex.get("client_features"),
+            "codex.client_features",
+            "invalid_client_features",
+        )?;
+    }
+    if codex.contains_key("analytics") {
+        validate_enabled_toggle(
+            codex.get("analytics"),
+            "codex.analytics",
+            "invalid_codex_analytics",
+        )?;
+    }
+    if let Some(p) = codex.get("pool") {
+        let Some(pool) = plain_object(Some(p)) else {
+            return Err(bad("invalid_codex_pool", "codex.pool 必须是对象"));
+        };
+        if let Some(strat) = pool
+            .get("strategy")
+            .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        {
+            let s = strat.as_str().map(|x| lower(trim(x))).unwrap_or_default();
+            if !matches!(
+                s.as_str(),
+                "balanced" | "fill" | "cache_first" | "least_inflight_swrr" | "round_robin"
+            ) {
+                return Err(bad(
+                    "invalid_codex_pool",
+                    "codex.pool.strategy 必须是 balanced、fill 或 cache_first",
+                ));
+            }
+        }
+    }
+    if let Some(q) = codex.get("quota") {
+        let Some(qm) = plain_object(Some(q)) else {
+            return Err(bad("invalid_codex_quota", "codex.quota must be an object"));
+        };
+        for (k, v) in qm {
+            match k.as_str() {
+                "limit_5h" | "limit_7d" => {
+                    let ok = matches!(v, Value::Number(n) if n.as_f64().is_some_and(|f| f.is_finite() && (0.3..=1.0).contains(&f)));
+                    if !ok {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            format!("codex.quota.{k} must be between 0.3 and 1"),
+                        ));
+                    }
+                }
+                "max_concurrency" => {
+                    let ok = matches!(int_of(Some(v)), Some(n) if (1.0..=256.0).contains(&n));
+                    if !ok {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.max_concurrency must be between 1 and 256",
+                        ));
+                    }
+                }
+                "max_rpm" => {
+                    let ok = matches!(int_of(Some(v)), Some(n) if (0.0..=1_000_000.0).contains(&n));
+                    if !ok {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.max_rpm must be between 0 and 1000000",
+                        ));
+                    }
+                }
+                "max_sessions" => {
+                    let ok = matches!(int_of(Some(v)), Some(n) if (0.0..=256.0).contains(&n));
+                    if !ok {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.max_sessions must be between 0 and 256",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(bad(
+                        "invalid_codex_quota",
+                        format!("codex.quota.{k} is not supported"),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(mm) = codex.get("model_mappings") {
+        if plain_object(Some(mm)).is_none() {
+            return Err(bad(
+                "invalid_codex_model_mappings",
+                "codex.model_mappings 必须是对象",
+            ));
         }
     }
     Ok(())
@@ -1398,6 +1578,31 @@ pub fn craggemini_inbound(compat: &Value) -> Vec<String> {
             }
             other => problems.push(format!(
                 "craggemini_system_placement 必须是 contents / system_prompt_append，收到 {}",
+                tpl(other)
+            )),
+        }
+    }
+    let ca = c.get("craggemini_custom_agent_profile");
+    if !is_nullish(ca) {
+        match ca {
+            Some(Value::String(raw)) => {
+                let t = trim(raw);
+                match gateway_sanitize::gemini_waf::custom_agent_profile_problem(t) {
+                    _ if t.is_empty() => {}
+                    Some("format") => problems.push(format!(
+                        "craggemini_custom_agent_profile 必须匹配 ^[a-z0-9][a-z0-9_-]{{0,63}}$（小写字母或数字开头，仅含小写字母/数字/下划线/连字符，最长 64 字符），收到 {t}"
+                    )),
+                    Some("reserved") => problems.push(format!(
+                        "craggemini_custom_agent_profile 不能使用保留名称，收到 {t}"
+                    )),
+                    Some(_) => problems.push(format!(
+                        "craggemini_custom_agent_profile 不能包含第三方品牌名，收到 {t}"
+                    )),
+                    None => {}
+                }
+            }
+            other => problems.push(format!(
+                "craggemini_custom_agent_profile 必须是字符串，收到 {}",
                 tpl(other)
             )),
         }

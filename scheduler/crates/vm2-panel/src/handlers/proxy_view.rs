@@ -1,10 +1,6 @@
 //! Panel views of proxy rows: `publicProxy`, `snapshot`, `panelSnapshot`, `getConfig`
 //! (`vm/proxy-pool.mjs:732-739,1160-1302`) and the panel annotations of `vm/local-proxy-nodes.mjs`
 //! (`canRevealClusterNodes`, `nodeNameOf`, `annotateProbeSites`, `annotatePublicLocalProxy`).
-//!
-//! Rows are the in-memory pool rows (`vm2_slot::proxy_pool::Pool`); the GPT (`codex`) seat
-//! counters are kept in the view for byte equality but are always 0 (GPT slots are not part of the
-//! Rust rewrite, so no slot is ever of kind `codex`).
 
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -42,6 +38,20 @@ impl SlotFacts<'_> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
         )
+    }
+
+    fn is_codex_vm_id(&self, vm_id: &str) -> bool {
+        self.vms
+            .iter()
+            .find(|v| v.get("id").and_then(Value::as_str) == Some(vm_id))
+            .is_some_and(crate::handlers::slots::summary::is_codex_vm_val)
+    }
+
+    fn bound_codex_ids(&self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter(|id| self.is_codex_vm_id(id))
+            .cloned()
+            .collect()
     }
 
     fn node_ids(&self) -> Vec<String> {
@@ -351,11 +361,13 @@ pub fn public_proxy(
         "bound_vm_id".into(),
         ids.first().map_or(Value::Null, |s| json!(s)),
     );
+    let codex_ids = facts.bound_codex_ids(&ids);
+    let claude_count = ids.len().saturating_sub(codex_ids.len());
     o.insert("bound_vm_ids".into(), json!(ids));
     o.insert("bound_count".into(), json!(ids.len()));
-    o.insert("bound_claude_count".into(), json!(ids.len()));
-    o.insert("bound_codex_count".into(), json!(0));
-    o.insert("bound_codex_vm_ids".into(), json!([]));
+    o.insert("bound_claude_count".into(), json!(claude_count));
+    o.insert("bound_codex_count".into(), json!(codex_ids.len()));
+    o.insert("bound_codex_vm_ids".into(), json!(codex_ids));
     o.insert("bind_limit".into(), num(limit));
     o.insert("bind_limit_codex".into(), num(codex_limit));
     o.insert("consecutive_failures".into(), consecutive_failures(p));
@@ -637,7 +649,10 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
             if !enabled(p) || status(p) == "dead" {
                 return false;
             }
-            (bound_ids(p).len() as f64) < limit || 0.0 < codex_limit
+            let ids = bound_ids(p);
+            let codex_count = input.facts.bound_codex_ids(&ids).len();
+            let claude_count = ids.len().saturating_sub(codex_count);
+            (claude_count as f64) < limit || (codex_count as f64) < codex_limit
         })
         .count();
     let bound = proxies.iter().filter(|p| !bound_ids(p).is_empty()).count();
@@ -649,7 +664,14 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
         .iter()
         .filter(|p| enabled(p) && status(p) == "ok")
         .count();
-    let slots_used: usize = proxies.iter().map(|p| bound_ids(p).len()).sum();
+    let mut slots_used: usize = 0;
+    let mut codex_slots_used: usize = 0;
+    for p in &proxies {
+        let ids = bound_ids(p);
+        let codex_count = input.facts.bound_codex_ids(&ids).len();
+        codex_slots_used += codex_count;
+        slots_used += ids.len().saturating_sub(codex_count);
+    }
     let total = proxies.len();
     let mut out = Map::new();
     out.insert(
@@ -669,7 +691,7 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
             "probing": input.probing,
             "slots_used": slots_used,
             "slots_cap": num(total as f64 * limit),
-            "codex_slots_used": 0,
+            "codex_slots_used": codex_slots_used,
             "codex_slots_cap": num(total as f64 * codex_limit),
             "bind_limit": num(limit),
             "bind_limit_codex": num(codex_limit),

@@ -1,4 +1,4 @@
-//! The unified computer identity of a Gemini environment —
+//! The unified computer identity of a Gemini or Codex environment —
 //! identity/unified-identity.mjs: `sanitizeComputerProfileForApi` (:1039),
 //! `readComputerProfile` (:635), `collectComputerSystemFiles` (:581),
 //! `materializeUnifiedComputerIdentity` (:1313) with its helpers
@@ -8,10 +8,6 @@
 //! `cloneSafeIdentityValue`), and identity/slot-computer.mjs
 //! `syncComputerSystemTimezone` (:573) with `readValidatedZoneinfoBytes` /
 //! `overwriteRegularFileInPlaceOrCreate`.
-//!
-//! Only the Gemini provider is ported (Codex removed, user decision 12-10):
-//! a profile whose `provider` is `codex` / `openai` is sanitized and
-//! materialized in the Gemini shape (DIFFERENCES S2-3).
 
 use std::fs;
 use std::io::{Seek as _, Write as _};
@@ -27,6 +23,9 @@ use super::profile::clone_safe;
 
 pub const UNIFIED_IDENTITY_SCHEMA_VERSION: f64 = 1.0;
 pub const DEFAULT_UNIFIED_PLATFORM: &str = "windows";
+pub const CODEX_DEFAULT_PLATFORM: &str = "linux";
+pub const CODEX_MACHINE_ARCH: &str = "x86_64";
+pub const CODEX_SUPPORTED_OS_IDS: [&str; 3] = ["debian", "ubuntu", "fedora"];
 pub const COMPUTER_PROFILE_FILENAME: &str = "computer-profile.json";
 /// `DEFAULT_TIMEZONE` (core/timezone.mjs).
 pub const DEFAULT_TIMEZONE: &str = "America/Los_Angeles";
@@ -417,9 +416,28 @@ pub(super) fn pick_fallback_geo(seed: Option<&JsValue>, r: &dyn MachineRandom) -
     )
 }
 
-/// `normalizeAccountMeta(account, 'gemini')`.
-pub(super) fn normalize_account_meta(src: &JsObject) -> JsObject {
+/// `normalizeProvider(provider)`: `codex` / `openai` → `codex`, else `gemini`.
+pub(super) fn normalize_provider(v: Option<&JsValue>) -> &'static str {
+    match js_trim(&str_nullish(v)).to_lowercase().as_str() {
+        "codex" | "openai" => "codex",
+        _ => "gemini",
+    }
+}
+
+/// `normalizeAccountMeta(account, provider)`.
+pub(super) fn normalize_account_meta(src: &JsObject, provider: &str) -> JsObject {
     let mut o = JsObject::new();
+    if provider == "codex" {
+        o.set(
+            "email",
+            clean_text(or(&[src.get("email"), src.get("principal_email")])),
+        );
+        o.set(
+            "chatgpt_account_id",
+            clean_text(or(&[src.get("chatgpt_account_id"), src.get("account_id")])),
+        );
+        return o;
+    }
     o.set(
         "principal_email",
         clean_text(or(&[src.get("principal_email"), src.get("email")])),
@@ -459,9 +477,10 @@ fn rev_of(v: Option<&JsValue>, min1: bool) -> f64 {
     }
 }
 
-/// `sanitizeComputerProfileForApi(profile)` (Gemini shape).
+/// `sanitizeComputerProfileForApi(profile)` (Gemini and Codex shapes).
 pub fn sanitize_computer_profile_for_api(profile: &JsValue) -> Option<JsObject> {
     let p = plain(Some(profile))?;
+    let is_codex = normalize_provider(p.get("provider")) == "codex";
     let obj_of = |k: &str| -> JsObject {
         match p.get(k) {
             Some(JsValue::Object(o)) => o.clone(),
@@ -492,6 +511,81 @@ pub fn sanitize_computer_profile_for_api(profile: &JsValue) -> Option<JsObject> 
         }
         _ => JsValue::Null,
     };
+    if is_codex {
+        let codex_os_rel = match device.get("os_release") {
+            Some(JsValue::Object(rel)) => {
+                let mut o = JsObject::new();
+                o.set("id", clean_text(rel.get("id")));
+                o.set("version_id", clean_text(rel.get("version_id")));
+                JsValue::Object(o)
+            }
+            _ => JsValue::Null,
+        };
+        let mut out = JsObject::new();
+        out.set(
+            "schema_version",
+            num_or(p.get("schema_version"), UNIFIED_IDENTITY_SCHEMA_VERSION),
+        );
+        out.set("provider", "codex");
+        out.set(
+            "platform",
+            clean_str(p.get("platform")).unwrap_or_else(|| CODEX_DEFAULT_PLATFORM.into()),
+        );
+        out.set("fingerprint_rev", rev_of(p.get("fingerprint_rev"), false));
+        out.set("created_at", clean_text(p.get("created_at")));
+        out.set("updated_at", clean_text(p.get("updated_at")));
+        let mut e = JsObject::new();
+        e.set("bound_ip", clean_text(egress.get("bound_ip")));
+        e.set(
+            "request_ip_address",
+            clean_text(egress.get("request_ip_address")),
+        );
+        e.set("geo", geo);
+        out.set("egress", e);
+        let mut d = JsObject::new();
+        for k in [
+            "hostname",
+            "mac_address",
+            "machine_id",
+            "hardware_uuid",
+            "hardware_identifier",
+            "device_fingerprint",
+            "installation_id",
+            "source_profile",
+            "os_id",
+            "os_name",
+            "os_version",
+        ] {
+            d.set(k, clean_text(device.get(k)));
+        }
+        d.set("os_release", codex_os_rel);
+        d.set(
+            "machine",
+            clean_str(device.get("machine")).unwrap_or_else(|| CODEX_MACHINE_ARCH.into()),
+        );
+        d.set("term", clean_text(device.get("term")));
+        d.set("timezone", clean_text(device.get("timezone")));
+        d.set("locale", clean_text(device.get("locale")));
+        out.set("device", d);
+        let mut a = JsObject::new();
+        a.set(
+            "email",
+            clean_text(or(&[account.get("email"), account.get("principal_email")])),
+        );
+        a.set(
+            "chatgpt_account_id",
+            clean_text(account.get("chatgpt_account_id")),
+        );
+        out.set("account", a);
+        let mut t = JsObject::new();
+        t.set(
+            "enabled",
+            bool_or(telemetry.get("enabled"), JsValue::Bool(false)),
+        );
+        t.set("mode", normalize_telemetry_mode(telemetry.get("mode")));
+        out.set("telemetry", t);
+        return Some(out);
+    }
     let mut out = JsObject::new();
     out.set(
         "schema_version",
@@ -1077,11 +1171,14 @@ pub fn materialize_unified_computer_identity(
         .or_else(|| normalize_ip(a.proxy_geo.as_ref().and_then(|g| g.get("ip"))))
         .or_else(|| normalize_ip(prev_egress.get("request_ip_address")))
         .or_else(|| bound_ip.clone());
+    let provider_src = or(&[a.provider.as_ref(), base.get("provider")]);
+    let provider = normalize_provider(provider_src);
+    let is_codex = provider == "codex";
     let prev_tel = plain(base.get("telemetry")).cloned().unwrap_or_default();
     let tel_enabled = match (&a.telemetry_enabled, prev_tel.get("enabled")) {
         (Some(JsValue::Bool(b)), _) => *b,
         (_, Some(JsValue::Bool(b))) => *b,
-        _ => true,
+        _ => !is_codex,
     };
     let tel_mode = if a.telemetry_mode.is_some() {
         normalize_telemetry_mode(a.telemetry_mode.as_ref())
@@ -1097,9 +1194,9 @@ pub fn materialize_unified_computer_identity(
                     merged.set(k, v.clone());
                 }
             }
-            normalize_account_meta(&merged)
+            normalize_account_meta(&merged, provider)
         }
-        None => normalize_account_meta(&prev_account),
+        None => normalize_account_meta(&prev_account, provider),
     };
     base.remove("seed_id");
     let mut next = base.clone();
@@ -1107,10 +1204,16 @@ pub fn materialize_unified_computer_identity(
         "schema_version",
         num_or(base.get("schema_version"), UNIFIED_IDENTITY_SCHEMA_VERSION),
     );
-    next.set("provider", "gemini");
+    next.set("provider", provider);
     next.set(
         "platform",
-        clean_str(base.get("platform")).unwrap_or_else(|| DEFAULT_UNIFIED_PLATFORM.into()),
+        clean_str(base.get("platform")).unwrap_or_else(|| {
+            if is_codex {
+                CODEX_DEFAULT_PLATFORM.into()
+            } else {
+                DEFAULT_UNIFIED_PLATFORM.into()
+            }
+        }),
     );
     next.set("env_id", env_id.as_str());
     next.set("fingerprint_rev", rev_of(base.get("fingerprint_rev"), true));
@@ -1128,20 +1231,22 @@ pub fn materialize_unified_computer_identity(
         "request_ip_address",
         request_ip.map(JsValue::from).unwrap_or(JsValue::Null),
     );
-    eg.set(
-        "use_client_ip_as_quota_user",
-        bool_or(
-            prev_egress.get("use_client_ip_as_quota_user"),
-            JsValue::Bool(true),
-        ),
-    );
-    eg.set(
-        "block_in_embargoed_countries",
-        bool_or(
-            prev_egress.get("block_in_embargoed_countries"),
-            JsValue::Bool(false),
-        ),
-    );
+    if !is_codex {
+        eg.set(
+            "use_client_ip_as_quota_user",
+            bool_or(
+                prev_egress.get("use_client_ip_as_quota_user"),
+                JsValue::Bool(true),
+            ),
+        );
+        eg.set(
+            "block_in_embargoed_countries",
+            bool_or(
+                prev_egress.get("block_in_embargoed_countries"),
+                JsValue::Bool(false),
+            ),
+        );
+    }
     eg.set("geo", resolved_geo.clone());
     next.set("egress", eg);
     let mut dev = device.clone();
@@ -1165,13 +1270,15 @@ pub fn materialize_unified_computer_identity(
     let mut tel = prev_tel.clone();
     tel.set("enabled", tel_enabled);
     tel.set("mode", tel_mode);
-    tel.set(
-        "clearcut_per_device_sampling",
-        bool_or(
-            prev_tel.get("clearcut_per_device_sampling"),
-            JsValue::Bool(true),
-        ),
-    );
+    if !is_codex {
+        tel.set(
+            "clearcut_per_device_sampling",
+            bool_or(
+                prev_tel.get("clearcut_per_device_sampling"),
+                JsValue::Bool(true),
+            ),
+        );
+    }
     next.set("telemetry", tel);
 
     // Pre-validate systemFiles before touching the disk.

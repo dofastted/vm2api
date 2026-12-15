@@ -58,6 +58,8 @@ pub trait RoutingHooks: Send + Sync {
     fn health_probe(&self, _cfg: &Value) {}
     /// `getUsage()?.setConfig(usage_probe)`.
     fn usage_probe(&self, _cfg: &Value) {}
+    /// `getQuotaCooldownRevalidation()?.setConfig(quota_cooldown_revalidation)` (#4190).
+    fn quota_cooldown_revalidation(&self, _cfg: &Value) {}
     /// `getWarmup()?.setConfig(warmup)`.
     fn warmup(&self, _cfg: &Value) {}
     /// `getCragZombieGuard()?.setConfig(crag_zombie_guard)`.
@@ -98,6 +100,10 @@ pub trait RoutingHooks: Send + Sync {
     async fn gemini_apply(&self, _policy: &Value) -> Result<(f64, f64), String> {
         Err("gemini_host_unavailable".into())
     }
+    /// Background async broadcast of `default_system_prompt_mode` (`"zero"` | `"official_full"`)
+    /// to online Gemini slots (`PUT /internal/v1/policy` via `gemini-host` `apply-policy`)
+    /// when `compatibility.craggemini_persona_preset` changes.
+    fn gemini_default_prompt_mode_changed(&self, _mode: &str, _gemini_policy: &Value) {}
     /// `applyRoutingTierConcurrency(tiers)`.
     fn tier_concurrency(&self, _tiers: &Value) -> Value {
         json!({ "default": 0, "pro": 0, "max": 0, "skipped": 0 })
@@ -159,7 +165,8 @@ pub struct RoutingRuntime {
     log: Mutex<Vec<Value>>,
 }
 
-const GEMINI_WAF_ENV_NOTE: &str = "若进程环境变量 ABV_TEXT_DATA_URL_MODE 已显式设置，线上流量优先使用环境变量；未设置时使用面板配置的 gemini.waf_sanitizer.text_data_url_mode。";
+const GEMINI_WAF_ENV_NOTE: &str =
+    "若服务端已配置环境变量覆盖项，线上流量会优先使用环境变量；未配置时按面板当前选项生效。";
 
 fn catalogs() -> &'static Value {
     static C: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
@@ -293,6 +300,7 @@ impl RoutingRuntime {
             "oauth": { "captcha_solver": config::public_captcha_solver(prop(g("oauth"), "captcha_solver")) },
             "health_probe": config::normalize_health_probe(g("health_probe")),
             "usage_probe": config::normalize_usage_probe(g("usage_probe")),
+            "quota_cooldown_revalidation": config::normalize_quota_cooldown_revalidation(g("quota_cooldown_revalidation")),
             "warmup": config::normalize_warmup(g("warmup")),
             "dead_slot_reap": vm2_core::routing::normalize::normalize_dead_slot_reap_config(g("dead_slot_reap")),
             "notify": config::public_notify(g("notify")),
@@ -303,9 +311,8 @@ impl RoutingRuntime {
             "redaction_runtime": self.hooks.redaction_status(),
             "sessions": sessions,
         });
-        // Codex dropped (DIFFERENCES.md P5-R1): `codex` mirrors the stored block.
         if let Some(o) = data.as_object_mut() {
-            let codex = g("codex").cloned().unwrap_or(json!({}));
+            let codex = config::normalize_codex_routing(g("codex"));
             let mut ordered = serde_json::Map::new();
             for (k, v) in std::mem::take(o) {
                 if k == "gemini" {
@@ -432,6 +439,10 @@ impl RoutingRuntime {
         self.record("health_probe", g("health_probe"));
         self.hooks.usage_probe(&g("usage_probe"));
         self.record("usage_probe", g("usage_probe"));
+        let qcr =
+            config::normalize_quota_cooldown_revalidation(r.get("quota_cooldown_revalidation"));
+        self.hooks.quota_cooldown_revalidation(&qcr);
+        self.record("quota_cooldown_revalidation", qcr);
         self.hooks.warmup(&g("warmup"));
         self.record("warmup", g("warmup"));
         self.hooks.crag_zombie_guard(&g("crag_zombie_guard"));
@@ -533,6 +544,7 @@ impl RoutingRuntime {
         let prev_official = dv(&draft, "official_cc");
         let prev_health = dv(&draft, "health_probe");
         let prev_usage = dv(&draft, "usage_probe");
+        let prev_qcr = dv(&draft, "quota_cooldown_revalidation");
         let prev_warmup = dv(&draft, "warmup");
         let prev_zombie = dv(&draft, "crag_zombie_guard");
         let prev_reap = dv(&draft, "dead_slot_reap");
@@ -545,6 +557,18 @@ impl RoutingRuntime {
         let prev_audit = telemetry_audit_retention_days(&cur);
         let prev_default_enabled = is_true(prop(prop(c, "telemetry"), "default_enabled"));
         let prev_disable_ne = is_true(prop(prop(c, "telemetry"), "disable_nonessential_traffic"));
+        let prev_persona_preset = lower(trim(&to_js_string_or_empty(
+            prop(prop(c, "compatibility"), "persona_preset")
+                .or_else(|| prop(prop(c, "compatibility"), "crag_persona_preset")),
+        )));
+        let prev_craggemini_preset = normalize_craggemini_persona_preset(prop(
+            prop(c, "compatibility"),
+            "craggemini_persona_preset",
+        ));
+        let prev_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
+            prop(c, "compatibility"),
+            "craggemini_custom_agent_profile",
+        ));
 
         if let Some(st) = prop(b, "sticky").filter(|v| truthy(Some(v))) {
             let patch = plain_object(Some(st)).cloned().unwrap_or_default();
@@ -638,6 +662,15 @@ impl RoutingRuntime {
                 set(&mut nc, "persona_preset", v);
                 nc.shift_remove("crag_persona_preset");
             }
+            // Global zero linkage: transitioning global `persona_preset` into `zero` also turns
+            // `craggemini_persona_preset` to `zero` unless the patch explicitly sets it.
+            let next_persona_preset = lower(trim(&to_js_string_or_empty(nc.get("persona_preset"))));
+            if next_persona_preset == "zero"
+                && prev_persona_preset != "zero"
+                && !cpm.contains_key("craggemini_persona_preset")
+            {
+                set(&mut nc, "craggemini_persona_preset", s("zero"));
+            }
             if cpm.contains_key("cch_enabled") || is_nullish(nc.get("cch_enabled")) {
                 let v = not_false(nc.get("cch_enabled"));
                 set(&mut nc, "cch_enabled", Value::Bool(v));
@@ -666,6 +699,14 @@ impl RoutingRuntime {
                 );
                 set(&mut nc, "craggemini_system_placement", s(v));
             }
+            let ca = nc.get("craggemini_custom_agent_profile");
+            if cpm.contains_key("craggemini_custom_agent_profile")
+                || is_nullish(ca)
+                || trim(&to_js_string(ca)).is_empty()
+            {
+                let v = normalize_craggemini_custom_agent_profile(ca);
+                set(&mut nc, "craggemini_custom_agent_profile", s(&v));
+            }
             draft.insert("compatibility".into(), Value::Object(nc));
         }
         if let Some(v) = prop(b, "websocket").filter(|v| truthy(Some(v))) {
@@ -677,10 +718,9 @@ impl RoutingRuntime {
                 ))),
             );
         }
-        // `codex`: Codex dropped — a body `codex` block is merged verbatim (DIFFERENCES.md P5-R1).
         if let Some(v) = prop(b, "codex").filter(|v| truthy(Some(v))) {
-            let m = merge2(draft.get("codex").filter(|v| truthy(Some(v))), Some(v));
-            draft.insert("codex".into(), Value::Object(m));
+            let m = config::merge_codex_routing(draft.get("codex"), Some(v));
+            draft.insert("codex".into(), m);
         }
         if let Some(v) = prop(b, "gemini").filter(|v| truthy(Some(v))) {
             let m = config::merge_gemini_routing(draft.get("gemini"), Some(v));
@@ -778,6 +818,12 @@ impl RoutingRuntime {
                 config::normalize_usage_probe(Some(&m)),
             );
         }
+        if let Some(m) = shallow(&prev_qcr, "quota_cooldown_revalidation") {
+            draft.insert(
+                "quota_cooldown_revalidation".into(),
+                config::normalize_quota_cooldown_revalidation(Some(&m)),
+            );
+        }
         if let Some(m) = shallow(&prev_warmup, "warmup") {
             draft.insert("warmup".into(), config::normalize_warmup(Some(&m)));
         }
@@ -851,6 +897,8 @@ impl RoutingRuntime {
                 prev_audit,
                 prev_default_enabled,
                 prev_disable_ne,
+                prev_craggemini_preset,
+                &prev_craggemini_agent,
                 next_session_slots,
             )
             .await)
@@ -867,6 +915,8 @@ impl RoutingRuntime {
         prev_audit: f64,
         prev_default_enabled: bool,
         prev_disable_ne: bool,
+        prev_craggemini_preset: &str,
+        prev_craggemini_agent: &str,
         next_session_slots: f64,
     ) -> Applied {
         let b = Some(body);
@@ -880,6 +930,13 @@ impl RoutingRuntime {
         if present("usage_probe") {
             h.usage_probe(&r["usage_probe"]);
             self.record("usage_probe", r["usage_probe"].clone());
+        }
+        if present("quota_cooldown_revalidation") {
+            h.quota_cooldown_revalidation(&r["quota_cooldown_revalidation"]);
+            self.record(
+                "quota_cooldown_revalidation",
+                r["quota_cooldown_revalidation"].clone(),
+            );
         }
         if present("warmup") {
             h.warmup(&r["warmup"]);
@@ -1003,12 +1060,36 @@ impl RoutingRuntime {
             self.record("kernel_reload", json!({ "idle_only": true }));
             kernel_reload = num(n);
         }
+        let next_craggemini_preset = normalize_craggemini_persona_preset(prop(
+            prop(rv, "compatibility"),
+            "craggemini_persona_preset",
+        ));
+        let next_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
+            prop(rv, "compatibility"),
+            "craggemini_custom_agent_profile",
+        ));
+        let craggemini_preset_changed = next_craggemini_preset != prev_craggemini_preset
+            || next_craggemini_agent != prev_craggemini_agent;
+        let gemini_policy_with_mode = {
+            let mut m = spread(r.get("gemini").filter(|v| is_objlike(Some(v))));
+            set(
+                &mut m,
+                "default_system_prompt_mode",
+                s(next_craggemini_preset),
+            );
+            set(
+                &mut m,
+                "default_custom_agent_profile",
+                s(&next_craggemini_agent),
+            );
+            Value::Object(m)
+        };
         let gem = prop(b, "gemini");
         let gem_touches = truthy(gem)
             && is_objlike(gem)
             && plain_object(gem).is_some_and(|m| m.keys().any(|k| k != "waf_sanitizer"));
         let gemini_sync = if gem_touches {
-            let res = h.gemini_apply(&r["gemini"]).await;
+            let res = h.gemini_apply(&gemini_policy_with_mode).await;
             let v = match res {
                 Ok((u, t)) => {
                     json!({ "ok": true, "shards_updated": num(u), "shards_total": num(t) })
@@ -1018,6 +1099,19 @@ impl RoutingRuntime {
             self.record("gemini_apply", r["gemini"].clone());
             v
         } else {
+            if craggemini_preset_changed {
+                h.gemini_default_prompt_mode_changed(
+                    next_craggemini_preset,
+                    &gemini_policy_with_mode,
+                );
+                self.record(
+                    "gemini_prompt_mode_broadcast",
+                    json!({
+                        "default_system_prompt_mode": next_craggemini_preset,
+                        "default_custom_agent_profile": next_craggemini_agent,
+                    }),
+                );
+            }
             Value::Null
         };
         let concurrency = h.tier_concurrency(&r["tiers"]);
@@ -1034,6 +1128,26 @@ impl RoutingRuntime {
             gemini_sync,
         }
     }
+}
+
+/// Normalize `compatibility.craggemini_persona_preset` to `"zero"` or `"official_full"`.
+pub fn normalize_craggemini_persona_preset(v: Js<'_>) -> &'static str {
+    let raw = lower(trim(&to_js_string_or_empty(v))).replace('_', "-");
+    if matches!(
+        raw.as_str(),
+        "zero" | "0" | "replace" | "zero-inject" | "0-inject" | "0inject"
+    ) {
+        "zero"
+    } else {
+        "official_full"
+    }
+}
+
+/// inbound-system-policy.mjs `normalizeCragGeminiCustomAgentProfile` (non-strings fall back too).
+pub fn normalize_craggemini_custom_agent_profile(v: Js<'_>) -> String {
+    gateway_sanitize::gemini_waf::normalize_custom_agent_profile(
+        v.and_then(Value::as_str).unwrap_or(""),
+    )
 }
 
 /// routing-runtime.mjs:1147 `poolSchedulerConfig()`.
@@ -1116,6 +1230,8 @@ fn present_compatibility(compat: Js<'_>) -> Value {
         out.get("craggemini_system_placement"),
     );
     set(&mut out, "craggemini_system_placement", s(pl));
+    let ca = normalize_craggemini_custom_agent_profile(out.get("craggemini_custom_agent_profile"));
+    set(&mut out, "craggemini_custom_agent_profile", s(&ca));
     Value::Object(out)
 }
 
@@ -1129,4 +1245,192 @@ fn present_inference(inf: Js<'_>) -> Value {
     let m = config::normalize_mode_b_max_builders(out.get("mode_b_max_builders"));
     set(&mut out, "mode_b_max_builders", m);
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingHooks {
+        broadcasts: StdMutex<Vec<(String, Value)>>,
+    }
+
+    impl RoutingHooks for RecordingHooks {
+        fn gemini_default_prompt_mode_changed(&self, mode: &str, gemini_policy: &Value) {
+            self.broadcasts
+                .lock()
+                .unwrap()
+                .push((mode.to_owned(), gemini_policy.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn global_zero_links_craggemini_and_broadcasts_default_prompt_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-routing-zero-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing.json");
+        let hooks = Arc::new(RecordingHooks {
+            broadcasts: StdMutex::new(Vec::new()),
+        });
+        let seed = json!({
+            "compatibility": {
+                "persona_preset": "official_full",
+                "craggemini_persona_preset": "official_full"
+            },
+            "gemini": {}
+        });
+        let rt = RoutingRuntime::new(path, seed, hooks.clone());
+
+        // 1. Transitioning global persona_preset -> zero automatically sets craggemini_persona_preset = zero
+        //    and triggers background broadcast with default_system_prompt_mode = "zero".
+        rt.persist_patch(&json!({
+            "compatibility": {
+                "persona_preset": "zero"
+            }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.current()["compatibility"]["craggemini_persona_preset"],
+            json!("zero")
+        );
+        {
+            let b = hooks.broadcasts.lock().unwrap();
+            assert_eq!(b.len(), 1);
+            assert_eq!(b[0].0, "zero");
+            assert_eq!(b[0].1["default_system_prompt_mode"], json!("zero"));
+        }
+
+        // 2. Switching Google tab explicitly back to official_full is preserved and broadcasts "official_full".
+        rt.persist_patch(&json!({
+            "compatibility": {
+                "persona_preset": "zero",
+                "craggemini_persona_preset": "official_full"
+            }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.current()["compatibility"]["craggemini_persona_preset"],
+            json!("official_full")
+        );
+        {
+            let b = hooks.broadcasts.lock().unwrap();
+            assert_eq!(b.len(), 2);
+            assert_eq!(b[1].0, "official_full");
+            assert_eq!(b[1].1["default_system_prompt_mode"], json!("official_full"));
+        }
+
+        // 3. Subsequent save while persona_preset stays "zero" does NOT overwrite Google's official_full.
+        rt.persist_patch(&json!({
+            "compatibility": {
+                "persona_preset": "zero",
+                "cache_ttl": "1h"
+            }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.current()["compatibility"]["craggemini_persona_preset"],
+            json!("official_full")
+        );
+        assert_eq!(hooks.broadcasts.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn craggemini_custom_agent_profile_validates_normalizes_presents_and_broadcasts() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-routing-agent-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hooks = Arc::new(RecordingHooks {
+            broadcasts: StdMutex::new(Vec::new()),
+        });
+        let seed = json!({
+            "compatibility": { "craggemini_persona_preset": "zero" },
+            "gemini": {}
+        });
+        let rt = RoutingRuntime::new(dir.join("routing.json"), seed, hooks.clone());
+
+        // Unset name presents as the backward-compatible default.
+        assert_eq!(
+            present_compatibility(Some(&json!({})))["craggemini_custom_agent_profile"],
+            json!("coding-agent")
+        );
+
+        // Name-only change is persisted and broadcast to the Gemini host for rolling prewarm.
+        rt.persist_patch(&json!({
+            "compatibility": { "craggemini_custom_agent_profile": " team-helper " }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.current()["compatibility"]["craggemini_custom_agent_profile"],
+            json!("team-helper")
+        );
+        {
+            let b = hooks.broadcasts.lock().unwrap();
+            assert_eq!(b.len(), 1);
+            assert_eq!(b[0].1["default_system_prompt_mode"], json!("zero"));
+            assert_eq!(b[0].1["default_custom_agent_profile"], json!("team-helper"));
+        }
+
+        // Unrelated save does not re-broadcast; blank restores the default and broadcasts it.
+        rt.persist_patch(&json!({ "compatibility": { "cache_ttl": "1h" } }))
+            .await
+            .unwrap();
+        assert_eq!(hooks.broadcasts.lock().unwrap().len(), 1);
+        rt.persist_patch(&json!({
+            "compatibility": { "craggemini_custom_agent_profile": "" }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.current()["compatibility"]["craggemini_custom_agent_profile"],
+            json!("coding-agent")
+        );
+        {
+            let b = hooks.broadcasts.lock().unwrap();
+            assert_eq!(b.len(), 2);
+            assert_eq!(
+                b[1].1["default_custom_agent_profile"],
+                json!("coding-agent")
+            );
+        }
+
+        // Save path rejects each invalid rule with 400 and leaves the stored name untouched.
+        for bad in ["My-Helper", "general", "coordinator-2", "claude-helper"] {
+            let err = rt
+                .persist(&json!({
+                    "compatibility": { "craggemini_custom_agent_profile": bad }
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_persona_template", "{bad}");
+            assert!(
+                err.message.contains("craggemini_custom_agent_profile"),
+                "{bad}"
+            );
+        }
+        assert!(
+            rt.persist_patch(&json!({
+                "compatibility": { "craggemini_custom_agent_profile": 7 }
+            }))
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            rt.current()["compatibility"]["craggemini_custom_agent_profile"],
+            json!("coding-agent")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

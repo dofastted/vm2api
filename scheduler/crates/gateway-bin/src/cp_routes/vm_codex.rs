@@ -12,20 +12,30 @@
 //! - `src/lib/identity/unified-identity.mjs` (`createUnifiedComputerIdentity`, `sanitizeComputerProfileForApi`)
 
 use super::CpRoutesState;
+use crate::codex_supervisor::{
+    CODEX_KERNEL_BIN, CodexKernelMode, CodexKernelSelectionState, bundled_codex_kernel_path,
+    codex_maintenance_supported, installed_codex_path, is_codex_digest,
+    selected_codex_kernel_state, sha256_file_hex, write_codex_selection,
+};
+use crate::handover::GatewayRole;
 use axum::Extension;
 use axum::body::Body;
 use axum::response::Response;
-use axum::routing::{MethodRouter, post};
+use axum::routing::{MethodRouter, get, post};
 use http::StatusCode;
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use uuid::Uuid;
 use vm2_crag::artifacts::{b64url_decode_lax, sha256_bytes, sha256_hex};
 use vm2_panel::body::read_json_body_or_empty;
 use vm2_panel::handlers::RequestMeta;
-use vm2_panel::handlers::slots::summary::summarize_vm;
+use vm2_panel::handlers::slots::summary::summarize_vm_with_routing;
 use vm2_panel::response::{json as panel_json, ok as panel_ok};
 use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
@@ -50,6 +60,16 @@ const OPENAI_QUOTA_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
+        (
+            Method::Get,
+            "/api/panel/kernels/codex",
+            get(codex_kernel_get),
+        ),
+        (
+            Method::Post,
+            "/api/panel/kernels/codex",
+            post(codex_kernel_post),
+        ),
         (
             Method::Post,
             "/api/panel/vms/:id/openai-quota/refresh",
@@ -725,22 +745,22 @@ fn build_extra_and_usage(rate_limit: &Value, now_ms: i64) -> (Map<String, Value>
     extra.insert("codex_5h_reset_at".into(), json!(u5_at));
     extra.insert("codex_7d_reset_at".into(), json!(u7_at));
 
-    let quota = json!({
-        "used_5h_percent": u5_pct,
-        "used_7d_percent": u7_pct,
-        "reset_5h_seconds": u5_after,
-        "reset_7d_seconds": u7_after,
-        "window_5h_minutes": u5_mins,
-        "window_7d_minutes": u7_mins,
-        "reset_5h_at": u5_at,
-        "reset_7d_at": u7_at,
-        "updated_at": updated_iso,
-    });
-    let usage = json!({
-        "quota": quota,
-        "windows": windows,
-        "updated_at": updated_iso,
-    });
+    let extra_val = Value::Object(extra.clone());
+    let mut usage = vm2_schedcfg::codex::build_codex_usage_view(Some(&extra_val), now_ms as f64);
+    if let Some(obj) = usage.as_object_mut() {
+        obj.insert("updated_at".into(), json!(updated_iso));
+        if let Some(q) = obj.get_mut("quota").and_then(Value::as_object_mut) {
+            q.insert("used_5h_percent".into(), json!(u5_pct));
+            q.insert("used_7d_percent".into(), json!(u7_pct));
+            q.insert("reset_5h_seconds".into(), json!(u5_after));
+            q.insert("reset_7d_seconds".into(), json!(u7_after));
+            q.insert("window_5h_minutes".into(), json!(u5_mins));
+            q.insert("window_7d_minutes".into(), json!(u7_mins));
+            q.insert("reset_5h_at".into(), json!(u5_at));
+            q.insert("reset_7d_at".into(), json!(u7_at));
+            q.insert("updated_at".into(), json!(updated_iso));
+        }
+    }
     (extra, usage)
 }
 
@@ -1017,6 +1037,22 @@ async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str) {
     cp.notify_topology_resync("openai_quota_refresh_error", &["codex_slot_runtime", "vms"]);
 }
 
+fn effective_chatgpt_usage_url() -> String {
+    std::env::var("KIN_CODEX_USAGE_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CHATGPT_USAGE_URL.to_owned())
+}
+
+fn effective_chatgpt_reset_credits_url() -> String {
+    std::env::var("KIN_CODEX_RESET_CREDITS_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CHATGPT_RESET_CREDITS_URL.to_owned())
+}
+
 async fn query_openai_quota_upstream(
     cp: &CpRoutesState,
     vm_id: &str,
@@ -1030,14 +1066,18 @@ async fn query_openai_quota_upstream(
     let client = cp
         .build_http_client(slot.proxy_url.as_deref(), OPENAI_QUOTA_TIMEOUT)
         .map_err(|_| QuotaFail::new(502, "fetch_failed", "上游请求失败"))?;
+    let usage_url = effective_chatgpt_usage_url();
+    let reset_credits_url = effective_chatgpt_reset_credits_url();
 
     let fetch_pair = |access: String, acct: String| {
         let client_c = client.clone();
         let ua = user_agent.map(str::to_owned);
+        let usage_u = usage_url.clone();
+        let credits_u = reset_credits_url.clone();
         async move {
             let headers = build_quota_headers(&access, &acct, ua.as_deref(), false);
             let usage_resp = client_c
-                .get(CHATGPT_USAGE_URL)
+                .get(&usage_u)
                 .headers(headers.clone())
                 .send()
                 .await
@@ -1064,12 +1104,7 @@ async fn query_openai_quota_upstream(
                     format!("上游返回 {status}"),
                 ));
             }
-            let detail_payload = match client_c
-                .get(CHATGPT_RESET_CREDITS_URL)
-                .headers(headers)
-                .send()
-                .await
-            {
+            let detail_payload = match client_c.get(&credits_u).headers(headers).send().await {
                 Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
                 _ => None,
             };
@@ -1174,6 +1209,34 @@ async fn query_openai_quota_upstream(
             .unwrap_or_else(|| json!(CpRoutesState::now_iso())),
     );
     Ok(out)
+}
+
+/// Read-only / out-of-band Codex quota probe used by `#4190` cooldown revalidation.
+pub(crate) async fn query_openai_quota_for_slot(cp: &CpRoutesState, vm_id: &str) -> Value {
+    let slot = match load_codex_slot(cp, vm_id) {
+        Ok(s) => s,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "status": e.status,
+                "code": e.code,
+                "error": e.code,
+                "message": e.message,
+            });
+        }
+    };
+    let routing = cp.routing.current();
+    let ua = codex_user_agent_override(&routing);
+    match query_openai_quota_upstream(cp, vm_id, slot, true, ua.as_deref()).await {
+        Ok(map) => Value::Object(map),
+        Err(e) => json!({
+            "ok": false,
+            "status": e.status,
+            "code": e.code,
+            "error": e.code,
+            "message": e.message,
+        }),
+    }
 }
 
 /// `POST /api/panel/vms/:id/openai-quota/refresh`
@@ -1761,7 +1824,9 @@ async fn fingerprint_reset(
     cp.notify_topology_resync("codex_fingerprint_reset", &["vms"]);
 
     let sanitized = sanitize_codex_profile_for_api(Some(&profile));
-    let mut vm_summary = summarize_vm(&updated, CpRoutesState::now_ms() as f64);
+    let routing_cur = cp.routing.current();
+    let mut vm_summary =
+        summarize_vm_with_routing(&updated, CpRoutesState::now_ms() as f64, Some(&routing_cur));
     if let Some(obj) = vm_summary.as_object_mut() {
         obj.insert("computer_profile".into(), sanitized.clone());
     }
@@ -1858,7 +1923,9 @@ async fn migrate_host(
 
     if old_type == "host" {
         let sanitized = sanitize_codex_profile_for_api(existing_profile.as_ref());
-        let mut vm_summary = summarize_vm(&vm, CpRoutesState::now_ms() as f64);
+        let routing_cur = cp.routing.current();
+        let mut vm_summary =
+            summarize_vm_with_routing(&vm, CpRoutesState::now_ms() as f64, Some(&routing_cur));
         if let Some(obj) = vm_summary.as_object_mut() {
             obj.insert("computer_profile".into(), sanitized.clone());
         }
@@ -2007,7 +2074,9 @@ async fn migrate_host(
     cp.notify_topology_resync("codex_migrate_host", &["vms"]);
 
     let sanitized = sanitize_codex_profile_for_api(Some(&profile));
-    let mut vm_summary = summarize_vm(&updated, CpRoutesState::now_ms() as f64);
+    let routing_cur = cp.routing.current();
+    let mut vm_summary =
+        summarize_vm_with_routing(&updated, CpRoutesState::now_ms() as f64, Some(&routing_cur));
     if let Some(obj) = vm_summary.as_object_mut() {
         obj.insert("computer_profile".into(), sanitized.clone());
     }
@@ -2022,6 +2091,539 @@ async fn migrate_host(
             "vm": vm_summary,
         })),
     )
+}
+
+// ---------------------------------------------------------------------------
+// #4057 Independent Codex Kernel Maintenance (`GET/POST /api/panel/kernels/codex`)
+// 1:1 port of `src/lib/admin/codex-kernel-maintenance.mjs` & `panel-routes.mjs:5572-5587`
+
+const CODEX_CATALOG_URL: &str = "https://raw.githubusercontent.com/dofastted/vm2api/main/src/lib/admin/codex-kernel-updates.json";
+const CODEX_RELEASE_BASE: &str = "https://github.com/dofastted/vm2api/releases/download/";
+const CODEX_SHIPPED_CATALOG_RAW: &str =
+    include_str!("../../../../../src/lib/admin/codex-kernel-updates.json");
+const CODEX_MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+const CODEX_MAX_CATALOG_BYTES: usize = 128 * 1024;
+
+static CODEX_RELEASE_TAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^payload-[\d.]+-[a-z0-9][a-z0-9.-]{0,90}$")
+        .expect("codex release tag regex")
+});
+static CODEX_VERSION_TAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\d{1,6}\.\d{1,6}\.\d{1,6}$").expect("codex version tag regex")
+});
+static CODEX_SHIPPED_CATALOG: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(CODEX_SHIPPED_CATALOG_RAW)
+        .unwrap_or_else(|_| json!({ "schema": 1, "releases": [] }))
+});
+static CODEX_MAINT_PENDING: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct CodexMaintError {
+    status: u16,
+    code: &'static str,
+    message: &'static str,
+}
+
+impl CodexMaintError {
+    fn new(status: u16, code: &'static str, message: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            message,
+        }
+    }
+
+    fn into_response(self) -> Response {
+        panel_json(
+            StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            &json!({
+                "ok": false,
+                "error": {
+                    "code": self.code,
+                    "message": self.message,
+                }
+            }),
+        )
+    }
+}
+
+struct PendingGuard(PathBuf);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        CODEX_MAINT_PENDING.lock().remove(&self.0);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EligibleCodexRelease {
+    sha256: String,
+    size: u64,
+    tag: String,
+    version: String,
+}
+
+struct MaintState {
+    sel: CodexKernelSelectionState,
+    supported: bool,
+}
+
+fn codex_maint_exclusive(cp: &CpRoutesState) -> bool {
+    cp.handover.role() == GatewayRole::Leader && !cp.handover.is_shutting_down()
+}
+
+fn codex_maint_state(cp: &CpRoutesState) -> MaintState {
+    let bundled = bundled_codex_kernel_path(&cp.project_root);
+    let sel = selected_codex_kernel_state(&cp.project_root, &bundled);
+    let supported = codex_maintenance_supported(&cp.project_root, &bundled)
+        && cp.codex_supervisor.mode() == CodexKernelMode::Shared;
+    MaintState { sel, supported }
+}
+
+fn eligible_codex_releases(
+    document: &Value,
+    controller: &str,
+    bundle: &str,
+    active: Option<&str>,
+) -> Result<Vec<EligibleCodexRelease>, CodexMaintError> {
+    if document.get("schema").and_then(Value::as_i64) != Some(1) {
+        return Err(CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        ));
+    }
+    let Some(list) = document.get("releases").and_then(Value::as_array) else {
+        return Err(CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        ));
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in list {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("controller").and_then(Value::as_str) != Some(controller)
+            || obj.get("bundle").and_then(Value::as_str) != Some(bundle)
+            || obj.get("platform").and_then(Value::as_str) != Some("linux-amd64")
+            || obj.get("abi").and_then(Value::as_i64) != Some(2)
+        {
+            continue;
+        }
+        let Some(sha256) = obj.get("sha256").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_codex_digest(sha256)
+            || sha256 == bundle
+            || active == Some(sha256)
+            || seen.contains(sha256)
+        {
+            continue;
+        }
+        let Some(tag) = obj.get("tag").and_then(Value::as_str) else {
+            continue;
+        };
+        if !CODEX_RELEASE_TAG_RE.is_match(tag) {
+            continue;
+        }
+        let Some(version) = obj.get("version").and_then(Value::as_str) else {
+            continue;
+        };
+        if !CODEX_VERSION_TAG_RE.is_match(version) {
+            continue;
+        }
+        let Some(size) = obj.get("size").and_then(Value::as_u64) else {
+            continue;
+        };
+        if !(1..=CODEX_MAX_ASSET_BYTES).contains(&size) {
+            continue;
+        }
+        seen.insert(sha256.to_owned());
+        out.push(EligibleCodexRelease {
+            sha256: sha256.to_owned(),
+            size,
+            tag: tag.to_owned(),
+            version: version.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+fn codex_maintenance_status(cp: &CpRoutesState) -> Value {
+    let st = codex_maint_state(cp);
+    let shared_info = cp.codex_supervisor.shared_kernel_info();
+    let running = shared_info
+        .get("alive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let abi = shared_info.get("abi_version").and_then(Value::as_u64);
+    let bin_digest = shared_info
+        .get("running_digest")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let mut versions = Map::new();
+    let shipped_releases = CODEX_SHIPPED_CATALOG
+        .get("releases")
+        .and_then(Value::as_array);
+    let ids = [
+        st.sel.bundle.as_deref(),
+        st.sel.active.as_deref(),
+        st.sel.previous.as_deref(),
+        bin_digest.as_deref(),
+    ];
+    for id in ids.into_iter().flatten() {
+        if !is_codex_digest(id) {
+            continue;
+        }
+        if let Some(known) = shipped_releases.and_then(|arr| {
+            arr.iter()
+                .find(|entry| entry.get("sha256").and_then(Value::as_str) == Some(id))
+                .and_then(|entry| entry.get("version").and_then(Value::as_str))
+        }) {
+            versions.insert(id.to_owned(), json!(known));
+        } else if let Some(installed) = installed_codex_path(&cp.project_root, id) {
+            let ver_path = PathBuf::from(format!("{}.version", installed.to_string_lossy()));
+            if let Ok(raw) = std::fs::read_to_string(ver_path) {
+                let v = raw.trim();
+                if CODEX_VERSION_TAG_RE.is_match(v) {
+                    versions.insert(id.to_owned(), json!(v));
+                }
+            }
+        }
+    }
+
+    let active = st.sel.active.clone().or_else(|| st.sel.bundle.clone());
+    let busy = !codex_maint_exclusive(cp) || CODEX_MAINT_PENDING.lock().contains(&cp.project_root);
+
+    json!({
+        "versions": versions,
+        "supported": st.supported,
+        "bundle": st.sel.bundle,
+        "active": active,
+        "previous": st.sel.previous,
+        "running": if running { bin_digest } else { None },
+        "abi": if running { abi } else { None },
+        "busy": busy,
+    })
+}
+
+async fn fetch_codex_releases(
+    _cp: &CpRoutesState,
+    current: &MaintState,
+) -> Result<Vec<EligibleCodexRelease>, CodexMaintError> {
+    if !current.supported {
+        return Ok(Vec::new());
+    }
+    let (Some(controller), Some(bundle)) = (
+        current.sel.controller.as_deref(),
+        current.sel.bundle.as_deref(),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let catalog_url = std::env::var("KIN_CODEX_CATALOG_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CODEX_CATALOG_URL.to_owned());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| {
+            CodexMaintError::new(
+                502,
+                "codex_catalog_unavailable",
+                "暂时无法读取 Codex 内核兼容目录",
+            )
+        })?;
+    let mut resp = client.get(&catalog_url).send().await.map_err(|_| {
+        CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        )
+    })?;
+    if resp.status() == StatusCode::NOT_FOUND {
+        return eligible_codex_releases(
+            &CODEX_SHIPPED_CATALOG,
+            controller,
+            bundle,
+            current.sel.active.as_deref(),
+        );
+    }
+    if !resp.status().is_success() {
+        return Err(CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| {
+        CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        )
+    })? {
+        if buf.len().saturating_add(chunk.len()) > CODEX_MAX_CATALOG_BYTES {
+            return Err(CodexMaintError::new(
+                502,
+                "codex_catalog_unavailable",
+                "暂时无法读取 Codex 内核兼容目录",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let doc: Value = serde_json::from_slice(&buf).map_err(|_| {
+        CodexMaintError::new(
+            502,
+            "codex_catalog_unavailable",
+            "暂时无法读取 Codex 内核兼容目录",
+        )
+    })?;
+    eligible_codex_releases(&doc, controller, bundle, current.sel.active.as_deref())
+}
+
+async fn codex_kernel_get(
+    Extension(cp): Extension<Arc<CpRoutesState>>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let check = url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
+        .any(|(k, v)| k == "check" && v == "1");
+    if check {
+        let current = codex_maint_state(&cp);
+        match fetch_codex_releases(&cp, &current).await {
+            Ok(releases) => {
+                let arr: Vec<Value> = releases
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "sha256": r.sha256,
+                            "size": r.size,
+                            "tag": r.tag,
+                            "version": r.version,
+                        })
+                    })
+                    .collect();
+                panel_json(StatusCode::OK, &panel_ok(json!({ "releases": arr })))
+            }
+            Err(e) => e.into_response(),
+        }
+    } else {
+        panel_json(StatusCode::OK, &panel_ok(codex_maintenance_status(&cp)))
+    }
+}
+
+async fn codex_kernel_select(cp: &CpRoutesState, body: &Value) -> Result<Value, CodexMaintError> {
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("");
+    let expected = body.get("expected").and_then(Value::as_str).unwrap_or("");
+    let sha256 = body.get("sha256").and_then(Value::as_str).unwrap_or("");
+    if !matches!(action, "install" | "rollback")
+        || !is_codex_digest(expected)
+        || (action == "install" && !is_codex_digest(sha256))
+    {
+        return Err(CodexMaintError::new(
+            400,
+            "codex_kernel_invalid",
+            "请选择有效的 Codex 内核版本",
+        ));
+    }
+    if CODEX_MAINT_PENDING.lock().contains(&cp.project_root) {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_busy",
+            "已有 Codex 内核维护操作",
+        ));
+    }
+    if !codex_maint_exclusive(cp) {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_busy",
+            "控制器正在交接，请稍后重试",
+        ));
+    }
+    let before = codex_maint_state(cp);
+    let (Some(controller), Some(bundle)) = (
+        before.sel.controller.as_deref(),
+        before.sel.bundle.as_deref(),
+    ) else {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_unsupported",
+            "当前部署不支持独立维护 Codex 内核",
+        ));
+    };
+    if !before.supported {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_unsupported",
+            "当前部署不支持独立维护 Codex 内核",
+        ));
+    }
+    if before.sel.active.as_deref().unwrap_or(bundle) != expected {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_changed",
+            "已选择的内核版本发生变化，请刷新后重试",
+        ));
+    }
+
+    {
+        let mut guard = CODEX_MAINT_PENDING.lock();
+        if !guard.insert(cp.project_root.clone()) {
+            return Err(CodexMaintError::new(
+                409,
+                "codex_kernel_busy",
+                "已有 Codex 内核维护操作",
+            ));
+        }
+    }
+    let _pending_guard = PendingGuard(cp.project_root.clone());
+
+    let next: Option<String> = if action == "install" {
+        let releases = fetch_codex_releases(cp, &before).await?;
+        let Some(item) = releases.into_iter().find(|entry| entry.sha256 == sha256) else {
+            return Err(CodexMaintError::new(
+                409,
+                "codex_kernel_incompatible",
+                "该版本未声明与当前应用兼容",
+            ));
+        };
+        let Some(bin) = installed_codex_path(&cp.project_root, &item.sha256) else {
+            return Err(CodexMaintError::new(
+                400,
+                "codex_kernel_invalid",
+                "请选择有效的 Codex 内核版本",
+            ));
+        };
+        let Some(parent) = bin.parent() else {
+            return Err(CodexMaintError::new(
+                502,
+                "codex_kernel_validation_failed",
+                "下载或本地校验失败，当前内核未切换",
+            ));
+        };
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        let temp = parent.join(format!("candidate-{}", Uuid::new_v4()));
+
+        let download_res = async {
+            let release_base = std::env::var("KIN_CODEX_RELEASE_BASE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| CODEX_RELEASE_BASE.to_owned());
+            let url = format!("{release_base}{}/{CODEX_KERNEL_BIN}", item.tag);
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(45))
+                .build()
+                .map_err(|_| ())?;
+            let mut resp = client.get(&url).send().await.map_err(|_| ())?;
+            if !resp.status().is_success() {
+                return Err(());
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&temp)
+                .map_err(|_| ())?;
+            let mut written: u64 = 0;
+            while let Some(chunk) = resp.chunk().await.map_err(|_| ())? {
+                written = written.saturating_add(chunk.len() as u64);
+                if written > item.size {
+                    return Err(());
+                }
+                file.write_all(&chunk).map_err(|_| ())?;
+            }
+            file.flush().map_err(|_| ())?;
+            drop(file);
+            let meta_len = std::fs::metadata(&temp).map_err(|_| ())?.len();
+            if meta_len != item.size {
+                return Err(());
+            }
+            let digest = sha256_file_hex(&temp).map_err(|_| ())?;
+            if digest != item.sha256 {
+                return Err(());
+            }
+            let probe = cp.codex_supervisor.probe_codex_kernel(&temp).await;
+            if !probe.ok || !probe.shared_abi2 {
+                return Err(());
+            }
+            std::fs::rename(&temp, &bin).map_err(|_| ())?;
+            let ver_path = PathBuf::from(format!("{}.version", bin.to_string_lossy()));
+            let _ = vm2_core::routing::atomic_write(&ver_path, item.version.as_bytes(), 0o600);
+            Ok::<(), ()>(())
+        }
+        .await;
+        let _ = std::fs::remove_file(&temp);
+        if download_res.is_err() {
+            return Err(CodexMaintError::new(
+                502,
+                "codex_kernel_validation_failed",
+                "下载或本地校验失败，当前内核未切换",
+            ));
+        }
+        Some(item.sha256)
+    } else {
+        if before.sel.active.is_none() && before.sel.previous.is_none() {
+            return Err(CodexMaintError::new(
+                409,
+                "codex_kernel_no_previous",
+                "没有可回退的 Codex 内核",
+            ));
+        }
+        before.sel.previous.clone()
+    };
+
+    if !codex_maint_exclusive(cp) {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_busy",
+            "控制器正在交接，请稍后重试",
+        ));
+    }
+    let after = codex_maint_state(cp);
+    if after.sel.controller != before.sel.controller
+        || after.sel.bundle != before.sel.bundle
+        || after.sel.active != before.sel.active
+        || after.sel.previous != before.sel.previous
+    {
+        return Err(CodexMaintError::new(
+            409,
+            "codex_kernel_changed",
+            "已选择的内核版本发生变化，请刷新后重试",
+        ));
+    }
+    let prev_to_save = if action == "install" {
+        before.sel.active.as_deref()
+    } else {
+        None
+    };
+    write_codex_selection(
+        &cp.project_root,
+        controller,
+        bundle,
+        next.as_deref(),
+        prev_to_save,
+    )
+    .map_err(|_| CodexMaintError::new(500, "codex_kernel_io", "无法保存 Codex 内核选择"))?;
+
+    drop(_pending_guard);
+    Ok(codex_maintenance_status(cp))
+}
+
+async fn codex_kernel_post(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> Response {
+    let body = read_json_body_or_empty(body, 2048).await;
+    match codex_kernel_select(&cp, &body).await {
+        Ok(status) => panel_json(StatusCode::OK, &panel_ok(status)),
+        Err(e) => e.into_response(),
+    }
 }
 
 #[cfg(test)]

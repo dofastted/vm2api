@@ -2013,6 +2013,28 @@
   },
   {
    "method": "GET",
+   "path": "/api/panel/kernels/codex",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "lib/admin/panel-routes.mjs:5572",
+   "owner_default": "node",
+   "owner_all": "node",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/kernels/codex",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "lib/admin/panel-routes.mjs:5572",
+   "owner_default": "node",
+   "owner_all": "node",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
    "path": "/api/panel/kernels",
    "aliases": [],
    "group": "vm_cluster",

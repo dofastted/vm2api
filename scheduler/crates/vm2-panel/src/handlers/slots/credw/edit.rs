@@ -164,6 +164,28 @@ pub async fn put_credential(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
+    if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
+        return match cx
+            .rt
+            .codex_edit_credential(&existing, &body, &actor_of(&auth))
+            .await
+        {
+            Ok(data) => {
+                cx.rt.invalidate_live_credentials();
+                ok(data)
+            }
+            Err(e) => {
+                if let Some(data) = e.data {
+                    json(
+                        st(e.status),
+                        &json!({ "ok": false, "error": { "code": e.code, "message": e.message }, "data": data }),
+                    )
+                } else {
+                    err(e.status, &e.code, &e.message)
+                }
+            }
+        };
+    }
     let oauth = parse_credential_edit(&body, cx.now());
     let has = |k: &str| oauth.as_ref().is_some_and(|o| truthy(o.get(k)));
     let usable = has("access_token") || has("refresh_token") || has("api_key");

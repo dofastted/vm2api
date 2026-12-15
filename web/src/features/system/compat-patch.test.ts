@@ -272,6 +272,41 @@ describe('system prompt save body', () => {
       persona_inject: 'official_full',
     })
 
+    // Custom agent profile diff-only serialization: trims, restores default on blank, omits unchanged
+    const serverZero = {
+      persona_preset: 'official_full',
+      craggemini_persona_preset: 'zero',
+      craggemini_custom_agent_profile: 'coding-agent',
+    }
+    expect(compatibilityPatch(serverZero, serverZero).compatibility).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+    })
+    expect(
+      compatibilityPatch(
+        { ...serverZero, craggemini_custom_agent_profile: ' team-helper ' },
+        serverZero
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_custom_agent_profile: 'team-helper',
+    })
+    const serverCustom = {
+      ...serverZero,
+      craggemini_custom_agent_profile: 'team-helper',
+    }
+    expect(
+      compatibilityPatch(
+        { ...serverCustom, craggemini_custom_agent_profile: '' },
+        serverCustom
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_custom_agent_profile: 'coding-agent',
+    })
+
     // Switching system_prompt_append -> contents sends only the changed placement key
     expect(
       compatibilityPatch(
@@ -484,5 +519,49 @@ describe('system prompt save body', () => {
       'extra_setting' in (changed.anthropic as Record<string, unknown>)
     ).toBe(false)
     expect('anthropic_brand_catalog' in changed).toBe(false)
+  })
+
+  it('links craggemini_persona_preset to zero when global persona_preset transitions to zero, without clobbering Google tab overrides', () => {
+    // 1. Transitioning global persona_preset official_full -> zero without craggemini_persona_preset sets zero
+    const linked = compatibilityPatch(
+      { persona_preset: 'zero' },
+      {
+        persona_preset: 'official_full',
+        craggemini_persona_preset: 'official_full',
+      }
+    )
+    expect(linked.compatibility.persona_preset).toBe('zero')
+    expect(linked.compatibility.craggemini_persona_preset).toBe('zero')
+
+    // 2. Transitioning to zero while explicitly keeping Google on official_full preserves official_full
+    const explicitOfficial = compatibilityPatch(
+      {
+        persona_preset: 'zero',
+        craggemini_persona_preset: 'official_full',
+      },
+      {
+        persona_preset: 'official_full',
+        craggemini_persona_preset: 'official_full',
+      }
+    )
+    expect(explicitOfficial.compatibility.persona_preset).toBe('zero')
+    expect(explicitOfficial.compatibility.craggemini_persona_preset).toBe(
+      'official_full'
+    )
+
+    // 3. When server is already on zero, toggling Google tab to official_full is not overwritten
+    const googleToggle = compatibilityPatch(
+      {
+        persona_preset: 'zero',
+        craggemini_persona_preset: 'official_full',
+      },
+      {
+        persona_preset: 'zero',
+        craggemini_persona_preset: 'zero',
+      }
+    )
+    expect(googleToggle.compatibility.craggemini_persona_preset).toBe(
+      'official_full'
+    )
   })
 })

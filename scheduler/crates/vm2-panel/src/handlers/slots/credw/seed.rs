@@ -570,6 +570,11 @@ async fn publish_unsupported(cx: &CommitCtx, id: &str, vm: &Value, replace_env: 
         let seed = cx
             .rt
             .write_seed_files(&fresh, Some(&settings), Some(replace_env));
+        // panel-routes.mjs:8475: a throwing `writeSlotSeedFiles` goes straight to the catch
+        // (`seed_publish_failed`); nothing is published (`{ wrote: false, error }` = that throw).
+        if seed.get("error").is_some() {
+            return Err("seed_write_failed".to_owned());
+        }
         outcome.insert(
             "wrote".into(),
             json!(seed.get("wrote") == Some(&json!(true))),

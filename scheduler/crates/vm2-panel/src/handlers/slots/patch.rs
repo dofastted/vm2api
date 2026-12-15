@@ -413,6 +413,7 @@ async fn run_patch(
         );
     };
     let cur = obj_value(&current);
+    let is_codex = super::summary::is_codex_vm_val(&cur);
     let b = match &body {
         Value::Object(m) => m.clone(),
         _ => Map::new(),
@@ -624,7 +625,17 @@ async fn run_patch(
     } else {
         None
     };
-    if has_max_sessions {
+    if is_codex {
+        if let Some(Value::Object(map)) = quota.as_ref() {
+            if map.keys().any(|k| k != "limit_5h" && k != "limit_7d") {
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "ok": false, "error": { "code": "gpt_quota_override_forbidden", "message": "GPT slots do not use Claude quota tiers" } }),
+                );
+            }
+        }
+    }
+    if has_max_sessions && !is_codex {
         return fail(
             StatusCode::BAD_REQUEST,
             json!({ "ok": false, "error": { "code": "claude_max_sessions_forbidden", "message": "Claude 槽不使用 OpenAI 会话容量上限" } }),
@@ -722,6 +733,30 @@ async fn run_patch(
     }
     if has_conc || has_rpm {
         notify(rt, lc);
+    }
+    if has_max_sessions && is_codex {
+        let raw_ms = b.get("max_sessions").cloned().unwrap_or(Value::Null);
+        let openai_pol =
+            super::summary::normalize_openai_quota_policy(path_v(&routing, &["codex", "quota"]));
+        policy_patch(lc, id, |p| {
+            if raw_ms.is_null() {
+                p.set("sessionsOverride", false);
+                match openai_pol.get("max_sessions") {
+                    Some(v) if !v.is_null() => p.set("maxSessions", from_serde(v)),
+                    _ => {
+                        p.remove("maxSessions");
+                    }
+                }
+            } else {
+                let v = number(Some(&raw_ms)).clamp(0.0, 256.0);
+                p.set("maxSessions", v);
+                p.set("sessionsOverride", true);
+            }
+        });
+        notify(rt, lc);
+        if let Some(r) = rt {
+            r.scheduler_changed();
+        }
     }
     if has_slots {
         let (val, ov) = if b["session_slots"].is_null() {
@@ -1165,6 +1200,13 @@ fn path_js(v: &Value, keys: &[&str]) -> Option<JsValue> {
 
 /// Tier defaults a PATCH `null` returns the slot to (`inheritVmScheduling`): `(maxConcurrency, maxRpm)`.
 pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
+    if super::summary::is_codex_vm_val(vm) {
+        let p = super::summary::normalize_openai_quota_policy(path_v(routing, &["codex", "quota"]));
+        return (
+            number(p.get("max_concurrency")).max(1.0),
+            number(p.get("max_rpm")).max(0.0),
+        );
+    }
     let summary = super::summary::summarize_vm(vm, 0.0);
     let tier = super::quota::infer_claude_tier(&summary, &json!({}));
     // `vmTierKey`: an unconfirmed slot without a token follows the default tier.

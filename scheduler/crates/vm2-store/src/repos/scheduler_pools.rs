@@ -1706,6 +1706,19 @@ impl SchedulerPoolsRepo {
             > 0)
     }
 
+    pub async fn delete_node_penalties_all_scopes(
+        &self,
+        node_type: &str,
+        node_id: &str,
+    ) -> Result<u64> {
+        let c = self.store.db().write().await?;
+        Ok(c.execute(
+            "DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2",
+            &[&node_type, &node_id],
+        )
+        .await?)
+    }
+
     pub async fn purge_expired_node_penalties(&self, now_ms: Option<i64>) -> Result<u64> {
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
         let c = self.store.db().write().await?;

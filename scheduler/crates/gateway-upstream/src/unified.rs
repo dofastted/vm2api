@@ -906,6 +906,172 @@ fn append_collected_blocks_to_items(items: &mut Vec<FlatItem>, blocks: &[FlatBlo
 
 const GEMINI_TOOL_CONTINUATION_TTL: Duration = Duration::from_secs(30 * 60);
 const GEMINI_TOOL_CONTINUATION_MAX: usize = 2048;
+const GEMINI_SESSION_PRESET_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const GEMINI_SESSION_PRESET_MAX: usize = 4096;
+
+fn normalize_frozen_gemini_preset(raw: Option<&str>) -> CompactString {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .as_str()
+    {
+        "zero" | "0" | "replace" | "zero-inject" | "0-inject" | "0inject" | "override" => {
+            CompactString::const_new("zero")
+        }
+        _ => CompactString::const_new("official_full"),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StoredSessionPreset {
+    preset: CompactString,
+    updated_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct GeminiSessionPresetInner {
+    next_seq: u64,
+    entries: HashMap<String, StoredSessionPreset>,
+    order: VecDeque<(String, u64)>,
+}
+
+impl GeminiSessionPresetInner {
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((key, seq)) = self.order.front() {
+            match self.entries.get(key) {
+                None => {
+                    self.order.pop_front();
+                }
+                Some(stored) if stored.seq != *seq => {
+                    self.order.pop_front();
+                }
+                Some(stored)
+                    if now.duration_since(stored.updated_at) > GEMINI_SESSION_PRESET_TTL
+                        || self.entries.len() > GEMINI_SESSION_PRESET_MAX =>
+                {
+                    let (k, _) = self.order.pop_front().unwrap();
+                    self.entries.remove(&k);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn get_fresh(&mut self, key: &str, now: Instant) -> Option<CompactString> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|s| now.duration_since(s.updated_at) > GEMINI_SESSION_PRESET_TTL);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let preset = self.entries.get(key)?.preset.clone();
+        let seq = self.bump_seq();
+        self.entries.insert(
+            key.to_owned(),
+            StoredSessionPreset {
+                preset: preset.clone(),
+                updated_at: now,
+                seq,
+            },
+        );
+        self.order.push_back((key.to_owned(), seq));
+        self.prune(now);
+        Some(preset)
+    }
+
+    fn upsert(&mut self, key: String, preset: CompactString, now: Instant) {
+        let seq = self.bump_seq();
+        self.entries.insert(
+            key.clone(),
+            StoredSessionPreset {
+                preset,
+                updated_at: now,
+                seq,
+            },
+        );
+        self.order.push_back((key, seq));
+        self.prune(now);
+    }
+}
+
+/// Per-session frozen CRAGGemini prompt preset (`"official_full"` vs `"zero"`).
+/// Turn 1 freezes the active global preset so in-flight sessions keep their original mode
+/// across multi-turn chats & tool continuations when the operator toggles the global mode,
+/// while brand-new sessions pick up the latest global mode.
+#[derive(Default)]
+pub struct GeminiSessionPresetStore {
+    inner: Mutex<GeminiSessionPresetInner>,
+}
+
+impl GeminiSessionPresetStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolve a previously frozen preset for `(session_key, conv_id)` or freeze `default_preset`.
+    pub fn resolve_or_freeze(
+        &self,
+        session_key: Option<&str>,
+        conv_id: Option<&str>,
+        default_preset: Option<&str>,
+    ) -> CompactString {
+        let fallback = normalize_frozen_gemini_preset(default_preset);
+        let sk = session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("s:{s}"));
+        let ck = conv_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("c:{s}"));
+        if sk.is_none() && ck.is_none() {
+            return fallback;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return fallback;
+        };
+        let now = Instant::now();
+        let existing = ck
+            .as_deref()
+            .and_then(|k| guard.get_fresh(k, now))
+            .or_else(|| sk.as_deref().and_then(|k| guard.get_fresh(k, now)));
+        let chosen = existing.unwrap_or(fallback);
+        if let Some(k) = sk {
+            guard.upsert(k, chosen.clone(), now);
+        }
+        if let Some(k) = ck {
+            guard.upsert(k, chosen.clone(), now);
+        }
+        chosen
+    }
+
+    /// Mirror a turn's frozen preset onto a newly reported upstream `conversation_id`.
+    pub fn remember_conv_id(&self, conv_id: &str, preset: Option<&str>) {
+        let trimmed = conv_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        guard.upsert(
+            format!("c:{trimmed}"),
+            normalize_frozen_gemini_preset(preset),
+            now,
+        );
+    }
+}
 
 /// Sticky tool-continuation binding recorded when CRAGGemini emits tool call(s)
 /// with `awaiting_tool_results: true`. Lets subsequent zero-token local tool-drain
@@ -2983,19 +3149,6 @@ fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
     cjk + non_cjk_bytes.div_ceil(3)
 }
 
-fn value_has_cache_control(v: &Value) -> bool {
-    match v {
-        Value::Object(map) => {
-            if map.get("cache_control").is_some_and(|cc| !cc.is_null()) {
-                return true;
-            }
-            map.values().any(value_has_cache_control)
-        }
-        Value::Array(arr) => arr.iter().any(value_has_cache_control),
-        _ => false,
-    }
-}
-
 fn estimate_value_tokens(v: &Value) -> u64 {
     match v {
         Value::String(s) => estimate_str_tokens_cjk_aware(s),
@@ -3010,67 +3163,100 @@ fn estimate_value_tokens(v: &Value) -> u64 {
     }
 }
 
-/// Estimate `(is_large_cold, estimated_uncached_tokens)` for Anthropic requests
-/// (parity with `src/lib/pool/quota-request-risk.mjs`).
-pub(crate) fn estimate_anthropic_large_cold(
-    raw_body: &[u8],
-    routing_raw: &Value,
-) -> (bool, Option<u64>) {
+#[derive(Clone, Copy)]
+struct AnthropicPromptRisk {
+    full: u64,
+    initial: u64,
+    threshold: u64,
+}
+
+impl AnthropicPromptRisk {
+    fn for_attempt(self, attempt_no: u32) -> (bool, Option<u64>) {
+        // A switch may land on a different account. Do not carry over a cache discount.
+        let tokens = if attempt_no > 1 {
+            self.full
+        } else {
+            self.initial
+        };
+        (self.threshold > 0 && tokens >= self.threshold, Some(tokens))
+    }
+}
+
+fn estimate_anthropic_large_cold(raw_body: &[u8], routing_raw: &Value) -> AnthropicPromptRisk {
     let threshold = routing_raw
         .get("quota")
         .and_then(|q| q.get("large_cold_uncached_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(100_000);
+    let fallback = AnthropicPromptRisk {
+        full: raw_body.len() as u64 / 4,
+        initial: raw_body.len() as u64 / 4,
+        threshold,
+    };
     if raw_body.len() < 32_000 {
-        return (false, Some((raw_body.len() as u64) / 4));
+        return AnthropicPromptRisk {
+            threshold: 0,
+            ..fallback
+        };
     }
     let Ok(val) = serde_json::from_slice::<Value>(raw_body) else {
-        let est = (raw_body.len() as u64) / 4;
-        return (threshold > 0 && est >= threshold, Some(est));
+        return fallback;
     };
-    let has_cc = value_has_cache_control(&val);
-    let mut segments: Vec<(bool, u64)> = Vec::new();
-    let mut push_segment = |item: &Value| {
-        segments.push((value_has_cache_control(item), estimate_value_tokens(item)));
+    // Only an explicit block breakpoint in the historical prefix is a hint.
+    // A tool schema/property named cache_control is data, not a cache hit.
+    let messages = val.get("messages").and_then(Value::as_array);
+    let last_assistant = messages.and_then(|msgs| {
+        msgs.iter()
+            .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("assistant"))
+    });
+    let mut full = 0;
+    let mut prefix = 0;
+    let mut push_segment = |item: &Value, historical: bool| {
+        full += estimate_value_tokens(item);
+        if historical
+            && item
+                .get("cache_control")
+                .and_then(|cc| cc.get("type"))
+                .and_then(Value::as_str)
+                == Some("ephemeral")
+        {
+            prefix = full;
+        }
     };
     if let Some(sys) = val.get("system") {
         if let Some(arr) = sys.as_array() {
             for item in arr {
-                push_segment(item);
+                push_segment(item, last_assistant.is_some());
             }
         } else {
-            push_segment(sys);
+            push_segment(sys, last_assistant.is_some());
         }
     }
     if let Some(tools) = val.get("tools").and_then(Value::as_array) {
         for tool in tools {
-            push_segment(tool);
+            push_segment(tool, last_assistant.is_some());
         }
     }
-    if let Some(msgs) = val.get("messages").and_then(Value::as_array) {
-        for msg in msgs {
+    if let Some(msgs) = messages {
+        for (i, msg) in msgs.iter().enumerate() {
+            let historical = last_assistant.is_some_and(|last| i <= last);
             if let Some(arr) = msg.get("content").and_then(Value::as_array) {
                 for block in arr {
-                    push_segment(block);
+                    push_segment(block, historical);
                 }
             } else {
-                push_segment(msg);
+                push_segment(msg, historical);
             }
         }
     }
-    let uncached = if has_cc {
-        if let Some(last_cc_idx) = segments.iter().rposition(|(cc, _)| *cc) {
-            segments[last_cc_idx + 1..].iter().map(|(_, t)| *t).sum()
-        } else {
-            0
-        }
-    } else if segments.is_empty() {
-        (raw_body.len() as u64) / 4
-    } else {
-        segments.iter().map(|(_, t)| *t).sum()
-    };
-    let is_large_cold = !has_cc && threshold > 0 && uncached >= threshold;
-    (is_large_cold, Some(uncached))
+    if full == 0 {
+        return fallback;
+    }
+    AnthropicPromptRisk {
+        full,
+        initial: full - prefix,
+        threshold,
+    }
 }
 
 /// Request-scoped model family classifier (#70 B2 fix):
@@ -7532,6 +7718,10 @@ impl FailoverRunner {
             .config_snapshot()
             .get_pool(origin_pool_id.as_str())
             .map(|p| p.jev_profile);
+        let is_auto_mode_classifier = gateway_proto::inbound::is_verified_auto_mode_classifier(
+            &inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        );
         let pre_input = PreDispatchInput {
             request_id: ctx.request_id.clone(),
             protocol: CompactString::from(inbound_proto.as_str()),
@@ -7549,10 +7739,7 @@ impl FailoverRunner {
             headers: flat_hdrs,
             messages_tail_text: facts.tail_text_8kb.clone(),
             refusal_text: gateway_risk::refusal_user_text(&inbound_body_json),
-            is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
-                &inbound_body_json,
-                facts.client_origin.is_verified_official_cc(),
-            ),
+            is_auto_mode_classifier,
         };
         let zero_inject = routing_snap
             .raw
@@ -7828,12 +8015,9 @@ impl FailoverRunner {
 
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
-        let (anthropic_is_large_cold, anthropic_uncached_tokens) =
-            if model_family == ModelFamily::Claude && !is_anthropic_count_tokens {
-                estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw)
-            } else {
-                (false, None)
-            };
+        let anthropic_prompt_risk = (model_family == ModelFamily::Claude
+            && !is_anthropic_count_tokens)
+            .then(|| estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw));
         let gemini_quota_group = if model_family == ModelFamily::Gemini {
             quota_group_for_model(facts.requested_model.as_str())
         } else {
@@ -8021,6 +8205,9 @@ impl FailoverRunner {
             } else {
                 Vec::new()
             };
+            let (anthropic_is_large_cold, anthropic_uncached_tokens) = anthropic_prompt_risk
+                .map(|risk| risk.for_attempt(attempt_no))
+                .unwrap_or((false, None));
             AcquireRequest {
                 request_id: scheduler_request_id.clone(),
                 attempt_no,
@@ -8934,6 +9121,28 @@ impl FailoverRunner {
                         .filter(|s| !s.is_empty())
                         .or(effective_pre_session_id.as_deref())
                 };
+                if target_channel == TargetChannel::GeminiCrag && !is_ephemeral_probe {
+                    let freeze_session_key = prefix_session_seed.map(|seed| {
+                        format!(
+                            "{}:{}:{}:{}",
+                            ctx.api_key.id,
+                            origin_pool_id,
+                            slot_ctx.reset_generation,
+                            seed.trim()
+                        )
+                    });
+                    let freeze_conv_id = attempt_continuation_binding
+                        .as_ref()
+                        .map(|b| b.conversation_id.as_str());
+                    if freeze_session_key.is_some() || freeze_conv_id.is_some() {
+                        let frozen = self.gemini_session_presets().resolve_or_freeze(
+                            freeze_session_key.as_deref(),
+                            freeze_conv_id,
+                            slot_ctx.persona_preset.as_deref(),
+                        );
+                        slot_ctx.persona_preset = Some(frozen);
+                    }
+                }
                 if target_channel == TargetChannel::GeminiCrag
                     && !turn_binding.is_some_and(|entry| entry.api_key)
                     && !gemini_waf_cfg.waf_enabled
@@ -10120,6 +10329,7 @@ impl FailoverRunner {
                         && !canonical.retryable
                         && !skip_gap_refusal
                         && !skip_count_tokens_ban
+                        && !is_auto_mode_classifier
                     {
                         let risk_principal = RiskPrincipal::for_api_key(
                             &ctx.api_key,
@@ -10150,6 +10360,7 @@ impl FailoverRunner {
                                 Some(canonical.code.to_string()),
                                 err_text.clone(),
                                 None,
+                                is_auto_mode_classifier,
                                 deadline,
                                 inflight_token.clone(),
                             )
@@ -10161,6 +10372,9 @@ impl FailoverRunner {
                             None,
                         ) {
                             if verdict.is_policy_refusal && self.pre_dispatch().has_vm2_engine() {
+                                let allow_device_ban = verdict.reason
+                                    != "upstream:reasoning_extraction"
+                                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
                                 self.remember_vm2_upstream_refusal_bounded(
                                     inbound_body_json.clone(),
                                     flatten_headers_lowercase(&ctx.headers),
@@ -10169,7 +10383,8 @@ impl FailoverRunner {
                                     Some(canonical.code.to_string()),
                                     err_text.clone(),
                                     None,
-                                    ctx.api_key.trusts_inbound_device_id(),
+                                    ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
+                                    is_auto_mode_classifier,
                                     deadline,
                                     inflight_token.clone(),
                                 )
@@ -10588,7 +10803,9 @@ impl FailoverRunner {
                                         );
                                     }
                                 }
-                                if native.stop_reason == FlatStopReason::Refusal {
+                                if native.stop_reason == FlatStopReason::Refusal
+                                    && !is_auto_mode_classifier
+                                {
                                     let risk_principal = RiskPrincipal::for_api_key(
                                         &ctx.api_key,
                                         resolve_risk_session_id(
@@ -10607,7 +10824,7 @@ impl FailoverRunner {
                                         } else {
                                             "refusal"
                                         };
-                                    let _ = self
+                                    let recorded_ban = self
                                         .record_upstream_refusal_bounded(
                                             risk_principal,
                                             ctx.request_id.to_string(),
@@ -10615,11 +10832,17 @@ impl FailoverRunner {
                                             None,
                                             String::new(),
                                             Some(refusal_marker),
+                                            is_auto_mode_classifier,
                                             deadline,
                                             inflight_token.clone(),
                                         )
                                         .await;
                                     if self.pre_dispatch().has_vm2_engine() {
+                                        let allow_device_ban = refusal_marker
+                                            != "refusal:reasoning_extraction"
+                                            || recorded_ban
+                                                .as_ref()
+                                                .is_some_and(|b| b.scope == "device");
                                         self.remember_vm2_upstream_refusal_bounded(
                                             inbound_body_json.clone(),
                                             flatten_headers_lowercase(&ctx.headers),
@@ -10628,7 +10851,9 @@ impl FailoverRunner {
                                             None,
                                             String::new(),
                                             Some(refusal_marker),
-                                            ctx.api_key.trusts_inbound_device_id(),
+                                            ctx.api_key.trusts_inbound_device_id()
+                                                && allow_device_ban,
+                                            is_auto_mode_classifier,
                                             deadline,
                                             inflight_token.clone(),
                                         )
@@ -10923,7 +11148,9 @@ impl FailoverRunner {
                                 );
                             }
 
-                            if collected.stop_reason == FlatStopReason::Refusal {
+                            if collected.stop_reason == FlatStopReason::Refusal
+                                && !is_auto_mode_classifier
+                            {
                                 let risk_principal = RiskPrincipal::for_api_key(
                                     &ctx.api_key,
                                     resolve_risk_session_id(
@@ -10944,7 +11171,7 @@ impl FailoverRunner {
                                     } else {
                                         "refusal"
                                     };
-                                let _ = self
+                                let recorded_ban = self
                                     .record_upstream_refusal_bounded(
                                         risk_principal,
                                         ctx.request_id.to_string(),
@@ -10952,11 +11179,17 @@ impl FailoverRunner {
                                         None,
                                         String::new(),
                                         Some(refusal_marker),
+                                        is_auto_mode_classifier,
                                         deadline,
                                         inflight_token.clone(),
                                     )
                                     .await;
                                 if self.pre_dispatch().has_vm2_engine() {
+                                    let allow_device_ban = refusal_marker
+                                        != "refusal:reasoning_extraction"
+                                        || recorded_ban
+                                            .as_ref()
+                                            .is_some_and(|b| b.scope == "device");
                                     self.remember_vm2_upstream_refusal_bounded(
                                         inbound_body_json.clone(),
                                         flatten_headers_lowercase(&ctx.headers),
@@ -10965,7 +11198,8 @@ impl FailoverRunner {
                                         None,
                                         String::new(),
                                         Some(refusal_marker),
-                                        ctx.api_key.trusts_inbound_device_id(),
+                                        ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
+                                        is_auto_mode_classifier,
                                         deadline,
                                         inflight_token.clone(),
                                     )
@@ -11026,6 +11260,18 @@ impl FailoverRunner {
                                 .and_then(|m| m.conversation_id.as_deref())
                                 .and_then(|s| session_id_for_log(Some(s)))
                                 .or_else(|| attempt_outbound_session_id.clone());
+                            if target_channel == TargetChannel::GeminiCrag
+                                && !is_ephemeral_probe
+                                && !is_gemini_compact
+                            {
+                                if let Some(cid) = effective_outbound_session_id
+                                    .as_deref()
+                                    .filter(|s| is_valid_gemini_conversation_id(s))
+                                {
+                                    self.gemini_session_presets()
+                                        .remember_conv_id(cid, slot_ctx.persona_preset.as_deref());
+                                }
+                            }
                             let gemini_log_action = finalize_gemini_tool_continuation(
                                 self.gemini_tool_continuations(),
                                 target_channel,
@@ -12140,7 +12386,7 @@ impl FailoverRunner {
                                 apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
                             }
 
-                            if saw_refusal {
+                            if saw_refusal && !is_auto_mode_classifier {
                                 let refusal_marker = if raw_stop_details_category
                                     .as_deref()
                                     .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
@@ -12149,7 +12395,7 @@ impl FailoverRunner {
                                 } else {
                                     "refusal"
                                 };
-                                let _ = pre_dispatch
+                                let recorded_ban = pre_dispatch
                                     .record_upstream_400_refusal_or_session_ban(
                                         &risk_principal,
                                         ctx_clone.request_id.as_str(),
@@ -12158,8 +12404,15 @@ impl FailoverRunner {
                                         "",
                                         Some(refusal_marker),
                                     )
-                                    .await;
+                                    .await
+                                    .ok()
+                                    .flatten();
                                 if pre_dispatch.has_vm2_engine() {
+                                    let allow_device_ban = refusal_marker
+                                        != "refusal:reasoning_extraction"
+                                        || recorded_ban
+                                            .as_ref()
+                                            .is_some_and(|b| b.scope == "device");
                                     let refusal_body =
                                         serde_json::from_slice::<Value>(&ctx_clone.raw_body)
                                             .unwrap_or(Value::Null);
@@ -12177,7 +12430,9 @@ impl FailoverRunner {
                                                 stop_reason: Some(refusal_marker),
                                                 device_trusted: ctx_clone
                                                     .api_key
-                                                    .trusts_inbound_device_id(),
+                                                    .trusts_inbound_device_id()
+                                                    && allow_device_ban,
+                                                is_auto_mode_classifier,
                                             },
                                         )
                                         .await;
@@ -12593,6 +12848,9 @@ impl FailoverRunner {
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
                     let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
+                    let gemini_preset_store = Arc::clone(self.gemini_session_presets());
+                    let stream_frozen_preset = slot_ctx.persona_preset.clone();
+                    let stream_is_ephemeral_probe = is_ephemeral_probe;
                     let stream_continuation_binding = attempt_continuation_binding;
                     let stream_continuation_call_ids = attempt_continuation_call_ids.clone();
                     let stream_has_trailing_tool_results = has_trailing_tool_results;
@@ -13084,7 +13342,7 @@ impl FailoverRunner {
                             }
                         }
 
-                        if saw_refusal {
+                        if saw_refusal && !is_auto_mode_classifier {
                             let refusal_marker = if decoder
                                 .stop_details_category()
                                 .as_deref()
@@ -13098,7 +13356,7 @@ impl FailoverRunner {
                             } else {
                                 "refusal"
                             };
-                            let _ = pre_dispatch
+                            let recorded_ban = pre_dispatch
                                 .record_upstream_400_refusal_or_session_ban(
                                     &risk_principal,
                                     ctx_clone.request_id.as_str(),
@@ -13107,8 +13365,13 @@ impl FailoverRunner {
                                     "",
                                     Some(refusal_marker),
                                 )
-                                .await;
+                                .await
+                                .ok()
+                                .flatten();
                             if pre_dispatch.has_vm2_engine() {
+                                let allow_device_ban = refusal_marker
+                                    != "refusal:reasoning_extraction"
+                                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
                                 let refusal_body =
                                     serde_json::from_slice::<Value>(&ctx_clone.raw_body)
                                         .unwrap_or(Value::Null);
@@ -13124,7 +13387,9 @@ impl FailoverRunner {
                                         stop_reason: Some(refusal_marker),
                                         device_trusted: ctx_clone
                                             .api_key
-                                            .trusts_inbound_device_id(),
+                                            .trusts_inbound_device_id()
+                                            && allow_device_ban,
+                                        is_auto_mode_classifier,
                                     })
                                     .await;
                             }
@@ -13197,6 +13462,18 @@ impl FailoverRunner {
                                 &usage,
                             )
                         };
+                        if target_channel == TargetChannel::GeminiCrag
+                            && !stream_is_ephemeral_probe
+                            && !is_gemini_compact
+                        {
+                            if let Some(cid) = effective_outbound_session
+                                .as_deref()
+                                .filter(|s| is_valid_gemini_conversation_id(s))
+                            {
+                                gemini_preset_store
+                                    .remember_conv_id(cid, stream_frozen_preset.as_deref());
+                            }
+                        }
                         match gemini_log_action {
                             GeminiTurnLogAction::Normal => {
                                 record_usage_and_billing_standalone(
@@ -14837,9 +15114,13 @@ impl FailoverRunner {
         error_code: Option<String>,
         err_text: String,
         stop_reason: Option<&'static str>,
+        is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Option<gateway_store::BanRecord> {
+        if is_auto_mode_classifier {
+            return None;
+        }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let req_id_log = request_id.clone();
         let mut risk_task = tokio::spawn(async move {
@@ -14897,9 +15178,13 @@ impl FailoverRunner {
         error_message: String,
         stop_reason: Option<&'static str>,
         device_trusted: bool,
+        is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
+        if is_auto_mode_classifier {
+            return;
+        }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let mut task = tokio::spawn(async move {
             let _inflight = inflight_token;
@@ -14913,6 +15198,7 @@ impl FailoverRunner {
                     error_message: error_message.as_str(),
                     stop_reason,
                     device_trusted,
+                    is_auto_mode_classifier,
                 })
                 .await;
         });
@@ -17660,7 +17946,7 @@ mod tests {
         let routing_default = json!({});
         let short = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#;
         assert_eq!(
-            estimate_anthropic_large_cold(short, &routing_default),
+            estimate_anthropic_large_cold(short, &routing_default).for_attempt(1),
             (false, Some((short.len() as u64) / 4))
         );
 
@@ -17670,19 +17956,46 @@ mod tests {
             "messages": [{"role": "user", "content": big_text}]
         }))
         .unwrap();
-        let (is_cold, est_cold) = estimate_anthropic_large_cold(&cold_body, &routing_default);
+        let (is_cold, est_cold) =
+            estimate_anthropic_large_cold(&cold_body, &routing_default).for_attempt(1);
         assert!(is_cold);
         assert!(est_cold.unwrap() >= 100_000);
 
-        let warm_body = serde_json::to_vec(&json!({
+        let mut body = json!({
             "model": "claude-sonnet-4-6",
             "system": [{"type": "text", "text": big_text, "cache_control": {"type": "ephemeral"}}],
             "messages": [{"role": "user", "content": "short follow-up"}]
-        }))
-        .unwrap();
-        let (is_warm_cold, est_warm) = estimate_anthropic_large_cold(&warm_body, &routing_default);
-        assert!(!is_warm_cold);
-        assert!(est_warm.unwrap() < 100);
+        });
+        let estimate = |body: &Value| {
+            estimate_anthropic_large_cold(&serde_json::to_vec(body).unwrap(), &routing_default)
+        };
+        // The first turn writes the prefix; it cannot assume a previous cache read.
+        let first = estimate(&body);
+        assert!(first.for_attempt(1).0);
+        body["messages"] = json!([
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"short follow-up"}
+        ]);
+        let follow_up = estimate(&body);
+        assert!(!follow_up.for_attempt(1).0);
+        assert!(follow_up.for_attempt(1).1.unwrap() < 100);
+        assert!(follow_up.for_attempt(2).0);
+        assert!(follow_up.for_attempt(2).1.unwrap() >= 100_000);
+
+        body["system"][0]["cache_control"] = Value::Null;
+        body["tools"] = json!([{"name":"read","input_schema":{"type":"object","properties":{
+            "cache_control":{"type":"string"}
+        }}}]);
+        assert!(estimate(&body).for_attempt(1).0);
+        body["tools"] = json!([]);
+        body["cache_control"] = json!({"type":"ephemeral"});
+        assert!(estimate(&body).for_attempt(1).0);
+        body["messages"][2]["content"] = json!([{
+            "type":"text","text":"长".repeat(110_000),"cache_control":{"type":"ephemeral"}
+        }]);
+        body["system"][0]["cache_control"] = json!({"type":"ephemeral"});
+        assert!(estimate(&body).for_attempt(1).0);
     }
 
     struct CaptureLogSink {
@@ -27859,5 +28172,33 @@ mod tests {
         });
 
         srv.abort();
+    }
+
+    #[test]
+    fn gemini_session_preset_store_freezes_existing_session_and_uses_latest_for_new() {
+        let store = GeminiSessionPresetStore::new();
+        // Turn 1 of Session A starts while global preset is official_full -> frozen to official_full
+        let turn1 = store.resolve_or_freeze(Some("k1:pool1:0:sess-a"), None, Some("official_full"));
+        assert_eq!(turn1.as_str(), "official_full");
+        // Upstream reports conversation_id for Session A
+        store.remember_conv_id("conv_session_a_01", Some(turn1.as_str()));
+
+        // Operator flips global preset to "zero"
+        // Turn 2 of Session A (by session key) keeps frozen official_full
+        let turn2 = store.resolve_or_freeze(Some("k1:pool1:0:sess-a"), None, Some("zero"));
+        assert_eq!(turn2.as_str(), "official_full");
+
+        // Tool-continuation of Session A (by conversation_id only) also keeps frozen official_full
+        let tool_cont = store.resolve_or_freeze(None, Some("conv_session_a_01"), Some("zero"));
+        assert_eq!(tool_cont.as_str(), "official_full");
+
+        // Brand-new Session B picks up and freezes the new global preset "zero"
+        let sess_b = store.resolve_or_freeze(Some("k1:pool1:0:sess-b"), None, Some("zero"));
+        assert_eq!(sess_b.as_str(), "zero");
+
+        // Subsequent flip back to official_full does not affect Session B
+        let sess_b_turn2 =
+            store.resolve_or_freeze(Some("k1:pool1:0:sess-b"), None, Some("official_full"));
+        assert_eq!(sess_b_turn2.as_str(), "zero");
     }
 }

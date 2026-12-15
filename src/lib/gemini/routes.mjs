@@ -9764,10 +9764,11 @@ export function createGeminiPublicHandler({
           const escapeSlashes = meta?.escapeSlashes !== false
           const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
           const supportsAcpCustomAgent = Boolean(meta?.targetProtocolCapabilities?.acp_custom_agent_v1)
+          const frozenPreset = typeof meta?.frozenPreset === 'string' && meta.frozenPreset ? meta.frozenPreset : ''
           const effectiveEffort = meta?.resolvedEffort || defaultGeminiEffort || ''
           const resetFeatures = Boolean(meta?.resetFeatures)
           const resetNonce = resetFeatures && typeof meta?.resetNonce === 'string' ? meta.resetNonce : ''
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${supportsAcpCustomAgent ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${supportsAcpCustomAgent ? 1 : 0}\0${frozenPreset}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
@@ -9793,9 +9794,13 @@ export function createGeminiPublicHandler({
               target === 'antigravity' && !sessionEphemeral
                 ? meta?.prefixCacheKey || meta?.conversationId || stickyKey || ''
                 : ''
+            const effectiveRoutePolicy =
+              frozenPreset && promptPolicy && typeof promptPolicy === 'object'
+                ? { ...promptPolicy, preset: frozenPreset }
+                : promptPolicy
             const normalized = normalizeGeminiOutboundPrompt(reqBody, {
               target,
-              policy: promptPolicy,
+              policy: effectiveRoutePolicy,
               headers: resetFeatures ? {} : req.headers,
               escapeSlashes,
               omitSystemPromptMode,

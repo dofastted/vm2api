@@ -22,6 +22,10 @@ fn pool_config_defaults_match_locked_v4_decisions() {
     assert_eq!(p.intra_tier_strategy, IntraTierStrategy::Balanced);
     assert_eq!(p.system_prompt_mode, SystemPromptMode::InheritGlobal);
     assert!(!p.allow_cross_prompt_fallback);
+    assert_eq!(
+        p.sticky_escape_cooldown_ms,
+        DEFAULT_STICKY_ESCAPE_COOLDOWN_MS
+    );
 
     let g_default = GlobalPromptPolicy::default();
     assert_eq!(g_default.mode, SystemPromptMode::Official);

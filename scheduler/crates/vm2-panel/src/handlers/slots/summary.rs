@@ -1,9 +1,6 @@
-//! `summarizeVm(rawVm, projectRoot, routing)` (src/lib/vm/vm-registry.mjs:180) for Claude slots, and
-//! the small record readers it uses (`readVmTempPark`, `summarizeAutoStop`, `activeHoursOf`,
-//! `resolveEffectiveSubscriptionExpiry`, `canClaudeResetCredits`, `vmOriginOf`, ...).
-//!
-//! Codex/GPT slots are out of scope for the Rust rewrite (plan §6.1): a Codex record is still listed
-//! (it cannot be hidden without changing totals), but with the Claude projection; production has none.
+//! `summarizeVm(rawVm, projectRoot, routing)` (src/lib/vm/vm-registry.mjs:180) for Claude and Codex
+//! slots, and the small record readers it uses (`readVmTempPark`, `summarizeAutoStop`,
+//! `activeHoursOf`, `resolveEffectiveSubscriptionExpiry`, `canClaudeResetCredits`, `vmOriginOf`, ...).
 
 use super::js::{
     Obj, at, coalesce, date_parse, iso, num, number, or, or_null, path, string, string_or_empty,
@@ -615,12 +612,36 @@ pub(crate) fn effective_slot_weight(policy: Option<&Value>) -> Value {
     coalesce(&[w]).cloned().unwrap_or(json!(10))
 }
 
-/// `summarizeVm(raw)` for a Claude slot (vm-registry.mjs:180-373). Codex branches are dropped.
+pub use vm2_sched_helpers::panel::slots::summary::{
+    codex_window_override, effective_openai_policy, is_codex_vm_val, normalize_openai_quota_policy,
+};
+
+fn codex_quota_util(quota: Option<&Value>, key: &str, pct_key: &str) -> Value {
+    if let Some(v) = at(quota, key).filter(|v| !v.is_null()) {
+        return v.clone();
+    }
+    if let Some(Value::Number(n)) = at(quota, pct_key) {
+        if let Some(p) = n.as_f64().filter(|f| f.is_finite()) {
+            return num((p / 100.0).clamp(0.0, 1.0));
+        }
+    }
+    Value::Null
+}
+
+/// `summarizeVm(raw)` for Claude and Codex slots (vm-registry.mjs:180-373).
 pub fn summarize_vm(vm: &Value, now: f64) -> Value {
+    summarize_vm_with_routing(vm, now, None)
+}
+
+/// `summarizeVm(raw, projectRoot, routing)` with optional routing config for Codex inherited policy.
+pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) -> Value {
+    let is_codex = is_codex_vm_val(vm);
     let c = vm.get("claude");
+    let cx = vm.get("codex");
     let (park_until, park_reason) = read_vm_temp_park(vm, now);
     let profile = at(c, "subscription_profile");
-    let verified = if truthy(at(profile, "account_uuid"))
+    let verified = if !is_codex
+        && truthy(at(profile, "account_uuid"))
         && truthy(at(profile, "org_uuid"))
         && at(profile, "account_uuid") == at(c, "account_uuid")
         && at(profile, "org_uuid") == at(c, "org_uuid")
@@ -638,14 +659,59 @@ pub fn summarize_vm(vm: &Value, now: f64) -> Value {
         _ => None,
     };
     let saved = normalize_subscription_account_key(vm.get("subscription_expires_account"));
-    let live_key = [at(c, "account_uuid"), at(c, "email"), vm.get("email")]
+    let oauth_sub_until = if is_codex {
+        or_null(&[
+            at(cx, "chatgpt_subscription_active_until"),
+            vm.get("chatgpt_subscription_active_until"),
+        ])
+    } else {
+        Value::Null
+    };
+    let live_key = if is_codex {
+        [
+            at(cx, "chatgpt_account_id"),
+            at(cx, "account_id"),
+            at(cx, "email"),
+            vm.get("email"),
+        ]
         .iter()
-        .find_map(|v| normalize_subscription_account_key(*v));
+        .find_map(|v| normalize_subscription_account_key(*v))
+    } else {
+        [at(c, "account_uuid"), at(c, "email"), vm.get("email")]
+            .iter()
+            .find_map(|v| normalize_subscription_account_key(*v))
+    };
     let (sub_at, sub_src) = match manual_at {
         Some(m) if saved.is_none() || live_key == saved => (json!(m), json!("manual")),
+        _ if !oauth_sub_until.is_null() => (oauth_sub_until.clone(), json!("oauth")),
         _ => (Value::Null, Value::Null),
     };
-    let has_token = has_access_presence(c);
+    let has_token = if is_codex {
+        has_access_presence(cx) || truthy(at(cx, "has_token")) || truthy(vm.get("has_token"))
+    } else {
+        has_access_presence(c)
+    };
+    let has_refresh = if is_codex {
+        has_refresh_presence(cx) || truthy(vm.get("has_refresh"))
+    } else {
+        has_refresh_presence(c)
+    };
+    let global_openai = normalize_openai_quota_policy(path(routing, &["codex", "quota"]));
+    let openai_eff = if is_codex {
+        Some(effective_openai_policy(vm, Some(&global_openai)))
+    } else {
+        None
+    };
+    let codex_usage = if is_codex {
+        or_null(&[at(cx, "usage"), vm.get("codex_usage")])
+    } else {
+        Value::Null
+    };
+    let codex_quota = if is_codex {
+        codex_usage.get("quota")
+    } else {
+        None
+    };
     let ki = vm.get("kernel_installation");
     let kernel_installation = if truthy(ki) {
         let mut o = Obj::new();
@@ -785,35 +851,120 @@ pub fn summarize_vm(vm: &Value, now: f64) -> Value {
         .set("region", or_null(&[vm.get("region"), vm.get("zone")]))
         .set("node_id", or_null(&[vm.get("node_id")]))
         .set("note", or_null(&[vm.get("note")]))
-        .set("platform", "anthropic")
-        .set("family", "claude")
-        .set("codex_kernel", false)
-        .set("email", or_null(&[at(c, "email"), vm.get("email")]))
-        .set("account_uuid", or_null(&[at(c, "account_uuid")]))
-        .set("org_uuid", or_null(&[at(c, "org_uuid")]))
+        .set("platform", if is_codex { "openai" } else { "anthropic" })
+        .set("family", if is_codex { "codex" } else { "claude" })
+        .set("codex_kernel", is_codex)
+        .set(
+            "email",
+            if is_codex {
+                or_null(&[at(cx, "email"), vm.get("email")])
+            } else {
+                or_null(&[at(c, "email"), vm.get("email")])
+            },
+        )
+        .set(
+            "account_uuid",
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[at(c, "account_uuid")])
+            },
+        )
+        .set(
+            "org_uuid",
+            if is_codex {
+                or_null(&[
+                    at(cx, "chatgpt_account_id"),
+                    at(cx, "account_id"),
+                    vm.get("org_uuid"),
+                ])
+            } else {
+                or_null(&[at(c, "org_uuid")])
+            },
+        )
         .set("has_token", has_token)
-        .set("expires_at", or_null(&[at(c, "expires_at")]))
-        .set("refreshed_at", or_null(&[at(c, "refreshed_at")]))
-        .set("oauth_source", or_null(&[at(c, "source")]))
-        .set("oauth_registration", oauth_registration)
+        .set(
+            "expires_at",
+            if is_codex {
+                or_null(&[at(cx, "expires_at"), vm.get("expires_at")])
+            } else {
+                or_null(&[at(c, "expires_at")])
+            },
+        )
+        .set(
+            "refreshed_at",
+            if is_codex {
+                or_null(&[
+                    path(cx, &["usage", "snapshot", "updated_at"]),
+                    path(cx, &["usage", "updated_at"]),
+                    at(cx, "refreshed_at"),
+                    vm.get("refreshed_at"),
+                ])
+            } else {
+                or_null(&[at(c, "refreshed_at")])
+            },
+        )
+        .set(
+            "oauth_source",
+            if is_codex {
+                json!("codex-credentials")
+            } else {
+                or_null(&[at(c, "source")])
+            },
+        )
+        .set(
+            "oauth_registration",
+            if is_codex {
+                "oauth"
+            } else {
+                oauth_registration
+            },
+        )
         .set(
             "credential_mode",
-            or(&[at(c, "mode")])
-                .filter(|v| truthy(Some(v)))
-                .cloned()
-                .unwrap_or(json!("oauth")),
+            if is_codex {
+                json!("oauth")
+            } else {
+                or(&[at(c, "mode")])
+                    .filter(|v| truthy(Some(v)))
+                    .cloned()
+                    .unwrap_or(json!("oauth"))
+            },
         )
-        .set("can_claude_reset", can_claude_reset_credits(vm, has_token))
-        .set("auth_scheme", or_null(&[at(c, "auth_scheme")]))
+        .set(
+            "can_claude_reset",
+            !is_codex && can_claude_reset_credits(vm, has_token),
+        )
+        .set(
+            "auth_scheme",
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[at(c, "auth_scheme")])
+            },
+        )
         .set(
             "account_tier_source",
-            or_null(&[at(c, "account_tier_source")]),
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[at(c, "account_tier_source")])
+            },
         )
-        .set("has_refresh", has_refresh_presence(c))
-        .set("refresh_error", or_null(&[at(c, "refresh_error")]))
+        .set("has_refresh", has_refresh)
+        .set(
+            "refresh_error",
+            if is_codex {
+                or_null(&[at(cx, "refresh_error"), vm.get("refresh_error")])
+            } else {
+                or_null(&[at(c, "refresh_error")])
+            },
+        )
         .set(
             "account_tier",
-            if truthy(at(c, "account_tier")) {
+            if is_codex {
+                json!("codex")
+            } else if truthy(at(c, "account_tier")) {
                 at(c, "account_tier").cloned().unwrap_or_default()
             } else if has_token {
                 json!("pro")
@@ -823,67 +974,134 @@ pub fn summarize_vm(vm: &Value, now: f64) -> Value {
         )
         .set(
             "subscription_type",
-            normalize_subscription_type(at(c, "subscription_type")),
+            if is_codex {
+                Value::Null
+            } else {
+                normalize_subscription_type(at(c, "subscription_type"))
+            },
         )
         .set("verified_subscription", verified)
-        .set("rate_limit_tier", or_null(&[at(c, "rate_limit_tier")]))
+        .set(
+            "rate_limit_tier",
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[at(c, "rate_limit_tier")])
+            },
+        )
         .set("has_session_key", false)
         .set(
             "max_concurrency",
-            coalesce(&[at(policy, "maxConcurrency")])
-                .cloned()
-                .unwrap_or(json!(2)),
+            if let Some(ref eff) = openai_eff {
+                eff.get("max_concurrency").cloned().unwrap_or(json!(2))
+            } else {
+                coalesce(&[at(policy, "maxConcurrency")])
+                    .cloned()
+                    .unwrap_or(json!(2))
+            },
         )
         .set(
             "max_concurrency_override",
-            at(policy, "concurrencyOverride") == Some(&Value::Bool(true)),
+            if let Some(ref eff) = openai_eff {
+                eff.get("concurrency_override") == Some(&Value::Bool(true))
+            } else {
+                at(policy, "concurrencyOverride") == Some(&Value::Bool(true))
+            },
         )
         .set(
             "max_rpm",
-            coalesce(&[at(policy, "maxRpm")])
-                .cloned()
-                .unwrap_or(json!(0)),
+            if let Some(ref eff) = openai_eff {
+                eff.get("max_rpm").cloned().unwrap_or(json!(0))
+            } else {
+                coalesce(&[at(policy, "maxRpm")])
+                    .cloned()
+                    .unwrap_or(json!(0))
+            },
         )
         .set(
             "max_rpm_override",
-            at(policy, "rpmOverride") == Some(&Value::Bool(true)),
+            if let Some(ref eff) = openai_eff {
+                eff.get("rpm_override") == Some(&Value::Bool(true))
+            } else {
+                at(policy, "rpmOverride") == Some(&Value::Bool(true))
+            },
         )
-        .set("max_sessions", Value::Null)
-        .set("max_sessions_override", false)
+        .set(
+            "max_sessions",
+            if let Some(ref eff) = openai_eff {
+                eff.get("max_sessions").cloned().unwrap_or(json!(0))
+            } else {
+                Value::Null
+            },
+        )
+        .set(
+            "max_sessions_override",
+            openai_eff
+                .as_ref()
+                .is_some_and(|eff| eff.get("sessions_override") == Some(&Value::Bool(true))),
+        )
         .set(
             "session_slots",
-            coalesce(&[at(policy, "sessionSlots")])
-                .cloned()
-                .unwrap_or(Value::Null),
+            if is_codex {
+                Value::Null
+            } else {
+                coalesce(&[at(policy, "sessionSlots")])
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            },
         )
         .set(
             "session_slots_override",
-            at(policy, "sessionSlotsOverride") == Some(&Value::Bool(true)),
+            !is_codex && at(policy, "sessionSlotsOverride") == Some(&Value::Bool(true)),
         )
         .set(
             "max_primary_sessions",
-            coalesce(&[at(policy, "maxPrimarySessions")])
-                .cloned()
-                .unwrap_or(Value::Null),
+            if is_codex {
+                Value::Null
+            } else {
+                coalesce(&[at(policy, "maxPrimarySessions")])
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            },
         )
         .set(
             "max_primary_sessions_override",
-            at(policy, "maxPrimarySessionsOverride") == Some(&Value::Bool(true)),
+            !is_codex && at(policy, "maxPrimarySessionsOverride") == Some(&Value::Bool(true)),
         )
         .set(
             "max_subagents_per_session",
-            coalesce(&[at(policy, "maxSubagentsPerSession")])
-                .cloned()
-                .unwrap_or(Value::Null),
+            if is_codex {
+                Value::Null
+            } else {
+                coalesce(&[at(policy, "maxSubagentsPerSession")])
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            },
         )
         .set(
             "max_subagents_per_session_override",
-            at(policy, "maxSubagentsPerSessionOverride") == Some(&Value::Bool(true)),
+            !is_codex && at(policy, "maxSubagentsPerSessionOverride") == Some(&Value::Bool(true)),
         )
-        .set("scheduling_inherited", Value::Null)
+        .set(
+            "scheduling_inherited",
+            if is_codex {
+                json!({
+                    "max_concurrency": global_openai["max_concurrency"],
+                    "max_rpm": global_openai["max_rpm"],
+                    "max_sessions": global_openai["max_sessions"],
+                    "session_slots": null,
+                })
+            } else {
+                Value::Null
+            },
+        )
         .set(
             "quota_override",
-            vm_quota_override_of(Some(vm)).unwrap_or(Value::Null),
+            if is_codex {
+                codex_window_override(vm).unwrap_or(Value::Null)
+            } else {
+                vm_quota_override_of(Some(vm)).unwrap_or(Value::Null)
+            },
         )
         .set("allowed_models", allowed_models)
         .set(
@@ -920,12 +1138,25 @@ pub fn summarize_vm(vm: &Value, now: f64) -> Value {
             },
         )
         .set("fingerprint", shallow(vm.get("fingerprint")));
-    if truthy(vm.get("machine_profile")) {
+    if !is_codex && truthy(vm.get("machine_profile")) {
         o.set(
             "machine_profile",
             public_machine_profile(&vm["machine_profile"]),
         );
     }
+    let codex_quota_policy = if let Some(ref eff) = openai_eff {
+        let mut qp = global_openai.as_object().cloned().unwrap_or_default();
+        if let Some(em) = eff.as_object() {
+            for (k, v) in em {
+                qp.insert(k.clone(), v.clone());
+            }
+        }
+        qp.insert("reason".into(), Value::Null);
+        qp.insert("restricted_until".into(), Value::Null);
+        Value::Object(qp)
+    } else {
+        Value::Null
+    };
     o.set(
         "schedulable",
         vm.get("schedulable") != Some(&Value::Bool(false)),
@@ -964,26 +1195,140 @@ pub fn summarize_vm(vm: &Value, now: f64) -> Value {
         "container",
         or_null(&[path(Some(vm), &["runtime", "container"])]),
     )
-    .set("utilization_5h", Value::Null)
-    .set("utilization_7d", Value::Null)
-    .set("reset_5h", Value::Null)
-    .set("reset_7d", Value::Null)
-    .set("status_5h", Value::Null)
-    .set("status_7d", Value::Null)
-    .set("codex_usage", Value::Null)
-    .set("quota_policy", Value::Null)
-    .set("reset_credits", Value::Null)
-    .set("codex_credits", Value::Null)
-    .set("plan_type", Value::Null)
-    .set("chatgpt_subscription_active_until", Value::Null)
+    .set(
+        "utilization_5h",
+        if is_codex {
+            let u = codex_quota_util(codex_quota, "utilization_5h", "used_5h_percent");
+            if u.is_null() {
+                coalesce(&[vm.get("utilization_5h")])
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                u
+            }
+        } else {
+            Value::Null
+        },
+    )
+    .set(
+        "utilization_7d",
+        if is_codex {
+            let u = codex_quota_util(codex_quota, "utilization_7d", "used_7d_percent");
+            if u.is_null() {
+                coalesce(&[vm.get("utilization_7d")])
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                u
+            }
+        } else {
+            Value::Null
+        },
+    )
+    .set(
+        "reset_5h",
+        if is_codex {
+            coalesce(&[at(codex_quota, "reset_5h"), vm.get("reset_5h")])
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    )
+    .set(
+        "reset_7d",
+        if is_codex {
+            coalesce(&[at(codex_quota, "reset_7d"), vm.get("reset_7d")])
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    )
+    .set(
+        "status_5h",
+        if is_codex {
+            coalesce(&[at(codex_quota, "status_5h"), vm.get("status_5h")])
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    )
+    .set(
+        "status_7d",
+        if is_codex {
+            coalesce(&[at(codex_quota, "status_7d"), vm.get("status_7d")])
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    )
+    .set("codex_usage", codex_usage.clone())
+    .set("quota_policy", codex_quota_policy)
+    .set(
+        "reset_credits",
+        if is_codex {
+            match or(&[at(cx, "reset_credits"), vm.get("reset_credits")]) {
+                Some(Value::Object(m)) => Value::Object(m.clone()),
+                v => or_null(&[v]),
+            }
+        } else {
+            Value::Null
+        },
+    )
+    .set(
+        "codex_credits",
+        if is_codex {
+            match or(&[at(cx, "credits"), vm.get("codex_credits")]) {
+                Some(Value::Object(m)) => Value::Object(m.clone()),
+                v => or_null(&[v]),
+            }
+        } else {
+            Value::Null
+        },
+    )
+    .set(
+        "plan_type",
+        if is_codex {
+            or_null(&[
+                at(cx, "plan_type"),
+                at(cx, "chatgpt_plan_type"),
+                codex_usage.get("plan_type"),
+                vm.get("plan_type"),
+                vm.get("chatgpt_plan_type"),
+            ])
+        } else {
+            Value::Null
+        },
+    )
+    .set("chatgpt_subscription_active_until", oauth_sub_until)
     .set("subscription_expires_at", sub_at)
     .set("subscription_expires_source", sub_src)
-    .set("chatgpt_plan_type", Value::Null)
+    .set(
+        "chatgpt_plan_type",
+        if is_codex {
+            or_null(&[
+                at(cx, "chatgpt_plan_type"),
+                at(cx, "plan_type"),
+                codex_usage.get("plan_type"),
+                vm.get("chatgpt_plan_type"),
+                vm.get("plan_type"),
+            ])
+        } else {
+            Value::Null
+        },
+    )
     .set(
         "claude_reset_credits",
-        match vm.get("claude_reset_credits") {
-            Some(Value::Object(m)) => Value::Object(m.clone()),
-            v => or_null(&[v]),
+        if is_codex {
+            Value::Null
+        } else {
+            match vm.get("claude_reset_credits") {
+                Some(Value::Object(m)) => Value::Object(m.clone()),
+                v => or_null(&[v]),
+            }
         },
     );
     o.build()

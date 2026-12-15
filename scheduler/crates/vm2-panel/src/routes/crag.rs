@@ -125,6 +125,8 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/gemini/environments/:id/crag-license/bind"),
     post("/api/panel/gemini/environments/:id/crag-license/release"),
     get("/api/panel/kernels").done(),
+    get("/api/panel/kernels/codex").done(),
+    post("/api/panel/kernels/codex").same_origin().done(),
     post("/api/panel/kernels/crag-update").same_origin().done(),
     get("/api/panel/kernels/install").done(),
     post("/api/panel/kernels/install").same_origin().done(),

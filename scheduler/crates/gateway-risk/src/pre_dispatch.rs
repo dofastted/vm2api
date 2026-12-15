@@ -26,6 +26,12 @@ use std::sync::{Arc, OnceLock, RwLock};
 const BAN_CACHE_POSITIVE_TTL_MS: i64 = 10_000;
 const BAN_CACHE_NEGATIVE_TTL_MS: i64 = 3_000;
 const BAN_CACHE_MAX_ITEMS: usize = 4_096;
+const REASONING_EXTRACTION_WINDOW_MS: u64 = 3_600_000;
+const DEFAULT_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD: usize = 3;
+const MIN_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD: usize = 1;
+const MAX_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD: usize = 20;
+const REASONING_EXTRACTION_MAX_DEVICES: usize = 4_096;
+const REASONING_EXTRACTION_MAX_SESSIONS_PER_DEVICE: usize = 64;
 const POLICY_BLOCK_MESSAGE: &str = "请求被协议拦截";
 const REFUSAL_GUARD_MESSAGE: &str =
     "Request blocked by the refusal guard. Anthropic's API previously refused this pattern.";
@@ -822,6 +828,91 @@ impl BanCache {
     }
 }
 
+fn parse_reasoning_extraction_device_sessions_threshold(
+    settings: &BTreeMap<String, serde_json::Value>,
+) -> usize {
+    settings
+        .get("risk_audit_policy")
+        .and_then(|v| v.get("reasoning_extraction_device_sessions_threshold"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+        })
+        .map(|n| {
+            usize::try_from(n)
+                .unwrap_or(MAX_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD)
+                .clamp(
+                    MIN_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD,
+                    MAX_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD,
+                )
+        })
+        .unwrap_or(DEFAULT_REASONING_EXTRACTION_DEVICE_SESSIONS_THRESHOLD)
+}
+
+#[derive(Default)]
+struct DeviceReasoningExtractionWindow {
+    sessions: HashMap<CompactString, u64>,
+    last_seen_ms: u64,
+}
+
+#[derive(Default)]
+struct ReasoningExtractionDeviceTracker {
+    devices: HashMap<(CompactString, CompactString), DeviceReasoningExtractionWindow>,
+}
+
+impl ReasoningExtractionDeviceTracker {
+    fn record_and_check(
+        &mut self,
+        principal_id: CompactString,
+        device_id: CompactString,
+        session_key: CompactString,
+        now_ms: u64,
+        threshold: usize,
+    ) -> bool {
+        let cutoff = now_ms.saturating_sub(REASONING_EXTRACTION_WINDOW_MS);
+        let key = (principal_id, device_id);
+        if !self.devices.contains_key(&key)
+            && self.devices.len() >= REASONING_EXTRACTION_MAX_DEVICES
+        {
+            self.devices.retain(|_, win| {
+                win.sessions.retain(|_, ts| *ts > cutoff);
+                !win.sessions.is_empty()
+            });
+            if self.devices.len() >= REASONING_EXTRACTION_MAX_DEVICES {
+                if let Some(oldest_key) = self
+                    .devices
+                    .iter()
+                    .min_by_key(|(_, win)| win.last_seen_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.devices.remove(&oldest_key);
+                }
+            }
+        }
+        let win = self.devices.entry(key).or_default();
+        win.sessions.retain(|_, ts| *ts > cutoff);
+        if !win.sessions.contains_key(&session_key)
+            && win.sessions.len() >= REASONING_EXTRACTION_MAX_SESSIONS_PER_DEVICE
+        {
+            if let Some(oldest_sid) = win
+                .sessions
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(sid, _)| sid.clone())
+            {
+                win.sessions.remove(&oldest_sid);
+            }
+        }
+        win.sessions.insert(session_key, now_ms);
+        win.last_seen_ms = now_ms;
+        win.sessions.len() >= threshold
+    }
+
+    fn clear(&mut self) {
+        self.devices.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum JevProfile {
     InheritGlobal,
@@ -983,6 +1074,7 @@ pub struct UnifiedPreDispatchGate {
     regex_cache: CompiledRegexCache,
     ban_cache: RwLock<BanCache>,
     gemini_429_session_bans: RwLock<HashMap<String, BanRecord>>,
+    reasoning_extraction_tracker: RwLock<ReasoningExtractionDeviceTracker>,
     guard_index_cache: RwLock<Option<(u64, usize, Arc<RefusalGuardIndex>)>>,
 }
 
@@ -1002,6 +1094,7 @@ impl UnifiedPreDispatchGate {
             regex_cache: CompiledRegexCache::new(),
             ban_cache: RwLock::new(BanCache::default()),
             gemini_429_session_bans: RwLock::new(HashMap::new()),
+            reasoning_extraction_tracker: RwLock::new(ReasoningExtractionDeviceTracker::default()),
             guard_index_cache: RwLock::new(None),
         }
     }
@@ -1018,6 +1111,9 @@ impl UnifiedPreDispatchGate {
         }
         if let Ok(mut gem_guard) = self.gemini_429_session_bans.write() {
             gem_guard.clear();
+        }
+        if let Ok(mut re_guard) = self.reasoning_extraction_tracker.write() {
+            re_guard.clear();
         }
     }
 
@@ -1141,29 +1237,95 @@ impl UnifiedPreDispatchGate {
 
         if verdict.is_policy_refusal {
             if device_block_enabled || session_block_enabled {
-                let mut scoped_principal = principal.clone();
-                if !device_block_enabled {
-                    scoped_principal.device_id = None;
-                }
-                if !session_block_enabled {
-                    scoped_principal.session_id = None;
-                }
-                if scoped_principal.device_id.is_some() || scoped_principal.session_id.is_some() {
-                    let detail_snippet: String = error_message.chars().take(300).collect();
-                    let violation = ViolationEvent {
-                        request_id: CompactString::from(request_id),
-                        principal: scoped_principal,
-                        kind: CompactString::from(verdict.reason.as_str()),
-                        rule_id: Some(CompactString::from(verdict.category)),
-                        detail: if detail_snippet.is_empty() {
-                            None
-                        } else {
-                            Some(detail_snippet)
-                        },
-                        occurred_at_ms: now_ms,
-                    };
-                    if let Ok(Some(ban)) = self.store.record_violation(violation).await {
-                        recorded = Some(ban);
+                if verdict.reason == "upstream:reasoning_extraction" {
+                    let escalate_device = principal
+                        .device_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|dev_id| {
+                            let canonical_p = gateway_store::canonical_principal_id(principal);
+                            let session_key = principal
+                                .session_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(CompactString::from)
+                                .unwrap_or_else(|| {
+                                    let rid = request_id.trim();
+                                    if rid.is_empty() {
+                                        CompactString::const_new("__anon__")
+                                    } else {
+                                        CompactString::from(format!("__req__:{rid}"))
+                                    }
+                                });
+                            let threshold = parse_reasoning_extraction_device_sessions_threshold(
+                                &snapshot.settings,
+                            );
+                            let reached = self
+                                .reasoning_extraction_tracker
+                                .write()
+                                .map(|mut tracker| {
+                                    tracker.record_and_check(
+                                        canonical_p,
+                                        CompactString::from(dev_id),
+                                        session_key,
+                                        now_ms,
+                                        threshold,
+                                    )
+                                })
+                                .unwrap_or(false);
+                            device_block_enabled && reached
+                        });
+
+                    if escalate_device {
+                        let mut scoped_principal = principal.clone();
+                        scoped_principal.session_id = None;
+                        if scoped_principal.device_id.is_some() {
+                            let detail_snippet: String = error_message.chars().take(300).collect();
+                            let violation = ViolationEvent {
+                                request_id: CompactString::from(request_id),
+                                principal: scoped_principal,
+                                kind: CompactString::from(verdict.reason.as_str()),
+                                rule_id: Some(CompactString::from(verdict.category)),
+                                detail: if detail_snippet.is_empty() {
+                                    None
+                                } else {
+                                    Some(detail_snippet)
+                                },
+                                occurred_at_ms: now_ms,
+                            };
+                            if let Ok(Some(ban)) = self.store.record_violation(violation).await {
+                                recorded = Some(ban);
+                            }
+                        }
+                    }
+                } else {
+                    let mut scoped_principal = principal.clone();
+                    if !device_block_enabled {
+                        scoped_principal.device_id = None;
+                    }
+                    if !session_block_enabled {
+                        scoped_principal.session_id = None;
+                    }
+                    if scoped_principal.device_id.is_some() || scoped_principal.session_id.is_some()
+                    {
+                        let detail_snippet: String = error_message.chars().take(300).collect();
+                        let violation = ViolationEvent {
+                            request_id: CompactString::from(request_id),
+                            principal: scoped_principal,
+                            kind: CompactString::from(verdict.reason.as_str()),
+                            rule_id: Some(CompactString::from(verdict.category)),
+                            detail: if detail_snippet.is_empty() {
+                                None
+                            } else {
+                                Some(detail_snippet)
+                            },
+                            occurred_at_ms: now_ms,
+                        };
+                        if let Ok(Some(ban)) = self.store.record_violation(violation).await {
+                            recorded = Some(ban);
+                        }
                     }
                 }
                 if session_block_enabled {
@@ -2644,7 +2806,7 @@ impl UnifiedPreDispatchGate {
         if let (Some(vm2), Some(ctx)) = (self.vm2_engine.as_ref(), body_ctx) {
             let upstream_400_on =
                 setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true);
-            if upstream_400_on && !is_master_key {
+            if upstream_400_on && !is_master_key && !input.is_auto_mode_classifier {
                 if let Some(raw_body) = ctx.raw_body {
                     if let Some((http_status, code, message)) = vm2.check_upstream_400_replay(
                         Some(input.api_key.id.as_str()),
@@ -3368,6 +3530,9 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
     ) -> Result<Option<String>, RiskError> {
+        if input.is_auto_mode_classifier {
+            return Ok(None);
+        }
         let Some(vm2) = self.vm2_engine.as_ref() else {
             return Ok(None);
         };

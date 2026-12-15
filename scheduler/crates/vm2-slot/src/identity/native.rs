@@ -1,20 +1,18 @@
-//! The native (newly drawn) Gemini computer identity —
+//! The native (newly drawn) Gemini & Codex computer identity —
 //! identity/unified-identity.mjs `resolveGeoProfile` (:395), `buildComputerSeed`
 //! (:410), `deriveDeviceIdentifiers` (:434), `createUnifiedComputerIdentity`
-//! (:658), `syncUnifiedIdentityNetwork` (:876), and identity/slot-computer.mjs
+//! (:658), `deriveCodexIdentityFromComputerProfile` (:815),
+//! `syncUnifiedIdentityNetwork` (:876), and identity/slot-computer.mjs
 //! `computerWritesIdentity` (:166).
 //!
 //! `createUnifiedComputerIdentity` drives `kin-computer` (through
-//! [`ensure_computer_dir`]) for a Windows computer seeded by
-//! `<envId>:<initial ip>:v<rev>`, derives the device / telemetry identifiers
-//! from the `identity.json` it wrote, and persists `computer-profile.json`.
-//! `syncUnifiedIdentityNetwork` only moves the egress IP / geo / timezone of an
-//! existing profile (hardware ids and `installation_id` stay); it reads the
-//! proxy's facts it is given and never binds or changes a proxy.
-//!
-//! Gemini only (DIFFERENCES S2-3): the profiles written here never carry
-//! `provider: codex`; a previous profile with provider `codex`/`openai` still
-//! counts as "provider changed" (a fresh computer), as in Node.
+//! [`ensure_computer_dir`]) for a Windows (Gemini) or Linux x86_64 (Codex)
+//! computer seeded by `<envId>:<initial ip>:v<rev>`, derives the device /
+//! telemetry identifiers from the `identity.json` it wrote, and persists
+//! `computer-profile.json`. `syncUnifiedIdentityNetwork` only moves the egress
+//! IP / geo / timezone of an existing profile (hardware ids and
+//! `installation_id` stay); it reads the proxy's facts it is given and never
+//! binds or changes a proxy.
 
 use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
@@ -29,11 +27,12 @@ use super::computer::{
     is_rfc4122_uuid, read_computer_identity_json,
 };
 use super::unified::{
-    COMPUTER_PROFILE_FILENAME, DEFAULT_UNIFIED_PLATFORM, UNIFIED_IDENTITY_SCHEMA_VERSION,
-    clean_text, collect_computer_system_files, normalize_account_meta, normalize_bcp47_locale,
-    normalize_geo_candidate, normalize_ip, normalize_iso3166, normalize_telemetry_mode,
-    pick_fallback_geo, read_computer_profile, str_nullish, str_or_empty,
-    sync_computer_system_timezone, to_posix_locale,
+    CODEX_DEFAULT_PLATFORM, CODEX_MACHINE_ARCH, CODEX_SUPPORTED_OS_IDS, COMPUTER_PROFILE_FILENAME,
+    DEFAULT_UNIFIED_PLATFORM, UNIFIED_IDENTITY_SCHEMA_VERSION, clean_str, clean_text,
+    collect_computer_system_files, normalize_account_meta, normalize_bcp47_locale,
+    normalize_geo_candidate, normalize_ip, normalize_iso3166, normalize_provider,
+    normalize_telemetry_mode, pick_fallback_geo, plain, read_computer_profile, str_nullish,
+    str_or_empty, sync_computer_system_timezone, to_posix_locale,
 };
 use super::workstation::is_machine_id;
 
@@ -66,12 +65,304 @@ fn first_truthy_string(chain: &[Option<&JsValue>]) -> String {
         .unwrap_or_default()
 }
 
-/// `normalizeProvider(provider)`: `codex` / `openai` → `codex`, else `gemini`.
-fn normalize_provider(v: Option<&JsValue>) -> &'static str {
-    match js_trim(&str_nullish(v)).to_lowercase().as_str() {
-        "codex" | "openai" => "codex",
-        _ => "gemini",
+const CODEX_FALLBACK_LINUX_PROFILES: [(&str, &str, &str); 6] = [
+    ("ubuntu", "24.04", "xterm-256color"),
+    ("ubuntu", "22.04", "xterm-256color"),
+    ("debian", "12", "xterm-256color"),
+    ("fedora", "41", "xterm-256color"),
+    ("ubuntu", "24.04", "tmux-256color"),
+    ("debian", "12", "tmux-256color"),
+];
+
+fn codex_distro_defaults(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "ubuntu" => ("Ubuntu", "24.04"),
+        "fedora" => ("Fedora Linux", "41"),
+        _ => ("Debian GNU/Linux", "12"),
     }
+}
+
+fn strip_quotes(v: Option<&JsValue>) -> String {
+    let s = js_trim(&str_nullish(v)).to_string();
+    let trimmed = s.trim_matches(|c| c == '"' || c == '\'');
+    js_trim(trimmed).to_string()
+}
+
+fn is_codex_semver(s: &str) -> bool {
+    let mut count = 0usize;
+    for part in s.split('.') {
+        count += 1;
+        if count > 3
+            || part.is_empty()
+            || part.len() > 10
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+    }
+    count >= 1
+}
+
+fn normalize_codex_semver(v: Option<&JsValue>) -> Option<String> {
+    let cleaned = strip_quotes(v);
+    (!cleaned.is_empty() && is_codex_semver(&cleaned)).then_some(cleaned)
+}
+
+fn extract_numeric_version_from_text(v: Option<&JsValue>) -> Option<String> {
+    let text = strip_quotes(v);
+    if text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_word && bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut segs = 0usize;
+            let mut ok = true;
+            loop {
+                let d0 = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let dlen = i - d0;
+                segs += 1;
+                if dlen == 0 || dlen > 4 || segs > 3 {
+                    ok = false;
+                    break;
+                }
+                if i < bytes.len()
+                    && bytes[i] == b'.'
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            let next_word =
+                i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_');
+            if ok && !next_word {
+                let cand = &text[start..i];
+                if is_codex_semver(cand) {
+                    return Some(cand.to_owned());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn sanitize_codex_term(v: Option<&JsValue>) -> Option<String> {
+    let cleaned = strip_quotes(v);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(cleaned.len().min(64));
+    for ch in cleaned.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '/' | '-') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn pick_codex_fallback_profile(seed: &str) -> (&'static str, &'static str, &'static str) {
+    let key = js_trim(seed);
+    let key = if key.is_empty() { "default" } else { key };
+    let digest = Sha256::digest(key.as_bytes());
+    CODEX_FALLBACK_LINUX_PROFILES[(digest[0] as usize) % CODEX_FALLBACK_LINUX_PROFILES.len()]
+}
+
+fn has_ascii_word(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for i in 0..=hb.len() - nb.len() {
+        if &hb[i..i + nb.len()] == nb {
+            let before_ok = i == 0 || !is_word(hb[i - 1]);
+            let after_ok = i + nb.len() == hb.len() || !is_word(hb[i + nb.len()]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn infer_codex_distro_id(
+    raw_id: Option<&JsValue>,
+    candidates: &[Option<&JsValue>],
+) -> Option<&'static str> {
+    let id = strip_quotes(raw_id).to_lowercase();
+    for known in CODEX_SUPPORTED_OS_IDS {
+        if id == known {
+            return Some(known);
+        }
+    }
+    for cand in candidates {
+        let text = strip_quotes(*cand).to_lowercase();
+        if text.is_empty() {
+            continue;
+        }
+        if has_ascii_word(&text, "ubuntu") {
+            return Some("ubuntu");
+        }
+        if has_ascii_word(&text, "debian") {
+            return Some("debian");
+        }
+        if has_ascii_word(&text, "fedora") {
+            return Some("fedora");
+        }
+    }
+    None
+}
+
+struct NormalizedCodexLinux {
+    os_id: &'static str,
+    os_name: String,
+    os_version: String,
+    term: String,
+}
+
+fn normalize_codex_linux_release(
+    os_release: Option<&JsValue>,
+    os_id: Option<&JsValue>,
+    os_name: Option<&JsValue>,
+    os_version: Option<&JsValue>,
+    term: Option<&JsValue>,
+    seed: &str,
+) -> NormalizedCodexLinux {
+    let rel = plain(os_release);
+    let rg = |k: &str| rel.and_then(|o| o.get(k));
+    let fallback = pick_codex_fallback_profile(seed);
+    let raw_id = rg("id").or(os_id);
+    let matched = infer_codex_distro_id(raw_id, &[rg("name"), rg("pretty_name"), os_name]);
+    let (id, version_id, resolved_name) = if let Some(mid) = matched {
+        let (def_name, def_ver) = codex_distro_defaults(mid);
+        let ver = normalize_codex_semver(rg("version_id"))
+            .or_else(|| normalize_codex_semver(os_version))
+            .or_else(|| extract_numeric_version_from_text(rg("pretty_name")))
+            .or_else(|| extract_numeric_version_from_text(os_name))
+            .unwrap_or_else(|| def_ver.to_owned());
+        let cand_name = clean_str(rg("name").filter(|v| v.truthy()).or(os_name));
+        let name = match cand_name {
+            Some(c)
+                if !c.to_lowercase().contains("windows")
+                    && !c.to_lowercase().contains("macos")
+                    && !c.to_lowercase().contains("darwin") =>
+            {
+                c
+            }
+            _ => def_name.to_owned(),
+        };
+        (mid, ver, name)
+    } else {
+        let (def_name, _) = codex_distro_defaults(fallback.0);
+        (fallback.0, fallback.1.to_owned(), def_name.to_owned())
+    };
+    let resolved_term = sanitize_codex_term(term).unwrap_or_else(|| fallback.2.to_owned());
+    NormalizedCodexLinux {
+        os_id: id,
+        os_name: resolved_name,
+        os_version: version_id,
+        term: resolved_term,
+    }
+}
+
+/// Pure derivation of Rust `kin-codex-kernel` identity fields from a unified `computer-profile.json`
+/// (`deriveCodexIdentityFromComputerProfile`, unified-identity.mjs:815).
+pub fn derive_codex_identity_from_computer_profile(
+    computer_profile: Option<&JsValue>,
+    fallback_opts: Option<&JsValue>,
+) -> JsObject {
+    let profile = plain(computer_profile);
+    let fallback = plain(fallback_opts);
+    let dev = profile.and_then(|p| plain(p.get("device")));
+    let dg = |k: &str| dev.and_then(|d| d.get(k));
+    let fg = |k: &str| fallback.and_then(|f| f.get(k));
+
+    let profile_install = clean_str(dg("installation_id"));
+    let fallback_install = clean_str(
+        fg("installationId")
+            .or_else(|| fg("installation_id"))
+            .or_else(|| fg("deviceId"))
+            .or_else(|| fg("device_id")),
+    );
+    let device_id = if profile_install
+        .as_deref()
+        .is_some_and(|s| is_uuid_v4(Some(&JsValue::from(s))))
+    {
+        profile_install.map(|s| s.to_lowercase())
+    } else if fallback_install
+        .as_deref()
+        .is_some_and(|s| is_uuid_v4(Some(&JsValue::from(s))))
+    {
+        fallback_install.map(|s| s.to_lowercase())
+    } else if profile_install.as_deref().is_some_and(is_rfc4122_uuid) {
+        profile_install.map(|s| s.to_lowercase())
+    } else if fallback_install.as_deref().is_some_and(is_rfc4122_uuid) {
+        fallback_install.map(|s| s.to_lowercase())
+    } else {
+        None
+    };
+
+    let seed = device_id
+        .clone()
+        .or_else(|| clean_str(profile.and_then(|p| p.get("seed_id"))))
+        .or_else(|| clean_str(profile.and_then(|p| p.get("env_id"))))
+        .or_else(|| clean_str(fg("seedId").or_else(|| fg("envId")).or_else(|| fg("vmId"))))
+        .unwrap_or_else(|| "default".to_owned());
+
+    let norm = normalize_codex_linux_release(
+        dg("os_release")
+            .or_else(|| fg("osRelease"))
+            .or_else(|| fg("os_release")),
+        dg("os_id").or_else(|| fg("osId")).or_else(|| fg("os_id")),
+        dg("os_name")
+            .or_else(|| fg("osName"))
+            .or_else(|| fg("os_name")),
+        dg("os_version")
+            .or_else(|| fg("osVersion"))
+            .or_else(|| fg("os_version")),
+        dg("term").or_else(|| fg("term")),
+        &seed,
+    );
+
+    let mut os_rel = JsObject::new();
+    os_rel.set("id", norm.os_id);
+    os_rel.set("version_id", norm.os_version.as_str());
+
+    let mut client_env = JsObject::new();
+    client_env.set("os_release", os_rel);
+    client_env.set("machine", CODEX_MACHINE_ARCH);
+    client_env.set("term", norm.term.as_str());
+
+    let mut tel_rt = JsObject::new();
+    tel_rt.set("runtime_os", "linux");
+    tel_rt.set("runtime_os_version", norm.os_version.as_str());
+    tel_rt.set("runtime_arch", CODEX_MACHINE_ARCH);
+
+    let mut out = JsObject::new();
+    out.set(
+        "deviceId",
+        device_id.map(JsValue::from).unwrap_or(JsValue::Null),
+    );
+    out.set("clientEnvironment", client_env);
+    out.set("telemetryRuntime", tel_rt);
+    out
 }
 
 /// `UUID_V4_RE.test(String(v ?? '').trim())`.
@@ -189,15 +480,18 @@ fn is_mac_address(s: &str) -> bool {
         })
 }
 
-/// `deriveDeviceIdentifiers({...})` options (Gemini).
+/// `deriveDeviceIdentifiers({...})` options (Gemini and Codex).
 #[derive(Clone, Debug, Default)]
 pub struct DeviceIdArgs<'a> {
     pub seed_id: &'a str,
     pub identity_json: Option<&'a JsValue>,
     pub fallback_mac: &'a str,
-    /// `platform` (`null` → windows).
+    /// `provider` (`"codex"` / `"openai"` vs `"gemini"`).
+    pub provider: Option<&'a JsValue>,
+    /// `platform` (`null` → windows for Gemini, linux for Codex).
     pub platform: Option<&'a JsValue>,
     pub preserve_installation_id: Option<&'a JsValue>,
+    pub term: Option<&'a JsValue>,
 }
 
 /// `deriveDeviceIdentifiers({...})`: hardware / device / installation ids derived
@@ -301,6 +595,28 @@ pub fn derive_device_identifiers(a: &DeviceIdArgs<'_>) -> Result<JsObject, Compu
         "cpu_brand",
         trimmed(&[hw("cpu_brand"), ij.get("cpu_model_id")]),
     );
+    let is_codex = normalize_provider(a.provider) == "codex";
+    if is_codex {
+        let codex_linux =
+            normalize_codex_linux_release(os_v, None, None, None, a.term, &installation_id);
+        let kernel_profile = ij
+            .get("kernel_profile")
+            .filter(|v| v.truthy() && js_object_like(Some(v)));
+        let os_build = clean_str(os("version_codename"))
+            .or_else(|| clean_str(kernel_profile.and_then(|kp| kp.get("release"))))
+            .unwrap_or_default();
+        let mut os_rel = JsObject::new();
+        os_rel.set("id", codex_linux.os_id);
+        os_rel.set("version_id", codex_linux.os_version.as_str());
+        o.set("os_id", codex_linux.os_id);
+        o.set("os_name", codex_linux.os_name.as_str());
+        o.set("os_version", codex_linux.os_version.as_str());
+        o.set("os_build", os_build.as_str());
+        o.set("os_release", os_rel);
+        o.set("machine", CODEX_MACHINE_ARCH);
+        o.set("term", codex_linux.term.as_str());
+        return Ok(o);
+    }
     let platform = js_trim(&first_truthy_string(&[
         a.platform,
         Some(&JsValue::from(DEFAULT_UNIFIED_PLATFORM)),
@@ -342,6 +658,7 @@ pub struct CreateIdentityArgs {
     pub runtime: Option<JsValue>,
     pub fallback_seed: Option<JsValue>,
     pub force: Option<JsValue>,
+    pub term: Option<JsValue>,
     /// `zoneinfoRoot` (`None` = `/usr/share/zoneinfo`).
     pub zoneinfo_root: Option<String>,
 }
@@ -370,6 +687,7 @@ impl CreateIdentityArgs {
             runtime: g("runtime"),
             fallback_seed: g("fallbackSeed"),
             force: g("force"),
+            term: g("term"),
             zoneinfo_root: o
                 .get("zoneinfoRoot")
                 .and_then(JsValue::as_str)
@@ -422,14 +740,20 @@ pub fn create_unified_computer_identity(
         return Err(plain_error("outDir or projectRoot required"));
     }
     let provider = normalize_provider(a.provider.as_ref());
+    let is_codex = provider == "codex";
     let preserved = resolve_preserved_installation_id(a.preserve_installation_id.as_ref())?;
     let telemetry = match &a.telemetry_enabled {
         Some(JsValue::Bool(b)) => *b,
-        _ => provider != "codex",
+        _ => !is_codex,
+    };
+    let default_platform = if is_codex {
+        CODEX_DEFAULT_PLATFORM
+    } else {
+        DEFAULT_UNIFIED_PLATFORM
     };
     let platform = js_trim(&first_truthy_string(&[
         a.platform.as_ref(),
-        Some(&JsValue::from(DEFAULT_UNIFIED_PLATFORM)),
+        Some(&JsValue::from(default_platform)),
     ]))
     .to_lowercase();
     let rev = fingerprint_rev(a.fingerprint_rev.as_ref());
@@ -527,18 +851,24 @@ pub fn create_unified_computer_identity(
             .flatten()
     });
     let identity_v = JsValue::Object(identity_json);
+    let provider_v = JsValue::from(provider);
     let platform_v = JsValue::from(platform.as_str());
     let preserve_v = effective_preserve.map(JsValue::from);
     let device_ids = derive_device_identifiers(&DeviceIdArgs {
         seed_id: &seed_id,
         identity_json: Some(&identity_v),
         fallback_mac: &computer.mac,
+        provider: Some(&provider_v),
         platform: Some(&platform_v),
         preserve_installation_id: preserve_v.as_ref(),
+        term: a.term.as_ref(),
     })?;
 
     let mut profile = JsObject::new();
     profile.set("schema_version", UNIFIED_IDENTITY_SCHEMA_VERSION);
+    if is_codex {
+        profile.set("provider", "codex");
+    }
     profile.set("platform", platform.as_str());
     profile.set("env_id", env_id.as_str());
     profile.set("seed_id", seed_id.as_str());
@@ -558,8 +888,10 @@ pub fn create_unified_computer_identity(
     let mut egress = JsObject::new();
     egress.set("bound_ip", ip_value(initial_ip));
     egress.set("request_ip_address", ip_value(request_ip));
-    egress.set("use_client_ip_as_quota_user", true);
-    egress.set("block_in_embargoed_countries", false);
+    if !is_codex {
+        egress.set("use_client_ip_as_quota_user", true);
+        egress.set("block_in_embargoed_countries", false);
+    }
     egress.set("geo", geo.clone());
     profile.set("egress", egress);
     let mut device = device_ids;
@@ -573,11 +905,13 @@ pub fn create_unified_computer_identity(
         Some(JsValue::Object(o)) => o,
         _ => &empty,
     };
-    profile.set("account", normalize_account_meta(account));
+    profile.set("account", normalize_account_meta(account, provider));
     let mut tele = JsObject::new();
     tele.set("enabled", telemetry);
     tele.set("mode", normalize_telemetry_mode(a.telemetry_mode.as_ref()));
-    tele.set("clearcut_per_device_sampling", true);
+    if !is_codex {
+        tele.set("clearcut_per_device_sampling", true);
+    }
     profile.set("telemetry", tele);
 
     let profile_path = jspath::join(&[&out_dir, COMPUTER_PROFILE_FILENAME]);
@@ -701,6 +1035,7 @@ pub fn sync_unified_identity_network(
     let geo_locale = next_geo.get("locale").cloned().unwrap_or(JsValue::Null);
     let posix_locale = to_posix_locale(Some(&geo_locale));
 
+    let is_codex = normalize_provider(base.get("provider")) == "codex";
     let mut profile = base.clone();
     profile.set("updated_at", now_iso);
     let mut egress = if js_object_like(base_egress) {
@@ -710,18 +1045,20 @@ pub fn sync_unified_identity_network(
     };
     egress.set("bound_ip", eg("bound_ip").cloned().unwrap_or(JsValue::Null));
     egress.set("request_ip_address", ip_value(next_ip));
-    let bool_or = |k: &str, d: bool| match eg(k) {
-        Some(JsValue::Bool(b)) => *b,
-        _ => d,
-    };
-    egress.set(
-        "use_client_ip_as_quota_user",
-        bool_or("use_client_ip_as_quota_user", true),
-    );
-    egress.set(
-        "block_in_embargoed_countries",
-        bool_or("block_in_embargoed_countries", false),
-    );
+    if !is_codex {
+        let bool_or = |k: &str, d: bool| match eg(k) {
+            Some(JsValue::Bool(b)) => *b,
+            _ => d,
+        };
+        egress.set(
+            "use_client_ip_as_quota_user",
+            bool_or("use_client_ip_as_quota_user", true),
+        );
+        egress.set(
+            "block_in_embargoed_countries",
+            bool_or("block_in_embargoed_countries", false),
+        );
+    }
     egress.set("geo", next_geo);
     profile.set("egress", egress);
     let base_device = base.get("device").filter(|v| v.truthy());

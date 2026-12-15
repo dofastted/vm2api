@@ -210,8 +210,22 @@ pub fn account_tier_update(vm: &mut Value, tier: &str, source: &str, home: &Path
     true
 }
 
+/// quota-tiers.mjs:54 `clampConcurrency(n, fallback)` / :61 `clampRpm(n, fallback)` as `normalizeTiers`
+/// applies them to one tier field: `Number(v)` (null → 0, absent → NaN), non-finite or negative →
+/// the tier default, else `Math.min(cap, Math.round(v))`.
+fn clamp_tier_number(v: Option<&Value>, fallback: f64, cap: f64) -> f64 {
+    let n = js::to_number(v);
+    if !n.is_finite() || n < 0.0 {
+        return fallback;
+    }
+    // `Math.round` of a non-negative double = round half up = `f64::round` here.
+    cap.min(n.round())
+}
+
 /// `syncTierConcurrencyIfInherited({ vm, tier, routingConfig, applyVmConcurrency, applyVmRpm })`: calls
-/// `apply(Some(concurrency), Some(rpm))` for the drifted non-overridden values → changed.
+/// `apply(Some(concurrency), Some(rpm))` for the drifted non-overridden values → changed. The tier
+/// value is read through `normalizeTiers` (TIERCONC-1: rounded, capped at 256 / 1e6, a negative
+/// or non-numeric value falls back to the tier default, `null` reads as 0).
 pub fn sync_tier_concurrency(
     routing: &Value,
     vm: &Value,
@@ -227,23 +241,19 @@ pub fn sync_tier_concurrency(
         "max" => (4.0, 0.0),
         _ => (2.0, 0.0),
     };
-    let num = |v: Option<&Value>, d: f64| {
-        let n = js::to_number(v.filter(|x| !x.is_null()));
-        if n.is_finite() { n } else { d }
-    };
     let pol = vm.get("policy");
     let mut changed = false;
     let mut conc = None;
     let mut rpm = None;
     if !truthy(js::get(pol, "concurrencyOverride")) {
-        let next = num(js::get(t, "max_concurrency"), dc);
+        let next = clamp_tier_number(js::get(t, "max_concurrency"), dc, 256.0);
         if js::to_number(js::get(pol, "maxConcurrency")) != next {
             conc = Some(next);
             changed = true;
         }
     }
     if !truthy(js::get(pol, "rpmOverride")) {
-        let next = num(js::get(t, "max_rpm"), dr);
+        let next = clamp_tier_number(js::get(t, "max_rpm"), dr, 1e6);
         let cur = js::to_number(Some(
             js::get(pol, "maxRpm")
                 .filter(|v| !v.is_null())

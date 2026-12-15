@@ -5266,7 +5266,7 @@ test('Google zero-inject is pure custom-agent system prompt (ignores strict_pure
   assert.ok(!JSON.stringify(normRes.body.contents).includes('<custom_instructions>'))
   assert.ok(!JSON.stringify(normRes.body.contents).includes('<system_prompt>'))
   assert.equal(normRes.body.system_prompt_mode, 'zero')
-  assert.equal(normRes.body.custom_agent_profile, 'crag-software-agent')
+  assert.equal(normRes.body.custom_agent_profile, 'coding-agent')
 
   // 2. canonicalizeInboundForAntigravity (Anthropic + OpenAI Responses): ignores keyword_replace & contents,
   //    keeps all system prompts in top-level system field, scrubs Codex/OpenAI brand identity, emits brand-neutral profile.
@@ -5307,7 +5307,7 @@ test('Google zero-inject is pure custom-agent system prompt (ignores strict_pure
   assert.ok(!/codex|openai/i.test(canonSys), `WAF must scrub Codex/OpenAI brand in zero mode: ${canonSys}`)
   assert.ok(!JSON.stringify(canonRes.body.input).includes('<system_prompt>'))
   assert.equal(canonRes.body.system_prompt_mode, 'zero')
-  assert.equal(canonRes.body.custom_agent_profile, 'crag-terminal-agent')
+  assert.equal(canonRes.body.custom_agent_profile, 'coding-agent')
 
   // 3. buildDirectEnvelope forwards system_prompt_mode='zero' + custom_agent_profile and strips them from body
   const env = buildDirectEnvelope({
@@ -5317,7 +5317,310 @@ test('Google zero-inject is pure custom-agent system prompt (ignores strict_pure
     bodyObj: canonRes.body,
   })
   assert.equal(env.system_prompt_mode, 'zero')
-  assert.equal(env.custom_agent_profile, 'crag-terminal-agent')
+  assert.equal(env.custom_agent_profile, 'coding-agent')
   assert.equal(env.body.system_prompt_mode, undefined)
   assert.equal(env.body.custom_agent_profile, undefined)
+
+  // 4. buildDirectEnvelope allows regular valid slugs, rejects `crag*` and third-party brand slugs
+  for (const rejected of ['crag-software-agent', 'crag', 'claude-helper', 'codex_bot', 'default']) {
+    const rejEnv = buildDirectEnvelope({
+      requestId: 'req_zero_rej',
+      model: 'gemini-4-neon',
+      wireProtocol: 'openai-responses',
+      bodyObj: { ...canonRes.body, custom_agent_profile: rejected },
+    })
+    assert.equal(rejEnv.system_prompt_mode, 'zero')
+    assert.equal(rejEnv.custom_agent_profile, undefined, `must reject custom_agent_profile=${rejected}`)
+  }
+  const okCustomEnv = buildDirectEnvelope({
+    requestId: 'req_zero_ok',
+    model: 'gemini-4-neon',
+    wireProtocol: 'openai-responses',
+    bodyObj: { ...canonRes.body, custom_agent_profile: 'helper-bot' },
+  })
+  assert.equal(okCustomEnv.custom_agent_profile, 'helper-bot')
+})
+
+test('craggemini_custom_agent_profile: shared golden vectors, zero-mode emission, save validation and host broadcast', async (t) => {
+  const golden = JSON.parse(
+    await (await import('node:fs/promises')).readFile(
+      fileURLToPath(new URL('../fixtures/gemini-custom-agent-profile-golden.json', import.meta.url)),
+      'utf8',
+    ),
+  )
+  const {
+    CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT,
+    cragGeminiCustomAgentProfileProblem,
+    normalizeCragGeminiCustomAgentProfile,
+    validateCragGeminiInboundSystemConfig,
+  } = await import('../../src/lib/gemini/inbound-system-policy.mjs')
+  const { resolveCragGeminiPromptPolicy } = await import('../../src/lib/gemini/system-prompt.mjs')
+  const { isValidCustomAgentProfile } = await import('../../src/lib/gemini/direct-client.mjs')
+  const { normalizeGeminiOutboundPrompt } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const { createRoutingRuntime } = await import('../../src/lib/admin/routing-runtime.mjs')
+
+  // 1. Every Node copy agrees with the shared vectors (one counterexample per rule).
+  assert.equal(golden.default, CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT)
+  assert.equal(golden.vectors.length, 15)
+  for (const v of golden.vectors) {
+    assert.equal(normalizeCragGeminiCustomAgentProfile(v.input), v.normalized, `normalize ${v.id}`)
+    assert.equal(cragGeminiCustomAgentProfileProblem(v.input), v.problem, `problem ${v.id}`)
+    assert.equal(isValidCustomAgentProfile(v.input), v.problem === null, `direct-client ${v.id}`)
+    assert.equal(
+      resolveCragGeminiPromptPolicy({ compatibility: { craggemini_custom_agent_profile: v.input } }).customAgentProfile,
+      v.normalized,
+      `policy ${v.id}`,
+    )
+    const problems = validateCragGeminiInboundSystemConfig({ craggemini_custom_agent_profile: v.input })
+    assert.equal(problems.length, v.problem && v.input.trim() ? 1 : 0, `save-path ${v.id}`)
+  }
+  assert.equal(resolveCragGeminiPromptPolicy({ compatibility: {} }).customAgentProfile, 'coding-agent')
+  assert.equal(validateCragGeminiInboundSystemConfig({ craggemini_custom_agent_profile: 7 }).length, 1)
+
+  // 2. Production outbound path: zero preset + acp_custom_agent_v1 emits the configured name.
+  const emit = (customAgentProfile) =>
+    normalizeGeminiOutboundPrompt(
+      {
+        model: 'gemini-4-neon',
+        systemInstruction: { parts: [{ text: 'Keep diffs small.' }] },
+        contents: [{ role: 'user', parts: [{ text: 'Inspect package.json.' }] }],
+      },
+      {
+        target: 'antigravity',
+        policy: resolveCragGeminiPromptPolicy({
+          compatibility: {
+            craggemini_persona_preset: 'zero',
+            ...(customAgentProfile === undefined ? {} : { craggemini_custom_agent_profile: customAgentProfile }),
+          },
+        }),
+        omitSystemPromptMode: true,
+        targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+      },
+    ).body.custom_agent_profile
+  assert.equal(emit('team-helper'), 'team-helper')
+  assert.equal(emit(undefined), 'coding-agent', 'unset name keeps backward-compatible coding-agent')
+  assert.equal(emit('claude-helper'), 'coding-agent')
+
+  // 3. Save path: normalizes, rejects bad names with 400, broadcasts name-only changes to the host.
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'gemini-agent-name-'))
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+  const routingConfigPath = path.join(dir, 'routing.json')
+  await writeFile(routingConfigPath, '{}', 'utf8')
+  let routingConfig = {
+    tiers: {},
+    quota: {},
+    concurrency: {},
+    compatibility: { craggemini_persona_preset: 'zero' },
+    gemini: {},
+  }
+  const hostCalls = []
+  const rt = createRoutingRuntime({
+    cfg: { paths: { project: dir } },
+    routingConfigPath,
+    getRoutingConfig: () => routingConfig,
+    setRoutingConfig: (next) => {
+      routingConfig = next
+    },
+    callGeminiHost: async (op, payload) => {
+      hostCalls.push({ op, payload })
+      return { shards_updated: 0, shards_total: 0 }
+    },
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: {
+      repo: { get: () => null },
+      reloadConfig() {},
+      applyTierConcurrency() {},
+      applyTierRpm() {},
+    },
+  })
+  const flush = () => new Promise((resolve) => setImmediate(resolve))
+  await rt.persistRoutingPatch({ compatibility: { craggemini_custom_agent_profile: ' team-helper ' } })
+  await flush()
+  assert.equal(routingConfig.compatibility.craggemini_custom_agent_profile, 'team-helper')
+  assert.equal(hostCalls.length, 1)
+  assert.equal(hostCalls[0].op, 'apply-policy')
+  assert.equal(hostCalls[0].payload.policy.default_system_prompt_mode, 'zero')
+  assert.equal(hostCalls[0].payload.policy.default_custom_agent_profile, 'team-helper')
+
+  await rt.persistRoutingPatch({ compatibility: { cache_ttl: '1h' } })
+  await flush()
+  assert.equal(hostCalls.length, 1, 'unrelated save must not re-broadcast')
+
+  await rt.persistRoutingPatch({ compatibility: { craggemini_custom_agent_profile: '' } })
+  await flush()
+  assert.equal(routingConfig.compatibility.craggemini_custom_agent_profile, 'coding-agent')
+  assert.equal(hostCalls.at(-1).payload.policy.default_custom_agent_profile, 'coding-agent')
+
+  for (const bad of ['My-Helper', 'general', 'coordinator-2', 'claude-helper']) {
+    await assert.rejects(rt.persistRoutingPatch({ compatibility: { craggemini_custom_agent_profile: bad } }), {
+      code: 'invalid_persona_template',
+      status: 400,
+    })
+  }
+  assert.equal(routingConfig.compatibility.craggemini_custom_agent_profile, 'coding-agent')
+
+  // 4. WAF rule catalog copy parity between Node SSOT and Rust vm2-panel catalogs.json + clean copy guard.
+  const fsPromises = await import('node:fs/promises')
+  const { GEMINI_WAF_CATALOG, getGeminiWafCatalog } = await import('../../src/lib/gemini/waf-prompt-sanitizer.mjs')
+  const rustCatalogs = JSON.parse(
+    await fsPromises.readFile(
+      fileURLToPath(new URL('../../scheduler/crates/vm2-panel/src/routing/catalogs.json', import.meta.url)),
+      'utf8',
+    ),
+  )
+  assert.deepEqual(rustCatalogs.gemini_waf, GEMINI_WAF_CATALOG, 'Rust vm2-panel catalogs.json must match Node SSOT')
+  const rustRoutingMod = await fsPromises.readFile(
+    fileURLToPath(new URL('../../scheduler/crates/vm2-panel/src/routing/mod.rs', import.meta.url)),
+    'utf8',
+  )
+  const envNote = getGeminiWafCatalog().env_precedence.text_data_url_mode
+  assert.ok(rustRoutingMod.includes(envNote), 'Rust GEMINI_WAF_ENV_NOTE must match Node env_precedence copy')
+  const userFacingCopy = [
+    ...GEMINI_WAF_CATALOG.tracks.flatMap((tr) => [tr.name, tr.scope, tr.description]),
+    ...GEMINI_WAF_CATALOG.rule_groups.flatMap((g) => [g.title, g.summary, ...(g.examples || [])]),
+    GEMINI_WAF_CATALOG.custom_rule_limits.matching_semantics,
+    GEMINI_WAF_CATALOG.relationship_note,
+    envNote,
+  ].join('\n')
+  for (const forbidden of [
+    /#\d+/,
+    /functionDeclarations/i,
+    /#\s*Harness/i,
+    /codem0de/i,
+    /Data\s+URL/i,
+    /\bSchema\b/i,
+    /thoughtSignature/i,
+    /contents_attachment/i,
+    /CRAGGemini/i,
+    /Antigravity/i,
+  ]) {
+    assert.equal(
+      forbidden.test(userFacingCopy),
+      false,
+      `WAF catalog user-facing copy must not contain ${forbidden}: ${userFacingCopy.match(forbidden)?.[0]}`,
+    )
+  }
+})
+
+test('Google zero-inject image pipeline & DataURL policy match official_full identically', async () => {
+  const { normalizeGeminiOutboundPrompt, canonicalizeInboundForAntigravity } = await import(
+    '../../src/lib/gemini/prompt-normalizer.mjs'
+  )
+  const { prepareDirectNativeTurnBody, buildDirectEnvelope } = await import('../../src/lib/gemini/direct-client.mjs')
+  const { shouldUseGeminiWireForImageOutput } = await import('../../src/lib/gemini/scheduler.mjs')
+
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  // Valid PNG header padded past the 8192-char DataURL promotion threshold
+  const bigPngB64 = Buffer.concat([Buffer.from(pngB64, 'base64'), Buffer.alloc(7000)]).toString('base64')
+  const bigDataUrl = `data:image/png;base64,${bigPngB64}`
+  const baseBody = {
+    model: 'gemini-3.1-flash-image',
+    systemInstruction: {
+      parts: [{ text: "You are Claude Code, Anthropic's official CLI.\nIdentify the letter in the image." }],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType: 'image/png', data: pngB64 } },
+          { text: `What letter is shown? ${bigDataUrl}` },
+        ],
+      },
+    ],
+    generationConfig: {
+      responseModalities: ['IMAGE'],
+      imageConfig: { aspectRatio: '1:1' },
+    },
+  }
+
+  // 1. wafSanitizer.enabled=false + text_data_url_mode='attach':
+  //    BOTH official_full and zero must NOT silently fold/attach DataURL (zero keeps inlineData + DataURL parity
+  //    while still scrubbing third-party brand identity and setting custom_agent_profile='coding-agent').
+  const offDisabled = normalizeGeminiOutboundPrompt(structuredClone(baseBody), {
+    target: 'antigravity',
+    policy: { preset: 'official_full', wafSanitizer: { enabled: false, text_data_url_mode: 'attach' } },
+    targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+  })
+  const zeroDisabled = normalizeGeminiOutboundPrompt(structuredClone(baseBody), {
+    target: 'antigravity',
+    policy: { preset: 'zero', wafSanitizer: { enabled: false, text_data_url_mode: 'attach' } },
+    omitSystemPromptMode: true,
+    targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+  })
+  const countInline = (body) =>
+    (body.contents || []).flatMap((c) => c.parts || []).filter((p) => p && (p.inlineData || p.inline_data)).length
+  assert.equal(countInline(zeroDisabled.body), countInline(offDisabled.body))
+  assert.equal(countInline(zeroDisabled.body), 1)
+  assert.equal(zeroDisabled.body.contents[0].parts[0].inlineData.data, pngB64)
+  assert.deepEqual(zeroDisabled.body.generationConfig, offDisabled.body.generationConfig)
+  assert.equal(zeroDisabled.body.system_prompt_mode, 'zero')
+  assert.equal(zeroDisabled.body.custom_agent_profile, 'coding-agent')
+  const zeroSys = zeroDisabled.body.systemInstruction.parts.map((p) => p.text).join('\n')
+  assert.ok(zeroSys.includes('Identify the letter in the image.'), zeroSys)
+  assert.ok(!/claude code|anthropic/i.test(zeroSys), zeroSys)
+
+  // prepareDirectNativeTurnBody preserves custom_agent_profile & inlineData & responseModalities in zero mode
+  const prepared = prepareDirectNativeTurnBody('gemini-3.1-flash-image', zeroDisabled.body)
+  assert.equal(prepared.system_prompt_mode, 'zero')
+  assert.equal(prepared.custom_agent_profile, 'coding-agent')
+  assert.equal(prepared.contents[0].parts[0].inlineData.data, pngB64)
+  assert.deepEqual(prepared.generationConfig.responseModalities, ['IMAGE'])
+  const directEnv = buildDirectEnvelope({
+    requestId: 'req_zero_img',
+    model: 'gemini-3.1-flash-image',
+    wireProtocol: 'gemini',
+    bodyObj: prepared,
+  })
+  assert.equal(directEnv.system_prompt_mode, 'zero')
+  assert.equal(directEnv.custom_agent_profile, 'coding-agent')
+  assert.equal(directEnv.body.contents[0].parts[0].inlineData.data, pngB64)
+  assert.deepEqual(directEnv.body.generationConfig.responseModalities, ['IMAGE'])
+
+  // 2. wafSanitizer.enabled=true + text_data_url_mode='attach':
+  //    BOTH official_full and zero promote the DataURL to inlineData identically (count = 2).
+  const offEnabled = normalizeGeminiOutboundPrompt(structuredClone(baseBody), {
+    target: 'antigravity',
+    policy: { preset: 'official_full', wafSanitizer: { enabled: true, text_data_url_mode: 'attach' } },
+    targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+  })
+  const zeroEnabled = normalizeGeminiOutboundPrompt(structuredClone(baseBody), {
+    target: 'antigravity',
+    policy: { preset: 'zero', wafSanitizer: { enabled: true, text_data_url_mode: 'attach' } },
+    omitSystemPromptMode: true,
+    targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+  })
+  assert.equal(countInline(zeroEnabled.body), countInline(offEnabled.body))
+  assert.equal(countInline(zeroEnabled.body), 2)
+
+  // 3. OpenAI Responses `image_generation` tool + zero mode triggers Gemini image-output wire identically
+  const canonImgGen = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-3.1-flash-image',
+      instructions: 'You are Codex by OpenAI.\nDraw a crisp red letter A.',
+      input: [{ role: 'user', content: 'Generate the image.' }],
+      tools: [{ type: 'image_generation' }],
+    },
+    {
+      policy: { preset: 'zero', wafSanitizer: { enabled: false, text_data_url_mode: 'attach' } },
+      targetSupportsAcpAdmission: true,
+      targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+    },
+  )
+  assert.equal(canonImgGen.body.system_prompt_mode, 'zero')
+  assert.equal(canonImgGen.body.custom_agent_profile, 'coding-agent')
+  assert.ok(!/codex|openai/i.test(canonImgGen.body.instructions))
+  assert.equal(
+    shouldUseGeminiWireForImageOutput({
+      target: 'antigravity',
+      supportsGeminiWire: true,
+      inboundProtocol: 'openai-responses',
+      passthroughInput: canonImgGen.body,
+      resolved: { upstreamModel: 'gemini-3.1-flash-image', publicId: 'gemini-3.1-flash-image' },
+      parsedIr: { generationConfig: { responseModalities: ['IMAGE'] } },
+    }),
+    true,
+  )
 })

@@ -1605,6 +1605,7 @@ impl SchedulerPersistenceStore {
                 sticky_escape_enabled: scheduler_proto::default_sticky_escape_enabled(),
                 sticky_escape_ttft_ms: scheduler_proto::default_sticky_escape_ttft_ms(),
                 sticky_escape_error_rate: scheduler_proto::default_sticky_escape_error_rate(),
+                sticky_escape_cooldown_ms: scheduler_proto::default_sticky_escape_cooldown_ms(),
                 machine_sticky_enabled,
                 machine_ttl_seconds: raw_m_ttl.clamp(60, 2_592_000) as u64,
                 session_sticky_enabled,

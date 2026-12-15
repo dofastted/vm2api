@@ -52,6 +52,31 @@ pub struct ProfileEnsured {
     pub account_changed: bool,
 }
 
+/// Typed error returned by Codex credential runtime operations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodexCredError {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+impl CodexCredError {
+    pub fn new(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
+}
+
 /// `slotHost(vm).seedFiles` / `writeSlotSeedFiles` / `syncSeed` outcome of the unsupported-host
 /// seed publication (`PUT /seed-settings`), or the `applyNativeTelemetry` service answer.
 pub type ServiceOutcome = Value;
@@ -200,8 +225,9 @@ pub trait SlotCredRuntime: Send + Sync {
     /// `syncClaudeClientCredentials(workerExec)` → `{ ok, ... }`.
     async fn client_credentials_sync(&self, vm: &Value) -> Value;
     /// `writeSlotSeedFiles(project, vm, null, { routing, existingSettings?, replaceEnv? })` → the
-    /// written seed (`{ wrote, settings, claude_setting, kin_seed }`); the import commit passes
-    /// no options and ignores the answer.
+    /// written seed (`{ wrote, settings, claude_setting, kin_seed }`); `{ wrote: false, error }` =
+    /// Node's throw (the panel seed route answers `seed_publish_failed`, nothing published). The
+    /// import commit passes no options and ignores the answer.
     fn write_seed_files(
         &self,
         vm: &Value,
@@ -264,4 +290,74 @@ pub trait SlotCredRuntime: Send + Sync {
     ) -> Value;
     /// `ctx.probeUsageOne(vmId)` (fire and forget).
     fn probe_usage(&self, vm_id: &str);
+
+    // ------------------------------------------------------------------ Codex OAuth credential flows
+    /// `generateCodexAuthUrl({ vmId, proxyUrl })` → `{ auth_url, session_id, expires_at, ... }`.
+    async fn codex_generate_auth_url(
+        &self,
+        _vm_id: &str,
+        _proxy_url: &str,
+        _body: &Value,
+    ) -> Result<Value, CodexCredError> {
+        Err(CodexCredError::new(
+            503,
+            "codex_oauth_unavailable",
+            "Codex OAuth runtime not configured",
+        ))
+    }
+
+    /// `exchangeCodexAuthCode` + `commitImportedCodexVm` → response `data` payload.
+    async fn codex_exchange_auth_code(
+        &self,
+        _vm: &Value,
+        _session_id: &str,
+        _code: &str,
+        _proxy_url: &str,
+        _body: &Value,
+        _actor: &str,
+    ) -> Result<Value, CodexCredError> {
+        Err(CodexCredError::new(
+            503,
+            "codex_oauth_unavailable",
+            "Codex OAuth runtime not configured",
+        ))
+    }
+
+    /// `parseCodexImportPayload` + `commitImportedCodexVm` → response `data` payload.
+    async fn codex_import_credential(
+        &self,
+        _vm: &Value,
+        _body: &Value,
+        _proxy_url: &str,
+        _actor: &str,
+    ) -> Result<Value, CodexCredError> {
+        Err(CodexCredError::new(
+            503,
+            "codex_oauth_unavailable",
+            "Codex OAuth runtime not configured",
+        ))
+    }
+
+    /// `PUT /vms/:id/oauth/credential` for a Codex slot → response `data` payload.
+    async fn codex_edit_credential(
+        &self,
+        _vm: &Value,
+        _body: &Value,
+        _actor: &str,
+    ) -> Result<Value, CodexCredError> {
+        Err(CodexCredError::new(
+            503,
+            "codex_oauth_unavailable",
+            "Codex OAuth runtime not configured",
+        ))
+    }
+
+    /// `POST /vms/:id/oauth/refresh` for a Codex slot (shared kernel `ops/refresh` or fallback direct refresh).
+    async fn codex_refresh_credential(&self, _vm: &Value) -> Result<Value, CodexCredError> {
+        Err(CodexCredError::new(
+            400,
+            "credential_mode_unsupported",
+            "GPT 槽没有 refresh_token，请重新导入 OAuth",
+        ))
+    }
 }

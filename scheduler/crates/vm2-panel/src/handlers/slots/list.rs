@@ -8,7 +8,7 @@
 
 use super::cache::{Built, ListCache, derive_etag, matches_etag};
 use super::js::{num, number, string, trim, truthy};
-use super::summary::{normalize_owner, summarize_vm};
+use super::summary::normalize_owner;
 use super::view::{ListInputs, enrich_vm};
 use crate::acl::PanelRole;
 use crate::auth::AuthContext;
@@ -281,7 +281,7 @@ pub fn build_vm_list(
     let listed = filter_for_role(records, role, user_id);
     let role_s = role.as_str();
     let project = |raw: &&Value| {
-        let summary = summarize_vm(raw, now);
+        let summary = super::summary::summarize_vm_with_routing(raw, now, Some(&inputs.routing));
         enrich_vm(&summary, inputs, role_s, now)
     };
     // Each slot's view is independent: project large lists on a few scoped threads (order kept).

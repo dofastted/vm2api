@@ -129,6 +129,12 @@ pub trait KernelPort: Send + Sync {
     fn hop_inflight(&self, _vm_id: &str) -> u32 {
         0
     }
+    /// `starts.get(vmId)` (rust-kernel-supervisor.mjs:529): a kernel start of this process is in
+    /// flight for the slot (a create / credential import / install boot). `ensureRustKernel`
+    /// without `force` joins that start instead of launching (and cancelling) another one.
+    fn starting(&self, _vm_id: &str) -> bool {
+        false
+    }
 }
 
 /// Boot of a recorded-running slot (`bootSlot` → `powerOnSlot(..., by: null)`). The implementation must
@@ -136,6 +142,22 @@ pub trait KernelPort: Send + Sync {
 /// (`proxy_unavailable`); it never rebinds.
 pub trait BootPort: Send + Sync {
     fn boot<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), StepError>>;
+    /// H12-KVMREBOOT (no Node counterpart): full VM reboot of a local KVM slot whose container
+    /// runs but whose guest kernel does not come back — runtime stop, then the same boot as
+    /// [`BootPort::boot`] (bound exit kept or the boot refused, never rebound), on the slot's queue,
+    /// only while the slot is still recorded `running` (`revive_not_running` otherwise). The record
+    /// is not marked `stopped` and `schedule_off` is not touched. Default: `unsupported` (ports
+    /// that cannot reboot never do).
+    fn reboot<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), StepError>> {
+        let _ = vm_id;
+        Box::pin(async {
+            Err(StepError::new(
+                501,
+                "unsupported",
+                "this boot port cannot reboot a slot",
+            ))
+        })
+    }
 }
 
 /// CRAG gates of a recovery.
@@ -144,10 +166,19 @@ pub trait CragGate: Send + Sync {
     fn license_ok(&self, _vm: &JsObject, _routing: &JsValue) -> bool {
         true
     }
-    /// `withCragRuntimeAdmission(vm, root, { action: 'recovery' }, ...)`: the guard is held while the
-    /// recovery runs; `Err` = refused (the recovery does not run).
-    fn admit<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<Box<dyn Send>, String>> {
-        Box::pin(async { Ok(Box::new(()) as Box<dyn Send>) })
+    /// `withCragRuntimeAdmission(vm, root, { routing, action: 'recovery' }, run)`: `run` goes only
+    /// when admitted, inside the admission (a host-bound CRAG slot's seat stays reserved while it
+    /// runs; a slot whose start is in flight is refused with `crag_slot_start_busy`).
+    /// `Err(code)` = refused: `run` did not run.
+    fn admitted<'a>(
+        &'a self,
+        _vm: &'a JsObject,
+        run: BoxFut<'a, ()>,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            run.await;
+            Ok(())
+        })
     }
 }
 

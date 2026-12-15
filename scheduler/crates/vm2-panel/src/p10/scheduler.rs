@@ -270,8 +270,14 @@ fn node_meta(ctx: &LiveCtx, nk: &Value) -> (Value, Value, Value) {
         );
     }
     if t == "api_endpoint" {
-        // No API endpoints in the rewrite (`epById` empty).
-        return (json!(id), Value::Null, Value::Null);
+        let name = ctx
+            .ep_by_id
+            .get(&id)
+            .and_then(|e| e.get("name"))
+            .filter(|v| truthy(v))
+            .cloned()
+            .unwrap_or_else(|| json!(id));
+        return (name, Value::Null, Value::Null);
     }
     (
         json!(id),
@@ -538,15 +544,17 @@ async fn explain(State(state): State<PanelState>, body: Body) -> Response {
                 Some(v) => truthy(v),
                 None => live.and_then(|l| l.get("restricted")).is_some_and(truthy),
             };
-            let reasons = o
+            let raw_reasons = o
                 .get("restrict_reasons")
                 .filter(|v| v.is_array())
                 .or_else(|| {
                     live.and_then(|l| l.get("restrict_reasons"))
                         .filter(|v| v.is_array())
-                })
-                .cloned()
-                .unwrap_or(json!([]));
+                });
+            let reasons = json!(super::pools::attribute_saturation(
+                raw_reasons,
+                live.or(Some(o)),
+            ));
             let bps = if max_conc > 0.0 {
                 (in_flight * 10_000.0 / max_conc).round()
             } else {

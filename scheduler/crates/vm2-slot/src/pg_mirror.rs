@@ -14,8 +14,19 @@
 //! Encryption of `vm_json` (`maybeEncrypt`, `enc:v1`) is the store's
 //! `SecretBox`; it is injected as [`VmJsonSealer`] so this crate does not
 //! depend on vm2-store.
+//!
+//! H11 write-through ([`PgVmMirror::start_write_through`]): Node's `initVmDbSync` installs
+//! `setVmWriteHook` so **every** `vms/<id>.json` write is queued for a PG upsert
+//! (`syncVmFile` → `_pgPendingVms` → `flushVmDbSyncAsync`, vm-db-sync.mjs:328-388, :227-311) and each
+//! flush ends with `notifyDbTablesMutated(['vms'])`. The hook only snapshots the written record into
+//! a per-id queue (no I/O besides one `stat`, no vm.json access) and wakes one flusher task; the
+//! flusher and [`PgVmMirror`]'s row delete share one async lock, and a delete drops the id's queued
+//! upsert (`removeVmFromDb`: `_pgPendingVms.delete(key)`), so a late flush never brings a deleted
+//! slot's row back.
 
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use deadpool_postgres::Pool;
 
@@ -388,6 +399,63 @@ pub struct PgVmMirror {
     clock: Arc<dyn Clock>,
     sealer: Option<Arc<dyn VmJsonSealer>>,
     queue_lock: Mutex<()>,
+    wt: WriteThrough,
+}
+
+/// Table-mutation callback (`notifyDbTablesMutated(tables)`; store cache routing).
+pub type TablesMutated = Arc<dyn Fn(&[&str]) + Send + Sync>;
+
+/// State of the write-through (see module docs).
+#[derive(Default)]
+struct WriteThrough {
+    /// `_pgPendingVms`: the last written record (+ file mtime) per slot id.
+    pending: Mutex<BTreeMap<String, (JsObject, Option<f64>)>>,
+    wake: tokio::sync::Notify,
+    /// Held by a flush batch and by a row delete (no flush lands after a delete).
+    flush: tokio::sync::Mutex<()>,
+    started: std::sync::atomic::AtomicBool,
+    on_mutated: OnceLock<TablesMutated>,
+    flushed: AtomicU64,
+    failures: AtomicU64,
+}
+
+/// The [`crate::vm_file::VmWriteHook`] of [`PgVmMirror::start_write_through`].
+pub struct PgWriteHook(Arc<PgVmMirror>);
+
+impl crate::vm_file::VmWriteHook for PgWriteHook {
+    /// `isVmJsonPath(filePath) && syncVmFile(filePath, parsedOrData)` for slot records of this
+    /// mirror's project (`<root>/vms/<id>.json`, content id = file name, S6-11). Runs inside the
+    /// writer's record lock: queue + wake only.
+    fn on_vm_write(&self, path: &str, record: &JsValue) -> Result<(), String> {
+        use crate::jscompat_local::path as jspath;
+        let m = &self.0;
+        let vms = jspath::normalize(&jspath::join(&[&m.project_root, "vms"]));
+        if jspath::normalize(&jspath::dirname(path)) != vms {
+            return Ok(());
+        }
+        let base = jspath::basename(path);
+        if !crate::vm_file::is_vm_record_file(&base) {
+            return Ok(());
+        }
+        let id = &base[..base.len() - 5];
+        let Some(vm) = record.as_object() else {
+            return Ok(());
+        };
+        if vm.get("id").map(JsValue::to_js_string).as_deref() != Some(id) {
+            return Ok(());
+        }
+        m.queue(id, vm.clone(), file_mtime_ms(path));
+        m.wt.wake.notify_one();
+        Ok(())
+    }
+}
+
+fn file_mtime_ms(path: &str) -> Option<f64> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|md| md.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64() * 1000.0)
 }
 
 impl PgVmMirror {
@@ -403,7 +471,117 @@ impl PgVmMirror {
             clock,
             sealer,
             queue_lock: Mutex::new(()),
+            wt: WriteThrough::default(),
         }
+    }
+
+    /// Start the write-through (Node `initVmDbSync` → `setVmWriteHook`): spawns the flusher on
+    /// the current tokio runtime and answers the hook to install on the slot stores
+    /// ([`crate::vm_file::VmStore::with_write_hook`], [`crate::vm_file::set_process_write_hook`]).
+    /// `on_mutated` gets `["vms"]` after every flush that wrote a row (`notifyDbTablesMutated`).
+    pub fn start_write_through(
+        self: &Arc<Self>,
+        on_mutated: Option<TablesMutated>,
+    ) -> Arc<dyn crate::vm_file::VmWriteHook> {
+        if let Some(f) = on_mutated {
+            let _ = self.wt.on_mutated.set(f);
+        }
+        if self.wt.started.swap(true, Ordering::AcqRel) {
+            return Arc::new(PgWriteHook(Arc::clone(self)));
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                me.wt.wake.notified().await;
+                me.flush_write_through().await;
+            }
+        });
+        Arc::new(PgWriteHook(Arc::clone(self)))
+    }
+
+    /// One flush of the queued writes (`flushVmDbSyncAsync`): upserts every queued record whose
+    /// id has no queued row delete; a failed upsert stays queued (unless a newer write replaced
+    /// it) for the next flush. Answers the rows written.
+    pub async fn flush_write_through(&self) -> usize {
+        let _flush = self.wt.flush.lock().await;
+        let batch = std::mem::take(&mut *self.wt.pending.lock().unwrap_or_else(|p| p.into_inner()));
+        if batch.is_empty() {
+            return 0;
+        }
+        let deleted = self.pending_deletes();
+        let mut wrote = 0;
+        for (id, (vm, mtime)) in batch {
+            // A record that left `vms/` (moved to the recycle bin, the row delete comes after the
+            // move under this same lock) is not written back: a write queued a moment before the
+            // move must not leave a row that the startup reconcile would rebuild the slot from.
+            let file = crate::jscompat_local::path::join(&[
+                &self.project_root,
+                "vms",
+                &format!("{id}.json"),
+            ]);
+            if deleted.contains(&id) || !std::path::Path::new(&file).exists() {
+                continue;
+            }
+            if self.upsert_row_with_mtime(&vm, mtime).await.is_ok() {
+                wrote += 1;
+            } else {
+                self.wt.failures.fetch_add(1, Ordering::Relaxed);
+                self.wt
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(id)
+                    .or_insert((vm, mtime));
+            }
+        }
+        if wrote > 0 {
+            self.wt.flushed.fetch_add(wrote as u64, Ordering::Relaxed);
+            if let Some(f) = self.wt.on_mutated.get() {
+                f(&["vms"]);
+            }
+        }
+        wrote
+    }
+
+    /// Rows the write-through wrote / upserts that failed (`getVmDbSyncFailureCount`).
+    pub fn write_through_counts(&self) -> (u64, u64) {
+        (
+            self.wt.flushed.load(Ordering::Relaxed),
+            self.wt.failures.load(Ordering::Relaxed),
+        )
+    }
+
+    fn queue(&self, id: &str, vm: JsObject, mtime: Option<f64>) {
+        self.wt
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), (vm, mtime));
+    }
+
+    /// The slot record as on disk now (`None`: gone, unreadable, or its id is not its name).
+    fn disk_record(&self, id: &str) -> Option<(JsObject, Option<f64>)> {
+        if !crate::vm_file::is_valid_vm_id(id) {
+            return None;
+        }
+        let path =
+            crate::jscompat_local::path::join(&[&self.project_root, "vms", &format!("{id}.json")]);
+        let JsValue::Object(vm) = jsjson::parse(&std::fs::read_to_string(&path).ok()?).ok()? else {
+            return None;
+        };
+        (vm.get("id").map(JsValue::to_js_string).as_deref() == Some(id))
+            .then(|| (vm, file_mtime_ms(&path)))
+    }
+
+    /// Ids with a write queued for the next flush.
+    pub fn write_through_pending(&self) -> Vec<String> {
+        self.wt
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     fn queue_path(&self) -> String {
@@ -634,6 +812,20 @@ impl crate::lifecycle::VmPgMirror for PgVmMirror {
             if self.pending_deletes().contains(&id) {
                 return Err("pending_delete".into());
             }
+            if self.wt.started.load(Ordering::Acquire) {
+                // H11: with the write-through on, an explicit upsert (a writer mirroring what it
+                // just wrote) goes through the same queue and flush lock, with the record as on
+                // disk now: it can not land after a newer write's row, nor after a row delete.
+                if let Some((cur, mtime)) = self.disk_record(&id) {
+                    self.queue(&id, cur, mtime);
+                }
+                self.flush_write_through().await;
+                return if self.write_through_pending().contains(&id) {
+                    Err("vms upsert failed (queued for the next flush)".into())
+                } else {
+                    Ok(())
+                };
+            }
             self.upsert_row(vm).await
         })
     }
@@ -644,6 +836,14 @@ impl crate::lifecycle::VmPgMirror for PgVmMirror {
 
     fn delete<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
+            // H11: no write-through flush runs while the row goes, and a write queued before the
+            // record left `vms/` is dropped (`removeVmFromDb`: `_pgPendingVms.delete(key)`).
+            let _flush = self.wt.flush.lock().await;
+            self.wt
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(vm_id);
             // Queue first: a crash between here and the DELETE still leaves the intent on disk.
             self.enqueue(vm_id);
             match self.delete_row(vm_id).await {

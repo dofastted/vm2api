@@ -17,6 +17,7 @@ import {
   applyCragGeminiInboundSystemPolicy,
   CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT,
   isAgyCliRequest,
+  normalizeCragGeminiCustomAgentProfile,
   normalizeCragGeminiInboundSystemMode,
   normalizeCragGeminiSystemPlacement,
   normalizeCragGeminiSystemPromptTag,
@@ -1799,11 +1800,12 @@ function runCragWafSanitizeGeminiBody(
   const spec = resolveSystemPromptTagSpec(tagSpec)
   const waf = wafConfig || DEFAULT_GEMINI_WAF_SANITIZER_CONFIG
   const wafEnabled = waf.enabled !== false
+  const dataUrlEnabled = waf.data_url_enabled !== undefined ? Boolean(waf.data_url_enabled) : wafEnabled
   const effectiveSanitizeTools = sanitizeToolsDescription && wafEnabled && waf.sanitize_tools_description !== false
   const effectiveDataUrlMode = resolveEffectiveWafDataUrlMode(waf.text_data_url_mode, {
     respectEnv: respectDataUrlEnv,
   })
-  const processDataUrls = wafEnabled
+  const processDataUrls = dataUrlEnabled
     ? {
         mode: effectiveDataUrlMode,
         allowMime: (mime) => isSupportedGeminiInlineBinaryMime(mime, { target: 'antigravity' }),
@@ -2221,11 +2223,19 @@ export function normalizeGeminiOutboundPrompt(
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const isZeroPreset = preset === 'zero'
   const rawWafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  const rawWafEnabled = rawWafConfig.enabled !== false
   // Pure Google zero-injection: ALL system prompts (global + caller) go directly into the custom
   // agent system prompt (`systemInstruction`), ignoring `strict_pure` / `keyword_replace` and
   // `contents` placement while ALWAYS enforcing WAF third-party brand scrubbing.
-  const wafConfig = isZeroPreset ? { ...rawWafConfig, enabled: true, rewrite_agent_guidelines: true } : rawWafConfig
-  const wafEnabled = wafConfig.enabled !== false
+  // Preserve non-identity image/DataURL behavior identically to `official_full`.
+  const wafConfig = isZeroPreset
+    ? {
+        ...rawWafConfig,
+        enabled: true,
+        rewrite_agent_guidelines: true,
+        ...(!rawWafEnabled ? { text_data_url_mode: 'keep', data_url_enabled: false } : {}),
+      }
+    : rawWafConfig
 
   const rawMode = normalizePromptNormalizationMode(policy?.normalization)
   const mode = isZeroPreset && rawMode === 'off' ? 'auto' : rawMode
@@ -2260,7 +2270,7 @@ export function normalizeGeminiOutboundPrompt(
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
 
-  const undefCleaned = wafEnabled ? deepCleanUndefined(body, 0) : body
+  const undefCleaned = rawWafEnabled ? deepCleanUndefined(body, 0) : body
   if (undefCleaned !== body) {
     appliedRules.add('waf_deep_clean_undefined')
     scopesTouched.add('undefined')
@@ -2799,7 +2809,7 @@ export function normalizeGeminiOutboundPrompt(
     } else {
       finalOut.system_prompt_mode = preset
       if (isZeroPreset && supportsAcpCustomAgent) {
-        finalOut.custom_agent_profile = classifyCustomAgentProfileForNode('gemini', cliFamily)
+        finalOut.custom_agent_profile = resolveCustomAgentProfileForPolicy(policy)
       } else {
         delete finalOut.custom_agent_profile
       }
@@ -2945,7 +2955,7 @@ export function normalizeGeminiOutboundPrompt(
   } else {
     finalOut.system_prompt_mode = preset
     if (isZeroPreset && supportsAcpCustomAgent) {
-      finalOut.custom_agent_profile = classifyCustomAgentProfileForNode('gemini', cliFamily)
+      finalOut.custom_agent_profile = resolveCustomAgentProfileForPolicy(policy)
     } else {
       delete finalOut.custom_agent_profile
     }
@@ -4064,16 +4074,10 @@ const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
   'custom_agent_profile',
 ])
 
-function classifyCustomAgentProfileForNode(protocol, cliFamily) {
-  if (cliFamily === 'claude_code' || cliFamily === 'claude-code' || cliFamily === 'anthropic') {
-    return 'crag-software-agent'
-  }
-  if (cliFamily === 'codex' || cliFamily === 'codex_cli') {
-    return 'crag-terminal-agent'
-  }
-  if (protocol === 'anthropic') return 'crag-software-agent'
-  if (protocol === 'openai-responses') return 'crag-terminal-agent'
-  return 'crag-general-agent'
+// Zero-inject `agy acp --agent <name>`: the panel-configured
+// `routing.compatibility.craggemini_custom_agent_profile`, falling back to `coding-agent`.
+function resolveCustomAgentProfileForPolicy(policy) {
+  return normalizeCragGeminiCustomAgentProfile(policy?.customAgentProfile ?? policy?.craggemini_custom_agent_profile)
 }
 
 const STRIPPED_COSMETIC_KEYS = new Set([
@@ -6851,7 +6855,15 @@ export function canonicalizeInboundForAntigravity(
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
   const rawWafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
-  const wafConfig = isZeroPreset ? { ...rawWafConfig, enabled: true, rewrite_agent_guidelines: true } : rawWafConfig
+  const rawWafEnabled = rawWafConfig.enabled !== false
+  const wafConfig = isZeroPreset
+    ? {
+        ...rawWafConfig,
+        enabled: true,
+        rewrite_agent_guidelines: true,
+        ...(!rawWafEnabled ? { text_data_url_mode: 'keep', data_url_enabled: false } : {}),
+      }
+    : rawWafConfig
   const wafEnabled = wafConfig.enabled !== false
   const rawPreWafCliFamily = detectCliFamily({
     headers,
@@ -6861,7 +6873,9 @@ export function canonicalizeInboundForAntigravity(
   const compiledCustom = wafEnabled ? compileWafCustomRules(wafConfig.custom_rules) : []
   const promptCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'prompt')
   const toolCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'tools')
-  const effectiveDataUrlMode = resolveEffectiveWafDataUrlMode(wafConfig.text_data_url_mode, { respectEnv: true })
+  const effectiveDataUrlMode = rawWafEnabled
+    ? resolveEffectiveWafDataUrlMode(wafConfig.text_data_url_mode, { respectEnv: true })
+    : 'keep'
 
   const promptCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
   const deconflictHostTagsFlag = preset === 'official_full' || targetSupportsAcpAdmission === true
@@ -6884,7 +6898,7 @@ export function canonicalizeInboundForAntigravity(
       return ''
     }
     const folded =
-      wafEnabled && typeof globalPrompt === 'string'
+      rawWafEnabled && typeof globalPrompt === 'string'
         ? extractTextDataUrls(globalPrompt, { mode: effectiveDataUrlMode, attachable: false }).text
         : globalPrompt
     cachedPreNormGlobalBase = normalizeSystemText(folded, {
@@ -6993,19 +7007,19 @@ export function canonicalizeInboundForAntigravity(
     activeScopes.add('data_urls')
   }
   const collapseWireDataUrlsInText = (text) => {
-    if (!wafEnabled || typeof text !== 'string' || !text) return text
+    if (!rawWafEnabled || typeof text !== 'string' || !text) return text
     const res = extractTextDataUrls(text, { mode: effectiveDataUrlMode, attachable: false })
     if (res.changed) recordDataUrlChange()
     return res.text
   }
   const collapseWireDataUrlsInValue = (value) => {
-    if (!wafEnabled || value == null) return value
+    if (!rawWafEnabled || value == null) return value
     const res = collapseTextDataUrlsInValue(value, { mode: effectiveDataUrlMode })
     if (res.changed) recordDataUrlChange()
     return res.value
   }
   const extractWireUserDataUrls = (text) => {
-    if (!wafEnabled || typeof text !== 'string' || !text) {
+    if (!rawWafEnabled || typeof text !== 'string' || !text) {
       return { text: typeof text === 'string' ? text : '', changed: false, media: [] }
     }
     const res = extractTextDataUrls(text, {
@@ -7047,7 +7061,7 @@ export function canonicalizeInboundForAntigravity(
   }
 
   // 0. Deep-clean Cherry Studio `"[undefined]"` placeholder keys before canonicalization
-  const undefCleaned = wafEnabled ? deepCleanUndefined(rawBody, 0) : rawBody
+  const undefCleaned = rawWafEnabled ? deepCleanUndefined(rawBody, 0) : rawBody
   if (undefCleaned !== rawBody) {
     appliedRules.add('waf_deep_clean_undefined')
     scopesTouched.add('undefined')
@@ -9955,7 +9969,7 @@ export function canonicalizeInboundForAntigravity(
   if (!targetSupportsAcpAdmission || (isZeroPreset && supportsAcpCustomAgent)) {
     out.system_prompt_mode = preset
     if (isZeroPreset && supportsAcpCustomAgent) {
-      out.custom_agent_profile = classifyCustomAgentProfileForNode(protocol, rawPreWafCliFamily)
+      out.custom_agent_profile = resolveCustomAgentProfileForPolicy(policy)
     }
   }
 

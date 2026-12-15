@@ -5,7 +5,7 @@
 use super::billing::{apply_cost_fields, index_billing_accounts, lookup_billing};
 use super::js::{Obj, at, num, number_or0, or_null, path, string, truthy};
 use super::quota::quota_from_account;
-use super::summary::{normalize_owner, summarize_vm};
+use super::summary::normalize_owner;
 use super::view::{DetailExtras, ListInputs, enrich_vm_with, find_account};
 use serde_json::{Map, Value, json};
 
@@ -74,7 +74,7 @@ fn detail_summary(
         .as_ref()
         .filter(|v| truthy(Some(v)))
         .map(|d| scope_lifecycle_detail_for_role(d, role, owner_user_id, raw.get("owner_user_id")));
-    let summary_raw = summarize_vm(raw, now);
+    let summary_raw = super::summary::summarize_vm_with_routing(raw, now, Some(&inputs.routing));
     let ex = DetailExtras {
         lifecycle: match &lc {
             Some(d) => Some(

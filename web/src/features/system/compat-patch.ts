@@ -8,6 +8,7 @@ import {
   type AnthropicBrandSanitizerConfig,
 } from './anthropic-brand'
 import {
+  cragGeminiCustomAgentProfileFromCompat,
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
   cragGeminiSystemPlacementFromCompat,
@@ -64,10 +65,22 @@ export function compatibilityPatch(
   server: Compat | undefined
 ): { compatibility: Compat } {
   const preset = personaPresetFromCompat(draft)
+  const serverPreset = personaPresetFromCompat(server)
+  const transitioningToZero = preset === 'zero' && serverPreset !== 'zero'
   const full: Compat = {
     ...draft,
     persona_preset: preset,
     persona_inject: personaInjectFromPreset(preset, draft.persona_inject),
+  }
+  if (
+    transitioningToZero &&
+    (!Object.prototype.hasOwnProperty.call(
+      draft,
+      'craggemini_persona_preset'
+    ) ||
+      draft.craggemini_persona_preset === undefined)
+  ) {
+    full.craggemini_persona_preset = 'zero'
   }
   if (
     Object.prototype.hasOwnProperty.call(
@@ -94,6 +107,17 @@ export function compatibilityPatch(
   if (
     Object.prototype.hasOwnProperty.call(
       draft,
+      'craggemini_custom_agent_profile'
+    )
+  ) {
+    // Send the trimmed custom agent name (blank restores default `coding-agent`). Invalid drafts
+    // are blocked earlier by `cragGeminiPromptProblem`, and the server re-validates fail-closed.
+    full.craggemini_custom_agent_profile =
+      cragGeminiCustomAgentProfileFromCompat(draft)
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(
+      draft,
       'craggemini_system_prompt_rules'
     )
   ) {
@@ -108,6 +132,9 @@ export function compatibilityPatch(
   }
   out.persona_preset = full.persona_preset
   out.persona_inject = full.persona_inject
+  if (transitioningToZero) {
+    out.craggemini_persona_preset = cragGeminiPersonaFromCompat(full)
+  }
   return { compatibility: out }
 }
 
