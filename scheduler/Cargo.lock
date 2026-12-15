@@ -4360,12 +4360,22 @@ dependencies = [
 name = "vm2-sched-helpers"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "dashmap",
+ "flate2",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "parking_lot",
+ "scheduler-proto",
  "serde_json",
  "thiserror",
+ "tokio",
  "tracing",
  "url",
  "vm2-core",
+ "vm2-jscompat",
 ]
 
 [[package]]

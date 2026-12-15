@@ -1,6 +1,7 @@
 //! Configuration resolved from the same environment variables as the Node build
 //! (`src/lib/db/pg/config.mjs` `resolveCacheConfig`). PostgreSQL connection settings are not
-//! resolved here: the repositories borrow the gateway-store pool (see [`crate::pool::Db`]).
+//! resolved here: the repositories borrow the gateway-store pool (see [`crate::pool::Db`]) and the
+//! migration runner opens its own session with [`crate::pool::connect_direct`].
 
 use crate::jscompat_local::{js_trim, parse_int10};
 use serde_json::{Value, json};
@@ -158,4 +159,21 @@ impl CacheConfig {
 pub fn log_sync_commit_from_env(env: &dyn Env) -> bool {
     let raw = env.get("VM2API_LOG_SYNC_COMMIT").unwrap_or_default();
     matches!(js_trim(&raw).to_lowercase().as_str(), "on" | "true" | "1")
+}
+
+/// `resolveLockTimeoutMs()` (`src/lib/db/pg/migrations-runner.mjs`):
+/// `VM2API_PG_MIGRATION_LOCK_TIMEOUT_MS`, default 3000, `0` disables `lock_timeout`.
+pub fn migration_lock_timeout_ms(env: &dyn Env) -> i64 {
+    const DEFAULT: i64 = 3_000;
+    let Some(raw) = env.get("VM2API_PG_MIGRATION_LOCK_TIMEOUT_MS") else {
+        return DEFAULT;
+    };
+    if raw.is_empty() {
+        return DEFAULT;
+    }
+    let n = crate::jscompat_local::string_to_number(&raw);
+    if !n.is_finite() || n < 0.0 {
+        return DEFAULT;
+    }
+    n.trunc() as i64
 }
