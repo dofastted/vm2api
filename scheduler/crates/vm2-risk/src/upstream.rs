@@ -84,6 +84,33 @@ pub fn is_upstream_authentication_error(status: Option<&Value>, body: Option<&Va
 
 // ------------------------------------------------------------------------------ refusals
 
+fn is_reasoning_extraction_category(val: Option<&Value>) -> bool {
+    let s = to_lower(trim(&string_or_empty(val)));
+    eq_str(&s, "reasoning_extraction")
+}
+
+fn has_reasoning_extraction_stop_details(
+    r: Option<&Value>,
+    body: Option<&Value>,
+    extra: Option<&Value>,
+) -> bool {
+    [
+        path(body, &["stop_details", "category"]),
+        path(r, &["stop_details", "category"]),
+        path(extra, &["stop_details", "category"]),
+    ]
+    .into_iter()
+    .any(is_reasoning_extraction_category)
+}
+
+fn is_reasoning_extraction_text(lower_text: &[u16]) -> bool {
+    vm2_jscompat::string::contains(lower_text, &w("reasoning_extraction"))
+        || vm2_jscompat::string::contains(
+            lower_text,
+            &w("reverse engineering or duplicating model outputs"),
+        )
+}
+
 /// refusal-guard.mjs:389 `isUpstreamRefusal(result, extra = {})`.
 pub fn is_upstream_refusal(result: &Value, extra: Option<&Value>) -> bool {
     let r = Some(result);
@@ -98,7 +125,11 @@ pub fn is_upstream_refusal(result: &Value, extra: Option<&Value>) -> bool {
         js::or(get(r, "stopReason"), get(body, "stop_reason")),
         get(extra, "stop_reason"),
     ));
-    if eq_str(&stop, "refusal") {
+    let stop_lower = to_lower(trim(&stop));
+    if eq_str(&stop_lower, "refusal")
+        || eq_str(&stop_lower, "refusal:reasoning_extraction")
+        || has_reasoning_extraction_stop_details(r, body, extra)
+    {
         return true;
     }
     if has_refusal_block(body) {
@@ -116,7 +147,8 @@ pub fn is_upstream_refusal(result: &Value, extra: Option<&Value>) -> bool {
         ],
         "\n",
     );
-    if is_usage_policy_error_message(&message) {
+    if is_usage_policy_error_message(&message) || is_reasoning_extraction_text(&to_lower(&message))
+    {
         return true;
     }
     let codes = [
@@ -173,13 +205,19 @@ fn string_codes(values: &[Option<&Value>]) -> Vec<JsString> {
 fn classify_upstream_refusal_subtype(result: &Value, lower_text: &[u16]) -> &'static str {
     let r = Some(result);
     let body = get(r, "body");
+    let stop = to_lower(trim(&string_or_empty(js::or(
+        get(r, "stopReason"),
+        get(body, "stop_reason"),
+    ))));
+    if eq_str(&stop, "refusal:reasoning_extraction")
+        || has_reasoning_extraction_stop_details(r, body, None)
+        || is_reasoning_extraction_text(lower_text)
+    {
+        return "upstream:reasoning_extraction";
+    }
     if is_str(get(r, "finalState"), "content_filter") {
         return "upstream:api_error_refusal";
     }
-    let stop = to_lower(&string_or_empty(js::or(
-        get(r, "stopReason"),
-        get(body, "stop_reason"),
-    )));
     if eq_str(&stop, "refusal") || has_refusal_block(body) {
         return "upstream:api_error_refusal";
     }
@@ -272,7 +310,9 @@ pub fn upstream_risk_reason(result: &Value, phrases: &[JsString]) -> &'static st
     if is_rejection && FLAGGED_SESSION_RE.test(&text) {
         return "upstream:flagged_session";
     }
-    if is_upstream_refusal(result, None) || (failed && is_usage_policy_error_message(&text)) {
+    if is_upstream_refusal(result, None)
+        || (failed && (is_usage_policy_error_message(&text) || is_reasoning_extraction_text(&text)))
+    {
         return classify_upstream_refusal_subtype(result, &text);
     }
     if !is_rejection {
@@ -694,6 +734,7 @@ pub fn is_upstream_session_block_reason(reason: &str) -> bool {
         "upstream:usage_policy"
             | "upstream:flagged_session"
             | "upstream:api_error_refusal"
+            | "upstream:reasoning_extraction"
             | "upstream:unable_to_respond"
     )
 }
