@@ -1522,10 +1522,15 @@ def open_worker_stream(
 
     wire_body = body_obj
     system_prompt_mode = body_obj.get("system_prompt_mode")
-    if system_prompt_mode is not None:
-        if system_prompt_mode not in ("official_full", "zero"):
+    custom_agent_profile = body_obj.get("custom_agent_profile")
+    if system_prompt_mode is not None or custom_agent_profile is not None:
+        if system_prompt_mode is not None and system_prompt_mode not in ("official_full", "zero"):
             raise NativeFailure("gemini_inference_bad_input", 400)
-        wire_body = {k: v for k, v in body_obj.items() if k != "system_prompt_mode"}
+        wire_body = {
+            k: v
+            for k, v in body_obj.items()
+            if k not in ("system_prompt_mode", "custom_agent_profile")
+        }
     envelope = {
         "request_id": request_id,
         "stream": True,
@@ -1535,6 +1540,12 @@ def open_worker_stream(
         envelope["restart_resume"] = True
     if system_prompt_mode == "zero":
         envelope["system_prompt_mode"] = "zero"
+        if isinstance(custom_agent_profile, str) and custom_agent_profile.strip() in (
+            "crag-software-agent",
+            "crag-terminal-agent",
+            "crag-general-agent",
+        ):
+            envelope["custom_agent_profile"] = custom_agent_profile.strip()
     if wire_protocol is not None and wire_protocol not in VALID_WIRE_PROTOCOLS:
         raise NativeFailure("gemini_inference_bad_input", 400)
     conv_id = conversation_id or wire_body.get("conversation_id") or wire_body.get("conversationId")

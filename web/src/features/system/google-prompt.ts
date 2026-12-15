@@ -1,5 +1,10 @@
 import { PREVIEW_CALLER_SYSTEM } from '@/lib/persona-template'
 
+export const GOOGLE_PREVIEW_CALLER_SYSTEM = PREVIEW_CALLER_SYSTEM.replace(
+  '‹调用方 system›',
+  '‹调用方系统提示词›'
+)
+
 type Compat = Record<string, unknown>
 export type CragGeminiPersona = 'official_full' | 'zero'
 export type CragGeminiInboundSystemMode =
@@ -285,6 +290,9 @@ export function cragGeminiPromptProblem(
   ) {
     return `Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`
   }
+  if (cragGeminiPersonaFromCompat(compat) === 'zero') {
+    return null
+  }
   const rawMode = compat?.craggemini_inbound_system_mode
   if (rawMode != null && String(rawMode).trim() !== '') {
     const mode = String(rawMode).trim().toLowerCase()
@@ -293,18 +301,21 @@ export function cragGeminiPromptProblem(
       mode !== 'strict_pure' &&
       mode !== 'keyword_replace'
     ) {
-      return `Google 入站系统提示词模式无效：${rawMode}`
+      return `Google 调用方系统提示词处理无效：${rawMode}`
     }
   }
   const rawPlacement = compat?.craggemini_system_placement
   if (rawPlacement != null && String(rawPlacement).trim() !== '') {
     const placement = String(rawPlacement).trim().toLowerCase()
     if (placement !== 'system_prompt_append' && placement !== 'contents') {
-      return `Google 系统提示词落位通道无效：${rawPlacement}`
+      return `Google 系统提示词注入位置无效：${rawPlacement}`
     }
   }
+  const tagIsVisible =
+    cragGeminiInboundModeFromCompat(compat) !== 'strict_pure' &&
+    cragGeminiSystemPlacementFromCompat(compat) === 'contents'
   const rawTag = compat?.craggemini_system_prompt_tag
-  if (rawTag != null && String(rawTag).trim() !== '') {
+  if (tagIsVisible && rawTag != null && String(rawTag).trim() !== '') {
     if (typeof rawTag !== 'string') {
       return `Google 系统提示词包装标签必须是字符串：${String(rawTag)}`
     }
@@ -378,37 +389,46 @@ export function buildGoogleRawJsonPayload(
   placement: CragGeminiSystemPlacement = 'contents',
   systemPromptTag: string = CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
 ) {
+  const isZero = mode === 'zero'
+  const effectiveInboundMode: CragGeminiInboundSystemMode = isZero
+    ? 'default'
+    : inboundMode
   const trimmedGlobal = globalPrompt.trim()
   let callerSystem: string | undefined
   if (withCaller) {
-    if (inboundMode === 'strict_pure') {
+    if (effectiveInboundMode === 'strict_pure') {
       callerSystem = undefined
-    } else if (inboundMode === 'keyword_replace') {
-      const filtered = applyCragGeminiPreviewRules(PREVIEW_CALLER_SYSTEM, rules)
+    } else if (effectiveInboundMode === 'keyword_replace') {
+      const filtered = applyCragGeminiPreviewRules(
+        GOOGLE_PREVIEW_CALLER_SYSTEM,
+        rules
+      )
       callerSystem = filtered.trim() ? filtered : undefined
     } else {
-      callerSystem = PREVIEW_CALLER_SYSTEM
+      callerSystem = GOOGLE_PREVIEW_CALLER_SYSTEM
     }
   }
   const activeRules =
-    inboundMode === 'keyword_replace'
+    effectiveInboundMode === 'keyword_replace'
       ? rules.filter((r) => r.enabled && r.pattern.trim())
       : []
-  const placedInContents = placement === 'contents'
+  const placedInContents = !isZero && placement === 'contents'
 
   return {
     provider: 'google',
     mode,
-    ...(inboundMode !== 'default' ? { inbound_system_mode: inboundMode } : {}),
+    ...(effectiveInboundMode !== 'default'
+      ? { inbound_system_mode: effectiveInboundMode }
+      : {}),
     ...(placedInContents
       ? {
           system_placement: placement,
-          ...(inboundMode === 'strict_pure'
+          ...(effectiveInboundMode === 'strict_pure'
             ? { effective_placement: 'stripped' }
             : {}),
         }
       : {}),
-    ...(inboundMode === 'keyword_replace'
+    ...(effectiveInboundMode === 'keyword_replace'
       ? { active_rule_count: activeRules.length }
       : {}),
     system_prompt: {
@@ -416,6 +436,7 @@ export function buildGoogleRawJsonPayload(
         mode === 'official_full'
           ? '<Google 官方系统提示词与工作区规则（锁定原样）>'
           : null,
+      ...(isZero ? { target: 'custom_agent_system_prompt' } : {}),
       ...(trimmedGlobal ? { global_prompt: globalPrompt } : {}),
       ...(!placedInContents && callerSystem !== undefined
         ? { caller_system: callerSystem }
@@ -893,9 +914,14 @@ export function geminiWafConfigProblem(
 /** 保持 Google 面板文案干净，过滤内部内核/桥接代号。 */
 export function sanitizeGoogleUiText(text: string): string {
   return text
-    .replace(/\bcraggemini_inbound_system_mode\b/gi, '入站系统提示词模式')
+    .replace(/\.systemPrompt\.append/gi, '系统提示词区')
+    .replace(/contents\[0\]/gi, '首条用户消息前部')
+    .replace(/\bsystemInstruction\b/gi, '官方系统提示词区')
+    .replace(/custom agent 系统提示词(?:字段)?/gi, '系统提示词区')
+    .replace(/CLI 入站 system 提示词/gi, '调用方系统提示词')
+    .replace(/\bcraggemini_inbound_system_mode\b/gi, '调用方系统提示词处理')
     .replace(/\bcraggemini_system_prompt_rules\b/gi, '入站关键字规则')
-    .replace(/\bcraggemini_system_placement\b/gi, '系统提示词落位通道')
+    .replace(/\bcraggemini_system_placement\b/gi, '系统提示词注入位置')
     .replace(/\bcraggemini_system_prompt_tag\b/gi, '系统提示词包装标签')
     .replace(/antigravity[\s-]*官方/gi, 'Google 官方')
     .replace(/零[\s]*antigravity[\s]*身份/gi, '零官方身份')

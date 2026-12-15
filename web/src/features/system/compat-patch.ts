@@ -28,13 +28,14 @@ export function systemPromptSaveToast(
   sync?: { updated?: number } | null
 ): string {
   if (brand === 'google') {
-    const label =
-      cragGeminiPersonaFromCompat(compat) === 'zero' ? '0注入' : '官方提示词'
+    if (cragGeminiPersonaFromCompat(compat) === 'zero') {
+      return '已保存 · Google · 零注入'
+    }
     const inboundMode = cragGeminiInboundModeFromCompat(compat)
     const placement = cragGeminiSystemPlacementFromCompat(compat)
     const inboundSuffix =
       inboundMode === 'strict_pure'
-        ? ' · 严格纯净模式'
+        ? ' · 严格纯净'
         : inboundMode === 'keyword_replace'
           ? ' · 关键字过滤'
           : ''
@@ -42,7 +43,7 @@ export function systemPromptSaveToast(
       inboundMode !== 'strict_pure' && placement === 'contents'
         ? ' · 首条用户消息内嵌'
         : ''
-    return `已保存 · Google · ${label}${inboundSuffix}${placementSuffix}`
+    return `已保存 · Google · 官方提示词${inboundSuffix}${placementSuffix}`
   }
   const label = anthropicPresetLabel(personaPresetFromCompat(compat))
   if (sync && typeof sync.updated === 'number') {
