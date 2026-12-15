@@ -64,10 +64,19 @@ export function compatibilityPatch(
   server: Compat | undefined
 ): { compatibility: Compat } {
   const preset = personaPresetFromCompat(draft)
+  const serverPreset = personaPresetFromCompat(server)
+  const transitioningToZero = preset === 'zero' && serverPreset !== 'zero'
   const full: Compat = {
     ...draft,
     persona_preset: preset,
     persona_inject: personaInjectFromPreset(preset, draft.persona_inject),
+  }
+  if (
+    transitioningToZero &&
+    (!Object.prototype.hasOwnProperty.call(draft, 'craggemini_persona_preset') ||
+      draft.craggemini_persona_preset === undefined)
+  ) {
+    full.craggemini_persona_preset = 'zero'
   }
   if (
     Object.prototype.hasOwnProperty.call(
@@ -108,6 +117,9 @@ export function compatibilityPatch(
   }
   out.persona_preset = full.persona_preset
   out.persona_inject = full.persona_inject
+  if (transitioningToZero) {
+    out.craggemini_persona_preset = cragGeminiPersonaFromCompat(full)
+  }
   return { compatibility: out }
 }
 

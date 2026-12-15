@@ -31,6 +31,47 @@ ACCOUNT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 VALID_WIRE_PROTOCOLS = frozenset(
     {"raw", "gemini", "anthropic", "openai-responses", "openai-chat"}
 )
+_CUSTOM_AGENT_PROFILE_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+_CUSTOM_AGENT_RESERVED_NAMES = frozenset({"all", "default", "coordinator"})
+_CUSTOM_AGENT_FORBIDDEN_TOKENS = (
+    "crag",
+    "claude",
+    "anthropic",
+    "codex",
+    "openai",
+    "chatgpt",
+    "gpt-",
+    "gpt4",
+    "gpt5",
+    "cursor",
+    "cline",
+    "windsurf",
+    "copilot",
+    "aider",
+    "deepseek",
+    "kimi",
+    "qwen",
+    "minimax",
+    "grok",
+    "mistral",
+    "llama",
+    "workbuddy",
+    "opencode",
+    "openclaw",
+    "roocode",
+    "kilocode",
+)
+
+
+def _valid_custom_agent_profile(value):
+    if not isinstance(value, str):
+        return False
+    slug = value.strip()
+    if not _CUSTOM_AGENT_PROFILE_RE.fullmatch(slug):
+        return False
+    if slug in _CUSTOM_AGENT_RESERVED_NAMES or slug.startswith("coordinator-"):
+        return False
+    return not any(tok in slug for tok in _CUSTOM_AGENT_FORBIDDEN_TOKENS)
 MAX_WORKER_STDERR = 4096
 LAUNCHER_EXIT_FILE = "launcher-exit"
 LAUNCHER_EXIT_REASONS = frozenset(
@@ -1540,11 +1581,7 @@ def open_worker_stream(
         envelope["restart_resume"] = True
     if system_prompt_mode == "zero":
         envelope["system_prompt_mode"] = "zero"
-        if isinstance(custom_agent_profile, str) and custom_agent_profile.strip() in (
-            "crag-software-agent",
-            "crag-terminal-agent",
-            "crag-general-agent",
-        ):
+        if _valid_custom_agent_profile(custom_agent_profile):
             envelope["custom_agent_profile"] = custom_agent_profile.strip()
     if wire_protocol is not None and wire_protocol not in VALID_WIRE_PROTOCOLS:
         raise NativeFailure("gemini_inference_bad_input", 400)

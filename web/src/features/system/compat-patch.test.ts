@@ -485,4 +485,48 @@ describe('system prompt save body', () => {
     ).toBe(false)
     expect('anthropic_brand_catalog' in changed).toBe(false)
   })
+
+  it('links craggemini_persona_preset to zero when global persona_preset transitions to zero, without clobbering Google tab overrides', () => {
+    // 1. Transitioning global persona_preset official_full -> zero without craggemini_persona_preset sets zero
+    const linked = compatibilityPatch(
+      { persona_preset: 'zero' },
+      {
+        persona_preset: 'official_full',
+        craggemini_persona_preset: 'official_full',
+      }
+    )
+    expect(linked.compatibility.persona_preset).toBe('zero')
+    expect(linked.compatibility.craggemini_persona_preset).toBe('zero')
+
+    // 2. Transitioning to zero while explicitly keeping Google on official_full preserves official_full
+    const explicitOfficial = compatibilityPatch(
+      {
+        persona_preset: 'zero',
+        craggemini_persona_preset: 'official_full',
+      },
+      {
+        persona_preset: 'official_full',
+        craggemini_persona_preset: 'official_full',
+      }
+    )
+    expect(explicitOfficial.compatibility.persona_preset).toBe('zero')
+    expect(explicitOfficial.compatibility.craggemini_persona_preset).toBe(
+      'official_full'
+    )
+
+    // 3. When server is already on zero, toggling Google tab to official_full is not overwritten
+    const googleToggle = compatibilityPatch(
+      {
+        persona_preset: 'zero',
+        craggemini_persona_preset: 'official_full',
+      },
+      {
+        persona_preset: 'zero',
+        craggemini_persona_preset: 'zero',
+      }
+    )
+    expect(googleToggle.compatibility.craggemini_persona_preset).toBe(
+      'official_full'
+    )
+  })
 })

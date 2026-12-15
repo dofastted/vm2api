@@ -62,7 +62,7 @@ use vm2_catalog::PolicyStore;
 use vm2_cluster::manager::ClusterManager;
 use vm2_core::role::{Role as Vm2Role, RoleCell};
 use vm2_gemini_admin::collab::{NoScheduler, SchedulerView as GeminiSchedulerView};
-use vm2_gemini_admin::gemini_host::host::HostClient;
+use vm2_gemini_admin::gemini_host::host::{HostCallOptions, HostClient, HostOp};
 use vm2_gemini_admin::gemini_host::maintenance::MaintenanceClient;
 use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps};
 use vm2_gemini_admin::terminal::TerminalBridge;
@@ -204,6 +204,7 @@ struct GatewayRoutingHooks {
     cooldown_revalidator: Arc<CodexCooldownRevalidator>,
     kernel_routing: Arc<OnceLock<Arc<SharedRouting>>>,
     usage_plane: Arc<OnceLock<Arc<Usage>>>,
+    gemini_host: Arc<HostClient>,
 }
 
 #[async_trait]
@@ -223,6 +224,49 @@ impl RoutingHooks for GatewayRoutingHooks {
 
     fn quota_cooldown_revalidation(&self, cfg: &Value) {
         self.cooldown_revalidator.set_config(cfg);
+    }
+
+    async fn gemini_apply(&self, policy: &Value) -> Result<(f64, f64), String> {
+        let res = self
+            .gemini_host
+            .call(
+                HostOp::ApplyPolicy,
+                &json!({ "policy": policy }),
+                &HostCallOptions::default(),
+            )
+            .await
+            .map_err(|e| e.code)?;
+        let updated = res
+            .get("shards_updated")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let total = res
+            .get("shards_total")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        Ok((updated, total))
+    }
+
+    fn gemini_default_prompt_mode_changed(&self, mode: &str, gemini_policy: &Value) {
+        let host = Arc::clone(&self.gemini_host);
+        let mode_owned = mode.to_owned();
+        let policy = gemini_policy.clone();
+        tokio::spawn(async move {
+            if let Err(err) = host
+                .call(
+                    HostOp::ApplyPolicy,
+                    &json!({ "policy": policy }),
+                    &HostCallOptions::default(),
+                )
+                .await
+            {
+                warn!(
+                    mode = %mode_owned,
+                    code = %err.code,
+                    "background gemini apply-policy broadcast failed"
+                );
+            }
+        });
     }
 
     fn scheduler_telemetry(&self) {
@@ -363,6 +407,7 @@ impl ControlPlaneRuntime {
         );
         let routing_kernel_cell: Arc<OnceLock<Arc<SharedRouting>>> = Arc::new(OnceLock::new());
         let routing_usage_cell: Arc<OnceLock<Arc<Usage>>> = Arc::new(OnceLock::new());
+        let gemini_host_client = Arc::new(HostClient::from_env());
         let mut routing_rt = RoutingRuntime::new(
             routing_path,
             routing_doc.clone(),
@@ -372,6 +417,7 @@ impl ControlPlaneRuntime {
                 cooldown_revalidator: Arc::clone(&cooldown_revalidator),
                 kernel_routing: Arc::clone(&routing_kernel_cell),
                 usage_plane: Arc::clone(&routing_usage_cell),
+                gemini_host: Arc::clone(&gemini_host_client),
             }),
         );
         routing_rt.max_body_bytes = resolve_panel_max_body_bytes(&env_map, cfg.max_body_bytes);
@@ -583,7 +629,6 @@ impl ControlPlaneRuntime {
         }
 
         // 8. Gemini admin panel (`vm2-gemini-admin`), JEV runtime, and outer `cp_routes/*` state.
-        let gemini_host_client = Arc::new(HostClient::from_env());
         let gemini_host: Arc<dyn vm2_gemini_admin::host_api::HostApi> =
             Arc::clone(&gemini_host_client) as Arc<dyn vm2_gemini_admin::host_api::HostApi>;
         let gemini_maint = Arc::new(MaintenanceClient::from_env());

@@ -529,6 +529,7 @@ DEFAULT_RUNTIME_POLICY = {
     "attach_native_side_requests": True,
     "intercept_side_requests": True,
     "side_request_block_list": list(DEFAULT_SIDE_REQUEST_BLOCK_LIST),
+    "default_system_prompt_mode": "official_full",
 }
 
 # `agy models` lists text/agent models only; image-output models such as
@@ -765,6 +766,16 @@ def normalize_runtime_policy(raw=None, base=None):
         merged["side_request_block_list"] = _normalize_side_request_block_list(
             raw.get("side_request_block_list"), merged["side_request_block_list"]
         )
+    raw_default_spm = pool.get(
+        "default_system_prompt_mode",
+        raw.get("default_system_prompt_mode", raw.get("craggemini_persona_preset")),
+    )
+    if isinstance(raw_default_spm, str) and raw_default_spm.strip():
+        norm_spm = raw_default_spm.strip().lower().replace("_", "-")
+        if norm_spm in ("zero", "0", "replace", "zero-inject", "0-inject", "0inject"):
+            merged["default_system_prompt_mode"] = "zero"
+        elif norm_spm in ("official-full", "official"):
+            merged["default_system_prompt_mode"] = "official_full"
     return merged
 
 
@@ -829,6 +840,7 @@ CAPABILITY_POLICY_KEYS = {
     "attach_native_side_requests": "native_side_requests_v1",
     "intercept_side_requests": "side_request_intercept_v1",
     "side_request_block_list": "side_request_intercept_v1",
+    "default_system_prompt_mode": "acp_custom_agent_v1",
 }
 
 KERNEL_CAPABILITY_CONFIG_FIELDS = {
@@ -837,6 +849,7 @@ KERNEL_CAPABILITY_CONFIG_FIELDS = {
     "side_request_intercept_v1": frozenset(
         {"intercept_side_requests", "side_request_block_list"}
     ),
+    "acp_custom_agent_v1": frozenset({"default_system_prompt_mode"}),
 }
 
 KERNEL_BASE_POLICY_PATCH_FIELDS = frozenset(
@@ -859,6 +872,7 @@ KERNEL_CAPABILITY_POLICY_PATCH_FIELDS = {
     "side_request_intercept_v1": frozenset(
         {"intercept_side_requests", "side_request_block_list"}
     ),
+    "acp_custom_agent_v1": frozenset({"default_system_prompt_mode"}),
 }
 
 ACCOUNT_BINDING_BASE_FIELDS = frozenset(
@@ -974,6 +988,8 @@ def _valid_acp_agent_name(value):
     if not _ACP_AGENT_NAME_RE.fullmatch(slug):
         return False
     if slug in _ACP_AGENT_RESERVED_NAMES or slug.startswith("coordinator-"):
+        return False
+    if "crag" in slug.lower():
         return False
     return not _contains_forbidden_acp_agent_brand(slug)
 
@@ -1474,7 +1490,12 @@ def _open_or_create_dir_fd(target_dir, *, mode=0o755, uid=None, gid=None, anchor
 
 
 def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, gid=None):
-    """Atomically write data to name inside a verified dir_fd without following symlinks."""
+    """Atomically write data to name inside a verified dir_fd without following symlinks.
+
+    When the target already exists as a regular file with byte-identical content, preserve its
+    inode (skip ``os.replace()``) and only reconcile owner/mode in place so active single-file
+    ``bwrap --ro-bind`` mounts (e.g. ``localtime`` / ``timezone``) never become ``st_nlink=0``.
+    """
     _check_safe_component(name)
     try:
         existing = os.lstat(name, dir_fd=dir_fd)
@@ -1485,6 +1506,50 @@ def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, g
             raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}")
         if not stat.S_ISREG(existing.st_mode):
             raise OSError(errno.EPERM, f"Refusing non-regular file target: {name}")
+        if existing.st_size == len(data):
+            try:
+                read_fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dir_fd)
+            except FileNotFoundError:
+                read_fd = None
+            except OSError as err:
+                if err.errno == errno.ELOOP:
+                    raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}") from err
+                raise
+            if read_fd is not None:
+                try:
+                    info = os.fstat(read_fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise OSError(errno.EPERM, f"Refusing non-regular file target: {name}")
+                    if info.st_size == len(data):
+                        chunks = []
+                        remaining = len(data) + 1
+                        while remaining > 0:
+                            chunk = os.read(read_fd, min(65536, remaining))
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            remaining -= len(chunk)
+                        if b"".join(chunks) == data:
+                            target_gid = uid if gid is None else gid
+                            need_chown = (
+                                uid is not None
+                                and os.geteuid() == 0
+                                and (info.st_uid != uid or info.st_gid != target_gid)
+                            )
+                            need_chmod = (
+                                mode is not None
+                                and stat.S_IMODE(info.st_mode) != mode
+                            )
+                            if need_chown or need_chmod:
+                                _set_fd_owner_mode(
+                                    read_fd,
+                                    mode=mode if need_chmod else None,
+                                    uid=uid if need_chown else None,
+                                    gid=target_gid if need_chown else None,
+                                )
+                            return
+                finally:
+                    os.close(read_fd)
 
     tmp_name = f".{name}.{secrets.token_hex(8)}"
     fd = os.open(tmp_name, _FILE_CREATE_FLAGS, 0o600, dir_fd=dir_fd)
@@ -7514,12 +7579,18 @@ class Host:
         total = 0
         for shard in list(self.daemon_shards.values()):
             total += 1
-            if shard.apply_policy(self.runtime_policy):
-                updated += 1
+            try:
+                if shard.apply_policy(self.runtime_policy):
+                    updated += 1
+            except OSError:
+                pass
         for session in list(self.native_sessions.values()):
             total += 1
-            if session.apply_policy(self.runtime_policy):
-                updated += 1
+            try:
+                if session.apply_policy(self.runtime_policy):
+                    updated += 1
+            except OSError:
+                pass
         if (
             prev_per_daemon != self.runtime_policy["accounts_per_daemon"]
             and not self._use_sharded_daemon()

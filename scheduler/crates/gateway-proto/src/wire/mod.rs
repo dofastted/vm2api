@@ -183,7 +183,7 @@ mod tests {
         ("acp_spec", r#"{"acp_admission_v1":true}"#),
         ("acp_admission_v1", "true"),
         ("acp_custom_agent_v1", "true"),
-        ("custom_agent_profile", r#""crag-software-agent""#),
+        ("custom_agent_profile", r#""coding-agent""#),
         (
             "target_protocol_capabilities",
             r#"{"acp_admission_v1":true}"#,

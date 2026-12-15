@@ -50,54 +50,68 @@ pub const GEMINI_ANTIGRAVITY_CLI_IDENTITY: &str = "You are a coding assistant in
 /// Canonical replacement identity for `<competitor>-harness` (e.g. `deepseek-harness`) declarations.
 pub const GEMINI_ANTIGRAVITY_HARNESS_IDENTITY: &str = "You are a coding assistant in Antigravity.";
 
-/// Brand-neutral custom agent profile slugs for `acp_custom_agent_v1` (`system_prompt_mode=zero`).
-/// None of these identifiers contain foreign vendor/CLI names (`claude`, `codex`, `openai`, etc.).
-pub const CUSTOM_AGENT_SOFTWARE: &str = "crag-software-agent";
-pub const CUSTOM_AGENT_TERMINAL: &str = "crag-terminal-agent";
-pub const CUSTOM_AGENT_GENERAL: &str = "crag-general-agent";
+/// Default single brand-neutral custom agent profile slug for `acp_custom_agent_v1`
+/// (`system_prompt_mode=zero`). Regular slug without `crag` or third-party vendor/CLI names.
+pub const CUSTOM_AGENT_DEFAULT: &str = "coding-agent";
 
-/// Classify an inbound request (prior to WAF identity scrubbing) into one of the three basic
-/// brand-neutral custom agent profiles:
-/// - Claude Code / Anthropic software-engineering CLI -> `crag-software-agent`
-/// - Codex / OpenAI Responses terminal coding agent -> `crag-terminal-agent`
-/// - Gemini / OpenAI Chat / general assistant -> `crag-general-agent`
-pub fn classify_custom_agent_profile(draft: &AttemptDraft) -> &'static str {
-    let facts = draft.facts();
-    match &facts.client_origin {
-        gateway_ir::ClientOrigin::OfficialClaudeCode { .. }
-        | gateway_ir::ClientOrigin::SpoofedClaudeCode { .. } => return CUSTOM_AGENT_SOFTWARE,
-        gateway_ir::ClientOrigin::OfficialCodex { .. } => return CUSTOM_AGENT_TERMINAL,
-        _ => {}
+const CUSTOM_AGENT_RESERVED_NAMES: &[&str] = &["all", "default", "coordinator"];
+const CUSTOM_AGENT_FORBIDDEN_TOKENS: &[&str] = &[
+    "crag",
+    "claude",
+    "anthropic",
+    "codex",
+    "openai",
+    "chatgpt",
+    "gpt-",
+    "gpt4",
+    "gpt5",
+    "cursor",
+    "cline",
+    "windsurf",
+    "copilot",
+    "aider",
+    "deepseek",
+    "kimi",
+    "qwen",
+    "minimax",
+    "grok",
+    "mistral",
+    "llama",
+    "workbuddy",
+    "opencode",
+    "openclaw",
+    "roocode",
+    "kilocode",
+];
+
+/// Validate a custom agent profile slug: regular `[a-z0-9][a-z0-9_-]{0,63}`, not reserved,
+/// and free of `crag` or third-party brand tokens.
+pub fn is_valid_custom_agent_profile(raw: &str) -> bool {
+    let slug = raw.trim();
+    if slug.is_empty() || slug.len() > 64 {
+        return false;
     }
-    for dir in draft.directives() {
-        if dir.position != DirectivePos::Leading {
-            continue;
-        }
-        let sample = dir.text.trim();
-        if sample.is_empty() {
-            continue;
-        }
-        let lower = sample.to_ascii_lowercase();
-        if lower.contains("claude code")
-            || lower.contains("claude agent sdk")
-            || lower.contains("anthropic's official cli")
-        {
-            return CUSTOM_AGENT_SOFTWARE;
-        }
-        if lower.contains("codex cli")
-            || lower.contains("you are codex")
-            || lower.contains("openai codex")
-        {
-            return CUSTOM_AGENT_TERMINAL;
-        }
+    let bytes = slug.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
     }
-    match facts.inbound_proto {
-        gateway_ir::WireProtocol::Anthropic => CUSTOM_AGENT_SOFTWARE,
-        gateway_ir::WireProtocol::OpenAiResponses => CUSTOM_AGENT_TERMINAL,
-        gateway_ir::WireProtocol::Gemini | gateway_ir::WireProtocol::OpenAiChat => {
-            CUSTOM_AGENT_GENERAL
-        }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return false;
     }
+    if CUSTOM_AGENT_RESERVED_NAMES.contains(&slug) || slug.starts_with("coordinator-") {
+        return false;
+    }
+    !CUSTOM_AGENT_FORBIDDEN_TOKENS
+        .iter()
+        .any(|tok| slug.contains(tok))
+}
+
+/// Resolve the unified regular custom agent profile for `acp_custom_agent_v1` (`coding-agent`).
+pub fn classify_custom_agent_profile(_draft: &AttemptDraft) -> &'static str {
+    CUSTOM_AGENT_DEFAULT
 }
 
 /// Per-track character scan window for Pi agent `codemode -> codem0de` neutralization.
@@ -1986,23 +2000,28 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
                 ),
                 None => pool_is_zero,
             };
+        let user_waf_enabled = cfg.waf_enabled;
         if is_zero_preset {
             // Pure Google zero-injection: ALL system prompts (operator `global_prompt` + caller
             // system) go directly into the custom agent system prompt (`systemInstruction`),
             // bypassing inbound content policies (`strict_pure` / `keyword_replace`) and
             // `contents` placement while ALWAYS enforcing WAF third-party brand scrubbing.
+            // Preserve non-identity image/DataURL behavior identically to `official_full`:
+            // if the user disabled WAF, keep `data_url_mode = Keep` rather than silently enabling
+            // DataURL folding/attaching.
             cfg.inbound_system_mode = InboundSystemMode::Default;
             cfg.system_placement = SystemPlacementMode::System;
             cfg.waf_enabled = true;
             cfg.rewrite_agent_guidelines = true;
+            if !user_waf_enabled {
+                cfg.data_url_mode = DataUrlMode::Keep;
+            }
             if cfg.prompt_normalization == PromptNormalizationMode::Off {
                 cfg.prompt_normalization = PromptNormalizationMode::Auto;
             }
             let supports_acp_custom_agent =
                 cfg.acp_custom_agent_v1 || draft_supports_acp_custom_agent_v1(draft);
             if supports_acp_custom_agent {
-                // Classify BEFORE Step A/D scrubs third-party client headers & brand identities,
-                // mapping the 3 base client/prompt families onto brand-neutral custom agents.
                 let profile = classify_custom_agent_profile(draft);
                 draft.passthrough_mut().extra_fields.insert(
                     "custom_agent_profile".to_owned(),
@@ -11820,7 +11839,7 @@ mod tests {
         let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-zero-canary");
         ctx.persona_preset = Some(CompactString::const_new("zero"));
 
-        // 1. Claude Code (Anthropic) -> crag-software-agent, global + caller stay in Leading
+        // 1. Claude Code (Anthropic) -> coding-agent, global + caller stay in Leading
         //    (keyword_replace & contents ignored), WAF still scrubs third-party brand identity.
         let mut cc_facts = RoutingFacts::new(WireProtocol::Anthropic, "gemini-4-neon-high", true);
         cc_facts.client_origin = gateway_ir::ClientOrigin::OfficialClaudeCode {
@@ -11841,7 +11860,7 @@ mod tests {
                 .extra_fields
                 .get("custom_agent_profile")
                 .and_then(Value::as_str),
-            Some(CUSTOM_AGENT_SOFTWARE)
+            Some(CUSTOM_AGENT_DEFAULT)
         );
         let cc_sys: String = cc_draft
             .directives()
@@ -11877,7 +11896,7 @@ mod tests {
             "zero-prompt custom_agent mode must not relocate system prompt into contents: {cc_user:?}"
         );
 
-        // 2. Codex (OpenAI Responses) -> crag-terminal-agent, system stays in Leading, brands scrubbed
+        // 2. Codex (OpenAI Responses) -> coding-agent, system stays in Leading, brands scrubbed
         let mut codex_facts =
             RoutingFacts::new(WireProtocol::OpenAiResponses, "gemini-4-neon-high", true);
         codex_facts.client_origin = gateway_ir::ClientOrigin::OfficialCodex {
@@ -11899,7 +11918,7 @@ mod tests {
                 .extra_fields
                 .get("custom_agent_profile")
                 .and_then(Value::as_str),
-            Some(CUSTOM_AGENT_TERMINAL)
+            Some(CUSTOM_AGENT_DEFAULT)
         );
         let codex_sys: String = codex_draft
             .directives()
@@ -11919,7 +11938,7 @@ mod tests {
             "WAF must strip Codex/OpenAI brand identity in custom_agent zero mode: {codex_sys:?}"
         );
 
-        // 3. Gemini / General -> crag-general-agent
+        // 3. Gemini / General -> coding-agent
         let gem_facts = RoutingFacts::new(WireProtocol::Gemini, "gemini-4-neon-high", true);
         let mut gem_req = NormalizedFlatRequest::new(gem_facts);
         gem_req
@@ -11937,7 +11956,7 @@ mod tests {
                 .extra_fields
                 .get("custom_agent_profile")
                 .and_then(Value::as_str),
-            Some(CUSTOM_AGENT_GENERAL)
+            Some(CUSTOM_AGENT_DEFAULT)
         );
         let gem_sys: String = gem_draft
             .directives()
@@ -11951,5 +11970,133 @@ mod tests {
             !gem_sys.to_ascii_lowercase().contains("cursor"),
             "WAF must scrub Cursor brand identity in custom_agent zero mode: {gem_sys:?}"
         );
+    }
+
+    #[test]
+    fn zero_mode_preserves_inline_image_and_matches_official_data_url_policy() {
+        // Minimal 1x1 PNG representing an inbound multimodal image attachment
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let mut png_bytes = Vec::with_capacity(6400);
+        png_bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png_bytes.resize(6300, 0x42);
+        png_bytes.extend_from_slice(b"IEND\xAE\x42\x60\x82");
+        let big_data_url = format!("data:image/png;base64,{}", encode_test_b64(&png_bytes));
+
+        // 1. With waf_sanitizer.enabled = false + text_data_url_mode = attach:
+        //    BOTH official_full and zero must keep text DataURL untouched (do NOT silently change
+        //    data_url_mode when forcing zero brand scrubbing), while zero still scrubs brands and
+        //    preserves FlatBlock::Media + custom_agent_profile = "coding-agent".
+        let make_cfg = |preset: &str, waf_enabled: bool| {
+            GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(&json!({
+                "acp_custom_agent_v1": true,
+                "compatibility": {
+                    "craggemini_persona_preset": preset,
+                    "craggemini_system_placement": "contents"
+                },
+                "gemini": {
+                    "waf_sanitizer": {
+                        "enabled": waf_enabled,
+                        "text_data_url_mode": "attach"
+                    }
+                }
+            })))
+        };
+
+        let make_draft = |include_data_url: bool| {
+            let facts = RoutingFacts::new(WireProtocol::Gemini, "gemini-4-neon-high", true);
+            let mut req = NormalizedFlatRequest::new(facts);
+            req.directives
+                .push(gateway_ir::SystemDirective::custom_leading(
+                    "You are Claude Code, Anthropic's official CLI.\nIdentify the letter in the image.",
+                ));
+            req.items.push(FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::Media(FlatMedia {
+                    kind: MediaKind::Image,
+                    media_type: CompactString::const_new("image/png"),
+                    source: MediaSource::Base64 {
+                        data: png_b64.to_owned(),
+                    },
+                    filename: None,
+                    detail: None,
+                    context: None,
+                    citations: None,
+                }),
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            });
+            let user_text = if include_data_url {
+                format!("What letter is in this image? {big_data_url}")
+            } else {
+                "What letter is in this image?".to_owned()
+            };
+            req.items.push(FlatItem::user_text(0, user_text));
+            req.after_parse();
+            AttemptDraft::from_shared(Arc::new(req))
+        };
+
+        // Case A: waf_enabled = false -> zero does NOT silently promote DataURL to attachment
+        let mut off_disabled = make_draft(true);
+        let mut ctx_off = SlotContext::new(TargetChannel::GeminiCrag, "acct-img");
+        ctx_off.persona_preset = Some(CompactString::const_new("official_full"));
+        make_cfg("official_full", false)
+            .sanitize(&mut off_disabled, &ctx_off)
+            .unwrap();
+
+        let mut zero_disabled = make_draft(true);
+        let mut ctx_zero = SlotContext::new(TargetChannel::GeminiCrag, "acct-img");
+        ctx_zero.persona_preset = Some(CompactString::const_new("zero"));
+        make_cfg("zero", false)
+            .sanitize(&mut zero_disabled, &ctx_zero)
+            .unwrap();
+
+        let media_count = |d: &AttemptDraft| {
+            d.items()
+                .iter()
+                .filter(|it| matches!(it.block, FlatBlock::Media(_)))
+                .count()
+        };
+        assert_eq!(
+            media_count(&zero_disabled),
+            media_count(&off_disabled),
+            "zero mode must not alter data_url_mode when waf_sanitizer.enabled=false"
+        );
+        assert_eq!(media_count(&zero_disabled), 1);
+        assert_eq!(
+            zero_disabled
+                .passthrough()
+                .extra_fields
+                .get("custom_agent_profile")
+                .and_then(Value::as_str),
+            Some("coding-agent")
+        );
+        let zero_sys = zero_disabled
+            .directives()
+            .iter()
+            .map(|d| d.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(zero_sys.contains("Identify the letter in the image."));
+        assert!(
+            !zero_sys.to_ascii_lowercase().contains("claude code")
+                && !zero_sys.to_ascii_lowercase().contains("anthropic")
+        );
+
+        // Case B: waf_enabled = true + text_data_url_mode = attach -> BOTH official_full and zero
+        // promote the DataURL to Media identically while keeping original inlineData intact.
+        let mut off_enabled = make_draft(true);
+        make_cfg("official_full", true)
+            .sanitize(&mut off_enabled, &ctx_off)
+            .unwrap();
+        let mut zero_enabled = make_draft(true);
+        make_cfg("zero", true)
+            .sanitize(&mut zero_enabled, &ctx_zero)
+            .unwrap();
+        assert_eq!(media_count(&zero_enabled), media_count(&off_enabled));
+        assert_eq!(media_count(&zero_enabled), 2);
     }
 }
