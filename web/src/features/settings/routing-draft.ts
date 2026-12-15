@@ -73,7 +73,11 @@ export const FAILOVER_DEFAULTS = {
 }
 
 export const DEFAULT_CODEX_USER_AGENT = 'auto'
+export const BUILTIN_CODEX_CLIENT_VERSION = '0.180.0'
 const CODEX_CATALOG_VERSION_RE = /^v?\d+\.\d+\.\d+$/i
+const CODEX_PRODUCT_UA_VERSION_RE = /\bcodex[^\s/]*\/v?(\d+\.\d+\.\d+)\b/i
+const GENERIC_UA_SLASH_VERSION_RE = /\/v?(\d+\.\d+\.\d+)(?=$|[\s);,/+-])/i
+const BARE_SEMVER_RE = /(?:^|\s)v?(\d+\.\d+\.\d+)(?=$|[\s);,/+-])/i
 
 export {
   DEFAULT_MODE_B_BUILDER_PROFILE,
@@ -166,6 +170,56 @@ export function codexCatalogVersionError(value: unknown): string | null {
   if (!trimmed || trimmed.toLowerCase() === 'auto') return null
   if (CODEX_CATALOG_VERSION_RE.test(trimmed)) return null
   return 'Codex 目录客户端版本仅支持 auto 或语义版本号（例如 0.170.0 / v0.170.0）'
+}
+
+export type CodexUserAgentNotice =
+  | {
+      kind: 'auto'
+      raw: string
+      version: null
+    }
+  | {
+      kind: 'stale_override' | 'manual_override'
+      raw: string
+      version: string | null
+    }
+
+/** 从手填 codex.user_agent 中提取客户端语义版本号（如 codex_cli_rs/0.170.0 -> 0.170.0）。 */
+export function extractCodexUserAgentVersion(value: unknown): string | null {
+  const trimmed = String(value ?? '').trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return null
+  const match =
+    CODEX_PRODUCT_UA_VERSION_RE.exec(trimmed) ??
+    GENERIC_UA_SLASH_VERSION_RE.exec(trimmed) ??
+    BARE_SEMVER_RE.exec(trimmed)
+  return match ? match[1] : null
+}
+
+/** 比较两个三段式语义版本号（a < b 返回 -1，a === b 返回 0，a > b 返回 1）。 */
+export function compareSemver(a: string, b: string): number {
+  const pa = a.split('.').map(Number)
+  const pb = b.split('.').map(Number)
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (diff !== 0) return diff > 0 ? 1 : -1
+  }
+  return 0
+}
+
+/** 判定手填 codex.user_agent 是否为持久化覆盖以及是否低于当前内置默认版本。 */
+export function inspectCodexUserAgent(
+  value: unknown,
+  builtinVersion: string = BUILTIN_CODEX_CLIENT_VERSION
+): CodexUserAgentNotice {
+  const trimmed = String(value ?? '').trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return { kind: 'auto', raw: 'auto', version: null }
+  }
+  const version = extractCodexUserAgentVersion(trimmed)
+  if (version && compareSemver(version, builtinVersion) < 0) {
+    return { kind: 'stale_override', raw: trimmed, version }
+  }
+  return { kind: 'manual_override', raw: trimmed, version }
 }
 
 function analyzeRedactionTextList(raw: unknown, label: string) {

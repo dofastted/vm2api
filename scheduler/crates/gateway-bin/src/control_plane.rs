@@ -22,6 +22,7 @@ use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::integration_v1::IntegrationRuntime;
 use crate::cp_routes::jev_ops::{GatewayJevModelLister, GatewayJevRuntime};
 use crate::cp_routes::other_routes::WebDistServer;
+use crate::cp_wire::notify::{ProcessNotify, ProcessPorts};
 use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::proxy::GatewayRuntimeMeta;
 use crate::wiring::WiredGatewayRuntime;
@@ -62,6 +63,8 @@ use vm2_hostports::stores::{
     SupplierTagStore,
 };
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
+use vm2_notify::monitor::Monitor as NotifyMonitor;
+use vm2_notify::noise::PgAudit;
 use vm2_panel::handlers::proxies::{
     EgressRunner, NodeList, PgProxyPersistence, ProxyService, SharedSlots,
 };
@@ -73,6 +76,7 @@ use vm2_panel::handlers::slots::sched::SlotSchedRuntime;
 use vm2_panel::handlers::slots::view::ListInputs;
 use vm2_panel::lifecycle::HandoverRole;
 use vm2_panel::mutation::MutationPlan;
+use vm2_panel::notify::NotifyService;
 use vm2_panel::p5::P5Deps;
 use vm2_panel::p7::{NoGemini, P7Deps, SchedulerHooks, SlotViews};
 use vm2_panel::p10::{
@@ -136,6 +140,21 @@ fn panel_role_from_gateway(role: GatewayRole) -> HandoverRole {
         GatewayRole::Leader => HandoverRole::Leader,
         GatewayRole::Standby => HandoverRole::Standby,
         GatewayRole::Draining => HandoverRole::Draining,
+    }
+}
+
+/// Base directory whose `config/` holds `distill-rules.json` / `intercept-rules.json` for the
+/// panel (`P5Deps.config_root`, `P10Deps::new`). Node reads them from `<ROOT>/config/` with
+/// `ROOT = <project_root>/src` (`src/lib/core/config.mjs`), so a checkout or image with
+/// `<project_root>/src/config/` uses `<project_root>/src`; a layout that ships the files in
+/// `<project_root>/config/` keeps `<project_root>`. Decided on the directory, not the file, so a
+/// first save lands where Node reads.
+fn panel_config_root(project_root: &std::path::Path) -> std::path::PathBuf {
+    let src = project_root.join("src");
+    if src.join("config").is_dir() {
+        src
+    } else {
+        project_root.to_path_buf()
     }
 }
 
@@ -495,7 +514,7 @@ fn pg_panel_user_exists(
             let Ok(c) = pool.get().await else {
                 return false;
             };
-            c.query_opt("SELECT 1 FROM panel_users WHERE id = $1 LIMIT 1", &[&uid])
+            c.query_opt("SELECT 1 FROM users WHERE id = $1 LIMIT 1", &[&uid])
                 .await
                 .ok()
                 .flatten()
@@ -1451,17 +1470,27 @@ impl ControlPlaneRuntime {
             Arc::new(|| vm2_store::jscompat_local::iso_from_ms(now_ms())),
         ));
 
-        // 5. Routing runtime (`data/routing.json`) hooked to immediate topology resync.
-        let routing_path = cfg.data_dir.join("routing.json");
+        // 5. Routing runtime (`cfg.routing_file`, `KIN_ROUTING_FILE` or `src/config/routing.json`) hooked to immediate topology resync.
+        let routing_path = cfg.routing_file.clone();
         let routing_doc =
             vm2_core::routing::load_routing_config(&routing_path).unwrap_or_else(|_| json!({}));
-        let routing = Arc::new(RoutingRuntime::new(
+        // 5a. Notify service over the five channel senders (`cp_wire::notify`); routing saves
+        //     reach it (`setConfig`) through `RoutingRuntime::notify`.
+        let notify_backend = ProcessNotify::new(&vm2_core::EnvMap::from_process());
+        let notify_svc = Arc::new(
+            NotifyService::new(vm2_store.clone(), routing_doc.get("notify")).with_backend(
+                Arc::clone(&notify_backend) as Arc<dyn vm2_panel::notify::NotifyBackend>,
+            ),
+        );
+        let mut routing_rt = RoutingRuntime::new(
             routing_path,
             routing_doc,
             Arc::new(GatewayRoutingHooks {
                 trigger: Arc::clone(&trigger),
             }),
-        ));
+        );
+        routing_rt.notify = Some(Arc::clone(&notify_svc));
+        let routing = Arc::new(routing_rt);
 
         // 6. Scheduler event hub bridged directly from the embedded `SchedulerEngine`.
         let sched_hub = Arc::new(SchedulerEventHub::new(engine.health().epoch.to_string()));
@@ -1494,10 +1523,10 @@ impl ControlPlaneRuntime {
                 .ok()
                 .or_else(|| std::env::var("REFUSAL_GUARD").ok())
                 .or_else(|| std::env::var("KIN_REFUSAL_GUARD").ok()),
-            config_root: cfg.project_root.clone(),
+            config_root: panel_config_root(&cfg.project_root),
             backup: None,
             routing: Some(Arc::clone(&routing)),
-            notify: None,
+            notify: Some(Arc::clone(&notify_svc)),
             distill_factory: None,
             evidence: None,
         });
@@ -1645,7 +1674,7 @@ impl ControlPlaneRuntime {
             cluster_cache: Arc::new(vm2_panel::handlers::cluster::ClusterCache::default()),
         });
 
-        let mut p10_deps = P10Deps::new(&cfg.project_root);
+        let mut p10_deps = P10Deps::new(&panel_config_root(&cfg.project_root));
         p10_deps.routing = Some(Arc::clone(&routing));
         p10_deps.slots = Arc::new(FileLegacySlots {
             vm_store: Arc::clone(&vm_store),
@@ -1857,6 +1886,25 @@ impl ControlPlaneRuntime {
                 }
             }),
         );
+        // 10a. Pool notify monitor (leader job `notify-monitor`; panel preview / test / report go
+        //      through the backend).
+        let notify_monitor = Arc::new(NotifyMonitor::new(
+            &notify_svc.config(),
+            Arc::new(ProcessPorts {
+                store: vm2_store.clone(),
+                p10: panel_state.p10.clone(),
+                p8: panel_state.p8.clone(),
+                crag_cache: parking_lot::Mutex::new(None),
+                notify: Arc::clone(&notify_backend),
+                started: std::time::Instant::now(),
+            }),
+            Some(Arc::new(PgAudit {
+                repo: vm2_store.notify_audit(),
+            })),
+            public_base_url.as_deref().unwrap_or(""),
+        ));
+        notify_backend.attach(notify_monitor);
+        crate::cp_wire::notify::register(&jobs, Arc::clone(&notify_backend));
         jobs.start();
 
         let integration = IntegrationRuntime::new(

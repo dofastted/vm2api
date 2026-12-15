@@ -44,7 +44,7 @@ use gateway_ir::{
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{LazyLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -178,6 +178,27 @@ fn qualify_namespaced_tool(namespace: Option<&str>, name: &str) -> String {
     } else {
         format!("{ns}__{n}")
     }
+}
+
+fn resolve_responses_wire_tool_name(
+    qualified_name: &str,
+    event_namespace: Option<&str>,
+    namespaced_tools: &BTreeMap<String, (CompactString, String)>,
+) -> (String, Option<CompactString>) {
+    if let Some((ns, raw)) = namespaced_tools.get(qualified_name) {
+        if !ns.trim().is_empty() && !raw.trim().is_empty() {
+            return (raw.clone(), Some(ns.clone()));
+        }
+    }
+    if let Some(ns) = event_namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        let prefix = format!("{ns}__");
+        let raw = qualified_name
+            .strip_prefix(&prefix)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(qualified_name);
+        return (raw.to_owned(), Some(CompactString::from(ns)));
+    }
+    (qualified_name.to_owned(), None)
 }
 
 fn ensure_resp_prefix(raw_id: &str, model: &str, salt: u64) -> String {
@@ -1037,7 +1058,8 @@ fn parse_responses_full(
         parse_responses_tools(arr, &mut req.tools)?;
     }
     if let Some(tc_val) = obj.get("tool_choice").filter(|v| !v.is_null()) {
-        req.tool_choice = parse_responses_tool_choice(tc_val)?;
+        req.tool_choice =
+            parse_responses_tool_choice(tc_val, &mut req.passthrough.namespaced_tools)?;
     }
 
     // 4. `GenerationParams`
@@ -1263,10 +1285,21 @@ fn parse_responses_input_items(
                     }
                 };
 
+                let phase = (flat_role == FlatRole::Assistant)
+                    .then(|| {
+                        iobj.get("phase")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(CompactString::from)
+                    })
+                    .flatten();
+
                 let is_trailing_item = idx + 1 == items.len();
                 parse_responses_message_content(
                     flat_role,
                     iobj.get("content"),
+                    phase.as_ref(),
                     seen_assistant,
                     is_trailing_item,
                     req,
@@ -1342,9 +1375,25 @@ fn parse_responses_input_items(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let raw_name = iobj.get("name").and_then(Value::as_str).unwrap_or("");
-                let ns = iobj.get("namespace").and_then(Value::as_str);
+                let raw_name = iobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let ns = iobj
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let name = qualify_namespaced_tool(ns, raw_name);
+                if let Some(ns_str) = ns {
+                    if !raw_name.is_empty() && !name.is_empty() {
+                        req.passthrough.namespaced_tools.insert(
+                            name.clone(),
+                            (CompactString::from(ns_str), raw_name.to_owned()),
+                        );
+                    }
+                }
 
                 let args_json = if itype == "custom_tool_call" {
                     if call_id.trim().is_empty() && !name.is_empty() {
@@ -1699,6 +1748,7 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
 fn parse_responses_message_content(
     role: FlatRole,
     content: Option<&Value>,
+    phase: Option<&CompactString>,
     seen_assistant: bool,
     is_trailing_item: bool,
     req: &mut NormalizedFlatRequest,
@@ -1707,7 +1757,8 @@ fn parse_responses_message_content(
     let Some(c) = content else {
         return Ok(());
     };
-    match c {
+    let start_len = req.items.len();
+    let res = match c {
         Value::Null => Ok(()),
         Value::String(s) => {
             match role {
@@ -1816,7 +1867,23 @@ fn parse_responses_message_content(
         _ => Err(WireError::InvalidRequest(
             "Responses message `content` must be string, array, or null".into(),
         )),
+    };
+    if res.is_ok() {
+        if let Some(p) = phase {
+            for item in &mut req.items[start_len..] {
+                if item.role == FlatRole::Assistant {
+                    if let FlatBlock::Text {
+                        phase: ref mut phase_slot,
+                        ..
+                    } = item.block
+                    {
+                        *phase_slot = Some(p.clone());
+                    }
+                }
+            }
+        }
     }
+    res
 }
 
 fn extract_responses_tool_output(
@@ -1870,7 +1937,15 @@ fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
 
         match ty {
             "namespace" => {
-                let ns_name = tobj.get("name").and_then(Value::as_str).unwrap_or("");
+                let ns_name = tobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let ns_desc = tobj
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let inner_tools = tobj
                     .get("tools")
                     .and_then(Value::as_array)
@@ -1884,12 +1959,22 @@ fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                         .get("type")
                         .and_then(Value::as_str)
                         .unwrap_or("function");
-                    let raw_name = iobj.get("name").and_then(Value::as_str).unwrap_or("");
+                    let raw_name = iobj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
                     let qname = qualify_namespaced_tool(Some(ns_name), raw_name);
                     if qname.is_empty() {
                         continue;
                     }
-                    out.push(build_responses_single_tool(ity, qname, iobj, inner));
+                    let mut def = build_responses_single_tool(ity, qname, iobj, inner);
+                    if !ns_name.is_empty() && !raw_name.is_empty() {
+                        def.namespace = Some(CompactString::from(ns_name));
+                        def.namespace_raw_name = Some(raw_name.to_owned());
+                        def.namespace_description = ns_desc.clone();
+                    }
+                    out.push(def);
                 }
             }
             "function" | "custom" => {
@@ -1900,15 +1985,27 @@ fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                 let raw_name = fn_obj
                     .get("name")
                     .and_then(Value::as_str)
+                    .map(str::trim)
                     .unwrap_or_default();
-                let ns = tobj.get("namespace").and_then(Value::as_str);
+                let ns = tobj
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let qname = qualify_namespaced_tool(ns, raw_name);
                 if qname.is_empty() {
                     return Err(WireError::InvalidRequest(format!(
                         "tools[{idx}].name is required"
                     )));
                 }
-                out.push(build_responses_single_tool(ty, qname, fn_obj, tool_val));
+                let mut def = build_responses_single_tool(ty, qname, fn_obj, tool_val);
+                if let Some(ns_str) = ns {
+                    if !raw_name.is_empty() {
+                        def.namespace = Some(CompactString::from(ns_str));
+                        def.namespace_raw_name = Some(raw_name.to_owned());
+                    }
+                }
+                out.push(def);
             }
             _ => {
                 let name = tobj
@@ -1930,6 +2027,9 @@ fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                     cache_ttl: None,
                     cache_scope: None,
                     custom_tool: false,
+                    namespace: None,
+                    namespace_raw_name: None,
+                    namespace_description: None,
                     server_tool_type: Some(CompactString::from(ty)),
                     raw_server_spec: Some(tool_val.clone()),
                 });
@@ -1969,6 +2069,9 @@ fn build_responses_single_tool(
             cache_ttl: None,
             cache_scope: None,
             custom_tool: true,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
             server_tool_type: None,
             raw_server_spec: Some(raw_val.clone()),
         };
@@ -1990,12 +2093,18 @@ fn build_responses_single_tool(
         cache_ttl: None,
         cache_scope: None,
         custom_tool: false,
+        namespace: None,
+        namespace_raw_name: None,
+        namespace_description: None,
         server_tool_type: None,
         raw_server_spec: None,
     }
 }
 
-fn parse_responses_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> {
+fn parse_responses_tool_choice(
+    tc_val: &Value,
+    namespaced_tools: &mut BTreeMap<String, (CompactString, String)>,
+) -> Result<ToolChoice, WireError> {
     if let Some(s) = tc_val.as_str() {
         return match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(ToolChoice::Auto),
@@ -2017,7 +2126,24 @@ fn parse_responses_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> 
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .filter_map(|t| {
+                        let raw = t.get("name").and_then(Value::as_str).map(str::trim)?;
+                        let ns = t
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let q = qualify_namespaced_tool(ns, raw);
+                        if let Some(ns_str) = ns {
+                            if !raw.is_empty() && !q.is_empty() {
+                                namespaced_tools.insert(
+                                    q.clone(),
+                                    (CompactString::from(ns_str), raw.to_owned()),
+                                );
+                            }
+                        }
+                        (!q.is_empty()).then_some(q)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -2031,10 +2157,23 @@ fn parse_responses_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> 
         .or_else(|| obj.get("function").and_then(|f| f.get("name")))
         .or_else(|| obj.get("custom").and_then(|c| c.get("name")))
         .and_then(Value::as_str)
+        .map(str::trim)
         .unwrap_or("");
-    let ns = obj.get("namespace").and_then(Value::as_str);
+    let ns = obj
+        .get("namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let qname = qualify_namespaced_tool(ns, raw_name);
     if !qname.is_empty() {
+        if let Some(ns_str) = ns {
+            if !raw_name.is_empty() {
+                namespaced_tools.insert(
+                    qname.clone(),
+                    (CompactString::from(ns_str), raw_name.to_owned()),
+                );
+            }
+        }
         return Ok(ToolChoice::Tool { name: qname });
     }
     if !ty.is_empty() {
@@ -2072,6 +2211,7 @@ enum ActiveResponsesItem {
         output_index: usize,
         item_id: String,
         text_buf: String,
+        phase: Option<CompactString>,
         annotations: Vec<Value>,
     },
 }
@@ -2293,6 +2433,7 @@ struct ActiveToolCallItem {
     item_id: String,
     call_id: String,
     name: String,
+    namespace: Option<CompactString>,
     is_custom: bool,
     args_buf: String,
     custom_stream: CustomInputStreamState,
@@ -2306,6 +2447,8 @@ pub struct OpenAiResponsesStreamEncoder {
     ws_bare_json: bool,
     codex_keepalive: bool,
     custom_tool_names: HashSet<String>,
+    namespaced_tools: BTreeMap<String, (CompactString, String)>,
+    pending_reasoning_item_ids: HashMap<u32, String>,
     response_id: String,
     model: String,
     created_at: u64,
@@ -2349,6 +2492,14 @@ impl OpenAiResponsesStreamEncoder {
                 self.custom_tool_names.insert(s);
             }
         }
+        self
+    }
+
+    pub fn with_namespaced_tools(
+        mut self,
+        tools: BTreeMap<String, (CompactString, String)>,
+    ) -> Self {
+        self.namespaced_tools = tools;
         self
     }
 
@@ -2517,6 +2668,7 @@ impl OpenAiResponsesStreamEncoder {
                 output_index,
                 item_id,
                 text_buf,
+                phase,
                 annotations,
                 ..
             } => {
@@ -2545,13 +2697,16 @@ impl OpenAiResponsesStreamEncoder {
                 done_part.insert("part".to_owned(), part_val.clone());
                 self.emit_event(out, "response.content_part.done", done_part);
 
-                let item_val = json!({
-                    "type": "message",
-                    "id": item_id,
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [part_val],
-                });
+                let mut item_obj = Map::new();
+                item_obj.insert("type".to_owned(), Value::String("message".to_owned()));
+                item_obj.insert("id".to_owned(), Value::String(item_id));
+                item_obj.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                item_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+                if let Some(p) = phase.filter(|s| !s.trim().is_empty()) {
+                    item_obj.insert("phase".to_owned(), Value::String(p.to_string()));
+                }
+                item_obj.insert("content".to_owned(), Value::Array(vec![part_val]));
+                let item_val = Value::Object(item_obj);
                 let mut done_item = Map::new();
                 done_item.insert(
                     "output_index".to_owned(),
@@ -2576,6 +2731,7 @@ impl OpenAiResponsesStreamEncoder {
         let item_id = slot.item_id.clone();
         let call_id = slot.call_id.clone();
         let name = slot.name.clone();
+        let namespace = slot.namespace.clone();
         let is_custom = slot.is_custom;
         let args_buf = slot.args_buf.clone();
         let emitted_input = slot.custom_stream.emitted_input.clone();
@@ -2615,14 +2771,20 @@ impl OpenAiResponsesStreamEncoder {
             input_done.insert("input".to_owned(), Value::String(final_input.clone()));
             self.emit_event(out, "response.custom_tool_call_input.done", input_done);
 
-            let completed_item = json!({
-                "type": "custom_tool_call",
-                "id": item_id,
-                "call_id": call_id,
-                "name": name,
-                "input": final_input,
-                "status": "completed",
-            });
+            let mut completed_obj = Map::new();
+            completed_obj.insert(
+                "type".to_owned(),
+                Value::String("custom_tool_call".to_owned()),
+            );
+            completed_obj.insert("id".to_owned(), Value::String(item_id));
+            completed_obj.insert("call_id".to_owned(), Value::String(call_id));
+            completed_obj.insert("name".to_owned(), Value::String(name));
+            if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
+                completed_obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+            }
+            completed_obj.insert("input".to_owned(), Value::String(final_input));
+            completed_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+            let completed_item = Value::Object(completed_obj);
             let mut item_done = Map::new();
             item_done.insert(
                 "output_index".to_owned(),
@@ -2649,14 +2811,17 @@ impl OpenAiResponsesStreamEncoder {
         args_done.insert("arguments".to_owned(), Value::String(args.clone()));
         self.emit_event(out, "response.function_call_arguments.done", args_done);
 
-        let completed_item = json!({
-            "type": "function_call",
-            "id": item_id,
-            "call_id": call_id,
-            "name": name,
-            "arguments": args,
-            "status": "completed",
-        });
+        let mut completed_obj = Map::new();
+        completed_obj.insert("type".to_owned(), Value::String("function_call".to_owned()));
+        completed_obj.insert("id".to_owned(), Value::String(item_id));
+        completed_obj.insert("call_id".to_owned(), Value::String(call_id));
+        completed_obj.insert("name".to_owned(), Value::String(name));
+        if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
+            completed_obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+        }
+        completed_obj.insert("arguments".to_owned(), Value::String(args));
+        completed_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+        let completed_item = Value::Object(completed_obj);
         let mut item_done = Map::new();
         item_done.insert(
             "output_index".to_owned(),
@@ -2697,7 +2862,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.model = model;
                 }
             }
-            FlatStreamEvent::ThinkingStart { .. } => {}
+            FlatStreamEvent::ThinkingStart { index, item_id } => {
+                if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
+                    self.pending_reasoning_item_ids.insert(index, id);
+                }
+            }
             FlatStreamEvent::TextCitation { index, citation } => {
                 if let Some(ActiveResponsesItem::Message {
                     upstream_index,
@@ -2886,7 +3055,12 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.close_active_item(out);
                     let output_index = self.next_output_index;
                     self.next_output_index += 1;
-                    let item_id = synth_prefixed_id("rs_", &self.model, output_index as u64);
+                    let item_id = self
+                        .pending_reasoning_item_ids
+                        .remove(&index)
+                        .unwrap_or_else(|| {
+                            synth_prefixed_id("rs_", &self.model, output_index as u64)
+                        });
 
                     let mut added = Map::new();
                     added.insert(
@@ -2971,19 +3145,24 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         }) = self.active_item
                         {
                             if upstream_index == index {
+                                self.pending_reasoning_item_ids.remove(&index);
                                 *enc_slot = Some(encrypted_content);
                                 if sum_slot.is_empty() {
                                     *sum_slot = summary;
                                 }
+                                self.close_active_item(out);
                                 return Ok(());
                             }
                         }
                         self.close_active_item(out);
                         let output_index = self.next_output_index;
                         self.next_output_index += 1;
-                        let resolved_id = item_id.unwrap_or_else(|| {
-                            synth_prefixed_id("rs_", &self.model, output_index as u64)
-                        });
+                        let resolved_id = item_id
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| self.pending_reasoning_item_ids.remove(&index))
+                            .unwrap_or_else(|| {
+                                synth_prefixed_id("rs_", &self.model, output_index as u64)
+                            });
                         let mut added = Map::new();
                         added.insert(
                             "output_index".to_owned(),
@@ -3033,8 +3212,21 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     }
                 }
             }
-            FlatStreamEvent::TextDelta { index, text } => {
+            FlatStreamEvent::TextDelta { index, text, phase } => {
+                let norm_phase = phase.filter(|s| !s.trim().is_empty());
                 if text.is_empty() {
+                    if let Some(p) = norm_phase {
+                        if let Some(ActiveResponsesItem::Message {
+                            upstream_index,
+                            phase: ref mut phase_slot,
+                            ..
+                        }) = self.active_item
+                        {
+                            if upstream_index == index && phase_slot.is_none() {
+                                *phase_slot = Some(p);
+                            }
+                        }
+                    }
                     return Ok(());
                 }
                 self.ensure_preamble(out);
@@ -3052,21 +3244,22 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.next_output_index += 1;
                     let item_id = synth_prefixed_id("msg_", &self.model, output_index as u64);
 
+                    let mut added_item = Map::new();
+                    added_item.insert("type".to_owned(), Value::String("message".to_owned()));
+                    added_item.insert("id".to_owned(), Value::String(item_id.clone()));
+                    added_item.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                    added_item.insert("status".to_owned(), Value::String("in_progress".to_owned()));
+                    if let Some(ref p) = norm_phase {
+                        added_item.insert("phase".to_owned(), Value::String(p.to_string()));
+                    }
+                    added_item.insert("content".to_owned(), Value::Array(Vec::new()));
+
                     let mut added = Map::new();
                     added.insert(
                         "output_index".to_owned(),
                         Value::Number(output_index.into()),
                     );
-                    added.insert(
-                        "item".to_owned(),
-                        json!({
-                            "type": "message",
-                            "id": item_id,
-                            "role": "assistant",
-                            "status": "in_progress",
-                            "content": [],
-                        }),
-                    );
+                    added.insert("item".to_owned(), Value::Object(added_item));
                     self.emit_event(out, "response.output_item.added", added);
 
                     let mut part_added = Map::new();
@@ -3091,6 +3284,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         output_index,
                         item_id,
                         text_buf: String::new(),
+                        phase: norm_phase.clone(),
                         annotations: Vec::new(),
                     });
                 }
@@ -3100,8 +3294,12 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         output_index,
                         item_id,
                         text_buf,
+                        phase: phase_slot,
                         ..
                     }) => {
+                        if phase_slot.is_none() && norm_phase.is_some() {
+                            *phase_slot = norm_phase;
+                        }
                         text_buf.push_str(&text);
                         (item_id.clone(), *output_index)
                     }
@@ -3123,6 +3321,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 call_id,
                 name,
                 is_custom,
+                namespace,
                 ..
             } => {
                 if name.trim().is_empty() {
@@ -3133,10 +3332,15 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.close_active_item(out);
 
                 let effective_custom = is_custom || self.custom_tool_names.contains(name.as_str());
+                let (wire_name, wire_namespace) = resolve_responses_wire_tool_name(
+                    &name,
+                    namespace.as_deref(),
+                    &self.namespaced_tools,
+                );
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
                 let resolved_call_id = if call_id.trim().is_empty() {
-                    synth_prefixed_id("call_", &name, output_index as u64)
+                    synth_prefixed_id("call_", &wire_name, output_index as u64)
                 } else {
                     call_id
                 };
@@ -3151,26 +3355,38 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     "output_index".to_owned(),
                     Value::Number(output_index.into()),
                 );
-                let added_item = if effective_custom {
-                    json!({
-                        "type": "custom_tool_call",
-                        "id": item_id,
-                        "call_id": resolved_call_id,
-                        "name": name,
-                        "input": "",
-                        "status": "in_progress",
-                    })
+                let mut added_obj = Map::new();
+                if effective_custom {
+                    added_obj.insert(
+                        "type".to_owned(),
+                        Value::String("custom_tool_call".to_owned()),
+                    );
+                    added_obj.insert("id".to_owned(), Value::String(item_id.clone()));
+                    added_obj.insert(
+                        "call_id".to_owned(),
+                        Value::String(resolved_call_id.clone()),
+                    );
+                    added_obj.insert("name".to_owned(), Value::String(wire_name.clone()));
+                    if let Some(ref ns) = wire_namespace {
+                        added_obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+                    }
+                    added_obj.insert("input".to_owned(), Value::String(String::new()));
+                    added_obj.insert("status".to_owned(), Value::String("in_progress".to_owned()));
                 } else {
-                    json!({
-                        "type": "function_call",
-                        "id": item_id,
-                        "call_id": resolved_call_id,
-                        "name": name,
-                        "arguments": "",
-                        "status": "in_progress",
-                    })
-                };
-                added.insert("item".to_owned(), added_item);
+                    added_obj.insert("type".to_owned(), Value::String("function_call".to_owned()));
+                    added_obj.insert("id".to_owned(), Value::String(item_id.clone()));
+                    added_obj.insert(
+                        "call_id".to_owned(),
+                        Value::String(resolved_call_id.clone()),
+                    );
+                    added_obj.insert("name".to_owned(), Value::String(wire_name.clone()));
+                    if let Some(ref ns) = wire_namespace {
+                        added_obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+                    }
+                    added_obj.insert("arguments".to_owned(), Value::String(String::new()));
+                    added_obj.insert("status".to_owned(), Value::String("in_progress".to_owned()));
+                }
+                added.insert("item".to_owned(), Value::Object(added_obj));
                 self.emit_event(out, "response.output_item.added", added);
 
                 self.tool_items.insert(
@@ -3179,7 +3395,8 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         output_index,
                         item_id,
                         call_id: resolved_call_id,
-                        name,
+                        name: wire_name,
+                        namespace: wire_namespace,
                         is_custom: effective_custom,
                         args_buf: String::new(),
                         custom_stream: CustomInputStreamState::default(),
@@ -3450,6 +3667,15 @@ impl OpenAiResponsesResponseRenderer {
         response: &CollectedFlatResponse,
         custom_tool_names: &BTreeSet<String>,
     ) -> Result<RenderedClientResponse, WireError> {
+        self.render_with_responses_context(response, custom_tool_names, &BTreeMap::new())
+    }
+
+    pub fn render_with_responses_context(
+        &self,
+        response: &CollectedFlatResponse,
+        custom_tool_names: &BTreeSet<String>,
+        namespaced_tools: &BTreeMap<String, (CompactString, String)>,
+    ) -> Result<RenderedClientResponse, WireError> {
         let created_at = unix_timestamp_secs();
         let id = ensure_resp_prefix(&response.message_id, &response.model, created_at);
 
@@ -3457,9 +3683,11 @@ impl OpenAiResponsesResponseRenderer {
         let mut pending_text = String::new();
         let mut text_open = false;
 
+        let mut pending_phase: Option<CompactString> = None;
         let mut pending_annotations = Vec::<Value>::new();
         let flush_text = |text_open: &mut bool,
                           pending_text: &mut String,
+                          pending_phase: &mut Option<CompactString>,
                           pending_annotations: &mut Vec<Value>,
                           output_items: &mut Vec<Value>,
                           model: &str| {
@@ -3469,7 +3697,7 @@ impl OpenAiResponsesResponseRenderer {
             let msg_id = synth_prefixed_id("msg_", model, output_items.len() as u64);
             let txt = std::mem::take(pending_text);
             *text_open = false;
-            output_items.push(json!({
+            let mut msg = json!({
                 "type": "message",
                 "id": msg_id,
                 "role": "assistant",
@@ -3479,7 +3707,11 @@ impl OpenAiResponsesResponseRenderer {
                     "text": txt,
                     "annotations": std::mem::take(pending_annotations),
                 }]
-            }));
+            });
+            if let Some(phase) = pending_phase.take() {
+                msg["phase"] = Value::String(phase.to_string());
+            }
+            output_items.push(msg);
         };
 
         let mut fallback_gemini_sig: Option<String> = None;
@@ -3499,6 +3731,7 @@ impl OpenAiResponsesResponseRenderer {
                         flush_text(
                             &mut text_open,
                             &mut pending_text,
+                            &mut pending_phase,
                             &mut pending_annotations,
                             &mut output_items,
                             &response.model,
@@ -3535,6 +3768,7 @@ impl OpenAiResponsesResponseRenderer {
                     flush_text(
                         &mut text_open,
                         &mut pending_text,
+                        &mut pending_phase,
                         &mut pending_annotations,
                         &mut output_items,
                         &response.model,
@@ -3559,7 +3793,11 @@ impl OpenAiResponsesResponseRenderer {
                     }
                     output_items.push(Value::Object(r_obj));
                 }
-                FlatBlock::Text { text, signature } => {
+                FlatBlock::Text {
+                    text,
+                    signature,
+                    phase,
+                } => {
                     if let Some(sig) = signature.as_ref().filter(|s| {
                         s.proto == VendorProto::Gemini
                             && !s.raw_signature.is_empty()
@@ -3568,6 +3806,20 @@ impl OpenAiResponsesResponseRenderer {
                         fallback_gemini_sig = Some(sig.raw_signature.clone());
                     }
                     if !text.is_empty() {
+                        let norm_phase = phase.as_ref().filter(|s| !s.trim().is_empty()).cloned();
+                        if text_open && pending_phase != norm_phase {
+                            flush_text(
+                                &mut text_open,
+                                &mut pending_text,
+                                &mut pending_phase,
+                                &mut pending_annotations,
+                                &mut output_items,
+                                &response.model,
+                            );
+                        }
+                        if !text_open {
+                            pending_phase = norm_phase;
+                        }
                         if let Some(citations) = response.text_citations.get(&idx) {
                             let offset = pending_text.chars().count() as u64;
                             for value in citations.iter().filter(|v| is_response_annotation(v)) {
@@ -3603,12 +3855,21 @@ impl OpenAiResponsesResponseRenderer {
                     flush_text(
                         &mut text_open,
                         &mut pending_text,
+                        &mut pending_phase,
                         &mut pending_annotations,
                         &mut output_items,
                         &response.model,
                     );
+                    let (wire_name, wire_namespace) = resolve_responses_wire_tool_name(
+                        name,
+                        response
+                            .tool_namespaces
+                            .get(&idx)
+                            .map(CompactString::as_str),
+                        namespaced_tools,
+                    );
                     let cid = if call_id.trim().is_empty() {
-                        synth_prefixed_id("call_", name, idx as u64)
+                        synth_prefixed_id("call_", &wire_name, idx as u64)
                     } else {
                         call_id.clone()
                     };
@@ -3617,14 +3878,20 @@ impl OpenAiResponsesResponseRenderer {
                     if is_custom {
                         let ctc_id = synth_prefixed_id("ctc_", &cid, idx as u64);
                         let raw_input = extract_custom_tool_raw_input(args_json);
-                        output_items.push(json!({
-                            "type": "custom_tool_call",
-                            "id": ctc_id,
-                            "call_id": cid,
-                            "name": name,
-                            "input": raw_input,
-                            "status": "completed",
-                        }));
+                        let mut ctc_obj = Map::new();
+                        ctc_obj.insert(
+                            "type".to_owned(),
+                            Value::String("custom_tool_call".to_owned()),
+                        );
+                        ctc_obj.insert("id".to_owned(), Value::String(ctc_id));
+                        ctc_obj.insert("call_id".to_owned(), Value::String(cid));
+                        ctc_obj.insert("name".to_owned(), Value::String(wire_name));
+                        if let Some(ns) = wire_namespace {
+                            ctc_obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+                        }
+                        ctc_obj.insert("input".to_owned(), Value::String(raw_input));
+                        ctc_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+                        output_items.push(Value::Object(ctc_obj));
                     } else {
                         let fc_id = synth_prefixed_id("fc_", &cid, idx as u64);
                         let args = if args_json.trim().is_empty() {
@@ -3632,14 +3899,17 @@ impl OpenAiResponsesResponseRenderer {
                         } else {
                             args_json.as_str()
                         };
-                        output_items.push(json!({
-                            "type": "function_call",
-                            "id": fc_id,
-                            "call_id": cid,
-                            "name": name,
-                            "arguments": args,
-                            "status": "completed",
-                        }));
+                        let mut fc_obj = Map::new();
+                        fc_obj.insert("type".to_owned(), Value::String("function_call".to_owned()));
+                        fc_obj.insert("id".to_owned(), Value::String(fc_id));
+                        fc_obj.insert("call_id".to_owned(), Value::String(cid));
+                        fc_obj.insert("name".to_owned(), Value::String(wire_name));
+                        if let Some(ns) = wire_namespace {
+                            fc_obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+                        }
+                        fc_obj.insert("arguments".to_owned(), Value::String(args.to_owned()));
+                        fc_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+                        output_items.push(Value::Object(fc_obj));
                     }
                 }
                 FlatBlock::Media(media) => {
@@ -3649,6 +3919,7 @@ impl OpenAiResponsesResponseRenderer {
                             flush_text(
                                 &mut text_open,
                                 &mut pending_text,
+                                &mut pending_phase,
                                 &mut pending_annotations,
                                 &mut output_items,
                                 &response.model,
@@ -3673,6 +3944,7 @@ impl OpenAiResponsesResponseRenderer {
         flush_text(
             &mut text_open,
             &mut pending_text,
+            &mut pending_phase,
             &mut pending_annotations,
             &mut output_items,
             &response.model,
@@ -4357,6 +4629,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 1,
                 text: "Done!".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::ToolCallStart {
                 index: 2,
@@ -4364,6 +4637,7 @@ mod tests {
                 name: "Bash".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 2,
@@ -4560,6 +4834,7 @@ mod tests {
             blocks: vec![FlatBlock::Text {
                 text: "  Final summary.  ".to_owned(),
                 signature: None,
+                phase: None,
             }],
             stop_reason: FlatStopReason::EndTurn,
             usage: FlatUsage {
@@ -4585,6 +4860,7 @@ mod tests {
             blocks: vec![FlatBlock::Text {
                 text: "   ".to_owned(),
                 signature: None,
+                phase: None,
             }],
             ..ok_resp
         };
@@ -4711,6 +4987,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 1,
                 text: "done".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
@@ -4754,6 +5031,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 1,
                 text: "answer".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::TextSignature {
                 index: 1,
@@ -5019,6 +5297,7 @@ mod tests {
                 name: "exec".to_owned(),
                 signature: None,
                 is_custom: true,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 0,
@@ -5142,6 +5421,7 @@ mod tests {
                 name: "exec".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 0,
@@ -5158,6 +5438,7 @@ mod tests {
                 name: "apply_patch".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,
@@ -5175,6 +5456,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 2,

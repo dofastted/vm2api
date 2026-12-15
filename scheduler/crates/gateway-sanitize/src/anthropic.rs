@@ -2618,6 +2618,7 @@ impl AnthropicPreSanitizer {
                         if let FlatBlock::Text {
                             text,
                             signature: None,
+                            ..
                         } = &item.block
                         {
                             match sanitize_anchored_user_text(text, cfg) {
@@ -3959,6 +3960,7 @@ mod tests {
             name: "mcp__ext__run_linter".to_owned(),
             signature: None,
             is_custom: false,
+            namespace: None,
         };
         ev_start.apply_reverse_mappings(&draft.id_map);
         assert_eq!(
@@ -3969,12 +3971,14 @@ mod tests {
                 name: "run_linter".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             }
         );
 
         let mut ev_text = FlatStreamEvent::TextDelta {
             index: 1,
             text: "Checked /home/ubuntu/workspace/src/lib.rs".to_owned(),
+            phase: None,
         };
         ev_text.apply_reverse_mappings(&draft.id_map);
         assert_eq!(
@@ -3982,6 +3986,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 1,
                 text: "Checked /Users/alice/my-app/src/lib.rs".to_owned(),
+                phase: None,
             }
         );
 
@@ -4999,6 +5004,9 @@ mod tests {
             input_schema: json!({}),
             server_tool_type: Some(CompactString::const_new("web_search_20250305")),
             raw_server_spec: Some(json!({"type": "web_search_20250305", "name": "web_search"})),
+            namespace: None,
+            namespace_description: None,
+            namespace_raw_name: None,
             defer_loading: false,
             eager_input_streaming: None,
             strict: None,
@@ -5260,6 +5268,9 @@ mod tests {
         ));
         req.tools.push(FlatToolDef {
             custom_tool: false,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
             name: "lookup_docs".to_owned(),
             description: Some("Lookup project docs".to_owned()),
             input_schema: json!({"type": "object"}),

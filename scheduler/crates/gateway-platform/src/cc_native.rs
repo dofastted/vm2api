@@ -2139,6 +2139,7 @@ fn is_user_system_reminder_item(item: &gateway_ir::FlatItem) -> bool {
     if let FlatBlock::Text {
         text,
         signature: None,
+        ..
     } = &item.block
     {
         return ReminderWrapper::detect_and_unwrap(text).0 != ReminderWrapper::Plain
@@ -2526,6 +2527,7 @@ fn assemble_cc_messages(
             if let FlatBlock::Text {
                 text,
                 signature: None,
+                ..
             } = &item.block
             {
                 if gateway_proto::body_prep::is_standalone_total_tokens_reminder(text) {
@@ -2549,6 +2551,7 @@ fn assemble_cc_messages(
             if let FlatBlock::Text {
                 text,
                 signature: None,
+                phase,
             } = &item.block
             {
                 if let Some(cleaned) = strip_official_boilerplate_from_reminder_text(text) {
@@ -2569,6 +2572,7 @@ fn assemble_cc_messages(
                     updated.block = FlatBlock::Text {
                         text: cleaned,
                         signature: None,
+                        phase: phase.clone(),
                     };
                     item_override = Some(updated);
                 }
@@ -2586,6 +2590,7 @@ fn assemble_cc_messages(
             if let FlatBlock::Text {
                 text,
                 signature: None,
+                phase,
             } = &item.block
             {
                 if let Some((raw_reminders, rest_user_text)) =
@@ -2609,6 +2614,7 @@ fn assemble_cc_messages(
                     body_item.block = FlatBlock::Text {
                         text: rest_user_text,
                         signature: None,
+                        phase: phase.clone(),
                     };
                     let body_block =
                         serialize_flat_item_block(&body_item, default_ttl, rejected_betas, spec);
@@ -5777,6 +5783,7 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                                 out.push(FlatStreamEvent::TextDelta {
                                     index,
                                     text: t.to_owned(),
+                                    phase: None,
                                 });
                             }
                         }
@@ -6024,7 +6031,10 @@ impl ClaudeUpstreamEventDecoder {
         let cb_type = cb.get("type").and_then(Value::as_str).unwrap_or("");
         match cb_type {
             "thinking" => {
-                out.push(FlatStreamEvent::ThinkingStart { index });
+                out.push(FlatStreamEvent::ThinkingStart {
+                    index,
+                    item_id: None,
+                });
                 if let Some(t) = cb.get("thinking").and_then(Value::as_str) {
                     if !t.is_empty() {
                         out.push(FlatStreamEvent::ThinkingDelta {
@@ -6068,6 +6078,7 @@ impl ClaudeUpstreamEventDecoder {
                         out.push(FlatStreamEvent::TextDelta {
                             index,
                             text: t.to_owned(),
+                            phase: None,
                         });
                     }
                 }
@@ -6136,6 +6147,7 @@ impl ClaudeUpstreamEventDecoder {
                     name,
                     signature,
                     is_custom: false,
+                    namespace: None,
                 });
             }
             "server_tool_use" | "mcp_tool_use" => {
@@ -9661,6 +9673,9 @@ mod tests {
             cache_ttl: Some(CacheTtl::OneHour),
             cache_scope: None,
             custom_tool: false,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
             server_tool_type: None,
             raw_server_spec: None,
         });
@@ -9752,6 +9767,9 @@ mod tests {
             cache_scope: None,
             server_tool_type: None,
             raw_server_spec: None,
+            namespace: None,
+            namespace_description: None,
+            namespace_raw_name: None,
         });
         shm_req_tools
             .items
@@ -11286,6 +11304,9 @@ mod tests {
         );
         req.tools.push(FlatToolDef {
             custom_tool: false,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
             name: "run_sql".to_owned(),
             description: Some("Query SQL".to_owned()),
             input_schema: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),

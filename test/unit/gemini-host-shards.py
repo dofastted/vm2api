@@ -2164,8 +2164,57 @@ with tempfile.TemporaryDirectory(prefix="cg-pg18-") as pg_tmp:
 
                 w_env_sh, _ = real_native_mod.consume_pg_worker_env(sh_pg.native_dir, {"PATH": "/usr/bin:/bin"})
                 assert not bs_sh.exists()
-                # Both NativeAgy and CragDaemonShard under same host.directory share deterministic namespace
-                assert w_env_na["CRAGGEMINI_PG_NAMESPACE"] == w_env_sh["CRAGGEMINI_PG_NAMESPACE"]
+                # NativeAgy (per-env) and CragDaemonShard (per-shard) must receive distinct,
+                # deterministic PG18 namespaces rather than sharing a single global host namespace.
+                base_ns = impl.resolve_host_pg_config(pg_host)["namespace"]
+                assert w_env_na["CRAGGEMINI_PG_NAMESPACE"] != w_env_sh["CRAGGEMINI_PG_NAMESPACE"]
+                assert w_env_na["CRAGGEMINI_PG_NAMESPACE"] == impl.scope_pg_namespace(
+                    base_ns,
+                    f"env:{pg_env['id']}",
+                )
+                assert w_env_sh["CRAGGEMINI_PG_NAMESPACE"] == impl.scope_pg_namespace(
+                    base_ns,
+                    f"shard:{sh_pg.shard_id}",
+                )
+                assert impl.scope_pg_namespace("prod:gemini-01", "env:acct-a") != impl.scope_pg_namespace(
+                    "prod:gemini-01", "env:acct-b"
+                )
+                assert len(impl.scope_pg_namespace("x" * 64, "env:acct-a")) <= 64
+
+                # Nested bwrap passthrough + identity mount anchors + bounded /tmp tmpfs on CragDaemonShard
+                assert "--unshare-cgroup-try" in sh_captured_argv
+                tmpfs_idx = sh_captured_argv.index("--tmpfs")
+                assert sh_captured_argv[tmpfs_idx - 2 : tmpfs_idx] == [
+                    "--size",
+                    str(impl.SANDBOX_TMPFS_MAX_BYTES),
+                ]
+                for anchor in (
+                    "/etc/hostname",
+                    "/etc/machine-id",
+                    "/var/lib/dbus/machine-id",
+                    "/etc/timezone",
+                    "/etc/localtime",
+                    "/etc/kin-dmi",
+                    "/etc/kin-hardware",
+                    "/sys/class/dmi/id",
+                ):
+                    assert anchor in sh_captured_argv, f"shard bwrap missing anchor {anchor}"
+                assert "CRAGGEMINI_BWRAP_BIN" in sh_captured_argv
+                # Managed AppArmor bwrap entry resolves to CRAGGEMINI_BWRAP_BIN=/usr/local/lib/vm2api-gemini/exec/bwrap
+                managed_args = impl._sandbox_nested_bwrap_args("/usr/local/lib/vm2api-gemini/exec/bwrap")
+                assert managed_args[-2:] == ["CRAGGEMINI_BWRAP_BIN", "/usr/local/lib/vm2api-gemini/exec/bwrap"]
+                custom_bwrap = pg_root / "custom-bwrap"
+                custom_bwrap.write_text("#!/bin/sh\n", encoding="utf-8")
+                custom_bwrap.chmod(0o755)
+                custom_args = impl._sandbox_nested_bwrap_args(str(custom_bwrap))
+                assert custom_args == [
+                    "--ro-bind",
+                    str(custom_bwrap),
+                    "/opt/craggemini-bwrap",
+                    "--setenv",
+                    "CRAGGEMINI_BWRAP_BIN",
+                    "/opt/craggemini-bwrap",
+                ]
 
                 # Real _launch_native child process test (single-turn mode spawns BOTH worker and agy):
                 # verify worker receives CRAGGEMINI_PG_URL & CRAGGEMINI_PG_NAMESPACE while agy receives NEITHER,

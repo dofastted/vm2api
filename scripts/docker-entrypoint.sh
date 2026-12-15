@@ -321,16 +321,21 @@ if [ -n "${DATABASE_URL:-}" ] || [ -n "${VM2API_DATABASE_URL:-}" ] || [ -n "${DA
 fi
 
 GATEWAY_ENABLED=0
+# PID 1 defaults to the Rust kin-gateway: it serves the whole inference dataplane
+# (KIN_RUST_DATAPLANE_MODE / KIN_RUST_DATAPLANE_PLATFORMS unset = all), owns the scheduler
+# topology (KIN_SCHEDULER_TOPOLOGY_OWNER unset = rust) and hosts Node for the control plane
+# (KIN_CONTROL_PLANE / KIN_ROUTE_OWNER_* move groups to Rust). The legacy pure-Node escape
+# hatch wins over every other setting: KIN_LEGACY_NODE=1 or an explicit KIN_GATEWAY_ENABLED=0.
+LEGACY_NODE=0
+case "${KIN_LEGACY_NODE:-}" in
+  1|true|TRUE|yes|YES) LEGACY_NODE=1 ;;
+esac
 case "${KIN_GATEWAY_ENABLED:-}" in
-  1|true|TRUE|yes|YES) GATEWAY_ENABLED=1 ;;
+  0|false|FALSE|no|NO) LEGACY_NODE=1 ;;
 esac
-case "${KIN_RUST_DATAPLANE_MODE:-}" in
-  shadow|SHADOW|anthropic|ANTHROPIC|all|ALL|\*) GATEWAY_ENABLED=1 ;;
-esac
-case "$(printf '%s' "${KIN_RUST_DATAPLANE_PLATFORMS:-}" | tr -d '[:space:]')" in
-  ""|off|OFF|none|NONE|0|false|FALSE) ;;
-  *) GATEWAY_ENABLED=1 ;;
-esac
+if [ "$LEGACY_NODE" = 0 ]; then
+  GATEWAY_ENABLED=1
+fi
 
 cd /opt/vm2api
 if [ "$GATEWAY_ENABLED" = 1 ]; then
@@ -343,9 +348,13 @@ if [ "$GATEWAY_ENABLED" = 1 ]; then
     fi
   fi
   if [ ! -x "$GATEWAY" ]; then
-    echo "vm2api: $GATEWAY missing or not executable while KIN_GATEWAY_ENABLED/KIN_RUST_DATAPLANE_MODE/KIN_RUST_DATAPLANE_PLATFORMS is active. Rebuild the control-plane image so kin-gateway is staged in image-bin." >&2
+    echo "vm2api: $GATEWAY missing or not executable (kin-gateway is the default PID 1). Rebuild the control-plane image so kin-gateway is staged in image-bin, or set KIN_LEGACY_NODE=1 to start the legacy pure-Node control plane." >&2
     exit 1
   fi
   exec "$GATEWAY"
 fi
+# Legacy pure Node: no gateway owns the scheduler topology, so an inherited
+# KIN_SCHEDULER_TOPOLOGY_OWNER=rust must not make Node back off.
+unset KIN_SCHEDULER_TOPOLOGY_OWNER
+echo "vm2api: legacy pure-Node control plane (KIN_LEGACY_NODE=1 or KIN_GATEWAY_ENABLED=0)." >&2
 exec node src/server.mjs

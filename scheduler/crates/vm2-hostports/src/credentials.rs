@@ -37,8 +37,11 @@ impl SlotRecordLookup for VmStoreLookup {
     }
 }
 
-/// Best-effort post-push notification (`POST /internal/credentials-sync`) over a slot's UDS
-/// worker socket so running kernels invalidate in-memory credential caches immediately.
+/// Best-effort post-push notification over a slot's kernel UDS socket so running kernels
+/// invalidate in-memory credential caches immediately: `notifyRustKernelCredentialsSync`
+/// (`src/lib/transport/rust-kernel-client.mjs:129`) = `POST /internal/v1/credentials/sync` with
+/// `{"reason":"panel_sync"}` and the internal token (`requireInternalToken: true`: no token, no
+/// request), falling back to `<slot_dir>/run/kernel.sock`.
 pub struct UdsKernelCredentialsNotifier {
     pub project_root: PathBuf,
     pub timeout: Duration,
@@ -61,7 +64,7 @@ impl KernelCredentialsNotifier for UdsKernelCredentialsNotifier {
         let paths = vm2_kernelops::health::kernel_paths(&exec);
         let socket_path = paths
             .socket_path
-            .unwrap_or_else(|| slot_dir.join("run").join("worker.sock"));
+            .unwrap_or_else(|| slot_dir.join("run").join("kernel.sock"));
         if !socket_path.exists() {
             return;
         }
@@ -70,19 +73,18 @@ impl KernelCredentialsNotifier for UdsKernelCredentialsNotifier {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|t| t.trim().to_owned())
             .unwrap_or_default();
+        if token.is_empty() {
+            return;
+        }
         let fut = async move {
             let Ok(mut stream) = UnixStream::connect(&socket_path).await else {
                 return;
             };
-            let mut req = String::from(
-                "POST /internal/credentials-sync HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n",
+            const BODY: &str = r#"{"reason":"panel_sync"}"#;
+            let req = format!(
+                "POST /internal/v1/credentials/sync HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Kin-Internal-Token: {token}\r\nX-Internal-Token: {token}\r\n\r\n{BODY}",
+                BODY.len()
             );
-            if !token.is_empty() {
-                req.push_str("X-Kin-Internal-Token: ");
-                req.push_str(&token);
-                req.push_str("\r\n");
-            }
-            req.push_str("\r\n{}");
             if stream.write_all(req.as_bytes()).await.is_err() {
                 return;
             }

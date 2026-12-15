@@ -86,6 +86,7 @@ import {
   prepareDirectNativeTurnBody,
   resolveTargetAcpCapabilities,
   targetSupportsAcpAdmission,
+  targetSupportsAcpCustomAgent,
   targetSupportsCleanAcpText,
   targetSupportsProviderResult,
   targetSupportsWireProtocol,
@@ -6314,6 +6315,8 @@ export function createGeminiScheduler({
               target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'openai-chat')
             const supportsCleanAcpText = target === 'antigravity' && targetSupportsCleanAcpText(directTarget)
             const supportsAcpAdmission = target === 'antigravity' && targetSupportsAcpAdmission(directTarget)
+            const supportsAcpCustomAgent = target === 'antigravity' && targetSupportsAcpCustomAgent(directTarget)
+            const omitSystemPromptModeForTarget = supportsAcpAdmission && !supportsAcpCustomAgent
             const useProviderResult = target === 'antigravity' && targetSupportsProviderResult(directTarget)
             const effectiveSessionEphemeral =
               supportsAcpAdmission && Boolean(sessionEphemeral) && !continuationBinding && !responseIdBinding
@@ -6501,7 +6504,7 @@ export function createGeminiScheduler({
                 stripThoughtSignatures: sessionPurified,
               })
               if (preparedGemini) {
-                if (supportsAcpAdmission) delete preparedGemini.system_prompt_mode
+                if (omitSystemPromptModeForTarget) delete preparedGemini.system_prompt_mode
                 wireProtocol = supportsGeminiWire ? 'gemini' : null
                 passthroughProtocol = 'gemini'
                 outboundBody = injectUntieredDefaultEffort(preparedGemini, {
@@ -6537,7 +6540,7 @@ export function createGeminiScheduler({
                   policy: promptPolicy,
                   headers: attemptInboundHeaders,
                   escapeSlashes: !supportsCleanAcpText,
-                  omitSystemPromptMode: supportsAcpAdmission,
+                  omitSystemPromptMode: omitSystemPromptModeForTarget,
                   isCompact: isCompact || isResponsesCompact,
                   acpOverrides,
                   targetProtocolCapabilities: targetAcpCaps,
@@ -6571,7 +6574,8 @@ export function createGeminiScheduler({
                       resetFeatures: forceInboundFeatureReset || switchedAccount,
                       resetNonce: featureResetNonce,
                       escapeSlashes: !supportsCleanAcpText,
-                      omitSystemPromptMode: supportsAcpAdmission,
+                      omitSystemPromptMode: omitSystemPromptModeForTarget,
+                      targetProtocolCapabilities: targetAcpCaps,
                     })
                   : fallbackConvId && geminiBody && typeof geminiBody === 'object'
                     ? { ...geminiBody, conversation_id: fallbackConvId }

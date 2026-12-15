@@ -38,7 +38,7 @@ const CATALOG_SYNC_SETTINGS_KEY: &str = "model_catalog_sync";
 const CODEX_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
 const CODEX_CATALOG_ORIGINATOR: &str = "codex_cli_rs";
 const CODEX_CATALOG_VERSION_URL: &str = "https://registry.npmjs.org/@openai%2fcodex/latest";
-const CODEX_CATALOG_DEFAULT_VERSION: &str = "0.177.3";
+const CODEX_CATALOG_DEFAULT_VERSION: &str = "0.180.0";
 const CODEX_CATALOG_VERSION_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 const GPT_SEED_VERSION: i64 = 3;
 
@@ -452,9 +452,11 @@ async fn resolve_codex_catalog_version(
             }
         }
     }
-    Ok(cached
-        .map(|(v, _)| v)
-        .unwrap_or_else(|| CODEX_CATALOG_DEFAULT_VERSION.to_owned()))
+    Ok(fallback_codex_catalog_version(cached.map(|(v, _)| v)))
+}
+
+fn fallback_codex_catalog_version(cached: Option<String>) -> String {
+    cached.unwrap_or_else(|| CODEX_CATALOG_DEFAULT_VERSION.to_owned())
 }
 
 fn write_catalog_version_cache(path: &Path, version: &str) -> std::io::Result<()> {
@@ -939,4 +941,24 @@ pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
 
 pub async fn read_catalog_sync_public(cp: &CpRoutesState) -> Value {
     read_catalog_sync(cp).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_default_version_matches_0_180_0_and_normalizes_semver() {
+        assert_eq!(CODEX_CATALOG_DEFAULT_VERSION, "0.180.0");
+        assert_eq!(fallback_codex_catalog_version(None), "0.180.0");
+        assert_eq!(
+            fallback_codex_catalog_version(Some("0.181.0".to_owned())),
+            "0.181.0"
+        );
+        assert_eq!(
+            normalize_catalog_version(" v0.180.0 ").as_deref(),
+            Some("0.180.0")
+        );
+        assert_eq!(normalize_catalog_version("auto"), None);
+    }
 }

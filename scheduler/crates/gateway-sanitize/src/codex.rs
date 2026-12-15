@@ -392,7 +392,9 @@ fn scrub_item_foreign_state(item: &mut FlatItem) -> bool {
             }
             stripped_any && !has_text && signature.is_none() && sealed.is_none()
         }
-        FlatBlock::Text { text, signature } => {
+        FlatBlock::Text {
+            text, signature, ..
+        } => {
             if signature
                 .as_ref()
                 .is_some_and(|s| s.proto != VendorProto::OpenAiResponses)

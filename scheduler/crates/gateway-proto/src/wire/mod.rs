@@ -116,6 +116,8 @@ pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
                 | "acp_policy"
                 | "acp_spec"
                 | "acp_admission_v1"
+                | "acp_custom_agent_v1"
+                | "custom_agent_profile"
                 | "target_protocol_capabilities"
                 | "capabilities"
                 | "gemini"
@@ -180,6 +182,8 @@ mod tests {
         ("acp_policy", r#"{"acp_admission_v1":true}"#),
         ("acp_spec", r#"{"acp_admission_v1":true}"#),
         ("acp_admission_v1", "true"),
+        ("acp_custom_agent_v1", "true"),
+        ("custom_agent_profile", r#""crag-software-agent""#),
         (
             "target_protocol_capabilities",
             r#"{"acp_admission_v1":true}"#,

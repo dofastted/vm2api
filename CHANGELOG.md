@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.0.209 — 2026-12-15 · Rust `kin-gateway` 默认 PID 1 与全平台数据面/拓扑接管（#4286/#4287/#4288）、Gemini 0 注入纯 Custom Agent 与多会话/环境隔离加固（#4289/#4285/#4281/#4279/#4284）、Codex Rust 默认 0.180.0 对齐（#4283）、Responses 消息阶段、工具命名空间与 reasoning 项保真（#4217）及 CF R2 CRAGGemini 0.6.40 升级提醒
+
+本版按 `dev → main` 正式发版，打包 `v2.0.208` 之后合入 `origin/dev`（`97f02bbdb`）的全部 10 个 PR（`#4279`、`#4281`、`#4285`、`#4286`、`#4287`、`#4283`、`#4288`、`#4284`、`#4289`、`#4217`）。**升级后需要做的事**：
+- **无新增 PostgreSQL 迁移**：数据库结构保持 `001`–`038` 不变；`#4287` 新增 Rust 嵌入式 PG `001`–`038` 迁移执行器（与现有 Node SQL 迁移文件 1:1 保持一致）。
+- **容器镜像与默认运行时切换提醒（#4286）**：`Dockerfile`、`deploy/Dockerfile.arm64-control`（补充 `tzdata`）与 `scripts/docker-entrypoint.sh` 有更新，升级须拉取 `v2.0.209` 新镜像。本版起默认由 Rust `kin-gateway` 担任容器 PID 1，推理数据面全平台默认走 Rust、调度拓扑默认由 Rust 接管（控制面仍由托管 Node 子进程承载）；如遇兼容问题可通过 `KIN_LEGACY_NODE=1` 或 `KIN_SCHEDULER_TOPOLOGY_OWNER=node` 一键回退。
+- **宿主机脚本与载荷状态（#4289、#4285）**：`deploy/payload.json` 零改动（CRAG 保持 `payload-2026.12.14-crag-6.0.24`，Codex 内核保持 `payload-2026.12.12-codex-kernel-0.5.9`，`geminiPublicKeyPin` 未变）；`scripts/gemini-host.py`、`scripts/gemini_host_native.py` 与 `deploy/replace-db-to-pg.sh` 包含安全加固（PG18 独立最小权限角色 `craggemini_runtime` 与环境级 `pg_namespace`、嵌套 `bwrap` 受管二进制与 8 项挂载锚点透传、`--tmpfs /tmp` 128 MiB 封顶及 `acp_custom_agent_v1` 透传），部署宿主机 `vm2api-gemini` 时建议同步宿主机脚本。**CF R2 `CRAGGemini` 载荷升级提醒**：CF R2 下载源已上线签名载荷 **`CRAGGemini 0.6.40`**（`payload-2026.12.15-gemini-0.6.40`，零密钥轮换），支持单凭证 5/10/20 多会话并发无损生命周期、双提示词模式（官方提示词原样透传 + `acp_custom_agent_v1` 0 注入）、独立旁路请求保活连接池、Clearcut 遥测解耦、`libagy_bridge.so` `mod virt` 虚拟化及 `agy 1.5.31` 钩子校准；面板与安装脚本自动按最新 semver 解析并升级至 `0.6.40`。
+
+- **Gemini 环境隔离加固与双提示词/续接增强（Rust + Node + Web + 宿主机脚本，#4289、#4285、#4281、#4279、#4284）**：
+  - **PG18 最小权限、嵌套 `bwrap` 锚点透传与 `ScopedSessionKey` 租户隔离**（#4289）：`deploy/replace-db-to-pg.sh` 为 CRAGGemini 创建独立最小权限角色 `craggemini_runtime`（回收 `public` schema 全部权限、仅授权 `craggemini` schema 并带写入前权限探针 fail-closed 校验）；`scripts/gemini-host.py` 按 `env:<id>` / `shard:<id>` 隔离 `pg_namespace`，向 `NativeAgy` 与 `CragDaemonShard` 透传 `CRAGGEMINI_BWRAP_BIN` 及 8 项常规文件/目录挂载锚点（`/etc/hostname`、`/etc/machine-id`、`/var/lib/dbus/machine-id`、`/etc/timezone`、`/etc/localtime`、`/etc/kin-dmi`、`/etc/kin-hardware`、`/sys/class/dmi/id`），并增加 `--unshare-cgroup-try` 与 `--size 134217728 --tmpfs /tmp`；Rust `ScopedSessionKey` 新增 `api_key_id` 维度，消除同池不同 API Key 使用相同 `x-session-id` 时的跨租户 `SessionGate` 阻塞与 L1 粘性覆盖。
+  - **Google 0 注入纯 Custom Agent 系统提示词与强制 WAF 清洗**（#4285）：`craggemini_persona_preset = zero` 模式下隐藏入站模式/落位通道/包装标签控件，强制将系统提示词经 WAF 第三方厂牌清洗后写入 custom agent 系统提示词（绝不落位 `contents[0]`），并在支持 `acp_custom_agent_v1` 时透传 `system_prompt_mode = "zero"` 与无厂牌 `custom_agent_profile`。
+  - **恢复无 `id` Gemini 续接的上游 CRAGGemini tool `call_id`**（#4281）：修复无 `id` 多工具调用续接时工具结果无法对齐上游 `call_id` 的协议问题。
+  - **可配置 `contents` 落位系统提示词包装标签**（#4279）：新增 `contents` 落位系统提示词自定义包装标签配置（默认 `<system_prompt>`）。
+  - **Rust 网关细分 Gemini `RESOURCE_EXHAUSTED` 429 日志类型**（#4284）：在 Rust 日志中区分 Gemini `RESOURCE_EXHAUSTED` 429 具体子类，提升配额排障可读性。
+- **Rust 控制面默认切换与核心能力移植（Stage 1A-1 / 1B-1 / 1B-5，#4286、#4287、#4288）**：
+  - **默认启用 Rust `kin-gateway` PID 1、全平台推理数据面与 Rust 拓扑控制**（#4286，1A-1）：默认未设 `KIN_RUST_DATAPLANE_MODE`/`_PLATFORMS` 时全平台启用 Rust 推理数据面，`TopologyOwner` 默认为 `rust`，`docker-entrypoint.sh` 默认以 `kin-gateway` 为 PID 1，保留 `KIN_LEGACY_NODE=1` 与 `KIN_SCHEDULER_TOPOLOGY_OWNER=node` 一键回退，并同步更新 `contracts/{routes,surfaces}.json` 与 Docker `tzdata`。
+  - **PG `001`–`038` Rust 迁移执行器、`sched-helpers` 提取与控制面修复**（#4287，1B-1）：在 `vm2-store` 中内置 PG `001`–`038` 嵌入式迁移执行器与 SQL 拆分器，提取 `vm2-sched-helpers`（envelope/persona 预览/quota OAuth/UDS 复用）并补齐凭据与控制面修复。
+  - **Rust 控制面 5 通道通知服务与 `#3846` 过载告警**（#4288，1B-5）：在 `gateway-bin/src/cp_wire/` 完整移植 Telegram / SMTP 等 5 通道通知与 `#3846` 单账号过载告警链路。
+- **Codex Rust 默认客户端对齐（#4283）**：
+  - **对齐 Rust Codex 默认 UA 与目录版本至 `0.180.0`**（#4283）：将 Rust 侧 Codex 默认 UA/模型目录版本对齐至 `0.180.0`，并在面板与后端对陈旧的手工 `codex.user_agent` 覆盖给出提示告警。
+- **验证与未验证项**：上述 9 个 PR 均已合入 `origin/dev`（`97f02bbdb`），PR `#4289` GitHub Actions CI run `49514974522`（`changes`/`backend`/`rust`/`ci`）全绿，本地 WSL 实弹完成嵌套 `bwrap` 8 项锚点覆写与临时 PG18 `craggemini_runtime` 最小权限拒绝 `public` 实测，发版切版前已通过 `check-contracts`/`check-data-ownership`/`check-surfaces` 与 `test/unit/release.test.mjs`（21/21）。**未验证**：尚未在生产机 `ph24` 执行实槽滚动部署；多架构容器镜像与全套发布资产将在后续 `dev → main` 合并并打 `v2.0.209` tag 后由 `release.yml` 自动构建发布。
+
 ## 2.0.208 — 2026-12-15 · Rust 控制面 16 crate 融合与 539/539 路由零 Node 单进程模式（#4266/#4270）、Responses 自定义工具全链路保真（#4170）、Gemini 生图显式 404 故障转移与协议/日志修复（#4263/#4267/#4268/#4269）、CLI 2.1.346 命名与 Haiku 子代理校验（#4273）、Codex 0.180.0 默认版本与单槽配额/独立内核更新（#4271/#4053/#4057）、面板中文命名统一（#4171/#4173）、日志瘦身（#4272）及 CF R2 CRAGGemini 0.6.39 升级提醒（Refs #4244）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.207` 之后合入 `origin/dev`（`42e9c6ed5`）的全部 14 个 PR（`#4263`、`#4053`、`#4057`、`#4266`、`#4267`、`#4269`、`#4268`、`#4170`、`#4171`、`#4173`、`#4270`、`#4272`、`#4271`、`#4273`）。**升级后需要做的事**：

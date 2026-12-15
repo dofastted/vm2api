@@ -2,16 +2,19 @@
 //!
 //! vm2api runs one PostgreSQL pool per process: the `deadpool_postgres::Pool` that
 //! `gateway_store::GatewayStore` builds from `StoreConfig` (`StoreDatabase::Postgres`). This
-//! crate never builds a pool of its own and never runs DDL — the only migration source is
-//! `src/lib/db/pg/pg-migrations/` (checked, not applied, by `gateway_store::migrations`).
+//! crate never builds a pool of its own. The only DDL it runs is the schema migration set
+//! (`src/lib/db/pg/pg-migrations/`, see [`crate::migrations`]), over one unpooled session from
+//! [`connect_direct`] so the advisory lock and `CREATE INDEX CONCURRENTLY` stay on one connection.
 //!
 //! [`Db`] is a thin, cheap-to-clone wrapper around that shared pool. The four [`PoolRole`]s the
 //! repositories were written against (hot / log / write / heavy) are kept as call-site labels so
 //! every repository keeps its original shape, but all of them borrow from the same pool.
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use deadpool_postgres::{Object, Pool};
-use gateway_store::{GatewayStore, StoreDatabase};
+use gateway_store::{
+    GatewayStore, PgMakeTlsConnect, PgPoolOptions, StoreConfig, StoreDatabase, parse_pg_connection,
+};
 use serde::Serialize;
 use std::time::Instant;
 
@@ -143,4 +146,29 @@ impl Db {
             max: s.max_size,
         }
     }
+}
+
+/// One unpooled PostgreSQL session built from the same URL / TLS / timeout settings as the
+/// `GatewayStore` pool (`StoreConfig.database_url`, `sslmode`, `sslrootcert`, connect timeout,
+/// keepalive, `application_name`). Session-scoped state (advisory locks, `SET lock_timeout`,
+/// `CREATE INDEX CONCURRENTLY`) needs a connection no other caller can borrow in between.
+/// Driver errors keep their SQLSTATE ([`StoreError::Db`]).
+pub async fn connect_direct(config: &StoreConfig) -> Result<tokio_postgres::Client> {
+    let url = config
+        .database_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| StoreError::Config("database_url is not configured".to_string()))?;
+    let opts = PgPoolOptions::from_store_config(config);
+    let parsed = parse_pg_connection(url, &opts).map_err(|e| StoreError::Config(e.to_string()))?;
+    let tls =
+        PgMakeTlsConnect::from_parsed(&parsed).map_err(|e| StoreError::Config(e.to_string()))?;
+    let (client, connection) = parsed.pg_config.connect(tls).await?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            tracing::debug!(error = %e, "direct postgres session closed");
+        }
+    });
+    Ok(client)
 }
