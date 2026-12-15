@@ -1281,7 +1281,7 @@ fn build_anthropic_direct_messages(
 fn serialize_direct_inline_tool_op(op: &InlineToolOp, draft: &AttemptDraft) -> Option<Value> {
     match op {
         InlineToolOp::ToolReference { tool_name, payload } => {
-            let upstream = draft.id_map.to_upstream_tool_name(tool_name);
+            let upstream = draft.id_map.to_upstream_tool_name(tool_name).trim();
             if upstream.is_empty() {
                 return None;
             }
@@ -1298,15 +1298,57 @@ fn serialize_direct_inline_tool_op(op: &InlineToolOp, draft: &AttemptDraft) -> O
                 "tool_name": upstream,
             }))
         }
-        InlineToolOp::ToolAddition { definition } => Some(definition.clone()),
-        InlineToolOp::ToolRemoval { tool_name } => {
-            let upstream = draft.id_map.to_upstream_tool_name(tool_name);
-            (!upstream.is_empty()).then(|| {
+        InlineToolOp::ToolAddition { definition } => {
+            let mut def = definition.clone();
+            let wrapped = if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
+                if let Some(obj) = def.as_object_mut() {
+                    let raw_name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            obj.remove("tool_name")
+                                .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+                                .filter(|s| !s.is_empty())
+                        });
+                    obj.remove("tool_name");
+                    let Some(name) = raw_name else {
+                        return None;
+                    };
+                    let upstream = draft.id_map.to_upstream_tool_name(&name).trim().to_owned();
+                    if upstream.is_empty() {
+                        return None;
+                    }
+                    obj.insert("name".to_owned(), Value::String(upstream));
+                }
+                def
+            } else if def.get("type").is_some() && def.get("definition").is_some() {
+                def
+            } else {
                 json!({
-                    "type": "tool_removal",
-                    "tool_name": upstream,
+                    "type": "tool_definition",
+                    "definition": def,
                 })
-            })
+            };
+            Some(json!({
+                "type": "tool_addition",
+                "tool": wrapped,
+            }))
+        }
+        InlineToolOp::ToolRemoval { tool_name } => {
+            let upstream = draft.id_map.to_upstream_tool_name(tool_name).trim();
+            if upstream.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "type": "tool_removal",
+                "tool": {
+                    "type": "tool_reference",
+                    "name": upstream,
+                },
+            }))
         }
     }
 }
@@ -5382,6 +5424,106 @@ mod tests {
         assert!(
             out_unsigned.payload.thinking.is_none(),
             "open tool loop without signed thinking must disable thinking on ApiDirect"
+        );
+    }
+
+    #[test]
+    fn anthropic_api_direct_serializes_inline_tool_ops_with_anthropic_wire_schema() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.items = vec![
+            FlatItem::user_text(0, "start"),
+            FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::InlineToolOp(InlineToolOp::ToolAddition {
+                    definition: json!({
+                        "name": "lookup",
+                        "description": "Lookup",
+                        "input_schema": { "type": "object", "properties": {} }
+                    }),
+                }),
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::InlineToolOp(InlineToolOp::ToolAddition {
+                    definition: json!({
+                        "type": "tool_reference",
+                        "tool_name": "search_docs"
+                    }),
+                }),
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval {
+                    tool_name: "lookup".to_owned(),
+                }),
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval {
+                    tool_name: "   ".to_owned(),
+                }),
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+        ];
+        req.after_parse();
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            "acct-anth-direct",
+        );
+        let out = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+            .unwrap();
+        let blocks = out.payload.messages[0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[1]["type"], "tool_addition");
+        assert_eq!(blocks[1]["tool"]["type"], "tool_definition");
+        assert_eq!(blocks[1]["tool"]["definition"]["name"], "lookup");
+        assert_eq!(
+            blocks[2],
+            json!({
+                "type": "tool_addition",
+                "tool": {
+                    "type": "tool_reference",
+                    "name": "search_docs"
+                }
+            })
+        );
+        assert_eq!(
+            blocks[3],
+            json!({
+                "type": "tool_removal",
+                "tool": {
+                    "type": "tool_reference",
+                    "name": "lookup"
+                }
+            })
         );
     }
 }
