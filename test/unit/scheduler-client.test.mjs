@@ -346,7 +346,7 @@ test('computeAcquireTimeoutMs and computeSwitchTimeoutMs enforce dynamic queuein
 })
 
 test('Dockerfiles, entrypoint, and CI workflow wire native kin-scheduler build and conditional Rust CI', () => {
-  const pinnedDigest = 'rust:1.86-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081'
+  const pinnedDigest = 'rust:1.98-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e'
   const amd64Dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'Dockerfile'), 'utf8')
   assert.match(amd64Dockerfile, new RegExp(pinnedDigest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   assert.match(amd64Dockerfile, /FROM --platform=linux\/amd64 \$\{RUST_IMAGE\} AS scheduler/)
@@ -365,9 +365,9 @@ test('Dockerfiles, entrypoint, and CI workflow wire native kin-scheduler build a
 
   const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
   assert.match(ciYml, /rust_scheduler:/)
-  assert.match(ciYml, /'scheduler\/\*\*'/)
-  assert.match(ciYml, /dtolnay\/rust-toolchain@1\.86\.0/)
-  assert.match(ciYml, /RUSTUP_TOOLCHAIN:\s*'1\.86\.0'/)
+  assert.match(ciYml, /'crates\/\*\*'/)
+  assert.match(ciYml, /dtolnay\/rust-toolchain@1\.98\.0/)
+  assert.match(ciYml, /RUSTUP_TOOLCHAIN:\s*'1\.98\.0'/)
   assert.match(ciYml, /cargo fmt --check/)
   assert.match(ciYml, /cargo clippy --workspace --all-targets -- -D warnings/)
   assert.match(ciYml, /cargo test --workspace --locked/)
@@ -1049,7 +1049,7 @@ process.on('SIGTERM', () => { server.close(() => process.exit(0)) })
 test('real kin-scheduler E2E: UDS boot, token auth, acquire/commit/release, FIFO + Abort, switch keeps gate, crash <300ms recovery, fail-closed 503, standby drain ban', async (t) => {
   const binPath = resolveRealSchedulerBin()
   if (!binPath) {
-    t.skip('real kin-scheduler binary not built yet (set KIN_SCHEDULER_BIN or build scheduler/)')
+    t.skip('real kin-scheduler binary not built yet (set KIN_SCHEDULER_BIN or run npm run build:scheduler)')
     return
   }
   if (process.platform === 'win32') {

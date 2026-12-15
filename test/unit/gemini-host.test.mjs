@@ -5466,13 +5466,13 @@ test('craggemini_custom_agent_profile: shared golden vectors, zero-mode emission
   const { GEMINI_WAF_CATALOG, getGeminiWafCatalog } = await import('../../src/lib/gemini/waf-prompt-sanitizer.mjs')
   const rustCatalogs = JSON.parse(
     await fsPromises.readFile(
-      fileURLToPath(new URL('../../scheduler/crates/vm2-panel/src/routing/catalogs.json', import.meta.url)),
+      fileURLToPath(new URL('../../crates/control-plane/vm2-panel/src/routing/catalogs.json', import.meta.url)),
       'utf8',
     ),
   )
   assert.deepEqual(rustCatalogs.gemini_waf, GEMINI_WAF_CATALOG, 'Rust vm2-panel catalogs.json must match Node SSOT')
   const rustRoutingMod = await fsPromises.readFile(
-    fileURLToPath(new URL('../../scheduler/crates/vm2-panel/src/routing/mod.rs', import.meta.url)),
+    fileURLToPath(new URL('../../crates/control-plane/vm2-panel/src/routing/mod.rs', import.meta.url)),
     'utf8',
   )
   const envNote = getGeminiWafCatalog().env_precedence.text_data_url_mode

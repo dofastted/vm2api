@@ -35,11 +35,11 @@ test('only known tables count, from production code of the right side', (t) => {
       'db.query(`INSERT INTO alpha (id) VALUES ($1)`)\ndb.query("update beta set id = 1")\nconst x = `INSERT INTO not_a_table (id)`',
     'src/q.mjs': 'db.query(`UPDATE "delta" SET id = 1`)',
     'src/c.mjs': '// DELETE FROM gamma WHERE id = 1\n * INSERT INTO gamma (id)\n-- TRUNCATE delta',
-    'scheduler/crates/k/src/lib.rs':
+    'crates/gateway/k/src/lib.rs':
       'sqlx::query("DELETE FROM alpha WHERE id = $1");\nfn f() {}\n#[cfg(test)]\nmod tests {\n  fn t() { "INSERT INTO delta (id)"; }\n}',
-    'scheduler/crates/k/src/tests.rs': 'q("INSERT INTO delta (id)")',
-    'scheduler/crates/k/tests/it.rs': 'q("INSERT INTO delta (id)")',
-    'scheduler/crates/k/src/other.rs': 'q("TRUNCATE TABLE ONLY \\"gamma\\"")',
+    'crates/gateway/k/src/tests.rs': 'q("INSERT INTO delta (id)")',
+    'crates/gateway/k/tests/it.rs': 'q("INSERT INTO delta (id)")',
+    'crates/gateway/k/src/other.rs': 'q("TRUNCATE TABLE ONLY \\"gamma\\"")',
   })
   const got = Object.fromEntries([...observedWriters(root)].map(([table, sides]) => [table, [...sides].sort()]))
   assert.deepEqual(got, { alpha: ['node', 'rust'], beta: ['node'], delta: ['node'], gamma: ['rust'] })
@@ -50,7 +50,7 @@ test('a table named only as the literal argument of the Rust unnest-insert build
   const root = fixtureTree(t, {
     'migrations/001.sql': SCHEMA,
     // The builder is called across lines, like the real call sites in gateway-store/src/log_sink.rs.
-    'scheduler/crates/k/src/sink.rs':
+    'crates/gateway/k/src/sink.rs':
       'fn a() -> String {\n    build_unnest_insert_sql(\n        "alpha",\n        COLS,\n    )\n}\nfn b() { build_unnest_insert_sql("not_a_table", C) }\nfn c(t: &str) { build_unnest_insert_sql(t, C) }\n#[cfg(test)]\nmod tests { fn t() { build_unnest_insert_sql("delta", C) } }',
     // The same call text on the Node side is not Rust's builder and counts for nothing.
     'src/lib/x.mjs': 'const s = \'build_unnest_insert_sql("beta", COLS)\'',
