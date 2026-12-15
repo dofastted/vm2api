@@ -47,6 +47,7 @@ from gemini_agy_patch import (
     inspect_agy_patch,
 )
 from gemini_host_apparmor import (
+    GEMINI_BWRAP_ENTRY,
     active_host_root,
     managed_bwrap_entry_configured,
     managed_bwrap_required,
@@ -202,6 +203,8 @@ SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 MANUAL_RELEASE = Path("/etc/vm2api/gemini-release.json")
 GEMINI_POSTGRES_ENV_FILE = Path("/etc/vm2api/gemini-postgres.env")
 SANDBOX_PG_SOCK_DIR = "/run/kin/crag-pg"
+SANDBOX_TMPFS_MAX_BYTES = 128 * 1024 * 1024
+_SANDBOX_UTC_ZONEINFO = Path("/usr/share/zoneinfo/UTC")
 _NATIVE_ALLOWED_TOP = frozenset(
     {
         "model",
@@ -3619,6 +3622,7 @@ class Agy:
             "group": f"agy:x:{self.uid}:\n",
             "nsswitch.conf": "passwd: files\ngroup: files\nhosts: files dns\n",
             "hosts": f"127.0.0.1 localhost {hostname}\n::1 localhost\n",
+            "hostname": f"{hostname}\n",
         }
         identity = []
         for name, contents in files.items():
@@ -3630,21 +3634,93 @@ class Agy:
         # host-locked env_dir/machine-id so CRAGM1 license binding never drifts.
         # Per-computer machine-id stays under computer/system/etc/machine-id for
         # agy child process isolation via computer_system_dir.
+        # Also mount regular-file/directory anchors for /var/lib/dbus/machine-id,
+        # /etc/timezone, /etc/localtime, /sys/class/dmi/id, /etc/kin-dmi, and
+        # /etc/kin-hardware so inner craggemini bwrap identity mounts never skip.
         machine_id = self.host.ensure_env_machine_id(self.environment)
-        identity += ["--ro-bind", str(machine_id), "/etc/machine-id"]
+        identity += [
+            "--ro-bind",
+            str(machine_id),
+            "/etc/machine-id",
+            "--dir",
+            "/var",
+            "--dir",
+            "/var/lib",
+            "--dir",
+            "/var/lib/dbus",
+            "--ro-bind",
+            str(machine_id),
+            "/var/lib/dbus/machine-id",
+        ]
+        tz_bound = False
+        lt_bound = False
+        dmi_bound = False
+        hw_bound = False
         if has_computer_system:
             tz_file = system_dir / "etc" / "timezone"
             if tz_file.is_file() and not tz_file.is_symlink():
                 identity += ["--ro-bind", str(tz_file), "/etc/timezone"]
+                tz_bound = True
             lt_file = system_dir / "etc" / "localtime"
             if lt_file.is_file() and not lt_file.is_symlink():
                 identity += ["--ro-bind", str(lt_file), "/etc/localtime"]
+                lt_bound = True
             dmi_dir = system_dir / "dmi" / "id"
             if dmi_dir.is_dir() and not dmi_dir.is_symlink():
-                identity += ["--dir", "/etc/kin-dmi", "--ro-bind", str(dmi_dir), "/etc/kin-dmi"]
+                identity += [
+                    "--dir",
+                    "/etc/kin-dmi",
+                    "--ro-bind",
+                    str(dmi_dir),
+                    "/etc/kin-dmi",
+                    "--dir",
+                    "/sys",
+                    "--dir",
+                    "/sys/class",
+                    "--dir",
+                    "/sys/class/dmi",
+                    "--dir",
+                    "/sys/class/dmi/id",
+                    "--ro-bind",
+                    str(dmi_dir),
+                    "/sys/class/dmi/id",
+                ]
+                dmi_bound = True
             hw_dir = system_dir / "hardware"
             if hw_dir.is_dir() and not hw_dir.is_symlink():
                 identity += ["--dir", "/etc/kin-hardware", "--ro-bind", str(hw_dir), "/etc/kin-hardware"]
+                hw_bound = True
+        if not tz_bound:
+            tz_anchor = self.directory / "timezone"
+            tz_anchor.write_text("UTC\n", encoding="ascii")
+            tz_anchor.chmod(0o644)
+            identity += ["--ro-bind", str(tz_anchor), "/etc/timezone"]
+        if not lt_bound:
+            lt_anchor = self.directory / "localtime"
+            lt_bytes = b""
+            try:
+                if _SANDBOX_UTC_ZONEINFO.is_file() and not _SANDBOX_UTC_ZONEINFO.is_symlink():
+                    lt_bytes = _SANDBOX_UTC_ZONEINFO.read_bytes()
+            except OSError:
+                lt_bytes = b""
+            lt_anchor.write_bytes(lt_bytes)
+            lt_anchor.chmod(0o644)
+            identity += ["--ro-bind", str(lt_anchor), "/etc/localtime"]
+        if not dmi_bound:
+            identity += [
+                "--dir",
+                "/etc/kin-dmi",
+                "--dir",
+                "/sys",
+                "--dir",
+                "/sys/class",
+                "--dir",
+                "/sys/class/dmi",
+                "--dir",
+                "/sys/class/dmi/id",
+            ]
+        if not hw_bound:
+            identity += ["--dir", "/etc/kin-hardware"]
         if computer_dir.is_dir() and not computer_dir.is_symlink():
             identity += [
                 "--dir",
@@ -3843,11 +3919,13 @@ class Agy:
                     stage="egress_start",
                     reason=_classify_failure_reason(err),
                 ) from err
+        bwrap_bin = resolve_bwrap_argv0(host_root=active_host_root())
         sandbox = [
-            resolve_bwrap_argv0(host_root=active_host_root()),
+            bwrap_bin,
             "--unshare-pid",
             "--unshare-ipc",
             "--unshare-uts",
+            "--unshare-cgroup-try",
             "--hostname",
             hostname,
             "--die-with-parent",
@@ -3864,6 +3942,7 @@ class Agy:
             "--ro-bind-try",
             "/bin",
             "/bin",
+            *_sandbox_nested_bwrap_args(bwrap_bin),
             *_sandbox_ca_cert_mounts(),
             *identity,
             "--ro-bind",
@@ -3879,6 +3958,8 @@ class Agy:
             "/dev",
             "--proc",
             "/proc",
+            "--size",
+            str(SANDBOX_TMPFS_MAX_BYTES),
             "--tmpfs",
             "/tmp",
             "--chdir",
@@ -4874,7 +4955,58 @@ class _PgUnixRelay:
         shutil.rmtree(self.sock_dir, ignore_errors=True)
 
 
-def _attach_pg_passthrough(host, uid, native_dir, crag_mounts, *, env_map=None):
+def _sandbox_nested_bwrap_args(bwrap_bin):
+    """Expose the AppArmor-authorized bwrap binary and set CRAGGEMINI_BWRAP_BIN inside outer bwrap.
+
+    On Ubuntu 24.04 (`apparmor_restrict_unprivileged_userns=1` + `bwrap-userns-restrict`),
+    the `vm2api-gemini` profile grants `ix` to `/usr/local/lib/vm2api-gemini/exec/bwrap`.
+    Without `CRAGGEMINI_BWRAP_BIN`, inner `craggemini` resolves `/usr/bin/bwrap` via PATH,
+    hitting AppArmor mediation and silently degrading child `agy` OS-view isolation.
+    """
+    if not isinstance(bwrap_bin, str):
+        return []
+    trimmed = bwrap_bin.strip()
+    if not trimmed.startswith("/"):
+        return []
+    managed = str(GEMINI_BWRAP_ENTRY)
+    candidate = Path(trimmed)
+    if trimmed == managed:
+        if candidate.is_file():
+            return ["--ro-bind", trimmed, managed, "--setenv", "CRAGGEMINI_BWRAP_BIN", managed]
+        return ["--setenv", "CRAGGEMINI_BWRAP_BIN", managed]
+    if trimmed.startswith("/usr/"):
+        return ["--setenv", "CRAGGEMINI_BWRAP_BIN", trimmed]
+    if candidate.is_file():
+        return [
+            "--ro-bind",
+            trimmed,
+            "/opt/craggemini-bwrap",
+            "--setenv",
+            "CRAGGEMINI_BWRAP_BIN",
+            "/opt/craggemini-bwrap",
+        ]
+    return ["--setenv", "CRAGGEMINI_BWRAP_BIN", trimmed]
+
+
+def scope_pg_namespace(base_namespace, scope_id):
+    """Derive a deterministic per-environment/per-shard PG18 namespace within 64 chars."""
+    native_mod = native_module()
+    sanitize_fn = getattr(native_mod, "sanitize_pg_namespace", None)
+    clean_base = (
+        sanitize_fn(base_namespace)
+        if callable(sanitize_fn)
+        else (base_namespace.strip() if isinstance(base_namespace, str) else None)
+    )
+    if not clean_base:
+        return None
+    if not isinstance(scope_id, str) or not scope_id.strip():
+        return clean_base
+    suffix = hashlib.sha256(scope_id.strip().encode("utf-8")).hexdigest()[:12]
+    scoped = f"{clean_base[:51]}_{suffix}"
+    return sanitize_fn(scoped) if callable(sanitize_fn) else scoped
+
+
+def _attach_pg_passthrough(host, uid, native_dir, crag_mounts, *, env_map=None, scope_id=None):
     pg_cfg = resolve_host_pg_config(host, env_map=env_map)
     if pg_cfg is None:
         return None
@@ -4886,12 +5018,13 @@ def _attach_pg_passthrough(host, uid, native_dir, crag_mounts, *, env_map=None):
     sandbox_url = rewrite_fn(pg_cfg["target"], SANDBOX_PG_SOCK_DIR, sandbox_port=5432)
     if not sandbox_url:
         return None
+    effective_ns = scope_pg_namespace(pg_cfg["namespace"], scope_id) or pg_cfg["namespace"]
     relay = _PgUnixRelay(pg_cfg["target"], uid, native_dir)
     try:
         bootstrap_path = Path(native_dir) / bootstrap_name
         private_json(
             bootstrap_path,
-            {"pg_url": sandbox_url, "pg_namespace": pg_cfg["namespace"]},
+            {"pg_url": sandbox_url, "pg_namespace": effective_ns},
         )
         os.chown(bootstrap_path, uid, uid)
         crag_mounts.extend(
@@ -5080,7 +5213,11 @@ class NativeAgy(Agy):
                 ]
             )
         self._pg_relay = _attach_pg_passthrough(
-            self.host, self.uid, self.native_dir, crag_mounts
+            self.host,
+            self.uid,
+            self.native_dir,
+            crag_mounts,
+            scope_id=f"env:{self.environment['id']}",
         )
 
         argv.extend(
@@ -5956,12 +6093,18 @@ class CragDaemonShard:
         os.chown(license_dir, self.uid, self.uid)
 
         hostname = f"ws-{self.shard_id}"
+        shard_machine_id = hashlib.sha256(
+            f"vm2api-gemini-shard:{self.shard_id}".encode("utf-8")
+        ).hexdigest()[:32]
         identity_files = {
             "resolv.conf": _host_resolv_conf(),
             "passwd": f"agy:x:{self.uid}:{self.uid}:Antigravity:/accounts:/bin/sh\n",
             "group": f"agy:x:{self.uid}:\n",
             "nsswitch.conf": "passwd: files\ngroup: files\nhosts: files dns\n",
             "hosts": f"127.0.0.1 localhost {hostname}\n::1 localhost\n",
+            "hostname": f"{hostname}\n",
+            "machine-id": f"{shard_machine_id}\n",
+            "timezone": "UTC\n",
         }
         identity = []
         for name, contents in identity_files.items():
@@ -5969,6 +6112,42 @@ class CragDaemonShard:
             target.write_text(contents, encoding="utf-8")
             target.chmod(0o644)
             identity += ["--ro-bind", str(target), "/etc/" + name]
+        shard_lt_anchor = self.directory / "localtime"
+        shard_lt_bytes = b""
+        try:
+            if _SANDBOX_UTC_ZONEINFO.is_file() and not _SANDBOX_UTC_ZONEINFO.is_symlink():
+                shard_lt_bytes = _SANDBOX_UTC_ZONEINFO.read_bytes()
+        except OSError:
+            shard_lt_bytes = b""
+        shard_lt_anchor.write_bytes(shard_lt_bytes)
+        shard_lt_anchor.chmod(0o644)
+        # Provide mount anchors so inner per-account craggemini bwrap overrides take effect.
+        identity += [
+            "--ro-bind",
+            str(shard_lt_anchor),
+            "/etc/localtime",
+            "--dir",
+            "/var",
+            "--dir",
+            "/var/lib",
+            "--dir",
+            "/var/lib/dbus",
+            "--ro-bind",
+            str(self.directory / "machine-id"),
+            "/var/lib/dbus/machine-id",
+            "--dir",
+            "/etc/kin-dmi",
+            "--dir",
+            "/etc/kin-hardware",
+            "--dir",
+            "/sys",
+            "--dir",
+            "/sys/class",
+            "--dir",
+            "/sys/class/dmi",
+            "--dir",
+            "/sys/class/dmi/id",
+        ]
 
         crag_mounts = [
             "--dir",
@@ -6006,9 +6185,14 @@ class CragDaemonShard:
                 ]
             )
         self._pg_relay = _attach_pg_passthrough(
-            self.host, self.uid, self.native_dir, crag_mounts
+            self.host,
+            self.uid,
+            self.native_dir,
+            crag_mounts,
+            scope_id=f"shard:{self.shard_id}",
         )
 
+        bwrap_bin = resolve_bwrap_argv0(host_root=active_host_root())
         argv = [
             "setpriv",
             "--reuid",
@@ -6020,10 +6204,11 @@ class CragDaemonShard:
             "--inh-caps=-all",
             "--ambient-caps=-all",
             "--bounding-set=-all",
-            resolve_bwrap_argv0(host_root=active_host_root()),
+            bwrap_bin,
             "--unshare-pid",
             "--unshare-ipc",
             "--unshare-uts",
+            "--unshare-cgroup-try",
             "--hostname",
             hostname,
             "--die-with-parent",
@@ -6040,6 +6225,7 @@ class CragDaemonShard:
             "--ro-bind-try",
             "/bin",
             "/bin",
+            *_sandbox_nested_bwrap_args(bwrap_bin),
             *_sandbox_ca_cert_mounts(),
             *identity,
             *crag_mounts,
@@ -6061,6 +6247,8 @@ class CragDaemonShard:
             "/dev",
             "--proc",
             "/proc",
+            "--size",
+            str(SANDBOX_TMPFS_MAX_BYTES),
             "--tmpfs",
             "/tmp",
             "--dir",

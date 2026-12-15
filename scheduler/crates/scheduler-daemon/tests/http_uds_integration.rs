@@ -736,7 +736,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         .unwrap();
     let h2 = tokio::spawn(async move { tx2.send_request(req2).await });
 
-    let gk = ScopedSessionKey::new("pool_main", ModelFamily::Claude, sid);
+    let gk = ScopedSessionKey::for_api_key("pool_main", ModelFamily::Claude, "k1", sid);
     while eng.session_gates.peek(&gk).1 < 1 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -2471,7 +2471,7 @@ async fn http_acquire_and_switch_dropped_response_releases_lease_and_wakes_next_
     // 3b. Simultaneous handoff + hard TCP reset race stress: R1 releases right as R2's TCP
     //     socket aborts (SO_LINGER=0 hard reset, zero sleep) -> R3 MUST NEVER hit SessionQueueTimeout!
     let sid_race = "550e8400-e29b-41d4-a716-446655440883";
-    let gk_race = ScopedSessionKey::new("pool_main", ModelFamily::Claude, sid_race);
+    let gk_race = ScopedSessionKey::for_api_key("pool_main", ModelFamily::Claude, "k1", sid_race);
     for iter in 0..10usize {
         let r1 = eng
             .acquire(make_acquire(&format!("r1_{iter}"), sid_race, None))
@@ -2580,7 +2580,7 @@ async fn http_acquire_and_switch_dropped_response_releases_lease_and_wakes_next_
         .unwrap();
 
         let sid_uds = "550e8400-e29b-41d4-a716-446655440884";
-        let gk_uds = ScopedSessionKey::new("pool_main", ModelFamily::Claude, sid_uds);
+        let gk_uds = ScopedSessionKey::for_api_key("pool_main", ModelFamily::Claude, "k1", sid_uds);
         for iter in 0..20usize {
             let r1 = eng
                 .acquire(make_acquire(&format!("u1_{iter}"), sid_uds, None))
