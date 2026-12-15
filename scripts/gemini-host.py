@@ -81,14 +81,15 @@ _ACP_STATUS_PASSTHROUGH_KEYS = (
 
 
 def _load_min_agy_version():
-    spec_path = ROOT / "src/config/agy-acp-spec.json"
-    try:
-        data = json.loads(spec_path.read_text(encoding="utf-8"))
-        val = data.get("min_agy_version") if isinstance(data, dict) else None
-        if isinstance(val, str) and _SEMVER_PARTS.fullmatch(val.strip()):
-            return val.strip()
-    except (OSError, ValueError):
-        pass
+    for rel in ("config/agy-acp-spec.json", "src/config/agy-acp-spec.json"):
+        spec_path = ROOT / rel
+        try:
+            data = json.loads(spec_path.read_text(encoding="utf-8"))
+            val = data.get("min_agy_version") if isinstance(data, dict) else None
+            if isinstance(val, str) and _SEMVER_PARTS.fullmatch(val.strip()):
+                return val.strip()
+        except (OSError, ValueError):
+            continue
     return DEFAULT_MIN_AGY_VERSION
 
 

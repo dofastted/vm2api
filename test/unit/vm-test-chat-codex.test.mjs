@@ -62,7 +62,7 @@ function seedCodexVm(root, id = 'vm-codex-01') {
 }
 
 function seedRouting(root, codex = {}) {
-  const configDir = path.join(root, 'src', 'config')
+  const configDir = path.join(root, 'config')
   fs.mkdirSync(configDir, { recursive: true })
   fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify({ codex }))
   const dataDir = path.join(root, 'data')
@@ -412,8 +412,8 @@ test('ABI 2 shared single-writer: runVmTestChat never refreshes RT or writes cod
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-test-chat-abi2-sw-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedCodexVm(root)
-  fs.mkdirSync(path.join(root, 'src', 'config'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'src', 'config', 'routing.json'), '{}')
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'config', 'routing.json'), '{}')
   const credPath = path.join(root, 'vms', 'vm-codex-01', 'codex-credentials.json')
   const beforeRaw = fs.readFileSync(credPath, 'utf8')
   let loopbackHits = 0

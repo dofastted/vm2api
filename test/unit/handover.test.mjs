@@ -303,7 +303,7 @@ test('every leader background setInterval in server.mjs stops on handover instea
   assert.ok(block.includes('onLeaderStop(() => stopDashboardAggregator())'))
   assert.ok(
     src.includes("runAtActivation('gateway-public-config'"),
-    'standby must not overwrite shared src/config/gateway-v2.public.json before activation',
+    'standby must not overwrite shared config/gateway-v2.public.json before activation',
   )
   assert.ok(
     src.includes("{ name: 'redaction', fn: () => stopRedaction() }"),

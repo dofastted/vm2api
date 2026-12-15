@@ -303,8 +303,8 @@ entry=$(awk '$1 == "source:" {src = $2} $1 == "target:" && $2 == "/usr/local/bin
 # 新表/小表建索引或 *_notx.sql CONCURRENTLY 索引，见 migration-guard.mjs）照常蓝绿；
 # 其余破坏性/阻塞性迁移或 BG_ADDITIVE_MIGRATIONS=0 时退回停机重启
 dc "$new" pull -q "$BG_SERVICE" || true
-mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
-mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
+mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/migrations 2>/dev/null || ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
+mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/migrations 2>/dev/null || ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
 added=$(comm -13 <(echo "$mig_old") <(echo "$mig_new"))
 if [[ -n $added ]]; then
   log "new image adds migrations: $(echo "$added" | tr '\n' ' ')"

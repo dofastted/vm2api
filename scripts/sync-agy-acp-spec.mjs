@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Validate and sync the Gemini / CRAGGemini ACP protocol SSOT spec
- * (`src/config/agy-acp-spec.json`, mirrored byte-identically into
+ * (`config/agy-acp-spec.json`, mirrored byte-identically into
  * `antigravity-cli-proxy/src/acp_spec.json`).
  *
  * Usage:
@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const REPO_ROOT = path.resolve(__dirname, '..')
-const DEFAULT_SPEC_PATH = path.join(REPO_ROOT, 'src', 'config', 'agy-acp-spec.json')
+const DEFAULT_SPEC_PATH = path.join(REPO_ROOT, 'config', 'agy-acp-spec.json')
 
 const SCHEMA_VERSION = 1
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$/

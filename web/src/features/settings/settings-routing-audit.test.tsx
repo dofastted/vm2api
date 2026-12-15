@@ -359,7 +359,7 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
     expect(FAILOVER_DEFAULTS.max_account_switches).toBe(3)
     const shipped = JSON.parse(
       readFileSync(
-        new URL('../../../../src/config/routing.json', import.meta.url),
+        new URL('../../../../config/routing.json', import.meta.url),
         'utf8'
       )
     )

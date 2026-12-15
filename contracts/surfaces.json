@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "File-level business surface & runtime classification for the Node-to-Rust migration. Every file under src/ (excluding local-only gitignored secrets like src/lib/oauth/auth.js), every Rust crate under scheduler/crates/, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under scheduler/crates; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing). composition_roots are the only files allowed to import every surface (they wire the process together) and nothing may import them; node_shared_core is the leaf layer and must not import any surface. scripts/ci/check-surfaces.mjs enforces completeness and the per-surface freeze rule.",
+ "doc": "File-level business surface & runtime classification for the Node-to-Rust migration. Every file under src/ (excluding local-only gitignored secrets like src/lib/oauth/auth.js), every Rust crate under crates/<domain>/<crate>, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under crates/; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing). composition_roots are the only files allowed to import every surface (they wire the process together) and nothing may import them; node_shared_core is the leaf layer and must not import any surface. scripts/ci/check-surfaces.mjs enforces completeness and the per-surface freeze rule.",
  "states": ["node", "porting", "rust-canary", "rust", "retired"],
  "shared_runtime": {
   "composition_roots": [
@@ -36,9 +36,9 @@
    "src/lib/http/respond.mjs"
   ],
   "shared_schema_and_config": [
-   "src/config/",
-   "src/lib/db/pg/migrations-runner.mjs",
-   "src/lib/db/pg/pg-migrations/"
+   "config/",
+   "migrations/",
+   "src/lib/db/pg/migrations-runner.mjs"
   ],
   "retained_go": [
    "worker/",

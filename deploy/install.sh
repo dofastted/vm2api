@@ -977,7 +977,7 @@ fetch_release_files() {
     fi
   fi
   mkdir -p "${INSTALL_DIR}/vms" "${INSTALL_DIR}/data" "${INSTALL_DIR}/bin" \
-    "${INSTALL_DIR}/share" "${INSTALL_DIR}/store" "${INSTALL_DIR}/src/config"
+    "${INSTALL_DIR}/share" "${INSTALL_DIR}/store" "${INSTALL_DIR}/config"
 }
 
 fetch_gemini_host_file() {
@@ -2130,7 +2130,21 @@ source_upgrade_begin() {
 # Tracked defaults that the panel rewrites at runtime. A plain checkout refuses to switch when the
 # operator edited one of them and the release changed it too, so set the edit aside, let the checkout
 # take the release version, then put the edit back (the loader merges new defaults over it).
-OPERATOR_CONFIG_FILES='src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
+OPERATOR_CONFIG_FILES='config/routing.json config/intercept-rules.json config/distill-rules.json src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
+
+operator_config_target_path() {
+  local f="$1" migrated
+  case "$f" in
+    src/config/*)
+      migrated="config/${f#src/config/}"
+      if [ ! -f "$INSTALL_DIR/$f" ] && [ -f "$INSTALL_DIR/$migrated" ]; then
+        printf '%s' "$migrated"
+        return 0
+      fi
+      ;;
+  esac
+  printf '%s' "$f"
+}
 
 operator_config_set_aside() {
   local f dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
@@ -2144,19 +2158,21 @@ operator_config_set_aside() {
 }
 
 operator_config_put_back() {
-  local f dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
+  local f dest dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
   for f in $OPERATOR_CONFIG_FILES; do
     [ -f "$dir/$f" ] || continue
-    cp -p "$dir/$f" "$INSTALL_DIR/$f" || return 1
-    warn "保留了被运维修改的 $f（新版本也改了它）"
+    dest="$(operator_config_target_path "$f")"
+    cp -p "$dir/$f" "$INSTALL_DIR/$dest" || return 1
+    warn "保留了被运维修改的 $dest（新版本也改了它）"
   done
 }
 
 operator_config_reset_to_index() {
-  local f dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
+  local f dest dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
   for f in $OPERATOR_CONFIG_FILES; do
     [ -f "$dir/$f" ] || continue
-    git -C "$INSTALL_DIR" checkout -- "$f" || return 1
+    dest="$(operator_config_target_path "$f")"
+    git -C "$INSTALL_DIR" checkout -- "$dest" || return 1
   done
 }
 
@@ -2217,8 +2233,8 @@ checkout_tag() {
   commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')" || return 1
   source_staged_checkout_safe "$commit" && source_environment_checkout_safe "$commit" || return 1
   # Protocol tables must match their release; do not carry locally edited specs.
-  git diff --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json &&
-    git diff --cached --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json || {
+  git diff --quiet -- config/claude-code-spec.json config/agy-acp-spec.json src/config/claude-code-spec.json src/config/agy-acp-spec.json &&
+    git diff --cached --quiet -- config/claude-code-spec.json config/agy-acp-spec.json src/config/claude-code-spec.json src/config/agy-acp-spec.json || {
       err "协议配置有本地修改，请先处理后再升级"; return 1;
     }
   operator_config_set_aside "$(git rev-parse HEAD)" "$commit" || return 1

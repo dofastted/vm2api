@@ -143,10 +143,7 @@ test('request_attempts.cooldown_until normalizes legacy ISO-8601 strings to inte
 
 test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs and request_attempts columns', () => {
   const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..')
-  const pgSql = fs.readFileSync(
-    path.join(root, 'src/lib/db/pg/pg-migrations/006_log_error_details_and_hop_correlation.sql'),
-    'utf8',
-  )
+  const pgSql = fs.readFileSync(path.join(root, 'migrations/006_log_error_details_and_hop_correlation.sql'), 'utf8')
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-069-parity-'))
   try {
     const db = createFrozenSqliteDatabase(path.join(tmpDir, 'kin.db'))
@@ -185,19 +182,13 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
       assert.match(pgSql, new RegExp(`ALTER TABLE request_attempts ADD COLUMN IF NOT EXISTS ${col}\\b`))
     }
 
-    const pgAdvisorSql = fs.readFileSync(
-      path.join(root, 'src/lib/db/pg/pg-migrations/007_usage_logs_advisor_billing.sql'),
-      'utf8',
-    )
+    const pgAdvisorSql = fs.readFileSync(path.join(root, 'migrations/007_usage_logs_advisor_billing.sql'), 'utf8')
     for (const col of ['advisor_usage', 'advisor_cost']) {
       assert.ok(usageCols.has(col), `SQLite usage_logs missing ${col}`)
       assert.match(pgAdvisorSql, new RegExp(`ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS ${col}\\b`))
     }
 
-    const pgDailySql = fs.readFileSync(
-      path.join(root, 'src/lib/db/pg/pg-migrations/018_vm_daily_session_creations.sql'),
-      'utf8',
-    )
+    const pgDailySql = fs.readFileSync(path.join(root, 'migrations/018_vm_daily_session_creations.sql'), 'utf8')
     for (const col of ['platform', 'account_key', 'day_key', 'session_id', 'vm_id', 'created_at']) {
       assert.ok(dailyCols.has(col), `SQLite vm_daily_session_creations missing ${col}`)
       assert.match(pgDailySql, new RegExp(`\\b${col}\\b`))
@@ -206,7 +197,7 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
     assert.match(pgDailySql, /idx_vm_daily_session_creations_created/i)
 
     const pgSlotLcSql = fs.readFileSync(
-      path.join(root, 'src/lib/db/pg/pg-migrations/019_slot_identities_and_credential_lifecycles.sql'),
+      path.join(root, 'migrations/019_slot_identities_and_credential_lifecycles.sql'),
       'utf8',
     )
     for (const col of [
@@ -278,7 +269,7 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
     assert.match(pgSlotLcSql, /idx_cred_lc_provider_status/i)
 
     const pgLcMetaSql = fs.readFileSync(
-      path.join(root, 'src/lib/db/pg/pg-migrations/025_credential_lifecycle_events_and_meta.sql'),
+      path.join(root, 'migrations/025_credential_lifecycle_events_and_meta.sql'),
       'utf8',
     )
     for (const col of ['owner_user_id', 'load_source', 'end_detail', 'actor']) {

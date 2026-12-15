@@ -31,7 +31,14 @@ export const ENVELOPE_NEEDLES = Object.freeze(['Persistable response items'])
  */
 export const HARD_DISTILL_PATTERNS = Object.freeze([])
 
-const DEFAULT_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../config/distill-rules.json')
+const __distillDir = path.dirname(fileURLToPath(import.meta.url))
+const ROOT_DEFAULT_FILE = path.resolve(__distillDir, '../../../config/distill-rules.json')
+const LEGACY_DEFAULT_FILE = path.resolve(__distillDir, '../../config/distill-rules.json')
+const DEFAULT_FILE = fs.existsSync(ROOT_DEFAULT_FILE)
+  ? ROOT_DEFAULT_FILE
+  : fs.existsSync(LEGACY_DEFAULT_FILE)
+    ? LEGACY_DEFAULT_FILE
+    : ROOT_DEFAULT_FILE
 
 function blankDistillRules() {
   return {

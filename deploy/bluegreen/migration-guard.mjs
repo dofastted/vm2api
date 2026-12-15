@@ -301,7 +301,8 @@ async function main() {
   const root = process.env.BG_PROJECT_ROOT || '/opt/vm2api'
   const indexMaxRows = parseIndexMaxRows(process.env.BG_MIGRATION_INDEX_MAX_ROWS)
   const engine = await resolveEngine(root)
-  const migDir = path.join(root, 'src/lib/db/pg/pg-migrations')
+  const rootMigDir = path.join(root, 'migrations')
+  const migDir = fs.existsSync(rootMigDir) ? rootMigDir : path.join(root, 'src/lib/db/pg/pg-migrations')
   const names = process.argv.slice(2).filter((n) => /^\d+.*\.sql$/.test(n))
   const files = names
     .filter((n) => fs.existsSync(path.join(migDir, n)))

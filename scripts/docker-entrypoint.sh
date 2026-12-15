@@ -41,14 +41,14 @@ if [ "$MODE" = run ] && [ "$STANDBY" = 0 ]; then
 fi
 mkdir -p "$ROOT/vms" "$ROOT/bin"
 
-# 镜像安装没有仓库 checkout：把镜像内默认配置补进被 bind-mount 覆盖的 src/config。
+# 镜像安装没有仓库 checkout：把镜像内默认配置补进被 bind-mount 覆盖的 config（兼容旧宿主 src/config）。
 # claude-code-spec.json 是随版本发行的只读协议规范，升级时必须原子覆盖；其余运维配置保留已有文件。
-mkdir -p "$ROOT/src/config"
-if [ -d /opt/vm2api/image-config ]; then
+sync_config_dir() {
+  cfg_dir="$1"
   for f in /opt/vm2api/image-config/*; do
     [ -f "$f" ] || continue
     base="$(basename "$f")"
-    dest="$ROOT/src/config/$base"
+    dest="$cfg_dir/$base"
     if [ "$base" = "claude-code-spec.json" ]; then
       if [ "$STANDBY" = 0 ]; then
         cp "$f" "$dest.new"
@@ -58,6 +58,13 @@ if [ -d /opt/vm2api/image-config ]; then
       [ -f "$dest" ] || cp "$f" "$dest"
     fi
   done
+}
+mkdir -p "$ROOT/config"
+if [ -d /opt/vm2api/image-config ]; then
+  sync_config_dir "$ROOT/config"
+  if [ -d "$ROOT/src/config" ]; then
+    sync_config_dir "$ROOT/src/config"
+  fi
 fi
 
 # ARM64 主机上 slot 是 amd64，依赖宿主 qemu-x86_64 binfmt handler（重启后可能丢失）。
