@@ -121,6 +121,17 @@ pub fn get_live_session_stick(
             return Some(entry.clone());
         }
     }
+    // Backward-compatible fallback for pre-upgrade hydrated bindings persisted without `api_key_id`.
+    // Never matches another tenant's non-empty `api_key_id`.
+    if !key.api_key_id.is_empty() {
+        let legacy_unscoped =
+            ScopedSessionKey::new(&key.pool_id, key.model_family, &key.session_id);
+        if let Some(entry) = sticks.get(&legacy_unscoped) {
+            if now_ms <= entry.expires_at_ms {
+                return Some(entry.clone());
+            }
+        }
+    }
     None
 }
 
@@ -130,18 +141,22 @@ pub fn get_live_session_stick_with_legacy(
     sticks: &DashMap<ScopedSessionKey, SessionStick>,
     pool_id: &PoolId,
     model_family: scheduler_proto::ModelFamily,
+    api_key_id: &str,
     session_id: &CompactString,
     legacy_session_id: Option<&CompactString>,
     now_ms: u64,
 ) -> Option<(SessionStick, bool)> {
-    let primary_key = ScopedSessionKey::new(pool_id, model_family, session_id);
+    let primary_key = ScopedSessionKey::for_api_key(pool_id, model_family, api_key_id, session_id);
     if let Some(stick) = get_live_session_stick(sticks, &primary_key, now_ms) {
         return Some((stick, false));
     }
     let legacy = legacy_session_id
         .map(|s| s.as_str().trim())
         .filter(|s| !s.is_empty() && *s != session_id.as_str())?;
-    let legacy_key = ScopedSessionKey::new(pool_id, model_family, legacy);
+    let legacy_key = ScopedSessionKey::for_api_key(pool_id, model_family, api_key_id, legacy);
+    if legacy_key == primary_key {
+        return None;
+    }
     get_live_session_stick(sticks, &legacy_key, now_ms).map(|stick| (stick, true))
 }
 
@@ -218,6 +233,7 @@ pub fn locate_existing_session_pool<'a>(
             session_sticks,
             &start_pool.id,
             req.model_family,
+            &req.api_key_scope.api_key_id,
             &req.session_id,
             req.legacy_session_id.as_ref(),
             now_ms,
@@ -251,6 +267,7 @@ pub fn locate_existing_session_pool<'a>(
                 session_sticks,
                 &next_pool.id,
                 req.model_family,
+                &req.api_key_scope.api_key_id,
                 &req.session_id,
                 req.legacy_session_id.as_ref(),
                 now_ms,

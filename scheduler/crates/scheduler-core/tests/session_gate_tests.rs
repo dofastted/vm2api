@@ -471,7 +471,7 @@ async fn switch_keeps_session_gate_locked_until_final_release() {
         resp
     });
 
-    let gk = ScopedSessionKey::new("pool_1", ModelFamily::Claude, sid);
+    let gk = ScopedSessionKey::for_api_key("pool_1", ModelFamily::Claude, "key_1", sid);
     while engine.session_gates.peek(&gk).1 < 1 {
         tokio::task::yield_now().await;
     }
@@ -563,7 +563,7 @@ async fn switch_failure_exhausted_releases_session_gate_and_wakes_r2() {
             .await
     });
 
-    let gk = ScopedSessionKey::new("pool_1", ModelFamily::Claude, sid);
+    let gk = ScopedSessionKey::for_api_key("pool_1", ModelFamily::Claude, "key_1", sid);
     while engine.session_gates.peek(&gk).1 < 1 {
         tokio::task::yield_now().await;
     }
@@ -1237,7 +1237,7 @@ async fn zero_session_queue_timeout_falls_back_to_default_and_waits_cleanly() {
     req2.min_config_version = 2;
     let h2 = tokio::spawn(async move { eng2.acquire(req2).await });
 
-    let gk = ScopedSessionKey::new("pool_1", ModelFamily::Claude, sid);
+    let gk = ScopedSessionKey::for_api_key("pool_1", ModelFamily::Claude, "key_1", sid);
     while engine.session_gates.peek(&gk).1 < 1 {
         tokio::task::yield_now().await;
     }
@@ -2047,4 +2047,52 @@ async fn explain_queue_kind_reports_capacity_and_switch_waits() {
         release_ok_lease(&engine, l.lease_id.clone());
     }
     assert_eq!(engine.health().active_leases, 0);
+}
+
+#[tokio::test]
+async fn distinct_api_keys_sharing_same_session_id_do_not_collide_in_gate_or_sticky() {
+    let engine = build_two_node_engine();
+    let shared_sid = "default";
+
+    let mut req_a1 = make_req("req_alpha_1", "pool_1", ModelFamily::Claude, shared_sid);
+    req_a1.api_key_scope.api_key_id = CompactString::const_new("key_alpha");
+    let lease_a1 = engine.acquire(req_a1).await.unwrap();
+
+    // A second tenant using a DIFFERENT api_key_id with the EXACT SAME raw session_id ("default")
+    // MUST acquire concurrently without blocking on key_alpha's SessionGate.
+    let mut req_b1 = make_req("req_beta_1", "pool_1", ModelFamily::Claude, shared_sid);
+    req_b1.api_key_scope.api_key_id = CompactString::const_new("key_beta");
+    let lease_b1 = tokio::time::timeout(Duration::from_millis(200), engine.acquire(req_b1))
+        .await
+        .expect("distinct api_key_id must not block on another tenant's SessionGate")
+        .unwrap();
+    assert_eq!(lease_b1.session_gate_wait_ms, 0);
+    assert_ne!(
+        lease_a1.selected_node.node_key,
+        lease_b1.selected_node.node_key
+    );
+
+    release_ok_lease(&engine, lease_a1.lease_id.clone());
+    release_ok_lease(&engine, lease_b1.lease_id.clone());
+
+    // Follow-up turns for each API key MUST stick independently to their own L1 pinned node.
+    let mut req_a2 = make_req("req_alpha_2", "pool_1", ModelFamily::Claude, shared_sid);
+    req_a2.api_key_scope.api_key_id = CompactString::const_new("key_alpha");
+    let lease_a2 = engine.acquire(req_a2).await.unwrap();
+    assert_eq!(
+        lease_a2.selected_node.node_key,
+        lease_a1.selected_node.node_key
+    );
+
+    let mut req_b2 = make_req("req_beta_2", "pool_1", ModelFamily::Claude, shared_sid);
+    req_b2.api_key_scope.api_key_id = CompactString::const_new("key_beta");
+    let lease_b2 = engine.acquire(req_b2).await.unwrap();
+    assert_eq!(
+        lease_b2.selected_node.node_key,
+        lease_b1.selected_node.node_key
+    );
+
+    release_ok_lease(&engine, lease_a2.lease_id);
+    release_ok_lease(&engine, lease_b2.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
 }

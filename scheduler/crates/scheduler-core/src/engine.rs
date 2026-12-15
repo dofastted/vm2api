@@ -413,10 +413,10 @@ pub struct SchedulerEngine {
     pub session_gates: Arc<SessionGateTable>,
     nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
-    /// O(1) secondary index `(model_family, session_id) -> latest stick`,
+    /// O(1) secondary index `(model_family, api_key_id, session_id) -> latest stick`,
     /// eliminating full-table `session_sticks` scans in `resolve_prior_session_stick`
     /// and `resolve_parent_node_key`.
-    session_latest_stick: DashMap<(ModelFamily, CompactString), LatestSessionStick>,
+    session_latest_stick: DashMap<(ModelFamily, CompactString, CompactString), LatestSessionStick>,
     machine_sticks: DashMap<ScopedMachineKey, MachineStick>,
     reset_watermarks: DashMap<CompactString, StickyResetWatermarkDto>,
     swrr_states: DashMap<TierBucketKey, Mutex<SwrrRound>>,
@@ -1180,6 +1180,7 @@ impl SchedulerEngine {
     fn record_latest_session_stick(
         &self,
         model_family: ModelFamily,
+        api_key_id: &CompactString,
         session_id: &CompactString,
         pool_id: &PoolId,
         node_key: &NodeKey,
@@ -1190,7 +1191,7 @@ impl SchedulerEngine {
         if session_id.is_empty() {
             return;
         }
-        let idx_key = (model_family, session_id.clone());
+        let idx_key = (model_family, api_key_id.clone(), session_id.clone());
         let next = LatestSessionStick {
             pool_id: pool_id.clone(),
             node_key: node_key.clone(),
@@ -1668,6 +1669,7 @@ impl SchedulerEngine {
                     let stick = SessionStick::from_dto(binding);
                     self.record_latest_session_stick(
                         binding.model_family,
+                        &key.api_key_id,
                         &binding.identity_id,
                         &binding.pool_id,
                         &binding.node_key,
@@ -1902,6 +1904,7 @@ impl SchedulerEngine {
                     let stick = SessionStick::from_dto(binding);
                     self.record_latest_session_stick(
                         binding.model_family,
+                        &key.api_key_id,
                         &binding.identity_id,
                         &binding.pool_id,
                         &binding.node_key,
@@ -2493,7 +2496,12 @@ impl SchedulerEngine {
         //    Empty/whitespace `session_id` bypasses SessionGate (matching sticky/recent-session
         //    guards) so sessionless requests never serialize an entire `(pool, model_family)`.
         let has_session_id = !req.session_id.trim().is_empty();
-        let gate_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
+        let gate_key = ScopedSessionKey::for_api_key(
+            &start_pool.id,
+            req.model_family,
+            &req.api_key_scope.api_key_id,
+            &req.session_id,
+        );
         let t_gate = tokio::time::Instant::now();
         let gate_timeout_ms = if start_pool.session_queue_timeout_ms == 0 {
             scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
@@ -3382,7 +3390,12 @@ impl SchedulerEngine {
             prompt_mask_override: None,
             member_order: 0,
         };
-        let s_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
+        let s_key = ScopedSessionKey::for_api_key(
+            &start_pool.id,
+            req.model_family,
+            &req.api_key_scope.api_key_id,
+            &req.session_id,
+        );
         let now = self.now_ms();
         let mut no_gate: Option<GateHoldGuard> = None;
 
@@ -3463,7 +3476,12 @@ impl SchedulerEngine {
             && !req.skip_session_gate
             && !req.session_id.trim().is_empty()
         {
-            let gk = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
+            let gk = ScopedSessionKey::for_api_key(
+                &start_pool.id,
+                req.model_family,
+                &req.api_key_scope.api_key_id,
+                &req.session_id,
+            );
             let (busy, depth) = self.session_gates.peek(&gk);
             explain.set_gate_peek(busy, depth);
         }
@@ -3493,18 +3511,32 @@ impl SchedulerEngine {
             visited_pools.push(cur_pool.id.clone());
             explain.resolved_pool_id = cur_pool.id.clone();
 
-            let s_key = ScopedSessionKey::new(&cur_pool.id, req.model_family, &req.session_id);
+            let s_key = ScopedSessionKey::for_api_key(
+                &cur_pool.id,
+                req.model_family,
+                &req.api_key_scope.api_key_id,
+                &req.session_id,
+            );
             let legacy_key_opt = req
                 .legacy_session_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != req.session_id.as_str())
-                .map(|lid| ScopedSessionKey::new(&cur_pool.id, req.model_family, lid));
+                .map(|lid| {
+                    ScopedSessionKey::for_api_key(
+                        &cur_pool.id,
+                        req.model_family,
+                        &req.api_key_scope.api_key_id,
+                        lid,
+                    )
+                })
+                .filter(|lk| *lk != s_key);
             let (own_stick, hit_legacy_stick) = if cur_pool.session_sticky_enabled {
                 match affinity::get_live_session_stick_with_legacy(
                     &self.session_sticks,
                     &cur_pool.id,
                     req.model_family,
+                    &req.api_key_scope.api_key_id,
                     &req.session_id,
                     req.legacy_session_id.as_ref(),
                     now,
@@ -3530,7 +3562,12 @@ impl SchedulerEngine {
                     return None;
                 }
                 let pid = req.parent_session_id.as_deref().filter(|s| !s.is_empty())?;
-                let p_key = ScopedSessionKey::new(&cur_pool.id, req.model_family, pid);
+                let p_key = ScopedSessionKey::for_api_key(
+                    &cur_pool.id,
+                    req.model_family,
+                    &req.api_key_scope.api_key_id,
+                    pid,
+                );
                 affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
                     .map(|s| s.pinned_node)
             });
@@ -3561,7 +3598,14 @@ impl SchedulerEngine {
                     .parent_session_id
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .map(|pid| ScopedSessionKey::new(&cur_pool.id, req.model_family, pid));
+                    .map(|pid| {
+                        ScopedSessionKey::for_api_key(
+                            &cur_pool.id,
+                            req.model_family,
+                            &req.api_key_scope.api_key_id,
+                            pid,
+                        )
+                    });
                 for cand in &mut admitted {
                     if cand.metrics.occupied_seats > 0 {
                         if let Some(rt) = cand.node_rt.as_deref() {
@@ -3635,7 +3679,14 @@ impl SchedulerEngine {
                         .parent_session_id
                         .as_deref()
                         .filter(|s| !s.is_empty())
-                        .map(|pid| ScopedSessionKey::new(&cur_pool.id, req.model_family, pid));
+                        .map(|pid| {
+                            ScopedSessionKey::for_api_key(
+                                &cur_pool.id,
+                                req.model_family,
+                                &req.api_key_scope.api_key_id,
+                                pid,
+                            )
+                        });
                     idle_first::compute(
                         &admitted,
                         &self.nodes,
@@ -4194,8 +4245,12 @@ impl SchedulerEngine {
                     } else if let Some(parent_sid) =
                         req.parent_session_id.as_deref().filter(|s| !s.is_empty())
                     {
-                        let p_key =
-                            ScopedSessionKey::new(&cur_pool.id, req.model_family, parent_sid);
+                        let p_key = ScopedSessionKey::for_api_key(
+                            &cur_pool.id,
+                            req.model_family,
+                            &req.api_key_scope.api_key_id,
+                            parent_sid,
+                        );
                         let parent_node_key =
                             affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
                                 .map(|s| s.pinned_node)
@@ -4775,7 +4830,14 @@ impl SchedulerEngine {
             .parent_session_id
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|pid| ScopedSessionKey::new(&pool.id, req.model_family, pid));
+            .map(|pid| {
+                ScopedSessionKey::for_api_key(
+                    &pool.id,
+                    req.model_family,
+                    &req.api_key_scope.api_key_id,
+                    pid,
+                )
+            });
 
         // Claim the pool-level probeOne throttle slot BEFORE taking `NodeMutable` (zero nested
         // locks). Automatically rolls back via `Drop` if node/daily reservation fails below.
@@ -5759,8 +5821,12 @@ impl SchedulerEngine {
             return Some((s.pinned_node, s.generation));
         }
         if *origin_pool_id != s_key.pool_id {
-            let origin_key =
-                ScopedSessionKey::new(origin_pool_id, s_key.model_family, &s_key.session_id);
+            let origin_key = ScopedSessionKey::for_api_key(
+                origin_pool_id,
+                s_key.model_family,
+                &s_key.api_key_id,
+                &s_key.session_id,
+            );
             if let Some(s) =
                 affinity::get_live_session_stick(&self.session_sticks, &origin_key, now)
             {
@@ -5770,15 +5836,32 @@ impl SchedulerEngine {
         if s_key.session_id.is_empty() {
             return None;
         }
-        let idx_key = (s_key.model_family, s_key.session_id.clone());
-        self.session_latest_stick.get(&idx_key).and_then(|entry| {
+        let idx_key = (
+            s_key.model_family,
+            s_key.api_key_id.clone(),
+            s_key.session_id.clone(),
+        );
+        if let Some(found) = self.session_latest_stick.get(&idx_key).and_then(|entry| {
             let v = entry.value();
-            if now <= v.expires_at_ms {
-                Some((v.node_key.clone(), v.generation))
-            } else {
-                None
-            }
-        })
+            (now <= v.expires_at_ms).then(|| (v.node_key.clone(), v.generation))
+        }) {
+            return Some(found);
+        }
+        if !s_key.api_key_id.is_empty() {
+            let legacy_idx = (
+                s_key.model_family,
+                CompactString::const_new(""),
+                s_key.session_id.clone(),
+            );
+            return self
+                .session_latest_stick
+                .get(&legacy_idx)
+                .and_then(|entry| {
+                    let v = entry.value();
+                    (now <= v.expires_at_ms).then(|| (v.node_key.clone(), v.generation))
+                });
+        }
+        None
     }
 
     /// O(1) parent session node lookup (zero `session_sticks` full-table scan!).
@@ -5793,7 +5876,12 @@ impl SchedulerEngine {
             return Some(s.pinned_node);
         }
         if *origin_pool_id != pk.pool_id {
-            let origin_pk = ScopedSessionKey::new(origin_pool_id, pk.model_family, &pk.session_id);
+            let origin_pk = ScopedSessionKey::for_api_key(
+                origin_pool_id,
+                pk.model_family,
+                &pk.api_key_id,
+                &pk.session_id,
+            );
             if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, &origin_pk, now)
             {
                 return Some(s.pinned_node);
@@ -5802,15 +5890,32 @@ impl SchedulerEngine {
         if pk.session_id.is_empty() {
             return None;
         }
-        let idx_key = (pk.model_family, pk.session_id.clone());
-        self.session_latest_stick.get(&idx_key).and_then(|entry| {
+        let idx_key = (
+            pk.model_family,
+            pk.api_key_id.clone(),
+            pk.session_id.clone(),
+        );
+        if let Some(found) = self.session_latest_stick.get(&idx_key).and_then(|entry| {
             let v = entry.value();
-            if now <= v.expires_at_ms {
-                Some(v.node_key.clone())
-            } else {
-                None
-            }
-        })
+            (now <= v.expires_at_ms).then(|| v.node_key.clone())
+        }) {
+            return Some(found);
+        }
+        if !pk.api_key_id.is_empty() {
+            let legacy_idx = (
+                pk.model_family,
+                CompactString::const_new(""),
+                pk.session_id.clone(),
+            );
+            return self
+                .session_latest_stick
+                .get(&legacy_idx)
+                .and_then(|entry| {
+                    let v = entry.value();
+                    (now <= v.expires_at_ms).then(|| v.node_key.clone())
+                });
+        }
+        None
     }
 
     /// Fast empty-map short-circuit avoids 4x `format!()` allocations on hot path!
@@ -5940,12 +6045,16 @@ impl SchedulerEngine {
                     .legacy_session_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != slot.session_key.session_id.as_str())?;
-                let legacy_key = ScopedSessionKey::new(
+                    .filter(|s| !s.is_empty() && *s != req.session_id.as_str())?;
+                let legacy_key = ScopedSessionKey::for_api_key(
                     &slot.session_key.pool_id,
                     slot.session_key.model_family,
+                    &req.api_key_scope.api_key_id,
                     lid,
                 );
+                if legacy_key == slot.session_key {
+                    return None;
+                }
                 self.resolve_prior_session_stick(&legacy_key, &req.origin_pool_id, now)
             });
         let prior_node_key = prior_info.as_ref().map(|(nk, _)| nk.clone());
@@ -6282,6 +6391,7 @@ impl SchedulerEngine {
                 }
                 self.record_latest_session_stick(
                     s_key.model_family,
+                    &s_key.api_key_id,
                     &s_key.session_id,
                     &s_key.pool_id,
                     &pinned_node,
@@ -6780,7 +6890,11 @@ impl SchedulerEngine {
                 if let Some((removed_k, removed_v)) = self.session_sticks.remove(&k) {
                     deleted += 1;
                     max_removed_gen = max_removed_gen.max(removed_v.generation);
-                    let idx_key = (removed_k.model_family, removed_k.session_id.clone());
+                    let idx_key = (
+                        removed_k.model_family,
+                        removed_k.api_key_id.clone(),
+                        removed_k.session_id.clone(),
+                    );
                     self.session_latest_stick
                         .remove_if(&idx_key, |_, v| v.pool_id == removed_k.pool_id);
                     self.remove_node_recent_session(&removed_v.pinned_node, &removed_k.session_id);

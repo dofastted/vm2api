@@ -431,11 +431,13 @@ pub enum ErrorClass {
     Unknown,
 }
 
-/// Pool + model_family isolated session key used by both SessionGate and L1 session_sticks.
+/// Pool + model_family + api_key_id isolated session key used by both SessionGate and L1 session_sticks.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct ScopedSessionKey {
     pub pool_id: PoolId,
     pub model_family: ModelFamily,
+    #[serde(default, skip_serializing_if = "CompactString::is_empty")]
+    pub api_key_id: CompactString,
     pub session_id: CompactString,
 }
 
@@ -448,6 +450,23 @@ impl ScopedSessionKey {
         Self {
             pool_id: CompactString::from(pool_id.as_ref()),
             model_family,
+            api_key_id: CompactString::const_new(""),
+            session_id: CompactString::from(session_id.as_ref()),
+        }
+    }
+
+    /// Build a tenant-isolated session key scoped by `(pool_id, model_family, api_key_id, session_id)`
+    /// while preserving the raw `session_id` for diagnostics, snapshots, and reset watermarks.
+    pub fn for_api_key(
+        pool_id: impl AsRef<str>,
+        model_family: ModelFamily,
+        api_key_id: &str,
+        session_id: impl AsRef<str>,
+    ) -> Self {
+        Self {
+            pool_id: CompactString::from(pool_id.as_ref()),
+            model_family,
+            api_key_id: CompactString::from(api_key_id.trim()),
             session_id: CompactString::from(session_id.as_ref()),
         }
     }
@@ -455,13 +474,24 @@ impl ScopedSessionKey {
 
 impl fmt::Display for ScopedSessionKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}:{}:{}",
-            self.pool_id,
-            self.model_family.as_str(),
-            self.session_id
-        )
+        if self.api_key_id.is_empty() {
+            write!(
+                f,
+                "{}:{}:{}",
+                self.pool_id,
+                self.model_family.as_str(),
+                self.session_id
+            )
+        } else {
+            write!(
+                f,
+                "{}:{}:{}:{}",
+                self.pool_id,
+                self.model_family.as_str(),
+                self.api_key_id,
+                self.session_id
+            )
+        }
     }
 }
 

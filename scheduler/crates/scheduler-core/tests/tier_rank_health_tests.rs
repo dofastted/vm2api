@@ -1219,7 +1219,7 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
     // Enqueue R2 on same session to verify PoisonAbort wakes R2!
     let eng_r2 = Arc::clone(&eng);
     let h_r2 = tokio::spawn(async move { eng_r2.acquire(req("req_follow", "p1", "m", sid)).await });
-    let gk = ScopedSessionKey::new("p1", ModelFamily::Claude, sid);
+    let gk = ScopedSessionKey::for_api_key("p1", ModelFamily::Claude, "k1", sid);
     while eng.session_gates.peek(&gk).1 < 1 {
         tokio::task::yield_now().await;
     }
@@ -1690,7 +1690,7 @@ async fn lease_ttl_expiration_releases_slot_and_session_gate_while_heartbeat_ren
     // Queue R2 on same session
     let eng2 = Arc::clone(&eng);
     let h2 = tokio::spawn(async move { eng2.acquire(req("r2", "p1", "m", "s_exp")).await });
-    let gk = ScopedSessionKey::new("p1", ModelFamily::Claude, "s_exp");
+    let gk = ScopedSessionKey::for_api_key("p1", ModelFamily::Claude, "k1", "s_exp");
     while eng.session_gates.peek(&gk).1 < 1 {
         tokio::task::yield_now().await;
     }

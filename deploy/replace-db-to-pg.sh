@@ -74,6 +74,8 @@ TARGET_IMAGE_TAG_ARG=""
 NEED_SQLITE_CATCHUP=0
 GEMINI_PG_ENV_FILE="${VM2API_GEMINI_PG_ENV_FILE:-/etc/vm2api/gemini-postgres.env}"
 GEMINI_PG_SCHEMA="${VM2API_GEMINI_PG_SCHEMA:-craggemini}"
+GEMINI_PG_USER="${VM2API_GEMINI_PG_USER:-craggemini_runtime}"
+GEMINI_PG_PASSWORD="${VM2API_GEMINI_PG_PASSWORD:-}"
 GEMINI_PG_SYNCED=0
 CHECK_DEPS_ONLY=0
 PREFLIGHT_ONLY=0
@@ -1695,28 +1697,137 @@ sync_gemini_postgres_env() {
     return 0
   fi
 
-  # Isolate CRAGGemini cg_* tables in dedicated schema so vm2api backup-core.mjs (public schema) never collides on restore.
-  if ! psql "$dsn" -v ON_ERROR_STOP=1 -Atqc "CREATE SCHEMA IF NOT EXISTS \"${GEMINI_PG_SCHEMA}\";" >/dev/null 2>&1; then
-    warn "目标 PG 账号缺少 CREATE SCHEMA 权限（无法创建 ${GEMINI_PG_SCHEMA} schema 隔离 cg_* 表），为防破坏 vm2api 备份恢复，已跳过自动写入 ${GEMINI_PG_ENV_FILE}；请手动预建 schema 或使用独立库。"
+  if ! [[ "$GEMINI_PG_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    warn "无效 CRAGGemini PG 角色名 (${GEMINI_PG_USER})，跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "缺少 python3，无法安全构造最小权限 CRAGGemini PG DSN，跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  local main_pg_user="" target_db=""
+  read -r main_pg_user target_db < <(python3 - "$dsn" <<'PY'
+import sys
+from urllib.parse import unquote, urlsplit
+parts = urlsplit(sys.argv[1])
+user = unquote(parts.username or "")
+db = unquote((parts.path or "").lstrip("/"))
+print(f"{user} {db}")
+PY
+)
+  if [ -z "$target_db" ] || ! [[ "$target_db" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+    warn "无法解析目标 PG 数据库名称，跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+  if [ -n "$main_pg_user" ] && [ "$GEMINI_PG_USER" = "$main_pg_user" ]; then
+    warn "安全门禁：CRAGGemini PG 角色 (${GEMINI_PG_USER}) 禁止复用主库高权限角色 (${main_pg_user})，已跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  local gemini_pg_pass="$GEMINI_PG_PASSWORD"
+  if [ -z "$gemini_pg_pass" ] && [ -f "$GEMINI_PG_ENV_FILE" ] && [ ! -L "$GEMINI_PG_ENV_FILE" ]; then
+    gemini_pg_pass="$(python3 - "$GEMINI_PG_ENV_FILE" "$GEMINI_PG_USER" <<'PY'
+import sys
+from urllib.parse import unquote, urlsplit
+env_path, want_user = sys.argv[1], sys.argv[2]
+try:
+    for line in open(env_path, encoding="utf-8", errors="ignore"):
+        line = line.strip()
+        if line.startswith("CRAGGEMINI_PG_URL="):
+            raw = line.split("=", 1)[1].strip().strip('"').strip("'")
+            p = urlsplit(raw)
+            if unquote(p.username or "") == want_user and p.password:
+                print(unquote(p.password), end="")
+                break
+except OSError:
+    pass
+PY
+)"
+  fi
+  if [ -z "$gemini_pg_pass" ]; then
+    gemini_pg_pass="$(gen_secret)"
+  fi
+
+  local esc_guser esc_gpass esc_gschema esc_gdb
+  esc_guser="${GEMINI_PG_USER//\'/\'\'}"
+  esc_gpass="${gemini_pg_pass//\'/\'\'}"
+  esc_gschema="${GEMINI_PG_SCHEMA//\'/\'\'}"
+  esc_gdb="${target_db//\'/\'\'}"
+
+  local provision_sql
+  provision_sql="$(cat <<SQL
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${esc_guser}') THEN
+    EXECUTE format('CREATE ROLE %I NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION LOGIN PASSWORD %L', '${esc_guser}', '${esc_gpass}');
+  ELSE
+    EXECUTE format('ALTER ROLE %I WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION LOGIN PASSWORD %L', '${esc_guser}', '${esc_gpass}');
+  END IF;
+END
+\$\$;
+CREATE SCHEMA IF NOT EXISTS "${GEMINI_PG_SCHEMA}";
+ALTER SCHEMA "${GEMINI_PG_SCHEMA}" OWNER TO "${GEMINI_PG_USER}";
+REVOKE ALL ON DATABASE "${target_db}" FROM "${GEMINI_PG_USER}";
+GRANT CONNECT ON DATABASE "${target_db}" TO "${GEMINI_PG_USER}";
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM "${GEMINI_PG_USER}";
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "${GEMINI_PG_USER}";
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "${GEMINI_PG_USER}";
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM "${GEMINI_PG_USER}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM "${GEMINI_PG_USER}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM "${GEMINI_PG_USER}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM "${GEMINI_PG_USER}";
+REVOKE ALL ON SCHEMA "${GEMINI_PG_SCHEMA}" FROM PUBLIC;
+GRANT USAGE, CREATE ON SCHEMA "${GEMINI_PG_SCHEMA}" TO "${GEMINI_PG_USER}";
+GRANT ALL ON ALL TABLES IN SCHEMA "${GEMINI_PG_SCHEMA}" TO "${GEMINI_PG_USER}";
+GRANT ALL ON ALL SEQUENCES IN SCHEMA "${GEMINI_PG_SCHEMA}" TO "${GEMINI_PG_USER}";
+ALTER ROLE "${GEMINI_PG_USER}" IN DATABASE "${target_db}" SET search_path = "${GEMINI_PG_SCHEMA}";
+SQL
+)"
+
+  # Provision dedicated least-privilege role scoped exclusively to ${GEMINI_PG_SCHEMA}.
+  # Never fall back to writing the high-privilege main vm2api PG_USER into gemini-postgres.env.
+  local provisioned=0
+  if [ "$EXTERNAL_PG" = 0 ] && [ "${PG_RUNTIME:-}" = "native" ] && id postgres >/dev/null 2>&1; then
+    if printf '%s\n' "$provision_sql" | su - postgres -c "psql -p \"${PG_PORT}\" -d \"${target_db}\" -v ON_ERROR_STOP=1" >/dev/null 2>&1; then
+      provisioned=1
+    fi
+  fi
+  if [ "$provisioned" = 0 ]; then
+    if printf '%s\n' "$provision_sql" | psql "$dsn" -v ON_ERROR_STOP=1 >/dev/null 2>&1; then
+      provisioned=1
+    fi
+  fi
+  if [ "$provisioned" != 1 ]; then
+    warn "目标 PG 账号无法创建最小权限 CRAGGemini 角色 (${GEMINI_PG_USER}) 或回收 public schema 权限；安全门禁禁止将主库高权限 DSN 写入 ${GEMINI_PG_ENV_FILE}，已跳过同步。请用 DBA 账号手工创建仅限 ${GEMINI_PG_SCHEMA} schema 的最小权限角色后配置 ${GEMINI_PG_ENV_FILE}。"
     return 0
   fi
 
   local gemini_dsn=""
-  if command -v python3 >/dev/null 2>&1; then
-    gemini_dsn="$(python3 - "$dsn" "$GEMINI_PG_SCHEMA" <<'PY'
+  gemini_dsn="$(python3 - "$dsn" "$GEMINI_PG_SCHEMA" "$GEMINI_PG_USER" "$gemini_pg_pass" <<'PY'
 import sys
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-dsn, schema = sys.argv[1], sys.argv[2]
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+dsn, schema, guser, gpass = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 parts = urlsplit(dsn)
+host = parts.hostname or "127.0.0.1"
+if ":" in host and not host.startswith("["):
+    host = f"[{host}]"
+hostport = f"{host}:{parts.port}" if parts.port is not None else host
+netloc = f"{quote(guser, safe='-._~')}:{quote(gpass, safe='-._~')}@{hostport}"
 q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != 'options']
 q.append(('options', f'-c search_path={schema}'))
-print(urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment)), end='')
+print(urlunsplit((parts.scheme, netloc, parts.path, urlencode(q), parts.fragment)), end='')
 PY
 )"
-  else
-    local sep="?"
-    [[ "$dsn" == *"?"* ]] && sep="&"
-    gemini_dsn="${dsn}${sep}options=-c%20search_path%3D${GEMINI_PG_SCHEMA}"
+
+  # Verify least-privilege enforcement on the newly provisioned role before writing env file.
+  local priv_check=""
+  priv_check="$(psql "$gemini_dsn" -Atqc "SELECT current_user, has_schema_privilege(current_user, 'public', 'USAGE'), has_schema_privilege(current_user, 'public', 'CREATE'), has_schema_privilege(current_user, '${esc_gschema}', 'CREATE');" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ "$priv_check" != "${GEMINI_PG_USER}|f|f|t" ]; then
+    warn "最小权限角色自检未通过（expected=${GEMINI_PG_USER}|f|f|t, actual=${priv_check:-empty}），拒绝写入 ${GEMINI_PG_ENV_FILE}"
+    return 0
   fi
 
   mkdir -p "$(dirname "$GEMINI_PG_ENV_FILE")"
@@ -1731,7 +1842,7 @@ PY
   chmod 0600 "$tmp_env"
   mv -f "$tmp_env" "$GEMINI_PG_ENV_FILE"
   GEMINI_PG_SYNCED=1
-  ok "已同步 Gemini Host PG18 配置（独立 schema=${GEMINI_PG_SCHEMA}）: ${GEMINI_PG_ENV_FILE}"
+  ok "已同步 Gemini Host PG18 最小权限配置（role=${GEMINI_PG_USER}, schema=${GEMINI_PG_SCHEMA}, public=revoked）: ${GEMINI_PG_ENV_FILE}"
 
   if systemctl is-active --quiet vm2api-gemini.service 2>/dev/null; then
     systemctl restart vm2api-gemini.service || warn "重启 vm2api-gemini.service 失败，请手动执行 systemctl restart vm2api-gemini.service"

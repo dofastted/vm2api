@@ -347,3 +347,21 @@ test('deploy/bluegreen/bg-deploy.sh guards PG migrations, uses --no-deps, and pr
   assert.doesNotMatch(script, /docker compose down --timeout 100/)
   assert.match(script, /docker stop -t 100 "\$BG_NAME"/)
 })
+
+test('deploy/replace-db-to-pg.sh provisions a least-privilege CRAGGemini PG role, revokes public schema, and fails closed without leaking main PG_USER', () => {
+  const script = fs.readFileSync(path.join(ROOT, 'deploy/replace-db-to-pg.sh'), 'utf8')
+  assert.match(script, /GEMINI_PG_USER="\$\{VM2API_GEMINI_PG_USER:-craggemini_runtime\}"/)
+  assert.match(script, /NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION LOGIN PASSWORD/)
+  assert.match(script, /REVOKE ALL ON SCHEMA public FROM PUBLIC;/)
+  assert.match(script, /REVOKE ALL ON SCHEMA public FROM "\$\{GEMINI_PG_USER\}";/)
+  assert.match(script, /REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "\$\{GEMINI_PG_USER\}";/)
+  assert.match(script, /ALTER SCHEMA "\$\{GEMINI_PG_SCHEMA\}" OWNER TO "\$\{GEMINI_PG_USER\}";/)
+  assert.match(
+    script,
+    /ALTER ROLE "\$\{GEMINI_PG_USER\}" IN DATABASE "\$\{target_db\}" SET search_path = "\$\{GEMINI_PG_SCHEMA\}";/,
+  )
+  assert.match(script, /has_schema_privilege\(current_user, 'public', 'USAGE'\)/)
+  assert.match(script, /"\$\{GEMINI_PG_USER\}\|f\|f\|t"/)
+  // Must refuse reusing the main vm2api DB user
+  assert.match(script, /"\$GEMINI_PG_USER" = "\$main_pg_user"/)
+})
