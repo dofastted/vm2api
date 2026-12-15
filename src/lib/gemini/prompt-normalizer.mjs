@@ -2218,17 +2218,36 @@ export function normalizeGeminiOutboundPrompt(
   const appliedRules = new Set()
   const scopesTouched = new Set()
   const charsBefore = measureTextBytes(body)
-  const wafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
+  const isZeroPreset = preset === 'zero'
+  const rawWafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  // Pure Google zero-injection: ALL system prompts (global + caller) go directly into the custom
+  // agent system prompt (`systemInstruction`), ignoring `strict_pure` / `keyword_replace` and
+  // `contents` placement while ALWAYS enforcing WAF third-party brand scrubbing.
+  const wafConfig = isZeroPreset ? { ...rawWafConfig, enabled: true, rewrite_agent_guidelines: true } : rawWafConfig
   const wafEnabled = wafConfig.enabled !== false
 
-  const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
-  const mode = normalizePromptNormalizationMode(policy?.normalization)
-  const inboundSystemMode = normalizeCragGeminiInboundSystemMode(
-    policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode,
-  )
-  const systemPlacementRequested = normalizeCragGeminiSystemPlacement(
+  const rawMode = normalizePromptNormalizationMode(policy?.normalization)
+  const mode = isZeroPreset && rawMode === 'off' ? 'auto' : rawMode
+  const inboundSystemMode = isZeroPreset
+    ? 'default'
+    : normalizeCragGeminiInboundSystemMode(policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode)
+  const rawSystemPlacement = normalizeCragGeminiSystemPlacement(
     policy?.systemPlacement ?? policy?.craggemini_system_placement,
   )
+  const supportsAcpCustomAgent = Boolean(
+    targetProtocolCapabilities?.acp_custom_agent_v1 || policy?.acpCustomAgentV1 || policy?.acp_custom_agent_v1,
+  )
+  const systemPlacementRequested = isZeroPreset ? 'system_prompt_append' : rawSystemPlacement
+  const effectivePolicy = isZeroPreset
+    ? {
+        ...policy,
+        inboundSystemMode: 'default',
+        craggemini_inbound_system_mode: 'default',
+        systemPlacement: 'system_prompt_append',
+        craggemini_system_placement: 'system_prompt_append',
+      }
+    : policy
   const systemPromptTagSpec = buildSystemPromptTagSpec(policy?.systemPromptTag ?? policy?.craggemini_system_prompt_tag)
   const effectiveAcpPolicy = resolveEffectiveAgyAcpPolicy({
     routingOverrides: acpOverrides,
@@ -2282,7 +2301,7 @@ export function normalizeGeminiOutboundPrompt(
   const callerRaw = splitLeadingGlobalPrompt(rawInboundSystem, globalPrompt, preNormGlobalBase)
   const hadTopLevelInboundSystem = Boolean(callerRaw && callerRaw.trim())
   const hadInboundSystem = hadTopLevelInboundSystem || hasLeadingAttachedInTurn1
-  const inboundPolicyResult = applyCragGeminiInboundSystemPolicy(callerRaw, policy, { headers })
+  const inboundPolicyResult = applyCragGeminiInboundSystemPolicy(callerRaw, effectivePolicy, { headers })
   const isAgyCliStrip = inboundPolicyResult.mode === 'agy_cli_strip'
   const stripInboundSystem = inboundPolicyResult.mode === 'strict_pure' || isAgyCliStrip
   if (inboundPolicyResult.changed || inboundPolicyResult.stripped) {
@@ -2774,10 +2793,16 @@ export function normalizeGeminiOutboundPrompt(
       tagSpec: systemPromptTagSpec,
     })
 
-    if (omitSystemPromptMode) {
+    if (omitSystemPromptMode && !(isZeroPreset && supportsAcpCustomAgent)) {
       delete finalOut.system_prompt_mode
+      delete finalOut.custom_agent_profile
     } else {
       finalOut.system_prompt_mode = preset
+      if (isZeroPreset && supportsAcpCustomAgent) {
+        finalOut.custom_agent_profile = classifyCustomAgentProfileForNode('gemini', cliFamily)
+      } else {
+        delete finalOut.custom_agent_profile
+      }
     }
     const charsAfter = measureTextBytes(finalOut)
     return {
@@ -2914,10 +2939,16 @@ export function normalizeGeminiOutboundPrompt(
     tagSpec: systemPromptTagSpec,
   })
 
-  if (omitSystemPromptMode) {
+  if (omitSystemPromptMode && !(isZeroPreset && supportsAcpCustomAgent)) {
     delete finalOut.system_prompt_mode
+    delete finalOut.custom_agent_profile
   } else {
     finalOut.system_prompt_mode = preset
+    if (isZeroPreset && supportsAcpCustomAgent) {
+      finalOut.custom_agent_profile = classifyCustomAgentProfileForNode('gemini', cliFamily)
+    } else {
+      delete finalOut.custom_agent_profile
+    }
   }
   const charsAfter = measureTextBytes(finalOut)
 
@@ -4030,7 +4061,20 @@ const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
   'restart_resume',
   'request_id',
   'system_prompt_mode',
+  'custom_agent_profile',
 ])
+
+function classifyCustomAgentProfileForNode(protocol, cliFamily) {
+  if (cliFamily === 'claude_code' || cliFamily === 'claude-code' || cliFamily === 'anthropic') {
+    return 'crag-software-agent'
+  }
+  if (cliFamily === 'codex' || cliFamily === 'codex_cli') {
+    return 'crag-terminal-agent'
+  }
+  if (protocol === 'anthropic') return 'crag-software-agent'
+  if (protocol === 'openai-responses') return 'crag-terminal-agent'
+  return 'crag-general-agent'
+}
 
 const STRIPPED_COSMETIC_KEYS = new Set([
   'safetySettings',
@@ -6777,13 +6821,28 @@ export function canonicalizeInboundForAntigravity(
   }
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
-  const mode = normalizePromptNormalizationMode(policy?.normalization)
-  const inboundSystemMode = normalizeCragGeminiInboundSystemMode(
-    policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode,
-  )
-  const systemPlacementRequested = normalizeCragGeminiSystemPlacement(
+  const isZeroPreset = preset === 'zero'
+  const rawMode = normalizePromptNormalizationMode(policy?.normalization)
+  const mode = isZeroPreset && rawMode === 'off' ? 'auto' : rawMode
+  const inboundSystemMode = isZeroPreset
+    ? 'default'
+    : normalizeCragGeminiInboundSystemMode(policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode)
+  const rawSystemPlacement = normalizeCragGeminiSystemPlacement(
     policy?.systemPlacement ?? policy?.craggemini_system_placement,
   )
+  const supportsAcpCustomAgent = Boolean(
+    targetProtocolCapabilities?.acp_custom_agent_v1 || policy?.acpCustomAgentV1 || policy?.acp_custom_agent_v1,
+  )
+  const systemPlacementRequested = isZeroPreset ? 'system_prompt_append' : rawSystemPlacement
+  const effectivePolicy = isZeroPreset
+    ? {
+        ...policy,
+        inboundSystemMode: 'default',
+        craggemini_inbound_system_mode: 'default',
+        systemPlacement: 'system_prompt_append',
+        craggemini_system_placement: 'system_prompt_append',
+      }
+    : policy
   const systemPromptTagSpec = buildSystemPromptTagSpec(policy?.systemPromptTag ?? policy?.craggemini_system_prompt_tag)
   const maxAttachedPromptBytes =
     Number.isInteger(policy?.maxAcpPromptTextBytes) && policy.maxAcpPromptTextBytes > 0
@@ -6791,8 +6850,14 @@ export function canonicalizeInboundForAntigravity(
       : effectiveAcpPolicy.maxAcpPromptTextBytes
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
-  const wafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  const rawWafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  const wafConfig = isZeroPreset ? { ...rawWafConfig, enabled: true, rewrite_agent_guidelines: true } : rawWafConfig
   const wafEnabled = wafConfig.enabled !== false
+  const rawPreWafCliFamily = detectCliFamily({
+    headers,
+    systemText: extractTopLevelSystemForProtocol(protocol, rawBody).slice(0, 4000),
+    firstUserText: '',
+  })
   const compiledCustom = wafEnabled ? compileWafCustomRules(wafConfig.custom_rules) : []
   const promptCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'prompt')
   const toolCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'tools')
@@ -6836,7 +6901,7 @@ export function canonicalizeInboundForAntigravity(
     const callerRaw = splitLeadingGlobalPrompt(rawInboundStatic, globalPrompt, getPreNormGlobalBase())
     const trimmedRaw = typeof callerRaw === 'string' ? callerRaw.trim() : ''
     if (trimmedRaw) hadInboundSystem = true
-    const policyRes = applyCragGeminiInboundSystemPolicy(callerRaw, policy, { headers })
+    const policyRes = applyCragGeminiInboundSystemPolicy(callerRaw, effectivePolicy, { headers })
     if (policyRes.agyCliDetected) agyCliAutoStripped = true
     if (policyRes.changed || policyRes.stripped) {
       activeScopes.add('system')
@@ -9885,9 +9950,13 @@ export function canonicalizeInboundForAntigravity(
     }
   }
 
-  // 6. Capability-gated `system_prompt_mode` (`0.5.7` requires it; `0.5.8+` `acp_admission_v1` forbids/deprecates it)
-  if (!targetSupportsAcpAdmission) {
+  // 6. Capability-gated `system_prompt_mode` (`0.5.7` requires it; `0.5.8+` `acp_admission_v1` forbids/deprecates it,
+  //    while `acp_custom_agent_v1` re-enables `"zero"` + brand-neutral `custom_agent_profile`).
+  if (!targetSupportsAcpAdmission || (isZeroPreset && supportsAcpCustomAgent)) {
     out.system_prompt_mode = preset
+    if (isZeroPreset && supportsAcpCustomAgent) {
+      out.custom_agent_profile = classifyCustomAgentProfileForNode(protocol, rawPreWafCliFamily)
+    }
   }
 
   const cliFamily = detectCliFamily({

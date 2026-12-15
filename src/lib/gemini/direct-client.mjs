@@ -75,6 +75,7 @@ const ALLOWED_TOP_KEYS = new Set([
   'systemInstruction',
   'system_instruction',
   'system_prompt_mode',
+  'custom_agent_profile',
   'tools',
   'toolConfig',
   'tool_config',
@@ -397,6 +398,16 @@ export function buildDirectEnvelope({
   }
   let wireBody
   let mode
+  const rawCustomAgentProfile =
+    bodyObj && typeof bodyObj === 'object' && typeof bodyObj.custom_agent_profile === 'string'
+      ? bodyObj.custom_agent_profile.trim()
+      : null
+  const customAgentProfile =
+    rawCustomAgentProfile === 'crag-software-agent' ||
+    rawCustomAgentProfile === 'crag-terminal-agent' ||
+    rawCustomAgentProfile === 'crag-general-agent'
+      ? rawCustomAgentProfile
+      : null
   if (wireProtocol === 'anthropic' || wireProtocol === 'openai-chat') {
     if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj) || !Array.isArray(bodyObj.messages)) {
       return null
@@ -407,6 +418,7 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    delete wireBody.custom_agent_profile
     stripForeignTopLevelSystemKeys(wireBody, wireProtocol)
     // The worker always streams (`envelope.stream` is true) and the public handler aggregates for
     // `stream:false` clients. Only an explicit false is lifted; other non-boolean values stay for the worker to reject.
@@ -426,6 +438,7 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    delete wireBody.custom_agent_profile
     stripForeignTopLevelSystemKeys(wireBody, wireProtocol)
     if (wireBody.stream === false) wireBody.stream = true
   } else {
@@ -436,9 +449,10 @@ export function buildDirectEnvelope({
     if (!nativeBody) return null
     wireBody = nativeBody
     mode = nativeBody.system_prompt_mode
-    if (mode !== undefined) {
+    if (mode !== undefined || Object.hasOwn(nativeBody, 'custom_agent_profile')) {
       wireBody = { ...nativeBody }
       delete wireBody.system_prompt_mode
+      delete wireBody.custom_agent_profile
     }
   }
   const envelope = {
@@ -446,7 +460,12 @@ export function buildDirectEnvelope({
     stream: true,
     body: wireBody,
   }
-  if (mode === 'zero') envelope.system_prompt_mode = 'zero'
+  if (mode === 'zero') {
+    envelope.system_prompt_mode = 'zero'
+    if (customAgentProfile) {
+      envelope.custom_agent_profile = customAgentProfile
+    }
+  }
   const convId = conversationId || wireBody.conversation_id || wireBody.conversationId
   if (typeof convId === 'string' && CONV_ID_RE.test(convId)) {
     envelope.conversation_id = convId
@@ -1339,6 +1358,12 @@ export function targetSupportsAcpAdmission(target) {
   return Array.isArray(target.capabilities) && target.capabilities.includes('acp_admission_v1')
 }
 
+export function targetSupportsAcpCustomAgent(target) {
+  if (!target) return false
+  if (target.protocolCapabilities?.acp_custom_agent_v1 === true) return true
+  return Array.isArray(target.capabilities) && target.capabilities.includes('acp_custom_agent_v1')
+}
+
 export function targetSupportsErrorFailoverable(target) {
   if (!target) return false
   if (target.protocolCapabilities?.error_failoverable_v1 === true) return true
@@ -1420,6 +1445,9 @@ export function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
     ...(pc.provider_result_v2 === true ? { provider_result_v2: true } : {}),
     ...(pc.per_session_mcp === true ? { per_session_mcp: true } : {}),
     ...(pc.acp_admission_v1 === true ? { acp_admission_v1: true } : {}),
+    ...(pc.acp_custom_agent_v1 === true || capabilities.includes('acp_custom_agent_v1')
+      ? { acp_custom_agent_v1: true }
+      : {}),
     ...(pc.error_failoverable_v1 === true ? { error_failoverable_v1: true } : {}),
     ...(pc.external_scheduler_ssot_v1 === true || capabilities.includes('external_scheduler_ssot_v1')
       ? { external_scheduler_ssot_v1: true }

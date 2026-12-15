@@ -899,7 +899,91 @@ ACCOUNT_BINDING_CAPABILITY_FIELDS = {
             "enable_telemetry",
         }
     ),
+    "acp_custom_agent_v1": frozenset(
+        {
+            "acp_agent_name",
+            "acp_agent_prompt",
+            "acp_agent_tools",
+        }
+    ),
 }
+
+_ACP_AGENT_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+_ACP_AGENT_RESERVED_NAMES = frozenset({"all", "default", "coordinator"})
+_ACP_AGENT_FORBIDDEN_BRAND_TOKENS = (
+    "claude",
+    "anthropic",
+    "codex",
+    "openai",
+    "chatgpt",
+    "gpt-",
+    "gpt4",
+    "gpt5",
+    "cursor",
+    "cline",
+    "windsurf",
+    "copilot",
+    "aider",
+    "deepseek",
+    "kimi",
+    "qwen",
+    "minimax",
+    "grok",
+    "mistral",
+    "llama",
+    "workbuddy",
+    "opencode",
+    "openclaw",
+    "roocode",
+    "kilocode",
+)
+_ACP_AGENT_ALLOWED_TOOLS = frozenset(
+    {
+        "read_file",
+        "edit_file",
+        "write_file",
+        "run_command",
+        "search_web",
+        "generate_image",
+        "manage_task",
+        "update_steps",
+        "ask_question",
+        "schedule",
+        "send_message",
+        "invoke_subagent",
+        "define_subagent",
+        "manage_subagents",
+        "run_workflow",
+        "swarm",
+    }
+)
+
+
+def _contains_forbidden_acp_agent_brand(text):
+    lower = text.lower()
+    return any(tok in lower for tok in _ACP_AGENT_FORBIDDEN_BRAND_TOKENS)
+
+
+def _valid_acp_agent_name(value):
+    if not isinstance(value, str):
+        return False
+    slug = value.strip()
+    if not _ACP_AGENT_NAME_RE.fullmatch(slug):
+        return False
+    if slug in _ACP_AGENT_RESERVED_NAMES or slug.startswith("coordinator-"):
+        return False
+    return not _contains_forbidden_acp_agent_brand(slug)
+
+
+def _valid_acp_agent_prompt(value):
+    if not isinstance(value, str):
+        return False
+    raw = value.encode("utf-8", errors="ignore")
+    if len(raw) > 32768:
+        return False
+    if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in value):
+        return False
+    return not _contains_forbidden_acp_agent_brand(value)
 
 _SAFE_TIMEZONE_RE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,3}\Z")
 _SAFE_POSIX_LOCALE_RE = re.compile(
@@ -1943,6 +2027,27 @@ def strip_unsupported_account_binding(
         "rules_text" in binding and not _valid_account_rules_text(binding.get("rules_text"))
     ):
         binding.pop("rules_text", None)
+    if "acp_agent_name" in binding:
+        raw_agent = binding.get("acp_agent_name")
+        if not _valid_acp_agent_name(raw_agent):
+            binding.pop("acp_agent_name", None)
+        else:
+            binding["acp_agent_name"] = raw_agent.strip()
+    if "acp_agent_prompt" in binding and not _valid_acp_agent_prompt(
+        binding.get("acp_agent_prompt")
+    ):
+        binding.pop("acp_agent_prompt", None)
+    if "acp_agent_tools" in binding:
+        raw_tools = binding.get("acp_agent_tools")
+        if not isinstance(raw_tools, list):
+            binding.pop("acp_agent_tools", None)
+        else:
+            clean_tools = [
+                t.strip()
+                for t in raw_tools
+                if isinstance(t, str) and t.strip() in _ACP_AGENT_ALLOWED_TOOLS
+            ]
+            binding["acp_agent_tools"] = clean_tools
     return binding
 
 

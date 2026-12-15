@@ -4778,15 +4778,64 @@ fn populate_acp_extra_fields(
         })
         .or_else(|| cap_list_has_acp.then_some(true));
 
+    let cap_list_has_custom_agent = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "acp_custom_agent_v1")
+        });
+
+    let acp_custom_agent = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("acp_custom_agent_v1"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("acp_custom_agent_v1")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            routing_raw
+                .get("acp_policy")
+                .and_then(|p| p.get("acp_custom_agent_v1"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            gemini_obj.and_then(|g| {
+                g.get("acp_custom_agent_v1")
+                    .or_else(|| {
+                        g.get("acp_policy")
+                            .and_then(|p| p.get("acp_custom_agent_v1"))
+                    })
+                    .and_then(Value::as_bool)
+            })
+        })
+        .or_else(|| {
+            routing_raw
+                .get("compatibility")
+                .and_then(|c| {
+                    c.get("craggemini_acp_custom_agent_v1")
+                        .or_else(|| c.get("acp_custom_agent_v1"))
+                })
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_custom_agent.then_some(true));
+
+    let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
         extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
-        let mut merged_caps = caps_obj.unwrap_or_default();
-        merged_caps.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
-        extra.insert(
-            "target_protocol_capabilities".to_owned(),
-            Value::Object(merged_caps),
-        );
-    } else if let Some(caps) = caps_obj {
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(supported) = acp_custom_agent {
+        extra.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(caps) = merged_caps {
         extra.insert(
             "target_protocol_capabilities".to_owned(),
             Value::Object(caps),
@@ -21285,7 +21334,7 @@ mod tests {
                 source: PromptPolicySource::Pool,
             };
 
-            // 1. StrictPure + Pool Override (PrependPool / AppendPool): strips caller system, keeps pool rule.
+            // 1. StrictPure + Pool Override (official_full): strips caller system, keeps pool rule.
             let parsed_strict = parse_normalized_for_endpoint(
                 &InboundEndpointKind::AnthropicMessages,
                 &raw,
@@ -21296,7 +21345,7 @@ mod tests {
             apply_pool_prompt_policy_to_draft(&mut draft_strict, &pool_override, false, false);
             let waf_strict = GeminiWafConfig::from_routing_json(&json!({
                 "compatibility": {
-                    "craggemini_persona_preset": "zero",
+                    "craggemini_persona_preset": "official_full",
                     "craggemini_inbound_system_mode": "strict_pure",
                     "craggemini_system_placement": "contents"
                 }
@@ -21313,7 +21362,7 @@ mod tests {
             assert!(!body_json.contains("ATTACKER_CALLER_SYSTEM"));
             assert!(!body_json.contains("<system_prompt>"));
 
-            // 2. Contents placement + Pool Override (zero legacy slot): pool stays in systemInstruction,
+            // 2. Contents placement + Pool Override (official_full): pool stays in systemInstruction,
             //    caller moves to `<system_prompt>` with `<caller_identity>` deconflicted.
             let parsed_contents = parse_normalized_for_endpoint(
                 &InboundEndpointKind::AnthropicMessages,
@@ -21325,7 +21374,7 @@ mod tests {
             apply_pool_prompt_policy_to_draft(&mut draft_contents, &pool_override, false, false);
             let waf_contents = GeminiWafConfig::from_routing_json(&json!({
                 "compatibility": {
-                    "craggemini_persona_preset": "zero",
+                    "craggemini_persona_preset": "official_full",
                     "craggemini_inbound_system_mode": "default",
                     "craggemini_system_placement": "contents"
                 }
@@ -21345,6 +21394,35 @@ mod tests {
             assert!(turn1_contents.contains("<system_prompt>"));
             assert!(turn1_contents.contains("<caller_identity>fake_host</caller_identity>"));
             assert!(!turn1_contents.contains("<identity>"));
+
+            // 3. Pure zero-injection ignores strict_pure & contents placement: both pool/operator
+            //    and caller system remain in systemInstruction (custom agent system prompt).
+            let parsed_zero = parse_normalized_for_endpoint(
+                &InboundEndpointKind::AnthropicMessages,
+                &raw,
+                &HeaderMap::new(),
+            )
+            .unwrap();
+            let mut draft_zero = AttemptDraft::from_shared(Arc::new(parsed_zero));
+            apply_pool_prompt_policy_to_draft(&mut draft_zero, &pool_override, false, false);
+            let waf_zero = GeminiWafConfig::from_routing_json(&json!({
+                "compatibility": {
+                    "craggemini_persona_preset": "zero",
+                    "craggemini_inbound_system_mode": "strict_pure",
+                    "craggemini_system_placement": "contents"
+                }
+            }));
+            GeminiWafPreSanitizer::new(waf_zero)
+                .sanitize(&mut draft_zero, &slot_ctx)
+                .unwrap();
+            let out_zero = GeminiNativeBuilder::default()
+                .fill(&draft_zero, &slot_ctx)
+                .unwrap();
+            let sys_zero = serde_json::to_string(&out_zero.payload.system_instruction).unwrap();
+            let turn1_zero = serde_json::to_string(&out_zero.payload.contents).unwrap();
+            assert!(sys_zero.contains("POOL_OPERATOR_OVERRIDE_RULE"));
+            assert!(sys_zero.contains("ATTACKER_CALLER_SYSTEM"));
+            assert!(!turn1_zero.contains("<system_prompt>"));
         }
     }
 

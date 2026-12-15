@@ -2230,7 +2230,9 @@ async function recoverGeminiEligibility(env, check, observation, runtime, slotPr
   const { id, proxyId, proxyUrl, egressOptions, callHost, checkStartedAtMs, pool, ownerUserId } = check
   const proof = confirmedGeminiEligibility(env, checkStartedAtMs)
   if (!proof || !env.inference_binding || !Array.isArray(env.models)) return false
-  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image') && !m.includes('nano-banana'))
+  const model = env.models.find(
+    (m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image') && !m.includes('nano-banana'),
+  )
   if (!model) return false
   const report = await observation
   const verdict = report?.verdict
@@ -9761,10 +9763,11 @@ export function createGeminiPublicHandler({
           const targetModelName = meta?.upstreamModel || parsed.model
           const escapeSlashes = meta?.escapeSlashes !== false
           const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
+          const supportsAcpCustomAgent = Boolean(meta?.targetProtocolCapabilities?.acp_custom_agent_v1)
           const effectiveEffort = meta?.resolvedEffort || defaultGeminiEffort || ''
           const resetFeatures = Boolean(meta?.resetFeatures)
           const resetNonce = resetFeatures && typeof meta?.resetNonce === 'string' ? meta.resetNonce : ''
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${supportsAcpCustomAgent ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
@@ -9796,6 +9799,7 @@ export function createGeminiPublicHandler({
               headers: resetFeatures ? {} : req.headers,
               escapeSlashes,
               omitSystemPromptMode,
+              targetProtocolCapabilities: meta?.targetProtocolCapabilities ?? null,
               prefixCacheKey: irCacheSeed ? `${irCacheSeed}\0${cacheKey}` : '',
             })
             built = {

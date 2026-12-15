@@ -54,7 +54,7 @@ describe('system prompt save body', () => {
       persona_preset: 'official_full',
       craggemini_persona_preset: 'zero',
     })
-    expect(googleZero).toBe('已保存 · Google · 0注入 · 首条用户消息内嵌')
+    expect(googleZero).toBe('已保存 · Google · 0注入')
     expect(googleZero).not.toMatch(/crag|antigravity|agy/i)
 
     const googleOfficial = systemPromptSaveToast('google', {
@@ -134,7 +134,7 @@ describe('system prompt save body', () => {
       systemPromptSaveToast('google', {
         craggemini_persona_preset: 'zero_inject',
       })
-    ).toBe('已保存 · Google · 0注入 · 首条用户消息内嵌')
+    ).toBe('已保存 · Google · 0注入')
   })
 
   it('round-trips usage_passthrough_presets ON -> OFF cleanly with compatibilityPatch', () => {
@@ -241,11 +241,11 @@ describe('system prompt save body', () => {
     expect(strictToast).not.toMatch(/crag|antigravity|agy/i)
 
     const keywordToast = systemPromptSaveToast('google', {
-      craggemini_persona_preset: 'zero',
+      craggemini_persona_preset: 'official_full',
       craggemini_inbound_system_mode: 'keyword_replace',
     })
     expect(keywordToast).toBe(
-      '已保存 · Google · 0注入 · 关键字过滤 · 首条用户消息内嵌'
+      '已保存 · Google · 官方提示词 · 关键字过滤 · 首条用户消息内嵌'
     )
     expect(keywordToast).not.toMatch(/crag|antigravity|agy/i)
   })
@@ -337,14 +337,22 @@ describe('system prompt save body', () => {
     expect(contentsDefaultToast).not.toMatch(/crag|antigravity|agy/i)
 
     const contentsKeywordToast = systemPromptSaveToast('google', {
-      craggemini_persona_preset: 'zero',
+      craggemini_persona_preset: 'official_full',
       craggemini_inbound_system_mode: 'keyword_replace',
       craggemini_system_placement: 'contents',
     })
     expect(contentsKeywordToast).toBe(
-      '已保存 · Google · 0注入 · 关键字过滤 · 首条用户消息内嵌'
+      '已保存 · Google · 官方提示词 · 关键字过滤 · 首条用户消息内嵌'
     )
     expect(contentsKeywordToast).not.toMatch(/crag|antigravity|agy/i)
+
+    // Zero mode ignores inbound mode & placement in save toast
+    const zeroIgnoredToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'zero',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_placement: 'contents',
+    })
+    expect(zeroIgnoredToast).toBe('已保存 · Google · 0注入')
 
     // strict_pure overrides contents so toast omits placement suffix
     const strictOverriddenToast = systemPromptSaveToast('google', {

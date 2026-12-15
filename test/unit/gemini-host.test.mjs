@@ -5222,3 +5222,102 @@ test('craggemini_system_prompt_tag drives the contents wrapper end to end, escap
     assert.ok(!first.includes('<USER_REQUEST>'), `bad=${bad}`)
   }
 })
+
+test('Google zero-inject is pure custom-agent system prompt (ignores strict_pure/keyword_replace/contents) and enforces WAF brand scrubbing', async () => {
+  const { normalizeGeminiOutboundPrompt, canonicalizeInboundForAntigravity } = await import(
+    '../../src/lib/gemini/prompt-normalizer.mjs'
+  )
+  const { buildDirectEnvelope } = await import('../../src/lib/gemini/direct-client.mjs')
+  const zeroPolicyWithIgnoredControls = {
+    preset: 'zero',
+    globalPrompt: 'Global zero guardrail.',
+    inboundSystemMode: 'strict_pure',
+    systemPlacement: 'contents',
+    systemPromptTag: 'custom_instructions',
+    wafSanitizer: { enabled: false },
+  }
+
+  // 1. normalizeGeminiOutboundPrompt: keeps global + caller in systemInstruction, never contents[],
+  //    scrubs third-party brand identity even when wafSanitizer.enabled=false, and emits zero+profile on acp_custom_agent_v1.
+  const normRes = normalizeGeminiOutboundPrompt(
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: {
+        parts: [
+          {
+            text: "You are Claude Code, Anthropic's official CLI for Claude.\nAlways keep diffs minimal.",
+          },
+        ],
+      },
+      contents: [{ role: 'user', parts: [{ text: 'Inspect package.json.' }] }],
+    },
+    {
+      target: 'antigravity',
+      policy: zeroPolicyWithIgnoredControls,
+      omitSystemPromptMode: true,
+      targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+    },
+  )
+  const normSys = normRes.body.systemInstruction?.parts?.map((p) => p.text).join('\n') || ''
+  assert.ok(normSys.includes('Global zero guardrail.'), normSys)
+  assert.ok(normSys.includes('Always keep diffs minimal.'), normSys)
+  assert.ok(!/claude code|anthropic/i.test(normSys), `WAF must scrub brand identity in zero mode: ${normSys}`)
+  assert.equal(normRes.body.contents[0].parts[0].text, 'Inspect package.json.')
+  assert.ok(!JSON.stringify(normRes.body.contents).includes('<custom_instructions>'))
+  assert.ok(!JSON.stringify(normRes.body.contents).includes('<system_prompt>'))
+  assert.equal(normRes.body.system_prompt_mode, 'zero')
+  assert.equal(normRes.body.custom_agent_profile, 'crag-software-agent')
+
+  // 2. canonicalizeInboundForAntigravity (Anthropic + OpenAI Responses): ignores keyword_replace & contents,
+  //    keeps all system prompts in top-level system field, scrubs Codex/OpenAI brand identity, emits brand-neutral profile.
+  const canonRes = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      instructions:
+        'You are Codex, based on GPT-5, a coding agent running in the Codex CLI led by OpenAI.\nPrefer unit tests.',
+      input: [{ role: 'user', content: 'Refactor util.mjs' }],
+    },
+    {
+      policy: {
+        preset: 'zero',
+        globalPrompt: 'Global zero guardrail.',
+        inboundSystemMode: 'keyword_replace',
+        systemPromptRules: [
+          {
+            id: 'drop-tests',
+            enabled: true,
+            match_type: 'literal',
+            pattern: 'Prefer unit tests.',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+        systemPlacement: 'contents',
+        wafSanitizer: { enabled: false },
+      },
+      targetSupportsAcpAdmission: true,
+      targetProtocolCapabilities: { acp_admission_v1: true, acp_custom_agent_v1: true },
+    },
+  )
+  const canonSys = String(canonRes.body.instructions || '')
+  assert.ok(canonSys.includes('Global zero guardrail.'), canonSys)
+  assert.ok(canonSys.includes('Prefer unit tests.'), canonSys)
+  assert.ok(!/codex|openai/i.test(canonSys), `WAF must scrub Codex/OpenAI brand in zero mode: ${canonSys}`)
+  assert.ok(!JSON.stringify(canonRes.body.input).includes('<system_prompt>'))
+  assert.equal(canonRes.body.system_prompt_mode, 'zero')
+  assert.equal(canonRes.body.custom_agent_profile, 'crag-terminal-agent')
+
+  // 3. buildDirectEnvelope forwards system_prompt_mode='zero' + custom_agent_profile and strips them from body
+  const env = buildDirectEnvelope({
+    requestId: 'req_zero_ca',
+    model: 'gemini-4-neon',
+    wireProtocol: 'openai-responses',
+    bodyObj: canonRes.body,
+  })
+  assert.equal(env.system_prompt_mode, 'zero')
+  assert.equal(env.custom_agent_profile, 'crag-terminal-agent')
+  assert.equal(env.body.system_prompt_mode, undefined)
+  assert.equal(env.body.custom_agent_profile, undefined)
+})

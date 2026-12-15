@@ -87,19 +87,113 @@ describe('Google system prompt panel', () => {
     )
   })
 
-  it('omits the raw JSON loader and panel completely in zero (0注入) mode', () => {
+  it('hides inbound mode, placement, wrapper tag, and raw JSON completely in zero (0注入) mode while previewing WAF-cleaned custom agent system prompt', () => {
     const html = renderToStaticMarkup(
       <CragGeminiPanel
-        compat={{ craggemini_persona_preset: 'zero' }}
+        compat={{
+          craggemini_persona_preset: 'zero',
+          craggemini_system_prompt: 'Global concise rule.',
+          craggemini_inbound_system_mode: 'strict_pure',
+          craggemini_system_placement: 'contents',
+          craggemini_system_prompt_tag: 'custom_instructions',
+          craggemini_system_prompt_rules: [
+            {
+              id: 'r1',
+              enabled: true,
+              match_type: 'literal',
+              pattern: '调用方',
+              action: 'remove',
+              replacement: '',
+              case_sensitive: false,
+            },
+          ],
+        }}
         onChange={() => {}}
       />
     )
     expect(html).toContain('0注入直通模式')
+    expect(html).toContain('custom agent 系统提示词')
+    expect(html).toContain('WAF 清洗')
+    expect(html).toContain('Global concise rule.')
+    expect(html).toContain('‹调用方 system›')
+    // Both inbound mode and placement sections + wrapper tag MUST NOT be rendered in zero mode
+    expect(html).not.toContain('入站系统提示词模式（内容策略）')
+    expect(html).not.toContain('入站系统提示词落位通道')
+    expect(html).not.toContain('data-testid="google-inbound-mode-default"')
+    expect(html).not.toContain('data-testid="google-inbound-mode-strict_pure"')
+    expect(html).not.toContain(
+      'data-testid="google-inbound-mode-keyword_replace"'
+    )
+    expect(html).not.toContain('data-testid="google-system-placement-contents"')
+    expect(html).not.toContain(
+      'data-testid="google-system-placement-system_prompt_append"'
+    )
+    expect(html).not.toContain('data-testid="google-system-prompt-tag-input"')
+    expect(html).not.toContain('data-testid="google-strict-pure-callout"')
+    expect(html).not.toContain(
+      'data-testid="google-contents-placement-callout"'
+    )
+    expect(html).not.toContain('data-testid="google-keyword-replace-callout"')
+    expect(html).not.toContain('data-testid="google-placement-preview-badge"')
+    expect(html).not.toContain('&lt;custom_instructions&gt;')
+    expect(html).not.toContain('&lt;system_prompt&gt;')
     expect(html).not.toContain('加载 JSON 原始内容')
     expect(html).not.toContain('隐藏 JSON 原始内容')
     expect(html).not.toContain('data-testid="raw-json-toggle"')
     expect(html).not.toContain('data-testid="raw-json-panel"')
-    expect(html).not.toMatch(/crag|antigravity|\bagy\b/i)
+    // WAF sanitizer panel MUST still be present in zero mode
+    expect(html).toContain('WAF 429 前置净化')
+    expect(html).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    // Raw JSON for zero mode places all system prompts directly into custom_agent_system_prompt
+    expect(
+      buildGoogleRawJsonPayload(
+        'zero',
+        'Global concise rule.',
+        true,
+        'strict_pure',
+        [],
+        'contents',
+        'custom_instructions'
+      )
+    ).toEqual({
+      provider: 'google',
+      mode: 'zero',
+      system_prompt: {
+        official_base: null,
+        target: 'custom_agent_system_prompt',
+        global_prompt: 'Global concise rule.',
+        caller_system: '‹调用方 system›',
+      },
+    })
+
+    // Hidden invalid inbound rules/tags do not block saving in zero mode, but oversized global prompt still does
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_persona_preset: 'zero',
+        craggemini_inbound_system_mode: 'bogus_mode',
+        craggemini_system_prompt_tag: 'identity',
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            match_type: 'literal',
+            pattern: '',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+      })
+    ).toBeNull()
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_persona_preset: 'zero',
+        craggemini_system_prompt: 'x'.repeat(CRAGGEMINI_SYSTEM_PROMPT_MAX + 1),
+      })
+    ).toBe(`Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`)
   })
 
   it('invokes onChange when switching mode or clearing global system prompt', () => {

@@ -285,6 +285,9 @@ export function cragGeminiPromptProblem(
   ) {
     return `Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`
   }
+  if (cragGeminiPersonaFromCompat(compat) === 'zero') {
+    return null
+  }
   const rawMode = compat?.craggemini_inbound_system_mode
   if (rawMode != null && String(rawMode).trim() !== '') {
     const mode = String(rawMode).trim().toLowerCase()
@@ -378,12 +381,16 @@ export function buildGoogleRawJsonPayload(
   placement: CragGeminiSystemPlacement = 'contents',
   systemPromptTag: string = CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
 ) {
+  const isZero = mode === 'zero'
+  const effectiveInboundMode: CragGeminiInboundSystemMode = isZero
+    ? 'default'
+    : inboundMode
   const trimmedGlobal = globalPrompt.trim()
   let callerSystem: string | undefined
   if (withCaller) {
-    if (inboundMode === 'strict_pure') {
+    if (effectiveInboundMode === 'strict_pure') {
       callerSystem = undefined
-    } else if (inboundMode === 'keyword_replace') {
+    } else if (effectiveInboundMode === 'keyword_replace') {
       const filtered = applyCragGeminiPreviewRules(PREVIEW_CALLER_SYSTEM, rules)
       callerSystem = filtered.trim() ? filtered : undefined
     } else {
@@ -391,24 +398,26 @@ export function buildGoogleRawJsonPayload(
     }
   }
   const activeRules =
-    inboundMode === 'keyword_replace'
+    effectiveInboundMode === 'keyword_replace'
       ? rules.filter((r) => r.enabled && r.pattern.trim())
       : []
-  const placedInContents = placement === 'contents'
+  const placedInContents = !isZero && placement === 'contents'
 
   return {
     provider: 'google',
     mode,
-    ...(inboundMode !== 'default' ? { inbound_system_mode: inboundMode } : {}),
+    ...(effectiveInboundMode !== 'default'
+      ? { inbound_system_mode: effectiveInboundMode }
+      : {}),
     ...(placedInContents
       ? {
           system_placement: placement,
-          ...(inboundMode === 'strict_pure'
+          ...(effectiveInboundMode === 'strict_pure'
             ? { effective_placement: 'stripped' }
             : {}),
         }
       : {}),
-    ...(inboundMode === 'keyword_replace'
+    ...(effectiveInboundMode === 'keyword_replace'
       ? { active_rule_count: activeRules.length }
       : {}),
     system_prompt: {
@@ -416,6 +425,7 @@ export function buildGoogleRawJsonPayload(
         mode === 'official_full'
           ? '<Google 官方系统提示词与工作区规则（锁定原样）>'
           : null,
+      ...(isZero ? { target: 'custom_agent_system_prompt' } : {}),
       ...(trimmedGlobal ? { global_prompt: globalPrompt } : {}),
       ...(!placedInContents && callerSystem !== undefined
         ? { caller_system: callerSystem }
