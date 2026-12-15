@@ -139,7 +139,7 @@ use gateway_risk::{
     ClaudeAdmissionCheck, ClaudeAdmissionOutcome, ClientClass, GEMINI_429_REFUSAL_REASON,
     GEMINI_429_SESSION_REASON, PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput,
     UpstreamRefusalRememberInput, classify_upstream_400_error, derive_gemini_prefix_seed_from_json,
-    derive_gemini_stateless_session_id, is_gemini_ban_eligible_429,
+    derive_gemini_stateless_session_id, gemini_429_flavour_details, is_gemini_ban_eligible_429,
     is_gemini_ban_eligible_429_message, is_gemini_individual_quota_text,
     is_gemini_resource_exhausted_429, is_gemini_scope_model, is_session_block_refusal_message,
 };
@@ -1657,6 +1657,13 @@ impl AnyUpstreamDecoder {
         match self {
             Self::Gemini(d) => d.observed_tool_calls(),
             _ => &[],
+        }
+    }
+
+    fn gemini_last_error_json(&self) -> Option<&str> {
+        match self {
+            Self::Gemini(d) => d.last_error_json(),
+            _ => None,
         }
     }
 }
@@ -3371,6 +3378,7 @@ struct LastAttemptLogSnapshot {
     inbound_device_id: Option<String>,
     reasoning_effort: Option<String>,
     outbound_capture: Option<DebugOutboundCapture>,
+    error_details: Option<String>,
     refusal: bool,
 }
 
@@ -5981,6 +5989,7 @@ impl FailoverRunner {
                 snap.upstream_error_message
                     .unwrap_or_else(|| pending.canonical.message.clone()),
             ),
+            error_details: snap.error_details,
             session_id: session_id_for_log(facts.session_key.as_deref()),
             outbound_session_id: snap.outbound_session_id,
             scheduler_session_id: snap.scheduler_session_id,
@@ -8283,6 +8292,7 @@ impl FailoverRunner {
                         inbound_device_id: session_id_for_log(effective_device_id.as_deref()),
                         reasoning_effort: None,
                         outbound_capture: None,
+                        error_details: None,
                         refusal: false,
                     };
                 let chosen_sub_key = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
@@ -9116,6 +9126,7 @@ impl FailoverRunner {
                             inbound_device_id: session_id_for_log(effective_device_id.as_deref()),
                             reasoning_effort: attempt_reasoning_effort.clone(),
                             outbound_capture: err_outbound_capture.clone(),
+                            error_details: None,
                             refusal,
                         }
                     };
@@ -9656,8 +9667,20 @@ impl FailoverRunner {
                         is_context_length_exceeded: is_ctx_overflow,
                     };
                     let raw_upstream_error_message = canonical.message.clone();
+                    let gem_error_details = (is_gemini_channel
+                        && !log_cfg.is_off()
+                        && up_status == StatusCode::TOO_MANY_REQUESTS)
+                        .then(|| {
+                            gemini_429_flavour_details_json(
+                                up_status.as_u16(),
+                                Some(class.reason.as_str()),
+                                &err_text,
+                            )
+                        })
+                        .flatten();
                     let failure_snapshot = || LastAttemptLogSnapshot {
                         upstream_error_message: Some(raw_upstream_error_message),
+                        error_details: gem_error_details.clone(),
                         ..make_post_dispatch_log_snap(
                             Some(up_status.as_u16() as i32),
                             extract_upstream_error_type(&err_text),
@@ -10747,6 +10770,9 @@ impl FailoverRunner {
                                             None,
                                         );
                                     }
+                                    let gem_stop_loss_err_text = decoder
+                                        .gemini_last_error_json()
+                                        .unwrap_or(err.message.as_str());
                                     return Ok(UnifiedExecutionOutcome::Immediate(
                                         self.record_and_render_gemini_429_stop_loss(
                                             inbound_proto,
@@ -10757,7 +10783,7 @@ impl FailoverRunner {
                                             &gemini_prefix_seed,
                                             err.status,
                                             Some(err.code.as_str()),
-                                            &err.message,
+                                            gem_stop_loss_err_text,
                                             deadline,
                                             inflight_token.clone(),
                                             gemini_429_stop_loss_ctx!(attempt_outbound_capture),
@@ -10788,6 +10814,23 @@ impl FailoverRunner {
                             if uncertain_gemini_turn {
                                 up_stream.abort_gemini_turn_for_failover().await;
                             }
+                            let gem_nonstream_details = (matches!(
+                                target_channel,
+                                TargetChannel::GeminiCrag
+                                    | TargetChannel::GoogleAiPlan
+                                    | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                            ) && !log_cfg.is_off()
+                                && err.status == 429)
+                                .then(|| {
+                                    gemini_429_flavour_details_json(
+                                        err.status,
+                                        Some(err.code.as_str()),
+                                        decoder
+                                            .gemini_last_error_json()
+                                            .unwrap_or(err.message.as_str()),
+                                    )
+                                })
+                                .flatten();
                             let mut pending = if matches!(
                                 target_channel,
                                 TargetChannel::GeminiCrag
@@ -10850,11 +10893,13 @@ impl FailoverRunner {
                                     {
                                         hard_exclude_nodes.push(node.node_key.clone());
                                     }
-                                    last_attempt_log_snap = Some(make_post_dispatch_log_snap(
+                                    let mut snap = make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
                                         None,
                                         false,
-                                    ));
+                                    );
+                                    snap.error_details = gem_nonstream_details;
+                                    last_attempt_log_snap = Some(snap);
                                     last_attempt_failure = Some(pending);
                                     break;
                                 }
@@ -10872,18 +10917,14 @@ impl FailoverRunner {
                                             &continuation_call_ids,
                                         );
                                     }
+                                    let mut snap = make_post_dispatch_log_snap(
+                                        Some(up_status.as_u16() as i32),
+                                        None,
+                                        false,
+                                    );
+                                    snap.error_details = gem_nonstream_details;
                                     self.record_terminal_attempt_failure(
-                                        &ctx,
-                                        &facts,
-                                        log_cfg,
-                                        started_at,
-                                        &pending,
-                                        &resp,
-                                        make_post_dispatch_log_snap(
-                                            Some(up_status.as_u16() as i32),
-                                            None,
-                                            false,
-                                        ),
+                                        &ctx, &facts, log_cfg, started_at, &pending, &resp, snap,
                                     );
                                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                                 }
@@ -11925,6 +11966,9 @@ impl FailoverRunner {
                                                 None,
                                             );
                                         }
+                                        let gem_stop_loss_err_text = decoder
+                                            .gemini_last_error_json()
+                                            .unwrap_or(err.message.as_str());
                                         return Ok(UnifiedExecutionOutcome::Immediate(
                                             self.record_and_render_gemini_429_stop_loss(
                                                 inbound_proto,
@@ -11935,7 +11979,7 @@ impl FailoverRunner {
                                                 &gemini_prefix_seed,
                                                 err.status,
                                                 Some(err.code.as_str()),
-                                                &err.message,
+                                                gem_stop_loss_err_text,
                                                 deadline,
                                                 inflight_token.clone(),
                                                 gemini_429_stop_loss_ctx!(attempt_outbound_capture),
@@ -11967,6 +12011,23 @@ impl FailoverRunner {
                                 if uncertain_gemini_turn {
                                     up_stream.abort_gemini_turn_for_failover().await;
                                 }
+                                let gem_stream_details = (matches!(
+                                    target_channel,
+                                    TargetChannel::GeminiCrag
+                                        | TargetChannel::GoogleAiPlan
+                                        | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                                ) && !log_cfg.is_off()
+                                    && err.status == 429)
+                                    .then(|| {
+                                        gemini_429_flavour_details_json(
+                                            err.status,
+                                            Some(err.code.as_str()),
+                                            decoder
+                                                .gemini_last_error_json()
+                                                .unwrap_or(err.message.as_str()),
+                                        )
+                                    })
+                                    .flatten();
                                 let mut pending = if matches!(
                                     target_channel,
                                     TargetChannel::GeminiCrag
@@ -12033,27 +12094,26 @@ impl FailoverRunner {
                                         {
                                             hard_exclude_nodes.push(node.node_key.clone());
                                         }
-                                        last_attempt_log_snap = Some(make_post_dispatch_log_snap(
+                                        let mut snap = make_post_dispatch_log_snap(
                                             Some(up_status.as_u16() as i32),
                                             None,
                                             false,
-                                        ));
+                                        );
+                                        snap.error_details = gem_stream_details;
+                                        last_attempt_log_snap = Some(snap);
                                         last_attempt_failure = Some(pending);
                                         break;
                                     }
                                     UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                        let mut snap = make_post_dispatch_log_snap(
+                                            Some(up_status.as_u16() as i32),
+                                            None,
+                                            false,
+                                        );
+                                        snap.error_details = gem_stream_details;
                                         self.record_terminal_attempt_failure(
-                                            &ctx,
-                                            &facts,
-                                            log_cfg,
-                                            started_at,
-                                            &pending,
-                                            &resp,
-                                            make_post_dispatch_log_snap(
-                                                Some(up_status.as_u16() as i32),
-                                                None,
-                                                false,
-                                            ),
+                                            &ctx, &facts, log_cfg, started_at, &pending, &resp,
+                                            snap,
                                         );
                                         return Ok(UnifiedExecutionOutcome::Immediate(resp));
                                     }
@@ -14530,14 +14590,34 @@ impl FailoverRunner {
             };
             let upstream_type = extract_upstream_error_type(error_text);
             let upstream_snippet: String = error_text.chars().take(512).collect();
-            let details_json = serde_json::to_string(&serde_json::json!({
-                "risk_upstream_reason": upstream_reason,
-                "upstream_status": upstream_status_i32,
-                "upstream_error_code": error_code,
-                "upstream_message": upstream_snippet,
-                "ban_session_id": principal.session_id.as_deref(),
-            }))
-            .ok();
+            let mut details_map = serde_json::Map::new();
+            details_map.insert(
+                "risk_upstream_reason".to_owned(),
+                serde_json::json!(upstream_reason),
+            );
+            details_map.insert(
+                "upstream_status".to_owned(),
+                serde_json::json!(upstream_status_i32),
+            );
+            details_map.insert(
+                "upstream_error_code".to_owned(),
+                serde_json::json!(error_code),
+            );
+            details_map.insert(
+                "upstream_message".to_owned(),
+                serde_json::json!(upstream_snippet),
+            );
+            details_map.insert(
+                "ban_session_id".to_owned(),
+                serde_json::json!(principal.session_id.as_deref()),
+            );
+            insert_gemini_429_flavour_details(
+                &mut details_map,
+                http_status,
+                error_code,
+                error_text,
+            );
+            let details_json = serde_json::to_string(&Value::Object(details_map)).ok();
             let user_agent = ctx
                 .headers
                 .get(http::header::USER_AGENT)
@@ -14683,6 +14763,43 @@ impl FailoverRunner {
         )
         .await;
     }
+}
+
+fn insert_gemini_429_flavour_details(
+    map: &mut serde_json::Map<String, Value>,
+    http_status: u16,
+    error_code: Option<&str>,
+    error_text: &str,
+) -> bool {
+    let Some(flavour) = gemini_429_flavour_details(http_status, error_code, error_text) else {
+        return false;
+    };
+    map.insert(
+        "gemini_429_kind".to_owned(),
+        Value::String(flavour.kind.as_str().to_owned()),
+    );
+    if let Some(status_text) = flavour.upstream_status_text {
+        map.insert(
+            "gemini_429_upstream_status_text".to_owned(),
+            Value::String(status_text),
+        );
+    }
+    if let Some(msg) = flavour.upstream_message {
+        map.insert("gemini_429_upstream_message".to_owned(), Value::String(msg));
+    }
+    true
+}
+
+fn gemini_429_flavour_details_json(
+    http_status: u16,
+    error_code: Option<&str>,
+    error_text: &str,
+) -> Option<String> {
+    let mut map = serde_json::Map::new();
+    if !insert_gemini_429_flavour_details(&mut map, http_status, error_code, error_text) {
+        return None;
+    }
+    serde_json::to_string(&Value::Object(map)).ok()
 }
 
 fn resolve_target_channel(
@@ -26702,5 +26819,500 @@ mod tests {
         assert_eq!(rows[0].final_state.as_deref(), Some("cancelled"));
         assert_eq!(rows[0].error_code.as_deref(), Some("client_cancelled"));
         assert_eq!(rows[0].vm_id.as_deref(), Some("vm-c-01"));
+    }
+
+    #[tokio::test]
+    async fn gemini_429_stop_loss_and_passthrough_log_flavour_details_4054() {
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        #[derive(Default)]
+        struct CaptureLogSink {
+            usage: Mutex<Vec<UsageLogRow>>,
+            attempts: Mutex<Vec<RequestAttemptRow>>,
+        }
+        #[async_trait::async_trait]
+        impl LogSink for CaptureLogSink {
+            fn enqueue_usage(&self, row: UsageLogRow) {
+                self.usage.lock().unwrap().push(row);
+            }
+            fn enqueue_attempt(&self, row: RequestAttemptRow) {
+                self.attempts.lock().unwrap().push(row);
+            }
+            fn enqueue_debug(&self, _row: gateway_store::RequestDebugRow) {}
+            fn mark_inflight(&self, _req_id: &str, _meta: &InflightMeta) {}
+            fn clear_inflight(&self, _req_id: &str) {}
+            async fn drain(
+                &self,
+                _timeout: Duration,
+            ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+                Ok(gateway_store::DrainStats::default())
+            }
+        }
+
+        struct FlavourBanGate {
+            block_enabled: bool,
+            bans: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl gateway_risk::PreDispatchGate for FlavourBanGate {
+            async fn evaluate(
+                &self,
+                _: &gateway_risk::PreDispatchInput<'_>,
+            ) -> Result<PreDispatchDecision, gateway_risk::RiskError> {
+                Ok(PreDispatchDecision::Allow)
+            }
+            fn gemini_429_block_enabled(&self) -> bool {
+                self.block_enabled
+            }
+            async fn record_gemini_429_session_ban(
+                &self,
+                principal: &gateway_store::RiskPrincipal,
+                _request_id: &str,
+                _model: &str,
+                _prefix_seed: &str,
+                _is_resource_exhausted: bool,
+            ) -> Result<Option<gateway_store::BanRecord>, gateway_risk::RiskError> {
+                if !self.block_enabled {
+                    return Ok(None);
+                }
+                self.bans.lock().unwrap().push(
+                    principal
+                        .session_id
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                Ok(Some(gateway_store::BanRecord::default()))
+            }
+        }
+
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        struct MockResp {
+            status: StatusCode,
+            content_type: &'static str,
+            body: Vec<u8>,
+        }
+        let next_resp: Arc<Mutex<MockResp>> = Arc::new(Mutex::new(MockResp {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            content_type: "application/json",
+            body: Vec::new(),
+        }));
+        let resp_srv = Arc::clone(&next_resp);
+        let (url, srv) = spawn_qa_mock_server(move |_req| {
+            let resp_srv = Arc::clone(&resp_srv);
+            async move {
+                let r = resp_srv.lock().unwrap();
+                http::Response::builder()
+                    .status(r.status)
+                    .header("content-type", r.content_type)
+                    .body(http_body_util::Full::new(Bytes::from(r.body.clone())))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        struct VmFleetStore {
+            routing: Value,
+            vms: Vec<gateway_store::VmRuntimeRecord>,
+        }
+        impl FleetSnapshotStore for VmFleetStore {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: self.routing.clone(),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == vm_id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms.iter().cloned().map(Arc::new).collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                vec![]
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Err(gateway_store::StoreError::NotFound("no token".into()))
+            }
+        }
+
+        let build_runner = |block_enabled: bool| {
+            let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+            eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+            eng.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-gem-429-4054"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: ConfigSnapshot {
+                    config_version: 1,
+                    nodes: vec![BackendNodeConfig {
+                        node_key: CompactString::const_new("gemini_env:genv-flavour"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("genv-flavour"),
+                        provider: Provider::Google,
+                        protocol: None,
+                        owner_id: None,
+                        plan_tier: None,
+                        weight_tier_mode: WeightTierMode::Manual,
+                        weight_tier: 10,
+                        auto_weight_tier: None,
+                        sub_weight: 10,
+                        supported_models: vec![],
+                        capacity: NodeCapacityConfig {
+                            max_concurrency: 4,
+                            ..Default::default()
+                        },
+                        enabled: true,
+                        temp_unschedulable_until_ms: None,
+                        temp_unschedulable_reason: None,
+                        quota_override: None,
+                        model_allowlist: vec![],
+                        active_hours_window: None,
+                        account_session_key: None,
+                    }],
+                    pools: vec![PoolConfig {
+                        id: CompactString::const_new("__virtual_gemini__"),
+                        queue_wait_ms: 0,
+                        recovery_wait_ms: 0,
+                        members: vec![PoolMemberConfig {
+                            node_key: CompactString::const_new("gemini_env:genv-flavour"),
+                            node_type: NodeType::GeminiEnv,
+                            node_id: CompactString::const_new("genv-flavour"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            member_order: 1,
+                            prompt_mask_override: None,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let fleet = Arc::new(VmFleetStore {
+                routing: json!({
+                    "failover": { "max_account_switches": 0 }
+                }),
+                vms: vec![gateway_store::VmRuntimeRecord {
+                    vm_id: CompactString::const_new("genv-flavour"),
+                    node_key: CompactString::const_new("gemini_env:genv-flavour"),
+                    dataplane: CompactString::const_new("http_mock"),
+                    account_id: Some(CompactString::const_new("genv-flavour")),
+                    proxy_url: Some(url.clone()),
+                    schedulable: true,
+                    ..Default::default()
+                }],
+            });
+            let log_sink = Arc::new(CaptureLogSink::default());
+            let gate = Arc::new(FlavourBanGate {
+                block_enabled,
+                bans: Mutex::new(Vec::new()),
+            });
+            let runner = FailoverRunner::new(
+                Arc::clone(&eng),
+                Arc::new(QaTestAuthStore),
+                fleet.clone(),
+                Arc::clone(&log_sink) as Arc<dyn LogSink>,
+                Arc::clone(&gate) as Arc<dyn gateway_risk::PreDispatchGate>,
+                Arc::new(crate::crag_uds::CragUdsClient::new(
+                    std::path::PathBuf::from("/virtual"),
+                    fleet,
+                    Arc::new(StubLicense),
+                )),
+                Arc::new(crate::api_direct::ApiDirectClient::new(
+                    Duration::from_secs(5),
+                )),
+            );
+            (runner, eng, log_sink, gate)
+        };
+
+        let make_ctx = |req_id: &str, sess: &str, stream: bool| {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("x-session-id", HeaderValue::from_str(sess).unwrap());
+            let path = if stream {
+                "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+            } else {
+                "/v1beta/models/gemini-2.5-pro:generateContent"
+            };
+            UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: path.to_owned(),
+                },
+                method: "POST".to_owned(),
+                path: path.to_owned(),
+                headers: hdrs,
+                raw_body: Bytes::from_static(
+                    br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+                ),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak-gem-4054"),
+                    status: CompactString::const_new("active"),
+                    ..Default::default()
+                },
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }
+        };
+
+        let long_msg = format!("Resource has been exhausted. {}", "x".repeat(500));
+        let long_body = json!({
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": long_msg,
+            }
+        })
+        .to_string()
+        .into_bytes();
+
+        struct StopLossCase<'a> {
+            name: &'a str,
+            status: StatusCode,
+            ct: &'static str,
+            body: Vec<u8>,
+            stream: bool,
+            expected_kind: Option<&'a str>,
+            expected_status_text: Option<&'a str>,
+            expected_msg_len: Option<usize>,
+        }
+
+        let cases = [
+            StopLossCase {
+                name: "quota_failure",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ct: "application/json",
+                body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota).","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/generate_content_free_tier_requests"}]}]}}"#.to_vec(),
+                stream: false,
+                expected_kind: Some("quota"),
+                expected_status_text: Some("RESOURCE_EXHAUSTED"),
+                expected_msg_len: Some("Resource has been exhausted (e.g. check quota).".len()),
+            },
+            StopLossCase {
+                name: "retry_info",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ct: "application/json",
+                body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"41s"}]}}"#.to_vec(),
+                stream: false,
+                expected_kind: Some("quota"),
+                expected_status_text: Some("RESOURCE_EXHAUSTED"),
+                expected_msg_len: Some("Resource has been exhausted.".len()),
+            },
+            StopLossCase {
+                name: "empty_details",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ct: "application/json",
+                body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[]}}"#.to_vec(),
+                stream: false,
+                expected_kind: Some("content"),
+                expected_status_text: Some("RESOURCE_EXHAUSTED"),
+                expected_msg_len: Some("Resource has been exhausted.".len()),
+            },
+            StopLossCase {
+                name: "neutral_details",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ct: "application/json",
+                body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ABUSE"},{"@type":"type.googleapis.com/google.rpc.Help"}]}}"#.to_vec(),
+                stream: false,
+                expected_kind: Some("content"),
+                expected_status_text: Some("RESOURCE_EXHAUSTED"),
+                expected_msg_len: Some("Resource has been exhausted.".len()),
+            },
+            StopLossCase {
+                name: "unknown_detail_type",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ct: "application/json",
+                body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.SomethingNew2027"}]}}"#.to_vec(),
+                stream: false,
+                expected_kind: Some("unknown"),
+                expected_status_text: Some("RESOURCE_EXHAUSTED"),
+                expected_msg_len: Some("Resource has been exhausted.".len()),
+            },
+            StopLossCase {
+                name: "non_json_body",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ct: "text/plain",
+                body: b"Resource has been exhausted (e.g. check quota).".to_vec(),
+                stream: false,
+                expected_kind: Some("content"),
+                expected_status_text: None,
+                expected_msg_len: None,
+            },
+            StopLossCase {
+                name: "malformed_json_body",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ct: "application/json",
+                body: br#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted"#.to_vec(),
+                stream: false,
+                expected_kind: Some("content"),
+                expected_status_text: None,
+                expected_msg_len: None,
+            },
+            StopLossCase {
+                name: "sse_200_quota_failure",
+                status: StatusCode::OK,
+                ct: "text/event-stream",
+                body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted.\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.QuotaFailure\"}]}}\n\n".to_vec(),
+                stream: true,
+                expected_kind: Some("quota"),
+                expected_status_text: Some("RESOURCE_EXHAUSTED"),
+                expected_msg_len: Some("Resource has been exhausted.".len()),
+            },
+            StopLossCase {
+                name: "long_message_truncated_300",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ct: "application/json",
+                body: long_body.clone(),
+                stream: false,
+                expected_kind: Some("content"),
+                expected_status_text: Some("RESOURCE_EXHAUSTED"),
+                expected_msg_len: Some(300),
+            },
+            StopLossCase {
+                name: "non_resource_exhausted_429",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ct: "application/json",
+                body: br#"{"error":{"code":429,"status":"RATE_LIMIT","message":"Too many requests"}}"#.to_vec(),
+                stream: false,
+                expected_kind: None,
+                expected_status_text: None,
+                expected_msg_len: None,
+            },
+        ];
+
+        // A) Block enabled = true: stop-loss logs flavour fields in both usage_logs.error_details and request_attempts.error_details_json
+        let (runner_on, eng_on, sink_on, gate_on) = build_runner(true);
+        for (i, case) in cases.iter().enumerate() {
+            eng_on.unrest(scheduler_proto::UnrestRequest {
+                node_key: CompactString::const_new("gemini_env:genv-flavour"),
+                model_scope: None,
+                permanent_only: false,
+                ..Default::default()
+            });
+            *next_resp.lock().unwrap() = MockResp {
+                status: case.status,
+                content_type: case.ct,
+                body: case.body.clone(),
+            };
+            let out = runner_on
+                .execute_unified(make_ctx(
+                    &format!("req-on-{i}"),
+                    &format!("sess-on-{i}"),
+                    case.stream,
+                ))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("case {}: expected immediate stop-loss 400", case.name);
+            };
+            assert_eq!(resp.status, StatusCode::BAD_REQUEST, "case {}", case.name);
+
+            let usage_rows = sink_on.usage.lock().unwrap();
+            let row = usage_rows.last().unwrap();
+            let details: Value = serde_json::from_str(row.error_details.as_deref().unwrap())
+                .expect("details_json must be valid JSON");
+            assert_eq!(
+                details.get("gemini_429_kind").and_then(Value::as_str),
+                case.expected_kind,
+                "case {} usage error_details={details}",
+                case.name
+            );
+            assert_eq!(
+                details
+                    .get("gemini_429_upstream_status_text")
+                    .and_then(Value::as_str),
+                case.expected_status_text,
+                "case {}",
+                case.name
+            );
+            assert_eq!(
+                details
+                    .get("gemini_429_upstream_message")
+                    .and_then(Value::as_str)
+                    .map(|s| s.chars().count()),
+                case.expected_msg_len,
+                "case {}",
+                case.name
+            );
+
+            let attempt_rows = sink_on.attempts.lock().unwrap();
+            let attempt = attempt_rows.last().unwrap();
+            let attempt_details: Value =
+                serde_json::from_str(attempt.error_details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                attempt_details
+                    .get("gemini_429_kind")
+                    .and_then(Value::as_str),
+                case.expected_kind,
+                "case {} attempt error_details_json",
+                case.name
+            );
+        }
+        assert_eq!(gate_on.bans.lock().unwrap().len(), cases.len());
+
+        // B) Default block enabled = false: 429 passes through with zero bans, and usage_logs.error_details still records gemini_429_kind
+        let (runner_off, eng_off, sink_off, gate_off) = build_runner(false);
+        *next_resp.lock().unwrap() = MockResp {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            content_type: "application/json",
+            body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}"#.to_vec(),
+        };
+        let out_off = runner_off
+            .execute_unified(make_ctx("req-off-1", "sess-off-1", false))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_off) = out_off else {
+            panic!("expected immediate 429 passthrough");
+        };
+        assert_eq!(resp_off.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(gate_off.bans.lock().unwrap().is_empty());
+        let off_rows = sink_off.usage.lock().unwrap();
+        let off_details: Value =
+            serde_json::from_str(off_rows[0].error_details.as_deref().unwrap()).unwrap();
+        assert_eq!(off_details["gemini_429_kind"], "quota");
+        assert_eq!(
+            off_details["gemini_429_upstream_status_text"],
+            "RESOURCE_EXHAUSTED"
+        );
+        assert_eq!(
+            off_details["gemini_429_upstream_message"],
+            "Resource has been exhausted."
+        );
+        eng_off.unrest(scheduler_proto::UnrestRequest {
+            node_key: CompactString::const_new("gemini_env:genv-flavour"),
+            model_scope: None,
+            permanent_only: false,
+            ..Default::default()
+        });
+
+        srv.abort();
     }
 }
