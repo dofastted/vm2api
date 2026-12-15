@@ -155,8 +155,12 @@ impl RoutingHooks for ProcessRoutingHooks {
         crate::cp_wire::p10live::sticky_stats(&self.engine, routing)
     }
 
-    async fn telemetry_sync(&self, _routing: &Value, _change: &TelemetryChange) -> Value {
-        json!({ "updated": 0, "queued": 0, "skipped": 0, "failed": [] })
+    async fn telemetry_sync(&self, routing: &Value, change: &TelemetryChange) -> Value {
+        let Some(d) = self.deps.get() else {
+            return json!({ "updated": 0, "queued": 0, "skipped": 0, "failed": [] });
+        };
+        vm2_hostports::telemetry::sync_telemetry_upload_interval(&d.host.exec_deps, routing, change)
+            .await
     }
 
     fn request_log(&self, cfg: &Value) {
