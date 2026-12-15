@@ -3597,6 +3597,311 @@ enum UnifiedAttemptFailureAction {
     ReturnImmediate(RenderedClientResponse),
 }
 
+fn selection_notes(acquired: &scheduler_proto::AcquireResponse, probe: bool) -> Option<String> {
+    let affinity = &acquired.explain.affinity;
+    let mut notes: Vec<_> = affinity
+        .notes
+        .iter()
+        .map(|n| serde_json::json!(n))
+        .collect();
+    if let Some(prior) = &acquired.prior_node_key
+        && !prior.is_empty()
+        && prior.as_str() != acquired.selected_node.node_key.as_str()
+        && !affinity
+            .notes
+            .iter()
+            .any(|n| n.node.as_str() == prior.as_str())
+    {
+        notes.push(serde_json::json!({"why": "session_moved", "node": prior}));
+    }
+    for note in &mut notes {
+        if let Some(hit) = acquired
+            .explain
+            .excluded
+            .iter()
+            .find(|e| note["node"].as_str() == Some(e.node.as_str()))
+        {
+            note["reason"] = serde_json::json!(hit.reason);
+            if !hit.detail.is_empty() {
+                let mut remaining = 200usize;
+                let detail: String = hit
+                    .detail
+                    .chars()
+                    .take_while(|c| {
+                        let Some(rest) = remaining.checked_sub(c.len_utf16()) else {
+                            return false;
+                        };
+                        remaining = rest;
+                        true
+                    })
+                    .collect();
+                note["detail"] = Value::String(detail);
+            }
+        } else if probe && note["why"] == "session_moved" {
+            note["reason"] = Value::from("ephemeral_probe");
+        }
+    }
+    (!notes.is_empty()).then(|| Value::Array(notes).to_string())
+}
+
+#[derive(Clone, Debug, Default)]
+struct AttemptDiagnostics {
+    selection_reason: String,
+    selection_notes_json: Option<String>,
+    hop_request_id: Option<String>,
+    run_id: Option<String>,
+    turn_id: Option<String>,
+    attempt_id: Option<i64>,
+    request_id: Option<String>,
+    fallback_id: Option<String>,
+    upstream_type: Option<String>,
+    error_details: serde_json::Map<String, Value>,
+}
+
+fn correlation_id(raw: &str) -> Option<String> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.encode_utf16().count() > 128
+        || id.chars().any(|c| c.is_control() || c.is_whitespace())
+        || ["sk-ant-", "sk-kin-", "sk-vm-", "AIza", "eyJ"]
+            .iter()
+            .any(|prefix| {
+                id.get(..prefix.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            })
+    {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
+impl AttemptDiagnostics {
+    fn row(&self) -> RequestAttemptRow {
+        RequestAttemptRow {
+            selection_reason: Some(if self.selection_reason.is_empty() {
+                "rust-scheduler".to_owned()
+            } else {
+                self.selection_reason.clone()
+            }),
+            selection_notes_json: self.selection_notes_json.clone(),
+            hop_request_id: self.hop_request_id.clone(),
+            provider_run_id: self.run_id.clone(),
+            provider_turn_id: self.turn_id.clone(),
+            provider_attempt_id: self.attempt_id,
+            provider_request_id: self.request_id.clone().or_else(|| self.fallback_id.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn observe_provider(&mut self, provider: &Value) {
+        let id = |key: &str| {
+            provider
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(correlation_id)
+        };
+        let number = |key: &str| {
+            provider
+                .get(key)
+                .and_then(Value::as_i64)
+                .filter(|n| (0..=9_007_199_254_740_991).contains(n))
+        };
+        if let Some(run) = id("run_id") {
+            self.run_id = Some(run);
+        }
+        if let Some(turn) = id("turn_id").or_else(|| number("turn_id").map(|n| n.to_string())) {
+            self.turn_id = Some(turn);
+        }
+        if let Some(attempt) = number("attempt_id") {
+            self.attempt_id = Some(attempt);
+        }
+        if let Some(request) = id("request_id") {
+            self.request_id = Some(request);
+        }
+    }
+
+    fn observe_headers(&mut self, headers: &HeaderMap) {
+        self.fallback_id = headers
+            .get("request-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(correlation_id);
+        if let Some(raw) = headers
+            .get("x-kin-provider-result")
+            .filter(|v| v.len() <= 16 * 1024)
+            && let Ok(provider) = serde_json::from_slice::<Value>(raw.as_bytes())
+        {
+            self.observe_provider(&provider);
+        }
+    }
+
+    fn observe_body(&mut self, body: &Value) {
+        if let Some(error) = body.get("error") {
+            self.upstream_type = error
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(correlation_id);
+            if let Some(code) = error
+                .get("upstream_code")
+                .or_else(|| error.get("code"))
+                .and_then(Value::as_str)
+                .and_then(correlation_id)
+            {
+                self.error_details
+                    .insert("upstream_code".into(), Value::String(code));
+            }
+            if let Some(details) = error.get("details").and_then(Value::as_object) {
+                for &key in PARTIAL_CONTINUATION_DETAIL_KEYS.iter().chain(&[
+                    "reason",
+                    "retryable",
+                    "source",
+                    "root_cause",
+                    "sub_category",
+                ]) {
+                    if let Some(v) = details.get(key) {
+                        match v {
+                            Value::Number(_) | Value::Bool(_) => {
+                                self.error_details.insert(key.to_owned(), v.clone());
+                            }
+                            Value::String(s) if s.len() <= 256 => {
+                                self.error_details.insert(key.to_owned(), v.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(provider) = body
+            .get("provider_result")
+            .or_else(|| body.get("providerResult"))
+            .or_else(|| body.get("_kin_provider_result"))
+        {
+            self.observe_provider(provider);
+        }
+        if let Some(id) = [body.pointer("/error/request_id"), body.get("request_id")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(correlation_id)
+        {
+            self.fallback_id = Some(id);
+        }
+    }
+
+    fn failure_details(&self, status: u16, code: &str, ty: Option<&str>) -> String {
+        let mut details = self.error_details.clone();
+        details.insert("upstream_status".into(), Value::from(status));
+        if let Some(ty) = ty {
+            details.insert("upstream_type".into(), Value::from(ty));
+        }
+        if status == 410
+            || (status == 409
+                && matches!(
+                    ty,
+                    Some(
+                        "partial_provider_output_nonretryable"
+                            | "refused_continuation_conflict"
+                            | "tool_continuation_account_changed"
+                    )
+                ))
+        {
+            details.insert("retryable".into(), Value::Bool(false));
+        }
+        if status == 429 || status == 529 {
+            details.remove("retryable");
+        }
+        if status == 503 {
+            let category = ["sub_category", "upstream_code", "reason"]
+                .iter()
+                .filter_map(|k| details.get(*k).and_then(Value::as_str))
+                .chain(ty)
+                .chain([code])
+                .find(|v| {
+                    !matches!(
+                        *v,
+                        "upstream_503" | "overloaded_error" | "api_error" | "service_unavailable"
+                    )
+                })
+                .unwrap_or("service_unavailable")
+                .to_owned();
+            let source = match category.as_str() {
+                "runtime_queue_full" | "runtime_queue_timeout" => Some("local_kernel_queue"),
+                "slot_busy" | "worker_process_exit" => Some("local_slot_worker"),
+                "scheduler_unavailable" => Some("local_scheduler"),
+                "kernel_unavailable"
+                | "wrap_connection_error"
+                | "slot_oauth_unavailable"
+                | "cluster_slot_reconnecting" => Some("local_slot_transport"),
+                _ => None,
+            };
+            if let Some(source) = source {
+                details.entry("source").or_insert(Value::from(source));
+            }
+            details.insert("sub_category".into(), Value::String(category));
+        }
+        Value::Object(details).to_string()
+    }
+
+    fn observe_frame(&mut self, name: Option<&str>, data: &str) {
+        if matches!(
+            name,
+            Some("kin_provider_result" | "error" | "response_headers")
+        ) && let Ok(body) = serde_json::from_str::<Value>(data)
+        {
+            if name == Some("kin_provider_result") {
+                self.observe_provider(&body);
+            }
+            if let Some(headers) = body.get("headers") {
+                if let Some(id) = headers
+                    .get("request-id")
+                    .and_then(Value::as_str)
+                    .and_then(correlation_id)
+                {
+                    self.fallback_id = Some(id);
+                }
+                if let Some(raw) = headers.get("x-kin-provider-result").and_then(Value::as_str)
+                    && let Ok(provider) = serde_json::from_str::<Value>(raw)
+                {
+                    self.observe_provider(&provider);
+                }
+            }
+            self.observe_body(&body);
+        }
+    }
+}
+
+// Raw passthrough owns its decoder. Bound the diagnostic copy and resume at the
+// next frame separator even if a content block spans many transport chunks.
+#[derive(Default)]
+struct RawAttemptTelemetry {
+    frame: Vec<u8>,
+    oversized: bool,
+    line_has_data: bool,
+}
+
+impl RawAttemptTelemetry {
+    fn observe(&mut self, chunk: &[u8], diagnostics: &mut AttemptDiagnostics) {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            self.oversized |= self.frame.len() + part.len() > 16 * 1024;
+            if !self.oversized {
+                self.frame.extend_from_slice(part);
+            }
+            self.line_has_data |= !matches!(part, b"\n" | b"\r" | b"\r\n");
+            if !part.ends_with(b"\n") || std::mem::take(&mut self.line_has_data) {
+                continue;
+            }
+            if !self.oversized && self.frame.starts_with(b"event:") {
+                let mut framer = SseEventFramer::default();
+                for (name, data) in framer.push_bytes(&self.frame) {
+                    diagnostics.observe_frame(name.as_deref(), &data);
+                }
+            }
+            self.frame.clear();
+            self.oversized = false;
+        }
+    }
+}
+
 struct UnifiedAttemptLogCtx<'a> {
     log_sink: &'a Arc<dyn LogSink>,
     log_enabled: bool,
@@ -3604,7 +3909,7 @@ struct UnifiedAttemptLogCtx<'a> {
     vm_id: &'a str,
     account_id: &'a str,
     model: &'a str,
-    selection_reason: Option<&'a str>,
+    diagnostics: AttemptDiagnostics,
     hop_started_ms: u64,
     now_ms: u64,
     queue_wait_ms: Option<i64>,
@@ -3631,13 +3936,22 @@ fn emit_unified_pre_commit_attempt(
         UnifiedAttemptFailureAction::SwitchToNextNode => ("switch", "switch"),
         UnifiedAttemptFailureAction::ReturnImmediate(_) => ("stop", "failed"),
     };
+    let status = ctx
+        .upstream_status
+        .map(|s| s as u16)
+        .unwrap_or(pending.canonical.status);
+    let ty = ctx
+        .diagnostics
+        .upstream_type
+        .as_deref()
+        .or(ctx.upstream_type.as_deref())
+        .unwrap_or(pending.canonical.code.as_str());
     let row = RequestAttemptRow {
         request_id: ctx.request_id.to_owned(),
         attempt_no: attempt_no.max(1),
         vm_id: Some(ctx.vm_id.to_owned()),
         account_id: Some(ctx.account_id.to_owned()),
         model: Some(ctx.model.to_owned()),
-        selection_reason: ctx.selection_reason.map(str::to_owned),
         started_at: Some(crate::error::format_utc_rfc3339_ms(ctx.hop_started_ms)),
         completed_at: Some(crate::error::format_utc_rfc3339_ms(ctx.now_ms)),
         upstream_status: ctx
@@ -3651,8 +3965,13 @@ fn emit_unified_pre_commit_attempt(
         queue_wait_ms: ctx.queue_wait_ms,
         scheduling_ms: ctx.scheduling_ms,
         error_code: Some(pending.canonical.code.to_string()),
-        upstream_type: ctx.upstream_type.clone(),
-        ..RequestAttemptRow::default()
+        upstream_type: Some(ty.to_owned()),
+        error_details_json: Some(ctx.diagnostics.failure_details(
+            status,
+            &pending.canonical.code,
+            Some(ty),
+        )),
+        ..ctx.diagnostics.row()
     };
     codex_overload::enqueue_attempt(
         ctx.log_sink.as_ref(),
@@ -6072,7 +6391,7 @@ impl Drop for ClientCancelDropGuard {
 struct CommittedCancelAttempt<'a> {
     attempt_no: i32,
     started_ms: u64,
-    selection_reason: Option<&'a str>,
+    diagnostics: &'a AttemptDiagnostics,
     queue_wait_ms: Option<i64>,
     scheduling_ms: Option<i64>,
 }
@@ -6174,7 +6493,7 @@ fn enqueue_client_cancelled_usage_log(
             vm_id: row.vm_id.clone(),
             account_id: row.account_id.clone(),
             model: row.model.clone(),
-            selection_reason: committed.selection_reason.map(str::to_owned),
+
             started_at: Some(crate::error::format_utc_rfc3339_ms(committed.started_ms)),
             completed_at: Some(row.created_at.clone()),
             upstream_status: Some(200),
@@ -6187,7 +6506,11 @@ fn enqueue_client_cancelled_usage_log(
             queue_wait_ms: committed.queue_wait_ms,
             scheduling_ms: committed.scheduling_ms,
             error_code: row.error_code.clone(),
-            ..RequestAttemptRow::default()
+            error_details_json: Some(
+                serde_json::json!({"downstream_committed": true, "reason": "client_cancelled"})
+                    .to_string(),
+            ),
+            ..committed.diagnostics.row()
         });
     }
     log_sink.enqueue_usage(row);
@@ -6209,7 +6532,7 @@ struct Gemini429StopLossLogCtx<'a> {
     hop_started_at: Instant,
     queue_wait_ms: Option<i64>,
     scheduling_ms: Option<i64>,
-    selection_reason: Option<&'a str>,
+    diagnostics: &'a AttemptDiagnostics,
     has_tools: bool,
     reasoning_effort: Option<&'a str>,
     outbound_session_id: Option<&'a str>,
@@ -6675,16 +6998,17 @@ impl FailoverRunner {
             &ctx,
             started_at,
         );
-        let res = self
-            .execute_unified_inner(
-                ctx,
-                started_at,
-                ingress_started_at,
-                ingress_deadline,
-                inflight_token,
-                cancel_guard.state_mut(),
-            )
-            .await;
+        // Box the large unified state machine off caller async frames so deep
+        // multi-turn callers and Axum handlers stay well within default thread stacks.
+        let res = Box::pin(self.execute_unified_inner(
+            ctx,
+            started_at,
+            ingress_started_at,
+            ingress_deadline,
+            inflight_token,
+            cancel_guard.state_mut(),
+        ))
+        .await;
         cancel_guard.disarm();
         res
     }
@@ -7842,7 +8166,7 @@ impl FailoverRunner {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 self.pre_dispatch()
-                    .evaluate_with_context(&pre_input, Some(&pre_body_ctx)),
+                    .evaluate_for_selection(&pre_input, &pre_body_ctx),
             )
             .await
             .ok()
@@ -7861,7 +8185,8 @@ impl FailoverRunner {
             )));
         };
 
-        let (jev_downgrade_pool_id, jev_state) = match pre_dispatch_outcome? {
+        let (decision, account_review) = pre_dispatch_outcome?;
+        let (jev_downgrade_pool_id, jev_state) = match decision {
             PreDispatchDecision::Allow => (None, None),
             PreDispatchDecision::Downgrade { pool_id, reason } => {
                 (Some(pool_id.as_pool_id().clone()), Some(reason.to_string()))
@@ -7895,6 +8220,7 @@ impl FailoverRunner {
                     &code,
                     &message,
                     &rendered,
+                    None,
                 );
                 return Ok(UnifiedExecutionOutcome::Immediate(rendered));
             }
@@ -8585,15 +8911,84 @@ impl FailoverRunner {
                 .as_ref()
                 .and_then(|v| v.account_id.clone())
                 .unwrap_or_else(|| node.node_id.clone());
-            let attempt_selection_reason = Some(format!("{:?}", acquired.explain.affinity.why));
+            let selection = AttemptDiagnostics {
+                selection_reason: acquired
+                    .explain
+                    .affinity
+                    .why
+                    .as_ref()
+                    .and_then(|w| serde_json::to_value(w).ok())
+                    .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                    .unwrap_or_else(|| "rust-scheduler".to_owned()),
+                selection_notes_json: selection_notes(&acquired, is_ephemeral_probe),
+                ..Default::default()
+            };
             let attempt_queue_wait_ms = Some(acquired.session_gate_wait_ms as i64);
-            let attempt_scheduling_ms = Some((acquired.explain.decide_us / 1000) as i64);
+            let attempt_scheduling_ms =
+                Some((acquired.explain.decide_us.saturating_add(500) / 1000) as i64);
             let logged_vm_id = canonical_logged_vm_id(target_channel, node.node_id.as_str());
             let logged_usage_account_id = canonical_logged_usage_account_id(
                 target_channel,
                 node.node_id.as_str(),
                 account_id.as_str(),
             );
+            if let (Some(review), Some(vm)) = (&account_review, &vm_rec) {
+                let result = tokio::time::timeout_at(
+                    deadline.into(),
+                    review.blocked(
+                        &vm.vm_id,
+                        node.node_type == NodeType::CodexVm,
+                        vm.plan_tier.as_deref(),
+                    ),
+                )
+                .await;
+                if !matches!(result, Ok(None)) {
+                    if let Some((guard, _)) = active_lease.take() {
+                        guard.release_aborted(Some("account_review".into()));
+                    }
+                    let block = result.ok().flatten();
+                    let err = match &block {
+                        Some(b) => CanonicalStreamError {
+                            code: b.code.clone(),
+                            message: b.message.clone(),
+                            status: b.status,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        },
+                        None => CanonicalStreamError {
+                            code: CompactString::const_new("gateway_timeout"),
+                            message: "account review exceeded pre-commit deadline".to_owned(),
+                            status: 504,
+                            retryable: true,
+                            is_context_length_exceeded: false,
+                        },
+                    };
+                    let mut rendered = write_error_as(inbound_proto, &err);
+                    if err.code == "refusal_guard" {
+                        rendered = with_no_retry_header(rendered);
+                    }
+                    self.record_pre_dispatch_block_log(
+                        &ctx,
+                        &facts,
+                        log_cfg,
+                        effective_pre_session_id.as_deref(),
+                        effective_device_id.as_deref(),
+                        gemini_ban_session_id.as_deref(),
+                        started_at,
+                        &inbound_body_json,
+                        &err.code,
+                        &err.message,
+                        &rendered,
+                        Some((
+                            &logged_vm_id,
+                            &account_id,
+                            total_hops as i32,
+                            block.as_ref(),
+                        )),
+                    );
+                    return Ok(UnifiedExecutionOutcome::Immediate(rendered));
+                }
+            }
             inflight_guard.update_phase(|m| {
                 m.phase = if attempt_idx > 1 {
                     CompactString::const_new("retrying")
@@ -8861,7 +9256,9 @@ impl FailoverRunner {
                         m.attempt_count = total_hops as u32;
                     });
                 }
-                let make_attempt_log = |upstream_status: Option<i32>,
+                let mut diagnostics = selection.clone();
+                let make_attempt_log = |diagnostics: &AttemptDiagnostics,
+                                        upstream_status: Option<i32>,
                                         upstream_type: Option<String>,
                                         error_scope: &'static str,
                                         upstream_body: Option<String>|
@@ -8873,7 +9270,7 @@ impl FailoverRunner {
                         vm_id: node.node_id.as_str(),
                         account_id: account_id.as_str(),
                         model: facts.requested_model.as_str(),
-                        selection_reason: attempt_selection_reason.as_deref(),
+                        diagnostics: diagnostics.clone(),
                         hop_started_ms,
                         now_ms: self.engine().now_ms(),
                         queue_wait_ms: attempt_queue_wait_ms,
@@ -8954,7 +9351,8 @@ impl FailoverRunner {
                                 auth_dead: false,
                                 auth_dead_reason: None,
                             };
-                            let attempt_log = make_attempt_log(Some(503), None, "upstream", None);
+                            let attempt_log =
+                                make_attempt_log(&diagnostics, Some(503), None, "upstream", None);
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -9342,6 +9740,7 @@ impl FailoverRunner {
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     self.dispatch_built_attempt_with_sub_key(
+                        &mut diagnostics.hop_request_id,
                         &ctx,
                         &draft,
                         &slot_ctx,
@@ -9432,6 +9831,7 @@ impl FailoverRunner {
                                     auth_dead_reason: None,
                                 };
                                 let attempt_log = make_attempt_log(
+                                    &diagnostics,
                                     Some(http_status as i32),
                                     None,
                                     "upstream",
@@ -9603,7 +10003,6 @@ impl FailoverRunner {
                                     vm_id: Some(node.node_id.to_string()),
                                     account_id: Some(slot_ctx.account_id.to_string()),
                                     model: Some(facts.requested_model.clone()),
-                                    selection_reason: attempt_selection_reason.clone(),
                                     started_at: Some(crate::error::format_utc_rfc3339_ms(
                                         hop_started_ms,
                                     )),
@@ -9617,7 +10016,13 @@ impl FailoverRunner {
                                     queue_wait_ms: attempt_queue_wait_ms,
                                     scheduling_ms: attempt_scheduling_ms,
                                     error_code: Some(code.to_string()),
-                                    ..RequestAttemptRow::default()
+                                    upstream_type: Some(code.to_string()),
+                                    error_details_json: Some(diagnostics.failure_details(
+                                        rendered_err.status.as_u16(),
+                                        code.as_str(),
+                                        None,
+                                    )),
+                                    ..diagnostics.row()
                                 });
                                 self.log_sink().enqueue_usage(blocked_row);
                             }
@@ -9704,7 +10109,8 @@ impl FailoverRunner {
                                 auth_dead: false,
                                 auth_dead_reason: None,
                             };
-                            let attempt_log = make_attempt_log(None, None, "transport", None);
+                            let attempt_log =
+                                make_attempt_log(&diagnostics, None, None, "transport", None);
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -9766,6 +10172,7 @@ impl FailoverRunner {
                     };
                 let upstream_model = attempt_meta.upstream_model;
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
+                diagnostics.observe_headers(&up_headers);
                 let attempt_reasoning_effort = attempt_meta.actual_reasoning_effort;
                 let attempt_has_tools = attempt_meta.has_tools;
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
@@ -9790,7 +10197,7 @@ impl FailoverRunner {
                             hop_started_at,
                             queue_wait_ms: attempt_queue_wait_ms,
                             scheduling_ms: attempt_scheduling_ms,
-                            selection_reason: attempt_selection_reason.as_deref(),
+                            diagnostics: &diagnostics,
                             has_tools: attempt_has_tools,
                             reasoning_effort: attempt_reasoning_effort.as_deref(),
                             outbound_session_id: attempt_outbound_session_id.as_deref(),
@@ -9923,6 +10330,9 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(resp));
                         }
                     };
+                    if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
+                        diagnostics.observe_body(&body);
+                    }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
                     let _ = apply_upstream_response_telemetry(
                         self.engine(),
@@ -10368,6 +10778,7 @@ impl FailoverRunner {
                         && up_status == StatusCode::TOO_MANY_REQUESTS)
                         .then(|| {
                             gemini_429_flavour_details_json(
+                                &mut diagnostics.error_details,
                                 up_status.as_u16(),
                                 Some(class.reason.as_str()),
                                 &err_text,
@@ -10520,6 +10931,7 @@ impl FailoverRunner {
                     let upstream_body = (!err_text.is_empty())
                         .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
                     let mut attempt_log = make_attempt_log(
+                        &diagnostics,
                         Some(up_status.as_u16() as i32),
                         extract_upstream_error_type(&err_text),
                         if class.retryable {
@@ -10769,13 +11181,19 @@ impl FailoverRunner {
                             )
                             .await
                             {
-                                Ok(Ok(bytes)) => finalize_native_anthropic_json(
-                                    &bytes,
-                                    Some(slot_ctx.account_id.as_str()),
-                                    effective_tool_id_seed.as_deref(),
-                                    (!tool_id_restore.is_empty()).then_some(&tool_id_restore),
-                                    (!tool_name_restore.is_empty()).then_some(&tool_name_restore),
-                                ),
+                                Ok(Ok(bytes)) => {
+                                    if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+                                        diagnostics.observe_body(&body);
+                                    }
+                                    finalize_native_anthropic_json(
+                                        &bytes,
+                                        Some(slot_ctx.account_id.as_str()),
+                                        effective_tool_id_seed.as_deref(),
+                                        (!tool_id_restore.is_empty()).then_some(&tool_id_restore),
+                                        (!tool_name_restore.is_empty())
+                                            .then_some(&tool_name_restore),
+                                    )
+                                }
                                 Ok(Err(e)) => Err(CanonicalStreamError {
                                     code: CompactString::const_new("upstream_stream_error"),
                                     message: e.to_string(),
@@ -10813,6 +11231,9 @@ impl FailoverRunner {
                                         }
                                         let batch = framer.push_bytes(&chunk);
                                         collection.observe_sse(&batch);
+                                        for (name, data) in &batch {
+                                            diagnostics.observe_frame(name.as_deref(), data);
+                                        }
                                         frames.extend(batch);
                                     }
                                     Ok(Some(Err(e))) => {
@@ -11042,7 +11463,7 @@ impl FailoverRunner {
                                         has_tools: attempt_has_tools,
                                         attempt_count: attempt_idx as i32,
                                         attempt_no: total_hops as i32,
-                                        selection_reason: attempt_selection_reason.clone(),
+                                        diagnostics: diagnostics.clone(),
                                         attempt_started_ms: Some(hop_started_ms),
                                         queue_wait_ms: attempt_queue_wait_ms,
                                         scheduling_ms: attempt_scheduling_ms,
@@ -11072,6 +11493,7 @@ impl FailoverRunner {
                                     &pending,
                                 );
                                 let attempt_log = make_attempt_log(
+                                    &diagnostics,
                                     Some(up_status.as_u16() as i32),
                                     None,
                                     "stream",
@@ -11132,6 +11554,7 @@ impl FailoverRunner {
                     }
 
                     let collected_res = collect_full_response_from_upstream(
+                        &mut diagnostics,
                         &mut up_stream,
                         &mut decoder,
                         upstream_is_sse,
@@ -11407,7 +11830,7 @@ impl FailoverRunner {
                                             has_tools: attempt_has_tools,
                                             attempt_count: attempt_idx as i32,
                                             attempt_no: total_hops as i32,
-                                            selection_reason: attempt_selection_reason.clone(),
+                                            diagnostics: diagnostics.clone(),
                                             attempt_started_ms: Some(hop_started_ms),
                                             queue_wait_ms: attempt_queue_wait_ms,
                                             scheduling_ms: attempt_scheduling_ms,
@@ -11563,6 +11986,7 @@ impl FailoverRunner {
                                 && err.status == 429)
                                 .then(|| {
                                     gemini_429_flavour_details_json(
+                                        &mut diagnostics.error_details,
                                         err.status,
                                         Some(err.code.as_str()),
                                         decoder
@@ -11596,6 +12020,7 @@ impl FailoverRunner {
                                 &pending,
                             );
                             let mut attempt_log = make_attempt_log(
+                                &diagnostics,
                                 Some(up_status.as_u16() as i32),
                                 None,
                                 "stream",
@@ -11771,6 +12196,7 @@ impl FailoverRunner {
                             body_tx,
                         );
                         let mut processor_opt = Some(processor);
+                        let mut telemetry = RawAttemptTelemetry::default();
 
                         let mut pre_commit_err: Option<UpstreamStreamError> = None;
                         let mut pre_commit_sse_err: Option<PreCommitSseError> = None;
@@ -11802,6 +12228,7 @@ impl FailoverRunner {
                                     // Each line can complete at most one raw SSE frame. Return
                                     // as soon as one is queued: the receiver cannot drain this
                                     // bounded channel until the response has been returned.
+                                    telemetry.observe(&chunk, &mut diagnostics);
                                     let mut consumed = 0;
                                     for line in chunk.split_inclusive(|byte| *byte == b'\n') {
                                         let proc_ref = processor_opt
@@ -12007,6 +12434,7 @@ impl FailoverRunner {
                                 &pending,
                             );
                             let attempt_log = make_attempt_log(
+                                &diagnostics,
                                 Some(pending.canonical.status as i32),
                                 None,
                                 "stream",
@@ -12090,6 +12518,7 @@ impl FailoverRunner {
                                 auth_dead_reason: None,
                             };
                             let attempt_log = make_attempt_log(
+                                &diagnostics,
                                 Some(up_status.as_u16() as i32),
                                 None,
                                 "stream",
@@ -12211,7 +12640,7 @@ impl FailoverRunner {
                         let reasoning_effort_clone = attempt_reasoning_effort.clone();
                         let attempt_count_val = attempt_idx as i32;
                         let attempt_no_val = total_hops as i32;
-                        let selection_reason_clone = attempt_selection_reason.clone();
+                        let mut stream_diagnostics = diagnostics;
                         let attempt_started_ms_val = hop_started_ms;
                         let queue_wait_ms_val = attempt_queue_wait_ms;
                         let scheduling_ms_val = attempt_scheduling_ms;
@@ -12260,7 +12689,7 @@ impl FailoverRunner {
                         tokio::spawn(async move {
                             let _stream_inflight = stream_inflight;
                             let mut inflight_guard = inflight_guard;
-                            let emit_raw_cancelled = || {
+                            let emit_raw_cancelled = |stream_diagnostics: &AttemptDiagnostics| {
                                 enqueue_client_cancelled_usage_log(
                                     Some(log_engine.as_ref()),
                                     &log_sink,
@@ -12279,7 +12708,7 @@ impl FailoverRunner {
                                     Some(CommittedCancelAttempt {
                                         attempt_no: attempt_no_val,
                                         started_ms: attempt_started_ms_val,
-                                        selection_reason: selection_reason_clone.as_deref(),
+                                        diagnostics: stream_diagnostics,
                                         queue_wait_ms: queue_wait_ms_val,
                                         scheduling_ms: scheduling_ms_val,
                                     }),
@@ -12344,10 +12773,11 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
-                                                emit_raw_cancelled();
+                                                emit_raw_cancelled(&stream_diagnostics);
                                                 return;
                                             }
                                             Ok(Some(Ok(chunk))) => {
+                                                telemetry.observe(&chunk, &mut stream_diagnostics);
                                                 if let Err(error) =
                                                     keepalive.push_raw(&mut processor, &chunk).await
                                                 {
@@ -12386,7 +12816,7 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
-                                                emit_raw_cancelled();
+                                                emit_raw_cancelled(&stream_diagnostics);
                                                 return;
                                             }
                                             let exit_id = lease_guard.exit_id().map(str::to_owned);
@@ -12413,7 +12843,7 @@ impl FailoverRunner {
                                             let _ = lease_guard.release_aborted(Some(
                                                 "client_disconnected".into(),
                                             ));
-                                            emit_raw_cancelled();
+                                            emit_raw_cancelled(&stream_diagnostics);
                                             return;
                                         }
                                         Err(error) => {
@@ -12625,7 +13055,7 @@ impl FailoverRunner {
                                     has_tools: attempt_has_tools,
                                     attempt_count: attempt_count_val,
                                     attempt_no: attempt_no_val,
-                                    selection_reason: selection_reason_clone,
+                                    diagnostics: stream_diagnostics,
                                     attempt_started_ms: Some(attempt_started_ms_val),
                                     queue_wait_ms: queue_wait_ms_val,
                                     scheduling_ms: scheduling_ms_val,
@@ -12654,6 +13084,7 @@ impl FailoverRunner {
 
                     // --- Streaming Client (`stream = true`) with `holdWriter` pre-commit guard ---
                     let hold_res = hold_until_first_stream_commit(
+                        &mut diagnostics,
                         &mut up_stream,
                         &mut decoder,
                         upstream_is_sse,
@@ -12769,6 +13200,7 @@ impl FailoverRunner {
                                     && err.status == 429)
                                     .then(|| {
                                         gemini_429_flavour_details_json(
+                                            &mut diagnostics.error_details,
                                             err.status,
                                             Some(err.code.as_str()),
                                             decoder
@@ -12806,6 +13238,7 @@ impl FailoverRunner {
                                     &pending,
                                 );
                                 let mut attempt_log = make_attempt_log(
+                                    &diagnostics,
                                     Some(up_status.as_u16() as i32),
                                     None,
                                     "stream",
@@ -12963,7 +13396,7 @@ impl FailoverRunner {
                     let reasoning_effort_clone = attempt_reasoning_effort.clone();
                     let attempt_count_val = attempt_idx as i32;
                     let attempt_no_val = total_hops as i32;
-                    let selection_reason_clone = attempt_selection_reason.clone();
+                    let mut stream_diagnostics = diagnostics;
                     let attempt_started_ms_val = hop_started_ms;
                     let queue_wait_ms_val = attempt_queue_wait_ms;
                     let scheduling_ms_val = attempt_scheduling_ms;
@@ -13013,39 +13446,40 @@ impl FailoverRunner {
                         let _stream_inflight = stream_inflight;
                         let mut up_stream = Some(up_stream);
                         let mut inflight_guard = inflight_guard;
-                        let emit_conv_cancelled = |ft_ms: Option<i64>| {
-                            enqueue_client_cancelled_usage_log(
-                                Some(log_engine.as_ref()),
-                                &log_sink,
-                                observability.as_ref(),
-                                &ctx_clone,
-                                &req_model_str,
-                                Some(up_model_str.as_str()),
-                                true,
-                                log_cfg,
-                                started_at,
-                                Some(conv_logged_vm_id.as_str()),
-                                Some(acct_id_str.as_str()),
-                                Some(conv_logged_usage_account_id.as_str()),
-                                Some(target_channel_via(target_channel)),
-                                attempt_count_val,
-                                Some(CommittedCancelAttempt {
-                                    attempt_no: attempt_no_val,
-                                    started_ms: attempt_started_ms_val,
-                                    selection_reason: selection_reason_clone.as_deref(),
-                                    queue_wait_ms: queue_wait_ms_val,
-                                    scheduling_ms: scheduling_ms_val,
-                                }),
-                                Some(generic_first_byte_ms),
-                                ft_ms,
-                                session_id_for_log(client_session_clone.as_deref()),
-                                session_id_for_log(scheduler_session_clone.as_deref()),
-                                session_id_for_log(outbound_session_clone.as_deref()),
-                                reasoning_effort_clone.clone(),
-                                session_id_for_log(device_id_clone.as_deref()),
-                                attempt_has_tools,
-                            );
-                        };
+                        let emit_conv_cancelled =
+                            |stream_diagnostics: &AttemptDiagnostics, ft_ms: Option<i64>| {
+                                enqueue_client_cancelled_usage_log(
+                                    Some(log_engine.as_ref()),
+                                    &log_sink,
+                                    observability.as_ref(),
+                                    &ctx_clone,
+                                    &req_model_str,
+                                    Some(up_model_str.as_str()),
+                                    true,
+                                    log_cfg,
+                                    started_at,
+                                    Some(conv_logged_vm_id.as_str()),
+                                    Some(acct_id_str.as_str()),
+                                    Some(conv_logged_usage_account_id.as_str()),
+                                    Some(target_channel_via(target_channel)),
+                                    attempt_count_val,
+                                    Some(CommittedCancelAttempt {
+                                        attempt_no: attempt_no_val,
+                                        started_ms: attempt_started_ms_val,
+                                        diagnostics: stream_diagnostics,
+                                        queue_wait_ms: queue_wait_ms_val,
+                                        scheduling_ms: scheduling_ms_val,
+                                    }),
+                                    Some(generic_first_byte_ms),
+                                    ft_ms,
+                                    session_id_for_log(client_session_clone.as_deref()),
+                                    session_id_for_log(scheduler_session_clone.as_deref()),
+                                    session_id_for_log(outbound_session_clone.as_deref()),
+                                    reasoning_effort_clone.clone(),
+                                    session_id_for_log(device_id_clone.as_deref()),
+                                    attempt_has_tools,
+                                );
+                            };
                         let mut debug_resp_tap = log_cfg.is_debug().then(|| {
                             DebugResponseCapture::new(
                                 200,
@@ -13130,7 +13564,7 @@ impl FailoverRunner {
                                 }
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
-                                emit_conv_cancelled(first_token_ms);
+                                emit_conv_cancelled(&stream_diagnostics, first_token_ms);
                                 return;
                             }
                         }
@@ -13183,7 +13617,7 @@ impl FailoverRunner {
                                     }
                                     let _ = lease_guard
                                         .release_aborted(Some("client_disconnected".into()));
-                                    emit_conv_cancelled(first_token_ms);
+                                    emit_conv_cancelled(&stream_diagnostics, first_token_ms);
                                     return;
                                 };
                                 match chunk_opt {
@@ -13191,6 +13625,8 @@ impl FailoverRunner {
                                         let mut raw_evs = Vec::new();
                                         if upstream_is_sse {
                                             for (ev_name, data) in framer.push_bytes(&chunk) {
+                                                stream_diagnostics
+                                                    .observe_frame(ev_name.as_deref(), &data);
                                                 extra_billing.maybe_merge_raw_str(&data);
                                                 if decoder
                                                     .decode_chunk(
@@ -13277,7 +13713,10 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
-                                                emit_conv_cancelled(first_token_ms);
+                                                emit_conv_cancelled(
+                                                    &stream_diagnostics,
+                                                    first_token_ms,
+                                                );
                                                 return;
                                             }
                                             keepalive.reset();
@@ -13320,13 +13759,14 @@ impl FailoverRunner {
                             {
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
-                                emit_conv_cancelled(first_token_ms);
+                                emit_conv_cancelled(&stream_diagnostics, first_token_ms);
                                 return;
                             }
                         } else if !truncated {
                             let mut tail_evs = Vec::new();
                             if upstream_is_sse {
                                 for (ev_name, data) in framer.finish_eof() {
+                                    stream_diagnostics.observe_frame(ev_name.as_deref(), &data);
                                     extra_billing.maybe_merge_raw_str(&data);
                                     if decoder
                                         .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
@@ -13380,7 +13820,7 @@ impl FailoverRunner {
                             {
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
-                                emit_conv_cancelled(first_token_ms);
+                                emit_conv_cancelled(&stream_diagnostics, first_token_ms);
                                 return;
                             }
                         }
@@ -13586,7 +14026,7 @@ impl FailoverRunner {
                                         has_tools: attempt_has_tools,
                                         attempt_count: attempt_count_val,
                                         attempt_no: attempt_no_val,
-                                        selection_reason: selection_reason_clone,
+                                        diagnostics: stream_diagnostics,
                                         attempt_started_ms: Some(attempt_started_ms_val),
                                         queue_wait_ms: queue_wait_ms_val,
                                         scheduling_ms: scheduling_ms_val,
@@ -13728,6 +14168,7 @@ impl FailoverRunner {
         GatewayError,
     > {
         self.dispatch_built_attempt_with_sub_key(
+            &mut None,
             ctx,
             draft,
             slot_ctx,
@@ -13841,6 +14282,7 @@ impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_built_attempt_with_sub_key(
         &self,
+        hop_request_id: &mut Option<String>,
         ctx: &UnifiedRequestContext,
         draft: &AttemptDraft,
         slot_ctx: &SlotContext,
@@ -14254,6 +14696,7 @@ impl FailoverRunner {
                     is_tool_continuation: Some(uds_is_tool_continuation),
                     now_sec: Some((self.engine().now_ms() / 1000) as i64),
                 };
+                *hop_request_id = correlation_id(&req.request_id);
                 let resp = self
                     .crag_client()
                     .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), false)
@@ -14461,7 +14904,7 @@ impl FailoverRunner {
                     headers: Some(header_map_to_btree(&outbound.headers)),
                     cli_final_headers: None,
                 });
-                let mut resp = self
+                let response = self
                     .gemini_client()
                     .dispatch_turn(
                         vm_rec,
@@ -14471,7 +14914,14 @@ impl FailoverRunner {
                         turn_binding,
                         turn_session,
                     )
-                    .await?;
+                    .await;
+                *hop_request_id = outbound
+                    .transport_envelope
+                    .as_ref()
+                    .and_then(|e| e.get("request_id"))
+                    .and_then(Value::as_str)
+                    .and_then(correlation_id);
+                let mut resp = response?;
                 if resp.status == StatusCode::NOT_FOUND
                     && outbound.endpoint_path.ends_with("/responses/compact")
                 {
@@ -14500,7 +14950,7 @@ impl FailoverRunner {
                     } else {
                         fb_timeout
                     };
-                    resp = self
+                    let response = self
                         .gemini_client()
                         .dispatch_turn(
                             vm_rec,
@@ -14510,7 +14960,14 @@ impl FailoverRunner {
                             turn_binding,
                             turn_session,
                         )
-                        .await?;
+                        .await;
+                    *hop_request_id = fallback
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|e| e.get("request_id"))
+                        .and_then(Value::as_str)
+                        .and_then(correlation_id);
+                    resp = response?;
                 }
                 let mut dec = GeminiUpstreamEventDecoder::new(
                     Some(slot_ctx.account_id.clone()),
@@ -15089,6 +15546,7 @@ impl FailoverRunner {
         err_code: &str,
         err_message: &str,
         rendered: &RenderedClientResponse,
+        selected: Option<(&str, &str, i32, Option<&gateway_risk::AccountBlock>)>,
     ) {
         if log_cfg.is_off() {
             return;
@@ -15129,7 +15587,7 @@ impl FailoverRunner {
             .map(|sid| serde_json::json!({ "ban_session_id": sid }).to_string());
         let jev_state = (err_code == "policy_blocked" || err_code == "refusal_guard")
             .then(|| "blocked".to_owned());
-        let row = UsageLogRow {
+        let mut row = UsageLogRow {
             id: uuid::Uuid::new_v4().to_string(),
             request_id: ctx.request_id.to_string(),
             created_at: crate::error::format_utc_rfc3339_ms(now_ms),
@@ -15166,6 +15624,17 @@ impl FailoverRunner {
             user_agent,
             ..UsageLogRow::default()
         };
+        if let Some((vm_id, account_id, hops, block)) = selected {
+            row.vm_id = Some(vm_id.to_owned());
+            row.account_id = Some(account_id.to_owned());
+            row.final_account_id = row.account_id.clone();
+            row.attempt_count = Some(hops);
+            if let Some(block) = block {
+                row.via = block.via.clone().or(row.via);
+                row.final_state = block.final_state.clone().or(row.final_state);
+                row.intercept = block.intercept.clone();
+            }
+        }
         let inbound_ref = if log_cfg.is_debug() || self.observability().is_some() {
             Some(inbound_body_json)
         } else {
@@ -15473,7 +15942,7 @@ impl FailoverRunner {
                 account_id: Some(log_ctx.account_id.to_owned()),
                 model: (!log_ctx.facts.requested_model.is_empty())
                     .then(|| log_ctx.facts.requested_model.clone()),
-                selection_reason: log_ctx.selection_reason.map(str::to_owned),
+
                 started_at: Some(crate::error::format_utc_rfc3339_ms(log_ctx.hop_started_ms)),
                 completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
                 upstream_status: Some(upstream_status_i32),
@@ -15487,7 +15956,7 @@ impl FailoverRunner {
                 error_code: Some("refusal_guard".to_owned()),
                 upstream_type,
                 error_details_json: details_json,
-                ..RequestAttemptRow::default()
+                ..log_ctx.diagnostics.row()
             };
             self.enqueue_terminal_usage_with_debug(
                 ctx,
@@ -15578,6 +16047,7 @@ fn insert_gemini_429_flavour_details(
 }
 
 fn gemini_429_flavour_details_json(
+    attempt_details: &mut serde_json::Map<String, Value>,
     http_status: u16,
     error_code: Option<&str>,
     error_text: &str,
@@ -15586,7 +16056,8 @@ fn gemini_429_flavour_details_json(
     if !insert_gemini_429_flavour_details(&mut map, http_status, error_code, error_text) {
         return None;
     }
-    serde_json::to_string(&Value::Object(map)).ok()
+    attempt_details.extend(map.clone());
+    Some(Value::Object(map).to_string())
 }
 
 fn resolve_target_channel(
@@ -15627,6 +16098,7 @@ fn resolve_target_channel(
 }
 
 async fn hold_until_first_stream_commit(
+    diagnostics: &mut AttemptDiagnostics,
     up_stream: &mut UnifiedRawStream,
     decoder: &mut AnyUpstreamDecoder,
     upstream_is_sse: bool,
@@ -15657,6 +16129,9 @@ async fn hold_until_first_stream_commit(
             retryable: true,
             is_context_length_exceeded: false,
         })?;
+        if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+            diagnostics.observe_body(&body);
+        }
         let (evs, _st) = decode_nonstreaming_upstream_json(
             decoder.vendor_wire_protocol(),
             Some(origin_account_id),
@@ -15695,6 +16170,7 @@ async fn hold_until_first_stream_commit(
             Some(Ok(chunk)) => {
                 if upstream_is_sse {
                     for (ev_name, data) in framer.push_bytes(&chunk) {
+                        diagnostics.observe_frame(ev_name.as_deref(), &data);
                         decoder
                             .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
                             .map_err(|e| CanonicalStreamError {
@@ -15764,6 +16240,7 @@ async fn hold_until_first_stream_commit(
             None => {
                 if upstream_is_sse {
                     for (ev_name, data) in framer.finish_eof() {
+                        diagnostics.observe_frame(ev_name.as_deref(), &data);
                         decoder
                             .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
                             .map_err(|e| CanonicalStreamError {
@@ -15951,6 +16428,7 @@ fn sse_frame_is_substantive_progress(
 
 #[allow(clippy::too_many_arguments)]
 async fn collect_full_response_from_upstream(
+    diagnostics: &mut AttemptDiagnostics,
     up_stream: &mut UnifiedRawStream,
     decoder: &mut AnyUpstreamDecoder,
     upstream_is_sse: bool,
@@ -16029,6 +16507,7 @@ async fn collect_full_response_from_upstream(
             is_context_length_exceeded: false,
         })?;
         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            diagnostics.observe_body(&val);
             extra_billing.merge_from_json(&val);
             if let Some(iters) = val
                 .get("usage")
@@ -16096,6 +16575,7 @@ async fn collect_full_response_from_upstream(
                 let batch = framer.push_bytes(&chunk);
                 collection.observe_sse(&batch);
                 for (ev_name, data) in batch {
+                    diagnostics.observe_frame(ev_name.as_deref(), &data);
                     extra_billing.maybe_merge_raw_str(&data);
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut evs)
@@ -16155,6 +16635,7 @@ async fn collect_full_response_from_upstream(
             let mut tail_evs = Vec::new();
             if upstream_is_sse {
                 for (ev_name, data) in framer.finish_eof() {
+                    diagnostics.observe_frame(ev_name.as_deref(), &data);
                     extra_billing.maybe_merge_raw_str(&data);
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
@@ -16446,7 +16927,7 @@ struct UnifiedUsageLogMeta {
     has_tools: bool,
     attempt_count: i32,
     attempt_no: i32,
-    selection_reason: Option<String>,
+    diagnostics: AttemptDiagnostics,
     attempt_started_ms: Option<u64>,
     queue_wait_ms: Option<i64>,
     scheduling_ms: Option<i64>,
@@ -16671,7 +17152,7 @@ async fn record_usage_and_billing_impl(
             vm_id: Some(slot_id.to_owned()),
             account_id: Some(account_id.to_owned()),
             model: Some(req_model.to_owned()),
-            selection_reason: meta.selection_reason.clone(),
+
             started_at: Some(crate::error::format_utc_rfc3339_ms(
                 meta.attempt_started_ms
                     .unwrap_or_else(|| now_ms.saturating_sub(duration_ms.max(0) as u64)),
@@ -16693,9 +17174,21 @@ async fn record_usage_and_billing_impl(
             latency_ms: Some(duration_ms),
             queue_wait_ms: meta.queue_wait_ms,
             scheduling_ms: meta.scheduling_ms,
+            upstream_type: attempt_error_code.as_ref().map(|code| {
+                meta.diagnostics
+                    .upstream_type
+                    .clone()
+                    .unwrap_or_else(|| code.clone())
+            }),
+            error_details_json: attempt_error_code.as_deref().map(|code| {
+                meta.diagnostics.failure_details(
+                    200,
+                    code,
+                    meta.diagnostics.upstream_type.as_deref().or(Some(code)),
+                )
+            }),
             error_code: attempt_error_code,
-            upstream_type: None,
-            ..RequestAttemptRow::default()
+            ..meta.diagnostics.row()
         };
         if meta.log_cfg.is_off() {
             codex_overload::enqueue_attempt(
@@ -18690,7 +19183,10 @@ mod tests {
             vm_id: "vm-a-01",
             account_id: "acct-claude-1",
             model: "claude-opus-4-7",
-            selection_reason: Some("Some(SessionHit)"),
+            diagnostics: AttemptDiagnostics {
+                selection_reason: "session_hit".into(),
+                ..Default::default()
+            },
             hop_started_ms: 1_790_000_000_000,
             now_ms: 1_790_000_000_450,
             queue_wait_ms: Some(12),
@@ -18716,7 +19212,7 @@ mod tests {
         assert_eq!(fail_attempts[0].downstream_committed, Some(0));
         assert_eq!(
             fail_attempts[0].selection_reason.as_deref(),
-            Some("Some(SessionHit)")
+            Some("session_hit")
         );
         assert_eq!(fail_attempts[0].error_code.as_deref(), Some("upstream_529"));
         assert!(

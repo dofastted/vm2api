@@ -586,6 +586,23 @@ pub trait PreDispatchGate: Send + Sync {
         self.evaluate(input).await
     }
 
+    async fn evaluate_for_selection(
+        &self,
+        input: &PreDispatchInput<'_>,
+        context: &PreDispatchBodyContext<'_>,
+    ) -> Result<
+        (
+            PreDispatchDecision,
+            Option<crate::vm2_engine::AccountReview>,
+        ),
+        RiskError,
+    > {
+        Ok((
+            self.evaluate_with_context(input, Some(context)).await?,
+            None,
+        ))
+    }
+
     /// Evaluate inbound Claude client admission (`vm2-admission`: Sub2 HMAC+nonce relay,
     /// global + per-pool `claude_client_policy`, official client recognition, blocked clients).
     fn evaluate_claude_admission(
@@ -2787,6 +2804,7 @@ impl UnifiedPreDispatchGate {
         &self,
         input: &PreDispatchInput<'_>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
+        deferred: &mut Option<crate::vm2_engine::AccountReview>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let refusal_guard_message = match input.protocol.as_str() {
             _ if is_openai_platform_model(&input.model) => OPENAI_REFUSAL_GUARD_MESSAGE,
@@ -3157,7 +3175,7 @@ impl UnifiedPreDispatchGate {
             let scope_matched = review_forced
                 || (jev_profile == JevProfile::Enforce)
                 || (jev_profile == JevProfile::DowngradeOnly && !outside);
-            let outcome = vm2
+            let (outcome, review) = vm2
                 .run_gate(
                     input.request_id.as_str(),
                     input.protocol.as_str(),
@@ -3171,6 +3189,7 @@ impl UnifiedPreDispatchGate {
                     body_ctx,
                 )
                 .await;
+            *deferred = review;
             if outcome.is_block() {
                 let downgrade_pool = risk_audit
                     .and_then(|v| v.get("downgrade_pool"))
@@ -3449,7 +3468,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         &self,
         input: &PreDispatchInput<'_>,
     ) -> Result<PreDispatchDecision, RiskError> {
-        self.evaluate_inner(input, None).await
+        self.evaluate_inner(input, None, &mut None).await
     }
 
     fn has_vm2_engine(&self) -> bool {
@@ -3461,7 +3480,25 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
         context: Option<&PreDispatchBodyContext<'_>>,
     ) -> Result<PreDispatchDecision, RiskError> {
-        self.evaluate_inner(input, context).await
+        self.evaluate_inner(input, context, &mut None).await
+    }
+
+    async fn evaluate_for_selection(
+        &self,
+        input: &PreDispatchInput<'_>,
+        context: &PreDispatchBodyContext<'_>,
+    ) -> Result<
+        (
+            PreDispatchDecision,
+            Option<crate::vm2_engine::AccountReview>,
+        ),
+        RiskError,
+    > {
+        let mut deferred = None;
+        let decision = self
+            .evaluate_inner(input, Some(context), &mut deferred)
+            .await?;
+        Ok((decision, deferred))
     }
 
     fn evaluate_claude_admission(

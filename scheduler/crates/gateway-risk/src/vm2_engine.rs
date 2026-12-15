@@ -1098,7 +1098,7 @@ impl Vm2RiskEngine {
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,
     /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
     #[allow(clippy::too_many_arguments)]
-    pub async fn run_gate(
+    pub(crate) async fn run_gate(
         &self,
         request_id: &str,
         protocol: &str,
@@ -1110,7 +1110,7 @@ impl Vm2RiskEngine {
         trusted_pool: bool,
         scope_matched: bool,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> GateOutcome {
+    ) -> (GateOutcome, Option<AccountReview>) {
         let cfg = self.current_gate_config();
         let inbound_js = build_review_body_for_protocol(
             protocol,
@@ -1132,7 +1132,18 @@ impl Vm2RiskEngine {
         req.scope_matched = scope_matched;
         req.repo_present = true;
 
-        self.gate.run(&cfg, &Arc::new(req)).await
+        let req = Arc::new(req);
+        let outcome = self.gate.run(&cfg, &req).await;
+        // Only the gate knows whether earlier guards, trust or force already settled review.
+        let deferred = (outcome.decision.is_pass()
+            && vm2_review::jev::scope::jev_scope_configured(Some(&cfg.jev))
+            && outcome.decision.intercept == Decision::pass("scope-wait", &[]).intercept)
+            .then(|| AccountReview {
+                gate: self.gate.clone(),
+                cfg,
+                req,
+            });
+        (outcome, deferred)
     }
 
     /// Extract `(http_status, code, message)` from a blocking `vm2-gate::Decision`.
@@ -1175,5 +1186,59 @@ impl Vm2RiskEngine {
         for h in handles.drain(..) {
             h.abort();
         }
+    }
+}
+
+/// Resume a scoped decision with exactly the original policy snapshot and trusted request.
+pub struct AccountReview {
+    gate: Arc<Gate>,
+    cfg: Arc<GateConfig>,
+    req: Arc<GateRequest>,
+}
+
+pub struct AccountBlock {
+    pub status: u16,
+    pub code: CompactString,
+    pub message: String,
+    pub via: Option<String>,
+    pub final_state: Option<String>,
+    pub intercept: Option<String>,
+}
+
+impl AccountReview {
+    pub async fn blocked(
+        &self,
+        vm_id: &str,
+        codex: bool,
+        plan: Option<&str>,
+    ) -> Option<AccountBlock> {
+        let account = to_js(&json!({
+            "id": vm_id,
+            "platform": if codex { "gpt" } else { "claude" },
+            "account_tier": plan,
+            "plan_type": plan,
+        }));
+        if !vm2_review::jev::scope::jev_account_in_scope(Some(&self.cfg.jev), Some(&account)) {
+            return None;
+        }
+        let mut req = (*self.req).clone();
+        req.account = Some(account);
+        let outcome = self.gate.run(&self.cfg, &Arc::new(req)).await;
+        if !outcome.is_block() {
+            return None;
+        }
+        let decision = outcome.decision;
+        let (status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
+        Some(AccountBlock {
+            status,
+            code,
+            message,
+            via: decision.via,
+            final_state: decision.final_state,
+            intercept: decision
+                .intercept
+                .as_deref()
+                .map(vm2_jscompat::string::lossy),
+        })
     }
 }
