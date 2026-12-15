@@ -45,7 +45,7 @@ pub const CODEX_OAUTH_SCOPE: &str =
     "openid profile email offline_access api.connectors.read api.connectors.invoke";
 pub const CODEX_OAUTH_ORIGINATOR: &str = "Codex Desktop";
 pub const CODEX_BETA: &str = "codex-1";
-pub const CODEX_DEFAULT_USER_AGENT: &str = "codex_cli_rs/0.177.3 (linux x86_64)";
+pub const CODEX_DEFAULT_USER_AGENT: &str = "codex_cli_rs/0.180.0 (linux x86_64)";
 const OPENAI_QUOTA_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
@@ -2022,4 +2022,32 @@ async fn migrate_host(
             "vm": vm_summary,
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_codex_user_agent_matches_0_180_0() {
+        assert_eq!(
+            CODEX_DEFAULT_USER_AGENT,
+            "codex_cli_rs/0.180.0 (linux x86_64)"
+        );
+        assert_eq!(codex_user_agent_override(&json!({})), None);
+        assert_eq!(
+            codex_user_agent_override(&json!({ "codex": { "user_agent": "auto" } })),
+            None
+        );
+        assert_eq!(
+            codex_user_agent_override(&json!({ "codex": { "user_agent": "  AUTO  " } })),
+            None
+        );
+        assert_eq!(
+            codex_user_agent_override(
+                &json!({ "codex": { "user_agent": " codex_cli_rs/0.170.0 (linux x86_64) " } })
+            ),
+            Some("codex_cli_rs/0.170.0 (linux x86_64)".to_owned())
+        );
+    }
 }
