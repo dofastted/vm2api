@@ -422,11 +422,17 @@ while [ "$attempt" -lt 45 ]; do
     fi
     # Sync CRAG kernel and native Claude Code across slots (hits local cache when
     # the upgraded image already unpacked the pinned release) before fleet-services.
-    if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
+    UPDATE_CRAG_SCRIPT=""
+    if docker exec "$CONTAINER" test -f /opt/vm2api/legacy/scripts/update-crag.mjs >/dev/null 2>&1; then
+      UPDATE_CRAG_SCRIPT=/opt/vm2api/legacy/scripts/update-crag.mjs
+    elif docker exec "$CONTAINER" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
+      UPDATE_CRAG_SCRIPT=/opt/vm2api/scripts/update-crag.mjs
+    fi
+    if [ -z "$UPDATE_CRAG_SCRIPT" ]; then
       echo "CRAG upgrade helper is not present in the control plane; skipping CRAG/Claude Code sync" >&2
     elif [ "$ARCH" = amd64 ]; then
       echo "Syncing CRAG kernel and native Claude Code across slots..."
-      if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api; then
+      if ! docker exec "$CONTAINER" node "$UPDATE_CRAG_SCRIPT" /opt/vm2api; then
         echo "WARNING: CRAG/Claude Code slot sync reported an error; inspect per-slot state and retry via panel or update-crag.mjs" >&2
       fi
     fi
@@ -435,15 +441,27 @@ while [ "$attempt" -lt 45 ]; do
     # rebuilt slot image, then every slot restarts kin-worker/kin-egress.
     # Older control-plane images may not carry the helper yet; retry on the
     # next image update instead of invalidating an otherwise verified upgrade.
-    if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+    FLEET_SERVICES_SCRIPT=""
+    if docker exec "$CONTAINER" test -f /opt/vm2api/legacy/scripts/fleet-services.mjs >/dev/null 2>&1; then
+      FLEET_SERVICES_SCRIPT=/opt/vm2api/legacy/scripts/fleet-services.mjs
+    elif docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+      FLEET_SERVICES_SCRIPT=/opt/vm2api/scripts/fleet-services.mjs
+    fi
+    if [ -z "$FLEET_SERVICES_SCRIPT" ]; then
       echo "Slot refresh helper is not present in the control plane; retry after the next image update" >&2
-    elif ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fleet-services.mjs; then
+    elif ! docker exec "$CONTAINER" node "$FLEET_SERVICES_SCRIPT"; then
       echo "Slot payload/service refresh failed; inspect the per-slot report" >&2
       exit 1
     fi
-    if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+    VM_MAINTAIN_SCRIPT=""
+    if docker exec "$CONTAINER" test -f /opt/vm2api/legacy/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+      VM_MAINTAIN_SCRIPT=/opt/vm2api/legacy/scripts/vm-maintain.mjs
+    elif docker exec "$CONTAINER" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+      VM_MAINTAIN_SCRIPT=/opt/vm2api/scripts/vm-maintain.mjs
+    fi
+    if [ -z "$VM_MAINTAIN_SCRIPT" ]; then
       echo "VM maintenance helper is not present in the control plane; retry after the next image update" >&2
-    elif ! docker exec "$CONTAINER" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+    elif ! docker exec "$CONTAINER" node "$VM_MAINTAIN_SCRIPT" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
       echo "VM maintenance/disk remediation failed; inspect the per-VM report" >&2
       exit 1
     fi

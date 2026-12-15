@@ -14,9 +14,10 @@ stop() {
     pid=''
 }
 trap 'stop; rm -rf -- "$fixture"' EXIT
-mkdir -m 755 -p "$fixture"/{scripts,src/lib/gemini,source,payload}
-install -m 644 "$root"/scripts/{gemini-host.py,gemini-host-egress.sh,gemini_agy_patch.py,gemini_host_account.py,gemini_host_apparmor.py,gemini_host_inference.py,gemini_host_native.py,install-gemini-payload.mjs} "$fixture/scripts/"
-install -m 644 "$root/src/lib/gemini/payload.mjs" "$fixture/src/lib/gemini/"
+mkdir -m 755 -p "$fixture"/{scripts,legacy/scripts,legacy/node/src/lib/gemini,source,payload}
+install -m 644 "$root"/scripts/{gemini-host.py,gemini-host-egress.sh,gemini_agy_patch.py,gemini_host_account.py,gemini_host_apparmor.py,gemini_host_inference.py,gemini_host_native.py} "$fixture/scripts/"
+install -m 644 "$root/legacy/scripts/install-gemini-payload.mjs" "$fixture/legacy/scripts/"
+install -m 644 "$root/legacy/node/src/lib/gemini/payload.mjs" "$fixture/legacy/node/src/lib/gemini/"
 install -m 644 "$public_key" "$fixture/public-key"
 for member in manifest.json manifest.sig agy craggemini libagy_bridge.so; do
     install -m 644 "$source/$member" "$fixture/source/$member"
@@ -60,7 +61,7 @@ start
 request list | python3 -c 'import json,sys; data=json.load(sys.stdin); assert (data["payload_state"], data["payload_issue"]) == ("not_configured", "gemini_public_key_missing")'
 mv "$fixture/held-key" "$fixture/public-key"
 request list | python3 -c 'import json,sys; data=json.load(sys.stdin); assert (data["payload_state"], data["payload_issue"], data["environments"]) == ("install_on_create", None, []) and data["oauth_runtime_issue"] in ("gemini_egress_unavailable", "gemini_oauth_tools_missing")'
-KIN_GEMINI_HOST_SOCKET="$socket" node --input-type=module - "$root/src/lib/gemini/routes.mjs" <<'JS'
+KIN_GEMINI_HOST_SOCKET="$socket" node --input-type=module - "$root/legacy/node/src/lib/gemini/routes.mjs" <<'JS'
 import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 

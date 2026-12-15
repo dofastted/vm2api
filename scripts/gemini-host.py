@@ -7901,10 +7901,13 @@ class Host:
         )
         for name in members:
             check_root_owned(source / name)
+        installer = ROOT / "legacy/scripts/install-gemini-payload.mjs"
+        if not installer.exists():
+            installer = ROOT / "scripts/install-gemini-payload.mjs"
         output = subprocess.run(
             [
                 "node",
-                str(ROOT / "scripts/install-gemini-payload.mjs"),
+                str(installer),
                 "--source",
                 str(source),
                 "--public-key",
@@ -15295,15 +15298,21 @@ def main():
         raise SystemExit("Gemini host paths must be absolute")
     check_root_owned(args.state.parent)
     args.state.mkdir(mode=0o711, exist_ok=True)
+    installer_script = ROOT / "legacy/scripts/install-gemini-payload.mjs"
+    if not installer_script.exists():
+        installer_script = ROOT / "scripts/install-gemini-payload.mjs"
+    payload_module = ROOT / "legacy/node/src/lib/gemini/payload.mjs"
+    if not payload_module.exists():
+        payload_module = ROOT / "src/lib/gemini/payload.mjs"
     for entry in (
         ROOT,
         Path(__file__),
         ROOT / "scripts/gemini-host-egress.sh",
-        ROOT / "scripts/install-gemini-payload.mjs",
+        installer_script,
         ROOT / "scripts/gemini_host_account.py",
         INFERENCE_MODULE,
         NATIVE_MODULE,
-        ROOT / "src/lib/gemini/payload.mjs",
+        payload_module,
         args.state,
         args.socket.parent,
     ):

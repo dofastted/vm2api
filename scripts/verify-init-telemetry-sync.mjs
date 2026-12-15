@@ -11,15 +11,18 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { finalizeOfficialCcTelemetry, normalizeOfficialCcConfig } from '../src/lib/oauth/official-cc-bootstrap.mjs'
-import { NONESSENTIAL_TRAFFIC_ENV_KEY } from '../src/lib/protocol/seed-policy.mjs'
-import { resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
+import {
+  finalizeOfficialCcTelemetry,
+  normalizeOfficialCcConfig,
+} from '../legacy/node/src/lib/oauth/official-cc-bootstrap.mjs'
+import { NONESSENTIAL_TRAFFIC_ENV_KEY } from '../legacy/node/src/lib/protocol/seed-policy.mjs'
+import { resolveProjectRoot } from '../legacy/node/src/lib/vm/vm-file.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const rootGuess = path.resolve(here, '..')
 const projectRoot = resolveProjectRoot('', {
   candidates: [rootGuess, '/opt/vm2api', '/opt/kin-gateway'],
-  marker: 'src/lib/oauth/official-cc-bootstrap.mjs',
+  marker: 'legacy/node/src/lib/oauth/official-cc-bootstrap.mjs',
 })
 
 const FAKE_KEY = 'sk-kin-deadbeefdeadbeefdeadbeefdeadbeef'

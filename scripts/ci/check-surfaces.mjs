@@ -7,17 +7,18 @@
  *   node scripts/ci/check-surfaces.mjs --diff origin/dev...HEAD
  *
  * 1. Registry completeness (file-level):
- *    - Every file under src/ (except local-only gitignored secrets like src/lib/oauth/auth.js)
- *      must resolve unambiguously to one business surface or shared_runtime bucket.
- *    - Every file under scripts/ must resolve unambiguously to one script lifecycle bucket in
- *      shared_runtime.
+ *    - Every file under legacy/node/src/ (except local-only gitignored secrets like
+ *      legacy/node/src/lib/oauth/auth.js) must resolve unambiguously to one business surface or
+ *      shared_runtime bucket.
+ *    - Every file under scripts/ and legacy/scripts/ must resolve unambiguously to one script
+ *      lifecycle bucket in shared_runtime.
  *    - A file no rule resolves is a warning by default (in-flight PRs add files before they have an
  *      entry) and an error under `--strict`. Every other registry inconsistency is always an error.
  *    - Every Rust crate under crates/<domain>/<crate> (containing Cargo.toml) must appear in a surface
  *      or rust_infra_crates with no duplicate crate names, and every crate a surface lists in rust_crates
  *      must exist there. Crates that are only planned go in rust_planned_crates, which must NOT exist yet
  *      (the registry never claims Rust code that is not there).
- *    - Every retained Go module (worker/, api-kernel/, redact/) must exist and not be in node_paths.
+ *    - Every retained Go module (worker/, legacy/go/api-kernel/, legacy/go/redact/) must exist and not be in node_paths.
  *    - Every route group in contracts/routes.json, every table in contracts/data-ownership.json,
  *      and every feature dir in web/src/features/ must be accounted for.
  *    - Exact file rules override parent directory prefixes; duplicate rules are forbidden.
@@ -36,7 +37,7 @@ import { fileURLToPath } from 'node:url'
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 export const VALID_STATES = new Set(['node', 'porting', 'rust-canary', 'rust', 'retired'])
 
-const LOCAL_ONLY_SRC_FILES = new Set(['src/lib/oauth/auth.js'])
+const LOCAL_ONLY_SRC_FILES = new Set(['legacy/node/src/lib/oauth/auth.js', 'src/lib/oauth/auth.js'])
 const SRC_SHARED_BUCKETS = ['composition_roots', 'node_shared_core', 'shared_schema_and_config']
 const SCRIPT_BUCKETS = [
   'retained_python_runtime',
@@ -293,16 +294,17 @@ export function collectRegistryIssues(root = REPO_ROOT) {
     }
   }
 
-  // 4. Every file under src/ must resolve unambiguously
-  const srcFiles = walkFiles(root, 'src', (rel) => LOCAL_ONLY_SRC_FILES.has(rel))
+  // 4. Every file under legacy/node/src/ must resolve unambiguously
+  const srcFiles = walkFiles(root, 'legacy/node/src', (rel) => LOCAL_ONLY_SRC_FILES.has(rel))
   for (const f of srcFiles) {
     if (!resolveSrcOwner(f, doc)) {
       unclassified.push(`unclassified src file: ${f}`)
     }
   }
 
-  // 5. Every file under scripts/ must resolve unambiguously (when scripts/ exists)
-  const scriptFiles = walkFiles(root, 'scripts', (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc'))
+  // 5. Every file under scripts/ and legacy/scripts/ must resolve unambiguously
+  const skipPyCache = (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc')
+  const scriptFiles = [...walkFiles(root, 'scripts', skipPyCache), ...walkFiles(root, 'legacy/scripts', skipPyCache)]
   for (const f of scriptFiles) {
     if (!resolveScriptOwner(f, doc)) {
       unclassified.push(`unclassified scripts file: ${f}`)
@@ -419,12 +421,10 @@ function main() {
     }
   }
 
-  const srcCount = walkFiles(REPO_ROOT, 'src', (rel) => LOCAL_ONLY_SRC_FILES.has(rel)).length
-  const scriptCount = walkFiles(
-    REPO_ROOT,
-    'scripts',
-    (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc'),
-  ).length
+  const srcCount = walkFiles(REPO_ROOT, 'legacy/node/src', (rel) => LOCAL_ONLY_SRC_FILES.has(rel)).length
+  const skipPyCache = (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc')
+  const scriptCount =
+    walkFiles(REPO_ROOT, 'scripts', skipPyCache).length + walkFiles(REPO_ROOT, 'legacy/scripts', skipPyCache).length
   const counts = {}
   for (const s of doc.surfaces) counts[s.state] = (counts[s.state] || 0) + 1
   const summary = Object.entries(counts)
