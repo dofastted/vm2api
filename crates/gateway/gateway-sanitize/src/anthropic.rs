@@ -36,8 +36,8 @@ use aho_corasick::AhoCorasick;
 use gateway_ir::{
     AttemptDraft, ClientOrigin, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock,
     FlatItem, FlatRole, FlatTextVisitor, InlineToolOp, OfficialCcOriginTier, SealedBlob,
-    SlotContext, TextSlotKind, TextVisitorScope, ThinkingMode, ToolChoice, VendorProto,
-    transform_with_protection,
+    SlotContext, TargetChannel, TextSlotKind, TextVisitorScope, ThinkingMode, ToolChoice,
+    VendorProto, WireProtocol, transform_with_protection,
 };
 use gateway_proto::{
     ClaudeCodeSpec, current_spec, map_tool_use_id_for_account, resolve_slot_tool_id_seed,
@@ -2112,6 +2112,18 @@ fn append_outbound_normalized_tail(
     i
 }
 
+fn boundary_after_ok(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some(c) if c.is_alphanumeric() || c == '_' || c == '-' => false,
+        Some('.') => !chars
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-'),
+        Some(_) => true,
+    }
+}
+
 fn replace_path_outside_urls(text: &str, from: &str, to: &str, is_json: bool) -> Option<String> {
     if from.is_empty() || from == to || !text.contains(from) {
         return None;
@@ -2135,26 +2147,7 @@ fn replace_path_outside_urls(text: &str, from: &str, to: &str, is_json: bool) ->
                 || before.to_ascii_lowercase().ends_with("ws://")
                 || before.to_ascii_lowercase().ends_with("wss://")
         };
-        let boundary_after_ok = text.as_bytes().get(end).is_none_or(|&b| {
-            matches!(
-                b,
-                b'/' | b'\\'
-                    | b' '
-                    | b'\t'
-                    | b'\r'
-                    | b'\n'
-                    | b'"'
-                    | b'\''
-                    | b'`'
-                    | b')'
-                    | b']'
-                    | b'>'
-                    | b':'
-                    | b','
-                    | b';'
-            )
-        });
-        if is_url_or_mid_word || !boundary_after_ok {
+        if is_url_or_mid_word || !boundary_after_ok(&text[end..]) {
             out.push_str(&text[cursor..end]);
             cursor = end;
             continue;
@@ -2565,6 +2558,13 @@ fn scrub_foreign_paths_and_platform(
     }
 }
 
+fn is_anthropic_messages_thread_object(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "create" || t == "continue")
+}
+
 // ============================================================================
 // Core `AnthropicPreSanitizer` Implementation
 // ============================================================================
@@ -2589,9 +2589,14 @@ impl AnthropicPreSanitizer {
 
         // Hard exemption 1 (C2/C4): API-Direct never runs managed slot brand scrubbing,
         // persona rewrite, or slot boundary mapping, but MUST still filter incompatible
-        // cross-account signatures and strip cross-slot stateful handles on account switch.
+        // cross-account signatures and strip cross-slot stateful handles on account switch
+        // or cross-protocol translation.
         if ctx.is_exempt_api_direct() {
-            if ctx.slot_switched || ctx.session_purified || ctx.attempt > 1 {
+            if ctx.slot_switched
+                || ctx.session_purified
+                || ctx.attempt > 1
+                || draft.facts().inbound_proto != WireProtocol::Anthropic
+            {
                 self.strip_cross_slot_passthrough_handles(draft, ctx);
             }
             return Ok(());
@@ -2612,6 +2617,17 @@ impl AnthropicPreSanitizer {
             || !ctx.is_exempt_official_cc_passthrough();
         if run_session_purify {
             self.purify_session_for_slot(draft, ctx);
+        } else if draft.facts().inbound_proto != WireProtocol::Anthropic
+            || (matches!(
+                ctx.channel,
+                TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+            ) && draft
+                .passthrough()
+                .extra_fields
+                .get("thread")
+                .is_some_and(|v| !is_anthropic_messages_thread_object(v)))
+        {
+            self.strip_cross_slot_passthrough_handles(draft, ctx);
         }
 
         // Step 3: Three-track competitor brand & open-source model scrubbing
@@ -2792,26 +2808,47 @@ impl AnthropicPreSanitizer {
     }
 
     fn strip_cross_slot_passthrough_handles(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
-        let strip_stateful_handles = ctx.slot_switched
-            || ctx.session_purified
-            || ctx.attempt > 1
+        let is_foreign_inbound_proto = draft.facts().inbound_proto != WireProtocol::Anthropic;
+        let is_cc_native = matches!(
+            ctx.channel,
+            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+        );
+        let drop_session_handles = ctx.slot_switched || ctx.session_purified || ctx.attempt > 1;
+        let strip_non_anthropic_cc_thread = is_cc_native
+            && draft
+                .passthrough()
+                .extra_fields
+                .get("thread")
+                .is_some_and(|v| !is_anthropic_messages_thread_object(v));
+        let strip_stateful_handles = drop_session_handles
+            || is_foreign_inbound_proto
+            || strip_non_anthropic_cc_thread
             || !ctx.is_exempt_official_cc_passthrough();
         if !strip_stateful_handles {
             return;
         }
-        let drop_session_handles = ctx.slot_switched || ctx.session_purified || ctx.attempt > 1;
+        let strip_thread =
+            drop_session_handles || is_foreign_inbound_proto || strip_non_anthropic_cc_thread;
+        let strip_thread_id = drop_session_handles
+            || is_foreign_inbound_proto
+            || (is_cc_native && !ctx.is_exempt_official_cc_passthrough());
+        let strip_foreign_meta =
+            is_foreign_inbound_proto || (is_cc_native && !ctx.is_exempt_official_cc_passthrough());
+        let extra = &draft.passthrough().extra_fields;
         let need_pt_clean = (drop_session_handles
             && (draft.passthrough().anthropic_diagnostics.is_some()
-                || draft.passthrough().extra_fields.contains_key("thread")
-                || draft.passthrough().extra_fields.contains_key("thread_id")
-                || draft.passthrough().extra_fields.contains_key("diagnostics")
+                || extra.contains_key("diagnostics")
                 || (!draft.items().is_empty()
                     && draft.passthrough().previous_response_id.is_some())))
-            || draft
-                .passthrough()
-                .extra_fields
-                .contains_key("_kinAccountId")
-            || draft.passthrough().extra_fields.contains_key("extension")
+            || (strip_thread && extra.contains_key("thread"))
+            || (strip_thread_id && extra.contains_key("thread_id"))
+            || (strip_foreign_meta
+                && (extra.contains_key("client_metadata")
+                    || extra.contains_key("conversation")
+                    || extra.contains_key("conversation_id")
+                    || extra.contains_key("session_id")))
+            || extra.contains_key("_kinAccountId")
+            || extra.contains_key("extension")
             || draft
                 .passthrough()
                 .anthropic_metadata
@@ -2823,12 +2860,22 @@ impl AnthropicPreSanitizer {
             let pt = draft.passthrough_mut();
             if drop_session_handles {
                 pt.anthropic_diagnostics = None;
-                pt.extra_fields.remove("thread");
-                pt.extra_fields.remove("thread_id");
                 pt.extra_fields.remove("diagnostics");
                 if has_items {
                     pt.previous_response_id = None;
                 }
+            }
+            if strip_thread {
+                pt.extra_fields.remove("thread");
+            }
+            if strip_thread_id {
+                pt.extra_fields.remove("thread_id");
+            }
+            if strip_foreign_meta {
+                pt.extra_fields.remove("client_metadata");
+                pt.extra_fields.remove("conversation");
+                pt.extra_fields.remove("conversation_id");
+                pt.extra_fields.remove("session_id");
             }
             pt.extra_fields.remove("_kinAccountId");
             pt.extra_fields.remove("extension");
@@ -7016,6 +7063,148 @@ mod tests {
         assert_eq!(
             parsed_quote["file_path"],
             r#"C:\Users\bob\my"repo\src\b.rs"#
+        );
+    }
+
+    #[test]
+    fn outbound_replace_path_outside_urls_matches_prose_punctuation_and_guards_siblings() {
+        assert_eq!(
+            replace_path_outside_urls(
+                "inspect /Users/alice/app. See <cwd>/Users/alice/app</cwd> and **/Users/alice/app** or /Users/alice/app...",
+                "/Users/alice/app",
+                "/home/slot/app",
+                false,
+            )
+            .as_deref(),
+            Some(
+                "inspect /home/slot/app. See <cwd>/home/slot/app</cwd> and **/home/slot/app** or /home/slot/app..."
+            )
+        );
+        assert_eq!(
+            replace_path_outside_urls(
+                "keep /Users/alice/apple/x /Users/alice/app_2 /Users/alice/app-v2 /Users/alice/app.bak /Users/alice/app.rs",
+                "/Users/alice/app",
+                "/home/slot/app",
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn strip_foreign_responses_thread_and_client_metadata_while_preserving_anthropic_direct() {
+        // (a) WireProtocol::OpenAiResponses -> CcNativeCrag (attempt == 1) strips Codex `thread`
+        //     and `client_metadata` (plus `thread_id`, `conversation`, `conversation_id`, `session_id`).
+        let mut resp_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        resp_req.items.push(FlatItem::user_text(0, "hello"));
+        resp_req.passthrough.extra_fields.insert(
+            "thread".to_owned(),
+            json!({"id": "thr_verify_1_5_085", "source": "codex"}),
+        );
+        resp_req.passthrough.extra_fields.insert(
+            "client_metadata".to_owned(),
+            json!({"cli_version": "0.173.0"}),
+        );
+        resp_req
+            .passthrough
+            .extra_fields
+            .insert("thread_id".to_owned(), json!("thr_verify_1_5_085"));
+        resp_req
+            .passthrough
+            .extra_fields
+            .insert("conversation".to_owned(), json!({"id": "conv_1"}));
+        resp_req
+            .passthrough
+            .extra_fields
+            .insert("conversation_id".to_owned(), json!("conv_1"));
+        resp_req
+            .passthrough
+            .extra_fields
+            .insert("session_id".to_owned(), json!("sess_1"));
+        resp_req.after_parse();
+
+        let mut resp_draft = AttemptDraft::from_shared(Arc::new(resp_req));
+        let cc_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+        AnthropicPreSanitizer
+            .sanitize(&mut resp_draft, &cc_ctx)
+            .unwrap();
+        let extra = &resp_draft.passthrough().extra_fields;
+        assert!(!extra.contains_key("thread"));
+        assert!(!extra.contains_key("thread_id"));
+        assert!(!extra.contains_key("client_metadata"));
+        assert!(!extra.contains_key("conversation"));
+        assert!(!extra.contains_key("conversation_id"));
+        assert!(!extra.contains_key("session_id"));
+
+        // (b) WireProtocol::Anthropic -> CcNativeCrag (attempt == 1) strips Codex-shaped `thread`
+        //     while preserving valid Anthropic `thread: {"type": "create"}` (and `"continue"`).
+        let mut anth_codex_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        anth_codex_req.items.push(FlatItem::user_text(0, "hello"));
+        anth_codex_req.passthrough.extra_fields.insert(
+            "thread".to_owned(),
+            json!({"id": "thr_1", "source": "codex"}),
+        );
+        anth_codex_req.after_parse();
+        let mut anth_codex_draft = AttemptDraft::from_shared(Arc::new(anth_codex_req));
+        AnthropicPreSanitizer
+            .sanitize(&mut anth_codex_draft, &cc_ctx)
+            .unwrap();
+        assert!(
+            !anth_codex_draft
+                .passthrough()
+                .extra_fields
+                .contains_key("thread")
+        );
+
+        let mut anth_valid_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        anth_valid_req.items.push(FlatItem::user_text(0, "hello"));
+        anth_valid_req
+            .passthrough
+            .extra_fields
+            .insert("thread".to_owned(), json!({"type": "create"}));
+        anth_valid_req.after_parse();
+        let mut anth_valid_draft = AttemptDraft::from_shared(Arc::new(anth_valid_req));
+        AnthropicPreSanitizer
+            .sanitize(&mut anth_valid_draft, &cc_ctx)
+            .unwrap();
+        assert_eq!(
+            anth_valid_draft.passthrough().extra_fields.get("thread"),
+            Some(&json!({"type": "create"}))
+        );
+
+        // (c) WireProtocol::Anthropic -> ApiDirect(WireProtocol::Anthropic) (attempt == 1,
+        //     !slot_switched) preserves `extra_fields["thread"]` untouched.
+        let mut direct_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        direct_req.items.push(FlatItem::user_text(0, "hello"));
+        direct_req.passthrough.extra_fields.insert(
+            "thread".to_owned(),
+            json!({"id": "thr_direct_1", "source": "custom"}),
+        );
+        direct_req.after_parse();
+        let mut direct_draft = AttemptDraft::from_shared(Arc::new(direct_req));
+        let direct_ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "s1");
+        AnthropicPreSanitizer
+            .sanitize(&mut direct_draft, &direct_ctx)
+            .unwrap();
+        assert_eq!(
+            direct_draft.passthrough().extra_fields.get("thread"),
+            Some(&json!({"id": "thr_direct_1", "source": "custom"}))
         );
     }
 }

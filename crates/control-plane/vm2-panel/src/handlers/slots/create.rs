@@ -221,7 +221,7 @@ pub async fn create(
         "vm": attach_supplier(view, tag.as_ref()),
         "allocated_proxy": allocated,
     });
-    for k in ["start_error", "proxy_error"] {
+    for k in ["start_error", "proxy_error", "computer_profile"] {
         if let Some(v) = done.extra.get(k).filter(|v| v.truthy()) {
             data[k] = to_serde(v);
         }

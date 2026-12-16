@@ -1881,6 +1881,23 @@ fn parse_anthropic_full(
             "inbound_builtin_task_kind".to_owned(),
             Value::String(kind.to_owned()),
         );
+        if kind == "compact" {
+            let trigger = headers
+                .get("x-claude-code-compaction")
+                .and_then(|v| v.to_str().ok())
+                .and_then(normalize_compaction_trigger)
+                .or_else(|| {
+                    headers
+                        .get("x-cc-compaction-request")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(normalize_compaction_trigger)
+                })
+                .unwrap_or("true");
+            req.passthrough.extra_fields.insert(
+                "inbound_compaction_trigger".to_owned(),
+                Value::String(trigger.to_owned()),
+            );
+        }
     }
 
     for (k, v) in obj {
@@ -2077,6 +2094,21 @@ fn validate_inbound_anthropic_cache_controls(obj: &Map<String, Value>) -> Result
     }
 
     Ok(())
+}
+
+/// Normalizes an inbound compaction trigger value (`"manual"` | `"auto"` | `"true"`,
+/// case-insensitive trimmed) for verified pure `/compact` turns.
+pub fn normalize_compaction_trigger(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("manual") {
+        Some("manual")
+    } else if trimmed.eq_ignore_ascii_case("auto") {
+        Some("auto")
+    } else if trimmed.eq_ignore_ascii_case("true") {
+        Some("true")
+    } else {
+        None
+    }
 }
 
 /// Pure Claude Code `/compact` summarizer system block (with zero custom instructions).
@@ -9254,12 +9286,78 @@ mod tests {
             "inbound_cc_prev_tool_durations",
             "inbound_cc_prompt_id",
             "inbound_builtin_task_kind",
+            "inbound_compaction_trigger",
         ] {
             assert!(
                 !parsed.passthrough.extra_fields.contains_key(forbidden),
                 "leaked or spoofed key {forbidden} must not be present in extra_fields"
             );
         }
+
+        // 1b. Non-compact turn with forged JSON `inbound_compaction_trigger` must not retain it;
+        //     verified pure `/compact` captures validated trigger (`manual`/`auto`/`true`, default `true`).
+        let spoof_json_raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "inbound_compaction_trigger": "manual",
+            "messages": [{ "role": "user", "content": "regular turn" }]
+        }))
+        .unwrap();
+        let spoof_parsed = AnthropicWireParser.parse(&spoof_json_raw, &hdrs).unwrap();
+        assert!(
+            !spoof_parsed
+                .passthrough
+                .extra_fields
+                .contains_key("inbound_compaction_trigger")
+        );
+
+        let compact_raw = serde_json::to_vec(&json!({
+            "model": "claude-haiku-4-5",
+            "max_tokens": 512,
+            "system": [{ "type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations." }],
+            "messages": [{ "role": "user", "content": "Summarize our conversation." }]
+        }))
+        .unwrap();
+        let mut manual_hdrs = HeaderMap::new();
+        manual_hdrs.insert("x-claude-code-compaction", "  MANUAL  ".parse().unwrap());
+        let compact_manual = AnthropicWireParser
+            .parse(&compact_raw, &manual_hdrs)
+            .unwrap();
+        assert_eq!(
+            compact_manual
+                .passthrough
+                .extra_fields
+                .get("inbound_compaction_trigger")
+                .and_then(Value::as_str),
+            Some("manual")
+        );
+
+        let mut auto_hdrs = HeaderMap::new();
+        auto_hdrs.insert("x-claude-code-compaction", "invalid-val".parse().unwrap());
+        auto_hdrs.insert("x-cc-compaction-request", "Auto".parse().unwrap());
+        let compact_auto = AnthropicWireParser.parse(&compact_raw, &auto_hdrs).unwrap();
+        assert_eq!(
+            compact_auto
+                .passthrough
+                .extra_fields
+                .get("inbound_compaction_trigger")
+                .and_then(Value::as_str),
+            Some("auto")
+        );
+
+        let mut invalid_hdrs = HeaderMap::new();
+        invalid_hdrs.insert("x-claude-code-compaction", "bogus".parse().unwrap());
+        let compact_default = AnthropicWireParser
+            .parse(&compact_raw, &invalid_hdrs)
+            .unwrap();
+        assert_eq!(
+            compact_default
+                .passthrough
+                .extra_fields
+                .get("inbound_compaction_trigger")
+                .and_then(Value::as_str),
+            Some("true")
+        );
 
         // 2. Pure `/compact` -> Some("compact"); with custom instructions -> None
         let compact_body = json!({

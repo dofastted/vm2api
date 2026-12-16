@@ -268,6 +268,10 @@ fn sanitize_builtin_task_kind(raw: Option<&str>) -> Option<String> {
     }
 }
 
+fn sanitize_compaction_trigger(raw: Option<&str>) -> Option<&'static str> {
+    raw.and_then(gateway_proto::wire::anthropic::normalize_compaction_trigger)
+}
+
 /// Canonical CRAG 6.0.5+ `prompt_spec` v1 (`#3053` / `#3057` / `2.1.337`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CragPromptSpec {
@@ -590,6 +594,9 @@ pub struct CragDispatchRequest {
     /// Verified pure built-in fixed task kind (`"compact" | "title" | "auto_mode_classifier"`).
     /// `None` for all custom subagents and normal turns (standard 4-block `cli` + `<system-reminder>`).
     pub builtin_task_kind: Option<String>,
+    /// Validated compaction trigger (`"manual" | "auto" | "true"`) forwarded alongside
+    /// `builtin_task_kind == Some("compact")` for CRAG's outer dispatch envelope.
+    pub compaction_trigger: Option<String>,
     /// Optional explicit wall-clock timestamp (seconds) for deterministic license tests.
     pub now_sec: Option<i64>,
 }
@@ -634,6 +641,8 @@ impl CragDispatchRequest {
             #[serde(skip_serializing_if = "Option::is_none")]
             builtin_task_kind: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            compaction_trigger: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             prompt_spec: Option<&'a CragPromptSpec>,
         }
 
@@ -644,6 +653,11 @@ impl CragDispatchRequest {
                     .as_ref()
                     .and_then(|s| s.builtin_task_kind.clone())
             });
+        let clean_compaction_trigger = if clean_builtin_task_kind.as_deref() == Some("compact") {
+            sanitize_compaction_trigger(self.compaction_trigger.as_deref())
+        } else {
+            None
+        };
         let policy = CragGatewayPolicy {
             queue_wait_ms: self.queue_wait_ms,
             first_byte_timeout_ms: self.first_byte_timeout_ms,
@@ -677,6 +691,7 @@ impl CragDispatchRequest {
             slot_switched: self.slot_switched,
             is_tool_continuation: self.is_tool_continuation,
             builtin_task_kind: clean_builtin_task_kind.as_deref(),
+            compaction_trigger: clean_compaction_trigger,
             prompt_spec: clean_spec.as_ref(),
         };
 
@@ -1697,6 +1712,7 @@ mod tests {
             slot_switched: None,
             is_tool_continuation: None,
             builtin_task_kind: None,
+            compaction_trigger: None,
             now_sec: Some(1_770_000_000),
         }
     }
@@ -2410,5 +2426,38 @@ mod tests {
             sys2[0]["cache_control"],
             serde_json::json!({ "type": "ephemeral", "ttl": "5m" })
         );
+    }
+
+    #[test]
+    fn crag_dispatch_envelope_forwards_validated_compaction_trigger_only_on_compact_tasks() {
+        let mut req = sample_req(br#"{"model":"claude-opus-5-5","messages":[]}"#);
+        req.builtin_task_kind = Some("compact".to_owned());
+        req.compaction_trigger = Some(" manual ".to_owned());
+        let env_manual: serde_json::Value =
+            serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
+        assert_eq!(env_manual["builtin_task_kind"], "compact");
+        assert_eq!(env_manual["compaction_trigger"], "manual");
+
+        // Invalid trigger values are dropped even on compact tasks.
+        req.compaction_trigger = Some("bogus".to_owned());
+        let env_invalid: serde_json::Value =
+            serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
+        assert_eq!(env_invalid["builtin_task_kind"], "compact");
+        assert!(env_invalid.get("compaction_trigger").is_none());
+
+        // Non-compact tasks must never emit `compaction_trigger`.
+        req.builtin_task_kind = Some("title".to_owned());
+        req.compaction_trigger = Some("auto".to_owned());
+        let env_title: serde_json::Value =
+            serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
+        assert_eq!(env_title["builtin_task_kind"], "title");
+        assert!(env_title.get("compaction_trigger").is_none());
+
+        req.builtin_task_kind = None;
+        req.compaction_trigger = Some("true".to_owned());
+        let env_main: serde_json::Value =
+            serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
+        assert!(env_main.get("builtin_task_kind").is_none());
+        assert!(env_main.get("compaction_trigger").is_none());
     }
 }

@@ -1936,19 +1936,7 @@ pub fn enrich_vm_with(
                 })
             },
         )
-        .set(
-            "warmup",
-            if is_codex {
-                Value::Null
-            } else {
-                warmup_summary(
-                    &policy,
-                    v.get("schedulable") != Some(&Value::Bool(false)),
-                    number(coalesce(&[path(Some(routing), &["warmup", "fatal_window_hours"])]).or(Some(&json!(0)))),
-                    now,
-                )
-            },
-        )
+        .set("warmup", or_null(&[v.get("warmup")]))
         .set("quota_override", quota_override.clone().unwrap_or(Value::Null));
     if is_codex {
         o.set(

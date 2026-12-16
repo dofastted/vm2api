@@ -1349,7 +1349,7 @@ fn find_trailing_incomplete_virtual_path_start(
     if text.is_empty() || max_hold == 0 {
         return None;
     }
-    let min_scan = text.len().saturating_sub(max_hold);
+    let min_scan = text.len().saturating_sub(max_hold.saturating_add(1));
     let mut scan_start = min_scan;
     while scan_start < text.len() && !text.is_char_boundary(scan_start) {
         scan_start += 1;
@@ -1371,7 +1371,7 @@ fn find_trailing_incomplete_redaction_prefix_start(
     if text.is_empty() || max_hold == 0 {
         return None;
     }
-    let min_scan = text.len().saturating_sub(max_hold);
+    let min_scan = text.len().saturating_sub(max_hold.saturating_add(1));
     let mut scan_start = min_scan;
     while scan_start < text.len() && !text.is_char_boundary(scan_start) {
         scan_start += 1;
@@ -1639,6 +1639,80 @@ mod tests {
         assert_eq!(
             sha_out,
             "commit 1111111111112222222222223333333333334444 ok"
+        );
+    }
+
+    #[test]
+    fn sse_restorer_holds_exact_virtual_path_across_chunk_boundary_for_suffix_and_fallback() {
+        // Both `/home/slot/app` -> `/Users/alice/my-app` and `/home/slot` -> `/Users/alice`
+        let mut with_parent = AttemptIdMap::new();
+        with_parent.record_path_mapping("/Users/alice/my-app", "/home/slot/app");
+        with_parent.record_path_mapping("/Users/alice", "/home/slot");
+
+        // 1. Chunk split right at `/home/slot/app` + `le/x`: holds exact prefix, then rejects
+        //    `/home/slot/app` and falls back to `/home/slot` -> `/Users/alice/apple/x`.
+        let mut r = SseRedactionRestorer::new();
+        let mut out = String::new();
+        let c1 = r.push_chunk("Check /home/slot/app", &with_parent);
+        assert_eq!(c1, "Check ");
+        out.push_str(&c1);
+        out.push_str(&r.push_chunk("le/x", &with_parent));
+        out.push_str(&r.flush(&with_parent));
+        assert_eq!(out, "Check /Users/alice/apple/x");
+
+        // 2. Without `/home/slot` fallback, `/home/slot/app` + `le/x` stays intact verbatim.
+        let mut without_parent = AttemptIdMap::new();
+        without_parent.record_path_mapping("/Users/alice/my-app", "/home/slot/app");
+        let mut r2 = SseRedactionRestorer::new();
+        let mut out2 = String::new();
+        out2.push_str(&r2.push_chunk("Check /home/slot/app", &without_parent));
+        out2.push_str(&r2.push_chunk("le/x", &without_parent));
+        out2.push_str(&r2.flush(&without_parent));
+        assert_eq!(out2, "Check /home/slot/apple/x");
+
+        // 3. `/home/slot/app` + `/x` restores cleanly.
+        let mut r3 = SseRedactionRestorer::new();
+        let mut out3 = String::new();
+        out3.push_str(&r3.push_chunk("/home/slot/app", &with_parent));
+        out3.push_str(&r3.push_chunk("/x", &with_parent));
+        out3.push_str(&r3.flush(&with_parent));
+        assert_eq!(out3, "/Users/alice/my-app/x");
+
+        // 4. `/home/slot/app` + EOF restores on flush.
+        let mut r4 = SseRedactionRestorer::new();
+        let mut out4 = String::new();
+        assert_eq!(r4.push_chunk("/home/slot/app", &with_parent), "");
+        out4.push_str(&r4.flush(&with_parent));
+        assert_eq!(out4, "/Users/alice/my-app");
+
+        // 5. `/home/slot/app` + `.` + EOF restores prose period cleanly, whereas
+        //    `/home/slot/app` + `.` + `bak` rejects `/home/slot/app` and falls back to `/home/slot`.
+        let mut r5 = SseRedactionRestorer::new();
+        let mut out5 = String::new();
+        out5.push_str(&r5.push_chunk("updated /home/slot/app", &with_parent));
+        out5.push_str(&r5.push_chunk(".", &with_parent));
+        out5.push_str(&r5.flush(&with_parent));
+        assert_eq!(out5, "updated /Users/alice/my-app.");
+
+        let mut r6 = SseRedactionRestorer::new();
+        let mut out6 = String::new();
+        out6.push_str(&r6.push_chunk("updated /home/slot/app", &with_parent));
+        out6.push_str(&r6.push_chunk(".", &with_parent));
+        out6.push_str(&r6.push_chunk("bak", &with_parent));
+        out6.push_str(&r6.flush(&with_parent));
+        assert_eq!(out6, "updated /Users/alice/app.bak");
+
+        // 6. 1-byte SSE fragmentation of prose punctuation + sibling extensions + fallback.
+        let wire = "See /home/slot/app. Also /home/slot/apple/x, /home/slot/app.bak, <cwd>/home/slot/app</cwd>, **/home/slot/app**";
+        let mut r7 = SseRedactionRestorer::new();
+        let mut out7 = String::new();
+        for ch in wire.chars() {
+            out7.push_str(&r7.push_chunk(&ch.to_string(), &with_parent));
+        }
+        out7.push_str(&r7.flush(&with_parent));
+        assert_eq!(
+            out7,
+            "See /Users/alice/my-app. Also /Users/alice/apple/x, /Users/alice/app.bak, <cwd>/Users/alice/my-app</cwd>, **/Users/alice/my-app**"
         );
     }
 

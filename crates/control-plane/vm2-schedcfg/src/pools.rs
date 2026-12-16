@@ -344,10 +344,41 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
     Value::Object(m)
 }
 
+/// Default `failover.total_retry_deadline_ms` the gateway enforces when routing omits it or
+/// carries a non-positive / non-numeric value (`FailoverConfig::default()` keeps 120s and
+/// `resolve_with_routing` only overlays a positive number).
+const DEFAULT_TOTAL_RETRY_DEADLINE_MS: u64 = 120_000;
+
+/// Upper bound of `session_queue_timeout_ms` on user pools (panel range `1000..=300000`).
+const MAX_SESSION_QUEUE_TIMEOUT_MS: u64 = 300_000;
+
+/// `session_queue_timeout_ms` of the virtual Codex pool: never shorter than the retry budget a
+/// Codex turn carries (`failover.total_retry_deadline_ms`), so a same-session successor is not
+/// rejected at the FIFO gate while its predecessor is still inside that budget. The engine caps
+/// the gate wait by the request's own remaining deadline, so the longer pool timeout never makes
+/// a request wait past its own budget. Mirrors the gateway's reading of the setting (a positive
+/// JSON number wins, anything else keeps the 120s default) instead of JS `Number()` coercion.
+fn codex_session_queue_timeout_ms(routing: &Value) -> u64 {
+    let configured = routing
+        .get("failover")
+        .and_then(|failover| failover.get("total_retry_deadline_ms"))
+        .and_then(|v| {
+            v.as_u64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && *f <= u64::MAX as f64)
+                    .map(|f| f.round() as u64)
+            })
+        })
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_TOTAL_RETRY_DEADLINE_MS);
+    configured.clamp(60_000, MAX_SESSION_QUEUE_TIMEOUT_MS)
+}
+
 /// Shared settings of the synthesized virtual pools (:3429-3513).
 pub struct VirtualCfg {
     strategy: String,
     codex_strategy: String,
+    codex_session_queue_timeout_ms: u64,
     queue_wait_ms: f64,
     codex_queue_wait_ms: f64,
     queue_max: f64,
@@ -393,6 +424,7 @@ impl VirtualCfg {
             600_000.0,
             queue_wait_ms,
         );
+        let codex_session_queue_timeout_ms = codex_session_queue_timeout_ms(routing);
         let queue_max = clamp_int(prop(pool, "queue_max"), 1.0, 999.0, 50.0);
         let sticky = match prop(r, "sticky") {
             Some(v @ Value::Object(_)) => Some(v),
@@ -500,6 +532,7 @@ impl VirtualCfg {
         Self {
             strategy,
             codex_strategy,
+            codex_session_queue_timeout_ms,
             queue_wait_ms,
             codex_queue_wait_ms,
             queue_max,
@@ -606,6 +639,10 @@ impl VirtualCfg {
                     ("intra_tier_strategy", s(&self.codex_strategy)),
                     ("queue_wait_ms", n(self.codex_queue_wait_ms)),
                     ("unbound_idle_first_window_seconds", n(0.0)),
+                    (
+                        "session_queue_timeout_ms",
+                        n(self.codex_session_queue_timeout_ms as f64),
+                    ),
                 ],
             ),
             self.make(
@@ -1020,4 +1057,79 @@ fn gemini_pools_and_virtual_gemini_default_unbound_idle_first_to_300_and_allow_o
         vg_zero.get("unbound_idle_first_window_seconds"),
         Some(&json!(0))
     );
+}
+
+#[test]
+fn virtual_codex_session_queue_timeout_is_never_shorter_than_the_retry_deadline() {
+    for (routing, expected) in [
+        (json!({}), 120_000),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 120_000 } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 180_000 } }),
+            180_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 45_000 } }),
+            60_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 0 } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": -1 } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": "30000" } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": null } }),
+            120_000,
+        ),
+        (json!({ "failover": null }), 120_000),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 119_999.6 } }),
+            120_000,
+        ),
+        (
+            json!({ "failover": { "total_retry_deadline_ms": 600_000 } }),
+            300_000,
+        ),
+    ] {
+        let pools =
+            VirtualCfg::from_routing(&routing).virtual_pools(vec![], vec![], vec![], vec![]);
+        let codex = pools
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str) == Some(VIRTUAL_CODEX))
+            .expect("__virtual_codex__ must exist");
+        assert_eq!(
+            codex
+                .get("session_queue_timeout_ms")
+                .and_then(Value::as_u64),
+            Some(expected),
+            "routing {routing}"
+        );
+        let decoded: scheduler_proto::PoolConfig =
+            serde_json::from_value(codex.clone()).expect("virtual codex pool must decode");
+        assert_eq!(
+            decoded.session_queue_timeout_ms, expected,
+            "routing {routing}"
+        );
+        for other in [VIRTUAL_CLAUDE, VIRTUAL_GEMINI, VIRTUAL_API, VIRTUAL_ALL] {
+            let pool = pools
+                .iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(other))
+                .expect("virtual pool must exist");
+            assert_eq!(
+                pool.get("session_queue_timeout_ms").and_then(Value::as_u64),
+                Some(60_000),
+                "{other} must keep the 60s default (routing {routing})"
+            );
+        }
+    }
 }

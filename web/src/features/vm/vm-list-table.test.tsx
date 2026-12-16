@@ -81,7 +81,8 @@ vi.mock('./vm-action-menu', async (importOriginal) => ({
   VmActionMenu: () => null,
 }))
 vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
-vi.mock('./vm-perms', () => ({ useVmPerms: () => ({ admin: false }) }))
+const perms = vi.hoisted(() => ({ admin: false }))
+vi.mock('./vm-perms', () => ({ useVmPerms: () => perms }))
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
 }))
@@ -309,6 +310,64 @@ describe('VM table column layout', () => {
       expect(fallback).not.toContain('还原列布局')
     }
   })
+})
+
+describe('Claude account warm-up', () => {
+  const vm: Vm = {
+    id: 'vm-warmup',
+    platform: 'anthropic',
+    max_rpm: 12,
+    rpm_override: true,
+    warmup: {
+      phase: 'warming',
+      started_at: '2026-01-01T00:00:00Z',
+      accumulated_minutes: 10,
+      target_rpm: 12,
+      last_fatal_at: null,
+    },
+  }
+
+  function block(value: Vm) {
+    return renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmSchedulingBlock vm={value} />
+      </QueryClientProvider>
+    )
+  }
+
+  it('offers admins one action and reports elapsed time and RPM', () => {
+    perms.admin = true
+    try {
+      const active = block({ ...vm, max_rpm: 8 })
+      expect(active).toContain('预热中')
+      expect(active).toContain('已累计 10 分钟 · 目标 12 RPM')
+      expect(active).toContain('当前上限 8 RPM')
+      expect(active).toContain('关闭预热')
+      expect(active).not.toContain('开始预热')
+      const inactive = block({ ...vm, warmup: null })
+      expect(inactive).toContain('开始预热')
+      expect(inactive).not.toContain('关闭预热')
+      expect(block({ id: 'vm-codex', platform: 'openai' })).not.toContain(
+        '开始预热'
+      )
+    } finally {
+      perms.admin = false
+    }
+  })
+
+  it.each([
+    ['paused', '预热暂停'],
+    ['abnormal', '预热异常'],
+  ] as const)(
+    'shows %s in list and detail without non-admin controls',
+    (phase, label) => {
+      const value = { ...vm, warmup: { ...vm.warmup!, phase } }
+      const detail = block(value)
+      expect(detail).toContain(label)
+      expect(detail).not.toContain('关闭预热')
+      expect(render(value)).toContain(label)
+    }
+  )
 })
 
 describe('VM scheduling priority', () => {
@@ -2205,7 +2264,7 @@ describe('VM list secondary info columns', () => {
       for (const text of [
         '当前内核',
         '>crag</span>',
-        '>预热</span>',
+        '>预热中</span>',
         '布局节点池',
         '供应商布局测试',
         'data-subscription-expiry',
@@ -2290,7 +2349,7 @@ describe('VM list secondary info columns', () => {
       for (const text of [
         'data-gemini-credits="1,200"',
         '>API Key</span>',
-        '>预热</span>',
+        '>预热中</span>',
         '布局节点池',
         '实验性 / Mock',
         '供应商布局测试',

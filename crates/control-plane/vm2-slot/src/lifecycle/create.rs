@@ -992,21 +992,73 @@ impl SlotLifecycle {
                 .and_then(|pid| self.deps.exit.proxy_row(&pid));
             let (proxy_geo, proxy_ip) =
                 crate::exit::resolve_proxy_geo_and_ip(row.as_ref(), vm.get("proxy"));
-            let identity_profile = self.deps.identity.ensure_codex_identity(
+            let identity_profile = match self.deps.identity.ensure_codex_identity(
                 id,
                 &vm,
                 spec.explicit_geo.as_ref(),
                 proxy_geo.as_ref(),
                 proxy_ip.as_deref(),
-            )?;
-            // `savedComputerProfile` of the create answer (panel-routes.mjs:9761).
-            if let Some(p) = identity_profile.as_ref().and_then(|p| {
-                crate::identity::unified::sanitize_computer_profile_for_api(&JsValue::Object(
-                    p.clone(),
-                ))
-            }) {
-                extra.set("computer_profile", p);
-            }
+            ) {
+                Ok(Some(profile)) => Some(profile),
+                Ok(None) => {
+                    let bound_ip = proxy_ip
+                        .as_deref()
+                        .map(|s| js_trim(s).to_string())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+                    let explicit_geo = spec.explicit_geo.clone().or_else(|| {
+                        vm.get("timezone")
+                            .and_then(JsValue::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(|z| {
+                                let mut g = JsObject::new();
+                                g.set("timezone", z);
+                                if let Some(loc) = vm.get("locale").filter(|v| v.truthy()) {
+                                    g.set("locale", loc.clone());
+                                }
+                                JsValue::Object(g)
+                            })
+                    });
+                    match crate::identity::native::init_host_codex_computer_identity(
+                        &self.deps.project_root,
+                        id,
+                        bound_ip.as_deref(),
+                        proxy_geo.as_ref(),
+                        explicit_geo.as_ref(),
+                        1.0,
+                        &self.iso_now(),
+                    ) {
+                        Ok(ident) => ident.get("profile").and_then(JsValue::as_object).cloned(),
+                        Err(e) => {
+                            let comp_dir = crate::jscompat_local::path::join(&[
+                                &self.deps.project_root,
+                                "data",
+                                "computers",
+                                id,
+                            ]);
+                            let _ = std::fs::remove_dir_all(&comp_dir);
+                            self.deps.exit.release_create(id);
+                            let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                            return Err(StepError::new(
+                                400,
+                                e.code.as_deref().unwrap_or("computer_create_failed"),
+                                &e.message,
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let comp_dir = crate::jscompat_local::path::join(&[
+                        &self.deps.project_root,
+                        "data",
+                        "computers",
+                        id,
+                    ]);
+                    let _ = std::fs::remove_dir_all(&comp_dir);
+                    self.deps.exit.release_create(id);
+                    let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                    return Err(e);
+                }
+            };
             let profile_inst = identity_profile
                 .as_ref()
                 .and_then(|p| p.get("device"))
@@ -1061,6 +1113,13 @@ impl SlotLifecycle {
                 })
                 .await
                 .unwrap_or(vm);
+            if let Some(ref profile) = identity_profile {
+                if let Some(sanitized) = crate::identity::unified::sanitize_computer_profile_for_api(
+                    &JsValue::Object(profile.clone()),
+                ) {
+                    extra.set("computer_profile", sanitized);
+                }
+            }
         } else if let Err(e) = self
             .deps
             .runtime
