@@ -3964,7 +3964,7 @@ pub struct AnthropicStreamEncoder {
     stopped: bool,
     errored: bool,
     has_tool_call: bool,
-    has_thinking_content: bool,
+    has_text_block: bool,
     emitted_any_thinking_signature: bool,
     pending_gemini_thought_signature: Option<VendorSignature>,
     usage: FlatUsage,
@@ -4177,10 +4177,13 @@ impl AnthropicStreamEncoder {
                 "type": "thinking",
                 "thinking": "",
             }),
-            AnthropicBlockKind::Text => json!({
-                "type": "text",
-                "text": "",
-            }),
+            AnthropicBlockKind::Text => {
+                self.has_text_block = true;
+                json!({
+                    "type": "text",
+                    "text": "",
+                })
+            }
             AnthropicBlockKind::ToolUse => unreachable!(),
         };
         write_named_sse(
@@ -4328,7 +4331,6 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 if text.is_empty() {
                     return Ok(());
                 }
-                self.has_thinking_content = true;
                 let c_idx =
                     self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Thinking);
                 #[derive(Serialize)]
@@ -4363,6 +4365,16 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 }
                 if let Some(ref acct) = signature.origin_account_id {
                     record_anthropic_signature_owner(&signature.raw_signature, acct);
+                }
+                let is_open_thinking_at_index = self
+                    .upstream_to_client
+                    .get(&index)
+                    .is_some_and(|blk| blk.open && blk.kind == AnthropicBlockKind::Thinking);
+                if !is_open_thinking_at_index && self.has_text_block {
+                    // Never open a trailing empty `thinking` block after `text` (#4159);
+                    // stash any Gemini thoughtSignature for a subsequent `tool_use` and drop on `Stop`.
+                    self.attach_or_emit_gemini_thought_signature(out, &signature, false);
+                    return Ok(());
                 }
                 let c_idx =
                     self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Thinking);
@@ -4572,17 +4584,11 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
             }
             FlatStreamEvent::TextSignature { signature, .. } => {
                 // Gemini attaches `thoughtSignature` to trailing text parts (including empty
-                // final parts after thinking/text). Attach onto an open thinking block, emit a
-                // closed signed thinking block when this turn already produced thinking or tool
-                // calls, and otherwise stash it so zero-thought pure-text turns end with `text`
-                // instead of a trailing empty `thinking` block (#4159) while still flushing before
-                // any subsequent `tool_use`.
-                let allow_synthetic_block = self.has_thinking_content || self.has_tool_call;
-                self.attach_or_emit_gemini_thought_signature(
-                    out,
-                    &signature,
-                    allow_synthetic_block,
-                );
+                // final parts after thinking/text). Attach onto an open unsigned `thinking` block
+                // if one is currently open; otherwise stash into `pending_gemini_thought_signature`
+                // so pure-text turns end with `text` instead of a trailing empty `thinking` block
+                // (#4159) while still flushing before any subsequent `tool_use`.
+                self.attach_or_emit_gemini_thought_signature(out, &signature, false);
             }
             FlatStreamEvent::TextCitation { index, citation } => {
                 if !is_anthropic_citation(&citation) {
@@ -4948,6 +4954,7 @@ impl AnthropicResponseRenderer {
         let mut content: Vec<Value> = Vec::with_capacity(response.blocks.len());
         let mut has_tool_use = false;
         let mut has_thinking_content = false;
+        let mut has_text_output = false;
         let mut emitted_thinking_sig = false;
         let mut fallback_gemini_sig: Option<&str> = None;
 
@@ -4992,28 +4999,67 @@ impl AnthropicResponseRenderer {
                             record_anthropic_signature_owner(&sig.raw_signature, acct);
                         }
                     }
+                    let lookahead_sig = if signature
+                        .as_ref()
+                        .is_some_and(|s| !s.raw_signature.is_empty())
+                    {
+                        None
+                    } else {
+                        response.blocks[idx + 1..]
+                            .iter()
+                            .take_while(|b| {
+                                !matches!(b, FlatBlock::Thinking { text: Some(t), .. } if !t.is_empty())
+                                    && !matches!(b, FlatBlock::Thinking { sealed: Some(_), .. })
+                            })
+                            .find_map(|b| match b {
+                                FlatBlock::ToolCall {
+                                    signature: Some(s), ..
+                                }
+                                | FlatBlock::Text {
+                                    signature: Some(s), ..
+                                } if is_real_gemini_thought_signature(s) => {
+                                    Some(s.raw_signature.as_str())
+                                }
+                                FlatBlock::Thinking {
+                                    text,
+                                    signature: Some(s),
+                                    sealed: None,
+                                } if text.as_deref().unwrap_or("").is_empty()
+                                    && is_real_gemini_thought_signature(s) =>
+                                {
+                                    Some(s.raw_signature.as_str())
+                                }
+                                _ => None,
+                            })
+                    };
                     let sig_str = signature
                         .as_ref()
                         .map(|s| s.raw_signature.as_str())
                         .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            response.blocks[idx + 1..]
-                                .iter()
-                                .take_while(|b| !matches!(b, FlatBlock::Thinking { .. }))
-                                .find_map(|b| match b {
-                                    FlatBlock::ToolCall {
-                                        signature: Some(s), ..
-                                    }
-                                    | FlatBlock::Text {
-                                        signature: Some(s), ..
-                                    } if is_real_gemini_thought_signature(s) => {
-                                        Some(s.raw_signature.as_str())
-                                    }
-                                    _ => None,
-                                })
-                        })
+                        .or(lookahead_sig)
                         .unwrap_or("");
                     if thought_str.is_empty() && sig_str.is_empty() {
+                        continue;
+                    }
+                    // Never append an empty `thinking("", sig)` block after `text` / `tool_use` /
+                    // existing content (#4159): fold any real Gemini thoughtSignature into
+                    // `fallback_gemini_sig` so only turns with real thinking or `tool_use`
+                    // prepend it at index 0, while leading empty `thinking` before `text`
+                    // (e.g. Google AI Plan) stays intact.
+                    if thought_str.is_empty()
+                        && (has_text_output
+                            || has_tool_use
+                            || emitted_thinking_sig
+                            || !content.is_empty())
+                    {
+                        if let Some(sig) = signature
+                            .as_ref()
+                            .filter(|s| is_real_gemini_thought_signature(s))
+                        {
+                            fallback_gemini_sig.get_or_insert(sig.raw_signature.as_str());
+                        } else if let Some(sig) = lookahead_sig {
+                            fallback_gemini_sig.get_or_insert(sig);
+                        }
                         continue;
                     }
                     if !thought_str.is_empty() {
@@ -5037,6 +5083,7 @@ impl AnthropicResponseRenderer {
                         }
                     }
                     if !text.is_empty() {
+                        has_text_output = true;
                         let mut text_obj = json!({
                             "type": "text",
                             "text": text,
@@ -7946,24 +7993,27 @@ mod tests {
         }
         enc.finish(&mut sse_buf).unwrap();
         let frames = parse_sse_frames(&sse_buf);
-        let start_indices: Vec<u64> = frames
+        let starts: Vec<(u64, &str)> = frames
             .iter()
             .filter(|(ev, _)| ev == "content_block_start")
-            .map(|(_, data)| data["index"].as_u64().unwrap())
+            .map(|(_, data)| {
+                (
+                    data["index"].as_u64().unwrap(),
+                    data["content_block"]["type"].as_str().unwrap(),
+                )
+            })
             .collect();
         assert_eq!(
-            start_indices,
-            vec![0, 1, 2],
-            "SSE block indices must stay strictly contiguous 0..N"
+            starts,
+            vec![(0, "thinking"), (1, "text")],
+            "ThinkingDelta -> TextDelta -> trailing TextSignature must NOT append a trailing empty thinking block (#4159)"
         );
-        let sig_frame = frames
-            .iter()
-            .find(|(ev, data)| {
+        assert!(
+            !frames.iter().any(|(ev, data)| {
                 ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
-            })
-            .expect("Anthropic SSE pure-text must emit signature_delta for Gemini TextSignature");
-        assert_eq!(sig_frame.1["index"], 2);
-        assert_eq!(sig_frame.1["delta"]["signature"], real_sig);
+            }),
+            "Trailing TextSignature after closed thinking + text must not emit a trailing signature_delta block"
+        );
 
         // Case 1b: ThinkingDelta -> TextSignature (while thinking block is still open) -> TextDelta
         let open_thinking_sig_events = vec![
@@ -8440,6 +8490,492 @@ mod tests {
             !mock_sse.contains("signature_delta"),
             "mock thoughtSignature must not emit signature_delta: {mock_sse}"
         );
+    }
+
+    #[cfg(test)]
+    fn run_anthropic_sse_and_json_4159(
+        events: Vec<FlatStreamEvent>,
+    ) -> (Vec<(u64, String)>, Vec<(String, Value)>, Value) {
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut sse_buf = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+        let frames = parse_sse_frames(&sse_buf);
+        let starts = frames
+            .iter()
+            .filter(|(ev, _)| ev == "content_block_start")
+            .map(|(_, data)| {
+                (
+                    data["index"].as_u64().unwrap(),
+                    data["content_block"]["type"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let rendered = AnthropicResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        (starts, frames, body)
+    }
+
+    #[test]
+    fn gemini_trailing_empty_thinking_after_text_is_dropped_in_sse_and_json_4159() {
+        let real_sig = "CiQBIx_gemini_trailing_empty_thinking_sig_4159";
+        let run_both = run_anthropic_sse_and_json_4159;
+        let msg_start = |id: &str| FlatStreamEvent::MessageStart {
+            message_id: id.to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            role: FlatRole::Assistant,
+        };
+
+        // 1. TextDelta -> ThinkingStart/ThinkingSignature(empty) -> Stop:
+        //    both SSE and JSON must contain ONLY `[text]` with zero trailing empty `thinking` block.
+        let (starts1, frames1, body1) = run_both(vec![
+            msg_start("msg_4159_trail_1"),
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "44".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::ThinkingStart {
+                index: 1,
+                item_id: None,
+            },
+            FlatStreamEvent::ThinkingSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ]);
+        assert_eq!(
+            starts1,
+            vec![(0, "text".to_owned())],
+            "SSE must end with text and not open empty thinking block after text"
+        );
+        assert!(
+            !frames1.iter().any(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            }),
+            "SSE must not emit trailing signature_delta after text"
+        );
+        let content1 = body1["content"].as_array().unwrap();
+        assert_eq!(content1.len(), 1, "JSON must contain only [text]: {body1}");
+        assert_eq!(content1[0]["type"], "text");
+        assert_eq!(content1[0]["text"], "44");
+
+        // Also test explicit empty-string FlatBlock::Thinking { text: Some(""), signature } after Text.
+        let explicit_resp = CollectedFlatResponse {
+            message_id: "msg_4159_explicit".to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            role: FlatRole::Assistant,
+            blocks: vec![
+                FlatBlock::Text {
+                    text: "44".to_owned(),
+                    signature: None,
+                    phase: None,
+                },
+                FlatBlock::Thinking {
+                    text: Some(String::new()),
+                    signature: Some(VendorSignature::new(VendorProto::Gemini, None, real_sig)),
+                    sealed: None,
+                },
+            ],
+            text_citations: Default::default(),
+            custom_tool_blocks: Default::default(),
+            tool_namespaces: Default::default(),
+            stop_reason: FlatStopReason::EndTurn,
+            stop_sequence: None,
+            usage: FlatUsage::default(),
+            search_results: vec![],
+            usage_iterations: None,
+        };
+        let explicit_rendered = AnthropicResponseRenderer.render(&explicit_resp).unwrap();
+        let explicit_body: Value = serde_json::from_slice(&explicit_rendered.body).unwrap();
+        assert_eq!(
+            explicit_body["content"].as_array().unwrap().len(),
+            1,
+            "explicit Some(\"\") trailing thinking must be suppressed: {explicit_body}"
+        );
+        assert_eq!(explicit_body["content"][0]["type"], "text");
+        assert_eq!(explicit_body["content"][0]["text"], "44");
+
+        // 2. ThinkingDelta("hi") -> TextDelta("ok") -> TextSignature(sig) -> Stop (Bypass A):
+        //    SSE must NOT append a trailing empty thinking block after text; JSON keeps `[thinking("hi", sig), text("ok")]`.
+        let (starts2, frames2, body2) = run_both(vec![
+            msg_start("msg_4159_trail_2"),
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "hi".to_owned(),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "ok".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::TextSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ]);
+        assert_eq!(
+            starts2,
+            vec![(0, "thinking".to_owned()), (1, "text".to_owned())],
+            "Bypass A SSE must not append a trailing empty thinking block after text"
+        );
+        assert!(
+            !frames2.iter().any(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            }),
+            "Bypass A SSE must not emit trailing signature_delta after text"
+        );
+        let types2: Vec<&str> = body2["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types2, vec!["thinking", "text"], "{body2}");
+        assert_eq!(body2["content"][0]["thinking"], "hi");
+        assert_eq!(body2["content"][0]["signature"], real_sig);
+        assert_eq!(body2["content"][1]["text"], "ok");
+
+        // 3. ThinkingDelta("hi") -> TextDelta("ok") -> ThinkingStart/ThinkingSignature(empty) -> Stop:
+        //    both SSE and JSON must NOT end with an empty thinking block.
+        let (starts3, frames3, body3) = run_both(vec![
+            msg_start("msg_4159_trail_3"),
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "hi".to_owned(),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "ok".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::ThinkingStart {
+                index: 2,
+                item_id: None,
+            },
+            FlatStreamEvent::ThinkingSignature {
+                index: 2,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ]);
+        assert_eq!(
+            starts3,
+            vec![(0, "thinking".to_owned()), (1, "text".to_owned())],
+            "SSE must not append empty ThinkingSignature block after text"
+        );
+        assert!(
+            !frames3.iter().any(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            }),
+            "SSE must not emit trailing signature_delta after text"
+        );
+        let types3: Vec<&str> = body3["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types3, vec!["thinking", "text"], "{body3}");
+        assert_eq!(body3["content"][0]["thinking"], "hi");
+        assert_eq!(body3["content"][0]["signature"], real_sig);
+        assert_eq!(body3["content"][1]["text"], "ok");
+    }
+
+    #[test]
+    fn gemini_trailing_empty_thinking_before_tool_use_preserves_signature_in_sse_and_json_4159() {
+        let stashed_sig = "CiQBIx_gemini_stashed_sig_before_tool_4159";
+        let tool_own_sig = "CiQBIx_gemini_tool_own_sig_4159";
+        let run_both = run_anthropic_sse_and_json_4159;
+        let msg_start = |id: &str| FlatStreamEvent::MessageStart {
+            message_id: id.to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            role: FlatRole::Assistant,
+        };
+
+        // 1. TextDelta -> ThinkingStart/ThinkingSignature(empty) -> ToolCallStart(without signature)
+        let (starts1, frames1, body1) = run_both(vec![
+            msg_start("msg_4159_tool_1"),
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "Calling calc_add".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::ThinkingStart {
+                index: 1,
+                item_id: None,
+            },
+            FlatStreamEvent::ThinkingSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, stashed_sig),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 2,
+                call_id: "call_4159_1".to_owned(),
+                name: "calc_add".to_owned(),
+                signature: None,
+                is_custom: false,
+                namespace: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 2,
+                call_id: Some("call_4159_1".to_owned()),
+                partial_json: "{\"a\":1,\"b\":2}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 2,
+                call_id: Some("call_4159_1".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ]);
+        assert_eq!(
+            starts1,
+            vec![
+                (0, "text".to_owned()),
+                (1, "thinking".to_owned()),
+                (2, "tool_use".to_owned())
+            ]
+        );
+        let sigs1: Vec<&str> = frames1
+            .iter()
+            .filter(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            })
+            .map(|(_, data)| data["delta"]["signature"].as_str().unwrap())
+            .collect();
+        assert_eq!(sigs1, vec![stashed_sig]);
+        let types1: Vec<&str> = body1["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types1, vec!["thinking", "text", "tool_use"], "{body1}");
+        assert_eq!(body1["content"][0]["signature"], stashed_sig);
+
+        // 2. TextDelta -> ThinkingStart/ThinkingSignature(empty) -> ToolCallStart(WITH own signature)
+        let (starts2, frames2, body2) = run_both(vec![
+            msg_start("msg_4159_tool_2"),
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "Calling calc_add".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::ThinkingStart {
+                index: 1,
+                item_id: None,
+            },
+            FlatStreamEvent::ThinkingSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, stashed_sig),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 2,
+                call_id: "call_4159_2".to_owned(),
+                name: "calc_add".to_owned(),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    None,
+                    tool_own_sig,
+                )),
+                is_custom: false,
+                namespace: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 2,
+                call_id: Some("call_4159_2".to_owned()),
+                partial_json: "{\"a\":3,\"b\":4}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 2,
+                call_id: Some("call_4159_2".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ]);
+        assert_eq!(
+            starts2,
+            vec![
+                (0, "text".to_owned()),
+                (1, "thinking".to_owned()),
+                (2, "tool_use".to_owned())
+            ]
+        );
+        let sigs2: Vec<&str> = frames2
+            .iter()
+            .filter(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            })
+            .map(|(_, data)| data["delta"]["signature"].as_str().unwrap())
+            .collect();
+        assert_eq!(sigs2, vec![tool_own_sig]);
+        let types2: Vec<&str> = body2["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types2, vec!["thinking", "text", "tool_use"], "{body2}");
+
+        // 3. ThinkingDelta("hi") -> TextDelta("Calling") -> TextSignature(sig) -> ToolCallStart(without sig)
+        let (starts3, frames3, body3) = run_both(vec![
+            msg_start("msg_4159_tool_3"),
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "hi".to_owned(),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "Calling".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::TextSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, stashed_sig),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 2,
+                call_id: "call_4159_3".to_owned(),
+                name: "calc_add".to_owned(),
+                signature: None,
+                is_custom: false,
+                namespace: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 2,
+                call_id: Some("call_4159_3".to_owned()),
+                partial_json: "{\"a\":5,\"b\":6}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 2,
+                call_id: Some("call_4159_3".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ]);
+        assert_eq!(
+            starts3,
+            vec![
+                (0, "thinking".to_owned()),
+                (1, "text".to_owned()),
+                (2, "thinking".to_owned()),
+                (3, "tool_use".to_owned())
+            ]
+        );
+        let sigs3: Vec<&str> = frames3
+            .iter()
+            .filter(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            })
+            .map(|(_, data)| data["delta"]["signature"].as_str().unwrap())
+            .collect();
+        assert_eq!(sigs3, vec![stashed_sig]);
+        let types3: Vec<&str> = body3["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types3, vec!["thinking", "text", "tool_use"], "{body3}");
+        assert_eq!(body3["content"][0]["thinking"], "hi");
+        assert_eq!(body3["content"][0]["signature"], stashed_sig);
+    }
+
+    #[test]
+    fn google_ai_plan_leading_empty_thinking_before_text_remains_compatible_4159() {
+        let google_sig = "CiQBIx_google_ai_plan_leading_sig_4159";
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_gap_4159".to_owned(),
+                model: "gemini-4-hydrogen".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingStart {
+                index: 0,
+                item_id: None,
+            },
+            FlatStreamEvent::ThinkingSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, google_sig),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "Hello from Google AI Plan".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut sse_buf = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+
+        let frames = parse_sse_frames(&sse_buf);
+        let starts: Vec<(u64, &str)> = frames
+            .iter()
+            .filter(|(ev, _)| ev == "content_block_start")
+            .map(|(_, data)| {
+                (
+                    data["index"].as_u64().unwrap(),
+                    data["content_block"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(starts, vec![(0, "thinking"), (1, "text")]);
+        let sig_frame = frames
+            .iter()
+            .find(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            })
+            .expect(
+                "Leading Google AI Plan ThinkingSignature before text must emit signature_delta",
+            );
+        assert_eq!(sig_frame.1["index"], 0);
+        assert_eq!(sig_frame.1["delta"]["signature"], google_sig);
+
+        let rendered = AnthropicResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        let content = body["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{body}");
+        assert_eq!(content[0]["type"], "thinking");
+        assert_eq!(content[0]["thinking"], "");
+        assert_eq!(content[0]["signature"], google_sig);
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "Hello from Google AI Plan");
     }
 
     #[test]

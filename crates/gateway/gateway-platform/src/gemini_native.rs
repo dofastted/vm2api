@@ -4929,6 +4929,56 @@ mod tests {
                 && !zt_anth_sse.contains("\"type\":\"signature_delta\""),
             "Zero-thought pure-text Gemini->Anthropic SSE must not append a trailing empty thinking block: {zt_anth_sse}"
         );
+
+        // 5. CRAGGemini OAuth trailing `{"thought":true,"text":"","thoughtSignature":...}` after text
+        //    must NOT emit a trailing empty `thinking` block in either streaming SSE or non-streaming JSON (#4159).
+        use gateway_ir::FlatResultCollector;
+        use gateway_proto::wire::ClientResponseRenderer;
+        use gateway_proto::wire::anthropic::AnthropicResponseRenderer;
+        let mut crag_dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-crag-4159")),
+            "gemini-3-pro",
+        );
+        let mut crag_events = Vec::new();
+        crag_dec
+            .decode_chunk(
+                None,
+                r#"{"responseId":"resp_crag_4159","modelVersion":"gemini-3-pro","candidates":[{"content":{"role":"model","parts":[{"text":"44"},{"thought":true,"text":"","thoughtSignature":"CiQBIx_craggemini_trailing_thought_sig_4159"}]},"finishReason":"STOP"}]}"#,
+                &mut crag_events,
+            )
+            .unwrap();
+        crag_dec.finish(&mut crag_events).unwrap();
+        let mut crag_enc = AnthropicStreamEncoder::new();
+        let mut crag_out = BytesMut::new();
+        let mut crag_collector = FlatResultCollector::new();
+        for ev in crag_events {
+            crag_collector.push(ev.clone());
+            crag_enc.encode(ev, &mut crag_out).unwrap();
+        }
+        crag_enc.finish(&mut crag_out).unwrap();
+        let crag_sse = std::str::from_utf8(&crag_out).unwrap();
+        assert!(
+            crag_sse.contains("\"type\":\"text_delta\",\"text\":\"44\"")
+                || crag_sse.contains("\"text\":\"44\",\"type\":\"text_delta\""),
+            "CRAGGemini->Anthropic SSE must contain text_delta 44: {crag_sse}"
+        );
+        assert!(
+            !crag_sse.contains("\"type\":\"thinking\"")
+                && !crag_sse.contains("\"type\":\"signature_delta\""),
+            "CRAGGemini->Anthropic SSE must not append trailing empty thinking block: {crag_sse}"
+        );
+        let crag_rendered = AnthropicResponseRenderer
+            .render(&crag_collector.finish().unwrap())
+            .unwrap();
+        let crag_json: Value = serde_json::from_slice(&crag_rendered.body).unwrap();
+        let crag_content = crag_json["content"].as_array().unwrap();
+        assert_eq!(
+            crag_content.len(),
+            1,
+            "CRAGGemini->Anthropic JSON must contain only [text]: {crag_json}"
+        );
+        assert_eq!(crag_content[0]["type"], "text");
+        assert_eq!(crag_content[0]["text"], "44");
     }
 
     #[test]
