@@ -2264,6 +2264,7 @@ fn derive_slot_home_dir(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scrub_foreign_paths_and_platform(
     text: &str,
     slot_home_target: &str,
