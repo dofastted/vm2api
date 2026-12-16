@@ -6,7 +6,7 @@
 use super::availability::{
     EvalInput, SlotStateIn, cred_status_from_availability, evaluate_account,
     is_leftover_grant_revoke_runtime, is_leftover_quota_schedule_off, is_quota_window_reason,
-    project_two_state_status, resolve_slot_state,
+    project_two_state_status, resolve_slot_state, restriction_text_for,
 };
 use super::js::{
     Obj, at, coalesce, num, number, number_or0, or, or_null, path, present, string,
@@ -2283,25 +2283,56 @@ pub fn enrich_vm_with(
     )
     .set("restriction_until", eff_restriction_until)
     .set(
+        // Prefer the LIVE reason text: the local triad can carry a stale restriction
+        // (e.g. an old seats_full from before the saturation split) while the merged
+        // `two.restrict_reasons` already name the real cause. Fall back to the triad
+        // only when the live side has nothing to say.
         "restriction_text",
-        triad
-            .get("restriction_text")
-            .cloned()
-            .unwrap_or(Value::Null),
+        match rr0.as_ref() {
+            Some(live_reason) => json!(restriction_text_for(live_reason.as_str().unwrap_or(""))),
+            None => triad
+                .get("restriction_text")
+                .cloned()
+                .unwrap_or(Value::Null),
+        },
     )
     .set(
         "restriction_label",
-        triad
-            .get("restriction_text")
-            .cloned()
-            .unwrap_or(Value::Null),
+        match rr0.as_ref() {
+            Some(live_reason) => json!(restriction_text_for(live_reason.as_str().unwrap_or(""))),
+            None => triad
+                .get("restriction_text")
+                .cloned()
+                .unwrap_or(Value::Null),
+        },
     )
     .set(
+        // Scope must follow the merged reasons, not the stale triad: any slot-level
+        // hard cause in `two.restrict_reasons` (concurrency_full / kernel_busy /
+        // rpm_full) blocks ALL requests, not just new sessions — reporting
+        // `new_session` there would understate the impact.
         "restriction_scope",
-        triad
-            .get("restriction_scope")
-            .cloned()
-            .unwrap_or(Value::Null),
+        {
+            let any_slot_scope = two
+                .get("restrict_reasons")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .any(|r| matches!(
+                            r.as_str().unwrap_or(""),
+                            "concurrency_full" | "kernel_busy" | "rpm_full"
+                        ))
+                })
+                .unwrap_or(false);
+            if any_slot_scope {
+                json!("slot")
+            } else {
+                triad
+                    .get("restriction_scope")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            }
+        },
     )
     .set(
         "restriction_soft",

@@ -1620,7 +1620,9 @@ pub fn classify_node_with_state(
     // 2h. Seats / concurrency / sessions / primary sessions / RPM / kernel_busy saturation.
     // Report each saturated condition with its own reason code instead of collapsing
     // them into one `seats_full` (a node with 1/20 seats and full concurrency is NOT
-    // "seats full"). `seats_full` now means exactly `occupied_seats >= max_sessions`.
+    // "seats full"). `seats_full` now means exactly the primary-session book is full
+    // (`active_primary_sessions >= max_primary_sessions`, cap > 0) — 会话占位 in
+    // panel wording; the physical sticky seat book keeps its own bookkeeping.
     if !metrics.has_free_slot() {
         let mut saturation = SmallVec::new();
         metrics.saturation_reasons(&mut saturation);

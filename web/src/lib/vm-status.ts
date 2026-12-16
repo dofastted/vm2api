@@ -802,16 +802,9 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         cls: 'caution',
       }
     }
-    if (
-      reasons.includes('seats_full') &&
-      !reasons.includes('quota_gate_reached')
-    ) {
-      return {
-        key: 'seats',
-        text: restrictionLabel(vm, isCodexVm(vm) ? '窗口已满' : '会话占位已满'),
-        cls: 'caution',
-      }
-    }
+    // 饱和拆分后的多码组合：槽级硬阻塞（并发/内核/RPM）优先于 new-session 限制
+    // （会话占位/对话窗口）——vm-24 假「席位满」的教训就是 kernel_busy 被排在
+    // seats_full 后面显示。单因时各自的文案不变。
     if (reasons.includes('concurrency_full')) {
       return {
         key: 'concurrency',
@@ -819,8 +812,6 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         cls: 'caution',
       }
     }
-    // 饱和拆分后的单因码：内核自报会话槽全忙 / RPM 触顶 / 对话窗口满。
-    // 各自如实显示，不再落进「额度限制」兜底。
     if (reasons.includes('kernel_busy')) {
       return {
         key: 'kernel_busy',
@@ -832,6 +823,16 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
       return {
         key: 'rpm',
         text: restrictionLabel(vm, '每分钟请求数已满'),
+        cls: 'caution',
+      }
+    }
+    if (
+      reasons.includes('seats_full') &&
+      !reasons.includes('quota_gate_reached')
+    ) {
+      return {
+        key: 'seats',
+        text: restrictionLabel(vm, isCodexVm(vm) ? '窗口已满' : '会话占位已满'),
         cls: 'caution',
       }
     }

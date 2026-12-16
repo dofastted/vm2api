@@ -1160,9 +1160,6 @@ pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Opt
     ) {
         return Some(code);
     }
-    if code == "sessions_full" {
-        return Some("seats_full".into());
-    }
     if code == "rest_period" || code.contains("active_hours") {
         return Some("active_hours_rest".into());
     }
@@ -1586,4 +1583,13 @@ pub fn project_two_state_status(triad: &Value, live: Option<&Value>) -> Value {
         "unavailable_reasons": [],
         "schedule_state": "on",
     })
+}
+
+/// Live reason code → display text for the merged two-state view. Split-aware
+/// (post-saturation-split) codes included; unknown codes pass through as-is.
+pub fn restriction_text_for(code: &str) -> String {
+    match state_of_reason(Some(&Value::String(code.to_owned()))) {
+        Some((_, _, _, t)) if !t.is_empty() => t,
+        _ => code.to_owned(),
+    }
 }

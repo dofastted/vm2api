@@ -1633,8 +1633,9 @@ mod saturation_split_tests {
         assert_eq!(reasons(&m), vec![RestrictReason::ConcurrencyFull]);
     }
 
-    /// Seat book full (active_primary_sessions at max_primary_sessions): the one
-    /// condition that legitimately reports `SeatsFull`.
+    /// Primary-session book full (active_primary_sessions at max_primary_sessions): the
+    /// one condition that legitimately reports `SeatsFull` (会话占位, not the physical
+    /// sticky seat book). Constructed realistic: primary <= total sessions <= cap.
     #[test]
     fn primary_sessions_full_names_seats_full() {
         let m = MetricsSpec {
@@ -1642,8 +1643,8 @@ mod saturation_split_tests {
             max_concurrency: 8,
             active_sessions: 4,
             max_sessions: 20,
-            active_primary: 20,
-            max_primary: 20,
+            active_primary: 4,
+            max_primary: 4,
             ..Default::default()
         }
         .build();

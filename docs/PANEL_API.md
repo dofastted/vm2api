@@ -207,7 +207,7 @@
 - `restriction_scope: "new_session"`：只拦新会话，已入座会话照常（`seats_full` 会话占位已满、`sessions_full` GPT 窗口已满、`gate_5h_draining` / `gate_7d_draining` 临近闸线、`daily_session_limit` 今日新会话上限）。
 - `restriction_soft: true`：全池没有 `on` 的槽时新会话仍可落上来（只有临近闸线）。
 
-`restrict_reasons` 取值：`seats_full`、`concurrency_full`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。`concurrency_full`（同时请求数已满，slot 级）表示在跑请求数已达同时请求数上限、席位簿本身未满；此前这类饱和与席位满共用 `seats_full`，按 `seats_full` 判断「席位用完」的调用方需要一并识别 `concurrency_full`。
+`restrict_reasons` 取值：`seats_full`、`concurrency_full`、`sessions_full`、`rpm_full`、`kernel_busy`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。饱和拆分（调度器按 `!has_free_slot()` 各合取条件逐条报因）后：`concurrency_full`（同时请求数已满，slot 级）=在跑请求数达同时请求数上限；`sessions_full`（对话窗口满，new_session 级）=活跃会话达会话上限；`rpm_full`（每分钟请求数已满，slot 级）=RPM 触顶；`kernel_busy`（内核会话槽已满，slot 级）=wrap 内核自报 `ready_slots=0`。`seats_full`（会话占位已满，new_session 级）=主会话数达 `max_primary_sessions`。**多种饱和可同时上报**（如 `kernel_busy` 与 `seats_full` 并存），按 `seats_full` 判断「席位用完」的调用方需先排除 slot 级三码再下结论。
 
 优先级：`off` > `unschedulable` > `restricted`（额度 → 熔断 → 冷却 → 临近闸线 → 会话占位已满）> `on`。调度关的槽若同时有不可调度原因，仍显示调度关，原因保留在 `unschedulable_*`。
 

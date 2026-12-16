@@ -97,3 +97,25 @@ test('mapRestrictReasonCode passes split codes through untouched', () => {
   assert.equal(mapRestrictReasonCode('sessions_full'), 'sessions_full', 'split code keeps its own identity')
   assert.equal(mapRestrictReasonCode('concurrency_full'), 'concurrency_full')
 })
+
+test('attributeGeminiSaturation stays idempotent on split snapshots', () => {
+  // codex review 实锤：split 快照含 concurrency_full 时不得再追加第二条同码
+  assert.deepEqual(
+    attributeGeminiSaturation(['concurrency_full'], { inflight: 2, maxConcurrency: 2 }),
+    ['concurrency_full']
+  )
+  assert.deepEqual(
+    attributeGeminiSaturation(['concurrency_full', 'kernel_busy'], { inflight: 2, maxConcurrency: 2 }),
+    ['concurrency_full', 'kernel_busy']
+  )
+  // seats_full 同报时仍替换（两码不同时出现的老契约保持）
+  assert.deepEqual(
+    attributeGeminiSaturation(['seats_full'], { inflight: 2, maxConcurrency: 2 }),
+    ['concurrency_full']
+  )
+  // 空列表并发满仍照旧追加
+  assert.deepEqual(
+    attributeGeminiSaturation([], { inflight: 2, maxConcurrency: 2 }),
+    ['concurrency_full']
+  )
+})

@@ -185,9 +185,12 @@ pub enum PoolAvailabilityState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestrictReason {
-    /// The sticky seat book is full (`occupied_seats >= max_sessions`, cap > 0).
-    /// Kept distinct from the other saturation causes so the panel can say WHY a
-    /// node is saturated instead of one `seats_full` for five different conditions.
+    /// The primary-session book is full (`active_primary_sessions >= max_primary_sessions`,
+    /// cap > 0). In panel wording this is 会话占位已满: one primary session = one seat,
+    /// so the seat cap the kernel enforces is `max_primary_sessions` (#4167 family of
+    /// wording: 席位/执行位 = 会话占位). Kept distinct from the other saturation causes
+    /// so the panel can say WHY a node is saturated instead of one `seats_full` for
+    /// five different conditions.
     SeatsFull,
     /// In-flight requests reached the enforced concurrency cap (capacity, not seats).
     #[serde(rename = "concurrency_full")]
