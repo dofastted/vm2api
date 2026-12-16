@@ -92,6 +92,9 @@ pub fn reset_slot_health(sched: &SchedulerEngine, health: &WorkerHealthCache, id
 
 /// `vmHasSchedulableCredential(record, projectRoot)`.
 pub fn has_schedulable_credential(root: &Path, vm: &Value) -> bool {
+    if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
+        return crate::cp_routes::vm_codex::has_codex_credential(root, vm);
+    }
     if vm.pointer("/claude/has_access") == Some(&Value::Bool(true)) || vm["has_token"] == true {
         return true;
     }
@@ -912,5 +915,47 @@ pub fn is_node_slot(vm: &Value) -> bool {
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
         Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_schedulable_credential_supports_codex_and_claude_slots() {
+        let dir = std::env::temp_dir().join(format!(
+            "kin-slotexec-cred-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.as_path();
+
+        let codex_no_cred = json!({
+            "id": "vm-cx-1",
+            "platform": "openai",
+            "claude": { "refresh_error": "credential_required" },
+        });
+        assert!(!has_schedulable_credential(root, &codex_no_cred));
+
+        let codex_flag = json!({
+            "id": "vm-cx-1",
+            "codex_kernel": true,
+            "codex": { "has_access": true },
+        });
+        assert!(has_schedulable_credential(root, &codex_flag));
+
+        crate::cp_routes::vm_codex::write_codex_accounts(
+            root,
+            "vm-cx-1",
+            &[json!({ "id": "acc1", "refresh_token": "rt-only" })],
+        );
+        assert!(has_schedulable_credential(root, &codex_no_cred));
+
+        let claude_no_cred = json!({ "id": "vm-cl-1" });
+        assert!(!has_schedulable_credential(root, &claude_no_cred));
+        let claude_flag = json!({ "id": "vm-cl-1", "claude": { "has_access": true } });
+        assert!(has_schedulable_credential(root, &claude_flag));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

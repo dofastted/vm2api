@@ -285,6 +285,40 @@ pub fn read_codex_accounts(project_root: &Path, vm_id: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Summarize Codex credential presence `(has_token, has_refresh)` matching Node's
+/// `summarizeCodexSlot` (`codex-slot.mjs:680-711`).
+pub fn codex_credential_presence(project_root: &Path, vm: &Value) -> (bool, bool) {
+    let vm_id = vm
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let accounts = if vm_id.is_empty() {
+        Vec::new()
+    } else {
+        read_codex_accounts(project_root, vm_id)
+    };
+    let first = accounts.first();
+    let non_empty = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let has_access = non_empty(first.and_then(|a| a.get("access_token")))
+        || vm.pointer("/codex/has_access") == Some(&Value::Bool(true))
+        || non_empty(vm.pointer("/codex/access_token"));
+    let has_refresh = non_empty(first.and_then(|a| a.get("refresh_token")))
+        || vm.pointer("/codex/has_refresh") == Some(&Value::Bool(true))
+        || non_empty(vm.pointer("/codex/refresh_token"));
+    (has_access || has_refresh, has_refresh)
+}
+
+/// `vmHasSchedulableCredential` Codex branch (`vm-registry.mjs:758-770`):
+/// true when `codex-credentials.json` (`accounts[0]`) or `vm.codex` carries access or refresh token.
+pub fn has_codex_credential(project_root: &Path, vm: &Value) -> bool {
+    let (has_token, has_refresh) = codex_credential_presence(project_root, vm);
+    has_token || has_refresh
+}
+
 pub fn write_codex_accounts(project_root: &Path, vm_id: &str, accounts: &[Value]) {
     let path = codex_credentials_path(project_root, vm_id);
     if let Some(parent) = path.parent() {
@@ -2819,5 +2853,57 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn has_codex_credential_reads_accounts_file_and_vm_codex_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "kin-vm-codex-cred-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.as_path();
+
+        // No credentials on disk and no vm.codex flags (even with vm.claude stub) -> false
+        let stub_vm = json!({
+            "id": "vm-cx1",
+            "codex_kernel": true,
+            "claude": { "has_access": true, "refresh_error": "credential_required" },
+            "codex": { "has_access": false, "has_refresh": false },
+        });
+        assert!(!has_codex_credential(root, &stub_vm));
+
+        // vm.codex.has_refresh = true -> true
+        let refresh_flag_vm = json!({
+            "id": "vm-cx1",
+            "codex_kernel": true,
+            "codex": { "has_access": false, "has_refresh": true },
+        });
+        assert!(has_codex_credential(root, &refresh_flag_vm));
+
+        // codex-credentials.json accounts[0] with access_token -> true even when vm.codex flags are false
+        write_codex_accounts(
+            root,
+            "vm-cx1",
+            &[json!({ "id": "acc1", "access_token": "tok-access" })],
+        );
+        assert!(has_codex_credential(root, &stub_vm));
+
+        // codex-credentials.json accounts[0] with refresh_token only -> true
+        write_codex_accounts(
+            root,
+            "vm-cx1",
+            &[json!({ "id": "acc1", "access_token": "", "refresh_token": "rt-123" })],
+        );
+        assert!(has_codex_credential(root, &stub_vm));
+
+        // Empty tokens in codex-credentials.json -> false
+        write_codex_accounts(
+            root,
+            "vm-cx1",
+            &[json!({ "id": "acc1", "access_token": "   ", "refresh_token": "" })],
+        );
+        assert!(!has_codex_credential(root, &stub_vm));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

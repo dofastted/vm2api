@@ -662,7 +662,7 @@ impl ControlPlaneRuntime {
             panel_state_slot,
             cp_routes_state: Arc::clone(&cp_routes_state),
             sched_events: Arc::clone(&sched_hub),
-            http_client: http_direct,
+            http_client: http_direct.clone(),
             pg_notify_active,
         });
 
@@ -680,6 +680,9 @@ impl ControlPlaneRuntime {
                 on_resync: Arc::clone(&on_resync),
                 store: vm2_store.clone(),
                 policy: Arc::clone(&policy_store),
+                gpt_policy: Arc::clone(&gpt_policy),
+                data_dir: cfg.data_dir.clone(),
+                http_client: http_direct,
             })
             .await,
         );
