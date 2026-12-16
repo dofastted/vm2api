@@ -27,9 +27,18 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.16-crag-6.0.26",
+        label: Some(
+            "6.0.26（推荐）支持入站真实工作目录（pwd）透传到 # Environment，无 pwd 时回退 KVM 实际路径（crag#106，联动 #4327），密钥零轮换",
+        ),
+        size: 204072927,
+        manifest_sha256: "dbb70a2ea576db44ba8c9bde233ed8e69a112966c1af0b8ab377fa1fcc1b953a",
+        sha256: "79a159017b4879c33947fb18c17b515947836b290ba12a01b5e054b9d2fff850",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.16-crag-6.0.25",
         label: Some(
-            "6.0.25（推荐）对齐 CC 2.1.337 出站线协议（[1m] 剥离与 context-1m 顺序、非 main 类路由、haiku-4-5 thinking、零工具与 sandy-plover，crag#105），密钥零轮换",
+            "6.0.25 对齐 CC 2.1.337 出站线协议（[1m] 剥离与 context-1m 顺序、非 main 类路由、haiku-4-5 thinking、零工具与 sandy-plover，crag#105），密钥零轮换",
         ),
         size: 204057431,
         manifest_sha256: "68781c331dc6921329beb003565a6827ec3961ec57205f56ca802c93aedb9e59",
