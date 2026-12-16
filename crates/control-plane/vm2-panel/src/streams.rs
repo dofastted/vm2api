@@ -23,6 +23,7 @@ use std::collections::HashSet;
 pub struct SeatSnapshot {
     pub seats: Map<String, Value>,
     pub codex_seats: Map<String, Value>,
+    pub gemini_seats: Option<Map<String, Value>>,
     pub main_pools: Option<Value>,
     pub global_queue_depth: f64,
     pub claude_queue_depth: Option<f64>,
@@ -49,6 +50,7 @@ impl SeatSnapshot {
         Self {
             seats: obj("seats"),
             codex_seats: obj("codex_seats"),
+            gemini_seats: v.get("gemini_seats").and_then(Value::as_object).cloned(),
             main_pools: v.get("main_pools").filter(|x| truthy(x)).cloned(),
             global_queue_depth: number("global_queue_depth").unwrap_or(0.0),
             claude_queue_depth: v
@@ -82,6 +84,9 @@ pub fn build_seat_frame(snap: &SeatSnapshot, visible: Option<&HashSet<String>>, 
         "codex_seats".into(),
         Value::Object(crate::sse::scope_by_visible(&snap.codex_seats, visible)),
     );
+    if let (Some(gemini), None) = (&snap.gemini_seats, visible) {
+        m.insert("gemini_seats".into(), Value::Object(gemini.clone()));
+    }
     if let (Some(main), None) = (&snap.main_pools, visible) {
         m.insert("main_pools".into(), main.clone());
     }
@@ -262,4 +267,52 @@ pub fn render_scheduler_event(
         event: Some(kind),
         data,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_seat_frame_exposes_gemini_seats_to_admin_and_hides_from_tenant() {
+        let raw = json!({
+            "seats": {
+                "vm-a": { "seats_used": 1, "seats_max": 2 },
+                "vm-b": { "seats_used": 0, "seats_max": 2 }
+            },
+            "codex_seats": {
+                "codex-a": { "seats_used": 1, "seats_max": 4 }
+            },
+            "gemini_seats": {
+                "gemini-001": {
+                    "seats_used": 2,
+                    "seats_max": 20,
+                    "inflight": 2,
+                    "sessions": [],
+                    "main_pool": "google",
+                    "restrict_reasons": []
+                }
+            },
+            "global_queue_depth": 1,
+            "claude_queue_depth": 1,
+            "queue_max": 50
+        });
+        let snap = SeatSnapshot::from_value(&raw);
+
+        let admin_frame = build_seat_frame(&snap, None, 12345);
+        assert_eq!(admin_frame["gemini_seats"], raw["gemini_seats"]);
+        assert_eq!(admin_frame["claude_queue_depth"], json!(1));
+        assert!(admin_frame["seats"].get("vm-a").is_some());
+        assert!(admin_frame["seats"].get("vm-b").is_some());
+
+        let visible: HashSet<String> = ["vm-a".to_owned(), "gemini-001".to_owned()]
+            .into_iter()
+            .collect();
+        let tenant_frame = build_seat_frame(&snap, Some(&visible), 12345);
+        assert!(tenant_frame.get("gemini_seats").is_none());
+        assert!(tenant_frame.get("claude_queue_depth").is_none());
+        assert!(tenant_frame["seats"].get("vm-a").is_some());
+        assert!(tenant_frame["seats"].get("vm-b").is_none());
+        assert!(tenant_frame["codex_seats"].get("codex-a").is_none());
+    }
 }

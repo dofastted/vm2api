@@ -28,7 +28,7 @@ use vm2_gemini_admin::gemini_host::error::GeminiError;
 use vm2_gemini_admin::gemini_host::host::{DEFAULT_GEMINI_HOST_SOCKET, HostClient};
 use vm2_gemini_admin::gemini_host::maintenance::{DEFAULT_MAINTENANCE_SOCKET, MaintenanceClient};
 use vm2_gemini_admin::host_api::HostApi;
-use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps, UnportedCatalog};
+use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps};
 use vm2_gemini_admin::prefs::{GEMINI_CONFIG_KEY, GEMINI_SLOT_PREFS_KEY, SettingsKv, SlotPrefs};
 use vm2_gemini_admin::subscription::{
     GResult, GeminiCragSubscription, PackageAuthority, PackageTrust, gfail,
@@ -430,6 +430,7 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
         "probe_in_flight": n.probe_in_flight,
         "in_flight": n.in_flight,
         "max_concurrency": n.max_concurrency,
+        "effective_max_concurrency": n.effective_max_concurrency,
         "max_sessions": n.max_sessions,
         "sessions": serde_json::to_value(&n.sessions).unwrap_or(json!([])),
         "source": "rust-live",
@@ -906,7 +907,9 @@ impl EnvCatalog for GeminiEnvCatalog {
     }
 
     fn quota_status(&self, account: Option<&Value>, enabled: &[String], now_ms: i64) -> Value {
-        UnportedCatalog.quota_status(account, enabled, now_ms)
+        vm2_catalog::gemini_policy::quota_admission::summarize_gemini_quota(
+            account, enabled, now_ms, None,
+        )
     }
 }
 
@@ -2187,5 +2190,128 @@ mod tests {
             saves.last().unwrap().is_empty(),
             "rollback removal must be persisted"
         );
+    }
+
+    #[test]
+    fn live_node_and_seat_snapshot_and_catalog_quota_status_fix_4343() {
+        use scheduler_proto::{
+            LiveNodeSnapshot, MainPoolKind, NodeKey, NodeType, PoolAvailabilityState,
+            RestrictReason,
+        };
+        use vm2_panel::streams::{SeatSnapshot, build_seat_frame};
+
+        let mut node = LiveNodeSnapshot {
+            node_key: NodeKey::new("gemini_env:gemini-001"),
+            node_type: NodeType::GeminiEnv,
+            node_id: "gemini-001".into(),
+            enabled: true,
+            schedulable: true,
+            unschedulable_reason: None,
+            in_flight: 2,
+            external_in_flight: 0,
+            effective_in_flight: 2,
+            max_concurrency: 20,
+            effective_max_concurrency: 8,
+            kernel_busy: false,
+            active_sessions: 0,
+            max_sessions: 20,
+            active_primary_sessions: 0,
+            max_primary_sessions: 0,
+            sessions: Vec::new(),
+            weight_tier: 5,
+            sub_weight: 0,
+            quota_util_5h_pct: 0.0,
+            quota_util_7d_pct: 0.0,
+            quota_reset_7d_at_ms: None,
+            sink_seq: 0,
+            consecutive_failures: 0,
+            probe_in_flight: false,
+            permanent_unschedulable: false,
+            permanent_reason: None,
+            node_cooldown_until_ms: 0,
+            cooldown_left_ms: 0,
+            node_cooldown_reason: None,
+            active_model_cooldowns: 0,
+            model_cooldowns: Vec::new(),
+            availability_state: PoolAvailabilityState::Available,
+            restricted: false,
+            restrict_reasons: Vec::new(),
+            unavailable_reasons: Vec::new(),
+            effective_sub_weight: 0,
+            main_pool: Some(MainPoolKind::Google),
+            restriction_until_ms: None,
+            health_verdict: None,
+            health_mode: None,
+        };
+        let rest = environment_restriction_of(Some(&node), 1_000);
+        assert_eq!(rest["liveNode"]["effective_max_concurrency"], json!(8));
+        assert_eq!(rest["liveNode"]["max_concurrency"], json!(20));
+
+        node.in_flight = 1;
+        node.max_concurrency = 4;
+        node.effective_max_concurrency = 1;
+        node.restricted = true;
+        node.restrict_reasons = vec![RestrictReason::SeatsFull];
+        let live_json = json!({
+            "global_queue_depth": 0,
+            "queue_max": 50,
+            "pools": [
+                {
+                    "pool_id": "google-main",
+                    "main_pool": "google",
+                    "enabled": true,
+                    "queue_depth": 0,
+                    "ranked_nodes": [
+                        { "node_key": "gemini_env:gemini-001", "rank": 1 }
+                    ]
+                }
+            ],
+            "nodes": [serde_json::to_value(&node).unwrap()]
+        });
+        let seat_map = crate::cp_wire::p10live::seat_snapshot(Some(&live_json), 50.0);
+        let gemini_seat = seat_map["gemini_seats"]["gemini-001"].clone();
+        assert_eq!(gemini_seat["seats_used"], json!(1));
+        assert_eq!(gemini_seat["seats_max"], json!(1));
+        assert_eq!(gemini_seat["inflight"], json!(1));
+        assert_eq!(gemini_seat["schedule_rank"], json!(1));
+        assert_eq!(gemini_seat["schedule_rank_reason"], json!("eligible"));
+        assert_eq!(gemini_seat["main_pool"], json!("google"));
+        assert_eq!(gemini_seat["restrict_reasons"], json!(["concurrency_full"]));
+
+        let snap = SeatSnapshot::from_value(&Value::Object(seat_map));
+        let admin_frame = build_seat_frame(&snap, None, 1_000);
+        assert_eq!(admin_frame["gemini_seats"]["gemini-001"], gemini_seat);
+        let tenant_visible = std::collections::HashSet::from(["gemini-001".to_owned()]);
+        let tenant_frame = build_seat_frame(&snap, Some(&tenant_visible), 1_000);
+        assert!(tenant_frame.get("gemini_seats").is_none());
+
+        let catalog = GeminiEnvCatalog {
+            policy: Arc::new(vm2_catalog::Live::new(
+                vm2_catalog::gemini_policy::policy::ModelPolicy::seed(),
+            )),
+        };
+        let now_ms = 1_765_000_000_000_i64;
+        let account = json!({
+            "state": "ok",
+            "usage_source": "agy_usage",
+            "usage_probed_at": "2025-12-06T05:45:40.000Z",
+            "models": ["gemini-4-neon-low", "gemini-4-neon-high"],
+            "quota_groups": [
+                {
+                    "name": "Gemini",
+                    "windows": [
+                        { "id": "gemini-5h", "period": "5h", "remaining_fraction": 0.9, "reset_at": "2025-12-06T06:46:40.000Z" }
+                    ]
+                }
+            ]
+        });
+        let qs = catalog.quota_status(
+            Some(&account),
+            &["gemini-4-neon-low".into(), "gemini-4-neon-high".into()],
+            now_ms,
+        );
+        assert_eq!(qs["state"], json!("available"));
+        assert_eq!(qs["model_count"], json!(1));
+        assert_eq!(qs["available_count"], json!(1));
     }
 }
