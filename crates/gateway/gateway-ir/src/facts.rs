@@ -238,6 +238,15 @@ pub struct SlotContext {
     pub tool_id_seed: Option<CompactString>,
     /// Optional virtual workspace path in the target slot.
     pub virtual_cwd: Option<String>,
+    /// Target slot's effective OS family (`"linux" | "darwin" | "win32"`), derived from
+    /// `machine_profile.os_family` (forced to `"linux"` for real KVM slots).
+    #[serde(default)]
+    pub slot_os_family: Option<CompactString>,
+    /// Target slot's effective workspace root (e.g. `/home/<user>/work`, `/Users/<user>/work`,
+    /// `C:\Users\<user>\work`), used to auto-derive `<effective_work_root>/<project_slug>`
+    /// when a cross-OS `caller_cwd` arrives without an explicit `virtual_cwd`.
+    #[serde(default)]
+    pub effective_work_root: Option<String>,
     /// Optional persona preset (`official` | `official_full` | `zero` | `custom`).
     pub persona_preset: Option<CompactString>,
     /// Optional target model override (e.g. from `Downgrade` gate or `endpoint.model_map`).
@@ -266,6 +275,8 @@ impl Default for SlotContext {
             sticky_rejected_betas: Vec::new(),
             tool_id_seed: None,
             virtual_cwd: None,
+            slot_os_family: None,
+            effective_work_root: None,
             persona_preset: None,
             model_override: None,
             previous_message_id: None,

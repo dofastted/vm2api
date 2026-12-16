@@ -1559,8 +1559,10 @@ impl SchedulerPersistenceStore {
                 r.try_get(29).unwrap_or_else(|_| "inherit".to_string());
 
             let members = members_by_pool.remove(&id).unwrap_or_default();
-            let unbound_idle_first_window_seconds = if main_pool == Some(MainPoolKind::Anthropic)
-                || provider_scope == ProviderScope::Mixed
+            let unbound_idle_first_window_seconds = if matches!(
+                main_pool,
+                Some(MainPoolKind::Anthropic | MainPoolKind::Google)
+            ) || provider_scope == ProviderScope::Mixed
             {
                 300
             } else {
@@ -1693,7 +1695,7 @@ impl SchedulerPersistenceStore {
                 "Virtual Legacy Gemini",
                 ProviderScope::Google,
                 SystemPromptMode::Passthrough,
-                0,
+                300,
                 false,
                 1_800,
                 gemini_members,

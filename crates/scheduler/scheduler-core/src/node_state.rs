@@ -306,11 +306,14 @@ pub struct NodeMutable {
     pub model_allowlist_live: Vec<CompactString>,
     pub model_allowlist_live_authoritative: bool,
     pub model_group_quotas: BTreeMap<CompactString, ModelGroupQuotaTelemetry>,
+    pub dataplane_reported_model_group_quotas: bool,
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
     pub runtime_max_concurrency: Option<u32>,
+    pub dataplane_reported_runtime_max_concurrency: bool,
     pub cached_cfg_max_concurrency: Option<u32>,
     pub kernel_busy: bool,
+    pub dataplane_reported_kernel_busy: bool,
 
     // Live capacity / concurrency state
     pub in_flight: u32,
@@ -421,11 +424,14 @@ impl Default for NodeMutable {
             model_allowlist_live: Vec::new(),
             model_allowlist_live_authoritative: false,
             model_group_quotas: BTreeMap::new(),
+            dataplane_reported_model_group_quotas: false,
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
             runtime_max_concurrency: None,
+            dataplane_reported_runtime_max_concurrency: false,
             cached_cfg_max_concurrency: None,
             kernel_busy: false,
+            dataplane_reported_kernel_busy: false,
             in_flight: 0,
             live_leases: HashSet::new(),
             committed_leases: HashSet::new(),
@@ -937,8 +943,11 @@ impl NodeMutable {
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
         }
-        if !control_plane_only {
-            if let Some(groups) = &upd.model_group_quotas {
+        if let Some(groups) = &upd.model_group_quotas {
+            if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_model_group_quotas = true;
+            }
+            if !control_plane_only || !self.dataplane_reported_model_group_quotas {
                 // Merge/upsert per model group key so incremental telemetry updates do not wipe sibling groups.
                 for (group_key, quota) in groups {
                     let key = CompactString::from(group_key.as_str());
@@ -972,8 +981,11 @@ impl NodeMutable {
             }
             self.runtime_capabilities = caps.clone();
         }
-        if !control_plane_only {
-            if let Some(v) = &upd.runtime_max_concurrency {
+        if let Some(v) = &upd.runtime_max_concurrency {
+            if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_runtime_max_concurrency = true;
+            }
+            if !control_plane_only || !self.dataplane_reported_runtime_max_concurrency {
                 let prev = self.runtime_max_concurrency;
                 self.runtime_max_concurrency = *v;
                 match (prev, *v) {
@@ -982,7 +994,12 @@ impl NodeMutable {
                     _ => {}
                 }
             }
-            if let Some(v) = upd.kernel_busy {
+        }
+        if let Some(v) = upd.kernel_busy {
+            if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_kernel_busy = true;
+            }
+            if !control_plane_only || !self.dataplane_reported_kernel_busy {
                 if !v && self.kernel_busy {
                     became_freer = true;
                 }

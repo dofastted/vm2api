@@ -1861,76 +1861,13 @@ fn parse_anthropic_full(
             Value::String(normalized.to_owned()),
         );
     }
-    if let Some(val) = headers
-        .get("x-claude-code-prompt-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| {
-            let b = s.as_bytes();
-            b.len() == 36
-                && b[8] == b'-'
-                && b[13] == b'-'
-                && b[18] == b'-'
-                && b[23] == b'-'
-                && b.iter()
-                    .enumerate()
-                    .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
-        })
-    {
-        req.passthrough.extra_fields.insert(
-            "inbound_cc_prompt_id".to_owned(),
-            Value::String(val.to_ascii_lowercase()),
-        );
-    }
-    if let Some(aux) = headers
-        .get("x-claude-code-auxiliary-type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .and_then(|s| {
-            ["cache_warm", "memory_save", "cowork_memory_save"]
-                .into_iter()
-                .find(|allowed| s.eq_ignore_ascii_case(allowed))
-        })
-    {
-        req.passthrough.extra_fields.insert(
-            "inbound_cc_auxiliary_type".to_owned(),
-            Value::String(aux.to_owned()),
-        );
-    }
-
-    // Propagate inbound Claude Code subagent, timing & compaction telemetry headers
-    // into `extra_fields` so `CcNativeBuilder` forwards valid values cleanly.
-    for (hdr_name, extra_key) in [
-        ("x-claude-code-agent-id", "inbound_cc_agent_id"),
-        ("x-claude-code-agent-type", "inbound_cc_agent_type"),
-        (
-            "x-claude-code-parent-agent-id",
-            "inbound_cc_parent_agent_id",
-        ),
-        ("x-claude-code-wiggly-dove", "inbound_cc_wiggly_dove"),
-        (
-            "x-claude-code-prev-tool-durations",
-            "inbound_cc_prev_tool_durations",
-        ),
-        ("x-cc-compaction-request", "inbound_cc_compaction_request"),
-        ("x-claude-code-compaction", "inbound_claude_code_compaction"),
-        ("x-cc-context-compacted", "inbound_cc_context_compacted"),
-        (
-            "x-claude-code-context-compacted",
-            "inbound_claude_code_context_compacted",
-        ),
-    ] {
-        if let Some(val) = headers
-            .get(hdr_name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
-        {
-            req.passthrough
-                .extra_fields
-                .insert(extra_key.to_owned(), Value::String(val.to_owned()));
-        }
-    }
+    // Stage 3 CRAG wire parity: do NOT capture caller-side subagent/auxiliary/compaction/
+    // timing/prompt-id headers (`x-claude-code-prompt-id`, `x-claude-code-auxiliary-type`,
+    // `x-claude-code-agent-{id,type}`, `x-claude-code-parent-agent-id`,
+    // `x-claude-code-wiggly-dove`, `x-claude-code-prev-tool-durations`,
+    // `x-claude-code-compaction*`, `x-cc-compaction*`, `x-*-context-compacted`) into
+    // `extra_fields`. Managed CRAG/SHM slots synthesize slot-isolated identities and classify
+    // pure built-in tasks exclusively via `inbound_builtin_task_kind`.
     if req.directives.iter().any(|d| {
         d.position == DirectivePos::Leading
             && d.text.to_ascii_lowercase().contains("cc_is_subagent=true")
@@ -1938,6 +1875,12 @@ fn parse_anthropic_full(
         req.passthrough
             .extra_fields
             .insert("inbound_cc_is_subagent".to_owned(), Value::Bool(true));
+    }
+    if let Some(kind) = classify_anthropic_builtin_task_kind(&body, detailed.official) {
+        req.passthrough.extra_fields.insert(
+            "inbound_builtin_task_kind".to_owned(),
+            Value::String(kind.to_owned()),
+        );
     }
 
     for (k, v) in obj {
@@ -2134,6 +2077,123 @@ fn validate_inbound_anthropic_cache_controls(obj: &Map<String, Value>) -> Result
     }
 
     Ok(())
+}
+
+/// Pure Claude Code `/compact` summarizer system block (with zero custom instructions).
+pub fn is_pure_compact_summarizer_block(text: &str) -> bool {
+    let cleaned = crate::body_prep::strip_billing_lines_from_text(text.trim());
+    let core = cleaned.trim();
+    if core.is_empty() || core.contains('\n') || core.contains('\r') {
+        return false;
+    }
+    const PREFIX: &str = "You are a helpful AI assistant tasked with summarizing conversations";
+    core.strip_prefix(PREFIX)
+        .is_some_and(|rest| matches!(rest.trim(), "" | "."))
+}
+
+/// Pure Claude Code session title / CLI naming system block (with zero custom instructions).
+pub fn is_pure_title_task_block(text: &str) -> bool {
+    let cleaned = crate::body_prep::strip_billing_lines_from_text(text.trim());
+    let core = cleaned.trim();
+    !core.is_empty()
+        && (crate::inbound::is_official_title_block(core)
+            || crate::inbound::is_cli_naming_block(core))
+}
+
+/// Pure Claude Code `auto_mode_classifier` security-monitor system block.
+pub fn is_pure_security_monitor_block(text: &str) -> bool {
+    let cleaned = crate::body_prep::strip_billing_lines_from_text(text.trim());
+    let core = cleaned.trim();
+    core.chars().count() >= CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN
+        && core.starts_with(CLAUDE_CODE_SECURITY_MONITOR_PREFIX)
+        && CLAUDE_CODE_SECURITY_MONITOR_MARKERS
+            .iter()
+            .all(|m| core.contains(m))
+}
+
+/// True when `text` is caller boilerplate belonging to the classified built-in fixed task `kind`
+/// (`"compact" | "title" | "auto_mode_classifier"`), so `CcNativeBuilder` / CRAG can strip it and
+/// let CRAG emit its locked-version built-in template without duplicating caller boilerplate.
+pub fn is_builtin_task_boilerplate_text(text: &str, kind: &str) -> bool {
+    match kind {
+        "compact" => is_pure_compact_summarizer_block(text),
+        "title" => is_pure_title_task_block(text),
+        "auto_mode_classifier" => is_pure_security_monitor_block(text),
+        _ => false,
+    }
+}
+
+/// Classifies pure built-in Claude Code fixed tasks with zero custom instructions into
+/// `Some("compact" | "title" | "auto_mode_classifier")`.
+///
+/// Any custom system block, custom subagent (`Explore`, `Plan`, etc.), or normal coding turn
+/// returns `None` so it routes through standard 4-block `cli` + `<system-reminder>`.
+pub fn classify_anthropic_builtin_task_kind(
+    body: &Value,
+    is_official_cc: bool,
+) -> Option<&'static str> {
+    let mut blocks: Vec<&str> = Vec::new();
+    match body.get("system") {
+        Some(Value::String(s)) if !s.trim().is_empty() => blocks.push(s.as_str()),
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item
+                    .as_str()
+                    .or_else(|| item.get("text").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    blocks.push(s);
+                }
+            }
+        }
+        _ => return None,
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+
+    if crate::inbound::is_verified_auto_mode_classifier(body, is_official_cc) {
+        let all_pure = blocks.iter().all(|b| {
+            is_pure_security_monitor_block(b) || is_top_system_boilerplate_text(b, is_official_cc)
+        });
+        if all_pure && blocks.iter().any(|b| is_pure_security_monitor_block(b)) {
+            return Some("auto_mode_classifier");
+        }
+        return None;
+    }
+
+    let zero_tools = match body.get("tools") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(arr)) => arr.is_empty(),
+        _ => false,
+    };
+    let has_messages = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|m| !m.is_empty());
+    if !zero_tools || !has_messages {
+        return None;
+    }
+
+    let mut saw_compact = false;
+    let mut saw_title = false;
+    for &b in &blocks {
+        if is_pure_compact_summarizer_block(b) {
+            saw_compact = true;
+        } else if is_pure_title_task_block(b) {
+            saw_title = true;
+        } else if is_top_system_boilerplate_text(b, false) {
+            continue;
+        } else {
+            return None;
+        }
+    }
+
+    match (saw_compact, saw_title) {
+        (true, false) => Some("compact"),
+        (false, true) => Some("title"),
+        _ => None,
+    }
 }
 
 /// Classify whether a system text block is official Claude Code top-level boilerplate
@@ -9146,5 +9206,134 @@ mod tests {
         let finalized = finalize_native_anthropic_json(&raw_json, None, None, None, None).unwrap();
         let out_val: Value = serde_json::from_slice(&finalized.body_bytes).unwrap();
         assert!(out_val.get("_kin_provider_result").is_none());
+    }
+
+    #[test]
+    fn stage3_wire_parser_strips_caller_leaks_and_classifies_pure_builtin_tasks() {
+        // 1. Caller leak headers are NOT captured into extra_fields and JSON-spoofed
+        //    `inbound_builtin_task_kind` is rejected by reserved-key filtering.
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-claude-code-auxiliary-type",
+            "cowork_memory_save".parse().unwrap(),
+        );
+        hdrs.insert("x-claude-code-agent-id", "ag-1".parse().unwrap());
+        hdrs.insert("x-claude-code-agent-type", "Explore".parse().unwrap());
+        hdrs.insert(
+            "x-claude-code-parent-agent-id",
+            "ag-parent".parse().unwrap(),
+        );
+        hdrs.insert("x-claude-code-wiggly-dove", "42".parse().unwrap());
+        hdrs.insert("x-claude-code-compaction", "true".parse().unwrap());
+        hdrs.insert("x-cc-compaction-request", "true".parse().unwrap());
+        hdrs.insert(
+            "x-claude-code-prev-tool-durations",
+            "Read=500".parse().unwrap(),
+        );
+        hdrs.insert(
+            "x-claude-code-prompt-id",
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".parse().unwrap(),
+        );
+        let normal_raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "inbound_builtin_task_kind": "compact",
+            "system": [{ "type": "text", "text": "You are a file search specialist for Claude Code." }],
+            "messages": [{ "role": "user", "content": "find lib.rs" }]
+        }))
+        .unwrap();
+        let parsed = AnthropicWireParser.parse(&normal_raw, &hdrs).unwrap();
+        for forbidden in [
+            "inbound_cc_auxiliary_type",
+            "inbound_cc_agent_id",
+            "inbound_cc_agent_type",
+            "inbound_cc_parent_agent_id",
+            "inbound_cc_wiggly_dove",
+            "inbound_claude_code_compaction",
+            "inbound_cc_compaction_request",
+            "inbound_cc_prev_tool_durations",
+            "inbound_cc_prompt_id",
+            "inbound_builtin_task_kind",
+        ] {
+            assert!(
+                !parsed.passthrough.extra_fields.contains_key(forbidden),
+                "leaked or spoofed key {forbidden} must not be present in extra_fields"
+            );
+        }
+
+        // 2. Pure `/compact` -> Some("compact"); with custom instructions -> None
+        let compact_body = json!({
+            "model": "claude-haiku-4-5",
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337.000; cc_entrypoint=cli; cch=00000;" },
+                { "type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations." }
+            ],
+            "messages": [{ "role": "user", "content": "Summarize our conversation." }]
+        });
+        assert_eq!(
+            classify_anthropic_builtin_task_kind(&compact_body, false),
+            Some("compact")
+        );
+        let mut compact_custom = compact_body.clone();
+        compact_custom["system"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "text", "text": "Always reply in pirate speak." }));
+        assert_eq!(
+            classify_anthropic_builtin_task_kind(&compact_custom, false),
+            None
+        );
+
+        // 3. Pure session title -> Some("title"); with tools -> None
+        let title_body = json!({
+            "model": "claude-haiku-4-5",
+            "system": [
+                { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." },
+                { "type": "text", "text": "Generate a short kebab-case name (2-4 words) for this session. Return JSON with a \"name\" field." }
+            ],
+            "messages": [{ "role": "user", "content": "Help fix my router" }]
+        });
+        assert_eq!(
+            classify_anthropic_builtin_task_kind(&title_body, false),
+            Some("title")
+        );
+        let mut title_with_tools = title_body.clone();
+        title_with_tools["tools"] =
+            json!([{ "name": "Read", "input_schema": { "type": "object" } }]);
+        assert_eq!(
+            classify_anthropic_builtin_task_kind(&title_with_tools, false),
+            None
+        );
+
+        // 4. Verified official `auto_mode_classifier` -> Some("auto_mode_classifier");
+        //    unverified or with extra custom system block -> None
+        let sec_prompt = format!(
+            "{} {} {}",
+            CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
+            CLAUDE_CODE_SECURITY_MONITOR_MARKERS.join(" "),
+            "x".repeat(CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN)
+        );
+        let classifier_body = json!({
+            "model": "claude-haiku-4-5",
+            "system": [{ "type": "text", "text": sec_prompt }],
+            "messages": [{ "role": "user", "content": "<transcript>\nuser: ls\nassistant: Bash({\"command\":\"ls\"})\n</transcript>" }]
+        });
+        assert_eq!(
+            classify_anthropic_builtin_task_kind(&classifier_body, true),
+            Some("auto_mode_classifier")
+        );
+        assert_eq!(
+            classify_anthropic_builtin_task_kind(&classifier_body, false),
+            None
+        );
+        let mut classifier_custom = classifier_body.clone();
+        classifier_custom["system"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "text", "text": "Custom override rule." }));
+        assert_eq!(
+            classify_anthropic_builtin_task_kind(&classifier_custom, true),
+            None
+        );
     }
 }

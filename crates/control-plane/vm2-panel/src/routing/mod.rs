@@ -708,6 +708,9 @@ impl RoutingRuntime {
                 let v = normalize_craggemini_custom_agent_profile(ca);
                 set(&mut nc, "craggemini_custom_agent_profile", s(&v));
             }
+            if cpm.contains_key("count_tokens_mode") || nc.contains_key("count_tokens_mode") {
+                set(&mut nc, "count_tokens_mode", s("local"));
+            }
             draft.insert("compatibility".into(), Value::Object(nc));
         }
         if let Some(v) = prop(b, "websocket").filter(|v| truthy(Some(v))) {
@@ -1233,6 +1236,7 @@ fn present_compatibility(compat: Js<'_>) -> Value {
     set(&mut out, "craggemini_system_placement", s(pl));
     let ca = normalize_craggemini_custom_agent_profile(out.get("craggemini_custom_agent_profile"));
     set(&mut out, "craggemini_custom_agent_profile", s(&ca));
+    set(&mut out, "count_tokens_mode", s("local"));
     Value::Object(out)
 }
 
@@ -1465,6 +1469,66 @@ mod tests {
             rt.current()["compatibility"]["craggemini_custom_agent_profile"],
             json!("coding-agent")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn count_tokens_mode_accepts_legacy_values_and_normalizes_to_local() {
+        let dir = std::env::temp_dir().join(format!("vm2-ct-mode-norm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing.json");
+        let seed = json!({
+            "compatibility": {
+                "count_tokens": true,
+                "count_tokens_mode": "calibrated"
+            }
+        });
+        let rt = RoutingRuntime::new(path.clone(), seed, Arc::new(NoRoutingHooks));
+
+        // GET view always presents count_tokens_mode as "local" even when seed had "calibrated".
+        let initial = rt.view().await;
+        assert_eq!(
+            initial["data"]["compatibility"]["count_tokens_mode"],
+            json!("local")
+        );
+
+        // Legacy values ("calibrated", "passthrough", unknown string) never block saves and persist as "local".
+        for legacy in ["calibrated", "passthrough", "local", "legacy_upstream"] {
+            let _res = rt
+                .put(json!({
+                    "compatibility": {
+                        "count_tokens_mode": legacy,
+                        "cache_ttl": "1h"
+                    }
+                }))
+                .await
+                .expect("legacy count_tokens_mode must not block routing save");
+            assert_eq!(
+                rt.current()["compatibility"]["count_tokens_mode"],
+                json!("local")
+            );
+            let view = rt.view().await;
+            assert_eq!(
+                view["data"]["compatibility"]["count_tokens_mode"],
+                json!("local")
+            );
+        }
+
+        // Persisted routing.json on disk is normalized to "local".
+        let saved_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved_disk["compatibility"]["count_tokens_mode"],
+            json!("local")
+        );
+
+        // Non-string count_tokens_mode is rejected cleanly.
+        let bad = rt
+            .put(json!({ "compatibility": { "count_tokens_mode": 123 } }))
+            .await;
+        assert!(bad.is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

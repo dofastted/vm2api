@@ -28,8 +28,7 @@ use codex_overload::{CodexOverload, CodexReceipt};
 use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text, resolve_upstream_pool};
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{
-    CragDispatchRequest, CragPromptSpec, CragUdsClient, DEFAULT_CRAG_COUNT_TOKENS_PATH,
-    DEFAULT_CRAG_MESSAGES_PATH,
+    CragDispatchRequest, CragPromptSpec, CragUdsClient, DEFAULT_CRAG_MESSAGES_PATH,
 };
 use crate::debug_log::{
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ResolvedRequestLog,
@@ -39,7 +38,7 @@ use crate::error::{GatewayError, UpstreamStreamError};
 use crate::failover::{
     FailoverConfig, FailoverRunner, GatewayStreamResponse, acquired_with_session_pin,
     build_session_home_slot_busy_payload, emit_sideband_observability,
-    extract_rejected_betas_from_error_body, is_zero_execution_slot_busy,
+    extract_rejected_betas_from_error_body, fable_cooldown_scope, is_zero_execution_slot_busy,
 };
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
@@ -77,7 +76,7 @@ use gateway_platform::api_direct::{
 };
 use gateway_platform::cc_native::{
     CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
-    ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit, estimate_cc_count_tokens_net_overhead,
+    ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit,
 };
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
@@ -115,19 +114,19 @@ use gateway_proto::wire::{
     ClientResponseRenderer, ClientStreamEncoder, RenderedClientResponse, WireError,
 };
 use gateway_proto::{
-    BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, CountTokensMode, InboundGateOutcome,
-    OfficialCcTier, OutboundSessionInput, PersonaHideConfig, PersonaResponseMaskConfig,
-    PersonaTextStreamMasker, PreCommitSseError, PreparePrefixRequest, PreparedSanitizerPrefix,
-    RawSseGateInput, SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode,
-    SseProcessorConfig, SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome,
-    blocked_client_for, calibrate_upstream_count_tokens, claude_code_only_from_routing,
-    compute_policy_digest, compute_segment_digest, estimate_calibrated_flat_input_tokens,
-    evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
+    BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, InboundGateOutcome, OfficialCcTier,
+    OutboundSessionInput, PersonaHideConfig, PersonaResponseMaskConfig, PersonaTextStreamMasker,
+    PreCommitSseError, PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput,
+    SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig,
+    SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, blocked_client_for,
+    claude_code_only_from_routing, compute_policy_digest, compute_segment_digest,
+    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
+    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
     is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
-    parse_anthropic_inbound, resolve_outbound_session_id,
-    resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
+    resolve_outbound_session_id, resolve_scheduler_session_identity_with_model,
+    session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
     ClaudeAdmissionCheck, ClaudeAdmissionOutcome, ClientClass, GEMINI_429_REFUSAL_REASON,
@@ -2297,17 +2296,6 @@ fn push_matching_endpoint_node_keys(
     }
 }
 
-/// Build `ApiKeyScope::allowed_node_keys` for unbound legacy-scope keys, preserving Fail-Closed
-/// `NO_ELIGIBLE_NODE_SENTINEL` whenever a `resource`-tier or `category = "api"` key resolves
-/// to zero authorized nodes (matching `SchedulerRuntime.#computeAllowedNodeKeys`).
-pub(crate) fn resolve_legacy_allowed_node_keys(
-    api_key: &ApiKeyAuthRecord,
-    model_family: ModelFamily,
-    fleet_store: &dyn FleetSnapshotStore,
-) -> Vec<NodeKey> {
-    resolve_legacy_allowed_node_keys_for_request(api_key, model_family, None, None, fleet_store)
-}
-
 /// Request-aware `resolve_legacy_allowed_node_keys` filtering `api_endpoints` by upstream
 /// protocol (`model_family` / `inbound_proto`) and `model_aliases`/`model_map`/`prefix`.
 pub(crate) fn resolve_legacy_allowed_node_keys_for_request(
@@ -2705,24 +2693,28 @@ impl AnthropicPromptRisk {
     }
 }
 
-fn estimate_anthropic_large_cold(raw_body: &[u8], routing_raw: &Value) -> AnthropicPromptRisk {
+fn estimate_anthropic_large_cold(
+    raw_len: usize,
+    body_json: Option<&Value>,
+    routing_raw: &Value,
+) -> AnthropicPromptRisk {
     let threshold = routing_raw
         .get("quota")
         .and_then(|q| q.get("large_cold_uncached_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(100_000);
     let fallback = AnthropicPromptRisk {
-        full: raw_body.len() as u64 / 4,
-        initial: raw_body.len() as u64 / 4,
+        full: raw_len as u64 / 4,
+        initial: raw_len as u64 / 4,
         threshold,
     };
-    if raw_body.len() < 32_000 {
+    if raw_len < 32_000 {
         return AnthropicPromptRisk {
             threshold: 0,
             ..fallback
         };
     }
-    let Ok(val) = serde_json::from_slice::<Value>(raw_body) else {
+    let Some(val) = body_json else {
         return fallback;
     };
     // Only an explicit block breakpoint in the historical prefix is a hint.
@@ -2940,12 +2932,13 @@ impl PendingAttemptFailure {
         if is_account_side_failure_class(error_class) && !is_explicit_policy_refusal(&canonical) {
             canonical.retryable = true;
         }
+        let cooldown_scope = fable_cooldown_scope(canonical.code.as_str());
         Self {
             canonical,
             error_class,
             retry_after_sec: None,
             quota_headers,
-            cooldown_scope: None,
+            cooldown_scope,
             retry_same_account,
             wording_only_ban,
             upstream_reason,
@@ -3874,6 +3867,7 @@ fn pending_from_pre_commit_sse_error(
             CompactString::const_new("auth_dead")
         }
     });
+    let cooldown_scope = fable_cooldown_scope(sse_err.error_type.as_str());
     PendingAttemptFailure {
         canonical: CanonicalStreamError {
             code: if sse_err.error_type.is_empty() {
@@ -3893,7 +3887,7 @@ fn pending_from_pre_commit_sse_error(
         error_class: sse_err.error_class,
         retry_after_sec: None,
         quota_headers,
-        cooldown_scope: None,
+        cooldown_scope,
         retry_same_account: matches!(
             sse_err.error_class,
             ErrorClass::Overloaded529 | ErrorClass::Server5xx | ErrorClass::Timeout
@@ -4703,7 +4697,7 @@ fn apply_terminal_upstream_error_relay(
 /// `max_subagents_per_session` accounting in `scheduler-core`.
 fn extract_inbound_parent_session_id(
     headers: &HeaderMap,
-    raw_body: &[u8],
+    inbound_body_json: &Value,
 ) -> Option<CompactString> {
     for hdr in [
         "x-claude-code-parent-session-id",
@@ -4719,10 +4713,13 @@ fn extract_inbound_parent_session_id(
             return Some(CompactString::from(val));
         }
     }
-    let val = serde_json::from_slice::<Value>(raw_body).ok()?;
-    let from_body = val
+    let from_body = inbound_body_json
         .get("parent_session_id")
-        .or_else(|| val.get("metadata").and_then(|m| m.get("parent_session_id")))
+        .or_else(|| {
+            inbound_body_json
+                .get("metadata")
+                .and_then(|m| m.get("parent_session_id"))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -6891,7 +6888,7 @@ impl FailoverRunner {
         }
 
         // Step 1c1: Anthropic `/v1/messages/count_tokens` feature gate (`src/server.mjs:2946`).
-        // Off by default unless `routing.compatibility.count_tokens === true`.
+        // Open by default; disabled only when `routing.compatibility.count_tokens === false`.
         if ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens
             && !is_count_tokens_enabled(&routing_snap.raw)
         {
@@ -6979,9 +6976,16 @@ impl FailoverRunner {
                     .then_some(true);
             let mut device_for_probe = effective_device_id.clone();
             if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages {
-                if let Ok(inbound) = parse_anthropic_inbound(ctx.raw_body.clone()) {
+                if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
                     if let InboundGateOutcome::Allowed { verdict, .. } =
-                        evaluate_inbound_gates(&ctx.headers, &inbound, &routing_snap.raw, false)
+                        evaluate_inbound_gates_from_parts(
+                            &ctx.headers,
+                            ctx.raw_body.as_ref(),
+                            raw_json,
+                            &routing_snap.raw,
+                            false,
+                            None,
+                        )
                     {
                         if device_for_probe.is_none() {
                             if let Some(ref uid) = verdict.user_id {
@@ -7045,12 +7049,13 @@ impl FailoverRunner {
         ) && !panel_diagnostics
         {
             let is_count = ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
-            if let Ok(inbound) = parse_anthropic_inbound(ctx.raw_body.clone()) {
+            if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
+                let raw_model = raw_json.get("model").and_then(Value::as_str).unwrap_or("");
                 let vm2_admission =
                     self.pre_dispatch()
                         .evaluate_claude_admission(&ClaudeAdmissionCheck {
                             headers: &ctx.headers,
-                            body: &inbound.body_json,
+                            body: raw_json,
                             raw_body: ctx.raw_body.as_ref(),
                             method: ctx.method.as_str(),
                             path: ctx.path.as_str(),
@@ -7074,7 +7079,7 @@ impl FailoverRunner {
                             log_cfg,
                             effective_device_id.as_deref(),
                             started_at,
-                            &inbound.body_json,
+                            raw_json,
                             &rendered,
                             UsageLogRow {
                                 final_state: Some("desktop-connection-probe".to_owned()),
@@ -7106,7 +7111,7 @@ impl FailoverRunner {
                             log_cfg,
                             effective_device_id.as_deref(),
                             started_at,
-                            &inbound.body_json,
+                            raw_json,
                             &rendered,
                             UsageLogRow {
                                 final_state: Some(final_state.to_owned()),
@@ -7132,11 +7137,13 @@ impl FailoverRunner {
                         // Authoritative admission already passed (including per-pool overrides,
                         // Sub2 HMAC relay, and OMP). Inspect legacy classifier only for Desktop
                         // probe ack (when policy is off) and OfficialCC tier / device metadata.
-                        match evaluate_inbound_gates(
+                        match evaluate_inbound_gates_from_parts(
                             &ctx.headers,
-                            &inbound,
+                            ctx.raw_body.as_ref(),
+                            raw_json,
                             &routing_snap.raw,
                             is_count,
+                            None,
                         ) {
                             InboundGateOutcome::ClaudeDesktopProbe
                                 if model_family == ModelFamily::Claude =>
@@ -7146,7 +7153,7 @@ impl FailoverRunner {
                                         "id": format!("msg_probe_{}", ctx.request_id),
                                         "type": "message",
                                         "role": "assistant",
-                                        "model": inbound.model.as_str(),
+                                        "model": raw_model,
                                         "content": [{ "type": "text", "text": "OK" }],
                                         "stop_reason": "end_turn",
                                         "stop_sequence": null,
@@ -7161,7 +7168,7 @@ impl FailoverRunner {
                                     log_cfg,
                                     effective_device_id.as_deref(),
                                     started_at,
-                                    &inbound.body_json,
+                                    raw_json,
                                     &rendered,
                                     UsageLogRow {
                                         final_state: Some("desktop-connection-probe".to_owned()),
@@ -7203,11 +7210,13 @@ impl FailoverRunner {
                         }
                     }
                     ClaudeAdmissionOutcome::NotApplicable => {
-                        match evaluate_inbound_gates(
+                        match evaluate_inbound_gates_from_parts(
                             &ctx.headers,
-                            &inbound,
+                            ctx.raw_body.as_ref(),
+                            raw_json,
                             &routing_snap.raw,
                             is_count,
+                            None,
                         ) {
                             InboundGateOutcome::BlockedClient(blocked) => {
                                 let body = Bytes::from(
@@ -7229,7 +7238,7 @@ impl FailoverRunner {
                                     log_cfg,
                                     effective_device_id.as_deref(),
                                     started_at,
-                                    &inbound.body_json,
+                                    raw_json,
                                     &rendered,
                                     UsageLogRow {
                                         final_state: Some("client_blocked".to_owned()),
@@ -7251,7 +7260,7 @@ impl FailoverRunner {
                                         "id": format!("msg_probe_{}", ctx.request_id),
                                         "type": "message",
                                         "role": "assistant",
-                                        "model": inbound.model.as_str(),
+                                        "model": raw_model,
                                         "content": [{ "type": "text", "text": "OK" }],
                                         "stop_reason": "end_turn",
                                         "stop_sequence": null,
@@ -7266,7 +7275,7 @@ impl FailoverRunner {
                                     log_cfg,
                                     effective_device_id.as_deref(),
                                     started_at,
-                                    &inbound.body_json,
+                                    raw_json,
                                     &rendered,
                                     UsageLogRow {
                                         final_state: Some("desktop-connection-probe".to_owned()),
@@ -7300,7 +7309,7 @@ impl FailoverRunner {
                                     log_cfg,
                                     effective_device_id.as_deref(),
                                     started_at,
-                                    &inbound.body_json,
+                                    raw_json,
                                     &rendered,
                                     UsageLogRow {
                                         final_state: Some("claude_code_only".to_owned()),
@@ -7506,7 +7515,7 @@ impl FailoverRunner {
         let inbound_body_json_arc = get_raw_body_json();
         let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
         let inbound_parent_session_id =
-            extract_inbound_parent_session_id(&ctx.headers, &ctx.raw_body);
+            extract_inbound_parent_session_id(&ctx.headers, inbound_body_json);
         let is_anthropic_count_tokens =
             ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
         let sched_identity = resolve_unified_scheduler_identity(
@@ -7806,17 +7815,11 @@ impl FailoverRunner {
             }
         };
 
-        // Step 1e: Local token-counting endpoints (`/v1/responses/input_tokens`, Gemini `:countTokens`,
-        // `count_tokens_mode == "local"`, AND Anthropic `/v1/messages/count_tokens` targeting
-        // Gemini / Google AI Plan which have no Anthropic count_tokens upstream) short-circuit
-        // cleanly with exact per-protocol response schemas (#22 Rule 6) without burning an upstream
-        // generation request.
-        let ct_mode = CountTokensMode::from_routing_json(&routing_snap.raw);
-        let local_count_tokens = ctx.endpoint_kind.is_count_tokens()
-            && (ct_mode == CountTokensMode::Local
-                || ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
-                || model_family == ModelFamily::Gemini
-                || gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly));
+        // Step 1e: All token-counting endpoints (`/v1/messages/count_tokens`,
+        // `/messages/count_tokens`, `/v1/responses/input_tokens`, Gemini `:countTokens`)
+        // unconditionally short-circuit locally via the CJK-aware calibrated estimator with exact
+        // per-protocol response schemas (#22 Rule 6) — never entering scheduling, slot selection,
+        // sticky binding, RPM accounting, billing, or upstream requests.
         let render_local_count = || {
             let mut parsed = match parsed_inbound.normalized_owned(&ctx.headers) {
                 Ok(r) => r,
@@ -7840,7 +7843,7 @@ impl FailoverRunner {
             };
             Ok(UnifiedExecutionOutcome::Immediate(rendered))
         };
-        if local_count_tokens {
+        if ctx.endpoint_kind.is_count_tokens() {
             return render_local_count();
         }
 
@@ -8015,14 +8018,17 @@ impl FailoverRunner {
         let mut allow_queue = true;
         let mut home_same_account_retries: usize = 0;
         let mut total_hops: usize = 0;
-        let mut count_tokens_rejected_betas: Vec<String> = Vec::new();
         let mut pinned_anthropic_cache_ttl: Option<ProtoCacheTtl> = None;
 
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
-        let anthropic_prompt_risk = (model_family == ModelFamily::Claude
-            && !is_anthropic_count_tokens)
-            .then(|| estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw));
+        let anthropic_prompt_risk = (model_family == ModelFamily::Claude).then(|| {
+            estimate_anthropic_large_cold(
+                ctx.raw_body.len(),
+                parsed_inbound.raw_json(),
+                &routing_snap.raw,
+            )
+        });
         let quota_turn = anthropic_prompt_risk.and_then(|risk| {
             if ctx.endpoint_kind != InboundEndpointKind::AnthropicMessages
                 || !has_stable_scheduler_session
@@ -8237,18 +8243,22 @@ impl FailoverRunner {
                     }
                 }
             }
-            let skip_session_gate = is_anthropic_count_tokens
-                || panel_diagnostics
+            let skip_session_gate = panel_diagnostics
                 || is_ephemeral_probe
                 || !has_stable_scheduler_session
                 || codex_skip_session_gate
                 || derived_skip_session_gate;
             let continuing_node_keys = if has_stable_scheduler_session
-                && model_family == ModelFamily::Claude
+                && matches!(model_family, ModelFamily::Claude | ModelFamily::Gemini)
                 && !session_id.is_empty()
             {
+                let platform = match model_family {
+                    ModelFamily::Claude => Some("anthropic"),
+                    ModelFamily::Gemini => Some("gemini"),
+                    _ => None,
+                };
                 self.engine()
-                    .continuing_node_keys_for_session(session_id.as_str(), Some("anthropic"))
+                    .continuing_node_keys_for_session(session_id.as_str(), platform)
             } else {
                 Vec::new()
             };
@@ -8287,7 +8297,7 @@ impl FailoverRunner {
                 session_id_source: effective_session_id_source.clone(),
                 parent_session_id: effective_parent_session_id.clone(),
                 is_ephemeral_probe,
-                no_queue: is_anthropic_count_tokens || disable_queue,
+                no_queue: disable_queue,
                 is_admin_diagnostic: panel_diagnostics,
                 pin_node_key: pinned_node_key.clone(),
                 exclude_nodes: excluded,
@@ -8455,14 +8465,6 @@ impl FailoverRunner {
                     && acq_req.parent_session_id.is_none()
                     && !codex_skip_session_gate;
                 allow_queue = !acq_req.no_queue;
-                let allow_local_count = is_anthropic_count_tokens
-                    && ct_mode == CountTokensMode::Calibrated
-                    && !panel_diagnostics
-                    && pinned_node_key.is_none()
-                    && attempt_idx == 1
-                    && hard_exclude_nodes.is_empty()
-                    && transient_tried_nodes.is_empty()
-                    && jev_downgrade_pool_id.is_none();
                 match self
                     .engine()
                     .acquire_with_deadline(acq_req, Some(tokio::time::Instant::from_std(deadline)))
@@ -8481,19 +8483,6 @@ impl FailoverRunner {
                         acq
                     }
                     Err(sched_err) => {
-                        if allow_local_count
-                            && matches!(
-                                &sched_err,
-                                scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
-                                    if explain.concurrency_only_exhausted
-                                        && explain.origin_pool_id == origin_pool_id
-                                        && explain.resolved_pool_id == origin_pool_id
-                                        && explain.fallback_chain.is_empty()
-                                        && !explain.is_downgraded
-                            )
-                        {
-                            return render_local_count();
-                        }
                         self.record_schedule_rejection(
                             &ctx,
                             &parsed_inbound,
@@ -8750,6 +8739,12 @@ impl FailoverRunner {
                 );
 
             let virtual_cwd = vm_rec.as_ref().and_then(|v| v.virtual_cwd.clone());
+            let slot_os_family = vm_rec.as_ref().and_then(|v| {
+                v.slot_os_family
+                    .clone()
+                    .or_else(|| v.is_kvm.then_some(CompactString::const_new("linux")))
+            });
+            let effective_work_root = vm_rec.as_ref().and_then(|v| v.slot_work_root.clone());
             let api_model_override = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                 ep_rec.as_ref().map(|ep| {
                     CompactString::from(
@@ -8788,6 +8783,8 @@ impl FailoverRunner {
                     .as_ref()
                     .and_then(|v| v.fingerprint_machine_id.clone()),
                 virtual_cwd,
+                slot_os_family,
+                effective_work_root,
                 persona_preset: resolved_persona_preset,
                 model_override: api_model_override.map(|s| s.to_string()),
                 previous_message_id: if !is_official_aux
@@ -8972,9 +8969,6 @@ impl FailoverRunner {
                 };
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
-                slot_ctx
-                    .sticky_rejected_betas
-                    .extend_from_slice(&count_tokens_rejected_betas);
                 slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
                 slot_ctx.needs_advisor_strip = advisor_result_retried;
                 anthropic_sanitizer_cfg.preserve_thinking_signatures =
@@ -9935,7 +9929,6 @@ impl FailoverRunner {
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
                 let attempt_persona_hide = attempt_meta.persona_hide;
                 let attempt_persona_mask = attempt_meta.persona_mask;
-                let attempt_count_tokens_net_overhead = attempt_meta.count_tokens_net_overhead;
                 macro_rules! gemini_429_stop_loss_ctx {
                     ($outbound_cap:expr) => {
                         Gemini429StopLossLogCtx {
@@ -10101,46 +10094,11 @@ impl FailoverRunner {
                         Some(&err_text),
                     );
 
-                    let count_tokens_400 =
-                        is_anthropic_count_tokens && up_status == StatusCode::BAD_REQUEST;
-                    let mut named_beta_rejection = false;
-                    if count_tokens_400 {
-                        let message = extract_readable_upstream_error(&err_text, up_status);
-                        let rejected =
-                            rejected_count_tokens_betas(&message, &self.spec_registry().spec());
-                        named_beta_rejection = !rejected.is_empty();
-                        if named_beta_rejection && count_tokens_rejected_betas.is_empty() {
-                            count_tokens_rejected_betas = rejected;
-                            continue;
-                        }
-                    }
-                    if is_anthropic_count_tokens
-                        && (matches!(up_status.as_u16(), 404 | 405 | 501)
-                            || (named_beta_rejection && ct_mode == CountTokensMode::Calibrated))
-                    {
-                        if let Some((guard, _)) = active_lease.take() {
-                            let _ = guard.release_ok(
-                                None,
-                                None,
-                                to_scheduler_quota_headers(&up_headers),
-                            );
-                        }
-                        let est = estimate_calibrated_flat_input_tokens(
-                            &shared_flat,
-                            model_family == ModelFamily::Gemini,
-                        );
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            render_anthropic_count_tokens(est),
-                        ));
-                    }
-
                     // Anthropic Sticky Rejected Betas 400 learning + bounded same-slot retry!
-                    if !is_anthropic_count_tokens
-                        && matches!(
-                            target_channel,
-                            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
-                        )
-                        && up_status == StatusCode::BAD_REQUEST
+                    if matches!(
+                        target_channel,
+                        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                    ) && up_status == StatusCode::BAD_REQUEST
                     {
                         let active_spec = self.spec_registry().spec();
                         let newly_rejected =
@@ -10419,7 +10377,10 @@ impl FailoverRunner {
                         class.retry_same_account = false;
                     }
                     if target_channel == TargetChannel::GeminiCrag
-                        && up_status == StatusCode::TOO_MANY_REQUESTS
+                        && matches!(
+                            up_status,
+                            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                        )
                         && is_gemini_model_capacity_exhausted(class.reason.as_str(), &err_text)
                     {
                         gemini_model_capacity_nodes.insert(node.node_key.clone());
@@ -10602,20 +10563,10 @@ impl FailoverRunner {
                             "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
                         );
                     let mut replaced_with_400_copy = false;
-                    let skip_count_tokens_ban = count_tokens_400
-                        && (named_beta_rejection
-                            || classify_upstream_400_error(
-                                up_status.as_u16(),
-                                Some(canonical.code.as_str()),
-                                &err_text,
-                                None,
-                            )
-                            .is_some_and(|verdict| verdict.category == "beta_or_header_invalid"));
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
                         && !is_ctx_overflow
                         && !canonical.retryable
                         && !skip_gap_refusal
-                        && !skip_count_tokens_ban
                         && !is_auto_mode_classifier
                     {
                         let risk_principal = RiskPrincipal::for_api_key(
@@ -10716,7 +10667,8 @@ impl FailoverRunner {
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
                         quota_headers: non_2xx_quota_headers,
-                        cooldown_scope: gap_cooldown_scope,
+                        cooldown_scope: gap_cooldown_scope
+                            .or_else(|| fable_cooldown_scope(class.reason.as_str())),
                         retry_same_account: class.retry_same_account,
                         wording_only_ban: class.wording_only_ban,
                         upstream_reason: class.upstream_reason.clone(),
@@ -10813,93 +10765,6 @@ impl FailoverRunner {
                     None,
                 );
                 let quota_hdrs = to_scheduler_quota_headers(&up_headers);
-
-                // Peek-only Anthropic `/v1/messages/count_tokens` 2xx response:
-                // return upstream JSON directly (zero billing, no sticky mutation), with clean
-                // fallback to local estimation only if upstream body lacks `input_tokens`.
-                if is_anthropic_count_tokens {
-                    let body_bytes = tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(deadline),
-                        up_stream.collect_bounded(1024 * 1024),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|res| res.ok())
-                    .unwrap_or_default();
-                    if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
-                        self.sanitizer_prefix_cache()
-                            .lock()
-                            .unwrap()
-                            .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
-                    }
-                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
-                        hb.stop();
-                    }
-                    if let Some((guard, _)) = active_lease.take() {
-                        let _ = guard.commit();
-                        let _ = guard.release_ok(None, None, quota_hdrs);
-                    }
-                    if let Ok(mut parsed) = serde_json::from_slice::<Value>(&body_bytes) {
-                        if let Some(upstream_tokens) =
-                            parsed.get("input_tokens").and_then(Value::as_u64)
-                        {
-                            if ct_mode == CountTokensMode::Calibrated {
-                                let inbound_est = estimate_calibrated_flat_input_tokens(
-                                    &shared_flat,
-                                    model_family == ModelFamily::Gemini,
-                                );
-                                let calibrated = calibrate_upstream_count_tokens(
-                                    upstream_tokens,
-                                    inbound_est,
-                                    attempt_count_tokens_net_overhead.unwrap_or(0),
-                                );
-                                if calibrated != upstream_tokens {
-                                    if let Some(obj) = parsed.as_object_mut() {
-                                        obj.insert(
-                                            "input_tokens".to_owned(),
-                                            Value::from(calibrated),
-                                        );
-                                    }
-                                    if let Ok(modified_bytes) = serde_json::to_vec(&parsed) {
-                                        return Ok(UnifiedExecutionOutcome::Immediate(
-                                            RenderedClientResponse::json(
-                                                StatusCode::OK,
-                                                Bytes::from(modified_bytes),
-                                            ),
-                                        ));
-                                    }
-                                }
-                                return Ok(UnifiedExecutionOutcome::Immediate(
-                                    RenderedClientResponse::json(StatusCode::OK, body_bytes),
-                                ));
-                            }
-                            if let Some(ref hide_cfg) = attempt_persona_hide {
-                                if hide_cfg.is_active()
-                                    && hide_persona_usage_in_place(&mut parsed, hide_cfg)
-                                {
-                                    if let Ok(modified_bytes) = serde_json::to_vec(&parsed) {
-                                        return Ok(UnifiedExecutionOutcome::Immediate(
-                                            RenderedClientResponse::json(
-                                                StatusCode::OK,
-                                                Bytes::from(modified_bytes),
-                                            ),
-                                        ));
-                                    }
-                                }
-                            }
-                            return Ok(UnifiedExecutionOutcome::Immediate(
-                                RenderedClientResponse::json(StatusCode::OK, body_bytes),
-                            ));
-                        }
-                    }
-                    let est = estimate_calibrated_flat_input_tokens(
-                        &shared_flat,
-                        model_family == ModelFamily::Gemini,
-                    );
-                    return Ok(UnifiedExecutionOutcome::Immediate(
-                        render_anthropic_count_tokens(est),
-                    ));
-                }
 
                 let content_type_lower = up_headers
                     .get(CONTENT_TYPE)
@@ -11779,7 +11644,7 @@ impl FailoverRunner {
                             }
                             let mut force_non_retryable = false;
                             if target_channel == TargetChannel::GeminiCrag
-                                && err.status == 429
+                                && matches!(err.status, 429 | 503)
                                 && is_gemini_model_capacity_exhausted(
                                     err.code.as_str(),
                                     &err.message,
@@ -12500,12 +12365,7 @@ impl FailoverRunner {
                             Some(&routing_snap.raw),
                             Some(15_000),
                         );
-                        let keepalive_protocol = match inbound_proto {
-                            WireProtocol::Anthropic => "anthropic.messages",
-                            WireProtocol::OpenAiResponses => "openai.responses",
-                            WireProtocol::Gemini => "google.gemini",
-                            _ => "openai.chat.completions",
-                        };
+                        let keepalive_protocol = ctx.endpoint_kind.log_protocol();
                         let keepalive_ua = ctx
                             .headers
                             .get("user-agent")
@@ -13005,7 +12865,7 @@ impl FailoverRunner {
                                 }
                                 let mut force_non_retryable = false;
                                 if target_channel == TargetChannel::GeminiCrag
-                                    && err.status == 429
+                                    && matches!(err.status, 429 | 503)
                                     && is_gemini_model_capacity_exhausted(
                                         err.code.as_str(),
                                         &err.message,
@@ -14280,8 +14140,12 @@ impl FailoverRunner {
                         effective_preset_for_sections,
                     )
                 };
+                let supports_ct_prompt_spec =
+                    vm_rec.is_some_and(|v| vm_supports_count_tokens_prompt_spec(self.engine(), v));
                 let build_opts = CcNativeBuildOptions {
-                    emit_fixed_system_on_crag: http_mock.is_some(),
+                    emit_fixed_system_on_crag: http_mock.is_some()
+                        || (draft.semantics().is_count_tokens && !supports_ct_prompt_spec),
+                    crag_count_tokens_prompt_spec_v1: supports_ct_prompt_spec,
                     eager_tool_streaming: explicit_eager,
                     prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
@@ -14376,16 +14240,6 @@ impl FailoverRunner {
                     (None, None)
                 };
 
-                let count_tokens_net_overhead = draft.semantics().is_count_tokens.then(|| {
-                    estimate_cc_count_tokens_net_overhead(
-                        inbound_val,
-                        draft,
-                        slot_ctx,
-                        &outbound.payload,
-                        outbound.transport_envelope.as_ref(),
-                    )
-                });
-
                 if let Some(mock_url) = http_mock {
                     let body_bytes =
                         Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
@@ -14394,7 +14248,7 @@ impl FailoverRunner {
                     let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                         body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                         body_source: Some("gateway"),
-                        headers: Some(header_map_to_btree(&outbound.headers)),
+                        headers: Some(flatten_headers_lowercase(&outbound.headers)),
                         cli_final_headers: None,
                     });
                     let attempt_meta = DispatchedAttemptMeta {
@@ -14407,7 +14261,6 @@ impl FailoverRunner {
                         outbound_max_tokens: Some(outbound.payload.max_tokens),
                         persona_hide: attempt_persona_hide.clone(),
                         persona_mask: attempt_persona_mask.clone(),
-                        count_tokens_net_overhead,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -14496,7 +14349,7 @@ impl FailoverRunner {
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                     body_source: Some("gateway"),
-                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
                 let attempt_meta = DispatchedAttemptMeta {
@@ -14509,7 +14362,6 @@ impl FailoverRunner {
                     outbound_max_tokens: Some(outbound.payload.max_tokens),
                     persona_hide: attempt_persona_hide,
                     persona_mask: attempt_persona_mask,
-                    count_tokens_net_overhead,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -14553,12 +14405,13 @@ impl FailoverRunner {
                 let uds_first_user_prefix = env_str("first_user_prefix");
                 let uds_slot_switched = env_bool("slot_switched").unwrap_or(slot_ctx.slot_switched);
                 let uds_is_tool_continuation = env_bool("is_tool_continuation").unwrap_or(false);
+                let uds_builtin_task_kind = env_str("builtin_task_kind");
                 let req = CragDispatchRequest {
                     request_id: ctx.request_id.clone(),
                     gateway_request_id: Some(ctx.request_id.clone()),
                     tenant_id: ctx.api_key.owner_id.clone(),
                     request_path: if draft.semantics().is_count_tokens {
-                        DEFAULT_CRAG_COUNT_TOKENS_PATH.to_owned()
+                        crate::crag_uds::DEFAULT_CRAG_COUNT_TOKENS_PATH.to_owned()
                     } else {
                         DEFAULT_CRAG_MESSAGES_PATH.to_owned()
                     },
@@ -14570,8 +14423,7 @@ impl FailoverRunner {
                     queue_wait_ms: 0,
                     first_byte_timeout_ms: fb_timeout_ms,
                     stream_idle_timeout_ms: idle_timeout_ms,
-                    native_handoff_v1: !draft.semantics().is_count_tokens
-                        && self.config().native_handoff_v1,
+                    native_handoff_v1: self.config().native_handoff_v1,
                     provider_result_v2: self.config().provider_result_v2,
                     cache_ttl: Some(uds_cache_ttl),
                     preserve_cache_breakpoints: Some(uds_preserve_breakpoints),
@@ -14580,6 +14432,7 @@ impl FailoverRunner {
                     first_user_prefix: uds_first_user_prefix,
                     slot_switched: Some(uds_slot_switched),
                     is_tool_continuation: Some(uds_is_tool_continuation),
+                    builtin_task_kind: uds_builtin_task_kind,
                     now_sec: Some((self.engine().now_ms() / 1000) as i64),
                 };
                 *hop_request_id = correlation_id(&req.request_id);
@@ -14720,7 +14573,6 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
-                    count_tokens_net_overhead: None,
                 };
 
                 let default_vm;
@@ -14802,7 +14654,7 @@ impl FailoverRunner {
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&outbound.payload).ok(),
                     body_source: Some("gateway"),
-                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
                 let response = self
@@ -14898,7 +14750,6 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
-                    count_tokens_net_overhead: None,
                 };
                 Ok((
                     resp.status,
@@ -14939,7 +14790,7 @@ impl FailoverRunner {
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&outbound.payload).ok(),
                     body_source: Some("gateway"),
-                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
                 let resp = gap_client
@@ -14964,7 +14815,6 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
-                    count_tokens_net_overhead: None,
                 };
                 Ok((
                     resp.status,
@@ -15031,32 +14881,15 @@ impl FailoverRunner {
                                 .tools
                                 .as_ref()
                                 .is_some_and(|t| !t.is_empty());
-                        let (endpoint_path, body_bytes) = if draft.semantics().is_count_tokens {
-                            let mut val = serde_json::to_value(&outbound.payload).map_err(|e| {
+                        let body_bytes =
+                            Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
-                            })?;
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.remove("max_tokens");
-                                obj.remove("stream");
-                            }
-                            let bytes = Bytes::from(serde_json::to_vec(&val).map_err(|e| {
-                                GatewayError::Upstream(format!("serialize count_tokens body: {e}"))
                             })?);
-                            ("/v1/messages/count_tokens?beta=true", bytes)
-                        } else {
-                            let bytes = Bytes::from(
-                                serde_json::to_vec(&outbound.payload).map_err(|e| {
-                                    GatewayError::Upstream(format!(
-                                        "serialize outbound payload: {e}"
-                                    ))
-                                })?,
-                            );
-                            (outbound.endpoint_path.as_str(), bytes)
-                        };
+                        let endpoint_path = outbound.endpoint_path.as_str();
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                             body_source: Some("gateway"),
-                            headers: Some(header_map_to_btree(&outbound.headers)),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
                         let attempt_meta = DispatchedAttemptMeta {
@@ -15069,7 +14902,6 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
-                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -15128,7 +14960,7 @@ impl FailoverRunner {
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                             body_source: Some("gateway"),
-                            headers: Some(header_map_to_btree(&outbound.headers)),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
                         let attempt_meta = DispatchedAttemptMeta {
@@ -15147,7 +14979,6 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
-                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -15218,7 +15049,7 @@ impl FailoverRunner {
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                             body_source: Some("gateway"),
-                            headers: Some(header_map_to_btree(&outbound.headers)),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
                         let attempt_meta = DispatchedAttemptMeta {
@@ -15231,7 +15062,6 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
-                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -15289,7 +15119,7 @@ impl FailoverRunner {
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                             body_source: Some("gateway"),
-                            headers: Some(header_map_to_btree(&outbound.headers)),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
                         let attempt_meta = DispatchedAttemptMeta {
@@ -15302,7 +15132,6 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
-                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -15996,6 +15825,25 @@ pub(crate) fn vm_accepts_caller_cwd(
     }
 }
 
+/// True when this slot is a CRAG kernel advertising `crag_count_tokens_prompt_spec_v1` in
+/// record or live scheduler runtime capabilities (safe to omit hardcoded `system` on
+/// `/internal/v1/messages/count_tokens` and delegate system assembly to CRAG).
+pub(crate) fn vm_supports_count_tokens_prompt_spec(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => {
+            vm.supports_count_tokens_prompt_spec_with_runtime(&rt.inner.lock().runtime_capabilities)
+        }
+        None => vm.supports_count_tokens_prompt_spec(),
+    }
+}
+
 fn resolve_target_channel(
     node_type: NodeType,
     inbound_proto: WireProtocol,
@@ -16031,6 +15879,10 @@ fn resolve_target_channel(
             }
         }
     }
+}
+
+fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
+    matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.has_started_output())
 }
 
 async fn hold_until_first_stream_commit(
@@ -16117,7 +15969,7 @@ async fn hold_until_first_stream_commit(
                                 code: CompactString::const_new("upstream_decode_error"),
                                 message: e.to_string(),
                                 status: 502,
-                                retryable: true,
+                                retryable: !responses_output_started(decoder),
                                 is_context_length_exceeded: false,
                             })?;
                     }
@@ -16141,7 +15993,13 @@ async fn hold_until_first_stream_commit(
                     }
                 }
 
-                // Check if pre-first-content stream emitted an immediate retryable error!
+                // Drain the whole batch before handing off. A hosted tool can start and
+                // fail in the same chunk without producing a single flat content event.
+                if responses_output_started(decoder) {
+                    return Ok((buffered, false, framer, utf8_rem));
+                }
+
+                // Errors before content still go through the normal retry policy.
                 if let Some(FlatStreamEvent::Error(err)) = buffered
                     .iter()
                     .find(|e| matches!(e, FlatStreamEvent::Error(_)))
@@ -16161,9 +16019,12 @@ async fn hold_until_first_stream_commit(
                     }
                 }
 
-                let has_meaningful = buffered
-                    .iter()
-                    .any(|e| !matches!(e, FlatStreamEvent::KeepAlive));
+                // Responses opening frames also emit MessageStart. Keep it buffered
+                // until the decoder sees actual progress or a terminal event.
+                let has_meaningful = !matches!(decoder, AnyUpstreamDecoder::Responses(_))
+                    && buffered
+                        .iter()
+                        .any(|e| !matches!(e, FlatStreamEvent::KeepAlive));
                 if has_meaningful {
                     return Ok((buffered, false, framer, utf8_rem));
                 }
@@ -16187,7 +16048,7 @@ async fn hold_until_first_stream_commit(
                                 code: CompactString::const_new("upstream_decode_error"),
                                 message: e.to_string(),
                                 status: 502,
-                                retryable: true,
+                                retryable: !responses_output_started(decoder),
                                 is_context_length_exceeded: false,
                             })?;
                     }
@@ -16198,7 +16059,7 @@ async fn hold_until_first_stream_commit(
                         code: CompactString::const_new("upstream_truncated_empty"),
                         message: e.to_string(),
                         status: 502,
-                        retryable: true,
+                        retryable: !responses_output_started(decoder),
                         is_context_length_exceeded: false,
                     })?;
                 if let Some(FlatStreamEvent::Error(err)) = buffered
@@ -16671,49 +16532,6 @@ fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
     }
 }
 
-fn rejected_count_tokens_betas(message: &str, spec: &gateway_proto::ClaudeCodeSpec) -> Vec<String> {
-    let lower = message.trim().trim_end_matches('.').to_ascii_lowercase();
-    let rejection = lower
-        .strip_suffix(" or try again without the header")
-        .and_then(|text| text.split_once(". please consult our documentation at "))
-        .filter(|(_, url)| !url.contains(char::is_whitespace))
-        .map_or(lower.as_str(), |(error, _)| error);
-    let values = rejection
-        .strip_prefix("unexpected value(s) ")
-        .and_then(|rest| {
-            let (values, header) = rest.split_once(" for the ")?;
-            (header
-                .strip_suffix(" header")?
-                .trim_matches(['\'', '"', '`'])
-                == "anthropic-beta")
-                .then_some(values)
-        })
-        .or_else(|| {
-            let (reason, rest) = rejection.split_once(' ')?;
-            if !matches!(reason, "invalid" | "unknown" | "unsupported") {
-                return None;
-            }
-            let rest = rest
-                .strip_prefix("anthropic-")
-                .unwrap_or(rest)
-                .strip_prefix("beta")?;
-            let rest = rest.strip_prefix(" header").unwrap_or(rest);
-            rest.strip_prefix(": ").or_else(|| rest.strip_prefix(' '))
-        });
-    let Some(values) = values else {
-        return Vec::new();
-    };
-    let rejected = extract_rejected_betas_from_error_body(rejection, spec);
-    values
-        .split(',')
-        .map(|value| {
-            let token = value.trim().trim_matches(['\'', '"', '`']);
-            rejected.iter().find(|beta| *beta == token).cloned()
-        })
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_default()
-}
-
 fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(raw) {
         if let Some(msg) = val
@@ -16836,16 +16654,6 @@ fn canonical_logged_usage_account_id(ch: TargetChannel, slot_id: &str, account_i
     }
 }
 
-fn header_map_to_btree(headers: &HeaderMap) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in headers {
-        if let Ok(s) = v.to_str() {
-            out.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
-        }
-    }
-    out
-}
-
 struct DispatchedAttemptMeta {
     upstream_model: String,
     outbound_session_id: Option<String>,
@@ -16856,7 +16664,6 @@ struct DispatchedAttemptMeta {
     outbound_max_tokens: Option<u32>,
     persona_hide: Option<PersonaHideConfig>,
     persona_mask: Option<PersonaResponseMaskConfig>,
-    count_tokens_net_overhead: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -17604,6 +17411,34 @@ mod tests {
         assert!(!has_video(resp(json!("plain text"))));
     }
 
+    #[tokio::test]
+    async fn responses_hosted_tools_commit_on_progress_before_any_flat_output() {
+        // One frame, then EOF. Reading again would fail as a truncated stream.
+        for frame in [
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"image_generation_call\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\"}}\n\n",
+            "data: {\"type\":\"response.image_generation_call.generating\"}\n\n",
+            "event: response.web_search_call.searching\ndata: {\"output_index\":0}\n\n",
+        ] {
+            let mut stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Buffered(Some(
+                Bytes::from_static(frame.as_bytes()),
+            )));
+            let mut decoder = AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::new());
+            let (events, eof, _, _) = hold_until_first_stream_commit(
+                &mut AttemptDiagnostics::default(),
+                &mut stream,
+                &mut decoder,
+                true,
+                "gpt-5.4",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{frame}: {err:?}"));
+            assert!(!eof, "{frame}");
+            assert!(events.is_empty(), "{frame}: {events:?}");
+        }
+    }
+
     /// The conversion encoder is the path a Responses stream actually takes today (the raw
     /// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both
     /// the HTTP SSE and the WebSocket flavour.
@@ -18185,43 +18020,6 @@ mod tests {
         );
         assert_eq!(pg_zero.as_deref(), Some("zero"));
         assert!(!pt_g_zero, "ZeroInject pool mode must disable passthrough");
-
-        // 5. `failover::resolve_crag_prompt_spec_for_dispatch` respects Config 1 vs Config 2 sections.
-        let spec = gateway_proto::spec::ClaudeCodeSpec::embedded();
-        let ctx_c1 = crate::failover::AnthropicRequestContext {
-            slot_persona_preset: Some(CompactString::const_new("official")),
-            ..Default::default()
-        };
-        let (fixed_c1, spec_c1) = crate::failover::resolve_crag_prompt_spec_for_dispatch(
-            &ctx_c1,
-            "vm-1",
-            &json!({}),
-            &spec,
-        );
-        assert!(fixed_c1);
-        assert_eq!(spec_c1.mode, crate::crag_uds::CragPromptSpecMode::Official);
-        assert!(spec_c1.sections.core_prompt);
-        assert!(spec_c1.sections.behavior_guidance);
-        assert!(spec_c1.sections.environment.enabled);
-
-        let ctx_c2 = crate::failover::AnthropicRequestContext {
-            slot_persona_preset: Some(CompactString::const_new("official_full")),
-            ..Default::default()
-        };
-        let (fixed_c2, spec_c2) = crate::failover::resolve_crag_prompt_spec_for_dispatch(
-            &ctx_c2,
-            "vm-2",
-            &json!({}),
-            &spec,
-        );
-        assert!(fixed_c2);
-        assert_eq!(
-            spec_c2.mode,
-            crate::crag_uds::CragPromptSpecMode::OfficialFull
-        );
-        assert!(spec_c2.sections.core_prompt);
-        assert!(spec_c2.sections.behavior_guidance);
-        assert!(spec_c2.sections.environment.enabled);
     }
 
     #[tokio::test]
@@ -18234,13 +18032,13 @@ mod tests {
             HeaderValue::from_static("11111111-1111-4111-8111-111111111111"),
         );
         assert_eq!(
-            extract_inbound_parent_session_id(&hdrs, b"{}").as_deref(),
+            extract_inbound_parent_session_id(&hdrs, &json!({})).as_deref(),
             Some("11111111-1111-4111-8111-111111111111")
         );
         assert_eq!(
             extract_inbound_parent_session_id(
                 &HeaderMap::new(),
-                br#"{"metadata":{"parent_session_id":"22222222-2222-4222-8222-222222222222"}}"#,
+                &json!({"metadata": {"parent_session_id": "22222222-2222-4222-8222-222222222222"}}),
             )
             .as_deref(),
             Some("22222222-2222-4222-8222-222222222222")
@@ -18762,19 +18560,22 @@ mod tests {
     fn anthropic_large_cold_estimation() {
         let routing_default = json!({});
         let short = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#;
+        let short_val: Value = serde_json::from_slice(short).unwrap();
         assert_eq!(
-            estimate_anthropic_large_cold(short, &routing_default).for_attempt(1),
+            estimate_anthropic_large_cold(short.len(), Some(&short_val), &routing_default)
+                .for_attempt(1),
             (false, Some((short.len() as u64) / 4))
         );
 
         let big_text = "a".repeat(360_000);
-        let cold_body = serde_json::to_vec(&json!({
+        let cold_val = json!({
             "model": "claude-sonnet-4-6",
             "messages": [{"role": "user", "content": big_text}]
-        }))
-        .unwrap();
+        });
+        let cold_len = serde_json::to_vec(&cold_val).unwrap().len();
         let (is_cold, est_cold) =
-            estimate_anthropic_large_cold(&cold_body, &routing_default).for_attempt(1);
+            estimate_anthropic_large_cold(cold_len, Some(&cold_val), &routing_default)
+                .for_attempt(1);
         assert!(is_cold);
         assert!(est_cold.unwrap() >= 100_000);
 
@@ -18784,7 +18585,8 @@ mod tests {
             "messages": [{"role": "user", "content": "short follow-up"}]
         });
         let estimate = |body: &Value| {
-            estimate_anthropic_large_cold(&serde_json::to_vec(body).unwrap(), &routing_default)
+            let raw_len = serde_json::to_vec(body).unwrap().len();
+            estimate_anthropic_large_cold(raw_len, Some(body), &routing_default)
         };
         // The first turn writes the prefix; it cannot assume a previous cache read.
         let first = estimate(&body);
@@ -25290,9 +25092,10 @@ mod tests {
             assert!(sys[0]["cache_control"].get("scope").is_none());
         }
 
-        // 3. `count_tokens` on `official_full` (`Replace`): preserves fixed `body.system` for
-        //    accurate token counting while still taking 0 DOM re-parses!
+        // 3. `count_tokens` on `official_full` (`Replace`): unconditionally short-circuits locally
+        //    with ZERO CRAG UDS calls and 0 DOM re-parses!
         fleet.vms.lock().unwrap()[0].persona_preset = Some("official_full".to_owned());
+        let uds_count_before_ct = captured_uds.lock().unwrap().len();
         let out_ct = runner
             .execute_unified(UnifiedRequestContext {
                 request_id: CompactString::const_new("req-ct-slim"),
@@ -25314,20 +25117,18 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(
-            matches!(out_ct, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
-        );
+        let UnifiedExecutionOutcome::Immediate(ct_resp) = out_ct else {
+            panic!("expected immediate local count_tokens response");
+        };
+        assert_eq!(ct_resp.status, StatusCode::OK);
+        let ct_json: Value = serde_json::from_slice(&ct_resp.body).unwrap();
+        assert!(ct_json["input_tokens"].as_u64().unwrap() > 0);
         assert_eq!(crag_client.dom_reparse_count(), 0);
-        {
-            let log = captured_uds.lock().unwrap();
-            assert_eq!(log[2].0, "/internal/v1/messages/count_tokens");
-            let env: Value = serde_json::from_slice(&log[2].1).unwrap();
-            assert_eq!(
-                env["body"]["system"].as_array().unwrap().len(),
-                4,
-                "count_tokens must retain 4-block system prompt for accurate counting"
-            );
-        }
+        assert_eq!(
+            captured_uds.lock().unwrap().len(),
+            uds_count_before_ct,
+            "count_tokens must short-circuit locally without dialing CRAG UDS"
+        );
 
         // 3b. Even under pool-level `SystemPromptMode::Passthrough`, CRAG CC native enforces ZERO
         //     passthrough: strips boilerplate `body.system`, relocates custom system into `messages[0]`,
@@ -25370,7 +25171,7 @@ mod tests {
         assert_eq!(crag_client.dom_reparse_count(), 0);
         {
             let log = captured_uds.lock().unwrap();
-            let env: Value = serde_json::from_slice(&log[3].1).unwrap();
+            let env: Value = serde_json::from_slice(&log[2].1).unwrap();
             assert_eq!(env["prompt_spec"]["passthrough"], false);
             assert_eq!(env["prompt_spec"]["caller_system"]["policy"], "replace");
             assert_eq!(env["cache_ttl"], "1h");
@@ -25694,7 +25495,10 @@ mod tests {
 
         let cwd_cases = [
             CwdCase {
-                label: "crag-v6-kvm-real-pwd",
+                // Stage 3 auto cross-OS virtualization: macOS `/Users/alice/my-repo` targeting
+                // a Linux KVM slot with `virtual_cwd == None` auto-virtualizes to Linux
+                // `/home/user/work/my-repo` so the Linux slot NEVER sees `/Users/...`!
+                label: "crag-v6-kvm-cross-os-auto-virtualized",
                 dataplane: "crag",
                 caps: &[
                     "headless_claude_bridge_v1",
@@ -25703,17 +25507,17 @@ mod tests {
                 ],
                 vcwd: None,
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/Users/alice/my-repo"),
-                exp_virtual_cwd: None,
+                exp_caller_cwd: Some("/home/user/work/my-repo"),
+                exp_virtual_cwd: Some("/home/user/work/my-repo"),
             },
             CwdCase {
-                label: "crag-legacy-cap-real-pwd",
+                label: "crag-legacy-cap-cross-os-auto-virtualized",
                 dataplane: "crag",
                 caps: &["headless_claude_bridge_v1", "prompt_spec_v1", "caller_cwd"],
                 vcwd: None,
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/Users/alice/my-repo"),
-                exp_virtual_cwd: None,
+                exp_caller_cwd: Some("/home/user/work/my-repo"),
+                exp_virtual_cwd: Some("/home/user/work/my-repo"),
             },
             CwdCase {
                 label: "crag-no-pwd-omits-caller-cwd",
@@ -29897,5 +29701,478 @@ mod tests {
         let sk_e = Some("k1:pool1:0:sess-e");
         store.resolve_or_freeze(sk_e, None, Some("zero"));
         assert_eq!(store.freeze_acp(sk_e, None, "genv-1", full), full);
+    }
+
+    #[tokio::test]
+    async fn stage3_unified_crag_auto_cross_os_cwd_restore_and_delegated_count_tokens() {
+        use http_body_util::BodyExt;
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use scheduler_core::{EngineOptions, ManualClock};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct Stage3License;
+        impl gateway_risk::CragLicenseVerifier for Stage3License {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        struct TempFileDrop(std::path::PathBuf);
+        impl Drop for TempFileDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        #[derive(Default)]
+        struct Stage3VmFleet {
+            vms: std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>,
+        }
+        impl FleetSnapshotStore for Stage3VmFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: json!({ "compatibility": { "count_tokens": true } }),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(Arc::new)
+                    .collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Ok(Arc::from("uds-s3-tok"))
+            }
+        }
+
+        let uds_path =
+            std::env::temp_dir().join(format!("crag-stage3-{}.sock", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&uds_path);
+        let _uds_guard = TempFileDrop(uds_path.clone());
+        let uds_listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+        let captured_uds: Arc<std::sync::Mutex<Vec<(String, Bytes)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_uds_srv = Arc::clone(&captured_uds);
+
+        let sse_win_restore = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s3\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked /home/kvmdev/work/win-repo/src/lib.rs\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01s3\",\"name\":\"Read\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/home/kvmdev/work/win-repo/src/lib.rs\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":12}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let uds_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = uds_listener.accept().await {
+                let cap = Arc::clone(&captured_uds_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            cap.lock().unwrap().push((path.clone(), body));
+                            let resp = if path.contains("count_tokens") {
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        br#"{"input_tokens":42}"#,
+                                    )))
+                                    .unwrap()
+                            } else {
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        sse_win_restore.as_bytes(),
+                                    )))
+                                    .unwrap()
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let clock = Arc::new(ManualClock::new(30_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-stage3"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("claude_vm:vm-s3"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-s3"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("claude_vm:vm-s3"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-s3"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut vm = gateway_store::VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-s3"),
+            node_key: CompactString::const_new("claude_vm:vm-s3"),
+            account_id: Some(CompactString::const_new(
+                "11111111-1111-4111-8111-333333333333",
+            )),
+            dataplane: CompactString::const_new("crag"),
+            is_kvm: true,
+            virtual_cwd: None,
+            slot_os_family: Some(CompactString::const_new("linux")),
+            slot_work_root: Some("/home/kvmdev/work".to_owned()),
+            persona_preset: Some("official_full".to_owned()),
+            kernel_socket: Some(uds_path.clone()),
+            worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+            kernel_capabilities: vec![
+                CompactString::const_new("headless_claude_bridge_v1"),
+                CompactString::const_new("prompt_spec_v1"),
+                CompactString::const_new("caller_cwd_env_passthrough_v1"),
+            ],
+            ..Default::default()
+        };
+        let fleet = Arc::new(Stage3VmFleet {
+            vms: std::sync::Mutex::new(vec![vm.clone()]),
+        });
+        let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet.clone(),
+            Arc::new(Stage3License),
+        ));
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::clone(&crag_client),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-stage3"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        // 1. Windows caller targeting Linux KVM slot with `virtual_cwd == None`:
+        //    CRAG UDS receives `/home/kvmdev/work/win-repo` (ZERO `C:\Users` leaks),
+        //    leaked caller headers are stripped, and JSON response + tool call restore
+        //    `C:\Users\bob\win-repo` cleanly!
+        let mut leak_hdrs = HeaderMap::new();
+        leak_hdrs.insert(
+            "x-claude-code-auxiliary-type",
+            "cowork_memory_save".parse().unwrap(),
+        );
+        leak_hdrs.insert("x-claude-code-agent-id", "ag-leak".parse().unwrap());
+        leak_hdrs.insert(
+            "x-claude-code-prompt-id",
+            "11111111-2222-4333-8444-555555555555".parse().unwrap(),
+        );
+        let win_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 512,
+                "system": [
+                    { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32" }
+                ],
+                "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
+                "messages": [{ "role": "user", "content": r"Read C:\Users\bob\win-repo\src\lib.rs" }]
+            }))
+            .unwrap(),
+        );
+        let out_win = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-s3-win"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: leak_hdrs,
+                raw_body: win_body,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_win) = out_win else {
+            panic!("expected Immediate JSON response for stream=false");
+        };
+        assert_eq!(resp_win.status, StatusCode::OK);
+        let resp_json: Value = serde_json::from_slice(&resp_win.body).unwrap();
+        assert_eq!(
+            resp_json["content"][0]["text"],
+            r"Checked C:\Users\bob\win-repo\src\lib.rs"
+        );
+        assert_eq!(
+            resp_json["content"][1]["input"]["file_path"],
+            r"C:\Users\bob\win-repo\src\lib.rs"
+        );
+        {
+            let log = captured_uds.lock().unwrap();
+            let env: Value = serde_json::from_slice(&log[0].1).unwrap();
+            let raw_env_str = String::from_utf8_lossy(&log[0].1);
+            assert!(
+                !raw_env_str.contains(r"C:\Users\bob"),
+                "Linux slot UDS envelope must NEVER contain Windows C:\\Users path: {raw_env_str}"
+            );
+            assert_eq!(env["caller_cwd"], "/home/kvmdev/work/win-repo");
+            assert_eq!(env["virtual_cwd"], "/home/kvmdev/work/win-repo");
+            assert_eq!(
+                env["prompt_spec"]["sections"]["environment"]["cwd"],
+                "/home/kvmdev/work/win-repo"
+            );
+            assert!(env["headers"].get("x-claude-code-auxiliary-type").is_none());
+            assert!(env["headers"].get("x-claude-code-agent-id").is_none());
+            assert_ne!(
+                env["headers"]["x-claude-code-prompt-id"],
+                "11111111-2222-4333-8444-555555555555"
+            );
+        }
+
+        // 2. Pure `/compact` `/v1/messages` turn sends `builtin_task_kind = "compact"`, omits
+        //    `body.system`, and strips `/compact` boilerplate over real CRAG UDS.
+        let compact_msg = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5",
+                "stream": false,
+                "max_tokens": 256,
+                "system": [{ "type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations." }],
+                "messages": [{ "role": "user", "content": "Summarize our chat." }]
+            }))
+            .unwrap(),
+        );
+        let out_compact = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-s3-compact"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: compact_msg,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_compact,
+            UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK
+        ));
+        {
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(log[1].0, "/internal/v1/messages");
+            let env: Value = serde_json::from_slice(&log[1].1).unwrap();
+            assert!(env["body"].get("system").is_none());
+            assert_eq!(env["builtin_task_kind"], "compact");
+            assert_eq!(env["prompt_spec"]["builtin_task_kind"], "compact");
+            let msg0 = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
+            assert!(!msg0.contains("tasked with summarizing conversations"));
+        }
+
+        // 3. Explicit `zero` preset on `/v1/messages` still forwards cleaned custom `body.system`
+        vm.persona_preset = Some("zero".to_owned());
+        fleet.vms.lock().unwrap()[0] = vm.clone();
+        let zero_msg = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 256,
+                "system": [
+                    { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." },
+                    { "type": "text", "text": "Explicit zero custom rule." }
+                ],
+                "messages": [{ "role": "user", "content": "hello zero" }]
+            }))
+            .unwrap(),
+        );
+        let out_zero = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-s3-zero"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: zero_msg,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_zero,
+            UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK
+        ));
+        {
+            let log = captured_uds.lock().unwrap();
+            let env: Value = serde_json::from_slice(&log[2].1).unwrap();
+            assert_eq!(env["prompt_spec"]["mode"], "zero");
+            let sys = env["body"]["system"].as_array().unwrap();
+            assert_eq!(sys.len(), 1);
+            assert_eq!(sys[0]["text"], "Explicit zero custom rule.");
+        }
+
+        // 4. Preserve `#4364` local short-circuit on `/v1/messages/count_tokens` in `execute_unified`
+        //    (zero CRAG UDS calls) while verifying `vm_supports_count_tokens_prompt_spec` capability gate!
+        let ct_local = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "messages": [{ "role": "user", "content": "count local" }]
+            }))
+            .unwrap(),
+        );
+        let uds_before_ct = captured_uds.lock().unwrap().len();
+        let out_ct = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-s3-ct-local"),
+                method: "POST".to_owned(),
+                path: "/v1/messages/count_tokens".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                headers: HeaderMap::new(),
+                raw_body: ct_local,
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(ct_resp) = out_ct else {
+            panic!("expected immediate local count_tokens response");
+        };
+        assert_eq!(ct_resp.status, StatusCode::OK);
+        assert_eq!(captured_uds.lock().unwrap().len(), uds_before_ct);
+
+        // 5. `vm_supports_count_tokens_prompt_spec` capability gate (legacy OFF vs cap ON vs non-CRAG OFF):
+        assert!(
+            !vm_supports_count_tokens_prompt_spec(&engine, &vm),
+            "legacy CRAG slot without crag_count_tokens_prompt_spec_v1 must return false"
+        );
+        let mut vm_upgraded = vm.clone();
+        vm_upgraded
+            .kernel_capabilities
+            .push(CompactString::const_new(
+                gateway_store::CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1,
+            ));
+        assert!(
+            vm_supports_count_tokens_prompt_spec(&engine, &vm_upgraded),
+            "CRAG slot advertising crag_count_tokens_prompt_spec_v1 must return true"
+        );
+        let mut vm_non_crag = vm_upgraded.clone();
+        vm_non_crag.dataplane = CompactString::const_new("shm");
+        assert!(
+            !vm_supports_count_tokens_prompt_spec(&engine, &vm_non_crag),
+            "non-CRAG dataplane must never advertise CRAG count_tokens prompt_spec delegation"
+        );
+        // Live runtime_capabilities override also enables the gate on a CRAG slot:
+        if let Some(rt) = engine.config_snapshot().get_node_rt(vm.node_key.as_str()) {
+            rt.inner.lock().runtime_capabilities.insert(
+                gateway_store::CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1.to_owned(),
+                true,
+            );
+        }
+        assert!(
+            vm_supports_count_tokens_prompt_spec(&engine, &vm),
+            "live runtime_capabilities must enable crag_count_tokens_prompt_spec_v1"
+        );
+
+        uds_handle.abort();
     }
 }

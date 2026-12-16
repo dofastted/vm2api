@@ -662,6 +662,14 @@ pub struct VmRuntimeRecord {
     pub is_kvm: bool,
     #[serde(default)]
     pub virtual_cwd: Option<String>,
+    /// Effective slot OS family (`"linux" | "darwin" | "win32"`) derived from
+    /// `machine_profile.os_family` (forced to `"linux"` for real KVM slots).
+    #[serde(default)]
+    pub slot_os_family: Option<CompactString>,
+    /// Effective slot workspace root (`machine_profile.work_root` / `<machine_home>/work`),
+    /// filtered to match `slot_os_family` so KVM slots never inherit stale macOS/Windows paths.
+    #[serde(default)]
+    pub slot_work_root: Option<String>,
     #[serde(default)]
     pub persona_preset: Option<String>,
     #[serde(default)]
@@ -707,6 +715,8 @@ pub const CAP_PROMPT_SPEC_V1: &str = "prompt_spec_v1";
 /// CRAG `caller_cwd` capability (legacy `"caller_cwd"` or V6 passthrough `"caller_cwd_env_passthrough_v1"`).
 pub const CAP_CALLER_CWD: &str = "caller_cwd";
 pub const CAP_CALLER_CWD_ENV_PASSTHROUGH_V1: &str = "caller_cwd_env_passthrough_v1";
+/// CRAG `/internal/v1/messages/count_tokens` `prompt_spec` + `builtin_task_kind` system-assembly capability.
+pub const CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1: &str = "crag_count_tokens_prompt_spec_v1";
 
 /// Which CRAG rolling-compat `body.crag_*` fields a Claude slot kernel accepts
 /// (Rust parity of Node `gateCragBody` in `src/lib/transport/go-worker-client.mjs`).
@@ -767,6 +777,25 @@ impl VmRuntimeRecord {
         }
         let has = |cap: &str| self.has_kernel_capability(cap) || runtime.get(cap) == Some(&true);
         has(CAP_CALLER_CWD) || has(CAP_CALLER_CWD_ENV_PASSTHROUGH_V1)
+    }
+
+    /// True when this slot is a CRAG kernel advertising `crag_count_tokens_prompt_spec_v1`
+    /// (allowing `vm2api` to omit hardcoded `system` on `/internal/v1/messages/count_tokens` and
+    /// delegate system assembly via `prompt_spec` + `builtin_task_kind`).
+    pub fn supports_count_tokens_prompt_spec(&self) -> bool {
+        self.supports_count_tokens_prompt_spec_with_runtime(&BTreeMap::new())
+    }
+
+    /// [`Self::supports_count_tokens_prompt_spec`] also honoring live per-node `runtime_capabilities`.
+    pub fn supports_count_tokens_prompt_spec_with_runtime(
+        &self,
+        runtime: &BTreeMap<String, bool>,
+    ) -> bool {
+        if !self.dataplane.eq_ignore_ascii_case("crag") {
+            return false;
+        }
+        self.has_kernel_capability(CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1)
+            || runtime.get(CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1) == Some(&true)
     }
     /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
     /// in `model_states` at `now_ms`.

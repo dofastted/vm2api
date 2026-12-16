@@ -641,9 +641,11 @@ pub(crate) fn apply_cross_protocol_params(
 /// system fields that untrusted inbound request bodies MUST NOT inject into `extra_fields`.
 pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
     key.starts_with("inbound_cc_")
+        || key.starts_with("inbound_claude_code_")
         || matches!(
             key,
-            "gemini_inbound_policy"
+            "inbound_builtin_task_kind"
+                | "gemini_inbound_policy"
                 | "gemini_routing_config"
                 | "pool_prompt_mode"
                 | "pool_prompt_text"

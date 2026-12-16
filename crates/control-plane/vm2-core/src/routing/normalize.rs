@@ -102,11 +102,19 @@ pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
         set(root, "redaction", red);
     }
     if let Some(compat) = plain_object(root.get("compatibility")) {
-        if compat.contains_key("craggemini_system_placement") {
+        let has_placement = compat.contains_key("craggemini_system_placement");
+        let has_ct_mode = compat.contains_key("count_tokens_mode");
+        if has_placement || has_ct_mode {
             let mut next = spread(root.get("compatibility"));
-            let placement =
-                normalize_craggemini_system_placement(compat.get("craggemini_system_placement"));
-            set(&mut next, "craggemini_system_placement", s(placement));
+            if has_placement {
+                let placement = normalize_craggemini_system_placement(
+                    compat.get("craggemini_system_placement"),
+                );
+                set(&mut next, "craggemini_system_placement", s(placement));
+            }
+            if has_ct_mode {
+                set(&mut next, "count_tokens_mode", s("local"));
+            }
             set(root, "compatibility", Value::Object(next));
         }
     }

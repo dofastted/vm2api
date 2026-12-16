@@ -8169,3 +8169,659 @@ async fn transient_ban_recovery_window_respects_longer_node_cooldown() {
         started.elapsed()
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Gemini scheduler alignment with Anthropic SSOT:
+// - 20-concurrency capacity survives 5 concurrent transient 503/429 faults with 15+ free seats
+// - held_seats (300s) + idle_first dispersion + continuing_node_keys("gemini")
+// - 20-concurrency multi-round mixed workload (zero leaks, zero pool deadlock)
+// - ControlPlane dynamic telemetry passthrough until DataPlane natively reports
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_pool_and_real_quota_still_cools()
+ {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 8, 10, 10, 32);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 8, 10, 10, 32);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 1);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:g2", "g2", MemberRole::Active, 2);
+    m2.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        main_pool: Some(MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        recovery_wait_ms: 0,
+        unbound_idle_first_window_seconds: 300,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_gem_20"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![g1, g2],
+            credential_health: CredentialHealthPolicy {
+                claude: CredentialHealthMode::Off,
+                codex: CredentialHealthMode::Off,
+                gemini: CredentialHealthMode::Enforce,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let gem_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "__virtual_gemini__", "gemini-2.5-pro", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r.quota_group = Some(CompactString::const_new("gemini"));
+        r.model_group = Some("gemini".to_owned());
+        r.no_queue = true;
+        r
+    };
+
+    // Acquire 5 concurrent leases across the 20-capacity pool.
+    let mut leases = Vec::with_capacity(5);
+    for i in 0..5 {
+        let acq = eng
+            .acquire(gem_req(&format!("burst_{i}"), &format!("sess_burst_{i}")))
+            .await
+            .expect("initial 5 concurrent acquires must succeed");
+        leases.push(acq);
+    }
+
+    // Fail the 5 requests with the exact production fault mix:
+    // 3x CRAGGemini local capacity 503 (KernelBusy), 1x upstream 503 MODEL_CAPACITY_EXHAUSTED
+    // (Overloaded529), and 1x transient 429 without Retry-After (RateLimit429 soft sink).
+    type FaultSpec = (
+        u16,
+        ErrorClass,
+        &'static str,
+        Option<&'static str>,
+        Option<u64>,
+    );
+    let faults: [FaultSpec; 5] = [
+        (
+            503,
+            ErrorClass::KernelBusy,
+            "acp_tool_conflict_worker_cap",
+            None,
+            None,
+        ),
+        (
+            503,
+            ErrorClass::KernelBusy,
+            "acp_worker_capacity_exhausted",
+            None,
+            None,
+        ),
+        (503, ErrorClass::KernelBusy, "queue_full", None, None),
+        (
+            503,
+            ErrorClass::Overloaded529,
+            "model_capacity_exhausted",
+            Some("MODEL_CAPACITY_EXHAUSTED"),
+            None,
+        ),
+        (
+            429,
+            ErrorClass::RateLimit429,
+            "gemini_rate_limit_429",
+            None,
+            None,
+        ),
+    ];
+    for (acq, (status, class, sig, up_reason, retry_after)) in leases.into_iter().zip(faults) {
+        eng.release(ReleaseRequest {
+            lease_id: acq.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(status),
+            error_class: Some(class),
+            error_signature: Some(sig.to_owned()),
+            error_message: Some(sig.to_owned()),
+            upstream_reason: up_reason.map(CompactString::from),
+            retry_after_sec: retry_after,
+            ..Default::default()
+        });
+    }
+
+    // Zero nodes may enter TransientBan or whole-node cooldown.
+    for nk in ["gemini_env:g1", "gemini_env:g2"] {
+        let (ban_until, ban_cause, _) = eng.transient_ban_snapshot(nk);
+        assert_eq!(ban_until, 0, "{nk} must not enter TransientBan");
+        assert_eq!(ban_cause, None, "{nk} must have no TransientBanCause");
+        let (node_cd, _, perm, _) = eng.node_health_snapshot(nk);
+        assert_eq!(node_cd, 0, "{nk} must not enter whole-node cooldown");
+        assert!(!perm, "{nk} must not be permanently unschedulable");
+    }
+
+    // Trigger another transient 503 MODEL_CAPACITY_EXHAUSTED on whichever node is still healthy
+    // to verify the pool-wide anti-avalanche guard degrades the last remaining healthy node to
+    // soft sink (restricted_band = 1) instead of locking the entire pool to 0 dispatchable nodes.
+    let probe = eng
+        .acquire(gem_req("anti_avalanche_probe", "sess_anti_avalanche"))
+        .await
+        .expect("pool must remain dispatchable");
+    eng.release(ReleaseRequest {
+        lease_id: probe.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(503),
+        error_class: Some(ErrorClass::Overloaded529),
+        error_signature: Some("model_capacity_exhausted".to_owned()),
+        upstream_reason: Some(CompactString::const_new("MODEL_CAPACITY_EXHAUSTED")),
+        retry_after_sec: None,
+        ..Default::default()
+    });
+
+    let mut active_after = Vec::new();
+    for i in 0..10 {
+        let acq = eng
+            .acquire(gem_req(
+                &format!("after_avalanche_{i}"),
+                &format!("sess_after_av_{i}"),
+            ))
+            .await
+            .expect("last healthy node protected by anti-avalanche must serve all 10 seats");
+        active_after.push(acq.lease_id);
+    }
+    for lid in active_after {
+        release_ok(&eng, &lid);
+    }
+
+    // Exact "20 capacity (4x5), 5 concurrent transient faults -> 15 concurrent requests succeed"
+    let mut nodes4 = Vec::new();
+    let mut members4 = Vec::new();
+    for i in 1..=4 {
+        let mut n = node_cfg(&format!("gemini_env:a{i}"), &format!("a{i}"), 8, 10, 5, 32);
+        n.node_type = NodeType::GeminiEnv;
+        n.provider = Provider::Google;
+        let mut m = member(
+            &format!("gemini_env:a{i}"),
+            &format!("a{i}"),
+            MemberRole::Active,
+            i,
+        );
+        m.node_type = NodeType::GeminiEnv;
+        nodes4.push(n);
+        members4.push(m);
+    }
+    let pool4 = PoolConfig {
+        id: CompactString::const_new("pool_gem_4x5"),
+        main_pool: Some(MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        recovery_wait_ms: 0,
+        unbound_idle_first_window_seconds: 300,
+        members: members4,
+        ..Default::default()
+    };
+    let eng4 = boot_pool(EngineOptions::default(), pool4, nodes4, vec![]);
+    let gem4 = |rid: &str, sid: &str| {
+        let mut r = req(rid, "pool_gem_4x5", "gemini-2.5-pro", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r.quota_group = Some(CompactString::const_new("gemini"));
+        r.model_group = Some("gemini".to_owned());
+        r.no_queue = true;
+        r
+    };
+    let mut wave5 = Vec::new();
+    for i in 0..5 {
+        wave5.push(
+            eng4.acquire(gem4(&format!("w5_{i}"), &format!("sw5_{i}")))
+                .await
+                .unwrap(),
+        );
+    }
+    for (acq, (status, class, sig, up_reason, retry_after)) in wave5.into_iter().zip(faults) {
+        eng4.release(ReleaseRequest {
+            lease_id: acq.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(status),
+            error_class: Some(class),
+            error_signature: Some(sig.to_owned()),
+            error_message: Some(sig.to_owned()),
+            upstream_reason: up_reason.map(CompactString::from),
+            retry_after_sec: retry_after,
+            ..Default::default()
+        });
+    }
+    let mut next15 = Vec::with_capacity(15);
+    for i in 0..15 {
+        let acq = eng4
+            .acquire(gem4(&format!("next15_{i}"), &format!("sn15_{i}")))
+            .await
+            .expect("all 15 remaining concurrent requests must acquire leases immediately");
+        next15.push(acq.lease_id);
+    }
+    assert_eq!(next15.len(), 15);
+    for lid in next15 {
+        release_ok(&eng4, &lid);
+    }
+
+    // Genuine QuotaExhausted AND RateLimit429 with explicit Retry-After: 30 MUST still cool hard.
+    let mut single_g = node_cfg("gemini_env:gsingle", "gsingle", 8, 10, 5, 16);
+    single_g.node_type = NodeType::GeminiEnv;
+    single_g.provider = Provider::Google;
+    let mut single_m = member("gemini_env:gsingle", "gsingle", MemberRole::Active, 1);
+    single_m.node_type = NodeType::GeminiEnv;
+    let single_pool = PoolConfig {
+        id: CompactString::const_new("pool_gem_single"),
+        main_pool: Some(MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        recovery_wait_ms: 0,
+        unbound_idle_first_window_seconds: 300,
+        members: vec![single_m],
+        ..Default::default()
+    };
+    let eng_single = boot_pool(
+        EngineOptions::default(),
+        single_pool,
+        vec![single_g],
+        vec![],
+    );
+    let single_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "pool_gem_single", "gemini-2.5-pro", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r.quota_group = Some(CompactString::const_new("gemini"));
+        r.model_group = Some("gemini".to_owned());
+        r.no_queue = true;
+        r
+    };
+
+    let l_ra30 = eng_single
+        .acquire(single_req("ra30_1", "s_ra30"))
+        .await
+        .unwrap();
+    eng_single.release(ReleaseRequest {
+        lease_id: l_ra30.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        retry_after_sec: Some(30),
+        ..Default::default()
+    });
+    let live_ra30 = eng_single.live_snapshot();
+    let n_ra30 = live_ra30
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:gsingle")
+        .unwrap();
+    assert!(
+        n_ra30.model_cooldowns.iter().any(
+            |mc| mc.model_scope == "group:gemini" && mc.cooldown_until_ms > eng_single.now_ms()
+        ),
+        "Retry-After: 30 MUST still apply hard group:gemini cooldown, got {:?}",
+        n_ra30.model_cooldowns
+    );
+
+    eng_single.unrest(UnrestRequest {
+        node_key: CompactString::const_new("gemini_env:gsingle"),
+        clear_ban: true,
+        ..Default::default()
+    });
+    let l_qe = eng_single
+        .acquire(single_req("qe_1", "s_qe"))
+        .await
+        .unwrap();
+    eng_single.release(ReleaseRequest {
+        lease_id: l_qe.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        retry_after_sec: Some(60),
+        ..Default::default()
+    });
+    let err_qe = eng_single
+        .acquire(single_req("qe_2", "s_qe2"))
+        .await
+        .expect_err("genuine QuotaExhausted must hard-cool and refuse probeOne");
+    assert_eq!(err_qe.code(), ErrorCode::PoolExhausted);
+}
+
+#[tokio::test]
+async fn gemini_held_seats_idle_first_dispersion_and_continuing_node_keys() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 8, 10, 5, 16);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 8, 10, 5, 16);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 1);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:g2", "g2", MemberRole::Active, 2);
+    m2.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        main_pool: Some(MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 1_800,
+        unbound_idle_first_window_seconds: 300,
+        queue_wait_ms: 0,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1, g2], vec![]);
+
+    let gem_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "__virtual_gemini__", "gemini-2.5-pro", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r.no_queue = true;
+        r
+    };
+
+    // 1. Session S1 acquires, commits, and completes turn 1 -> holds seat for 300s on first node.
+    let s1_t1 = eng.acquire(gem_req("s1_t1", "sess_gem_1")).await.unwrap();
+    let home_node = s1_t1.selected_node.node_key.clone();
+    eng.commit(CommitRequest {
+        lease_id: s1_t1.lease_id.clone(),
+    });
+    release_ok(&eng, &s1_t1.lease_id);
+
+    let live = eng.live_snapshot();
+    let home_live = live.nodes.iter().find(|n| n.node_key == home_node).unwrap();
+    assert_eq!(
+        home_live.active_sessions, 1,
+        "committed Gemini turn with 300s idle window must retain 1 held_seat"
+    );
+    assert!(
+        home_live
+            .sessions
+            .iter()
+            .any(|s| s.session_id == "sess_gem_1" && s.held_until_ms.is_some()),
+        "held_seat entry must carry held_until_ms for sess_gem_1, got {:?}",
+        home_live.sessions
+    );
+
+    // 2. Unbound new Session S2 arrives within 300s -> idle_first disperses to the OTHER idle node!
+    let s2_t1 = eng.acquire(gem_req("s2_t1", "sess_gem_2")).await.unwrap();
+    assert_ne!(
+        s2_t1.selected_node.node_key, home_node,
+        "idle_first must disperse new Gemini session to idle account instead of piling onto held_seat home"
+    );
+    eng.commit(CommitRequest {
+        lease_id: s2_t1.lease_id.clone(),
+    });
+    release_ok(&eng, &s2_t1.lease_id);
+
+    // 3. Session S1 turn 2 sticks back to its original home node via held seat / sticky binding.
+    let mut s1_t2_req = gem_req("s1_t2", "sess_gem_1");
+    s1_t2_req.continuing_node_keys =
+        eng.continuing_node_keys_for_session("sess_gem_1", Some("gemini"));
+    let s1_t2 = eng.acquire(s1_t2_req).await.unwrap();
+    assert_eq!(
+        s1_t2.selected_node.node_key, home_node,
+        "Session S1 turn 2 must hit its original Gemini home account"
+    );
+    release_ok(&eng, &s1_t2.lease_id);
+}
+
+#[tokio::test]
+async fn gemini_20_concurrency_multi_round_mixed_queue_full_and_transient_429_no_leak_no_deadlock()
+{
+    let mut nodes = Vec::new();
+    let mut members = Vec::new();
+    for i in 1..=4 {
+        let mut n = node_cfg(&format!("gemini_env:m{i}"), &format!("m{i}"), 8, 10, 5, 32);
+        n.node_type = NodeType::GeminiEnv;
+        n.provider = Provider::Google;
+        let mut m = member(
+            &format!("gemini_env:m{i}"),
+            &format!("m{i}"),
+            MemberRole::Active,
+            i,
+        );
+        m.node_type = NodeType::GeminiEnv;
+        nodes.push(n);
+        members.push(m);
+    }
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_gem_steady"),
+        main_pool: Some(MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        recovery_wait_ms: 0,
+        unbound_idle_first_window_seconds: 300,
+        members,
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, nodes, vec![]);
+
+    for round in 0..5 {
+        let mut round_leases = Vec::with_capacity(20);
+        for slot in 0..20 {
+            let mut r = req(
+                &format!("steady_r{round}_s{slot}"),
+                "pool_gem_steady",
+                "gemini-2.5-pro",
+                &format!("sess_steady_{slot}"),
+            );
+            r.model_family = ModelFamily::Gemini;
+            r.protocol = CompactString::const_new("gemini");
+            r.quota_group = Some(CompactString::const_new("gemini"));
+            r.model_group = Some("gemini".to_owned());
+            r.no_queue = true;
+            let acq = eng.acquire(r).await.unwrap_or_else(|e| {
+                panic!("round {round} slot {slot} must acquire without pool deadlock: {e:?}")
+            });
+            round_leases.push((slot, acq));
+        }
+
+        for (slot, acq) in round_leases {
+            // 10% (2/20) 503 queue_full, 5% (1/20) transient 429, 85% (17/20) OK
+            if slot < 2 {
+                eng.release(ReleaseRequest {
+                    lease_id: acq.lease_id,
+                    outcome: ReleaseOutcome::Error,
+                    http_status: Some(503),
+                    error_class: Some(ErrorClass::KernelBusy),
+                    error_signature: Some("queue_full".to_owned()),
+                    ..Default::default()
+                });
+            } else if slot == 2 {
+                eng.release(ReleaseRequest {
+                    lease_id: acq.lease_id,
+                    outcome: ReleaseOutcome::Error,
+                    http_status: Some(429),
+                    error_class: Some(ErrorClass::RateLimit429),
+                    retry_after_sec: None,
+                    ..Default::default()
+                });
+            } else {
+                eng.commit(CommitRequest {
+                    lease_id: acq.lease_id.clone(),
+                });
+                release_ok(&eng, &acq.lease_id);
+            }
+        }
+    }
+
+    let live = eng.live_snapshot();
+    for i in 1..=4 {
+        let nk = format!("gemini_env:m{i}");
+        let node = live.nodes.iter().find(|n| n.node_key == nk).unwrap();
+        assert_eq!(
+            node.in_flight, 0,
+            "{nk} must have zero leaked in_flight leases"
+        );
+        let (ban_until, _, _) = eng.transient_ban_snapshot(&nk);
+        assert_eq!(ban_until, 0, "{nk} must never enter TransientBan");
+        let (node_cd, _, _, _) = eng.node_health_snapshot(&nk);
+        assert_eq!(node_cd, 0, "{nk} must never enter whole-node cooldown");
+    }
+}
+
+#[tokio::test]
+async fn gemini_control_plane_dynamic_telemetry_applies_until_dataplane_reports() {
+    let mut g1 = node_cfg("gemini_env:gtel", "gtel", 8, 10, 10, 32);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut m1 = member("gemini_env:gtel", "gtel", MemberRole::Active, 1);
+    m1.node_type = NodeType::GeminiEnv;
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_gem_tel"),
+        main_pool: Some(MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 300,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
+    // Mirror production: Gemini is marked dataplane-owned, yet DataPlane has not yet reported
+    // runtime_max_concurrency / kernel_busy / model_group_quotas.
+    eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+    let mut quotas = std::collections::BTreeMap::new();
+    quotas.insert(
+        "pro".to_owned(),
+        ModelGroupQuotaTelemetry {
+            remaining_fraction: Some(0.0),
+            exhausted: true,
+            ..Default::default()
+        },
+    );
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:gtel"),
+                runtime_max_concurrency: Some(Some(2)),
+                kernel_busy: Some(false),
+                model_group_quotas: Some(quotas),
+                ..Default::default()
+            }],
+        },
+    );
+
+    let gem_req = |rid: &str, group: &str, sid: &str| {
+        let mut r = req(rid, "pool_gem_tel", "gemini-2.5-flash", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r.quota_group = Some(CompactString::from(group));
+        r.model_group = Some(group.to_owned());
+        r.no_queue = true;
+        r
+    };
+
+    // 1. CP `model_group_quotas` (`pro` exhausted) blocks `pro` requests!
+    assert!(
+        eng.acquire(gem_req("tel_pro", "pro", "s_pro"))
+            .await
+            .is_err(),
+        "CP-reported exhausted pro model_group_quotas must be honored"
+    );
+
+    // 2. CP `runtime_max_concurrency = 2` caps effective concurrency to 2 (down from config 10)!
+    let l1 = eng
+        .acquire(gem_req("tel_f1", "flash", "sf1"))
+        .await
+        .unwrap();
+    let l2 = eng
+        .acquire(gem_req("tel_f2", "flash", "sf2"))
+        .await
+        .unwrap();
+    assert!(
+        eng.acquire(gem_req("tel_f3", "flash", "sf3"))
+            .await
+            .is_err(),
+        "CP-reported runtime_max_concurrency=2 must cap concurrent acquires at 2"
+    );
+    release_ok(&eng, &l1.lease_id);
+    release_ok(&eng, &l2.lease_id);
+
+    // 3. CP `kernel_busy = true` is persisted in node telemetry state.
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:gtel"),
+                kernel_busy: Some(true),
+                ..Default::default()
+            }],
+        },
+    );
+    let live_busy = eng.live_snapshot();
+    assert!(
+        live_busy
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:gtel")
+            .unwrap()
+            .kernel_busy
+    );
+
+    // 4. Once DataPlane reports `runtime_max_concurrency = 3` and `kernel_busy = false`,
+    //    subsequent ControlPlane writes must NOT clobber DataPlane's fresher values.
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:gtel"),
+                runtime_max_concurrency: Some(Some(3)),
+                kernel_busy: Some(false),
+                ..Default::default()
+            }],
+        },
+    );
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:gtel"),
+                runtime_max_concurrency: Some(Some(1)),
+                kernel_busy: Some(true),
+                ..Default::default()
+            }],
+        },
+    );
+    let mut dp_leases = Vec::new();
+    for i in 0..3 {
+        dp_leases.push(
+            eng.acquire(gem_req(&format!("dp_{i}"), "flash", &format!("sdp_{i}")))
+                .await
+                .expect("DataPlane runtime_max_concurrency=3 must take precedence over CP=1"),
+        );
+    }
+    assert!(
+        eng.acquire(gem_req("dp_4", "flash", "sdp_4"))
+            .await
+            .is_err(),
+        "4th acquire must respect DataPlane runtime_max_concurrency=3"
+    );
+    for l in dp_leases {
+        release_ok(&eng, &l.lease_id);
+    }
+    let live_dp = eng.live_snapshot();
+    assert!(
+        !live_dp
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:gtel")
+            .unwrap()
+            .kernel_busy
+    );
+}

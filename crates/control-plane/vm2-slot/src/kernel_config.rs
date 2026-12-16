@@ -557,6 +557,10 @@ fn caps_of<'a>(
     }
 }
 
+/// Capability advertised by CRAG kernels running companion PTY native TUI telemetry
+/// (native CC follows its natural cadence without an artificial 600s batching override).
+pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
+
 /// `supportsModeBAdaptiveBuildersKernel({ manifest, capabilities })`.
 pub fn supports_mode_b_adaptive_builders_kernel(
     manifest: Option<&JsObject>,
@@ -566,6 +570,54 @@ pub fn supports_mode_b_adaptive_builders_kernel(
         caps_of(manifest, capabilities),
         "mode_b_adaptive_builders_v1",
     )
+}
+
+/// True when the target CRAG kernel advertises companion PTY native TUI telemetry
+/// (`crag_native_tui_telemetry_v1`) so `kernel.json` omits the artificial 600s batching override.
+pub fn supports_crag_native_tui_telemetry_kernel(
+    manifest: Option<&JsObject>,
+    capabilities: Option<&JsValue>,
+) -> bool {
+    caps_include(
+        caps_of(manifest, capabilities),
+        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1,
+    )
+}
+
+fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
+    match v {
+        Some(c @ JsValue::Array(arr)) if !arr.is_empty() => Some(c),
+        _ => None,
+    }
+}
+
+/// Resolves whether a CRAG kernel supports `crag_native_tui_telemetry_v1` with manifest precedence:
+/// - Explicit non-empty `caps_arg` or an installed `manifest.capabilities` array is authoritative
+///   and MUST NOT be overridden by stale persisted capabilities on `target`.
+/// - Only when neither is present does lookup fall back across `target` (`capabilities`,
+///   `worker_status`, `workerStatus`, `runtime`, `kernel_installation`), skipping `null`,
+///   non-arrays, and empty arrays.
+pub fn resolve_crag_native_tui_telemetry_capability(
+    manifest: Option<&JsObject>,
+    caps_arg: Option<&JsValue>,
+    target: &JsValue,
+) -> bool {
+    if let Some(explicit) = non_empty_caps_array(caps_arg) {
+        return caps_include(Some(explicit), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+    }
+    if let Some(manifest_caps @ JsValue::Array(_)) = manifest.and_then(|m| m.get("capabilities")) {
+        return caps_include(Some(manifest_caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+    }
+    let fallback = [
+        target.get("capabilities"),
+        get(target.get("worker_status"), "capabilities"),
+        get(target.get("workerStatus"), "capabilities"),
+        get(target.get("runtime"), "capabilities"),
+        get(target.get("kernel_installation"), "capabilities"),
+    ]
+    .into_iter()
+    .find_map(non_empty_caps_array);
+    caps_include(fallback, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(f64, f64, f64)> {
@@ -916,6 +968,13 @@ pub fn resolve_slot_claude(
                     } else {
                         cc.clone()
                     }
+                }
+                // Docker mounts cli-home at the slot user's home, which can differ from /home/kincli.
+                None if matches!(dataplane, Some("wrap" | "cc"))
+                    && runtime_kind(vm) == RuntimeKind::Docker =>
+                {
+                    let bin = if wrap { "cli-node" } else { "cc-node" };
+                    format!("{}/.kin/{bin}", slot_home(vm, mode, env))
                 }
                 None => if wrap {
                     CONTAINER_CLI_NODE_BIN
@@ -1307,6 +1366,11 @@ pub fn plan_kernel_config(
         };
         let supports_b =
             supports_mode_b_adaptive_builders_kernel(manifest.as_ref(), caps_arg.as_ref());
+        let native_tui_telemetry = resolve_crag_native_tui_telemetry_capability(
+            manifest.as_ref(),
+            caps_arg.as_ref(),
+            &target,
+        );
         let slot_custom_os = claude.custom_os
             || claude.shared_store
             || (is_crag_debian13_kernel(&str_nullish(target.get("kernel")))
@@ -1395,6 +1459,7 @@ pub fn plan_kernel_config(
             custom_os,
             custom_kvm,
             telemetry_identity,
+            native_tui_telemetry,
         }
     });
 
@@ -1970,4 +2035,61 @@ pub fn kernel_json_text(
     opts: &KernelOpts,
 ) -> String {
     config_text(&plan_kernel_config(ctx, record, vm, previous, secret, opts).config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_uses_mounted_home_unless_host_supplies_bins() {
+        let env = SlotEnv::default();
+        let mut ctx = KernelCtx {
+            project_root: "",
+            env: &env,
+            routing_file: None,
+            model_policy_models: None,
+            process_arch: "x64",
+            dev_kvm: false,
+            vhost_vsock_usable: false,
+            crag_claude_version: "",
+            host: HostShape::default(),
+            privilege: Privilege {
+                root: false,
+                gid: 0,
+            },
+        };
+        let resolve = |vm: &JsValue, ctx: &KernelCtx<'_>| {
+            resolve_slot_claude(
+                vm,
+                &JsValue::Null,
+                ctx,
+                "",
+                None,
+                &ModeOpts::default(),
+                None,
+                None,
+            )
+            .bin
+        };
+        let default_vm = jsjson::parse(r#"{"runtime_type":"docker","dataplane":"wrap"}"#).unwrap();
+        let custom_vm = jsjson::parse(
+            r#"{"runtime_type":"docker","dataplane":"wrap","fingerprint":{"username":"demo_user"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(&default_vm, &ctx), "/home/kincli/.kin/cli-node");
+        assert_eq!(resolve(&custom_vm, &ctx), "/home/demo_user/.kin/cli-node");
+
+        let cc_vm = jsjson::parse(
+            r#"{"runtime_type":"docker","dataplane":"cc","fingerprint":{"username":"demo_user"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(&cc_vm, &ctx), "/home/demo_user/.kin/cc-node");
+
+        ctx.host.bins = Some((
+            "/opt/kin-live/cli-node".into(),
+            "/opt/kin-live/cc-node".into(),
+        ));
+        assert_eq!(resolve(&custom_vm, &ctx), "/opt/kin-live/cli-node");
+    }
 }
