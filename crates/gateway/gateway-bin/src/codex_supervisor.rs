@@ -457,12 +457,14 @@ fn resolve_codex_identity(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
             let profile_js = vm2_slot::jscompat_local::json::JsValue::Object(profile.clone());
-            let existing_js = existing_id
-                .as_deref()
-                .map(vm2_slot::jscompat_local::json::JsValue::from);
+            let fallback_js = existing_id.as_deref().map(|eid| {
+                let mut o = vm2_slot::jscompat_local::json::JsObject::new();
+                o.set("installationId", eid);
+                vm2_slot::jscompat_local::json::JsValue::Object(o)
+            });
             let derived = vm2_slot::identity::native::derive_codex_identity_from_computer_profile(
                 Some(&profile_js),
-                existing_js.as_ref(),
+                fallback_js.as_ref(),
             );
             let derived_serde = vm2_slot::json_bridge::to_serde(
                 &vm2_slot::jscompat_local::json::JsValue::Object(derived),
