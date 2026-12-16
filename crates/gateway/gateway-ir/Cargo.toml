@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
+parking_lot.workspace = true
+aho-corasick.workspace = true
 compact_str.workspace = true
 regex.workspace = true
 serde.workspace = true

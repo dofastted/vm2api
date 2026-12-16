@@ -4,10 +4,23 @@
 use crate::crypto_util::{
     BigUint, hex_decode_32, hex_encode_lower, hkdf_sha256_32, hmac_sha256, sha256,
 };
+use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
 use std::sync::LazyLock;
+
+const SEED_KEY_CACHE_MAX: usize = 256;
+const TOOL_ID_CACHE_MAX: usize = 4096;
+
+static SEED_KEY_CACHE: LazyLock<Mutex<HashMap<String, [u8; 32]>>> =
+    LazyLock::new(|| Mutex::new(HashMap::with_capacity(64)));
+
+type ToolIdCacheMap = HashMap<([u8; 32], bool, String), String>;
+
+static TOOL_ID_CACHE: LazyLock<Mutex<ToolIdCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::with_capacity(512)));
 
 const BASE62_ALPHABET: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -47,6 +60,84 @@ fn base62_digit(b: u8) -> Option<u8> {
 
 /// Derive a 32-byte key from an account identifier and pepper via HKDF-SHA256
 /// (matches `deriveAccountToolIdKey` in `tool-id-mapping.mjs`).
+/// Maximum wire-safe tool name length before deterministic short-hash compaction
+/// (leaves room for upstream namespace/prefix ceilings such as Anthropic 64B / Codex 64B).
+pub const MAX_CANONICAL_WIRE_TOOL_NAME_LEN: usize = 59;
+
+/// True when `name` already fits within `max_len` and contains only `[A-Za-z0-9_-]`.
+#[inline]
+pub fn is_valid_canonical_wire_tool_name(name: &str, max_len: usize) -> bool {
+    !name.is_empty()
+        && name.len() <= max_len
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Saltless deterministic short-hash mapper for tool names exceeding `max_len` (default 59)
+/// or containing characters outside `[A-Za-z0-9_-]`.
+/// Produces `<clean_prefix>__<12hex>` (with deterministic `_2`, `_3` collision disambiguation
+/// when `used_names` is supplied) so callers can register `(raw_name, mapped)` into `AttemptIdMap`
+/// for lossless bidirectional round-tripping across request/response/history turns.
+pub fn map_long_or_invalid_tool_name(
+    raw_name: &str,
+    max_len: usize,
+    mut used_names: Option<&mut std::collections::HashSet<String>>,
+) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let effective_max = max_len.max(16);
+    if is_valid_canonical_wire_tool_name(trimmed, effective_max) {
+        if let Some(ref mut used) = used_names {
+            if !used.contains(trimmed) {
+                used.insert(trimmed.to_owned());
+                return trimmed.to_owned();
+            }
+        } else {
+            return trimmed.to_owned();
+        }
+    }
+
+    let digest = crate::crypto_util::sha256(trimmed.as_bytes());
+    let hash12 = crate::crypto_util::hex_encode_lower(&digest[..6]);
+    let mut clean = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            clean.push(ch);
+        } else {
+            clean.push('_');
+        }
+    }
+    if clean.is_empty() {
+        clean.push_str("tool");
+    }
+    let prefix_budget = effective_max.saturating_sub(14).max(1);
+    let prefix = if clean.len() > prefix_budget {
+        &clean[..prefix_budget]
+    } else {
+        clean.as_str()
+    };
+    let mut candidate = format!("{prefix}__{hash12}");
+    if let Some(ref mut used) = used_names {
+        let mut suffix_n = 2usize;
+        while used.contains(&candidate) {
+            let tail = format!("__{hash12}_{suffix_n}");
+            suffix_n += 1;
+            let keep = effective_max.saturating_sub(tail.len()).max(1);
+            let p = if clean.len() > keep {
+                &clean[..keep]
+            } else {
+                clean.as_str()
+            };
+            candidate = format!("{p}{tail}");
+        }
+        used.insert(candidate.clone());
+    }
+    candidate
+}
+
 pub fn derive_account_tool_id_key(account_key: &str, pepper: Option<&str>) -> Option<[u8; 32]> {
     let acct = account_key.trim();
     if acct.is_empty() {
@@ -105,8 +196,22 @@ pub fn seed_to_key(seed: &str) -> Option<[u8; 32]> {
     if let Some(key) = hex_decode_32(clean) {
         return Some(key);
     }
+    {
+        let cache = SEED_KEY_CACHE.lock();
+        if let Some(&key) = cache.get(clean) {
+            return Some(key);
+        }
+    }
     let preimage = format!("kin-tool-seed-v1:{clean}");
-    Some(sha256(preimage.as_bytes()))
+    let derived = sha256(preimage.as_bytes());
+    {
+        let mut cache = SEED_KEY_CACHE.lock();
+        if cache.len() >= SEED_KEY_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(clean.to_owned(), derived);
+    }
+    Some(derived)
 }
 
 fn round_prf_u128(
@@ -116,8 +221,16 @@ fn round_prf_u128(
     right_val: u128,
     modulus: u128,
 ) -> u128 {
-    let msg = format!("{domain}|r={round}|{right_val:x}");
-    let digest = hmac_sha256(key, msg.as_bytes());
+    let digest = if domain.len() <= 96 {
+        let mut buf = [0u8; 160];
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        let _ = write!(cursor, "{domain}|r={round}|{right_val:x}");
+        let len = cursor.position() as usize;
+        hmac_sha256(key, &buf[..len])
+    } else {
+        let msg = format!("{domain}|r={round}|{right_val:x}");
+        hmac_sha256(key, msg.as_bytes())
+    };
     let mut rem = 0u128;
     for &b in &digest {
         rem = ((rem << 8) | (b as u128)) % modulus;
@@ -284,6 +397,25 @@ fn transform_tool_use_id(key: &[u8; 32], raw_id: &str, encrypt: bool) -> String 
     if raw_id.is_empty() {
         return String::new();
     }
+    let cache_key = (*key, encrypt, raw_id.to_owned());
+    {
+        let cache = TOOL_ID_CACHE.lock();
+        if let Some(hit) = cache.get(&cache_key) {
+            return hit.clone();
+        }
+    }
+    let computed = transform_tool_use_id_uncached(key, raw_id, encrypt);
+    {
+        let mut cache = TOOL_ID_CACHE.lock();
+        if cache.len() >= TOOL_ID_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(cache_key, computed.clone());
+    }
+    computed
+}
+
+fn transform_tool_use_id_uncached(key: &[u8; 32], raw_id: &str, encrypt: bool) -> String {
     if let Some(caps) = STANDARD_TOOLU_RE.captures(raw_id) {
         let prefix = caps.get(1).unwrap().as_str();
         let payload = caps.get(2).unwrap().as_str().as_bytes();

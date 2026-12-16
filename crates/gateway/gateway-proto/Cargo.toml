@@ -11,6 +11,9 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+parking_lot.workspace = true
+memchr.workspace = true
+aho-corasick.workspace = true
 bytes.workspace = true
 compact_str.workspace = true
 gateway-ir.workspace = true

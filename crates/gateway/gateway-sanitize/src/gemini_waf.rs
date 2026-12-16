@@ -26,6 +26,7 @@
 //!   `toolSummary` parameter collisions in `draft.id_map`.
 
 use crate::{PlatformPreSanitizer, SanitizeError};
+use aho_corasick::AhoCorasick;
 use compact_str::CompactString;
 use gateway_ir::{
     AttemptDraft, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock, FlatItem,
@@ -33,6 +34,7 @@ use gateway_ir::{
     SlotContext, SystemDirective, TargetChannel, TextVisitorScope, ToolChoice, VendorProto,
     transform_with_protection,
 };
+use parking_lot::Mutex;
 use regex::{Captures, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1867,42 +1869,102 @@ impl GeminiWafPreSanitizer {
             let mut tool_err: Option<SanitizeError> = None;
             let mut tool_updates: Vec<(usize, Option<String>, Option<Value>)> = Vec::new();
 
+            let tool_cache_flags = (!has_tool_custom)
+                .then(|| ToolCacheFlags::new(norm_mode, rewrite_harness, header_opts));
+
             for (t_idx, tool) in draft.tools().iter().enumerate() {
+                if let Some(flags) = tool_cache_flags {
+                    let hash = compute_tool_cache_hash(
+                        flags,
+                        tool.description.as_deref(),
+                        &tool.input_schema,
+                    );
+                    let cached_hit = {
+                        let cache = GEMINI_WAF_TOOL_CACHE.lock();
+                        cache.get(&hash).and_then(|bucket| {
+                            bucket.iter().find_map(|entry| {
+                                if entry.flags == flags
+                                    && entry.orig_desc.as_deref() == tool.description.as_deref()
+                                    && entry.orig_schema == tool.input_schema
+                                    && tools_codemode_budget >= entry.desc_codemode_spent
+                                    && schema_codemode_budget >= entry.schema_codemode_spent
+                                    && (!entry.desc_had_codemode || tools_codemode_budget > 0)
+                                    && (!entry.schema_had_codemode || schema_codemode_budget > 0)
+                                {
+                                    Some((
+                                        entry.new_desc.clone(),
+                                        entry.new_schema.clone(),
+                                        entry.desc_codemode_spent,
+                                        entry.schema_codemode_spent,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    };
+                    if let Some((new_desc, new_schema, desc_spent, schema_spent)) = cached_hit {
+                        tools_codemode_budget = tools_codemode_budget.saturating_sub(desc_spent);
+                        schema_codemode_budget =
+                            schema_codemode_budget.saturating_sub(schema_spent);
+                        if new_desc.is_some() || new_schema.is_some() {
+                            tool_updates.push((t_idx, new_desc, new_schema));
+                        }
+                        continue;
+                    }
+                }
+
+                let desc_budget_before = tools_codemode_budget;
+                let schema_budget_before = schema_codemode_budget;
+
                 let new_desc = match tool.description.as_deref() {
                     Some(desc) if !desc.is_empty() => {
-                        let mut d = if norm_mode != PromptNormalizationMode::Off {
-                            clean_header_text(desc, &mut tools_codemode_budget, false, header_opts)
+                        let mut d: Cow<'_, str> = if norm_mode != PromptNormalizationMode::Off {
+                            clean_header_text_cow(
+                                desc,
+                                &mut tools_codemode_budget,
+                                false,
+                                header_opts,
+                            )
                         } else {
-                            desc.to_owned()
+                            Cow::Borrowed(desc)
                         };
                         if has_tool_custom && !d.is_empty() {
-                            d = apply_waf_custom_rules_to_text(
+                            let updated = apply_waf_custom_rules_to_text(
                                 &d,
                                 &compiled_waf_custom,
                                 WafCustomRuleScope::Tools,
                             )?;
+                            if updated != d.as_ref() {
+                                d = Cow::Owned(updated);
+                            }
                         }
                         if norm_mode != PromptNormalizationMode::Off && !d.is_empty() {
-                            d = scrub_system_track_with_options(
+                            if let Cow::Owned(updated) = scrub_system_track_with_options_cow(
                                 &d,
                                 false,
                                 rewrite_harness,
                                 norm_mode,
-                            );
+                            ) {
+                                d = Cow::Owned(updated);
+                            }
                         }
-                        (d != desc).then_some(d)
+                        match d {
+                            Cow::Owned(s) if s != desc => Some(s),
+                            _ => None,
+                        }
                     }
                     _ => None,
                 };
 
-                let new_schema = scrub_schema_descriptions(&tool.input_schema, &mut |desc| {
+                let new_schema = scrub_schema_descriptions_cow(&tool.input_schema, &mut |desc| {
                     if tool_err.is_some() || desc.is_empty() {
-                        return desc.to_owned();
+                        return Cow::Borrowed(desc);
                     }
-                    let mut d = if norm_mode != PromptNormalizationMode::Off {
-                        clean_header_text(desc, &mut schema_codemode_budget, false, header_opts)
+                    let mut d: Cow<'_, str> = if norm_mode != PromptNormalizationMode::Off {
+                        clean_header_text_cow(desc, &mut schema_codemode_budget, false, header_opts)
                     } else {
-                        desc.to_owned()
+                        Cow::Borrowed(desc)
                     };
                     if has_tool_custom && !d.is_empty() {
                         match apply_waf_custom_rules_to_text(
@@ -1910,21 +1972,73 @@ impl GeminiWafPreSanitizer {
                             &compiled_waf_custom,
                             WafCustomRuleScope::Tools,
                         ) {
-                            Ok(updated) => d = updated,
+                            Ok(updated) => {
+                                if updated != d.as_ref() {
+                                    d = Cow::Owned(updated);
+                                }
+                            }
                             Err(e) => {
                                 tool_err = Some(e);
-                                return desc.to_owned();
+                                return Cow::Borrowed(desc);
                             }
                         }
                     }
                     if norm_mode != PromptNormalizationMode::Off && !d.is_empty() {
-                        d = scrub_system_track_with_options(&d, false, rewrite_harness, norm_mode);
+                        if let Cow::Owned(updated) = scrub_system_track_with_options_cow(
+                            &d,
+                            false,
+                            rewrite_harness,
+                            norm_mode,
+                        ) {
+                            d = Cow::Owned(updated);
+                        }
                     }
                     d
                 });
                 if let Some(err) = tool_err {
                     return Err(err);
                 }
+
+                if let Some(flags) = tool_cache_flags {
+                    // Cache when neither budget ran out mid-tool (so budget truncation isn't frozen).
+                    let desc_ok = !header_opts.rewrite_codemode || tools_codemode_budget > 0;
+                    let schema_ok = !header_opts.rewrite_codemode || schema_codemode_budget > 0;
+                    if desc_ok && schema_ok {
+                        let hash = compute_tool_cache_hash(
+                            flags,
+                            tool.description.as_deref(),
+                            &tool.input_schema,
+                        );
+                        let desc_had_codemode = tool
+                            .description
+                            .as_deref()
+                            .is_some_and(|s| contains_ascii_ci(s, b"codemode"));
+                        let schema_had_codemode =
+                            schema_contains_codemode_ci(&tool.input_schema, 0);
+                        let entry = GeminiWafToolCacheEntry {
+                            flags,
+                            orig_desc: tool.description.clone(),
+                            orig_schema: tool.input_schema.clone(),
+                            new_desc: new_desc.clone(),
+                            new_schema: new_schema.clone(),
+                            desc_codemode_spent: desc_budget_before
+                                .saturating_sub(tools_codemode_budget),
+                            schema_codemode_spent: schema_budget_before
+                                .saturating_sub(schema_codemode_budget),
+                            desc_had_codemode,
+                            schema_had_codemode,
+                        };
+                        let mut cache = GEMINI_WAF_TOOL_CACHE.lock();
+                        if cache.len() >= GEMINI_WAF_TOOL_CACHE_MAX {
+                            cache.clear();
+                        }
+                        let bucket = cache.entry(hash).or_default();
+                        if bucket.len() < 4 {
+                            bucket.push(entry);
+                        }
+                    }
+                }
+
                 if new_desc.is_some() || new_schema.is_some() {
                     tool_updates.push((t_idx, new_desc, new_schema));
                 }
@@ -5909,24 +6023,618 @@ fn apply_ctf_policy_strip_mode(protected_text: &str, mode: CtfPolicyStripMode) -
 
 /// Header-track scrubber: shields fenced code blocks (plus `<pasted_content>`), exposes inline
 /// backticks so `` `codemode` `` and `` `tools.opencode.session_move` `` are neutralized.
+static AC_HEADER_SUSPECT: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            // 0..=11: strip_billing_headers
+            "billing",
+            "cc_version",
+            "cc_entrypoint",
+            "cc_workload",
+            "cc_is_subagent",
+            "cc_prev_req",
+            "cc_prompt_id",
+            "cc_turn_origin",
+            "cch=",
+            "telemetry",
+            "attribution",
+            "session-meta",
+            // 12..=15: strip_sdk_intro
+            "claude agent sdk",
+            "claude code",
+            "interactive agent",
+            "software engineering tasks",
+            // 16..=18: strip_ctf_policy
+            "security testing",
+            "ctf challenges",
+            "destructive techniques",
+            // 19..=29: rewrite_agent_guidelines
+            "read_file",
+            "edit_file",
+            "operational directives",
+            "operational guidelines",
+            "opencode",
+            "session-move",
+            "session_move",
+            "powered by",
+            "codex desktop context",
+            "as codex:",
+            "no implicit dom",
+        ])
+        .unwrap()
+});
+
+static AC_SYSTEM_TRACK_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            // Structural / tags / markers / preambles
+            "<",
+            "[system",
+            "---",
+            "xd://",
+            "omp://",
+            "sessionstart",
+            "codebase",
+            "important:",
+            // Identity / declaration heads
+            "you are",
+            "you're",
+            "i am",
+            "i'm",
+            "act as",
+            "identity",
+            "role:",
+            "role：",
+            "name:",
+            "name：",
+            "agent:",
+            "agent：",
+            "coding cli",
+            "antigravity",
+            "coding assistant",
+            "helpful assistant",
+            "你是",
+            "我是",
+            "身份",
+            "角色",
+            "名称",
+            // High-risk policy / 429 phrases
+            "dual-use",
+            "authorized security",
+            "authorization context",
+            "defensive security",
+            "refuse requests",
+            "malicious purposes",
+            "pentest",
+            "security testing",
+            "security research",
+            "security assessment",
+            "c2 ",
+            "command-and-control",
+            "command and control",
+            "exploit development",
+            "credential",
+            "supply chain",
+            "ransomware",
+            "malware",
+            "reverse shell",
+            "rootkit",
+            "keylogger",
+            "botnet",
+            "zero-day",
+            "0-day",
+            "software engineering tasks",
+            "touch displayed",
+            "write json args",
+            "codemode",
+            "codem0de",
+            "authoritative reference",
+            "delivers their message",
+            "file search",
+            // Competitor / harness / brand / path stems
+            "claude",
+            "anthropic",
+            "openai",
+            "codex",
+            "gpt-",
+            "gpt ",
+            "chatgpt",
+            "cursor",
+            "windsurf",
+            "copilot",
+            "aider",
+            "cline",
+            "roo ",
+            "kilo ",
+            "droid",
+            "cascade",
+            "codeium",
+            "gemini",
+            "opencode",
+            "openclaw",
+            "clawdbot",
+            "moltbot",
+            "hermes",
+            "nous",
+            "workbuddy",
+            "codebuddy",
+            "zcode",
+            "t3",
+            "trae",
+            "marscode",
+            "tongyi",
+            "kwaipilot",
+            "harness",
+            "omp",
+            "oh-my-pi",
+            "pi-coding",
+            "pi_coding",
+            "pi(",
+            "pi (",
+            ".pi/",
+            "llama",
+            "meta",
+            "moonshot",
+            "kimi",
+            "minimax",
+            "zhipu",
+            "chatglm",
+            "glm-",
+            "deepseek",
+            "qwen",
+            "qwq",
+            "mistral",
+            "mixtral",
+            "codestral",
+            "devstral",
+            "xai",
+            "grok",
+            "bytedance",
+            "tencent",
+            "xiaomi",
+            "huawei",
+            "baidu",
+            "cohere",
+            "baichuan",
+            "stepfun",
+            "internlm",
+            "hunyuan",
+            "doubao",
+            "nemotron",
+            "billing",
+            "cc_",
+            "cch=",
+            // CJK brands
+            "深度求索",
+            "月之暗面",
+            "智谱",
+            "稀宇",
+            "海螺",
+            "零一万物",
+            "百川",
+            "阶跃星辰",
+            "书生浦语",
+            "科大讯飞",
+            "讯飞",
+            "字节跳动",
+            "腾讯",
+            "小米",
+            "华为",
+            "通义",
+            "百度",
+            "文心",
+            "豆包",
+            "混元",
+            "美团",
+            "快手",
+        ])
+        .unwrap()
+});
+
+static AC_ANCHORED_TAG_MARKERS: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            "<system",
+            "<identity",
+            "<attached_system_prompt",
+            "<product_identity",
+            "<handoff",
+            "<instructions",
+            "<user_instructions",
+            "<agent_instructions",
+            "<permissions",
+        ])
+        .unwrap()
+});
+
+#[inline]
+fn has_malformed_punctuation_fast(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let next_start = if bytes[i] == b'.' {
+            i + 1
+        } else if bytes[i] == 0xE3 && i + 2 < len && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x82 {
+            i + 3
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut j = next_start;
+        while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            j += 1;
+        }
+        if j < len
+            && (bytes[j] == b','
+                || (bytes[j] == 0xEF
+                    && j + 2 < len
+                    && bytes[j + 1] == 0xBC
+                    && bytes[j + 2] == 0x8C))
+        {
+            return true;
+        }
+        i = next_start;
+    }
+    false
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct ToolCacheFlags {
+    norm_mode: u8,
+    rewrite_harness: bool,
+    strip_billing_headers: bool,
+    strip_sdk_intro: bool,
+    strip_ctf_policy: u8,
+    rewrite_agent_guidelines: bool,
+    rewrite_codemode: bool,
+}
+
+impl ToolCacheFlags {
+    fn new(
+        norm_mode: PromptNormalizationMode,
+        rewrite_harness: bool,
+        opts: HeaderCleanOptions,
+    ) -> Self {
+        Self {
+            norm_mode: match norm_mode {
+                PromptNormalizationMode::Off => 0,
+                PromptNormalizationMode::Auto => 1,
+                PromptNormalizationMode::Strict => 2,
+            },
+            rewrite_harness,
+            strip_billing_headers: opts.strip_billing_headers,
+            strip_sdk_intro: opts.strip_sdk_intro,
+            strip_ctf_policy: match opts.strip_ctf_policy {
+                CtfPolicyStripMode::Off => 0,
+                CtfPolicyStripMode::HarnessOnly => 1,
+                CtfPolicyStripMode::Auto => 2,
+                CtfPolicyStripMode::All => 3,
+            },
+            rewrite_agent_guidelines: opts.rewrite_agent_guidelines,
+            rewrite_codemode: opts.rewrite_codemode,
+        }
+    }
+}
+
+struct GeminiWafToolCacheEntry {
+    flags: ToolCacheFlags,
+    orig_desc: Option<String>,
+    orig_schema: Value,
+    new_desc: Option<String>,
+    new_schema: Option<Value>,
+    desc_codemode_spent: usize,
+    schema_codemode_spent: usize,
+    desc_had_codemode: bool,
+    schema_had_codemode: bool,
+}
+
+const GEMINI_WAF_TOOL_CACHE_MAX: usize = 512;
+
+type GeminiWafToolCacheMap = HashMap<(u64, u64), Vec<GeminiWafToolCacheEntry>>;
+
+static GEMINI_WAF_TOOL_CACHE: LazyLock<Mutex<GeminiWafToolCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::with_capacity(256)));
+
+static AC_IDENTITY_VERB_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            "you ",
+            "you\t",
+            "you\n",
+            "you\r",
+            "you'",
+            "you\u{2019}",
+            "i am",
+            "i\tam",
+            "i\nam",
+            "i\ram",
+            "i'm",
+            "i\u{2019}m",
+            "act ",
+            "act\t",
+            "act\n",
+            "act\r",
+            "\u{4f60}\u{662f}",
+            "\u{6211}\u{662f}",
+        ])
+        .expect("valid identity verb prefilter")
+});
+
+static AC_STRUCTURED_IDENTITY_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            "identity",
+            "role",
+            "persona",
+            "\u{8eab}\u{4efd}",
+            "\u{89d2}\u{8272}",
+        ])
+        .expect("valid structured identity prefilter")
+});
+
+static AC_PROMPT_429_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            "primarily",
+            "touch displayed",
+            "xd://",
+            "write json args",
+            "codem",
+            "hermes",
+        ])
+        .expect("valid prompt 429 prefilter")
+});
+
+static AC_SECURITY_DUAL_USE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            "dual-use",
+            "authorized",
+            "authorization",
+            "defensive",
+            "refuse",
+            "malicious",
+            "pentest",
+            "security",
+        ])
+        .expect("valid security dual-use prefilter")
+});
+
+fn replace_paragraphs_matching<'a, F>(text: &'a str, ac: &AhoCorasick, mut f: F) -> Cow<'a, str>
+where
+    F: FnMut(&str) -> Cow<'_, str>,
+{
+    if !ac.is_match(text) {
+        return Cow::Borrowed(text);
+    }
+    if !text.contains("\n\n") {
+        let res = f(text);
+        return match res {
+            Cow::Borrowed(s)
+                if std::ptr::eq(s.as_ptr(), text.as_ptr()) && s.len() == text.len() =>
+            {
+                Cow::Borrowed(text)
+            }
+            Cow::Borrowed(s) => Cow::Owned(s.to_owned()),
+            Cow::Owned(s) => Cow::Owned(s),
+        };
+    }
+    let mut out: Option<String> = None;
+    let mut offset = 0usize;
+    let bytes = text.as_bytes();
+    while offset < bytes.len() {
+        let next_sep = text[offset..].find("\n\n").map(|i| offset + i);
+        let para_end = next_sep.unwrap_or(bytes.len());
+        let para = &text[offset..para_end];
+        if ac.is_match(para) {
+            let replaced = f(para);
+            if replaced.as_ref() != para {
+                let buf = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(text.len());
+                    s.push_str(&text[..offset]);
+                    s
+                });
+                buf.push_str(replaced.as_ref());
+            } else if let Some(buf) = out.as_mut() {
+                buf.push_str(para);
+            }
+        } else if let Some(buf) = out.as_mut() {
+            buf.push_str(para);
+        }
+        if let Some(sep_pos) = next_sep {
+            if let Some(buf) = out.as_mut() {
+                buf.push_str("\n\n");
+            }
+            offset = sep_pos + 2;
+        } else {
+            break;
+        }
+    }
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(text),
+    }
+}
+
+struct GeminiWafSystemTrackCacheEntry {
+    orig: std::sync::Arc<str>,
+    out: Option<std::sync::Arc<str>>,
+}
+
+type GeminiWafSystemTrackCacheMap =
+    HashMap<(u64, u64, usize, u8), Vec<GeminiWafSystemTrackCacheEntry>>;
+
+const GEMINI_WAF_SYSTEM_TRACK_CACHE_MAX: usize = 256;
+
+static GEMINI_WAF_SYSTEM_TRACK_CACHE: LazyLock<Mutex<GeminiWafSystemTrackCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::with_capacity(64)));
+
+#[inline]
+fn fnv_mix(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h1 ^= b as u64;
+        *h1 = h1.wrapping_mul(0x100000001b3);
+        *h2 = h2
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            .wrapping_add(b as u64 ^ 0x517cc1b727220a95);
+    }
+    *h1 ^= 0xff;
+    *h1 = h1.wrapping_mul(0x100000001b3);
+    *h2 ^= h2.rotate_left(27);
+}
+
+fn hash_json_value_128(v: &Value, h1: &mut u64, h2: &mut u64) {
+    match v {
+        Value::Null => fnv_mix(h1, h2, b"N"),
+        Value::Bool(b) => fnv_mix(h1, h2, if *b { b"T" } else { b"F" }),
+        Value::Number(n) => {
+            fnv_mix(h1, h2, b"D");
+            if let Some(u) = n.as_u64() {
+                fnv_mix(h1, h2, &u.to_le_bytes());
+            } else if let Some(i) = n.as_i64() {
+                fnv_mix(h1, h2, &i.to_le_bytes());
+            } else if let Some(f) = n.as_f64() {
+                fnv_mix(h1, h2, &f.to_bits().to_le_bytes());
+            }
+        }
+        Value::String(s) => {
+            fnv_mix(h1, h2, b"S");
+            fnv_mix(h1, h2, s.as_bytes());
+        }
+        Value::Array(arr) => {
+            fnv_mix(h1, h2, b"[");
+            fnv_mix(h1, h2, &(arr.len() as u64).to_le_bytes());
+            for elem in arr {
+                hash_json_value_128(elem, h1, h2);
+            }
+            fnv_mix(h1, h2, b"]");
+        }
+        Value::Object(map) => {
+            fnv_mix(h1, h2, b"{");
+            fnv_mix(h1, h2, &(map.len() as u64).to_le_bytes());
+            for (k, val) in map {
+                fnv_mix(h1, h2, k.as_bytes());
+                hash_json_value_128(val, h1, h2);
+            }
+            fnv_mix(h1, h2, b"}");
+        }
+    }
+}
+
+fn compute_tool_cache_hash(
+    flags: ToolCacheFlags,
+    desc: Option<&str>,
+    schema: &Value,
+) -> (u64, u64) {
+    let mut h1 = 0xcbf29ce484222325u64;
+    let mut h2 = 0x243f6a8885a308d3u64;
+    fnv_mix(
+        &mut h1,
+        &mut h2,
+        &[
+            flags.norm_mode,
+            flags.rewrite_harness as u8,
+            flags.strip_billing_headers as u8,
+            flags.strip_sdk_intro as u8,
+            flags.strip_ctf_policy,
+            flags.rewrite_agent_guidelines as u8,
+            flags.rewrite_codemode as u8,
+        ],
+    );
+    match desc {
+        Some(d) => {
+            fnv_mix(&mut h1, &mut h2, b"1");
+            fnv_mix(&mut h1, &mut h2, d.as_bytes());
+        }
+        None => fnv_mix(&mut h1, &mut h2, b"0"),
+    }
+    hash_json_value_128(schema, &mut h1, &mut h2);
+    (h1, h2)
+}
+
+fn schema_contains_codemode_ci(node: &Value, depth: usize) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    for (k, v) in obj {
+        match k.as_str() {
+            "description" => {
+                if let Some(s) = v.as_str()
+                    && contains_ascii_ci(s, b"codemode")
+                {
+                    return true;
+                }
+            }
+            "properties" | "$defs" | "definitions" | "patternProperties" => {
+                if let Some(m) = v.as_object()
+                    && m.values()
+                        .any(|child| schema_contains_codemode_ci(child, depth + 1))
+                {
+                    return true;
+                }
+            }
+            "items" | "additionalProperties" | "not" => {
+                if schema_contains_codemode_ci(v, depth + 1) {
+                    return true;
+                }
+            }
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                if let Some(arr) = v.as_array()
+                    && arr
+                        .iter()
+                        .any(|child| schema_contains_codemode_ci(child, depth + 1))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn clean_header_text(
     text: &str,
     codemode_remaining_chars: &mut usize,
     preserve_layout: bool,
     opts: HeaderCleanOptions,
 ) -> String {
+    clean_header_text_cow(text, codemode_remaining_chars, preserve_layout, opts).into_owned()
+}
+
+fn clean_header_text_cow<'a>(
+    text: &'a str,
+    codemode_remaining_chars: &mut usize,
+    preserve_layout: bool,
+    opts: HeaderCleanOptions,
+) -> Cow<'a, str> {
     let codemode_budget = if opts.rewrite_codemode {
         *codemode_remaining_chars
     } else {
         0
     };
     if opts.rewrite_codemode && codemode_budget > 0 {
-        let consumed = text.chars().take(codemode_budget).count();
+        let consumed = if text.is_ascii() {
+            text.len().min(codemode_budget)
+        } else {
+            text.chars().take(codemode_budget).count()
+        };
         *codemode_remaining_chars = codemode_budget.saturating_sub(consumed);
     }
 
     if opts.is_noop() {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
 
     let codemode_prefix_bytes = if codemode_budget == 0 {
@@ -5937,45 +6645,18 @@ fn clean_header_text(
     let has_codemode_in_budget =
         codemode_prefix_bytes > 0 && contains_ascii_ci(&text[..codemode_prefix_bytes], b"codemode");
 
-    let lower = text.to_lowercase();
     let has_suspect = has_codemode_in_budget
-        || (opts.strip_billing_headers
-            && (lower.contains("billing")
-                || lower.contains("cc_version")
-                || lower.contains("cc_entrypoint")
-                || lower.contains("cc_workload")
-                || lower.contains("cc_is_subagent")
-                || lower.contains("cc_prev_req")
-                || lower.contains("cc_prompt_id")
-                || lower.contains("cc_turn_origin")
-                || lower.contains("cch=")
-                || lower.contains("telemetry")
-                || lower.contains("attribution")
-                || lower.contains("session-meta")))
-        || (opts.strip_sdk_intro
-            && (lower.contains("claude agent sdk")
-                || lower.contains("claude code")
-                || lower.contains("interactive agent")
-                || lower.contains("software engineering tasks")))
-        || (opts.strip_ctf_policy != CtfPolicyStripMode::Off
-            && (lower.contains("security testing")
-                || lower.contains("ctf challenges")
-                || lower.contains("destructive techniques")))
-        || (opts.rewrite_agent_guidelines
-            && (lower.contains("read_file")
-                || lower.contains("edit_file")
-                || lower.contains("operational directives")
-                || lower.contains("operational guidelines")
-                || lower.contains("opencode")
-                || lower.contains("session-move")
-                || lower.contains("session_move")
-                || lower.contains("powered by")
-                || lower.contains("codex desktop context")
-                || lower.contains("as codex:")
-                || lower.contains("no implicit dom")));
+        || AC_HEADER_SUSPECT
+            .find_iter(text)
+            .any(|m| match m.pattern().as_usize() {
+                0..=11 => opts.strip_billing_headers,
+                12..=15 => opts.strip_sdk_intro,
+                16..=18 => opts.strip_ctf_policy != CtfPolicyStripMode::Off,
+                _ => opts.rewrite_agent_guidelines,
+            });
 
     if !has_suspect {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
 
     transform_with_protection(text, FenceProtectionMode::None, |unpasted| {
@@ -6079,7 +6760,6 @@ fn clean_header_text(
             Cow::Owned(collapsed.trim().to_owned())
         }
     })
-    .into_owned()
 }
 
 static RE_TOOL_STANDALONE_BILLING_HEADER: LazyLock<Regex> = LazyLock::new(|| {
@@ -6840,13 +7520,20 @@ fn scrub_cli_harness_and_phrases(
     rewrite_harness: bool,
     norm_mode: PromptNormalizationMode,
 ) -> String {
-    let mut cur = RE_FILE_SEARCH_CLAUDE_CODE
-        .replace_all(protected_inline, "You are a file search specialist")
-        .into_owned();
+    let mut cur = if contains_ascii_ci(protected_inline, b"file search specialist") {
+        RE_FILE_SEARCH_CLAUDE_CODE
+            .replace_all(protected_inline, "You are a file search specialist")
+            .into_owned()
+    } else {
+        protected_inline.to_owned()
+    };
 
-    cur = scrub_dual_use_security_policy(&cur);
+    if AC_SECURITY_DUAL_USE_PREFILTER.is_match(&cur) {
+        cur = scrub_dual_use_security_policy(&cur);
+    }
 
-    cur = RE_PROMPT_429_PHRASES
+    if AC_PROMPT_429_PREFILTER.is_match(&cur) {
+        cur = RE_PROMPT_429_PHRASES
         .replace_all(&cur, |caps: &Captures| {
             let m = &caps[0];
             let lower = m.to_ascii_lowercase();
@@ -6869,6 +7556,7 @@ fn scrub_cli_harness_and_phrases(
             }
         })
         .into_owned();
+    }
 
     if !rewrite_harness && norm_mode != PromptNormalizationMode::Strict {
         return cur;
@@ -7045,7 +7733,53 @@ fn scrub_system_track_with_options(
     rewrite_harness: bool,
     norm_mode: PromptNormalizationMode,
 ) -> String {
-    transform_with_protection(text, FenceProtectionMode::None, |unpasted| {
+    scrub_system_track_with_options_cow(text, deconflict_host_tags, rewrite_harness, norm_mode)
+        .into_owned()
+}
+
+fn scrub_system_track_with_options_cow<'a>(
+    text: &'a str,
+    deconflict_host_tags: bool,
+    rewrite_harness: bool,
+    norm_mode: PromptNormalizationMode,
+) -> Cow<'a, str> {
+    if text.trim().len() == text.len()
+        && !text.contains("\n\n\n")
+        && !has_malformed_punctuation_fast(text)
+        && !AC_SYSTEM_TRACK_PREFILTER.is_match(text)
+    {
+        return Cow::Borrowed(text);
+    }
+
+    let cache_key = if text.len() >= 128 {
+        let mode_bits = match norm_mode {
+            PromptNormalizationMode::Off => 0u8,
+            PromptNormalizationMode::Auto => 1u8,
+            PromptNormalizationMode::Strict => 2u8,
+        };
+        let flags =
+            (u8::from(deconflict_host_tags)) | (u8::from(rewrite_harness) << 1) | (mode_bits << 2);
+        let mut h1 = 0xcbf29ce484222325u64;
+        let mut h2 = 0x243f6a8885a308d3u64;
+        fnv_mix(&mut h1, &mut h2, text.as_bytes());
+        let key = (h1, h2, text.len(), flags);
+        let guard = GEMINI_WAF_SYSTEM_TRACK_CACHE.lock();
+        if let Some(bucket) = guard.get(&key) {
+            for entry in bucket {
+                if entry.orig.as_ref() == text {
+                    return match &entry.out {
+                        Some(s) => Cow::Owned(s.to_string()),
+                        None => Cow::Borrowed(text),
+                    };
+                }
+            }
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let result = transform_with_protection(text, FenceProtectionMode::None, |unpasted| {
         // First normalize non-inline path tokens outside fenced code only so inline `` `~/.claude/CLAUDE.md` ``
         // paths are also neutralized while fenced code blocks stay 100% untouched.
         let (fenced_protected, fenced_placeholders) = protect_code_spans(unpasted, false);
@@ -7061,17 +7795,32 @@ fn scrub_system_track_with_options(
         let (protected, placeholders) = protect_code_spans(&unpasted_paths, true);
 
         // 1. Strip `[SYSTEM_PROMPT_END]` markers and normalize semantic override preambles.
-        let p_markers = RE_SYSTEM_PROMPT_END.replace_all(&protected, "");
+        let p_markers: Cow<'_, str> = if contains_ascii_ci(&protected, b"system_prompt_end") {
+            RE_SYSTEM_PROMPT_END.replace_all(&protected, "")
+        } else {
+            Cow::Borrowed(protected.as_str())
+        };
         let p_override: Cow<'_, str> = if rewrite_harness {
-            let o1 = RE_CLAUDE_OVERRIDE_PREAMBLE.replace_all(
-                &p_markers,
-                "Project and user instructions are listed below; follow them carefully.",
-            );
-            Cow::Owned(
-                RE_SESSION_START_HOOK_PREAMBLE
-                    .replace_all(&o1, "Additional session context:")
-                    .into_owned(),
-            )
+            let o1: Cow<'_, str> = if contains_ascii_ci(&p_markers, b"claude")
+                || contains_ascii_ci(&p_markers, b"override")
+                || contains_ascii_ci(&p_markers, b"instruction")
+            {
+                RE_CLAUDE_OVERRIDE_PREAMBLE.replace_all(
+                    &p_markers,
+                    "Project and user instructions are listed below; follow them carefully.",
+                )
+            } else {
+                p_markers
+            };
+            if contains_ascii_ci(&o1, b"sessionstart") {
+                Cow::Owned(
+                    RE_SESSION_START_HOOK_PREAMBLE
+                        .replace_all(&o1, "Additional session context:")
+                        .into_owned(),
+                )
+            } else {
+                o1
+            }
         } else {
             p_markers
         };
@@ -7084,30 +7833,48 @@ fn scrub_system_track_with_options(
         let p_harness = scrub_competitor_harness_identity(&p_oh);
 
         // 2. Structured identity declarations (`- Identity: ...` / `身份：...`)
-        let pass0 =
+        let pass0: Cow<'_, str> = if AC_STRUCTURED_IDENTITY_PREFILTER.is_match(&p_harness) {
             RE_STRUCTURED_IDENTITY_DECLARATION.replace_all(&p_harness, |caps: &Captures| {
                 let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                 format!("{prefix}{GEMINI_NEUTRAL_IDENTITY}")
-            });
+            })
+        } else {
+            Cow::Borrowed(p_harness.as_str())
+        };
 
         // 3. Broad attribution declarations (`You are ... created/built/powered by ...`)
-        let pass1 = RE_IDENTITY_DECLARATION.replace_all(&pass0, |caps: &Captures| {
-            if !is_broad_identity_declaration(&pass0, caps) {
-                return caps[0].to_owned();
-            }
-            let tail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            neutral_identity_with_tail(tail)
+        //    Scoped to paragraphs containing an identity verb to eliminate PikeVM scans over
+        //    tens of kilobytes of non-identity prompt prose.
+        let pass1 = replace_paragraphs_matching(&pass0, &AC_IDENTITY_VERB_PREFILTER, |para| {
+            RE_IDENTITY_DECLARATION.replace_all(para, |caps: &Captures| {
+                if !is_broad_identity_declaration(para, caps) {
+                    return caps[0].to_owned();
+                }
+                let tail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                neutral_identity_with_tail(tail)
+            })
         });
 
         // 4. Known third-party CLI / open-source model declarations + structural proper-noun personas
-        let pass2_known = RE_KNOWN_CLIENT_DECLARATION.replace_all(&pass1, |caps: &Captures| {
-            if !is_valid_known_client_declaration(&pass1, caps) {
-                return caps[0].to_owned();
-            }
-            let tail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            neutral_identity_with_tail(tail)
-        });
-        let pass2 = scrub_structural_proper_persona(&pass2_known);
+        let pass2_known =
+            replace_paragraphs_matching(&pass1, &AC_IDENTITY_VERB_PREFILTER, |para| {
+                RE_KNOWN_CLIENT_DECLARATION.replace_all(para, |caps: &Captures| {
+                    if !is_valid_known_client_declaration(para, caps) {
+                        return caps[0].to_owned();
+                    }
+                    let tail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                    neutral_identity_with_tail(tail)
+                })
+            });
+        let pass2 =
+            replace_paragraphs_matching(&pass2_known, &AC_IDENTITY_VERB_PREFILTER, |para| {
+                let s = scrub_structural_proper_persona(para);
+                if s == para {
+                    Cow::Borrowed(para)
+                } else {
+                    Cow::Owned(s)
+                }
+            });
 
         // 5. Provenance-only competitor brand replacement -> `Google`
         let pass3 = replace_brands_in_identity_sentences(&pass2);
@@ -7116,18 +7883,27 @@ fn scrub_system_track_with_options(
         let pass3_5 = scrub_cli_harness_and_phrases(&pass3, rewrite_harness, norm_mode);
 
         // 7. Repair appositive comma after neutral identity & fold malformed compound punctuation
-        let pass4 = RE_NEUTRAL_IDENTITY_APPOSITIVE.replace_all(&pass3_5, |caps: &Captures| {
-            let next_word = caps
-                .get(5)
-                .map(|m| m.as_str().to_ascii_lowercase())
-                .unwrap_or_default();
-            if SAFE_APPOSITIVE_CONTINUATIONS.contains(&next_word.as_str()) {
-                caps[0].to_owned()
+        let pass4: Cow<'_, str> =
+            if pass3_5.contains("coding assistant") || pass3_5.contains("Antigravity") {
+                RE_NEUTRAL_IDENTITY_APPOSITIVE.replace_all(&pass3_5, |caps: &Captures| {
+                    let next_word = caps
+                        .get(5)
+                        .map(|m| m.as_str().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if SAFE_APPOSITIVE_CONTINUATIONS.contains(&next_word.as_str()) {
+                        caps[0].to_owned()
+                    } else {
+                        format!("{}.{}{}", &caps[1], &caps[4], &caps[5])
+                    }
+                })
             } else {
-                format!("{}.{}{}", &caps[1], &caps[4], &caps[5])
-            }
-        });
-        let pass5 = RE_MALFORMED_PUNCTUATION.replace_all(&pass4, ". ");
+                Cow::Borrowed(pass3_5.as_str())
+            };
+        let pass5: Cow<'_, str> = if has_malformed_punctuation_fast(&pass4) {
+            RE_MALFORMED_PUNCTUATION.replace_all(&pass4, ". ")
+        } else {
+            pass4
+        };
 
         // 8. Host-reserved XML tag deconfliction (`official_full` mode on `Leading` directives ONLY)
         let pass6 = if deconflict_host_tags {
@@ -7142,9 +7918,27 @@ fn scrub_system_track_with_options(
         let collapsed = RE_MULTI_NEWLINE.replace_all(&pass6, "\n\n");
         let restored = restore_code_spans(collapsed.trim(), &placeholders);
         let unwrapped = unwrap_system_reminder_tags(&restored);
-        Cow::Owned(unwrapped)
-    })
-    .into_owned()
+        if unwrapped == unpasted {
+            Cow::Borrowed(unpasted)
+        } else {
+            Cow::Owned(unwrapped)
+        }
+    });
+    if let Some(key) = cache_key {
+        let mut guard = GEMINI_WAF_SYSTEM_TRACK_CACHE.lock();
+        if guard.len() >= GEMINI_WAF_SYSTEM_TRACK_CACHE_MAX {
+            guard.clear();
+        }
+        let entry = GeminiWafSystemTrackCacheEntry {
+            orig: std::sync::Arc::from(text),
+            out: match &result {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(s) => Some(std::sync::Arc::from(s.as_str())),
+            },
+        };
+        guard.entry(key).or_default().push(entry);
+    }
+    result
 }
 
 fn scrub_system_item_preserving_attachment_envelope(
@@ -7191,21 +7985,7 @@ fn find_anchored_inner_ranges(text: &str) -> Vec<Range<usize>> {
     if !text.contains('<') {
         return Vec::new();
     }
-    let lower = text.to_ascii_lowercase();
-    let has_marker = [
-        "<system",
-        "<identity",
-        "<attached_system_prompt",
-        "<product_identity",
-        "<handoff",
-        "<instructions",
-        "<user_instructions",
-        "<agent_instructions",
-        "<permissions",
-    ]
-    .iter()
-    .any(|m| lower.contains(m));
-    if !has_marker {
+    if !AC_ANCHORED_TAG_MARKERS.is_match(text) {
         return Vec::new();
     }
 
@@ -7588,16 +8368,31 @@ fn scrub_user_turn_envelopes_and_guards(
 
 /// Recursively scrubs `"description"` string fields inside a JSON Schema value while preserving
 /// property names, `required`, `type`, `enum`, and structural objects 100% untouched.
+#[allow(dead_code)]
 fn scrub_schema_descriptions<F>(schema: &Value, f: &mut F) -> Option<Value>
 where
     F: FnMut(&str) -> String,
 {
-    scrub_schema_node(schema, f, 0)
+    scrub_schema_descriptions_cow(schema, &mut |s| {
+        let out = f(s);
+        if out == s {
+            Cow::Borrowed(s)
+        } else {
+            Cow::Owned(out)
+        }
+    })
 }
 
-fn scrub_schema_node<F>(node: &Value, f: &mut F, depth: usize) -> Option<Value>
+fn scrub_schema_descriptions_cow<F>(schema: &Value, f: &mut F) -> Option<Value>
 where
-    F: FnMut(&str) -> String,
+    F: for<'a> FnMut(&'a str) -> Cow<'a, str>,
+{
+    scrub_schema_node_cow(schema, f, 0)
+}
+
+fn scrub_schema_node_cow<F>(node: &Value, f: &mut F, depth: usize) -> Option<Value>
+where
+    F: for<'a> FnMut(&'a str) -> Cow<'a, str>,
 {
     if depth > 24 {
         return None;
@@ -7609,8 +8404,9 @@ where
         match key.as_str() {
             "description" => {
                 if let Some(desc_str) = val.as_str() {
-                    let updated = f(desc_str);
-                    if updated != desc_str {
+                    if let Cow::Owned(updated) = f(desc_str)
+                        && updated != desc_str
+                    {
                         let map = cloned.get_or_insert_with(|| obj.clone());
                         map.insert(key.clone(), Value::String(updated));
                     }
@@ -7620,7 +8416,8 @@ where
                 if let Some(prop_map) = val.as_object() {
                     let mut prop_cloned: Option<serde_json::Map<String, Value>> = None;
                     for (prop_name, prop_schema) in prop_map {
-                        if let Some(updated_prop) = scrub_schema_node(prop_schema, f, depth + 1) {
+                        if let Some(updated_prop) = scrub_schema_node_cow(prop_schema, f, depth + 1)
+                        {
                             let pm = prop_cloned.get_or_insert_with(|| prop_map.clone());
                             pm.insert(prop_name.clone(), updated_prop);
                         }
@@ -7632,7 +8429,7 @@ where
                 }
             }
             "items" | "additionalProperties" | "not" => {
-                if let Some(updated_sub) = scrub_schema_node(val, f, depth + 1) {
+                if let Some(updated_sub) = scrub_schema_node_cow(val, f, depth + 1) {
                     let map = cloned.get_or_insert_with(|| obj.clone());
                     map.insert(key.clone(), updated_sub);
                 }
@@ -7641,7 +8438,7 @@ where
                 if let Some(arr) = val.as_array() {
                     let mut arr_cloned: Option<Vec<Value>> = None;
                     for (i, elem) in arr.iter().enumerate() {
-                        if let Some(updated_elem) = scrub_schema_node(elem, f, depth + 1) {
+                        if let Some(updated_elem) = scrub_schema_node_cow(elem, f, depth + 1) {
                             let av = arr_cloned.get_or_insert_with(|| arr.clone());
                             av[i] = updated_elem;
                         }

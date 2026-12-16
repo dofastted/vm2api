@@ -298,6 +298,7 @@ impl PlatformPreSanitizer for CodexPreSanitizer {
 
     fn sanitize(&self, draft: &mut AttemptDraft, ctx: &SlotContext) -> Result<(), SanitizeError> {
         self.strip_foreign_sealed_blocks(draft);
+        ensure_wire_safe_tool_names(draft);
         // C2 / C4 hard exemption: API-Direct skips managed Codex identity & session rebuild mutations.
         if ctx.is_exempt_api_direct() {
             return Ok(());
@@ -305,6 +306,47 @@ impl PlatformPreSanitizer for CodexPreSanitizer {
         self.strip_caller_identity(draft);
         self.apply_session_normalization(draft, ctx);
         Ok(())
+    }
+}
+
+fn ensure_wire_safe_tool_names(draft: &mut AttemptDraft) {
+    let mut used: std::collections::HashSet<String> = draft
+        .tools()
+        .iter()
+        .filter(|t| t.server_tool_type.is_none())
+        .map(|t| draft.id_map.to_upstream_tool_name(t.name.trim()).to_owned())
+        .filter(|n| {
+            gateway_proto::is_valid_canonical_wire_tool_name(
+                n,
+                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+            )
+        })
+        .collect();
+    let pairs: Vec<(String, String)> = draft
+        .tools()
+        .iter()
+        .filter(|t| t.server_tool_type.is_none())
+        .filter_map(|t| {
+            let name = t.name.trim();
+            if name.is_empty()
+                || draft.id_map.to_upstream_tool_name(name) != name
+                || gateway_proto::is_valid_canonical_wire_tool_name(
+                    name,
+                    gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+                )
+            {
+                return None;
+            }
+            let mapped = gateway_proto::map_long_or_invalid_tool_name(
+                name,
+                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+                Some(&mut used),
+            );
+            (mapped != name).then(|| (name.to_owned(), mapped))
+        })
+        .collect();
+    for (orig, mapped) in pairs {
+        draft.id_map.record_tool_name(orig, mapped);
     }
 }
 

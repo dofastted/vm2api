@@ -1,15 +1,18 @@
 //! Inbound `/v1/messages` parsing, Official Claude Code verifier (`official-cc-verifier.mjs`),
 //! `claude_code_only`, Claude Desktop connection probe, `blockedClientFor`, and `strictPassthrough`.
 
-use crate::crypto_util::{hex_encode_lower, sha256, xxh64};
+use crate::crypto_util::{Xxh64Hasher, hex_encode_lower, sha256, xxh64};
 use crate::error::ProtoError;
 use crate::spec::{ClaudeCodeSpec, current_spec};
+use aho_corasick::AhoCorasick;
 use bytes::Bytes;
 use compact_str::CompactString;
 use http::HeaderMap;
+use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -194,7 +197,50 @@ static OFFICIAL_TITLE_SHORT_RE: LazyLock<Regex> =
 static OFFICIAL_TITLE_LONG_SHORT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(OFFICIAL_TITLE_LONG_SHORT_RE_PAT).unwrap());
 
-// Clone signature regexes
+// Clone signature regexes (OpenClaw also used directly by cowork verifier; full set unified in CLONE_SIGNATURE_SET).
+static CLONE_OPENCLAW_1: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\brunning inside OpenClaw\b").unwrap());
+static CLONE_OPENCLAW_2: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^## OpenClaw Control\b").unwrap());
+static CLONE_OPENCLAW_3: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""schema"\s*:\s*"openclaw\.inbound_meta\."#).unwrap());
+static CLONE_OPENCLAW_4: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bdocs\.openclaw\.ai\b").unwrap());
+
+/// SIMD Aho-Corasick pre-filter covering every literal stem required by `text_matches_clone_signature`.
+/// Only patterns whose stem hits are checked with their exact regex, avoiding PikeVM scans on 40KB prompts.
+static AC_CLONE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            "you are omp",                 // 0: omp_1
+            "rfc 2119 keywords:",          // 1: omp_2
+            "<project-context>",           // 2: omp_3
+            "<system-conventions>",        // 3: omp_lit
+            "<workstation>",               // 4: omp_lit / omp_3
+            "oh my pi",                    // 5: omp_6 / omp_lit
+            "pi coding harness",           // 6: omp_6
+            "omp coding harness",          // 7: omp_6
+            "running inside pi",           // 8: pi_1
+            "__pi_deferred_placeholder__", // 9: pi_lit
+            "you are opencode",            // 10: opencode
+            "openclaw",                    // 11: openclaw 1..4
+            "hermes agent",                // 12: hermes_1
+            "nous research",               // 13: hermes_2 / hermes_3
+            "you are codex,",              // 14: codex_1
+            "codex cli",                   // 15: codex_2
+            "you are cline",               // 16: cline
+            "you are roo",                 // 17: cline
+            "you are kilo code",           // 18: cline
+            "deepseek harness",            // 19: deepseek
+            "keli agent",                  // 20: keli
+            "toonflow",                    // 21: toonflow
+            "codebuddy",                   // 22: codebuddy 1..3
+            "workbuddy",                   // 23: codebuddy 1
+        ])
+        .unwrap()
+});
+
 static CLONE_OMP_1: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^You are omp['’]s trusted coding assistant\.?\s*$").unwrap()
 });
@@ -212,14 +258,6 @@ static CLONE_PI_1: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\ba coding assistant running inside pi\b").unwrap());
 static CLONE_OPENCODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*You are OpenCode\b").unwrap());
-static CLONE_OPENCLAW_1: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\brunning inside OpenClaw\b").unwrap());
-static CLONE_OPENCLAW_2: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^## OpenClaw Control\b").unwrap());
-static CLONE_OPENCLAW_3: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#""schema"\s*:\s*"openclaw\.inbound_meta\."#).unwrap());
-static CLONE_OPENCLAW_4: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bdocs\.openclaw\.ai\b").unwrap());
 static CLONE_HERMES_1: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bYou are Hermes Agent\b").unwrap());
 static CLONE_HERMES_2: LazyLock<Regex> = LazyLock::new(|| {
@@ -249,6 +287,13 @@ static CLONE_CODEBUDDY_2: LazyLock<Regex> =
 static CLONE_CODEBUDDY_3: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:@tencent-ai/codebuddy-code|cnb\.cool/codebuddy/codebuddy-code)").unwrap()
 });
+
+const CCH_VERIFY_CACHE_MAX: usize = 512;
+
+type CchVerifyCacheMap = std::collections::HashMap<(u64, u64, usize, [u8; 5]), bool>;
+
+static CCH_VERIFY_CACHE: LazyLock<Mutex<CchVerifyCacheMap>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::with_capacity(128)));
 
 // Header clone detection regexes
 static UA_OMP_RE: LazyLock<Regex> =
@@ -568,19 +613,32 @@ pub fn is_official_environment_block(text: &str) -> bool {
     in_env_section && (strong_hits >= 1 || secondary_hits >= 2)
 }
 
+#[inline]
+fn is_invisible_unicode_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+    )
+}
+
+#[inline]
+pub(crate) fn strip_invisible_unicode_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() || !text.chars().any(is_invisible_unicode_char) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .filter(|&c| !is_invisible_unicode_char(c))
+            .collect(),
+    )
+}
+
 pub fn strip_invisible_unicode(text: &str) -> String {
-    text.chars()
-        .filter(|&c| {
-            !matches!(
-                c,
-                '\u{00AD}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{FEFF}'
-            )
-        })
-        .collect()
+    strip_invisible_unicode_cow(text).into_owned()
 }
 
 fn normalize_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -1034,58 +1092,77 @@ pub fn verify_direct_claude_code_headers(headers: &HeaderMap, require_code_beta:
 }
 
 pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
-    let text = strip_invisible_unicode(raw_text);
+    let text = strip_invisible_unicode_cow(raw_text);
     if text.trim().is_empty() {
         return None;
     }
-    if CLONE_OMP_1.is_match(&text)
-        || CLONE_OMP_2.is_match(&text)
-        || CLONE_OMP_3.is_match(&text)
-        || (text.to_ascii_lowercase().contains("<system-conventions>")
-            && (text.to_ascii_lowercase().contains("<workstation>")
-                || text.to_ascii_lowercase().contains("oh my pi")))
-        || (CLONE_OMP_4.is_match(&text) && CLONE_OMP_5.is_match(&text))
-        || CLONE_OMP_6.is_match(&text)
+    let s: &str = &text;
+
+    let mut mask: u32 = 0;
+    for m in AC_CLONE_PREFILTER.find_iter(s) {
+        mask |= 1u32 << m.pattern().as_usize();
+    }
+
+    // Check case-sensitive ROLE/PROJECT headings only when both uppercase words appear.
+    let has_role_project = memchr::memmem::find(s.as_bytes(), b"ROLE").is_some()
+        && memchr::memmem::find(s.as_bytes(), b"PROJECT").is_some();
+
+    if mask == 0 && !has_role_project {
+        return None;
+    }
+
+    // Priority order matches original `text_matches_clone_signature` verbatim.
+    if ((mask & (1 << 0)) != 0 && CLONE_OMP_1.is_match(s))
+        || ((mask & (1 << 1)) != 0 && CLONE_OMP_2.is_match(s))
+        || ((mask & ((1 << 2) | (1 << 4))) == ((1 << 2) | (1 << 4)) && CLONE_OMP_3.is_match(s))
+        || ((mask & (1 << 3)) != 0 && (mask & ((1 << 4) | (1 << 5))) != 0)
+        || (has_role_project && CLONE_OMP_4.is_match(s) && CLONE_OMP_5.is_match(s))
+        || ((mask & ((1 << 5) | (1 << 6) | (1 << 7))) != 0 && CLONE_OMP_6.is_match(s))
     {
         return Some("omp");
     }
-    if CLONE_PI_1.is_match(&text) || text.contains("__pi_deferred_placeholder__") {
+    if ((mask & (1 << 8)) != 0 && CLONE_PI_1.is_match(s))
+        || ((mask & (1 << 9)) != 0 && s.contains("__pi_deferred_placeholder__"))
+    {
         return Some("pi");
     }
-    if CLONE_OPENCODE.is_match(&text) {
+    if (mask & (1 << 10)) != 0 && CLONE_OPENCODE.is_match(s) {
         return Some("opencode");
     }
-    if CLONE_OPENCLAW_1.is_match(&text)
-        || CLONE_OPENCLAW_2.is_match(&text)
-        || CLONE_OPENCLAW_3.is_match(&text)
-        || CLONE_OPENCLAW_4.is_match(&text)
+    if (mask & (1 << 11)) != 0
+        && (CLONE_OPENCLAW_1.is_match(s)
+            || CLONE_OPENCLAW_2.is_match(s)
+            || CLONE_OPENCLAW_3.is_match(s)
+            || CLONE_OPENCLAW_4.is_match(s))
     {
         return Some("openclaw");
     }
-    if CLONE_HERMES_1.is_match(&text)
-        || CLONE_HERMES_2.is_match(&text)
-        || CLONE_HERMES_3.is_match(&text)
+    if ((mask & (1 << 12)) != 0 && CLONE_HERMES_1.is_match(s))
+        || ((mask & (1 << 13)) != 0 && (CLONE_HERMES_2.is_match(s) || CLONE_HERMES_3.is_match(s)))
     {
         return Some("hermes");
     }
-    if CLONE_CODEX_1.is_match(&text) || CLONE_CODEX_2.is_match(&text) {
+    if ((mask & (1 << 14)) != 0 && CLONE_CODEX_1.is_match(s))
+        || ((mask & (1 << 15)) != 0 && CLONE_CODEX_2.is_match(s))
+    {
         return Some("codex");
     }
-    if CLONE_CLINE.is_match(&text) {
+    if (mask & ((1 << 16) | (1 << 17) | (1 << 18))) != 0 && CLONE_CLINE.is_match(s) {
         return Some("cline");
     }
-    if CLONE_DEEPSEEK.is_match(&text) {
+    if (mask & (1 << 19)) != 0 && CLONE_DEEPSEEK.is_match(s) {
         return Some("deepseek_harness");
     }
-    if CLONE_KELI_1.is_match(&text) || CLONE_KELI_2.is_match(&text) {
+    if (mask & (1 << 20)) != 0 && (CLONE_KELI_1.is_match(s) || CLONE_KELI_2.is_match(s)) {
         return Some("keli_agent");
     }
-    if CLONE_TOONFLOW.is_match(&text) {
+    if (mask & (1 << 21)) != 0 && CLONE_TOONFLOW.is_match(s) {
         return Some("toonflow");
     }
-    if CLONE_CODEBUDDY_1.is_match(&text)
-        || CLONE_CODEBUDDY_2.is_match(&text)
-        || CLONE_CODEBUDDY_3.is_match(&text)
+    if (mask & ((1 << 22) | (1 << 23))) != 0
+        && (CLONE_CODEBUDDY_1.is_match(s)
+            || CLONE_CODEBUDDY_2.is_match(s)
+            || CLONE_CODEBUDDY_3.is_match(s))
     {
         return Some("codebuddy");
     }
@@ -1104,9 +1181,9 @@ pub(crate) fn is_cowork_application_details_block(text: &str) -> bool {
         || is_desktop_agent_application_details_block(t)
 }
 
+#[inline]
 fn starts_with_billing_header(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.starts_with("x-anthropic-billing-header:")
+    starts_with_ignore_ascii_case(text, "x-anthropic-billing-header:")
 }
 
 fn is_official_local_agent_subagent_block(text: &str) -> bool {
@@ -1268,17 +1345,32 @@ fn detect_clone_harness_map(h: &BTreeMap<String, String>, body: &Value) -> Optio
     if blocks.is_empty() {
         return None;
     }
-    let cleaned: Vec<String> = blocks.iter().map(|b| strip_invisible_unicode(b)).collect();
+    let cleaned: Vec<Cow<'_, str>> = blocks
+        .iter()
+        .map(|b| strip_invisible_unicode_cow(b))
+        .collect();
     for block in &cleaned {
         if let Some(hit) = text_matches_clone_signature(block) {
             return Some(hit);
         }
     }
-    let combined = cleaned.join("\n");
-    if let Some(hit) = text_matches_clone_signature(&combined) {
-        return Some(hit);
-    }
-    if LOCAL_AGENT_EP_RE.is_match(&combined) {
+    let combined: Cow<'_, str> = if cleaned.len() == 1 {
+        Cow::Borrowed(cleaned[0].as_ref())
+    } else {
+        let joined: String = cleaned
+            .iter()
+            .map(Cow::as_ref)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(hit) = text_matches_clone_signature(&joined) {
+            return Some(hit);
+        }
+        Cow::Owned(joined)
+    };
+    if contains_ignore_ascii_case(&combined, "local-agent") && LOCAL_AGENT_EP_RE.is_match(&combined)
+    {
+        let cleaned_owned: Vec<String> = cleaned.into_iter().map(Cow::into_owned).collect();
+        let cleaned = cleaned_owned;
         if has_verified_desktop_headers_map(h) {
             return None;
         }
@@ -1996,6 +2088,285 @@ fn replace_first_cch_value(raw_str: &str, cch_val: &str) -> Option<String> {
     None
 }
 
+#[inline]
+fn find_first_cch_span_bytes(raw: &[u8], cch_val: &str) -> Option<(usize, usize)> {
+    let val_bytes = cch_val.as_bytes();
+    if val_bytes.len() != 5 || raw.len() < 9 {
+        return None;
+    }
+    let mut pos = 0usize;
+    while pos + 9 <= raw.len() {
+        let Some(rel) = memchr::memchr2(b'c', b'C', &raw[pos..raw.len() - 8]) else {
+            return None;
+        };
+        let idx = pos + rel;
+        if raw[idx..idx + 4].eq_ignore_ascii_case(b"cch=")
+            && raw[idx + 4..idx + 9].eq_ignore_ascii_case(val_bytes)
+        {
+            let before_ok =
+                idx == 0 || (!raw[idx - 1].is_ascii_alphanumeric() && raw[idx - 1] != b'_');
+            let end = idx + 9;
+            let after_ok = end < raw.len()
+                && matches!(raw[end], b';' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\\');
+            if before_ok && after_ok {
+                return Some((idx + 4, end));
+            }
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+/// Computes `xxh64(bytes_with_cch_reset, CCH_XXH64_SEED)` and
+/// `xxh64(project_billing_fields(bytes_with_cch_reset), CCH_XXH64_SEED)` directly on
+/// compact UTF-8 JSON bytes without cloning the DOM or copying the body string.
+fn streaming_cch_hashes_on_raw_bytes(
+    raw: &[u8],
+    cch_val_start: usize,
+    cch_val_end: usize,
+) -> (u64, Option<u64>) {
+    // 1. Unprojected reset hash: raw[..cch_val_start] + b"00000" + raw[cch_val_end..]
+    let mut h_unproj = Xxh64Hasher::new(CCH_XXH64_SEED);
+    h_unproj.update(&raw[..cch_val_start]);
+    h_unproj.update(CCH_PLACEHOLDER.as_bytes());
+    h_unproj.update(&raw[cch_val_end..]);
+    let unproj_hash = h_unproj.finish();
+
+    // 2. Projected reset hash: collect exact byte-cut ranges for `"model":"..."`, `"fallbacks":[...]`,
+    //    `"fallback_credit_token":"..."`, `"max_tokens":<digits>` on the compact stream.
+    //    Notice `clear_model_values` replaces value inside `"model":"..."` with empty string,
+    //    while `strip_*` cuts the key/value + one adjacent comma. If any special cut spans
+    //    overlap or interact across adjacent commas, fall back to `None` so caller uses DOM path.
+    let mut cuts: smallvec::SmallVec<[(usize, usize); 8]> = smallvec::SmallVec::new();
+
+    // 2a. All `"model":"..."` value interiors (note: value interior never removes a comma).
+    let model_needle = b"\"model\":\"";
+    let mut search = 0usize;
+    while let Some(rel) = memchr::memmem::find(&raw[search..], model_needle) {
+        let j = search + rel;
+        let val_start = j + model_needle.len();
+        let mut k = val_start;
+        while k < raw.len() {
+            if raw[k] == b'\\' && k + 1 < raw.len() {
+                k += 2;
+                continue;
+            }
+            if raw[k] == b'"' {
+                break;
+            }
+            k += 1;
+        }
+        if k > val_start {
+            cuts.push((val_start, k));
+        }
+        search = k;
+    }
+
+    // Helper for single-occurrence `cut_json_segment` keys on compact JSON.
+    let mut add_cut_segment = |mut s: usize, mut e: usize| -> bool {
+        if e < raw.len() && raw[e] == b',' {
+            e += 1;
+        } else if s > 0 && raw[s - 1] == b',' {
+            s -= 1;
+        }
+        cuts.push((s, e));
+        true
+    };
+
+    // 2b. `"fallbacks":[...]`
+    let fb_needle = b"\"fallbacks\":[";
+    if let Some(j) = memchr::memmem::find(raw, fb_needle) {
+        let mut i = j + fb_needle.len() - 1;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        while i < raw.len() {
+            let c = raw[i];
+            if in_str {
+                if c == b'"' && !esc {
+                    in_str = false;
+                } else if c == b'\\' {
+                    esc = !esc;
+                } else {
+                    esc = false;
+                }
+            } else if c == b'"' {
+                in_str = true;
+            } else if c == b'[' {
+                depth += 1;
+            } else if c == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    add_cut_segment(j, i + 1);
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // 2c. `"fallback_credit_token":"..."`
+    let fct_needle = b"\"fallback_credit_token\":\"";
+    if let Some(j) = memchr::memmem::find(raw, fct_needle) {
+        let mut k = j + fct_needle.len();
+        while k < raw.len() {
+            if raw[k] == b'\\' && k + 1 < raw.len() {
+                k += 2;
+                continue;
+            }
+            if raw[k] == b'"' {
+                add_cut_segment(j, k + 1);
+                break;
+            }
+            k += 1;
+        }
+    }
+
+    // 2d. `"max_tokens":<digits>`
+    let mt_needle = b"\"max_tokens\":";
+    if let Some(j) = memchr::memmem::find(raw, mt_needle) {
+        let mut k = j + mt_needle.len();
+        if k < raw.len() && raw[k].is_ascii_digit() {
+            while k < raw.len() && raw[k].is_ascii_digit() {
+                k += 1;
+            }
+            add_cut_segment(j, k);
+        }
+    }
+
+    cuts.sort_unstable_by_key(|&(s, _)| s);
+
+    // Ensure no cut overlaps with another cut, directly touches another cut (comma-chain edge case),
+    // or overlaps with the cch_val span.
+    for w in cuts.windows(2) {
+        if w[0].1 >= w[1].0 {
+            return (unproj_hash, None);
+        }
+    }
+    for &(s, e) in &cuts {
+        if !(e <= cch_val_start || s >= cch_val_end) {
+            return (unproj_hash, None);
+        }
+    }
+
+    // Stream raw bytes with cuts skipped and cch_val replaced by "00000".
+    let mut h_proj = Xxh64Hasher::new(CCH_XXH64_SEED);
+    let mut cursor = 0usize;
+    let mut cch_emitted = false;
+    let feed_range = |h: &mut Xxh64Hasher, start: usize, end: usize, cch_emitted: &mut bool| {
+        if start >= end {
+            return;
+        }
+        if !*cch_emitted && cch_val_start >= start && cch_val_end <= end {
+            h.update(&raw[start..cch_val_start]);
+            h.update(CCH_PLACEHOLDER.as_bytes());
+            h.update(&raw[cch_val_end..end]);
+            *cch_emitted = true;
+        } else {
+            h.update(&raw[start..end]);
+        }
+    };
+    for &(s, e) in &cuts {
+        feed_range(&mut h_proj, cursor, s, &mut cch_emitted);
+        cursor = e;
+    }
+    feed_range(&mut h_proj, cursor, raw.len(), &mut cch_emitted);
+    (unproj_hash, Some(h_proj.finish()))
+}
+
+#[inline]
+fn cch_matches_u64(hash: u64, cch_val: &str) -> bool {
+    let want = u64::from_str_radix(cch_val, 16).ok();
+    want == Some(hash & 0xfffff)
+}
+
+#[inline]
+fn raw_bytes_look_strictly_compact_no_u_escape(raw: &[u8]) -> bool {
+    if memchr::memmem::find(raw, b"\\u").is_some() || memchr::memchr2(b'\n', b'\r', raw).is_some() {
+        return false;
+    }
+    // Quick check: if there is a space right after ':' or ',' outside strings it may be pretty-printed.
+    let mut in_str = false;
+    let mut esc = false;
+    for &b in raw {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_raw_body_cch_cached(raw_bytes: &[u8], cch_val: &str) -> bool {
+    let mut cch_key = [0u8; 5];
+    if cch_val.len() == 5 {
+        cch_key.copy_from_slice(cch_val.as_bytes());
+    }
+    let h1 = xxh64(raw_bytes, 0);
+    let h2 = xxh64(raw_bytes, 0x9e37_79b9_7f4a_7c15);
+    let cache_key = (h1, h2, raw_bytes.len(), cch_key);
+    {
+        let cache = CCH_VERIFY_CACHE.lock();
+        if let Some(&hit) = cache.get(&cache_key) {
+            return hit;
+        }
+    }
+
+    let mut matched = false;
+    if let Some((cch_s, cch_e)) = find_first_cch_span_bytes(raw_bytes, cch_val) {
+        let (unproj_h, proj_h) = streaming_cch_hashes_on_raw_bytes(raw_bytes, cch_s, cch_e);
+        if cch_matches_u64(unproj_h, cch_val)
+            || proj_h.is_some_and(|ph| cch_matches_u64(ph, cch_val))
+        {
+            matched = true;
+        } else if proj_h.is_none() || !raw_bytes_look_strictly_compact_no_u_escape(raw_bytes) {
+            if let Some((projected, compact_reset)) = project_claude_code_cch_text(raw_bytes) {
+                if compute_claude_code_cch(projected.as_bytes()) == cch_val
+                    || compute_claude_code_cch(compact_reset.as_bytes()) == cch_val
+                {
+                    matched = true;
+                }
+            }
+        }
+    } else if let Some((projected, compact_reset)) = project_claude_code_cch_text(raw_bytes) {
+        if compute_claude_code_cch(projected.as_bytes()) == cch_val
+            || compute_claude_code_cch(compact_reset.as_bytes()) == cch_val
+        {
+            matched = true;
+        }
+    }
+
+    if !matched && !raw_bytes_look_strictly_compact_no_u_escape(raw_bytes) {
+        let raw_str = String::from_utf8_lossy(raw_bytes);
+        if let Some(reset) = replace_first_cch_value(&raw_str, cch_val) {
+            let projected = project_billing_fields(&reset);
+            if compute_claude_code_cch(projected.as_bytes()) == cch_val
+                || compute_claude_code_cch(reset.as_bytes()) == cch_val
+            {
+                matched = true;
+            }
+        }
+    }
+
+    {
+        let mut cache = CCH_VERIFY_CACHE.lock();
+        if cache.len() >= CCH_VERIFY_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(cache_key, matched);
+    }
+    matched
+}
+
 /// Verify an inbound `x-anthropic-billing-header` anchored at start of `system[0]`.
 pub fn verify_billing_header(
     system: Option<&Value>,
@@ -2015,10 +2386,10 @@ pub fn verify_billing_header(
     }
     let first_raw = &blocks[0];
     if !starts_with_billing_header(first_raw) {
-        if blocks.iter().any(|b| {
-            b.to_ascii_lowercase()
-                .contains("x-anthropic-billing-header")
-        }) {
+        if blocks
+            .iter()
+            .any(|b| contains_ignore_ascii_case(b, "x-anthropic-billing-header"))
+        {
             base.unanchored_billing = true;
         }
         return base;
@@ -2075,25 +2446,7 @@ pub fn verify_billing_header(
             base.fail_reasons
                 .push(CompactString::const_new("cch_invalid"));
         } else if let Some(raw_bytes) = raw_body_bytes {
-            let mut matched = false;
-            if let Some((projected, compact_reset)) = project_claude_code_cch_text(raw_bytes) {
-                if compute_claude_code_cch(projected.as_bytes()) == cch_val
-                    || compute_claude_code_cch(compact_reset.as_bytes()) == cch_val
-                {
-                    matched = true;
-                }
-            }
-            if !matched {
-                let raw_str = String::from_utf8_lossy(raw_bytes);
-                if let Some(reset) = replace_first_cch_value(&raw_str, cch_val) {
-                    let projected = project_billing_fields(&reset);
-                    if compute_claude_code_cch(projected.as_bytes()) == cch_val
-                        || compute_claude_code_cch(reset.as_bytes()) == cch_val
-                    {
-                        matched = true;
-                    }
-                }
-            }
+            let matched = verify_raw_body_cch_cached(raw_bytes, cch_val);
             if matched {
                 base.cch_verified = true;
             } else {
@@ -2165,10 +2518,7 @@ fn find_security_monitor_system_block(system: Option<&Value>) -> bool {
 
 fn classify_system_text(text: &str) -> &'static str {
     let t = text;
-    if t.trim_start()
-        .to_ascii_lowercase()
-        .starts_with("x-anthropic-billing-header:")
-    {
+    if starts_with_ignore_ascii_case(t.trim_start(), "x-anthropic-billing-header:") {
         return "billing";
     }
     let trimmed = t.trim();
@@ -2221,9 +2571,10 @@ fn is_official_agent_prompt_text(text: &str) -> bool {
     if t.contains("# Doing tasks") && t.contains("# Tone and style") {
         return true;
     }
-    if t.to_ascii_lowercase()
-        .contains("you are an interactive agent that helps users with software engineering tasks")
-    {
+    if contains_ignore_ascii_case(
+        t,
+        "you are an interactive agent that helps users with software engineering tasks",
+    ) {
         return true;
     }
     t.contains("Help the user complete the current request")
@@ -2298,14 +2649,46 @@ fn is_direct_title_system_blocks(blocks: &[String], anchor_idx: usize) -> bool {
         && is_official_title_block(&blocks[anchor_idx + 1])
 }
 
+#[inline]
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    let mut pos = 0usize;
+    let limit = h.len() - n.len();
+    while pos <= limit {
+        let Some(rel) = memchr::memchr2(first_lo, first_hi, &h[pos..=limit]) else {
+            return false;
+        };
+        let idx = pos + rel;
+        if h[idx..idx + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
 fn is_pure_billing_line_block(text: &str) -> bool {
-    let non_empty: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    !non_empty.is_empty()
-        && non_empty.iter().all(|l| {
-            l.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("x-anthropic-billing-header:")
-        })
+    let mut saw_any = false;
+    for l in text.lines() {
+        let trimmed = l.trim_start();
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        saw_any = true;
+        if !starts_with_ignore_ascii_case(trimmed, "x-anthropic-billing-header:") {
+            return false;
+        }
+    }
+    saw_any
 }
 
 pub fn is_foreign_official_system_block(
@@ -2322,11 +2705,7 @@ pub fn is_foreign_official_system_block(
     if is_pure_billing_line_block(text) {
         return false;
     }
-    if text
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("x-anthropic-billing-header:")
-    {
+    if starts_with_ignore_ascii_case(text.trim_start(), "x-anthropic-billing-header:") {
         let rest: String = text.lines().skip(1).collect::<Vec<_>>().join("\n");
         let rest_trimmed = rest.trim();
         if !rest_trimmed.is_empty() && !is_official_agent_prompt_text(rest_trimmed) {

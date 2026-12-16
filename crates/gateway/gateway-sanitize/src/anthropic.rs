@@ -32,6 +32,7 @@
 //!      every reverse mapping into `draft.id_map`.
 
 use crate::{PlatformPreSanitizer, SanitizeError};
+use aho_corasick::AhoCorasick;
 use gateway_ir::{
     AttemptDraft, ClientOrigin, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock,
     FlatItem, FlatRole, FlatTextVisitor, InlineToolOp, OfficialCcOriginTier, SealedBlob,
@@ -467,6 +468,146 @@ static RE_COMPETITOR_VENDOR_ORG: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RE_BARE_PI_AGENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bpi\b").unwrap());
+
+static AC_ANTHROPIC_BRAND_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            // Competitor harnesses & explicit vendors
+            "-harness",
+            "hermes",
+            "openclaw",
+            "clawdbot",
+            "moltbot",
+            "opencode",
+            "codebuddy",
+            "workbuddy",
+            "t3",
+            "trae",
+            "marscode",
+            "qoder",
+            "tongyi",
+            "qwen",
+            "comate",
+            "kimi",
+            "iflycode",
+            "autoglm",
+            "auto glm",
+            "auto\tglm",
+            "codegeex",
+            "codegex",
+            "cloudbase",
+            "codearts",
+            "longcat",
+            "kwaipilot",
+            "codeflicker",
+            "manus",
+            "windsurf",
+            "codeium",
+            "cline",
+            "roo ",
+            "roo\t",
+            "kilo ",
+            "kilo\t",
+            "aider",
+            "kiro",
+            "augment",
+            "devin",
+            "factory",
+            "copilot",
+            "codex",
+            "cursor",
+            "antigravity",
+            "gemini",
+            "oh-my-pi",
+            "pi-coding",
+            "pi",
+            "nous",
+            // Proprietary models & competitor vendor orgs
+            "chatgpt",
+            "gpt",
+            "grok",
+            "openai",
+            "o1",
+            "o3",
+            "o4",
+            "google",
+            "deepmind",
+            "vertex",
+            "bytedance",
+            "tencent",
+            "xiaomi",
+            "huawei",
+            "alibaba",
+            "cohere",
+            "xai",
+            "stepfun",
+            "baichuan",
+            "moonshot",
+            "zhipu",
+            "mistral",
+            "baidu",
+            "meta",
+            "minimax",
+            "01.ai",
+            "z.ai",
+            "nvidia",
+            // Open-source models
+            "deepseek",
+            "qwq",
+            "chatglm",
+            "glm-",
+            "abab",
+            "llama",
+            "mixtral",
+            "codestral",
+            "devstral",
+            "doubao",
+            "hunyuan",
+            "ernie",
+            "wenxin",
+            "yi-",
+            "internlm",
+            "gemma",
+            "phi ",
+            "phi\t",
+            "phi-",
+            "command ",
+            "command\t",
+            "command-",
+            "nemotron",
+            "falcon",
+            "starcoder",
+            "mimo",
+            "pangu",
+            "step-",
+            "seed-",
+            // CJK brands & models
+            "深度求索",
+            "月之暗面",
+            "智谱",
+            "稀宇",
+            "海螺",
+            "零一万物",
+            "阶跃星辰",
+            "百川",
+            "百度",
+            "通义",
+            "阿里",
+            "豆包",
+            "字节跳动",
+            "腾讯",
+            "混元",
+            "小米",
+            "华为",
+            "盘古",
+            "文心",
+            "书生浦语",
+            "美团",
+            "快手",
+        ])
+        .unwrap()
+});
 
 static RE_OPEN_SOURCE_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -1210,9 +1351,9 @@ fn sanitize_brand_sentence<'a>(sentence: &'a str, cfg: &AnthropicSanitizerConfig
     if trimmed.is_empty()
         || trimmed.ends_with('?')
         || trimmed.ends_with('？')
-        || trimmed
-            .to_ascii_lowercase()
-            .starts_with("x-anthropic-billing-header:")
+        || (trimmed.len() >= 27
+            && trimmed.as_bytes()[..27].eq_ignore_ascii_case(b"x-anthropic-billing-header:"))
+        || !AC_ANTHROPIC_BRAND_PREFILTER.is_match(trimmed)
     {
         return Cow::Borrowed(sentence);
     }
@@ -1610,7 +1751,9 @@ fn sanitize_brand_text_slice_for_track<'a>(
     if text.is_empty() || !cfg.enabled {
         return Cow::Borrowed(text);
     }
-    let mut current: Cow<'a, str> = if cfg.clean_competitor_brands || cfg.clean_open_source_models {
+    let mut current: Cow<'a, str> = if (cfg.clean_competitor_brands || cfg.clean_open_source_models)
+        && AC_ANTHROPIC_BRAND_PREFILTER.is_match(text)
+    {
         let mut out = String::new();
         let mut prev = 0usize;
         let mut any_changed = false;
@@ -1692,10 +1835,17 @@ fn extract_anchored_tag_inner_ranges(text: &str) -> Vec<(usize, usize)> {
         let inner_start = m.end();
         // Match `</<tag_name>` case-insensitively (allowing optional ` id="..."` on closing tag).
         let close_prefix = format!("</{}", tag_name.to_ascii_lowercase());
-        let tail_lower = text[inner_start..].to_ascii_lowercase();
+        let close_bytes = close_prefix.as_bytes();
+        let tail_bytes = &text.as_bytes()[inner_start..];
         let mut found_close: Option<(usize, usize)> = None;
         let mut search_rel = 0usize;
-        while let Some(rel) = tail_lower[search_rel..].find(&close_prefix) {
+        while search_rel + close_bytes.len() <= tail_bytes.len() {
+            let Some(rel) = tail_bytes[search_rel..]
+                .windows(close_bytes.len())
+                .position(|w| w.eq_ignore_ascii_case(close_bytes))
+            else {
+                break;
+            };
             let cand_start = inner_start + search_rel + rel;
             let after_name = &text[cand_start + close_prefix.len()..];
             if let Some(gt_rel) = after_name.find('>') {
@@ -2539,46 +2689,101 @@ impl AnthropicPreSanitizer {
                 }
             });
 
-        // Tracks 1 & 2 (non-anchored, strictly `< leading_end`) + Track 3 (`tools[].description`)
-        let scope = TextVisitorScope {
-            visit_directives: has_prompt_work,
-            include_official_harness_directives: false,
-            visit_items: has_prompt_work,
-            visit_tool_call_args: false,
-            visit_tool_result_output: false,
-            visit_unsigned_thinking: false,
-            visit_tools: has_tools_work,
-            only_system_context: false,
-            only_leading: false,
-            fence_protection: FenceProtectionMode::FencedAndInline,
+        // Tracks 1 & 2 (non-anchored, strictly `< leading_end`) + Track 3 (`tools[].description`).
+        // Fast pre-check skips fence protection and COW cloning for texts with no brand stems when
+        // no custom rules are configured, and never scans non-leading items `>= leading_end`.
+        let has_custom = !cfg.custom_rules.is_empty();
+        let needs_fence_pass = |text: &str| -> bool {
+            !text.is_empty() && (has_custom || AC_ANTHROPIC_BRAND_PREFILTER.is_match(text))
         };
-        let visitor = FlatTextVisitor::new(scope);
-        visitor.visit_draft(draft, |slot, slice| match slot {
-            TextSlotKind::Directive {
-                origin: DirectiveOrigin::CustomSystem,
-                position,
-                ..
-            } if has_prompt_work
-                && match position {
+
+        if has_prompt_work {
+            let mut dir_edits: Vec<(usize, String)> = Vec::new();
+            for (idx, dir) in draft.directives().iter().enumerate() {
+                if dir.origin != DirectiveOrigin::CustomSystem {
+                    continue;
+                }
+                let in_leading = match dir.position {
                     DirectivePos::Leading => true,
                     DirectivePos::AfterItem(anchor_idx) => anchor_idx < leading_end,
-                } =>
-            {
-                sanitize_brand_text_slice_for_track(slice, cfg, false)
+                };
+                if !in_leading || !needs_fence_pass(&dir.text) {
+                    continue;
+                }
+                if let Cow::Owned(updated) = transform_with_protection(
+                    &dir.text,
+                    FenceProtectionMode::FencedAndInline,
+                    |s| sanitize_brand_text_slice_for_track(s, cfg, false),
+                ) && updated != dir.text
+                {
+                    dir_edits.push((idx, updated));
+                }
             }
-            TextSlotKind::ItemText {
-                index,
-                role: FlatRole::User,
-                is_leading: true,
-                ..
-            } if has_prompt_work && Some(index) != final_leading_user_text_idx => {
-                sanitize_brand_text_slice_for_track(slice, cfg, false)
+            if !dir_edits.is_empty() {
+                let dirs = draft.directives_mut();
+                for (idx, updated) in dir_edits {
+                    dirs[idx].text = updated;
+                }
             }
-            TextSlotKind::ToolDescription { .. } if has_tools_work => {
-                sanitize_brand_text_slice_for_track(slice, cfg, true)
+
+            let mut item_edits: Vec<(usize, String)> = Vec::new();
+            for (idx, item) in draft.items()[..leading_end].iter().enumerate() {
+                if item.readonly_protected
+                    || item.role != FlatRole::User
+                    || Some(idx) == final_leading_user_text_idx
+                {
+                    continue;
+                }
+                if let FlatBlock::Text {
+                    text,
+                    signature: None,
+                    ..
+                } = &item.block
+                    && needs_fence_pass(text)
+                {
+                    if let Cow::Owned(updated) =
+                        transform_with_protection(text, FenceProtectionMode::FencedAndInline, |s| {
+                            sanitize_brand_text_slice_for_track(s, cfg, false)
+                        })
+                        && updated != *text
+                    {
+                        item_edits.push((idx, updated));
+                    }
+                }
             }
-            _ => Cow::Borrowed(slice),
-        });
+            if !item_edits.is_empty() {
+                let items = draft.items_mut();
+                for (idx, updated) in item_edits {
+                    if let FlatBlock::Text { text, .. } = &mut items[idx].block {
+                        *text = updated;
+                    }
+                }
+            }
+        }
+
+        if has_tools_work {
+            let mut tool_edits: Vec<(usize, String)> = Vec::new();
+            for (idx, tool) in draft.tools().iter().enumerate() {
+                if let Some(desc) = tool.description.as_deref()
+                    && needs_fence_pass(desc)
+                {
+                    if let Cow::Owned(updated) =
+                        transform_with_protection(desc, FenceProtectionMode::FencedAndInline, |s| {
+                            sanitize_brand_text_slice_for_track(s, cfg, true)
+                        })
+                        && updated != desc
+                    {
+                        tool_edits.push((idx, updated));
+                    }
+                }
+            }
+            if !tool_edits.is_empty() {
+                let tools = draft.tools_mut();
+                for (idx, updated) in tool_edits {
+                    tools[idx].description = Some(updated);
+                }
+            }
+        }
 
         // Track 2b: Anchored `<system*>` / `<identity*>` / `<system-reminder*>` on the final
         // leading real user text item (preserving code fences INSIDE each anchored region while
@@ -3264,7 +3469,9 @@ impl PlatformPreSanitizer for AnthropicPreSanitizer {
     }
 
     fn sanitize(&self, draft: &mut AttemptDraft, ctx: &SlotContext) -> Result<(), SanitizeError> {
-        self.sanitize_with_config(draft, ctx, &AnthropicSanitizerConfig::default())
+        self.sanitize_with_config(draft, ctx, &AnthropicSanitizerConfig::default())?;
+        ensure_anthropic_canonical_tool_names(draft);
+        Ok(())
     }
 }
 
@@ -3665,6 +3872,47 @@ where
         }
     }
     None
+}
+
+fn ensure_anthropic_canonical_tool_names(draft: &mut AttemptDraft) {
+    let mut used: std::collections::HashSet<String> = draft
+        .tools()
+        .iter()
+        .filter(|t| t.server_tool_type.is_none())
+        .map(|t| draft.id_map.to_upstream_tool_name(t.name.trim()).to_owned())
+        .filter(|n| {
+            gateway_proto::is_valid_canonical_wire_tool_name(
+                n,
+                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+            )
+        })
+        .collect();
+    let pairs: Vec<(String, String)> = draft
+        .tools()
+        .iter()
+        .filter(|t| t.server_tool_type.is_none())
+        .filter_map(|t| {
+            let name = t.name.trim();
+            let cur = draft.id_map.to_upstream_tool_name(name);
+            if name.is_empty()
+                || gateway_proto::is_valid_canonical_wire_tool_name(
+                    cur,
+                    gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+                )
+            {
+                return None;
+            }
+            let mapped = gateway_proto::map_long_or_invalid_tool_name(
+                name,
+                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+                Some(&mut used),
+            );
+            (mapped != name).then(|| (name.to_owned(), mapped))
+        })
+        .collect();
+    for (orig, mapped) in pairs {
+        draft.id_map.record_tool_name(orig, mapped);
+    }
 }
 
 #[cfg(test)]
