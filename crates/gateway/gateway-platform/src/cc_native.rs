@@ -110,6 +110,7 @@ const BETA_COMPACT_20260904: &str = "compact-2026-09-04";
 const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15";
 const BETA_INLINE_TOOLS: &str = "inline-tools-2026-09-15";
 const BETA_TASK_BUDGETS: &str = "task-budgets-2026-03-13";
+const BETA_DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
 
 const DEFAULT_15_BETAS: &[&str] = &[
     BETA_CLAUDE_CODE,
@@ -596,6 +597,7 @@ impl CcNativeBuilder {
             .collect();
         if is_count_tokens {
             rejected_betas.insert(BETA_TOOL_PROVENANCE.to_owned());
+            rejected_betas.insert(BETA_DANGEROUS_TOOL_USE.to_owned());
         }
 
         // 4. Resolve subagent/request-class telemetry and thinking config & conditional feature betas.
@@ -659,6 +661,16 @@ impl CcNativeBuilder {
         if !is_count_tokens && draft.tools().is_empty() {
             active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_ADVANCED_TOOL_USE));
         }
+        if !is_count_tokens
+            && !rejected_betas.contains(BETA_DANGEROUS_TOOL_USE)
+            && (has_non_empty_safeguards(draft)
+                || inbound_has_anthropic_beta(draft, BETA_DANGEROUS_TOOL_USE))
+            && !active_betas
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(BETA_DANGEROUS_TOOL_USE))
+        {
+            active_betas.push(BETA_DANGEROUS_TOOL_USE.to_owned());
+        }
         if top_level_task_budget.is_some()
             && !rejected_betas.contains(BETA_TASK_BUDGETS)
             && !active_betas.iter().any(|b| b == BETA_TASK_BUDGETS)
@@ -689,6 +701,8 @@ impl CcNativeBuilder {
         let allow_context_mgmt = active_beta_lower.contains(BETA_CONTEXT_MGMT);
         let allow_diagnostics =
             active_beta_lower.contains(BETA_CACHE_DIAGNOSIS) && !is_legacy_haiku;
+        let allow_dangerous_tool_use =
+            !is_count_tokens && active_beta_lower.contains(BETA_DANGEROUS_TOOL_USE);
 
         let default_ttl = if !allow_extended_ttl {
             CacheTtl::FiveMin
@@ -1042,7 +1056,11 @@ impl CcNativeBuilder {
                     None
                 }
             });
-        let safeguards = draft.passthrough().safeguards.clone();
+        let safeguards = if allow_dangerous_tool_use {
+            draft.passthrough().safeguards.clone()
+        } else {
+            None
+        };
         let thread = extra.get("thread").filter(|v| !v.is_null()).cloned();
         let thread_id = extra.get("thread_id").filter(|v| !v.is_null()).cloned();
         let fallbacks = extra.get("fallbacks").filter(|v| !v.is_null()).cloned();
@@ -1171,6 +1189,34 @@ impl PlatformBuilder for CcNativeBuilder {
 // ============================================================================
 // Wire Headers & `anthropic-beta` Builders (`2.1.337` Capture Parity)
 // ============================================================================
+
+fn has_non_empty_safeguards(draft: &AttemptDraft) -> bool {
+    match draft.passthrough().safeguards.as_ref() {
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        _ => false,
+    }
+}
+
+fn inbound_has_anthropic_beta(draft: &AttemptDraft, target_beta: &str) -> bool {
+    let Some(inbound) = draft
+        .passthrough()
+        .extra_fields
+        .get("inbound_anthropic_betas")
+    else {
+        return false;
+    };
+    let matches_target = |raw: &str| {
+        raw.split(',')
+            .map(str::trim)
+            .any(|tok| tok.eq_ignore_ascii_case(target_beta))
+    };
+    match inbound {
+        Value::Array(items) => items.iter().filter_map(Value::as_str).any(matches_target),
+        Value::String(raw) => matches_target(raw),
+        _ => false,
+    }
+}
 
 fn draft_uses_advisor(draft: &AttemptDraft) -> bool {
     if draft.tools().iter().any(|t| {
@@ -11816,5 +11862,246 @@ mod tests {
         );
         assert!(out_aux.headers.get("x-claude-code-prompt-id").is_none());
         assert!(out_aux.payload.thinking.is_none());
+    }
+
+    #[test]
+    fn cc_native_dangerous_tool_use_beta_and_safeguards_parity() {
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-safeguards");
+
+        // 1. Non-empty array `safeguards` on `auto` model emits `dangerous-tool-use-2026-09-03` once
+        //    and preserves `payload.safeguards`.
+        let mut req_arr =
+            NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, "auto", true));
+        req_arr.items.push(FlatItem::user_text(0, "run safe check"));
+        req_arr.passthrough.safeguards = Some(json!([{ "type": "dangerous_tool_use" }]));
+        req_arr.after_parse();
+        let out_arr = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_arr)), &ctx)
+            .unwrap();
+        let arr_betas: Vec<&str> = out_arr
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(',')
+            .collect();
+        assert_eq!(
+            arr_betas
+                .iter()
+                .filter(|&&b| b == BETA_DANGEROUS_TOOL_USE)
+                .count(),
+            1,
+            "auto mode with array safeguards must emit {BETA_DANGEROUS_TOOL_USE}: {arr_betas:?}"
+        );
+        assert_eq!(
+            out_arr.payload.safeguards,
+            Some(json!([{ "type": "dangerous_tool_use" }]))
+        );
+
+        // 2. Non-empty object `safeguards` emits `dangerous-tool-use-2026-09-03` and preserves `payload.safeguards`.
+        let mut req_obj = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_obj.items.push(FlatItem::user_text(0, "run policy"));
+        req_obj.passthrough.safeguards = Some(json!({ "policy": "strict" }));
+        req_obj.after_parse();
+        let out_obj = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_obj)), &ctx)
+            .unwrap();
+        let obj_betas: Vec<&str> = out_obj
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(',')
+            .collect();
+        assert_eq!(
+            obj_betas
+                .iter()
+                .filter(|&&b| b == BETA_DANGEROUS_TOOL_USE)
+                .count(),
+            1,
+            "object safeguards must emit {BETA_DANGEROUS_TOOL_USE}: {obj_betas:?}"
+        );
+        assert_eq!(
+            out_obj.payload.safeguards,
+            Some(json!({ "policy": "strict" }))
+        );
+
+        // 3. Empty `safeguards` (`[]`, `{}`, `None`) never emits `dangerous-tool-use-2026-09-03`
+        //    and does not leak an orphan `safeguards` field without the beta.
+        for empty_sg in [None, Some(json!([])), Some(json!({}))] {
+            let mut req_empty = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-5-5",
+                true,
+            ));
+            req_empty
+                .items
+                .push(FlatItem::user_text(0, "no safeguards"));
+            req_empty.passthrough.safeguards = empty_sg.clone();
+            req_empty.after_parse();
+            let out_empty = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(req_empty)), &ctx)
+                .unwrap();
+            let empty_betas = out_empty
+                .headers
+                .get("anthropic-beta")
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                !empty_betas.contains(BETA_DANGEROUS_TOOL_USE),
+                "empty safeguards {empty_sg:?} must not emit {BETA_DANGEROUS_TOOL_USE}: {empty_betas}"
+            );
+            assert!(
+                out_empty.payload.safeguards.is_none(),
+                "empty safeguards {empty_sg:?} must not emit orphan payload.safeguards"
+            );
+        }
+
+        // 4. `count_tokens` omits `dangerous-tool-use-2026-09-03` and strips `payload.safeguards`
+        //    even when non-empty safeguards and inbound beta are present.
+        let mut req_ct = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            false,
+        ));
+        req_ct.semantics.is_count_tokens = true;
+        req_ct.items.push(FlatItem::user_text(0, "count tokens"));
+        req_ct.passthrough.safeguards = Some(json!([{ "type": "dangerous_tool_use" }]));
+        req_ct.passthrough.extra_fields.insert(
+            "inbound_anthropic_betas".to_owned(),
+            json!([BETA_DANGEROUS_TOOL_USE]),
+        );
+        req_ct.after_parse();
+        let out_ct = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_ct)), &ctx)
+            .unwrap();
+        let ct_betas = out_ct
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            !ct_betas.contains(BETA_DANGEROUS_TOOL_USE),
+            "count_tokens must omit {BETA_DANGEROUS_TOOL_USE}: {ct_betas}"
+        );
+        assert!(
+            out_ct.payload.safeguards.is_none(),
+            "count_tokens must strip payload.safeguards"
+        );
+
+        // 5. `sticky_rejected_betas` containing `dangerous-tool-use-2026-09-03` atomically strips
+        //    both the beta header and `payload.safeguards`.
+        let mut rej_ctx = ctx.clone();
+        rej_ctx.sticky_rejected_betas = vec!["DANGEROUS-TOOL-USE-2026-09-03".to_owned()];
+        let mut req_rej = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_rej.items.push(FlatItem::user_text(0, "rejected beta"));
+        req_rej.passthrough.safeguards = Some(json!([{ "type": "dangerous_tool_use" }]));
+        req_rej.passthrough.extra_fields.insert(
+            "inbound_anthropic_betas".to_owned(),
+            json!([BETA_DANGEROUS_TOOL_USE]),
+        );
+        req_rej.after_parse();
+        let out_rej = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_rej)), &rej_ctx)
+            .unwrap();
+        let rej_betas = out_rej
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            !rej_betas.contains(BETA_DANGEROUS_TOOL_USE),
+            "sticky_rejected_betas must omit {BETA_DANGEROUS_TOOL_USE}: {rej_betas}"
+        );
+        assert!(
+            out_rej.payload.safeguards.is_none(),
+            "sticky_rejected_betas must atomically strip payload.safeguards"
+        );
+
+        // 6. Inbound `anthropic-beta` carrying `dangerous-tool-use-2026-09-03` forwards it once
+        //    when not rejected (both Array and String forms, with or without safeguards).
+        let mut req_in_only = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_in_only
+            .items
+            .push(FlatItem::user_text(0, "inbound beta only"));
+        req_in_only.passthrough.extra_fields.insert(
+            "inbound_anthropic_betas".to_owned(),
+            json!([BETA_DANGEROUS_TOOL_USE]),
+        );
+        req_in_only.after_parse();
+        let out_in_only = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_in_only)), &ctx)
+            .unwrap();
+        let in_only_betas: Vec<&str> = out_in_only
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(',')
+            .collect();
+        assert_eq!(
+            in_only_betas
+                .iter()
+                .filter(|&&b| b == BETA_DANGEROUS_TOOL_USE)
+                .count(),
+            1
+        );
+        assert!(out_in_only.payload.safeguards.is_none());
+
+        let mut req_both = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_both
+            .items
+            .push(FlatItem::user_text(0, "inbound beta + safeguards"));
+        req_both.passthrough.safeguards = Some(json!([{ "type": "dangerous_tool_use" }]));
+        req_both.passthrough.extra_fields.insert(
+            "inbound_anthropic_betas".to_owned(),
+            json!(format!("claude-code-20250219,{BETA_DANGEROUS_TOOL_USE}")),
+        );
+        req_both.after_parse();
+        let out_both = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_both)), &ctx)
+            .unwrap();
+        let both_betas: Vec<&str> = out_both
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(',')
+            .collect();
+        assert_eq!(
+            both_betas
+                .iter()
+                .filter(|&&b| b == BETA_DANGEROUS_TOOL_USE)
+                .count(),
+            1,
+            "must not duplicate {BETA_DANGEROUS_TOOL_USE}: {both_betas:?}"
+        );
+        assert_eq!(
+            out_both.payload.safeguards,
+            Some(json!([{ "type": "dangerous_tool_use" }]))
+        );
     }
 }
