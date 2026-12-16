@@ -1034,6 +1034,9 @@ fn parse_responses_full(
     if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
         preview.push_system(inst);
         if !inst.is_empty() {
+            req.passthrough
+                .extra_fields
+                .insert("responses_has_instructions".to_owned(), Value::Bool(true));
             push_classified_directive(
                 inst,
                 DirectiveRole::System,
@@ -1312,7 +1315,13 @@ fn parse_responses_input_items(
                     .unwrap_or("user");
                 let r_lower = role_raw.to_ascii_lowercase();
                 if r_lower == "system" || r_lower == "developer" {
-                    let role_hint = if r_lower == "developer" {
+                    let has_top_level_inst = req
+                        .passthrough
+                        .extra_fields
+                        .get("responses_has_instructions")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let role_hint = if r_lower == "developer" || has_top_level_inst {
                         DirectiveRole::Developer
                     } else {
                         DirectiveRole::System
@@ -1746,6 +1755,8 @@ fn parse_responses_input_items(
             }
             "item_reference"
             | "local_shell_call_output"
+            | "shell_call_output"
+            | "apply_patch_call_output"
             | "computer_call_output"
             | "tool_search_output"
             | "video_metadata_call_output"
@@ -2490,7 +2501,8 @@ fn parse_responses_tool_choice(
         WireError::InvalidRequest("`tool_choice` must be string or object".into())
     })?;
     let ty = obj.get("type").and_then(Value::as_str).unwrap_or("").trim();
-    if ty == "allowed_tools" {
+    let ty_lower = ty.to_ascii_lowercase();
+    if ty_lower == "allowed_tools" {
         let submode = obj.get("mode").and_then(Value::as_str).unwrap_or("auto");
         let tools = obj
             .get("tools")
@@ -2546,6 +2558,12 @@ fn parse_responses_tool_choice(
             }
         }
         return Ok(ToolChoice::Tool { name: qname });
+    }
+    match ty_lower.as_str() {
+        "auto" | "custom" => return Ok(ToolChoice::Auto),
+        "none" => return Ok(ToolChoice::None),
+        "required" | "any" | "function" | "tool" => return Ok(ToolChoice::Any),
+        _ => {}
     }
     if !ty.is_empty() {
         return Ok(ToolChoice::Tool {
@@ -6087,5 +6105,84 @@ mod tests {
             parsed_both.facts.session_key.as_deref(),
             Some("conv_primary")
         );
+    }
+
+    #[test]
+    fn parse_responses_tool_choice_object_modes_map_to_enums_not_named_functions() {
+        let mut ns = BTreeMap::new();
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "auto"}), &mut ns).unwrap(),
+            ToolChoice::Auto
+        );
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "none"}), &mut ns).unwrap(),
+            ToolChoice::None
+        );
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "required"}), &mut ns).unwrap(),
+            ToolChoice::Any
+        );
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "any"}), &mut ns).unwrap(),
+            ToolChoice::Any
+        );
+        // Explicit function named "auto" must still parse as ToolChoice::Tool.
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "function", "name": "auto"}), &mut ns)
+                .unwrap(),
+            ToolChoice::Tool {
+                name: "auto".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn responses_shell_and_apply_patch_call_outputs_map_to_user_role() {
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "type": "message", "role": "user", "content": "run ls and patch file" },
+                { "type": "shell_call", "call_id": "sh_1", "action": { "commands": ["ls"] } },
+                { "type": "shell_call_output", "call_id": "sh_1", "output": "README.md" },
+                { "type": "apply_patch_call", "call_id": "ap_1", "operation": { "type": "update_file", "path": "a.txt", "diff": "+hi" } },
+                { "type": "apply_patch_call_output", "call_id": "ap_1", "status": "completed", "output": "ok" }
+            ]
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let req = OpenAiResponsesWireParser
+            .parse(&raw, &http::HeaderMap::new())
+            .unwrap();
+        assert_eq!(req.items.len(), 5);
+        assert_eq!(req.items[1].role, FlatRole::Assistant);
+        assert_eq!(req.items[2].role, FlatRole::User);
+        assert_eq!(req.items[3].role, FlatRole::Assistant);
+        assert_eq!(req.items[4].role, FlatRole::User);
+    }
+
+    #[test]
+    fn responses_top_level_instructions_with_leading_developer_sets_marker() {
+        let body = json!({
+            "model": "gpt-5.4",
+            "instructions": "Top-level instructions.",
+            "input": [
+                { "type": "message", "role": "developer", "content": "Workspace dev rules." },
+                { "type": "message", "role": "system", "content": "Extra input system." },
+                { "type": "message", "role": "user", "content": "hi" }
+            ]
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let req = OpenAiResponsesWireParser
+            .parse(&raw, &http::HeaderMap::new())
+            .unwrap();
+        assert_eq!(
+            req.passthrough
+                .extra_fields
+                .get("responses_has_instructions"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(req.directives.len(), 3);
+        assert_eq!(req.directives[0].role_hint, DirectiveRole::System);
+        assert_eq!(req.directives[1].role_hint, DirectiveRole::Developer);
+        assert_eq!(req.directives[2].role_hint, DirectiveRole::Developer);
     }
 }
