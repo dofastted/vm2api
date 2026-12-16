@@ -2105,6 +2105,9 @@ impl AnthropicPreSanitizer {
     ) -> Result<(), SanitizeError> {
         draft.preserve_thinking_signatures = cfg.preserve_thinking_signatures;
         self.strip_incompatible_signatures(draft, ctx);
+        // Runs before the API-Direct exemption and before slot boundary mapping so advisor pairing
+        // compares client-domain `srvtoolu_*` ids on every Anthropic channel.
+        strip_unreplayable_advisor_history(draft, ctx);
 
         // Hard exemption 1 (C2/C4): API-Direct never runs managed slot brand scrubbing,
         // persona rewrite, or slot boundary mapping, but MUST still filter incompatible
@@ -3298,6 +3301,182 @@ fn map_anthropic_opaque_tool_ids_in_place(
     }
 }
 
+enum AdvisorHistoryBlock<'a> {
+    ServerToolUse {
+        id: Option<&'a str>,
+    },
+    Result {
+        tool_use_id: Option<&'a str>,
+        well_formed: bool,
+        encrypted_content: Option<&'a str>,
+    },
+}
+
+fn classify_advisor_history_block<'a>(item: &'a FlatItem) -> Option<AdvisorHistoryBlock<'a>> {
+    let FlatBlock::Thinking {
+        sealed:
+            Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload,
+            }),
+        ..
+    } = &item.block
+    else {
+        return None;
+    };
+    let non_empty_str = |v: Option<&'a Value>| -> Option<&'a str> {
+        v.and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+    };
+    match payload.get("type").and_then(Value::as_str)? {
+        "server_tool_use" if payload.get("name").and_then(Value::as_str) == Some("advisor") => {
+            Some(AdvisorHistoryBlock::ServerToolUse {
+                id: non_empty_str(payload.get("id")),
+            })
+        }
+        "advisor_tool_result" => {
+            let content = payload.get("content");
+            let well_formed = match content.and_then(|c| c.get("type")).and_then(Value::as_str) {
+                Some("advisor_redacted_result") => {
+                    non_empty_str(content.and_then(|c| c.get("encrypted_content"))).is_some()
+                }
+                Some("advisor_result") => content
+                    .and_then(|c| c.get("text"))
+                    .is_some_and(Value::is_string),
+                Some("advisor_tool_result_error") => {
+                    non_empty_str(content.and_then(|c| c.get("error_code"))).is_some()
+                }
+                _ => false,
+            } && content.is_some_and(Value::is_object);
+            Some(AdvisorHistoryBlock::Result {
+                tool_use_id: non_empty_str(payload.get("tool_use_id")),
+                well_formed,
+                encrypted_content:
+                    gateway_proto::wire::anthropic::advisor_redacted_encrypted_content(payload),
+            })
+        }
+        "advisor_redacted_result" => {
+            let encrypted_content =
+                gateway_proto::wire::anthropic::advisor_redacted_encrypted_content(payload);
+            Some(AdvisorHistoryBlock::Result {
+                tool_use_id: non_empty_str(payload.get("tool_use_id")),
+                well_formed: encrypted_content.is_some(),
+                encrypted_content,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Computes which advisor history items must be dropped for `ctx` (`None` when nothing to drop).
+///
+/// An `advisor_tool_result` / `advisor_redacted_result` is dropped when the retry forces it
+/// (`needs_advisor_strip`), its `encrypted_content` is invalid / foreign / of unknown lineage
+/// after a switch or purify, its shape is malformed, or it has no preceding same-message
+/// `server_tool_use(name="advisor")`. Drops always remove the whole `srvtoolu_*` pair, and an
+/// advisor `server_tool_use` left without any result is dropped too (except inside a trailing
+/// assistant prefill, where `pause_turn` continuation can legitimately end on it).
+fn plan_advisor_history_strip(items: &[FlatItem], ctx: &SlotContext) -> Option<Vec<bool>> {
+    if !items
+        .iter()
+        .any(|it| classify_advisor_history_block(it).is_some())
+    {
+        return None;
+    }
+    let switched_or_purified = ctx.slot_switched || ctx.session_purified;
+    let mut drop = vec![false; items.len()];
+    let mut bad_ids: HashSet<&str> = HashSet::new();
+    let mut result_ids: HashSet<&str> = HashSet::new();
+    let mut run_server_ids: HashSet<&str> = HashSet::new();
+    let mut prev_role: Option<FlatRole> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if prev_role != Some(item.role) {
+            run_server_ids.clear();
+            prev_role = Some(item.role);
+        }
+        match classify_advisor_history_block(item) {
+            Some(AdvisorHistoryBlock::ServerToolUse { id: Some(id) }) => {
+                run_server_ids.insert(id);
+            }
+            Some(AdvisorHistoryBlock::Result {
+                tool_use_id,
+                well_formed,
+                encrypted_content,
+            }) => {
+                let paired = tool_use_id.is_some_and(|id| run_server_ids.contains(id));
+                let blob_ok = encrypted_content.is_none_or(|enc| {
+                    gateway_proto::wire::anthropic::advisor_encrypted_content_allowed_on_account(
+                        enc,
+                        &ctx.account_id,
+                        switched_or_purified,
+                    )
+                });
+                let bad = ctx.needs_advisor_strip || !well_formed || !paired || !blob_ok;
+                match (bad, tool_use_id) {
+                    (true, Some(id)) => {
+                        bad_ids.insert(id);
+                    }
+                    (true, None) => drop[idx] = true,
+                    (false, Some(id)) => {
+                        result_ids.insert(id);
+                    }
+                    (false, None) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let trailing_assistant_start = match items.last() {
+        Some(last) if last.role == FlatRole::Assistant => items
+            .iter()
+            .rposition(|it| it.role != FlatRole::Assistant)
+            .map_or(0, |p| p + 1),
+        _ => items.len(),
+    };
+    for (idx, item) in items.iter().enumerate() {
+        match classify_advisor_history_block(item) {
+            Some(AdvisorHistoryBlock::ServerToolUse { id }) => {
+                let pair_dropped = id.is_some_and(|id| bad_ids.contains(id));
+                let has_result = id.is_some_and(|id| result_ids.contains(id));
+                let pause_turn_tail = idx >= trailing_assistant_start && !ctx.needs_advisor_strip;
+                if pair_dropped || (!has_result && !pause_turn_tail) {
+                    drop[idx] = true;
+                }
+            }
+            Some(AdvisorHistoryBlock::Result {
+                tool_use_id: Some(id),
+                ..
+            }) if bad_ids.contains(id) => drop[idx] = true,
+            _ => {}
+        }
+    }
+    drop.iter().any(|&d| d).then_some(drop)
+}
+
+/// True when [`AnthropicPreSanitizer`] would drop advisor history from `draft` on `ctx`.
+/// Callers holding sanitized-prefix caches must bypass them in that case, otherwise a cached
+/// pre-strip turn would silently restore the dropped (invalid / foreign) advisor blob.
+pub fn advisor_history_needs_strip(draft: &AttemptDraft, ctx: &SlotContext) -> bool {
+    plan_advisor_history_strip(draft.items(), ctx).is_some()
+}
+
+fn strip_unreplayable_advisor_history(draft: &mut AttemptDraft, ctx: &SlotContext) {
+    let Some(drop) = plan_advisor_history_strip(draft.items(), ctx) else {
+        return;
+    };
+    let old_items = std::mem::take(draft.items_mut());
+    let mut old_to_new_last: Vec<Option<usize>> = vec![None; old_items.len()];
+    let mut kept: Vec<FlatItem> = Vec::with_capacity(old_items.len());
+    for (idx, item) in old_items.into_iter().enumerate() {
+        if drop[idx] {
+            continue;
+        }
+        old_to_new_last[idx] = Some(kept.len());
+        kept.push(item);
+    }
+    *draft.items_mut() = kept;
+    remap_draft_after_item_removal(draft, &old_to_new_last);
+}
+
 fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
     if items.is_empty() {
         return 0;
@@ -3499,6 +3678,252 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::Arc;
+
+    fn advisor_opaque_item(turn_index: u32, payload: Value) -> FlatItem {
+        FlatItem {
+            turn_index,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        }
+    }
+
+    fn advisor_pair(turn: u32, id: &str, content: Value) -> [FlatItem; 2] {
+        [
+            advisor_opaque_item(
+                turn,
+                json!({"type": "server_tool_use", "id": id, "name": "advisor", "input": {}}),
+            ),
+            advisor_opaque_item(
+                turn,
+                json!({"type": "advisor_tool_result", "tool_use_id": id, "content": content}),
+            ),
+        ]
+    }
+
+    fn advisor_payload_types(draft: &AttemptDraft) -> Vec<String> {
+        draft
+            .items()
+            .iter()
+            .map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::Opaque { payload, .. }),
+                    ..
+                } => format!(
+                    "{}:{}",
+                    payload["type"].as_str().unwrap_or(""),
+                    payload
+                        .get("id")
+                        .or_else(|| payload.get("tool_use_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                ),
+                FlatBlock::Text { text, .. } => format!("text:{text}"),
+                _ => "other".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn advisor_history_same_account_kept_foreign_or_unknown_after_switch_stripped_in_pairs() {
+        let enc_a = "enc_adv_sanitize_owner_a_0001";
+        gateway_proto::wire::anthropic::record_advisor_encrypted_content_owner(enc_a, "acct-a");
+        let enc_unknown = "enc_adv_sanitize_unknown_0001";
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "plan"));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_owned",
+            json!({"type": "advisor_redacted_result", "encrypted_content": enc_a}),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_unknown",
+            json!({"type": "advisor_redacted_result", "encrypted_content": enc_unknown}),
+        ));
+        req.items.push(FlatItem::assistant_text(1, "KEEP_TEXT"));
+        req.items.push(FlatItem::user_text(2, "next"));
+        req.after_parse();
+        let shared = Arc::new(req);
+        // Default config has `preserve_thinking_signatures == false`: must NOT strip advisor blobs.
+        assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures);
+
+        for channel in [
+            TargetChannel::CcNativeCrag,
+            TargetChannel::CcNativeShm,
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        ] {
+            // Same account, no switch: owned + unknown-lineage history are both replayed intact.
+            let mut ctx = SlotContext::new(channel, "slot-adv");
+            ctx.account_id = "acct-a".into();
+            let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+            AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+            let kinds = advisor_payload_types(&draft);
+            assert_eq!(
+                kinds
+                    .iter()
+                    .filter(|k| k.starts_with("advisor_tool_result"))
+                    .count(),
+                2,
+                "{channel:?} same-account advisor history must be kept: {kinds:?}"
+            );
+            assert!(!advisor_history_needs_strip(&draft, &ctx));
+
+            // Same account after purify: own blob kept, unknown-lineage pair stripped.
+            ctx.session_purified = true;
+            let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+            AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+            let kinds = advisor_payload_types(&draft);
+            assert!(kinds.iter().any(|k| k.ends_with("srvtoolu_owned")));
+            assert!(
+                !kinds.iter().any(|k| k.ends_with("srvtoolu_unknown")),
+                "{channel:?} unknown-lineage pair must be stripped after purify: {kinds:?}"
+            );
+
+            // Switched to another account: both pairs stripped, same-turn text kept, roles intact.
+            let mut ctx_b = SlotContext::new(channel, "slot-adv-b");
+            ctx_b.account_id = "acct-b".into();
+            ctx_b.slot_switched = true;
+            assert!(advisor_history_needs_strip(
+                &AttemptDraft::from_shared(Arc::clone(&shared)),
+                &ctx_b
+            ));
+            let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+            AnthropicPreSanitizer.sanitize(&mut draft, &ctx_b).unwrap();
+            let kinds = advisor_payload_types(&draft);
+            assert!(
+                !kinds.iter().any(|k| k.contains("srvtoolu_")),
+                "{channel:?} foreign advisor pairs must be stripped: {kinds:?}"
+            );
+            assert!(kinds.iter().any(|k| k == "text:KEEP_TEXT"));
+
+            // Known foreign owner is stripped even without a switch.
+            let mut ctx_c = SlotContext::new(channel, "slot-adv-c");
+            ctx_c.account_id = "acct-c".into();
+            let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+            AnthropicPreSanitizer.sanitize(&mut draft, &ctx_c).unwrap();
+            let kinds = advisor_payload_types(&draft);
+            assert!(!kinds.iter().any(|k| k.ends_with("srvtoolu_owned")));
+            assert!(kinds.iter().any(|k| k.ends_with("srvtoolu_unknown")));
+        }
+    }
+
+    #[test]
+    fn advisor_history_forced_invalid_malformed_and_orphan_blocks_are_cleaned() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "plan"));
+        // Well-formed: plain result + error result.
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_plain",
+            json!({"type": "advisor_result", "text": "ok"}),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_err",
+            json!({"type": "advisor_tool_result_error", "error_code": "overloaded"}),
+        ));
+        // Malformed: array content, missing encrypted_content, empty error_code, unknown type.
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_array",
+            json!([{"type": "advisor_result", "text": "x"}]),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_noenc",
+            json!({"type": "advisor_redacted_result"}),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_noerr",
+            json!({"type": "advisor_tool_result_error", "error_code": ""}),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_weird",
+            json!({"type": "advisor_mystery"}),
+        ));
+        // Orphan result (no server_tool_use) and orphan server_tool_use (no result).
+        req.items.push(advisor_opaque_item(
+            1,
+            json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_orphan_res",
+                "content": {"type": "advisor_result", "text": "orphan"}}),
+        ));
+        req.items.push(advisor_opaque_item(
+            1,
+            json!({"type": "server_tool_use", "id": "srvtoolu_orphan_use", "name": "advisor", "input": {}}),
+        ));
+        req.items.push(FlatItem::assistant_text(1, "KEEP_TEXT"));
+        // Assistant turn holding ONLY an invalidated advisor pair.
+        req.items.push(FlatItem::user_text(2, "next"));
+        let enc_bad = "enc_adv_marked_invalid_0001";
+        gateway_proto::wire::anthropic::record_advisor_encrypted_content_owner(enc_bad, "acct-a");
+        gateway_proto::wire::anthropic::mark_advisor_encrypted_content_invalid(enc_bad);
+        req.items.extend(advisor_pair(
+            3,
+            "srvtoolu_invalid",
+            json!({"type": "advisor_redacted_result", "encrypted_content": enc_bad}),
+        ));
+        req.items.push(FlatItem::user_text(4, "last"));
+        req.after_parse();
+        let shared = Arc::new(req);
+
+        let mut ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "s");
+        ctx.account_id = "acct-a".into();
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+        let kinds = advisor_payload_types(&draft);
+        assert_eq!(
+            kinds,
+            vec![
+                "text:plan",
+                "server_tool_use:srvtoolu_plain",
+                "advisor_tool_result:srvtoolu_plain",
+                "server_tool_use:srvtoolu_err",
+                "advisor_tool_result:srvtoolu_err",
+                "text:KEEP_TEXT",
+                "text:next",
+                "text:last",
+            ],
+        );
+        // Emptied assistant turn: surviving items keep a monotonic, role-alternating turn index.
+        let turns: Vec<(u32, FlatRole)> = draft
+            .items()
+            .iter()
+            .map(|it| (it.turn_index, it.role))
+            .collect();
+        assert_eq!(turns.last(), Some(&(2, FlatRole::User)));
+
+        // Forced strip (400 1-shot retry) removes every advisor pair, including well-formed ones.
+        ctx.needs_advisor_strip = true;
+        let mut draft = AttemptDraft::from_shared(shared);
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+        let kinds = advisor_payload_types(&draft);
+        assert_eq!(
+            kinds,
+            vec!["text:plan", "text:KEEP_TEXT", "text:next", "text:last"]
+        );
+    }
 
     #[test]
     fn api_direct_exempts_brand_scrub_and_purify_while_stripping_foreign_sealed_blobs() {
@@ -4394,9 +4819,7 @@ mod tests {
                 payload: json!({
                     "type": "advisor_tool_result",
                     "tool_use_id": fresh_up_srv_id,
-                    "content": [
-                        {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": fresh_up_srv_id}
-                    ]
+                    "content": {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": fresh_up_srv_id}
                 }),
             },
         };
@@ -4429,7 +4852,7 @@ mod tests {
             } => {
                 assert_eq!(payload["tool_use_id"], expected_client_t1_id);
                 assert_eq!(
-                    payload["content"][0]["parent_tool_use_id"],
+                    payload["content"]["parent_tool_use_id"],
                     expected_client_t1_id
                 );
             }
@@ -4486,9 +4909,7 @@ mod tests {
                     payload: json!({
                         "type": "advisor_tool_result",
                         "tool_use_id": expected_client_t1_id,
-                        "content": [
-                            {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": expected_client_t1_id}
-                        ]
+                        "content": {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": expected_client_t1_id}
                     }),
                 }),
             },
@@ -4538,7 +4959,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(payload["tool_use_id"], fresh_up_srv_id);
-                assert_eq!(payload["content"][0]["parent_tool_use_id"], fresh_up_srv_id);
+                assert_eq!(payload["content"]["parent_tool_use_id"], fresh_up_srv_id);
             }
             other => panic!("unexpected {other:?}"),
         }

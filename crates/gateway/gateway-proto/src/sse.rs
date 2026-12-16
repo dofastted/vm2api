@@ -935,6 +935,12 @@ impl SseStreamProcessor {
                                         );
                                     }
                                 }
+                                "advisor_tool_result" | "advisor_redacted_result" => {
+                                    crate::wire::anthropic::record_advisor_block_owner(
+                                        event.get("content_block").unwrap_or(&Value::Null),
+                                        acct.as_str(),
+                                    );
+                                }
                                 _ => {}
                             }
                         }
@@ -1587,6 +1593,54 @@ mod tests {
         assert_eq!(outcome.cache_creation_5m_tokens, Some(100));
         assert_eq!(outcome.cache_creation_1h_tokens, Some(400));
         assert_eq!(outcome.service_tier.as_deref(), Some("standard"));
+    }
+
+    #[tokio::test]
+    async fn raw_sse_records_advisor_redacted_result_encrypted_content_owner() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let cfg = SseProcessorConfig {
+            native_handoff: false,
+            strict_passthrough: false,
+            origin_account_id: Some(CompactString::const_new("acct-adv-raw")),
+            ..SseProcessorConfig::default()
+        };
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Realtime,
+            SseTransformPlan::StatefulTransform(SseTransformOptions {
+                remap_errors: true,
+                ..SseTransformOptions::default()
+            }),
+            cfg,
+            tx,
+        );
+        let raw = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_adv_raw\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_raw\",\"name\":\"advisor\",\"input\":{}}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"advisor_tool_result\",\"tool_use_id\":\"srvtoolu_raw\",\"content\":{\"type\":\"advisor_redacted_result\",\"encrypted_content\":\"enc_adv_raw_sse_owner_0001\"}}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        proc.push_chunk(raw.as_bytes()).await.unwrap();
+        proc.finish().await.unwrap();
+        while rx.try_recv().is_ok() {}
+        let enc = "enc_adv_raw_sse_owner_0001";
+        assert!(
+            crate::wire::anthropic::advisor_encrypted_content_allowed_on_account(
+                enc,
+                "acct-adv-raw",
+                true
+            ),
+            "raw SSE must bind the advisor blob to its issuing account"
+        );
+        assert!(
+            !crate::wire::anthropic::advisor_encrypted_content_allowed_on_account(
+                enc,
+                "acct-other",
+                false
+            )
+        );
     }
 
     #[tokio::test]
