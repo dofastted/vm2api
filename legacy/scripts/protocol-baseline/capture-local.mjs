@@ -4,10 +4,10 @@
  *
  * Modes:
  *   1) Transparent loopback proxy recorder:
- *      node scripts/protocol-baseline/capture-local.mjs \
+ *      node legacy/scripts/protocol-baseline/capture-local.mjs \
  *        --listen 127.0.0.1:18787 --target http://127.0.0.1:8787 --out corpus.json
  *   2) Directory importer (rejects non-HTTP session transcripts, sanitizes secrets):
- *      node scripts/protocol-baseline/capture-local.mjs \
+ *      node legacy/scripts/protocol-baseline/capture-local.mjs \
  *        --import /path/to/raw-json-dir --out corpus.json
  */
 import crypto from 'node:crypto'
@@ -290,9 +290,9 @@ function runRecorder(listenAddr, targetBase, outPath) {
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('capture-local.mjs')) {
   const args = parseArgs(process.argv.slice(2))
   if (args.import) {
-    importDirectory(args.import, args.out || 'scripts/protocol-baseline/corpus/imported.json')
+    importDirectory(args.import, args.out || 'legacy/scripts/protocol-baseline/corpus/imported.json')
   } else if (args.listen && args.target) {
-    runRecorder(args.listen, args.target, args.out || 'scripts/protocol-baseline/corpus/local-captured.json')
+    runRecorder(args.listen, args.target, args.out || 'legacy/scripts/protocol-baseline/corpus/local-captured.json')
   } else {
     console.log('Usage:')
     console.log('  --listen 127.0.0.1:18787 --target http://127.0.0.1:8787 --out <path>')

@@ -6,7 +6,6 @@ use http::{HeaderMap, HeaderName};
 use std::collections::{BTreeMap, HashSet};
 
 const FIRST_PARTY_HEADER_PREFIX: &str = "x-claude-1p-";
-const MAX_SPEC_STRIPPED_HEADER_LEN: usize = 256;
 
 const RESERVED_GATEWAY_HEADERS: &[&str] = &[
     "content-type",
@@ -28,43 +27,6 @@ fn is_safe_header_value(val: &str) -> bool {
 
 fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty() && HeaderName::from_bytes(name.as_bytes()).is_ok()
-}
-
-fn is_safe_spec_stripped_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 64
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
-/// Format stripped out-of-spec top-level field names for the `x-kin-spec-stripped`
-/// diagnostic header (bounded length <= 256, sanitized identifier tokens only, no CR/LF).
-pub fn format_spec_stripped_header(fields: &[String]) -> Option<String> {
-    if fields.is_empty() {
-        return None;
-    }
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut out = String::new();
-    for raw in fields {
-        let token = raw.trim();
-        if !is_safe_spec_stripped_token(token) || !seen.insert(token) {
-            continue;
-        }
-        let needed = if out.is_empty() {
-            token.len()
-        } else {
-            out.len() + 1 + token.len()
-        };
-        if needed > MAX_SPEC_STRIPPED_HEADER_LEN {
-            break;
-        }
-        if !out.is_empty() {
-            out.push(',');
-        }
-        out.push_str(token);
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 /// Returns true if `lower_name` is an allowlisted official Anthropic/upstream
