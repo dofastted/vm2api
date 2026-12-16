@@ -14,8 +14,8 @@ use super::codex_catalog::{
 };
 use super::vm_codex::{
     CODEX_DEFAULT_USER_AGENT, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_ORIGINATOR, CODEX_OAUTH_SCOPE,
-    CODEX_OAUTH_TOKEN_URL, RefreshOutcome, codex_user_agent_override, decode_openai_jwt_claims,
-    host_proxy_url_for_vm, is_local_egress_proxy, read_codex_accounts, write_codex_accounts,
+    CODEX_OAUTH_TOKEN_URL, codex_user_agent_override, host_proxy_url_for_vm, is_local_egress_proxy,
+    read_codex_accounts, write_codex_accounts,
 };
 use crate::codex_supervisor::{CodexKernelMode, CodexKernelSupervisor};
 use async_trait::async_trait;
@@ -23,8 +23,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::{NodeKey, UnrestRequest};
-use serde_json::{Value, json};
+use scheduler_proto::{
+    HealthCredentialReplacedRequest, HealthObserveRequest, NodeKey, UnrestRequest,
+};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -41,10 +43,12 @@ use vm2_panel::handlers::slots::credw::port::{
     SlotCredRuntime,
 };
 use vm2_panel::handlers::slots::patch::SlotPatchRuntime;
-use vm2_panel::handlers::slots::summary::summarize_vm_with_routing;
+use vm2_panel::handlers::slots::summary::{
+    normalize_openai_quota_policy, summarize_vm_with_routing,
+};
 use vm2_panel::routing::RoutingRuntime;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
-use vm2_slot::json_bridge::to_serde;
+use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::vm_file::{Patch, VmStore};
 use vm2_store::Store as Vm2Store;
 
@@ -346,6 +350,7 @@ fn parse_codex_oauth_callback(raw: &str) -> (String, String) {
     (text.to_owned(), String::new())
 }
 
+#[derive(Clone, Debug, Default)]
 struct ParsedCodexTokens {
     access_token: String,
     refresh_token: String,
@@ -353,82 +358,708 @@ struct ParsedCodexTokens {
     expires_at: Option<i64>,
     email: Option<String>,
     account_id: Option<String>,
+    plan_type: Option<String>,
+    active_until: Option<String>,
 }
 
-fn parse_codex_import_tokens(body: &Value) -> Result<ParsedCodexTokens, CodexCredError> {
-    let parsed_auth_json: Option<Value> = match body
-        .get("auth_json")
-        .or_else(|| body.get("credentials_json"))
-    {
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).ok(),
-        Some(v) if v.is_object() => Some(v.clone()),
-        _ => None,
-    };
-    let root = parsed_auth_json.as_ref().unwrap_or(body);
-    let container = root
-        .get("tokens")
-        .filter(|v| v.is_object())
-        .or_else(|| {
-            root.get("accounts")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .filter(|v| v.is_object())
-        })
-        .or_else(|| root.get("codex").filter(|v| v.is_object()))
-        .unwrap_or(root);
+#[derive(Clone, Debug, Default)]
+struct OpenAiJwtClaims {
+    email: Option<String>,
+    chatgpt_account_id: Option<String>,
+    has_plan_type: bool,
+    chatgpt_plan_type: Option<String>,
+    has_active_until: bool,
+    chatgpt_subscription_active_until: Option<String>,
+    expires_at_ms: Option<i64>,
+}
 
-    let pick_str = |keys: &[&str]| -> String {
-        for src in [container, root, body] {
-            for k in keys {
-                if let Some(s) = src.get(*k).and_then(Value::as_str).map(str::trim) {
-                    if !s.is_empty() {
-                        return s.to_owned();
+fn normalize_proxy_url(proxy_url: Option<&str>) -> Option<String> {
+    proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        if s.len() >= 9 && s[..9].eq_ignore_ascii_case("socks5://") {
+            format!("socks5h://{}", &s[9..])
+        } else {
+            s.to_owned()
+        }
+    })
+}
+
+fn clean_opt_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn normalize_epoch_ms(v: Option<&Value>) -> Option<i64> {
+    crate::codex_supervisor::normalize_credential_expires_at_ms(v).map(|ms| ms as i64)
+}
+
+fn first_string_or_epoch(values: &[Option<&Value>]) -> Option<String> {
+    for value in values {
+        let Some(v) = value else {
+            continue;
+        };
+        match v {
+            Value::Null => continue,
+            Value::Number(n) => {
+                if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                    let ms = if f < 1e12 {
+                        (f * 1000.0) as i64
+                    } else {
+                        f as i64
+                    };
+                    return Some(vm2_store::jscompat_local::iso_from_ms(ms));
+                }
+            }
+            Value::String(s) => {
+                let text = s.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                if text
+                    .strip_prefix('-')
+                    .unwrap_or(text)
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.')
+                    && text.chars().any(|c| c.is_ascii_digit())
+                {
+                    if let Ok(f) = text.parse::<f64>() {
+                        if f.is_finite() {
+                            let ms = if f < 1e12 {
+                                (f * 1000.0) as i64
+                            } else {
+                                f as i64
+                            };
+                            return Some(vm2_store::jscompat_local::iso_from_ms(ms));
+                        }
+                    }
+                }
+                return Some(text.to_owned());
+            }
+            _ => continue,
+        }
+    }
+    None
+}
+
+fn decode_jwt_payload(token: &str) -> Option<Value> {
+    let mut parts = token.trim().split('.');
+    let _hdr = parts.next()?;
+    let payload_b64 = parts.next()?;
+    if payload_b64.is_empty() {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    val.is_object().then_some(val)
+}
+
+fn decode_openai_jwt_full(token: &str) -> OpenAiJwtClaims {
+    let Some(payload) = decode_jwt_payload(token) else {
+        return OpenAiJwtClaims::default();
+    };
+    let Some(payload_obj) = payload.as_object() else {
+        return OpenAiJwtClaims::default();
+    };
+    let auth_obj = payload_obj
+        .get("https://api.openai.com/auth")
+        .and_then(Value::as_object);
+    let profile_obj = payload_obj
+        .get("https://api.openai.com/profile")
+        .and_then(Value::as_object);
+
+    let email = [
+        payload_obj.get("email"),
+        payload_obj.get("email_address"),
+        payload_obj.get("preferred_username"),
+        auth_obj.and_then(|a| a.get("email")),
+        auth_obj.and_then(|a| a.get("user_email")),
+        auth_obj.and_then(|a| a.get("account_email")),
+        profile_obj.and_then(|p| p.get("email")),
+    ]
+    .into_iter()
+    .find_map(clean_opt_str);
+
+    let chatgpt_account_id = [
+        auth_obj.and_then(|a| a.get("chatgpt_account_id")),
+        auth_obj.and_then(|a| a.get("account_id")),
+        auth_obj.and_then(|a| a.get("user_id")),
+    ]
+    .into_iter()
+    .find_map(clean_opt_str);
+
+    let has_plan_type = payload_obj.contains_key("chatgpt_plan_type")
+        || auth_obj.is_some_and(|a| a.contains_key("chatgpt_plan_type"));
+    let chatgpt_plan_type = if has_plan_type {
+        [
+            payload_obj.get("chatgpt_plan_type"),
+            auth_obj.and_then(|a| a.get("chatgpt_plan_type")),
+        ]
+        .into_iter()
+        .find_map(clean_opt_str)
+    } else {
+        None
+    };
+
+    let has_active_until = payload_obj.contains_key("chatgpt_subscription_active_until")
+        || auth_obj.is_some_and(|a| a.contains_key("chatgpt_subscription_active_until"));
+    let chatgpt_subscription_active_until = if has_active_until {
+        first_string_or_epoch(&[
+            payload_obj.get("chatgpt_subscription_active_until"),
+            auth_obj.and_then(|a| a.get("chatgpt_subscription_active_until")),
+        ])
+    } else {
+        None
+    };
+
+    let expires_at_ms = normalize_epoch_ms(payload_obj.get("exp"));
+
+    OpenAiJwtClaims {
+        email,
+        chatgpt_account_id,
+        has_plan_type,
+        chatgpt_plan_type,
+        has_active_until,
+        chatgpt_subscription_active_until,
+        expires_at_ms,
+    }
+}
+
+fn looks_like_claude_secret(text: &str) -> bool {
+    let t = text.trim();
+    t.len() >= 7 && t[..7].eq_ignore_ascii_case("sk-ant-")
+}
+
+fn looks_like_openai_api_key_line(text: &str) -> bool {
+    let t = text.trim();
+    if let Some((lhs, rhs)) = t.split_once('=') {
+        let key = lhs.trim();
+        return (key.eq_ignore_ascii_case("OPENAI_API_KEY") || key.eq_ignore_ascii_case("api_key"))
+            && !rhs.trim().is_empty();
+    }
+    false
+}
+
+fn looks_like_email(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = t.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+}
+
+fn extract_oauth_tokens(value: &Value) -> (String, String, String) {
+    let mut access = String::new();
+    let mut refresh = String::new();
+    let mut id_token = String::new();
+    let mut stack: Vec<&Value> = vec![value];
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            break;
+        }
+        match cur {
+            Value::Array(arr) => {
+                for item in arr.iter().rev() {
+                    if item.is_object() || item.is_array() {
+                        stack.push(item);
                     }
                 }
             }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    match k.as_str() {
+                        "access_token" | "accessToken" => {
+                            if access.is_empty() {
+                                if let Some(s) = clean_opt_str(Some(v)) {
+                                    access = s;
+                                }
+                            }
+                        }
+                        "refresh_token" | "refreshToken" => {
+                            if refresh.is_empty() {
+                                if let Some(s) = clean_opt_str(Some(v)) {
+                                    refresh = s;
+                                }
+                            }
+                        }
+                        "id_token" | "idToken" => {
+                            if id_token.is_empty() {
+                                if let Some(s) = clean_opt_str(Some(v)) {
+                                    id_token = s;
+                                }
+                            }
+                        }
+                        _ => {
+                            if v.is_object() || v.is_array() {
+                                stack.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        String::new()
+    }
+    (access, refresh, id_token)
+}
+
+fn is_openai_api_key_only(doc: &Value) -> bool {
+    let Some(obj) = doc.as_object() else {
+        return false;
+    };
+    let has_api_key = ["OPENAI_API_KEY", "openai_api_key", "api_key", "apiKey"]
+        .iter()
+        .any(|k| clean_opt_str(obj.get(*k)).is_some());
+    if !has_api_key {
+        return false;
+    }
+    let (access, refresh, _) = extract_oauth_tokens(doc);
+    access.is_empty() && refresh.is_empty()
+}
+
+fn contains_claude_secret_field(doc: &Value) -> bool {
+    let Some(obj) = doc.as_object() else {
+        return false;
+    };
+    [
+        "session_key",
+        "sessionKey",
+        "sid",
+        "api_key",
+        "apiKey",
+        "OPENAI_API_KEY",
+        "openai_api_key",
+        "access_token",
+        "accessToken",
+        "refresh_token",
+        "refreshToken",
+        "token",
+    ]
+    .iter()
+    .filter_map(|k| clean_opt_str(obj.get(*k)))
+    .any(|s| looks_like_claude_secret(&s))
+}
+
+fn collect_import_candidates<'a>(doc: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match doc {
+        Value::Array(arr) => {
+            for item in arr {
+                if item.is_object() {
+                    out.push(item);
+                }
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(Value::Array(docs)) = obj.get("documents") {
+                for entry in docs {
+                    let Some(eobj) = entry.as_object() else {
+                        continue;
+                    };
+                    let provider = eobj
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !provider.is_empty() && provider != "openai" && provider != "codex" {
+                        continue;
+                    }
+                    if let Some(nested_doc) = eobj
+                        .get("document")
+                        .filter(|v| v.is_object() || v.is_array())
+                    {
+                        collect_import_candidates(nested_doc, out, depth + 1);
+                    }
+                }
+                return;
+            }
+            if let Some(Value::Array(accounts)) = obj.get("accounts") {
+                for item in accounts {
+                    if item.is_object() {
+                        out.push(item);
+                    }
+                }
+                return;
+            }
+            out.push(doc);
+        }
+        _ => {}
+    }
+}
+
+fn account_from_tokens(
+    source: &Value,
+    access: String,
+    refresh: String,
+    id_token: String,
+) -> ParsedCodexTokens {
+    let nested = source
+        .get("credentials")
+        .filter(|v| v.is_object())
+        .or_else(|| source.get("tokens").filter(|v| v.is_object()))
+        .or_else(|| source.get("codex").filter(|v| v.is_object()))
+        .unwrap_or(source);
+
+    let pick = |keys: &[&str]| -> Option<String> {
+        for src in [source, nested] {
+            for k in keys {
+                if let Some(s) = clean_opt_str(src.get(*k)) {
+                    return Some(s);
+                }
+            }
+        }
+        None
     };
 
-    let access_token = pick_str(&["access_token", "accessToken"]);
-    let refresh_token = pick_str(&["refresh_token", "refreshToken"]);
-    let id_token = pick_str(&["id_token", "idToken"]);
-    if access_token.is_empty() && refresh_token.is_empty() {
-        return Err(CodexCredError::new(
-            400,
-            "codex_credential_required",
-            "请提供有效的 Codex OAuth access_token 或 refresh_token",
-        ));
-    }
-    let expires_at = container
-        .get("expires_at")
-        .or_else(|| root.get("expires_at"))
-        .or_else(|| body.get("expires_at"))
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .map(|n| {
-            if n < 1e12 {
-                (n * 1000.0) as i64
-            } else {
-                n as i64
+    let mut email = pick(&["email"]);
+    if email.is_none() {
+        if let Some(legacy_id) =
+            clean_opt_str(nested.get("id")).or_else(|| clean_opt_str(source.get("id")))
+        {
+            if looks_like_email(&legacy_id) {
+                email = Some(legacy_id);
             }
-        });
-    let email = {
-        let s = pick_str(&["email"]);
-        (!s.is_empty()).then_some(s)
-    };
-    let account_id = {
-        let s = pick_str(&["chatgpt_account_id", "account_id", "accountId"]);
-        (!s.is_empty()).then_some(s)
-    };
-    Ok(ParsedCodexTokens {
-        access_token,
-        refresh_token,
+        }
+    }
+    let account_id = pick(&["chatgpt_account_id", "account_id", "accountId"]);
+    let expires_at = normalize_epoch_ms(source.get("expires_at"))
+        .or_else(|| normalize_epoch_ms(nested.get("expires_at")));
+    let plan_type = pick(&["chatgpt_plan_type", "plan_type"]);
+    let active_until = first_string_or_epoch(&[
+        source.get("chatgpt_subscription_active_until"),
+        nested.get("chatgpt_subscription_active_until"),
+    ]);
+
+    ParsedCodexTokens {
+        access_token: access,
+        refresh_token: refresh,
         id_token,
         expires_at,
         email,
         account_id,
+        plan_type,
+        active_until,
+    }
+}
+
+fn parse_token_list(text: &str, mode: &str) -> Result<ParsedCodexTokens, CodexCredError> {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first.is_empty() {
+        return Err(CodexCredError::new(400, "empty", "凭证不能为空"));
+    }
+    if looks_like_claude_secret(first) {
+        return Err(CodexCredError::new(
+            400,
+            "credential_kind_mismatch",
+            "不能导入 Claude 凭证。GPT 槽需要 ChatGPT/Codex OAuth。",
+        ));
+    }
+    if looks_like_openai_api_key_line(first) {
+        return Err(CodexCredError::new(
+            400,
+            "not_oauth_account",
+            "OPENAI_API_KEY 客户端配置不是 OAuth 账号。请导入 auth.json / AT / RT。",
+        ));
+    }
+    if first.starts_with('{') {
+        if let Ok(parsed_json) = serde_json::from_str::<Value>(text.trim()) {
+            if is_openai_api_key_only(&parsed_json) {
+                return Err(CodexCredError::new(
+                    400,
+                    "not_oauth_account",
+                    "OPENAI_API_KEY 客户端配置不是 OAuth 账号。请导入 auth.json / AT / RT。",
+                ));
+            }
+            if contains_claude_secret_field(&parsed_json) {
+                return Err(CodexCredError::new(
+                    400,
+                    "credential_kind_mismatch",
+                    "不能导入 Claude 凭证。GPT 槽需要 ChatGPT/Codex OAuth。",
+                ));
+            }
+        }
+    }
+    let access = if mode == "refresh_token" {
+        String::new()
+    } else {
+        first.to_owned()
+    };
+    let refresh = if mode == "refresh_token" {
+        first.to_owned()
+    } else {
+        String::new()
+    };
+    Ok(ParsedCodexTokens {
+        access_token: access,
+        refresh_token: refresh,
+        ..Default::default()
     })
+}
+
+fn parse_codex_credential_input(
+    input: &Value,
+    mode: &str,
+) -> Result<ParsedCodexTokens, CodexCredError> {
+    if mode == "access_token" || mode == "refresh_token" {
+        if let Some(s) = input.as_str() {
+            return parse_token_list(s, mode);
+        }
+        if contains_claude_secret_field(input) {
+            return Err(CodexCredError::new(
+                400,
+                "credential_kind_mismatch",
+                "不能导入 Claude 凭证。GPT 槽需要 ChatGPT/Codex OAuth。",
+            ));
+        }
+        if is_openai_api_key_only(input) {
+            return Err(CodexCredError::new(
+                400,
+                "not_oauth_account",
+                "OPENAI_API_KEY 客户端配置不是 OAuth 账号。请导入 auth.json / AT / RT。",
+            ));
+        }
+        let (access, refresh, id_token) = extract_oauth_tokens(input);
+        if looks_like_claude_secret(&access) || looks_like_claude_secret(&refresh) {
+            return Err(CodexCredError::new(
+                400,
+                "credential_kind_mismatch",
+                "不能导入 Claude 凭证。GPT 槽需要 ChatGPT/Codex OAuth。",
+            ));
+        }
+        if mode == "access_token" && access.is_empty() {
+            return Err(CodexCredError::new(
+                400,
+                "missing_token",
+                "请粘贴 Access Token",
+            ));
+        }
+        if mode == "refresh_token" && refresh.is_empty() {
+            return Err(CodexCredError::new(
+                400,
+                "missing_token",
+                "请粘贴 Refresh Token",
+            ));
+        }
+        return Ok(account_from_tokens(input, access, refresh, id_token));
+    }
+
+    let owned_doc: Option<Value> = if let Some(s) = input.as_str() {
+        let text = s.trim();
+        if text.is_empty() {
+            return Err(CodexCredError::new(400, "empty", "凭证不能为空"));
+        }
+        if looks_like_claude_secret(text) {
+            return Err(CodexCredError::new(
+                400,
+                "credential_kind_mismatch",
+                "不能导入 Claude 凭证。GPT 槽需要 ChatGPT/Codex OAuth。",
+            ));
+        }
+        if looks_like_openai_api_key_line(text) {
+            return Err(CodexCredError::new(
+                400,
+                "not_oauth_account",
+                "OPENAI_API_KEY 客户端配置不是 OAuth 账号。请导入 auth.json / AT / RT。",
+            ));
+        }
+        let parsed = serde_json::from_str::<Value>(text).map_err(|_| {
+            CodexCredError::new(
+                400,
+                "invalid_json",
+                "不是合法 JSON。请上传 auth.json / 账号文件，或改用 AT/RT 粘贴。",
+            )
+        })?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let doc = owned_doc.as_ref().unwrap_or(input);
+    if !doc.is_object() && !doc.is_array() {
+        return Err(CodexCredError::new(
+            400,
+            "invalid_json",
+            "需要 ChatGPT/Codex OAuth JSON",
+        ));
+    }
+    if contains_claude_secret_field(doc) {
+        return Err(CodexCredError::new(
+            400,
+            "credential_kind_mismatch",
+            "不能导入 Claude 凭证。GPT 槽需要 ChatGPT/Codex OAuth。",
+        ));
+    }
+    if is_openai_api_key_only(doc) {
+        return Err(CodexCredError::new(
+            400,
+            "not_oauth_account",
+            "OPENAI_API_KEY 客户端配置不是 OAuth 账号。请导入 auth.json / AT / RT。",
+        ));
+    }
+
+    let mut candidates = Vec::new();
+    collect_import_candidates(doc, &mut candidates, 0);
+    for candidate in candidates {
+        if is_openai_api_key_only(candidate) {
+            return Err(CodexCredError::new(
+                400,
+                "not_oauth_account",
+                "OPENAI_API_KEY 客户端配置不是 OAuth 账号。请导入 auth.json / AT / RT。",
+            ));
+        }
+        let (access, refresh, id_token) = extract_oauth_tokens(candidate);
+        if access.is_empty() && refresh.is_empty() {
+            if contains_claude_secret_field(candidate) {
+                return Err(CodexCredError::new(
+                    400,
+                    "credential_kind_mismatch",
+                    "不能导入 Claude 凭证。GPT 槽需要 ChatGPT/Codex OAuth。",
+                ));
+            }
+            continue;
+        }
+        if looks_like_claude_secret(&access) || looks_like_claude_secret(&refresh) {
+            return Err(CodexCredError::new(
+                400,
+                "credential_kind_mismatch",
+                "不能导入 Claude 凭证。GPT 槽需要 ChatGPT/Codex OAuth。",
+            ));
+        }
+        return Ok(account_from_tokens(candidate, access, refresh, id_token));
+    }
+
+    Err(CodexCredError::new(
+        400,
+        "missing_token",
+        "需要 ChatGPT/Codex OAuth（access_token 或 refresh_token）。不能导入 Claude 凭证。",
+    ))
+}
+
+fn parse_codex_import_tokens(body: &Value) -> Result<ParsedCodexTokens, CodexCredError> {
+    let mode = body
+        .get("mode")
+        .or_else(|| body.get("import_mode"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let raw = ["auth_json", "credentials_json", "raw", "text", "data"]
+        .iter()
+        .find_map(|k| {
+            body.get(*k)
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        });
+    if let Some(r) = raw {
+        return parse_codex_credential_input(r, &mode);
+    }
+    parse_codex_credential_input(body, &mode)
+}
+
+#[derive(Debug)]
+struct CodexRefreshFailure {
+    status: u16,
+    code: &'static str,
+    message: String,
+    description: Option<String>,
+    revoked: bool,
+}
+
+fn extract_oauth_error_details(payload: &Value, raw_text: &str) -> (String, Option<String>) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut description: Option<String> = None;
+    if let Some(obj) = payload.as_object() {
+        if let Some(err_val) = obj.get("error") {
+            match err_val {
+                Value::String(s) if !s.trim().is_empty() => {
+                    parts.push(s.trim().to_owned());
+                }
+                Value::Object(eo) => {
+                    for k in ["code", "type", "error", "message"] {
+                        if let Some(s) = clean_opt_str(eo.get(k)) {
+                            parts.push(s);
+                        }
+                    }
+                    description =
+                        clean_opt_str(eo.get("message")).or_else(|| clean_opt_str(eo.get("code")));
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = clean_opt_str(obj.get("error_description")) {
+            if description.is_none() {
+                description = Some(s.clone());
+            }
+            parts.push(s);
+        }
+        if let Some(s) = clean_opt_str(obj.get("code")) {
+            parts.push(s);
+        }
+        if let Some(s) = clean_opt_str(obj.get("message")) {
+            if description.is_none() {
+                description = Some(s.clone());
+            }
+            parts.push(s);
+        }
+        if description.is_none() {
+            description = clean_opt_str(obj.get("error"));
+        }
+    }
+    if parts.is_empty() && !raw_text.trim().is_empty() {
+        let trimmed = raw_text.trim();
+        parts.push(trimmed.to_owned());
+        if description.is_none() {
+            description = Some(trimmed.chars().take(300).collect());
+        }
+    }
+    (parts.join(" "), description)
+}
+
+fn is_permanent_revocation_error(status: u16, blob: &str) -> bool {
+    if !matches!(status, 400 | 401 | 403) {
+        return false;
+    }
+    let lower = blob.to_ascii_lowercase();
+    [
+        "token_revoked",
+        "invalidated oauth token",
+        "token has been revoked",
+        "oauth_revoked",
+        "invalid_grant",
+        "refresh_token_reused",
+        "refresh_token_expired",
+        "reauth_required",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_shared_kernel_revocation(code: &str, status: u16, message: &str) -> bool {
+    let lower_code = code.trim().to_ascii_lowercase();
+    if matches!(
+        lower_code.as_str(),
+        "reauth_required"
+            | "oauth_revoked"
+            | "token_revoked"
+            | "invalid_grant"
+            | "refresh_token_reused"
+            | "refresh_token_expired"
+    ) {
+        return true;
+    }
+    is_permanent_revocation_error(status, message)
 }
 
 // ============================================================================
@@ -445,6 +1076,8 @@ pub struct GatewaySlotCredRuntime {
     pub resync_wake: Option<Arc<Notify>>,
     pub supplier_tags: Arc<SupplierTagStore>,
     pkce_sessions: Mutex<HashMap<String, CodexPkceSession>>,
+    #[cfg(test)]
+    token_url_override: Mutex<Option<String>>,
 }
 
 impl GatewaySlotCredRuntime {
@@ -469,7 +1102,26 @@ impl GatewaySlotCredRuntime {
             resync_wake,
             supplier_tags,
             pkce_sessions: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            token_url_override: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn set_token_url_override(&self, url: impl Into<String>) {
+        *self.token_url_override.lock() = Some(url.into());
+    }
+
+    fn resolved_token_url(&self) -> String {
+        #[cfg(test)]
+        if let Some(ref url) = *self.token_url_override.lock() {
+            return url.clone();
+        }
+        std::env::var("KIN_CODEX_OAUTH_TOKEN_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| CODEX_OAUTH_TOKEN_URL.to_owned())
     }
 
     fn trigger_resync(&self, reason: &str) {
@@ -478,17 +1130,23 @@ impl GatewaySlotCredRuntime {
         }
         let store = Arc::clone(&self.gateway_store);
         let reason_s = reason.to_owned();
-        tokio::spawn(async move {
-            let prefixes = vm2_store::cache::topology_prefixes(&["vms", "codex_slot_runtime"]);
-            let _ = store
-                .cache
-                .invalidate_prefixes_async(&prefixes, Some(&reason_s))
-                .await;
-            store
-                .cache
-                .publish_invalidation(&prefixes, Some(&store.db))
-                .await;
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let prefixes = vm2_store::cache::topology_prefixes(&[
+                    "vms",
+                    "codex_slot_runtime",
+                    "scheduler_pools",
+                ]);
+                let _ = store
+                    .cache
+                    .invalidate_prefixes_async(&prefixes, Some(&reason_s))
+                    .await;
+                store
+                    .cache
+                    .publish_invalidation(&prefixes, Some(&store.db))
+                    .await;
+            });
+        }
     }
 
     fn build_http_client(
@@ -496,15 +1154,7 @@ impl GatewaySlotCredRuntime {
         proxy_url: Option<&str>,
         timeout: Duration,
     ) -> Result<reqwest::Client, String> {
-        let px = proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
-            if let Some(rest) = s.strip_prefix("socks5://") {
-                format!("socks5h://{rest}")
-            } else if let Some(rest) = s.strip_prefix("SOCKS5://") {
-                format!("socks5h://{rest}")
-            } else {
-                s.to_owned()
-            }
-        });
+        let px = normalize_proxy_url(proxy_url);
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
@@ -516,6 +1166,256 @@ impl GatewaySlotCredRuntime {
         builder
             .build()
             .map_err(|e| format!("http client build failed: {e}"))
+    }
+
+    async fn exchange_codex_refresh_token(
+        &self,
+        refresh_token: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<ParsedCodexTokens, CodexRefreshFailure> {
+        let rt = refresh_token.trim();
+        if rt.is_empty() {
+            return Err(CodexRefreshFailure {
+                status: 400,
+                code: "missing_refresh_token",
+                message: "GPT 槽没有 refresh_token，请重新导入 OAuth".to_owned(),
+                description: None,
+                revoked: false,
+            });
+        }
+        let routing_cur = self.routing.current();
+        let ua = codex_user_agent_override(&routing_cur);
+        let client = self
+            .build_http_client(proxy_url, Duration::from_secs(20))
+            .map_err(|e| CodexRefreshFailure {
+                status: 502,
+                code: "refresh_failed",
+                message: e,
+                description: None,
+                revoked: false,
+            })?;
+        let token_url = self.resolved_token_url();
+        let form = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rt),
+            ("client_id", CODEX_OAUTH_CLIENT_ID),
+            ("scope", CODEX_OAUTH_SCOPE),
+        ];
+        let resp = client
+            .post(&token_url)
+            .header("accept", "application/json")
+            .header(
+                "user-agent",
+                ua.as_deref().unwrap_or(CODEX_DEFAULT_USER_AGENT),
+            )
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| CodexRefreshFailure {
+                status: 502,
+                code: "refresh_failed",
+                message: format!("GPT OAuth 刷新失败: {e}"),
+                description: None,
+                revoked: false,
+            })?;
+        let status = resp.status().as_u16();
+        let raw_text = resp.text().await.unwrap_or_default();
+        let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
+        if status >= 400 {
+            let (blob, description) = extract_oauth_error_details(&payload, &raw_text);
+            if is_permanent_revocation_error(status, &blob) {
+                return Err(CodexRefreshFailure {
+                    status,
+                    code: "oauth_revoked",
+                    message: "GPT OAuth 凭证已被吊销，需重新授权导入".to_owned(),
+                    description: description.or_else(|| Some("oauth_revoked".to_owned())),
+                    revoked: true,
+                });
+            }
+            if status == 401 || status == 403 {
+                return Err(CodexRefreshFailure {
+                    status,
+                    code: "refresh_rejected",
+                    message: "GPT OAuth 刷新失败，请重新导入".to_owned(),
+                    description,
+                    revoked: false,
+                });
+            }
+            return Err(CodexRefreshFailure {
+                status,
+                code: "refresh_failed",
+                message: "GPT OAuth 刷新失败，请重新导入".to_owned(),
+                description,
+                revoked: false,
+            });
+        }
+        let access = payload
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if access.is_empty() {
+            return Err(CodexRefreshFailure {
+                status: 502,
+                code: "refresh_empty",
+                message: "GPT OAuth 刷新返回空 token".to_owned(),
+                description: None,
+                revoked: false,
+            });
+        }
+        let next_refresh = payload
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rt);
+        let id_tok = payload
+            .get("id_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let expires_at = payload
+            .get("expires_in")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|s| CpRoutesState::now_ms() + (s * 1000.0) as i64)
+            .or_else(|| decode_openai_jwt_full(access).expires_at_ms)
+            .or_else(|| {
+                (!id_tok.is_empty())
+                    .then(|| decode_openai_jwt_full(id_tok).expires_at_ms)
+                    .flatten()
+            });
+        Ok(ParsedCodexTokens {
+            access_token: access.to_owned(),
+            refresh_token: next_refresh.to_owned(),
+            id_token: id_tok.to_owned(),
+            expires_at,
+            ..Default::default()
+        })
+    }
+
+    /// Persist Codex OAuth revocation onto `vm.json` (`persistCodexCredentialState` +
+    /// `markCodexGrantDead`), report `grant_dead` to `SchedulerEngine`, and trigger topology
+    /// resync so the revoked slot is removed from scheduling immediately.
+    fn mark_codex_grant_dead(&self, vm_id: &str, detail_msg: &str, upstream_status: Option<u16>) {
+        let now_ms = CpRoutesState::now_ms();
+        let now_iso = CpRoutesState::now_iso();
+        let truncated = vm2_slot::schedule_state::js_slice_prefix(
+            if detail_msg.trim().is_empty() {
+                "oauth_revoked"
+            } else {
+                detail_msg.trim()
+            },
+            300,
+        );
+        let routing_cur = self.routing.current();
+        let reap_cfg = vm2_oauth::revocation::normalize_dead_slot_reap_config(
+            routing_cur.get("dead_slot_reap"),
+        );
+        let _ = self.vm_store.patch(vm_id, |rec| {
+            rec.set("refresh_error", JsValue::String("oauth_revoked".into()));
+            let mut codex = match rec.get("codex") {
+                Some(JsValue::Object(o)) => o.clone(),
+                _ => JsObject::new(),
+            };
+            codex.set("refresh_error", JsValue::String("oauth_revoked".into()));
+            codex.set("refresh_error_at", JsValue::String(now_iso.clone()));
+            rec.set("codex", JsValue::Object(codex));
+
+            let already_unschedulable = rec
+                .get("unschedulable")
+                .and_then(|u| u.get("reason"))
+                .is_some_and(JsValue::truthy);
+            if !already_unschedulable {
+                let mut detail = JsObject::new();
+                detail.set("message", JsValue::String(truncated.clone()));
+                detail.set(
+                    "upstream",
+                    upstream_status
+                        .map(|s| JsValue::Number(s as f64))
+                        .unwrap_or(JsValue::Null),
+                );
+                let _ = vm2_slot::schedule_state::apply_unschedulable(
+                    rec,
+                    "oauth_revoked",
+                    Some(JsValue::Object(detail)),
+                    now_ms,
+                );
+                let status_lower = rec
+                    .get("status")
+                    .and_then(JsValue::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if status_lower == "running" {
+                    rec.set("status", JsValue::String("paused".into()));
+                }
+                let final_status = rec
+                    .get("status")
+                    .and_then(JsValue::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_hard_down = matches!(
+                    final_status.as_str(),
+                    "stopped" | "dead" | "error" | "disabled"
+                );
+                if reap_cfg.enabled && !is_hard_down {
+                    let existing_stop = rec.get("auto_stop").map(to_serde);
+                    let unsched_at = rec
+                        .get("unschedulable")
+                        .and_then(|u| u.get("at"))
+                        .map(to_serde);
+                    let detail_v = json!(truncated);
+                    if let Ok(next_stop) = vm2_oauth::revocation::apply_auto_stop_pending(
+                        existing_stop.as_ref(),
+                        "oauth_revoked",
+                        Some(&detail_v),
+                        reap_cfg.delay_sec,
+                        unsched_at.as_ref(),
+                        now_ms,
+                    ) {
+                        rec.set("auto_stop", from_serde(&next_stop));
+                    }
+                }
+            }
+            rec.set("updated_at", JsValue::String(now_iso.clone()));
+            Patch::Mutated
+        });
+
+        let _ = self.engine.observe_health(HealthObserveRequest {
+            node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
+            channel: None,
+            source: "refresh".into(),
+            observed_at_ms: Some(now_ms as u64),
+            http_status: Some(upstream_status.unwrap_or(401)),
+            error_code: Some("oauth_revoked".into()),
+            grant_dead: true,
+            message: Some(truncated),
+            ..Default::default()
+        });
+        self.trigger_resync("codex_credential_revoked");
+    }
+
+    fn handle_shared_refresh_error(
+        &self,
+        vm_id: &str,
+        code: &str,
+        status: u16,
+        message: &str,
+    ) -> CodexCredError {
+        if is_shared_kernel_revocation(code, status, message) {
+            self.mark_codex_grant_dead(vm_id, message, Some(status));
+            CodexCredError::new(
+                502,
+                "oauth_revoked",
+                "GPT OAuth 凭证已被吊销，需重新授权导入",
+            )
+        } else {
+            CodexCredError::new(
+                if status == 503 { 503 } else { 502 },
+                code.to_owned(),
+                format!("GPT OAuth 刷新失败: {message}"),
+            )
+        }
     }
 
     /// Node panel `oauth/refresh` shared branch: `ops/refresh` on the host kernel, then mirror
@@ -554,20 +1454,7 @@ impl GatewaySlotCredRuntime {
             Ok(ack) => ack,
             Err(e) => {
                 tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
-                let revoked = e.code == "reauth_required";
-                return Err(if revoked {
-                    CodexCredError::new(
-                        502,
-                        "oauth_revoked",
-                        "GPT OAuth 凭证已被吊销，需重新授权导入",
-                    )
-                } else {
-                    CodexCredError::new(
-                        if e.status == 503 { 503 } else { 502 },
-                        e.code,
-                        format!("GPT OAuth 刷新失败: {}", e.message),
-                    )
-                });
+                return Err(self.handle_shared_refresh_error(vm_id, &e.code, e.status, &e.message));
             }
         };
         let latest = read_codex_accounts(&self.project_root, vm_id)
@@ -620,6 +1507,7 @@ impl GatewaySlotCredRuntime {
                 codex.remove("refresh_error");
                 codex.remove("refresh_error_at");
                 rec.remove("refresh_error");
+                rec.remove("refresh_error_at");
                 rec.set("codex", JsValue::Object(codex));
                 let now_ms = CpRoutesState::now_ms();
                 if !vm2_slot::schedule_state::keeps_exit_released_marker(rec) {
@@ -644,6 +1532,14 @@ impl GatewaySlotCredRuntime {
             clear_ban: true,
             credential_replaced: true,
         });
+        let _ = self.engine.observe_health(HealthObserveRequest {
+            node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
+            channel: None,
+            source: "refresh".into(),
+            observed_at_ms: Some(CpRoutesState::now_ms() as u64),
+            http_status: Some(200),
+            ..Default::default()
+        });
         self.trigger_resync("codex_credential_refreshed");
         let updated_val = to_serde(&JsValue::Object(updated));
         Ok(json!({
@@ -660,27 +1556,52 @@ impl GatewaySlotCredRuntime {
         vm_id: &str,
         tokens: &ParsedCodexTokens,
         source: &str,
+        replace_credentials: bool,
     ) -> Result<Value, CodexCredError> {
         let access_token = tokens.access_token.as_str();
         let refresh_token = tokens.refresh_token.as_str();
         let id_token = tokens.id_token.as_str();
-        let expires_at = tokens.expires_at;
-        let explicit_email = tokens.email.as_deref();
-        let explicit_account_id = tokens.account_id.as_deref();
-        let (jwt_acct, jwt_email, jwt_plan, jwt_until) = decode_openai_jwt_claims(access_token);
-        let (id_acct, id_email, id_plan, id_until) = if id_token.is_empty() {
-            (None, None, None, None)
+
+        // Prefer id_token claims and fill gaps from access_token (`openaiIdentityFromOauthTokens`).
+        let id_claims = if id_token.is_empty() {
+            OpenAiJwtClaims::default()
         } else {
-            decode_openai_jwt_claims(id_token)
+            decode_openai_jwt_full(id_token)
         };
-        let account_id = jwt_acct
-            .or(id_acct)
-            .or_else(|| explicit_account_id.map(str::to_owned));
-        let email = jwt_email
-            .or(id_email)
-            .or_else(|| explicit_email.map(str::to_owned));
-        let plan_type = jwt_plan.or(id_plan);
-        let active_until = jwt_until.or(id_until);
+        let access_claims = if access_token.is_empty() {
+            OpenAiJwtClaims::default()
+        } else {
+            decode_openai_jwt_full(access_token)
+        };
+
+        let email = tokens
+            .email
+            .clone()
+            .or(id_claims.email)
+            .or(access_claims.email);
+        let account_id = tokens
+            .account_id
+            .clone()
+            .or(id_claims.chatgpt_account_id)
+            .or(access_claims.chatgpt_account_id);
+        let plan_type = if id_claims.has_plan_type {
+            id_claims.chatgpt_plan_type
+        } else {
+            tokens.plan_type.clone().or(access_claims.chatgpt_plan_type)
+        };
+        let active_until = if id_claims.has_active_until {
+            id_claims.chatgpt_subscription_active_until
+        } else {
+            tokens
+                .active_until
+                .clone()
+                .or(access_claims.chatgpt_subscription_active_until)
+        };
+        let expires_at = tokens
+            .expires_at
+            .filter(|e| *e > 0)
+            .or(access_claims.expires_at_ms)
+            .or(id_claims.expires_at_ms);
 
         let mut accounts = read_codex_accounts(&self.project_root, vm_id);
         let mut first = accounts
@@ -688,6 +1609,25 @@ impl GatewaySlotCredRuntime {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        if replace_credentials {
+            for stale_key in [
+                "id",
+                "email",
+                "chatgpt_account_id",
+                "account_id",
+                "chatgpt_subscription_active_until",
+                "chatgpt_plan_type",
+                "plan_type",
+                "workspace_id",
+                "organization_id",
+                "access_token",
+                "refresh_token",
+                "id_token",
+                "expires_at",
+            ] {
+                first.remove(stale_key);
+            }
+        }
         if !access_token.is_empty() {
             first.insert("access_token".into(), json!(access_token));
         }
@@ -705,7 +1645,6 @@ impl GatewaySlotCredRuntime {
         }
         if let Some(ref e) = email {
             first.insert("email".into(), json!(e));
-            first.insert("id".into(), json!(e));
         }
         if let Some(ref p) = plan_type {
             first.insert("chatgpt_plan_type".into(), json!(p));
@@ -713,9 +1652,18 @@ impl GatewaySlotCredRuntime {
         if let Some(ref u) = active_until {
             first.insert("chatgpt_subscription_active_until".into(), json!(u));
         }
+        if replace_credentials || clean_opt_str(first.get("id")).is_none() {
+            let entry_id = email
+                .as_deref()
+                .or(account_id.as_deref())
+                .unwrap_or("codex");
+            first.insert("id".into(), json!(entry_id));
+        }
         let now_iso = CpRoutesState::now_iso();
         first.insert("updated_at".into(), json!(now_iso));
         first.insert("source".into(), json!(source));
+
+        let routing_cur = self.routing.current();
 
         // ABI 2 single-writer red line: in shared mode the host kernel owns
         // `codex-credentials.json`; hand it the credential (`CredentialPut`) and only record
@@ -730,7 +1678,6 @@ impl GatewaySlotCredRuntime {
                 })?
                 .map(|o| to_serde(&JsValue::Object(o)))
                 .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
-            let routing_cur = self.routing.current();
             match self
                 .codex_supervisor
                 .push_shared_credential(&vm_val, &routing_cur, &first)
@@ -779,9 +1726,29 @@ impl GatewaySlotCredRuntime {
 
         let has_access = !access_token.is_empty();
         let has_refresh = !refresh_token.is_empty();
+        let global_quota =
+            normalize_openai_quota_policy(routing_cur.get("codex").and_then(|c| c.get("quota")));
+        let global_max_concurrency = global_quota
+            .get("max_concurrency")
+            .and_then(Value::as_f64)
+            .unwrap_or(2.0);
+        let global_max_rpm = global_quota
+            .get("max_rpm")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let global_max_sessions = global_quota
+            .get("max_sessions")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+
         let updated = self
             .vm_store
             .patch(vm_id, |rec| {
+                let was_codex = vm2_slot::kind::is_codex_vm(&JsValue::Object(rec.clone()));
+                rec.set("platform", JsValue::String("openai".into()));
+                rec.set("family", JsValue::String("codex".into()));
+                rec.set("codex_kernel", JsValue::Bool(true));
+
                 let mut codex = match rec.get("codex") {
                     Some(JsValue::Object(o)) => o.clone(),
                     _ => JsObject::new(),
@@ -790,29 +1757,157 @@ impl GatewaySlotCredRuntime {
                 codex.set("has_refresh", JsValue::Bool(has_refresh));
                 codex.set("source", JsValue::String(source.to_owned()));
                 codex.set("refreshed_at", JsValue::String(now_iso.clone()));
-                if let Some(exp) = expires_at.filter(|e| *e > 0) {
-                    codex.set("expires_at", JsValue::Number(exp as f64));
-                }
-                if let Some(ref e) = email {
-                    codex.set("email", JsValue::String(e.clone()));
-                    rec.set("email", JsValue::String(e.clone()));
-                }
-                if let Some(ref a) = account_id {
-                    codex.set("chatgpt_account_id", JsValue::String(a.clone()));
-                }
-                if let Some(ref p) = plan_type {
-                    codex.set("chatgpt_plan_type", JsValue::String(p.clone()));
-                }
-                if let Some(ref u) = active_until {
-                    codex.set(
-                        "chatgpt_subscription_active_until",
-                        JsValue::String(u.clone()),
-                    );
+
+                if replace_credentials {
+                    // Clear stale identity, token, and quota fields from any previous account.
+                    for stale_key in [
+                        "account_id",
+                        "id_token",
+                        "plan_type",
+                        "workspace_id",
+                        "organization_id",
+                        "extra",
+                        "usage",
+                        "credits",
+                        "reset_credits",
+                    ] {
+                        codex.remove(stale_key);
+                    }
+                    for stale_top in [
+                        "workspace_id",
+                        "organization_id",
+                        "codex_extra",
+                        "codex_usage",
+                    ] {
+                        rec.remove(stale_top);
+                    }
+                    match expires_at.filter(|e| *e > 0) {
+                        Some(exp) => codex.set("expires_at", JsValue::Number(exp as f64)),
+                        None => codex.set("expires_at", JsValue::Null),
+                    };
+                    match email {
+                        Some(ref e) => {
+                            codex.set("email", JsValue::String(e.clone()));
+                            rec.set("email", JsValue::String(e.clone()));
+                        }
+                        None => {
+                            codex.set("email", JsValue::Null);
+                            rec.remove("email");
+                        }
+                    };
+                    match account_id {
+                        Some(ref a) => codex.set("chatgpt_account_id", JsValue::String(a.clone())),
+                        None => codex.set("chatgpt_account_id", JsValue::Null),
+                    };
+                    match plan_type {
+                        Some(ref p) => codex.set("chatgpt_plan_type", JsValue::String(p.clone())),
+                        None => {
+                            codex.remove("chatgpt_plan_type");
+                        }
+                    };
+                    match active_until {
+                        Some(ref u) => codex.set(
+                            "chatgpt_subscription_active_until",
+                            JsValue::String(u.clone()),
+                        ),
+                        None => {
+                            codex.remove("chatgpt_subscription_active_until");
+                        }
+                    };
+                    let prev_ver = codex
+                        .get("_token_version")
+                        .and_then(|v| match v {
+                            JsValue::Number(n) if n.is_finite() && *n >= 0.0 => Some(*n),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0);
+                    codex.set("_token_version", JsValue::Number(prev_ver + 1.0));
+                } else {
+                    if let Some(exp) = expires_at.filter(|e| *e > 0) {
+                        codex.set("expires_at", JsValue::Number(exp as f64));
+                    }
+                    if let Some(ref e) = email {
+                        codex.set("email", JsValue::String(e.clone()));
+                        rec.set("email", JsValue::String(e.clone()));
+                    }
+                    if let Some(ref a) = account_id {
+                        codex.set("chatgpt_account_id", JsValue::String(a.clone()));
+                    }
+                    if let Some(ref p) = plan_type {
+                        codex.set("chatgpt_plan_type", JsValue::String(p.clone()));
+                    }
+                    if let Some(ref u) = active_until {
+                        codex.set(
+                            "chatgpt_subscription_active_until",
+                            JsValue::String(u.clone()),
+                        );
+                    }
                 }
                 codex.remove("refresh_error");
                 codex.remove("refresh_error_at");
                 rec.remove("refresh_error");
+                rec.remove("refresh_error_at");
                 rec.set("codex", JsValue::Object(codex));
+
+                if replace_credentials {
+                    let prev_policy = match rec.get("policy") {
+                        Some(JsValue::Object(o)) => o.clone(),
+                        _ => JsObject::new(),
+                    };
+                    let preserve_pin = |val_key: &str, ov_key: &str| -> Option<f64> {
+                        if !was_codex {
+                            return None;
+                        }
+                        if prev_policy.get(ov_key) != Some(&JsValue::Bool(true)) {
+                            return None;
+                        }
+                        match prev_policy.get(val_key) {
+                            Some(JsValue::Number(n))
+                                if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 =>
+                            {
+                                Some(*n)
+                            }
+                            _ => None,
+                        }
+                    };
+                    let mut next_policy = prev_policy.clone();
+                    match preserve_pin("maxConcurrency", "concurrencyOverride") {
+                        Some(v) => {
+                            next_policy.set("maxConcurrency", JsValue::Number(v));
+                            next_policy.set("concurrencyOverride", JsValue::Bool(true));
+                        }
+                        None => {
+                            next_policy
+                                .set("maxConcurrency", JsValue::Number(global_max_concurrency));
+                            next_policy.set("concurrencyOverride", JsValue::Bool(false));
+                        }
+                    }
+                    match preserve_pin("maxRpm", "rpmOverride") {
+                        Some(v) => {
+                            next_policy.set("maxRpm", JsValue::Number(v));
+                            next_policy.set("rpmOverride", JsValue::Bool(true));
+                        }
+                        None => {
+                            next_policy.set("maxRpm", JsValue::Number(global_max_rpm));
+                            next_policy.set("rpmOverride", JsValue::Bool(false));
+                        }
+                    }
+                    match preserve_pin("maxSessions", "sessionsOverride") {
+                        Some(v) => {
+                            next_policy.set("maxSessions", JsValue::Number(v));
+                            next_policy.set("sessionsOverride", JsValue::Bool(true));
+                        }
+                        None => {
+                            next_policy.set("maxSessions", JsValue::Number(global_max_sessions));
+                            next_policy.set("sessionsOverride", JsValue::Bool(false));
+                        }
+                    }
+                    rec.set("policy", JsValue::Object(next_policy));
+                }
+
+                let snap = JsValue::Object(rec.clone());
+                vm2_slot::kind::stamp_vm_kind(rec, &snap);
+
                 let now_ms = CpRoutesState::now_ms();
                 if !vm2_slot::schedule_state::keeps_exit_released_marker(rec) {
                     let _ = vm2_slot::schedule_state::apply_clear_unschedulable(
@@ -832,17 +1927,25 @@ impl GatewaySlotCredRuntime {
 
         let updated_val = to_serde(&JsValue::Object(updated));
 
-        // Unrest `codex_vm:<id>` in SchedulerEngine after credential replacement.
+        // Unrest `codex_vm:<id>` and reset credential-health state in SchedulerEngine.
+        let node_key = NodeKey::from(format!("codex_vm:{vm_id}"));
         let _ = self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
+            node_key: node_key.clone(),
             model_scope: None,
             permanent_only: false,
             clear_ban: true,
             credential_replaced: true,
         });
+        let _ = self
+            .engine
+            .credential_replaced(HealthCredentialReplacedRequest {
+                node_key,
+                channel: None,
+                source: Some(source.into()),
+                observed_at_ms: Some(CpRoutesState::now_ms() as u64),
+            });
         self.trigger_resync("codex_credential_updated");
 
-        let routing_cur = self.routing.current();
         let vm_summary = summarize_vm_with_routing(
             &updated_val,
             CpRoutesState::now_ms() as f64,
@@ -1098,7 +2201,42 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         None
     }
 
-    fn sync_slot_metadata(&self, _vm_id: &str, _email: Option<&str>, _clear_email: bool) {}
+    fn sync_slot_metadata(&self, vm_id: &str, email: Option<&str>, clear_email: bool) {
+        let mut patch = Map::new();
+        if clear_email {
+            patch.insert("email".into(), Value::Null);
+        } else if let Some(e) = email.map(str::trim).filter(|s| !s.is_empty()) {
+            patch.insert("email".into(), json!(e));
+        } else {
+            return;
+        }
+        let provider = self
+            .vm_store
+            .read(vm_id)
+            .ok()
+            .flatten()
+            .map(|v| {
+                if vm2_slot::kind::is_codex_vm(&JsValue::Object(v)) {
+                    "openai"
+                } else {
+                    "anthropic"
+                }
+            })
+            .unwrap_or("openai");
+        let slot_id = vm2_slot::slot_code::canonical_slot_id(vm_id, provider);
+        let store = Vm2Store::from_gateway(&self.gateway_store);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Ok(c) = store
+                    .slot_identities()
+                    .update_metadata(&slot_id, &patch)
+                    .await
+                {
+                    c.publish(store.cache().as_ref());
+                }
+            });
+        }
+    }
 
     fn lifecycle(&self, _call: TrackerCall) {}
 
@@ -1283,11 +2421,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         let client = self
             .build_http_client(effective_px.as_deref(), Duration::from_secs(20))
             .map_err(|e| CodexCredError::new(502, "exchange_failed", e))?;
-        let token_url = std::env::var("KIN_CODEX_OAUTH_TOKEN_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| CODEX_OAUTH_TOKEN_URL.to_owned());
+        let token_url = self.resolved_token_url();
         let form = [
             ("grant_type", "authorization_code"),
             ("client_id", CODEX_OAUTH_CLIENT_ID),
@@ -1355,10 +2489,9 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             refresh_token: refresh_token.to_owned(),
             id_token: id_token.to_owned(),
             expires_at,
-            email: None,
-            account_id: None,
+            ..Default::default()
         };
-        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth")
+        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth", true)
             .await
     }
 
@@ -1366,7 +2499,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         &self,
         vm: &Value,
         body: &Value,
-        _proxy_url: &str,
+        proxy_url: &str,
         _actor: &str,
     ) -> Result<Value, CodexCredError> {
         let vm_id = vm
@@ -1377,8 +2510,58 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         if vm_id.is_empty() {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
-        let tokens = parse_codex_import_tokens(body)?;
-        self.commit_codex_tokens(vm_id, &tokens, "codex-import")
+        let mut tokens = parse_codex_import_tokens(body)?;
+        if tokens.access_token.is_empty() && !tokens.refresh_token.is_empty() {
+            let direct = is_local_egress_proxy(vm.get("proxy"));
+            let effective_px = if !proxy_url.trim().is_empty() {
+                Some(proxy_url.trim().to_owned())
+            } else if let Some(raw) = body
+                .get("proxy_url")
+                .or_else(|| body.get("proxyUrl"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw.to_owned())
+            } else if direct {
+                None
+            } else {
+                host_proxy_url_for_vm(vm)
+            };
+            if effective_px.is_none() && !direct {
+                return Err(CodexCredError::new(
+                    400,
+                    "proxy_required",
+                    "虚拟机未绑定 SOCKS5，请先分配代理再换取 Access Token",
+                ));
+            }
+            let exchanged = self
+                .exchange_codex_refresh_token(&tokens.refresh_token, effective_px.as_deref())
+                .await
+                .map_err(|fail| {
+                    CodexCredError::new(
+                        502,
+                        fail.code,
+                        "Refresh Token 换票失败，请检查 RT 或改用 OAuth / 账号文件。",
+                    )
+                })?;
+            tokens.access_token = exchanged.access_token;
+            tokens.refresh_token = exchanged.refresh_token;
+            if !exchanged.id_token.is_empty() {
+                tokens.id_token = exchanged.id_token;
+            }
+            if exchanged.expires_at.is_some() {
+                tokens.expires_at = exchanged.expires_at;
+            }
+        }
+        let load_source = body
+            .get("mode")
+            .or_else(|| body.get("import_mode"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("codex-import");
+        self.commit_codex_tokens(vm_id, &tokens, load_source, true)
             .await
     }
 
@@ -1397,7 +2580,8 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
         let tokens = parse_codex_import_tokens(body)?;
-        self.commit_codex_tokens(vm_id, &tokens, "codex-edit").await
+        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", true)
+            .await
     }
 
     async fn codex_refresh_credential(&self, vm: &Value) -> Result<Value, CodexCredError> {
@@ -1416,6 +2600,12 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             return self.refresh_via_shared_kernel(vm_id, vm).await;
         }
 
+        self.refresh_per_slot(vm_id, vm).await
+    }
+}
+
+impl GatewaySlotCredRuntime {
+    async fn refresh_per_slot(&self, vm_id: &str, vm: &Value) -> Result<Value, CodexCredError> {
         let accounts = read_codex_accounts(&self.project_root, vm_id);
         let refresh_tok = accounts
             .first()
@@ -1442,91 +2632,35 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
                 "GPT 槽未绑定 SOCKS5",
             ));
         }
-        let routing_cur = self.routing.current();
-        let ua = codex_user_agent_override(&routing_cur);
-        let client = self
-            .build_http_client(proxy_url.as_deref(), Duration::from_secs(20))
-            .map_err(|e| CodexCredError::new(502, "refresh_failed", e))?;
-        let token_url = std::env::var("KIN_CODEX_OAUTH_TOKEN_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| CODEX_OAUTH_TOKEN_URL.to_owned());
-        let form = [
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_tok.as_str()),
-            ("client_id", CODEX_OAUTH_CLIENT_ID),
-            ("scope", CODEX_OAUTH_SCOPE),
-        ];
-        let resp = client
-            .post(&token_url)
-            .header("accept", "application/json")
-            .header(
-                "user-agent",
-                ua.as_deref().unwrap_or(CODEX_DEFAULT_USER_AGENT),
-            )
-            .form(&form)
-            .send()
+
+        let tokens = match self
+            .exchange_codex_refresh_token(&refresh_tok, proxy_url.as_deref())
             .await
-            .map_err(|_| CodexCredError::new(502, "refresh_failed", "GPT OAuth 刷新失败"))?;
-        let status = resp.status().as_u16();
-        let payload: Value = resp.json().await.unwrap_or(Value::Null);
-        if status >= 400 {
-            return Err(CodexCredError::new(
-                502,
-                if status == 401 || status == 403 {
-                    "refresh_rejected"
-                } else {
-                    "refresh_failed"
-                },
-                "GPT OAuth 刷新失败，请重新导入",
-            ));
-        }
-        let access = payload
-            .get("access_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if access.is_empty() {
-            return Err(CodexCredError::new(
-                502,
-                "refresh_empty",
-                "GPT OAuth 刷新返回空 token",
-            ));
-        }
-        let next_refresh = payload
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&refresh_tok);
-        let id_tok = payload
-            .get("id_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let expires_at = payload
-            .get("expires_in")
-            .and_then(Value::as_f64)
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .map(|s| CpRoutesState::now_ms() + (s * 1000.0) as i64);
-        let outcome = RefreshOutcome {
-            access_token: access.to_owned(),
-            refresh_token: next_refresh.to_owned(),
-            id_token: id_tok.to_owned(),
-            expires_at: expires_at.unwrap_or(0),
+        {
+            Ok(t) => t,
+            Err(fail) => {
+                if fail.revoked {
+                    self.mark_codex_grant_dead(
+                        vm_id,
+                        fail.description.as_deref().unwrap_or("oauth_revoked"),
+                        Some(fail.status),
+                    );
+                }
+                return Err(CodexCredError::new(502, fail.code, fail.message));
+            }
         };
-        let tokens = ParsedCodexTokens {
-            access_token: outcome.access_token,
-            refresh_token: outcome.refresh_token,
-            id_token: outcome.id_token,
-            expires_at: (outcome.expires_at > 0).then_some(outcome.expires_at),
-            email: None,
-            account_id: None,
-        };
+
         let mut out = self
-            .commit_codex_tokens(vm_id, &tokens, "codex-refresh")
+            .commit_codex_tokens(vm_id, &tokens, "codex-refresh", false)
             .await?;
+        let _ = self.engine.observe_health(HealthObserveRequest {
+            node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
+            channel: None,
+            source: "refresh".into(),
+            observed_at_ms: Some(CpRoutesState::now_ms() as u64),
+            http_status: Some(200),
+            ..Default::default()
+        });
         if let Some(m) = out.as_object_mut() {
             m.insert("refreshed".into(), json!(true));
         }
@@ -1851,5 +2985,653 @@ mod tests {
         let arr = listed.as_array().unwrap();
         assert_eq!(arr.len(), 5);
         assert!(arr.iter().all(|item| item["enabled"] == json!(true)));
+    }
+
+    struct NoopRoutingHooks;
+
+    impl vm2_panel::routing::RoutingHooks for NoopRoutingHooks {}
+
+    fn make_jwt(claims: &Value) -> String {
+        let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+        format!("{hdr}.{body}.sig")
+    }
+
+    async fn build_test_runtime(
+        routing_doc: Value,
+    ) -> (PathBuf, Arc<GatewaySlotCredRuntime>, Arc<Notify>) {
+        let dir = std::env::temp_dir().join(format!("vm2api-codex-cred-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        let vm_store = Arc::new(VmStore::new(
+            dir.to_string_lossy().to_string(),
+            Arc::new(vm2_slot::util::SystemClock),
+        ));
+        let routing = Arc::new(RoutingRuntime::new(
+            dir.join("routing.json"),
+            routing_doc,
+            Arc::new(NoopRoutingHooks),
+        ));
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        let codex_supervisor = Arc::new(CodexKernelSupervisor::new(dir.clone()));
+        let store_cfg = gateway_store::StoreConfig {
+            project_root: dir.clone(),
+            data_dir: dir.clone(),
+            db_driver: gateway_store::DbBackend::Postgres,
+            database_url: Some("postgres://127.0.0.1:1/nonexistent".to_owned()),
+            redis_url: None,
+            pg_pool_max: 1,
+            routing_file: dir.join("routing.json"),
+            ..gateway_store::StoreConfig::default()
+        };
+        let gateway_store = Arc::new(
+            gateway_store::GatewayStore::open(&store_cfg)
+                .await
+                .expect("lazy gateway store"),
+        );
+        let resync_wake = Arc::new(Notify::new());
+        let supplier_tags = Arc::new(SupplierTagStore::new(
+            None,
+            None,
+            Arc::new(CpRoutesState::now_ms),
+        ));
+        let rt = Arc::new(GatewaySlotCredRuntime::new(
+            dir.clone(),
+            vm_store,
+            routing,
+            engine,
+            codex_supervisor,
+            gateway_store,
+            Some(Arc::clone(&resync_wake)),
+            supplier_tags,
+        ));
+        (dir, rt, resync_wake)
+    }
+
+    fn seed_codex_vm(rt: &GatewaySlotCredRuntime, vm_id: &str, vm_json: Value) {
+        let JsValue::Object(obj) = from_serde(&vm_json) else {
+            panic!("vm_json must be object");
+        };
+        rt.vm_store.write(vm_id, &obj).expect("write vm.json");
+    }
+
+    async fn spawn_mock_oauth_server(
+        responses: Vec<(u16, Value)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::Router;
+        use axum::routing::post;
+        use std::collections::VecDeque;
+
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        let q = Arc::clone(&queue);
+        let app = Router::new().route(
+            "/oauth/token",
+            post(move || {
+                let q = Arc::clone(&q);
+                async move {
+                    let (status, body) = q
+                        .lock()
+                        .pop_front()
+                        .unwrap_or((500, json!({ "error": "queue_exhausted" })));
+                    (
+                        axum::http::StatusCode::from_u16(status)
+                            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+                        axum::Json(body),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock oauth");
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/oauth/token"), handle)
+    }
+
+    #[test]
+    fn parse_codex_import_tokens_supports_raw_text_data_and_paste_modes() {
+        // Plain text AT paste via `raw`
+        let at_only = parse_codex_import_tokens(&json!({
+            "mode": "access_token",
+            "raw": "  eyJ_at_first  \neyJ_at_ignored\n"
+        }))
+        .expect("AT paste");
+        assert_eq!(at_only.access_token, "eyJ_at_first");
+        assert!(at_only.refresh_token.is_empty());
+
+        // Plain text RT paste via `text`
+        let rt_only = parse_codex_import_tokens(&json!({
+            "mode": "refresh_token",
+            "text": "\nrt-line-1\nrt-line-2"
+        }))
+        .expect("RT paste");
+        assert!(rt_only.access_token.is_empty());
+        assert_eq!(rt_only.refresh_token, "rt-line-1");
+
+        // JSON string inside `data` with nested tokens + legacy email id
+        let from_data = parse_codex_import_tokens(&json!({
+            "data": serde_json::to_string(&json!({
+                "id": "legacy@example.com",
+                "tokens": {
+                    "access_token": "at-from-data",
+                    "refresh_token": "rt-from-data",
+                    "id_token": "id-from-data"
+                }
+            })).unwrap()
+        }))
+        .expect("data JSON");
+        assert_eq!(from_data.access_token, "at-from-data");
+        assert_eq!(from_data.refresh_token, "rt-from-data");
+        assert_eq!(from_data.id_token, "id-from-data");
+        assert_eq!(from_data.email.as_deref(), Some("legacy@example.com"));
+
+        // CPR openai document format
+        let cpr = parse_codex_import_tokens(&json!({
+            "documents": [
+                { "provider": "anthropic", "document": { "access_token": "sk-ant-oat01-ignore" } },
+                { "provider": "openai", "document": { "credentials": { "accessToken": "at-cpr", "refreshToken": "rt-cpr" } } }
+            ]
+        }))
+        .expect("CPR openai doc");
+        assert_eq!(cpr.access_token, "at-cpr");
+        assert_eq!(cpr.refresh_token, "rt-cpr");
+    }
+
+    #[test]
+    fn parse_codex_import_tokens_rejects_openai_api_key_and_claude_secrets() {
+        // OPENAI_API_KEY JSON object
+        let err_api = parse_codex_import_tokens(&json!({
+            "OPENAI_API_KEY": "sk-proj-not-oauth"
+        }))
+        .unwrap_err();
+        assert_eq!(err_api.status, 400);
+        assert_eq!(err_api.code, "not_oauth_account");
+
+        // OPENAI_API_KEY JSON string in `raw`
+        let err_api_raw = parse_codex_import_tokens(&json!({
+            "raw": "{\"OPENAI_API_KEY\":\"sk-proj-raw\"}"
+        }))
+        .unwrap_err();
+        assert_eq!(err_api_raw.status, 400);
+        assert_eq!(err_api_raw.code, "not_oauth_account");
+
+        // OPENAI_API_KEY env line in text paste
+        let err_api_line = parse_codex_import_tokens(&json!({
+            "mode": "access_token",
+            "text": "OPENAI_API_KEY=sk-proj-line"
+        }))
+        .unwrap_err();
+        assert_eq!(err_api_line.status, 400);
+        assert_eq!(err_api_line.code, "not_oauth_account");
+
+        // Claude key in paste mode
+        let err_claude_paste = parse_codex_import_tokens(&json!({
+            "mode": "access_token",
+            "raw": "sk-ant-oat01-claude-secret"
+        }))
+        .unwrap_err();
+        assert_eq!(err_claude_paste.status, 400);
+        assert_eq!(err_claude_paste.code, "credential_kind_mismatch");
+
+        // Claude key in JSON object
+        let err_claude_json = parse_codex_import_tokens(&json!({
+            "tokens": { "access_token": "sk-ant-api03-secret" }
+        }))
+        .unwrap_err();
+        assert_eq!(err_claude_json.status, 400);
+        assert_eq!(err_claude_json.code, "credential_kind_mismatch");
+
+        // Claude session_key JSON
+        let err_claude_sid = parse_codex_import_tokens(&json!({
+            "session_key": "sk-ant-sid01-secret"
+        }))
+        .unwrap_err();
+        assert_eq!(err_claude_sid.status, 400);
+        assert_eq!(err_claude_sid.code, "credential_kind_mismatch");
+    }
+
+    #[test]
+    fn normalize_proxy_url_converts_socks5_case_insensitively() {
+        assert_eq!(
+            normalize_proxy_url(Some("socks5://1.2.3.4:1080")).as_deref(),
+            Some("socks5h://1.2.3.4:1080")
+        );
+        assert_eq!(
+            normalize_proxy_url(Some("SOCKS5://user:pass@1.2.3.4:1080")).as_deref(),
+            Some("socks5h://user:pass@1.2.3.4:1080")
+        );
+        assert_eq!(
+            normalize_proxy_url(Some("Socks5://1.2.3.4:1080")).as_deref(),
+            Some("socks5h://1.2.3.4:1080")
+        );
+        assert_eq!(
+            normalize_proxy_url(Some("http://1.2.3.4:8080")).as_deref(),
+            Some("http://1.2.3.4:8080")
+        );
+        assert_eq!(normalize_proxy_url(Some("   ")), None);
+    }
+
+    #[tokio::test]
+    async fn codex_import_pure_rt_exchanges_token_and_fails_without_polluting_existing_credentials()
+    {
+        let (dir, rt, _wake) = build_test_runtime(json!({
+            "codex": { "quota": { "max_concurrency": 4, "max_rpm": 60, "max_sessions": 8 } }
+        }))
+        .await;
+        let vm_id = "vm-rt-import";
+
+        // 1. Unbound VM without proxy must refuse pure RT import with 400 proxy_required.
+        let unbound_vm = json!({
+            "id": vm_id,
+            "platform": "openai",
+            "family": "codex",
+            "codex_kernel": true,
+            "status": "running",
+        });
+        seed_codex_vm(&rt, vm_id, unbound_vm.clone());
+        let err_no_proxy = rt
+            .codex_import_credential(
+                &unbound_vm,
+                &json!({ "mode": "refresh_token", "raw": "rt-only-unbound" }),
+                "",
+                "admin",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_no_proxy.status, 400);
+        assert_eq!(err_no_proxy.code, "proxy_required");
+        assert!(read_codex_accounts(&dir, vm_id).is_empty());
+
+        // 2. Local-egress VM exchanges pure RT via mock HTTP token endpoint.
+        let new_id_jwt = make_jwt(&json!({
+            "email": "exchanged@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-exchanged-1",
+                "chatgpt_plan_type": "plus",
+                "chatgpt_subscription_active_until": "2027-01-01T00:00:00Z"
+            }
+        }));
+        let new_at_jwt = make_jwt(&json!({
+            "exp": 1_900_000_000i64,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-exchanged-1"
+            }
+        }));
+        let (token_url, server) = spawn_mock_oauth_server(vec![
+            (
+                200,
+                json!({
+                    "access_token": new_at_jwt,
+                    "refresh_token": "rt-rotated-1",
+                    "id_token": new_id_jwt,
+                    "expires_in": 3600
+                }),
+            ),
+            (
+                401,
+                json!({ "error": "invalid_grant", "error_description": "bad rt" }),
+            ),
+        ])
+        .await;
+        rt.set_token_url_override(token_url);
+
+        let local_vm = json!({
+            "id": vm_id,
+            "platform": "openai",
+            "family": "codex",
+            "codex_kernel": true,
+            "status": "running",
+            "proxy": { "id": "px-local", "host": "local", "port": 0 },
+        });
+        seed_codex_vm(&rt, vm_id, local_vm.clone());
+
+        let ok_res = rt
+            .codex_import_credential(
+                &local_vm,
+                &json!({ "mode": "refresh_token", "raw": "rt-initial-1" }),
+                "",
+                "admin",
+            )
+            .await
+            .expect("pure RT exchange succeeds");
+        assert_eq!(ok_res["ok"], json!(true));
+        let accounts = read_codex_accounts(&dir, vm_id);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["access_token"], json!(new_at_jwt));
+        assert_eq!(accounts[0]["refresh_token"], json!("rt-rotated-1"));
+        assert_eq!(accounts[0]["id_token"], json!(new_id_jwt));
+        assert_eq!(accounts[0]["email"], json!("exchanged@example.com"));
+        assert_eq!(accounts[0]["chatgpt_account_id"], json!("acct-exchanged-1"));
+        assert!(accounts[0]["expires_at"].as_i64().unwrap_or(0) > 0);
+
+        // 3. Subsequent failed RT exchange must return 502 and MUST NOT pollute existing credentials.
+        let fail_res = rt
+            .codex_import_credential(
+                &local_vm,
+                &json!({ "mode": "refresh_token", "text": "rt-broken-2" }),
+                "",
+                "admin",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(fail_res.status, 502);
+        let accounts_after = read_codex_accounts(&dir, vm_id);
+        assert_eq!(accounts_after[0]["access_token"], json!(new_at_jwt));
+        assert_eq!(accounts_after[0]["refresh_token"], json!("rt-rotated-1"));
+        assert_eq!(accounts_after[0]["email"], json!("exchanged@example.com"));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn commit_codex_tokens_account_switch_clears_stale_identity_and_derives_policy() {
+        let (dir, rt, _wake) = build_test_runtime(json!({
+            "codex": { "quota": { "max_concurrency": 5, "max_rpm": 120, "max_sessions": 12 } }
+        }))
+        .await;
+        let vm_id = "vm-switch-clean";
+
+        // Seed previous account with rich identity + stale quota/errors + unschedulable.
+        write_codex_accounts(
+            &dir,
+            vm_id,
+            &[json!({
+                "id": "old@example.com",
+                "email": "old@example.com",
+                "chatgpt_account_id": "acct-old",
+                "account_id": "acct-old",
+                "id_token": "old-id-token",
+                "access_token": "old-at",
+                "refresh_token": "old-rt",
+                "expires_at": 1_700_000_000_000i64,
+                "chatgpt_plan_type": "pro",
+                "plan_type": "pro",
+                "chatgpt_subscription_active_until": "2026-12-31T00:00:00Z",
+                "workspace_id": "ws-old",
+                "organization_id": "org-old"
+            })],
+        )
+        .unwrap();
+        let old_vm = json!({
+            "id": vm_id,
+            "platform": "openai",
+            "family": "codex",
+            "codex_kernel": true,
+            "status": "paused",
+            "schedulable": false,
+            "email": "old@example.com",
+            "refresh_error": "oauth_revoked",
+            "workspace_id": "ws-old",
+            "organization_id": "org-old",
+            "unschedulable": { "reason": "oauth_revoked", "at": "2026-01-01T00:00:00Z" },
+            "codex": {
+                "has_access": true,
+                "has_refresh": true,
+                "email": "old@example.com",
+                "chatgpt_account_id": "acct-old",
+                "account_id": "acct-old",
+                "id_token": "old-id-token",
+                "expires_at": 1_700_000_000_000i64,
+                "chatgpt_plan_type": "pro",
+                "plan_type": "pro",
+                "chatgpt_subscription_active_until": "2026-12-31T00:00:00Z",
+                "workspace_id": "ws-old",
+                "organization_id": "org-old",
+                "refresh_error": "oauth_revoked",
+                "refresh_error_at": "2026-01-01T00:00:00Z",
+                "extra": { "used": 99 },
+                "usage": { "quota": { "utilization_5h": 0.99 } }
+            },
+            "policy": {
+                "maxConcurrency": 9,
+                "concurrencyOverride": true,
+                "maxRpm": 10,
+                "rpmOverride": false
+            }
+        });
+        seed_codex_vm(&rt, vm_id, old_vm.clone());
+
+        // Import minimal new AT-only credential (no email, no plan, no id_token, no workspace/org).
+        let new_at = make_jwt(&json!({
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acct-new" }
+        }));
+        rt.codex_import_credential(
+            &old_vm,
+            &json!({ "mode": "access_token", "raw": new_at }),
+            "",
+            "admin",
+        )
+        .await
+        .expect("switch account import");
+
+        // Verify codex-credentials.json has zero stale Account A fields.
+        let accounts = read_codex_accounts(&dir, vm_id);
+        assert_eq!(accounts.len(), 1);
+        let acct = accounts[0].as_object().unwrap();
+        assert_eq!(acct.get("access_token"), Some(&json!(new_at)));
+        assert_eq!(acct.get("chatgpt_account_id"), Some(&json!("acct-new")));
+        assert_eq!(acct.get("id"), Some(&json!("acct-new")));
+        for forbidden in [
+            "email",
+            "account_id",
+            "id_token",
+            "refresh_token",
+            "expires_at",
+            "chatgpt_plan_type",
+            "plan_type",
+            "chatgpt_subscription_active_until",
+            "workspace_id",
+            "organization_id",
+        ] {
+            assert!(
+                !acct.contains_key(forbidden),
+                "stale field `{forbidden}` leaked into codex-credentials.json: {acct:?}"
+            );
+        }
+
+        // Verify vm.json cleared stale identity, quota, errors, and synced policy.
+        let saved_obj = rt.vm_store.read(vm_id).unwrap().unwrap();
+        let saved = to_serde(&JsValue::Object(saved_obj));
+        assert_eq!(saved["schedulable"], json!(true));
+        assert_eq!(saved["status"], json!("running"));
+        assert!(saved.get("email").is_none());
+        assert!(saved.get("refresh_error").is_none());
+        assert!(saved.get("unschedulable").is_none());
+        assert!(saved.get("workspace_id").is_none());
+        assert!(saved.get("organization_id").is_none());
+        let codex = saved["codex"].as_object().unwrap();
+        assert_eq!(codex.get("email"), Some(&Value::Null));
+        assert_eq!(codex.get("chatgpt_account_id"), Some(&json!("acct-new")));
+        assert_eq!(codex.get("expires_at"), Some(&Value::Null));
+        assert_eq!(codex.get("has_access"), Some(&json!(true)));
+        assert_eq!(codex.get("has_refresh"), Some(&json!(false)));
+        for stale in [
+            "account_id",
+            "id_token",
+            "chatgpt_plan_type",
+            "plan_type",
+            "chatgpt_subscription_active_until",
+            "workspace_id",
+            "organization_id",
+            "refresh_error",
+            "refresh_error_at",
+            "extra",
+            "usage",
+        ] {
+            assert!(
+                !codex.contains_key(stale),
+                "stale field `codex.{stale}` leaked into vm.json: {codex:?}"
+            );
+        }
+        // Policy: concurrency pin preserved (wasCodex && concurrencyOverride: true),
+        // rpm/sessions inherited from routing.codex.quota.
+        assert_eq!(saved["policy"]["maxConcurrency"], json!(9));
+        assert_eq!(saved["policy"]["concurrencyOverride"], json!(true));
+        assert_eq!(saved["policy"]["maxRpm"], json!(120));
+        assert_eq!(saved["policy"]["rpmOverride"], json!(false));
+        assert_eq!(saved["policy"]["maxSessions"], json!(12));
+        assert_eq!(saved["policy"]["sessionsOverride"], json!(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_shared_reauth_required_marks_dead_and_transient_does_not() {
+        let (dir, rt, wake) = build_test_runtime(json!({})).await;
+        let vm_id = "vm-shared-revoked";
+        let vm = json!({
+            "id": vm_id,
+            "platform": "openai",
+            "family": "codex",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true,
+            "codex": { "has_access": true, "has_refresh": true }
+        });
+        seed_codex_vm(&rt, vm_id, vm.clone());
+
+        // 1. Transient 503 error must NOT mark slot dead.
+        let transient_err = rt.handle_shared_refresh_error(
+            vm_id,
+            "codex_kernel_unavailable",
+            503,
+            "shared kernel restarting",
+        );
+        assert_eq!(transient_err.status, 503);
+        assert_eq!(transient_err.code, "codex_kernel_unavailable");
+        let after_transient = to_serde(&JsValue::Object(rt.vm_store.read(vm_id).unwrap().unwrap()));
+        assert_eq!(after_transient["schedulable"], json!(true));
+        assert_eq!(after_transient["status"], json!("running"));
+        assert!(after_transient.get("unschedulable").is_none());
+        assert!(after_transient.get("refresh_error").is_none());
+
+        // 2. Shared kernel `reauth_required` maps to `oauth_revoked` and marks slot dead/paused.
+        let notified = wake.notified();
+        let revoked_err = rt.handle_shared_refresh_error(
+            vm_id,
+            "reauth_required",
+            401,
+            "refresh token revoked by upstream",
+        );
+        assert_eq!(revoked_err.status, 502);
+        assert_eq!(revoked_err.code, "oauth_revoked");
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("resync_wake should fire on revocation");
+
+        let after_revoked = to_serde(&JsValue::Object(rt.vm_store.read(vm_id).unwrap().unwrap()));
+        assert_eq!(after_revoked["refresh_error"], json!("oauth_revoked"));
+        assert_eq!(
+            after_revoked["codex"]["refresh_error"],
+            json!("oauth_revoked")
+        );
+        assert!(after_revoked["codex"]["refresh_error_at"].is_string());
+        assert_eq!(after_revoked["schedulable"], json!(false));
+        assert_eq!(after_revoked["status"], json!("paused"));
+        assert_eq!(
+            after_revoked["unschedulable"]["reason"],
+            json!("oauth_revoked")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_per_slot_revocation_marks_dead_and_transient_keeps_alive() {
+        let (dir, rt, wake) = build_test_runtime(json!({})).await;
+        let (token_url, server) = spawn_mock_oauth_server(vec![
+            (500, json!({ "error": "server_error" })),
+            (401, json!({ "error": "unauthorized", "error_description": "temporary" })),
+            (401, json!({ "error": "token_revoked", "error_description": "Token has been revoked" })),
+            (401, json!({ "error": "invalid_grant", "error_description": "grant invalid" })),
+            (403, json!({ "error": { "code": "refresh_token_reused", "message": "Refresh token already used" } })),
+        ])
+        .await;
+        rt.set_token_url_override(token_url);
+
+        let make_slot = |vm_id: &str| {
+            write_codex_accounts(
+                &dir,
+                vm_id,
+                &[json!({
+                    "access_token": "at-live",
+                    "refresh_token": "rt-live",
+                    "email": "live@example.com"
+                })],
+            )
+            .unwrap();
+            let vm = json!({
+                "id": vm_id,
+                "platform": "openai",
+                "family": "codex",
+                "codex_kernel": true,
+                "status": "running",
+                "schedulable": true,
+                "proxy": { "id": "px-local", "host": "local", "port": 0 },
+                "codex": { "has_access": true, "has_refresh": true, "email": "live@example.com" }
+            });
+            seed_codex_vm(&rt, vm_id, vm.clone());
+            vm
+        };
+
+        // 1. Transient 500 -> refresh_failed, stays schedulable & running.
+        let vm_500 = make_slot("vm-ps-500");
+        let e500 = rt.refresh_per_slot("vm-ps-500", &vm_500).await.unwrap_err();
+        assert_eq!(e500.code, "refresh_failed");
+        let rec_500 = to_serde(&JsValue::Object(
+            rt.vm_store.read("vm-ps-500").unwrap().unwrap(),
+        ));
+        assert_eq!(rec_500["schedulable"], json!(true));
+        assert_eq!(rec_500["status"], json!("running"));
+        assert!(rec_500.get("unschedulable").is_none());
+        assert!(rec_500.get("refresh_error").is_none());
+
+        // 2. Ambiguous 401 without revocation wording -> refresh_rejected, does NOT mark dead.
+        let vm_401 = make_slot("vm-ps-ambiguous");
+        let e401 = rt
+            .refresh_per_slot("vm-ps-ambiguous", &vm_401)
+            .await
+            .unwrap_err();
+        assert_eq!(e401.code, "refresh_rejected");
+        let rec_401 = to_serde(&JsValue::Object(
+            rt.vm_store.read("vm-ps-ambiguous").unwrap().unwrap(),
+        ));
+        assert_eq!(rec_401["schedulable"], json!(true));
+        assert_eq!(rec_401["status"], json!("running"));
+        assert!(rec_401.get("unschedulable").is_none());
+
+        // 3. Permanent revocation errors (token_revoked, invalid_grant, refresh_token_reused) -> oauth_revoked + dead/paused.
+        for vm_id in ["vm-ps-revoked", "vm-ps-invalid-grant", "vm-ps-reused"] {
+            let vm = make_slot(vm_id);
+            let notified = wake.notified();
+            let err = rt.refresh_per_slot(vm_id, &vm).await.unwrap_err();
+            assert_eq!(err.status, 502, "{vm_id}");
+            assert_eq!(err.code, "oauth_revoked", "{vm_id}");
+            tokio::time::timeout(Duration::from_secs(1), notified)
+                .await
+                .expect("resync_wake should fire");
+            let rec = to_serde(&JsValue::Object(rt.vm_store.read(vm_id).unwrap().unwrap()));
+            assert_eq!(rec["refresh_error"], json!("oauth_revoked"), "{vm_id}");
+            assert_eq!(
+                rec["codex"]["refresh_error"],
+                json!("oauth_revoked"),
+                "{vm_id}"
+            );
+            assert_eq!(rec["schedulable"], json!(false), "{vm_id}");
+            assert_eq!(rec["status"], json!("paused"), "{vm_id}");
+            assert_eq!(
+                rec["unschedulable"]["reason"],
+                json!("oauth_revoked"),
+                "{vm_id}"
+            );
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

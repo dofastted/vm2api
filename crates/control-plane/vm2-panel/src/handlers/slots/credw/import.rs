@@ -17,6 +17,8 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use vm2_oauth::lifecycle::{CredentialLoaded, TrackerCall};
 use vm2_oauth::mode::looks_like_console_api_key;
 use vm2_oauth::setup_token::looks_like_official_setup_token;
 use vm2_slot::json_bridge::from_serde;
@@ -63,6 +65,129 @@ fn import_failure(code: Option<&str>, message: &str) -> Response {
     json(st(status), &json!({ "ok": false, "error": error }))
 }
 
+fn opt_nonempty(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn looks_like_claude_secret(s: &str) -> bool {
+    let t = s.trim();
+    t.len() >= 7 && t[..7].eq_ignore_ascii_case("sk-ant-")
+}
+
+/// True when the Codex import payload explicitly supplies only a refresh_token (requiring an
+/// upstream OAuth token exchange via the slot's proxy before committing).
+fn codex_payload_needs_rt_exchange(body: &Value) -> bool {
+    let mode = first_str(body, &["mode", "import_mode"])
+        .trim()
+        .to_ascii_lowercase();
+    if mode == "refresh_token" {
+        let raw = ["auth_json", "credentials_json", "raw", "text", "data"]
+            .iter()
+            .find_map(|k| {
+                body.get(*k)
+                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+            });
+        if let Some(Value::String(s)) = raw {
+            let line = s
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            return !line.is_empty()
+                && !looks_like_claude_secret(line)
+                && !line.to_ascii_lowercase().starts_with("openai_api_key=");
+        }
+        return true;
+    }
+    if mode == "access_token" {
+        return false;
+    }
+    let has_at = first(body, &["access_token", "accessToken"]).is_some();
+    let has_rt = first(body, &["refresh_token", "refreshToken"]).is_some();
+    if has_rt && !has_at {
+        return true;
+    }
+    let raw = ["auth_json", "credentials_json", "raw", "text", "data"]
+        .iter()
+        .find_map(|k| {
+            body.get(*k)
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        });
+    let parsed_owned: Option<Value> = match raw {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).ok(),
+        Some(v) if v.is_object() || v.is_array() => Some(v.clone()),
+        _ => None,
+    };
+    if let Some(doc) = parsed_owned {
+        let mut has_access = false;
+        let mut has_refresh = false;
+        let mut stack = vec![&doc];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > 1024 {
+                break;
+            }
+            match cur {
+                Value::Array(arr) => stack.extend(arr.iter()),
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        match k.as_str() {
+                            "access_token" | "accessToken" if opt_nonempty(Some(v)).is_some() => {
+                                has_access = true;
+                            }
+                            "refresh_token" | "refreshToken" if opt_nonempty(Some(v)).is_some() => {
+                                has_refresh = true;
+                            }
+                            _ if v.is_object() || v.is_array() => stack.push(v),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return has_refresh && !has_access;
+    }
+    false
+}
+
+/// `deriveCredentialKey({ provider: 'openai', chatgptAccountId, email, secretMaterial })`.
+fn derive_codex_credential_key(
+    vm_id: &str,
+    chatgpt_account_id: Option<&str>,
+    email: Option<&str>,
+    body: &Value,
+) -> String {
+    if let Some(acct) = chatgpt_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("openai:{acct}");
+    }
+    if let Some(e) = email.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("openai:email:{}", e.to_ascii_lowercase());
+    }
+    let secret = [
+        "refresh_token",
+        "refreshToken",
+        "access_token",
+        "accessToken",
+        "raw",
+        "text",
+        "data",
+        "auth_json",
+    ]
+    .iter()
+    .find_map(|k| opt_nonempty(body.get(*k)));
+    if let Some(sec) = secret {
+        let digest = Sha256::digest(sec.as_bytes());
+        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        return format!("openai:tok:{hex}");
+    }
+    format!("openai:slot:{vm_id}")
+}
+
 /// `POST /api/panel/vms/import`.
 pub async fn import(
     State(state): State<PanelState>,
@@ -96,34 +221,120 @@ pub async fn import(
     }
     let mut existing = existing.unwrap_or_default();
     if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
-        let proxy_url = match cx.rt.require_slot_proxy(&existing, &body) {
-            Ok(u) => u,
-            Err(r) => {
-                let code = r.reason.as_deref().unwrap_or("proxy_required");
-                return err(r.status, code, &r.message);
-            }
-        };
         let key_probe = [&api_key_raw, &session_key, &access_token]
             .into_iter()
             .find(|s| !s.is_empty())
             .cloned()
             .unwrap_or_default();
-        if looks_like_console_api_key(Some(&json!(key_probe)))
-            || requested == "apikey"
-            || requested == "console"
-        {
+        if looks_like_claude_secret(&key_probe) {
             return err(
                 400,
-                "codex_oauth_required",
-                "Codex/GPT 槽只支持 ChatGPT OAuth 凭证（auth.json / refresh_token / access_token）",
+                "credential_kind_mismatch",
+                "不能导入 Claude 凭证。GPT 槽需要 ChatGPT/Codex OAuth。",
             );
         }
+        if requested == "apikey" || requested == "console" {
+            return err(
+                400,
+                "not_oauth_account",
+                "OPENAI_API_KEY 客户端配置不是 OAuth 账号。请导入 auth.json / AT / RT。",
+            );
+        }
+        let proxy_res = cx.rt.require_slot_proxy(&existing, &body);
+        if codex_payload_needs_rt_exchange(&body) {
+            if let Err(r) = &proxy_res {
+                let code = r.reason.as_deref().unwrap_or("proxy_required");
+                return err(r.status, code, &r.message);
+            }
+        }
+        let proxy_url = proxy_res.unwrap_or_default();
+        let actor = actor_of(&auth);
         return match cx
             .rt
-            .codex_import_credential(&existing, &body, &proxy_url, &actor_of(&auth))
+            .codex_import_credential(&existing, &body, &proxy_url, &actor)
             .await
         {
             Ok(mut data) => {
+                let mut latest_vm = read_existing(&cx, &vm_id).unwrap_or_else(|| existing.clone());
+                let email =
+                    opt_nonempty(path(Some(&latest_vm), &["codex", "email"])).or_else(|| {
+                        data.get("vm")
+                            .and_then(|v| opt_nonempty(path(Some(v), &["codex", "email"])))
+                            .or_else(|| data.get("vm").and_then(|v| opt_nonempty(v.get("email"))))
+                    });
+                let chatgpt_account_id = opt_nonempty(path(
+                    Some(&latest_vm),
+                    &["codex", "chatgpt_account_id"],
+                ))
+                .or_else(|| {
+                    data.get("vm")
+                        .and_then(|v| opt_nonempty(path(Some(v), &["codex", "chatgpt_account_id"])))
+                });
+                let display_name = opt_nonempty(latest_vm.get("name"));
+                let ensured_slot =
+                    cx.rt
+                        .ensure_slot(&vm_id, email.as_deref(), display_name.as_deref());
+                let ensured_code = ensured_slot
+                    .as_ref()
+                    .and_then(|s| opt_nonempty(s.get("slot_code")));
+                let ensured_seq = ensured_slot
+                    .as_ref()
+                    .and_then(|s| s.get("slot_seq"))
+                    .filter(|v| !v.is_null())
+                    .cloned();
+                if let Some(ref code) = ensured_code {
+                    let cur_code = opt_nonempty(latest_vm.get("slot_code"));
+                    let cur_seq = latest_vm.get("slot_seq");
+                    let seq_changed = ensured_seq.as_ref().is_some_and(|s| cur_seq != Some(s));
+                    if cur_code.as_deref() != Some(code.as_str()) || seq_changed {
+                        if let Some(m) = latest_vm.as_object_mut() {
+                            m.insert("slot_code".into(), json!(code));
+                            if let Some(ref seq) = ensured_seq {
+                                m.insert("slot_seq".into(), seq.clone());
+                            }
+                        }
+                        let _ = cx.write(&vm_id, &latest_vm);
+                        if let Some(vm_obj) = data.get_mut("vm").and_then(Value::as_object_mut) {
+                            vm_obj.insert("slot_code".into(), json!(code));
+                            if let Some(ref seq) = ensured_seq {
+                                vm_obj.insert("slot_seq".into(), seq.clone());
+                            }
+                        }
+                    }
+                }
+                cx.rt
+                    .sync_slot_metadata(&vm_id, email.as_deref(), email.is_none());
+                let cred_key = derive_codex_credential_key(
+                    &vm_id,
+                    chatgpt_account_id.as_deref(),
+                    email.as_deref(),
+                    &body,
+                );
+                let load_source = first_str(&body, &["mode", "import_mode"]);
+                let load_source = if load_source.trim().is_empty() {
+                    "codex_import".to_owned()
+                } else {
+                    load_source.trim().to_owned()
+                };
+                cx.rt
+                    .lifecycle(TrackerCall::CredentialLoaded(CredentialLoaded {
+                        slot_id: vm_id.clone(),
+                        provider: "openai".into(),
+                        credential_key: cred_key,
+                        auth_method: "oauth".into(),
+                        external_account_id: chatgpt_account_id.clone(),
+                        email: email.clone(),
+                        owner_user_id: opt_nonempty(latest_vm.get("owner_user_id")),
+                        load_source: Some(load_source),
+                        actor: Some(actor),
+                        slot_code: ensured_code
+                            .or_else(|| opt_nonempty(latest_vm.get("slot_code"))),
+                        healthy: latest_vm.get("schedulable") != Some(&json!(false)),
+                    }));
+                let acct_for_cd = chatgpt_account_id.unwrap_or_else(|| vm_id.clone());
+                cx.rt.clear_auth_cooldowns(&vm_id, &acct_for_cd);
+                cx.rt.invalidate_live_credentials();
+
                 let tag = cx.rt.supplier_tag(&vm_id);
                 if let Some(vm_v) = data.get("vm").cloned() {
                     if let Some(m) = data.as_object_mut() {
@@ -338,4 +549,71 @@ pub async fn import(
         d.insert("telemetry_error".into(), t);
     }
     ok(Value::Object(d))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_payload_needs_rt_exchange_distinguishes_at_rt_and_rejected_inputs() {
+        assert!(codex_payload_needs_rt_exchange(&json!({
+            "mode": "refresh_token",
+            "raw": "rt_only_token"
+        })));
+        assert!(!codex_payload_needs_rt_exchange(&json!({
+            "mode": "refresh_token",
+            "raw": "sk-ant-oat01-claude"
+        })));
+        assert!(!codex_payload_needs_rt_exchange(&json!({
+            "mode": "access_token",
+            "raw": "eyJ_at_token"
+        })));
+        assert!(codex_payload_needs_rt_exchange(&json!({
+            "auth_json": "{\"tokens\":{\"refresh_token\":\"rt_only\"}}"
+        })));
+        assert!(!codex_payload_needs_rt_exchange(&json!({
+            "auth_json": "{\"tokens\":{\"access_token\":\"at_ok\",\"refresh_token\":\"rt_ok\"}}"
+        })));
+        assert!(!codex_payload_needs_rt_exchange(&json!({
+            "OPENAI_API_KEY": "sk-proj-not-oauth"
+        })));
+    }
+
+    #[test]
+    fn derive_codex_credential_key_matches_node_precedence() {
+        assert_eq!(
+            derive_codex_credential_key(
+                "vm-1",
+                Some("acct-123"),
+                Some("User@Example.com"),
+                &json!({})
+            ),
+            "openai:acct-123"
+        );
+        assert_eq!(
+            derive_codex_credential_key("vm-1", None, Some("User@Example.com"), &json!({})),
+            "openai:email:user@example.com"
+        );
+        let tok_key = derive_codex_credential_key(
+            "vm-1",
+            None,
+            None,
+            &json!({ "refresh_token": "rt-secret" }),
+        );
+        assert!(tok_key.starts_with("openai:tok:") && tok_key.len() == "openai:tok:".len() + 16);
+        assert_eq!(
+            derive_codex_credential_key("vm-1", None, None, &json!({})),
+            "openai:slot:vm-1"
+        );
+    }
+
+    #[test]
+    fn looks_like_claude_secret_matches_case_insensitively() {
+        assert!(looks_like_claude_secret("sk-ant-api03-xxx"));
+        assert!(looks_like_claude_secret("SK-ANT-OAT01-xxx"));
+        assert!(looks_like_claude_secret("  sk-ant-sid01-xxx "));
+        assert!(!looks_like_claude_secret("eyJhbGciOiJSUzI1NiJ9"));
+        assert!(!looks_like_claude_secret("rt_valid_token"));
+    }
 }
