@@ -923,6 +923,14 @@ mod pre_first_frame_failure_exits {
         extra_headers: Vec<(&'static str, &'static str)>,
         body_bytes: &'static [u8],
     ) -> (SocketAddr, JoinHandle<()>) {
+        spawn_chunked_upstream(status, extra_headers, [body_bytes]).await
+    }
+
+    async fn spawn_chunked_upstream<const N: usize>(
+        status: StatusCode,
+        extra_headers: Vec<(&'static str, &'static str)>,
+        chunks: [&'static [u8]; N],
+    ) -> (SocketAddr, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -935,13 +943,11 @@ mod pre_first_frame_failure_exits {
                             service_fn(move |_req: Request<Incoming>| {
                                 let hdrs = hdrs.clone();
                                 async move {
-                                    let single = futures_util::stream::once(async move {
-                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(
-                                            body_bytes,
-                                        )))
-                                    });
+                                    let frames = futures_util::stream::iter(chunks.map(|bytes| {
+                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(bytes)))
+                                    }));
                                     let boxed: BoxBody<Bytes, Infallible> =
-                                        BodyExt::boxed(StreamBody::new(single));
+                                        BodyExt::boxed(StreamBody::new(frames));
                                     let mut builder = Response::builder().status(status);
                                     for (k, v) in hdrs {
                                         builder = builder.header(k, v);
@@ -1545,10 +1551,53 @@ mod pre_first_frame_failure_exits {
         srv_good.abort();
     }
 
+    impl TestFleet {
+        fn add_codex_vm(&mut self, id: &str, account: &str, addr: SocketAddr) {
+            self.vms.insert(
+                id.to_owned(),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: id.into(),
+                    node_key: format!("codex_vm:{id}").into(),
+                    status: "active".into(),
+                    schedulable: true,
+                    proxy_ready: true,
+                    account_id: Some(account.into()),
+                    owner_id: Some("tenant-a".into()),
+                    dataplane: "http_mock".into(),
+                    proxy_url: Some(format!("http://{addr}")),
+                    ..Default::default()
+                }),
+            );
+        }
+    }
+
+    fn codex_request(streaming: bool) -> UnifiedRequestContext {
+        UnifiedRequestContext {
+            request_id: "overload-test".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({"model":"gpt-5.4", "input":"hello", "stream":streaming}).to_string(),
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    }
+
+    const CREATED: &[u8] =
+        b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_first\"}}\n\n";
+    const PROGRESS: &[u8] = b"data: {\"type\":\"response.in_progress\"}\n\n";
+    const OVERLOADED: &[u8] = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n";
+    const COMPLETED: &[u8] =
+        b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+
     #[tokio::test]
     async fn codex_overload_tags_the_actual_http_or_stream_attempt_once() {
         const HTTP: &[u8] = br#"{"error":{"code":"server_is_overloaded"}}"#;
-        const FAILED: &[u8] = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n";
         const AFTER_TEXT: &[u8] = concat!(
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\",\"output_index\":0,\"content_index\":0}\n\n",
             "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n"
@@ -1556,8 +1605,8 @@ mod pre_first_frame_failure_exits {
         for (status, body, streaming, committed, logging) in [
             (503, HTTP, false, false, true),
             (503, HTTP, false, false, false),
-            (200, FAILED, false, false, true),
-            (200, FAILED, true, false, false),
+            (200, OVERLOADED, false, false, true),
+            (200, OVERLOADED, true, false, false),
             (200, AFTER_TEXT, true, true, true),
             (200, AFTER_TEXT, true, true, false),
         ] {
@@ -1585,38 +1634,11 @@ mod pre_first_frame_failure_exits {
                 }),
                 ..Default::default()
             };
-            fleet.vms.insert(
-                "cvm-1".to_owned(),
-                Arc::new(VmRuntimeRecord {
-                    vm_id: "cvm-1".into(),
-                    node_key: "codex_vm:cvm-1".into(),
-                    status: "active".into(),
-                    schedulable: true,
-                    proxy_ready: true,
-                    account_id: Some("acct-test".into()),
-                    owner_id: Some("tenant-a".into()),
-                    dataplane: "http_mock".into(),
-                    proxy_url: Some(format!("http://{addr}")),
-                    ..Default::default()
-                }),
-            );
+            fleet.add_codex_vm("cvm-1", "acct-test", addr);
             let sink = Arc::new(RecordingLogSink::default());
-            let (_engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+            let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
             let outcome = runner
-                .execute_unified(UnifiedRequestContext {
-                    request_id: "overload-test".into(),
-                    endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
-                    method: "POST".to_owned(),
-                    path: "/v1/responses".to_owned(),
-                    headers: HeaderMap::new(),
-                    raw_body: Bytes::from(
-                        json!({"model":"gpt-5.4", "input":"hello", "stream":streaming}).to_string(),
-                    ),
-                    api_key: managed_all_key(),
-                    client_ip: None,
-                    device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
-                })
+                .execute_unified(codex_request(streaming))
                 .await
                 .unwrap();
             match outcome {
@@ -1629,6 +1651,16 @@ mod pre_first_frame_failure_exits {
                 }
                 _ => panic!("expected Rust dispatch"),
             }
+            assert_eq!(engine.node_health_snapshot("codex_vm:cvm-1").0, 0);
+            let mut next = codex_request(streaming);
+            next.request_id = "after-overload".into();
+            assert!(matches!(
+                runner.execute_unified(next).await,
+                Err(gateway_upstream::error::GatewayError::Schedule(
+                    scheduler_proto::ScheduleError::PoolExhausted { .. }
+                ))
+            ));
+            assert_eq!(engine.health().active_leases, 0);
             server.abort();
             let rows = sink.attempts.lock().unwrap();
             assert_eq!(
@@ -1664,6 +1696,300 @@ mod pre_first_frame_failure_exits {
                 assert!(details.get("upstream_body").is_none());
             }
         }
+    }
+
+    fn codex_session(id: &str, stream: bool) -> UnifiedRequestContext {
+        let mut request = codex_request(stream);
+        request.headers.insert("session_id", id.parse().unwrap());
+        // A short, tool-free input is an ephemeral probe and never creates a binding.
+        request.raw_body = Bytes::from(
+            json!({
+                "model":"gpt-5.4", "input":"Check my project", "stream":stream,
+                "prompt_cache_key":id,
+                "tools":[{"type":"function", "name":"list_files","parameters":{"type":"object"}}]
+            })
+            .to_string(),
+        );
+        request
+    }
+
+    fn add_codex_nodes(engine: &SchedulerEngine, others: &[(&str, u16)]) {
+        let mut config = engine.config_snapshot().raw.clone();
+        let primary = config
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "codex_vm:cvm-1")
+            .unwrap()
+            .clone();
+        let pool = config
+            .pools
+            .iter_mut()
+            .find(|p| p.id == "__virtual_codex__")
+            .unwrap();
+        pool.slot_switch_enqueue_buffer_ms = 0;
+        for &(id, tier) in others {
+            let node_key = CompactString::from(format!("codex_vm:{id}"));
+            config.nodes.push(BackendNodeConfig {
+                node_key: node_key.clone(),
+                node_id: id.into(),
+                weight_tier: tier,
+                ..primary.clone()
+            });
+            pool.members.push(PoolMemberConfig {
+                node_key,
+                node_id: id.into(),
+                member_order: (pool.members.len() + 1) as i32,
+                ..pool.members[0].clone()
+            });
+        }
+        let sync = engine.sync_config(scheduler_proto::ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot: config,
+        });
+        assert!(sync.applied);
+    }
+
+    #[tokio::test]
+    async fn codex_overload_excludes_account_aliases_across_requests_without_node_penalty() {
+        for (enabled, second_slot) in [(true, "cvm-3"), (false, "cvm-2")] {
+            let headers = vec![("content-type", "text/event-stream")];
+            let (bad, bad_server) =
+                spawn_chunked_upstream(StatusCode::OK, headers.clone(), [CREATED, OVERLOADED])
+                    .await;
+            let (good, good_server) =
+                spawn_chunked_upstream(StatusCode::OK, headers, [CREATED, COMPLETED]).await;
+            let mut fleet = TestFleet {
+                routing_raw: json!({"failover":{"max_account_switches":1, "max_total_attempts":2,
+                    "keep_session_home":enabled, "codex_overload":{"enabled":enabled}}}),
+                ..Default::default()
+            };
+            fleet.add_codex_vm("cvm-1", "acct-shared", bad);
+            fleet.add_codex_vm("cvm-2", "acct-shared", good);
+            fleet.add_codex_vm("cvm-3", "acct-other", good);
+            let sink = Arc::new(RecordingLogSink::default());
+            let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+            if enabled {
+                // Establish two independent, real L1 bindings on the same account.
+                let mut warm = TestFleet::default();
+                warm.add_codex_vm("cvm-1", "acct-shared", good);
+                let warm = make_runner(engine.clone(), warm);
+                for id in ["turn-a", "turn-b"] {
+                    let mut request = codex_session(id, false);
+                    request.request_id = format!("before-{id}").into();
+                    let UnifiedExecutionOutcome::Immediate(response) =
+                        warm.execute_unified(request).await.unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(response.status, StatusCode::OK);
+                }
+                let sticks = engine.query_sticky(&scheduler_proto::StickyQuery {
+                    node_key: Some("codex_vm:cvm-1".into()),
+                    scope_kind: Some(scheduler_proto::StickyScopeKind::Session),
+                    ..Default::default()
+                });
+                assert_eq!(sticks.total, 2);
+            }
+            add_codex_nodes(&engine, &[("cvm-2", 7), ("cvm-3", 1)]);
+            for turn in 0..2 {
+                let mut request =
+                    codex_session(if turn == 0 { "turn-a" } else { "turn-b" }, turn == 0);
+                request.request_id = format!("turn-{turn}").into();
+                match runner.execute_unified(request).await.unwrap() {
+                    UnifiedExecutionOutcome::Stream(mut r) => {
+                        while r.body_rx.recv().await.is_some() {}
+                    }
+                    UnifiedExecutionOutcome::Immediate(r) => assert_eq!(r.status, StatusCode::OK),
+                    other => panic!("unexpected dispatch {other:?}"),
+                }
+                let rows = std::mem::take(&mut *sink.attempts.lock().unwrap());
+                assert_eq!(rows.len(), if turn == 0 { 2 } else { 1 }, "{rows:?}");
+                assert_eq!(rows.last().unwrap().vm_id.as_deref(), Some(second_slot));
+                assert_eq!(engine.health().active_leases, 0);
+            }
+            assert_eq!(
+                engine.node_health_snapshot("codex_vm:cvm-1").0 == 0,
+                enabled
+            );
+            bad_server.abort();
+            good_server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_two_overloaded_accounts_do_not_trigger_generic_5xx_poison_abort() {
+        let http_body = br#"{"error":{"code":"server_is_overloaded"}}"#;
+        let (first, first_server) = spawn_static_upstream(
+            StatusCode::SERVICE_UNAVAILABLE,
+            vec![("content-type", "application/json")],
+            http_body,
+        )
+        .await;
+        let headers = vec![("content-type", "text/event-stream")];
+        let (second, second_server) =
+            spawn_chunked_upstream(StatusCode::OK, headers.clone(), [CREATED, OVERLOADED]).await;
+        let (third, third_server) =
+            spawn_chunked_upstream(StatusCode::OK, headers, [CREATED, COMPLETED]).await;
+        let mut fleet = TestFleet {
+            routing_raw: json!({"failover":{"max_accounts_per_request":3, "max_account_switches":3, "max_total_attempts":12}}),
+            ..Default::default()
+        };
+        fleet.add_codex_vm("cvm-1", "acct-1", first);
+        fleet.add_codex_vm("cvm-2", "acct-2", second);
+        fleet.add_codex_vm("cvm-3", "acct-3", third);
+        let sink = Arc::new(RecordingLogSink::default());
+        let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+        add_codex_nodes(&engine, &[("cvm-2", 7), ("cvm-3", 1)]);
+        let UnifiedExecutionOutcome::Immediate(response) = runner
+            .execute_unified(codex_session("three-accounts", false))
+            .await
+            .unwrap()
+        else {
+            panic!("expected non-streaming response")
+        };
+        assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+        let rows = sink.attempts.lock().unwrap();
+        let slots: Vec<_> = rows
+            .iter()
+            .map(|row| row.vm_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(slots, ["cvm-1", "cvm-2", "cvm-3"]);
+        assert_eq!(engine.health().active_leases, 0);
+        for task in [first_server, second_server, third_server] {
+            task.abort();
+        }
+    }
+
+    async fn run_codex_with_backup<const N: usize>(
+        chunks: [&'static [u8]; N],
+    ) -> (StatusCode, String, Vec<RequestAttemptRow>) {
+        // Separate HTTP body frames exercise the read boundary without timing sleeps.
+        let headers = vec![("content-type", "text/event-stream")];
+        let (first, first_server) =
+            spawn_chunked_upstream(StatusCode::OK, headers.clone(), chunks).await;
+        let (second, second_server) = spawn_chunked_upstream(
+            StatusCode::OK,
+            headers,
+            [
+                b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_second\"}}\n\n",
+                b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered\"}\n\n",
+                COMPLETED,
+            ],
+        )
+        .await;
+        let mut fleet = TestFleet {
+            routing_raw: json!({"failover": {"max_account_switches": 1, "max_total_attempts": 2}}),
+            ..Default::default()
+        };
+        fleet.add_codex_vm("cvm-1", "acct-primary", first);
+        fleet.add_codex_vm("cvm-2", "acct-backup", second);
+        let sink = Arc::new(RecordingLogSink::default());
+        let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+        add_codex_nodes(&engine, &[("cvm-2", 1)]);
+
+        let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
+        let (status, body) = match outcome {
+            UnifiedExecutionOutcome::Stream(mut response) => {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.body_rx.recv().await {
+                    bytes.extend_from_slice(&chunk);
+                }
+                (response.status, String::from_utf8(bytes).unwrap())
+            }
+            UnifiedExecutionOutcome::Immediate(response) => (
+                response.status,
+                String::from_utf8(response.body.to_vec()).unwrap(),
+            ),
+            other => panic!("expected Rust dispatch, got {other:?}"),
+        };
+        first_server.abort();
+        second_server.abort();
+        assert_eq!(engine.health().active_leases, 0);
+        let attempts = std::mem::take(&mut *sink.attempts.lock().unwrap());
+        (status, body, attempts)
+    }
+
+    #[tokio::test]
+    async fn codex_split_overload_switches_before_output() {
+        // Also cover in_progress as the first frame and a final error flushed at EOF.
+        for chunks in [
+            [CREATED, PROGRESS, OVERLOADED],
+            [
+                PROGRESS,
+                b": ping\n\n",
+                OVERLOADED.strip_suffix(b"\n\n").unwrap(),
+            ],
+        ] {
+            let (status, body, rows) = run_codex_with_backup(chunks).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(rows.len(), 2, "{body}");
+            assert_eq!(rows[0].vm_id.as_deref(), Some("cvm-1"));
+            assert_eq!(rows[0].upstream_status, Some(200));
+            assert_eq!(rows[0].downstream_committed, Some(0));
+            assert_eq!(rows[0].error_code.as_deref(), Some("server_is_overloaded"));
+            assert_eq!(rows[0].action.as_deref(), Some("switch"));
+            assert_eq!(rows[1].vm_id.as_deref(), Some("cvm-2"));
+            assert_eq!(rows[1].action.as_deref(), Some("complete"));
+            let first = body
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let first: Value = serde_json::from_str(first).unwrap();
+            assert_eq!(first["type"], "response.created");
+            assert_eq!(first["sequence_number"], 0);
+            assert_eq!(first["response"]["id"], "resp_second");
+            assert!(body.contains("recovered") && body.contains("response.completed"));
+            assert!(!body.contains("resp_first") && !body.contains("response.failed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_split_overload_never_replays_output() {
+        const TEXT: &[u8] =
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
+        const REASONING: &[u8] =
+            b"data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\n";
+        const TOOL: &[u8] = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"lookup\",\"call_id\":\"call_first\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{}\"}\n\n"
+        ).as_bytes();
+
+        for (event, marker) in [
+            (TEXT, "partial"),
+            (REASONING, "thinking"),
+            (TOOL, "call_first"),
+        ] {
+            let (status, body, rows) = run_codex_with_backup([CREATED, event, OVERLOADED]).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(rows.len(), 1, "{body}");
+            assert_eq!(rows[0].downstream_committed, Some(1));
+            assert_eq!(rows[0].action.as_deref(), Some("stop"));
+            assert!(
+                body.contains(marker) && body.contains("response.failed"),
+                "{body}"
+            );
+            assert!(!body.contains("resp_second"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_response_start_preserves_terminal_results() {
+        const INVALID: &[u8] = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_request\"}}}\n\n";
+        let (status, _, rows) = run_codex_with_backup([CREATED, INVALID]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error_code.as_deref(), Some("invalid_request"));
+        assert_eq!(rows[0].downstream_committed, Some(0));
+        assert_eq!(rows[0].action.as_deref(), Some("stop"));
+
+        let (status, body, rows) = run_codex_with_backup([CREATED, COMPLETED]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action.as_deref(), Some("complete"));
+        assert!(
+            body.contains("resp_first") && body.contains("response.completed"),
+            "{body}"
+        );
     }
 
     #[tokio::test]

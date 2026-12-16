@@ -34,6 +34,7 @@ import {
   exhaustionGuardOrderError,
   extractCodexUserAgentVersion,
   inspectCodexUserAgent,
+  normalizeCodexOverload,
   normalizeDailySessionGate,
   settingsSaveToast,
   validateLoggingDraft,
@@ -367,6 +368,9 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
     expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(
       shipped.failover.max_accounts_per_request
     )
+    expect(FAILOVER_DEFAULTS.codex_overload).toEqual(
+      shipped.failover.codex_overload
+    )
     expect(FAILOVER_DEFAULTS.max_same_account_retries).toBe(3)
     expect(
       effectiveSeatCap(
@@ -411,6 +415,56 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
     expect(source).not.toContain("href='/console/#/settings/sticky'")
     expect(source).toContain("to='/vm'")
     expect(source).toContain("to='/settings/$tab'")
+  })
+
+  it('saves just the edited Codex policy and preserves unrelated retry settings', () => {
+    const server = {
+      failover: {
+        max_accounts_per_request: 3,
+        max_account_switches: 3,
+        signature_repair: true,
+      },
+    }
+    expect(normalizeCodexOverload(undefined)).toEqual(
+      FAILOVER_DEFAULTS.codex_overload
+    )
+    const policy = normalizeCodexOverload({
+      enabled: false,
+      cooldown_sec: 75,
+      max_cooldown_sec: 40,
+      backoff_enabled: false,
+    })
+    expect(policy).toEqual({
+      enabled: false,
+      cooldown_sec: 75,
+      max_cooldown_sec: 75,
+      backoff_enabled: false,
+    })
+    const draft = { failover: { ...server.failover, codex_overload: policy } }
+    const { body, changedSections } = buildRoutingSavePayload(draft, server)
+    expect([...changedSections]).toEqual(['failover'])
+    expect(body).toEqual({ failover: { codex_overload: policy } })
+    expect(dirtySettingsTabLabels(draft, server)).toEqual(['OpenAI'])
+    expect(computePendingCards(draft, server).openai.overload).toBe(true)
+    const both = {
+      failover: {
+        ...draft.failover,
+        max_accounts_per_request: 5,
+        max_account_switches: 4,
+      },
+    }
+    expect(dirtySettingsTabLabels(both, server)).toEqual(['OpenAI', '账号池'])
+    expect(buildRoutingSavePayload(both, draft).body).toEqual({
+      failover: { max_accounts_per_request: 5, max_account_switches: 4 },
+    })
+    expect(dirtySettingsTabLabels(both, draft)).toEqual(['账号池'])
+    expect(computePendingCards(both, draft).openai.overload).toBe(false)
+    expect(
+      normalizeCodexOverload({ cooldown_sec: 0, max_cooldown_sec: 4200 })
+    ).toMatchObject({
+      cooldown_sec: 1,
+      max_cooldown_sec: 3600,
+    })
   })
 
   it('clamps PoolPane failover switches to max_accounts_per_request - 1 and documents Web SSOT cap', () => {
@@ -500,10 +554,49 @@ describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallbac
     )
   })
 
+  it('shows the Codex breaker alongside OpenAI scheduling and links to shared limits', () => {
+    const render = (failover: Record<string, unknown>) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <OpenaiPane
+            websocket={{}}
+            codex={{}}
+            failover={failover}
+            onFailoverChange={vi.fn()}
+            onWebsocketChange={vi.fn()}
+            onCodexChange={vi.fn()}
+          />
+        </QueryClientProvider>
+      )
+    const html = render({
+      max_accounts_per_request: 5,
+      max_account_switches: 4,
+    })
+    expect(html).toContain('>账号低权重自动熔断</h3>')
+    expect(html).toContain('aria-label="账号低权重自动熔断"')
+    expect(html).toContain('粘性会话')
+    expect(html).toContain('上游一旦明确返回过载')
+    expect(html).toMatch(/id="codex-overload-cooldown"[^>]*value="60"/)
+    expect(html).toMatch(/id="codex-overload-maximum"[^>]*value="300"/)
+    expect(html).toContain('5 个账号、切号 4 次')
+    expect(html).toContain('账号池 → 重试与切号')
+    expect(html).not.toContain('id="failover-accounts"')
+    const fixed = render({
+      codex_overload: { cooldown_sec: 180, backoff_enabled: false },
+    })
+    expect(fixed).toMatch(/id="codex-overload-cooldown"[^>]*value="180"/)
+    expect(fixed).not.toContain('id="codex-overload-maximum"')
+    const disabled = render({ codex_overload: { enabled: false } })
+    expect(disabled).toContain('aria-label="账号低权重自动熔断"')
+    expect(disabled).not.toContain('id="codex-overload-cooldown"')
+  })
+
   it('renders inline validation error when catalog_client_version is invalid', () => {
     const html = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <OpenaiPane
+          failover={{}}
+          onFailoverChange={vi.fn()}
           websocket={{ enabled: true }}
           codex={{ catalog_client_version: 'latest', user_agent: '' }}
           onWebsocketChange={() => {}}
@@ -568,6 +661,8 @@ describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallbac
       renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <OpenaiPane
+            failover={{}}
+            onFailoverChange={vi.fn()}
             websocket={{ enabled: true }}
             codex={{ catalog_client_version: 'auto', user_agent: userAgent }}
             onWebsocketChange={() => {}}
@@ -607,6 +702,8 @@ describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallbac
     // Click the "恢复 auto" button and verify codex.user_agent is reset to 'auto'
     const onCodexChange = vi.fn()
     const tree = OpenaiPane({
+      failover: {},
+      onFailoverChange: vi.fn(),
       websocket: { enabled: true },
       codex: {
         catalog_client_version: 'auto',
@@ -949,6 +1046,7 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
       },
       openai: {
         strategy: false,
+        overload: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -974,6 +1072,7 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
       },
       openai: {
         strategy: false,
+        overload: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -1011,6 +1110,7 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
       },
       openai: {
         strategy: false,
+        overload: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -1438,6 +1538,8 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
     const openaiHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <OpenaiPane
+          failover={{}}
+          onFailoverChange={vi.fn()}
           websocket={{}}
           codex={{ enabled: true, pool: { strategy: 'cache_first' } }}
           onWebsocketChange={() => {}}

@@ -133,6 +133,14 @@ export function SettingsPage() {
   const sticky = (draft.sticky as Record<string, unknown> | undefined) || {}
   const pool = (draft.pool as Record<string, unknown> | undefined) || {}
   const failover = (draft.failover as Record<string, unknown> | undefined) || {}
+  const patchFailover = (patch: Record<string, unknown>) =>
+    setDraft((current) => ({
+      ...current,
+      failover: {
+        ...((current.failover as Record<string, unknown>) || {}),
+        ...patch,
+      },
+    }))
   const quota = (draft.quota as Record<string, unknown> | undefined) || {}
   const logging = (draft.logging as Record<string, unknown> | undefined) || {}
   const inference =
@@ -191,7 +199,7 @@ export function SettingsPage() {
         tab === 'quota'
           ? 'Claude 配额闸线、同时请求数、RPM 和每日新会话闸门。GPT 配额在 OpenAI 页，请求体上限在共享配置。个人自用引导会把闸关掉并拉到上限；这里仍可再改。'
           : tab === 'openai'
-            ? 'GPT 传输、准入、配额与客户端画像。全局 WebSocket 只作用于推理，不影响终端或集群。'
+            ? 'GPT 传输、准入、调度、账号低权重自动熔断、配额与客户端画像。全局 WebSocket 只作用于推理，不影响终端或集群。'
             : tab === 'gemini-config'
               ? 'Gemini 入口准入、CRAGGemini 单进程分片接管、并发调度、性能配置与故障保护。宿主安装与升级在「Gemini 维护」页。'
               : tab === 'logs'
@@ -251,16 +259,7 @@ export function SettingsPage() {
                         },
                       }))
                     }
-                    onFailoverChange={(patch) =>
-                      setDraft((current) => ({
-                        ...current,
-                        failover: {
-                          ...((current.failover as Record<string, unknown>) ||
-                            {}),
-                          ...patch,
-                        },
-                      }))
-                    }
+                    onFailoverChange={patchFailover}
                     onInferenceChange={(patch) =>
                       setDraft((current) => ({
                         ...current,
@@ -371,21 +370,14 @@ export function SettingsPage() {
                 <RequestSizePane
                   failover={failover}
                   maxBodyMib={maxBodyMib}
-                  onFailoverChange={(patch) =>
-                    setDraft((current) => ({
-                      ...current,
-                      failover: {
-                        ...((current.failover as Record<string, unknown>) ||
-                          {}),
-                        ...patch,
-                      },
-                    }))
-                  }
+                  onFailoverChange={patchFailover}
                   saving={save.isPending}
                 />
               ) : null}
               {tab === 'openai' ? (
                 <OpenaiPane
+                  failover={failover}
+                  onFailoverChange={patchFailover}
                   websocket={
                     (draft.websocket as Record<string, unknown> | undefined) ||
                     {}
@@ -464,23 +456,11 @@ export function SettingsPage() {
                     (draft.compatibility as
                       Record<string, unknown> | undefined) || {}
                   }
-                  failover={
-                    (draft.failover as Record<string, unknown> | undefined) ||
-                    {}
-                  }
+                  failover={failover}
                   onChange={(next) =>
                     setDraft((current) => ({ ...current, compatibility: next }))
                   }
-                  onFailoverChange={(patch) =>
-                    setDraft((current) => ({
-                      ...current,
-                      failover: {
-                        ...((current.failover as
-                          Record<string, unknown> | undefined) || {}),
-                        ...patch,
-                      },
-                    }))
-                  }
+                  onFailoverChange={patchFailover}
                 />
               ) : null}
               {tab === 'redaction' ? (

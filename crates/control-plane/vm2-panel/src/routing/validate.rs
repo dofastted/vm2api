@@ -313,6 +313,29 @@ fn v_int(o: &Obj, key: &str, min: f64, max: f64, path: &str, code: &str) -> VRes
     }
 }
 
+pub(super) fn codex_overload(current: Js<'_>, patch: &Value) -> Result<Value, Bad> {
+    let path = "failover.codex_overload";
+    let code = "invalid_codex_overload";
+    if !patch.is_object() {
+        return Err(bad(code, format!("{path} 必须是对象")));
+    }
+    let config = merge2(current, Some(patch));
+    for key in ["enabled", "backoff_enabled"] {
+        v_bool(&config, key, path, code)?;
+    }
+    for key in ["cooldown_sec", "max_cooldown_sec"] {
+        v_int(&config, key, 1.0, 3600.0, path, code)?;
+    }
+    let initial = int_of(config.get("cooldown_sec")).unwrap_or(60.0);
+    if int_of(config.get("max_cooldown_sec")).is_some_and(|max| max < initial) {
+        return Err(bad(
+            code,
+            "「账号低权重自动熔断」的冷却上限不能低于首次冷却时长",
+        ));
+    }
+    Ok(Value::Object(config))
+}
+
 /// `0` or an integer in `[lo, hi]`.
 fn zero_or(v: &Value, lo: f64, hi: f64) -> bool {
     matches!(int_of(Some(v)), Some(n) if n == 0.0 || (n >= lo && n <= hi))

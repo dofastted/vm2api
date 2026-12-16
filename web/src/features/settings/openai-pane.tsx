@@ -16,6 +16,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
+import { CodexOverloadSettings } from './codex-overload-settings'
 import { OpenaiQuotaSection } from './openai-quota-section'
 import {
   BUILTIN_CODEX_CLIENT_VERSION,
@@ -23,6 +24,7 @@ import {
   codexCatalogVersionError,
   inspectCodexUserAgent,
   normalizeOptionalPoolStrategy,
+  type SettingsPendingCards,
 } from './routing-draft'
 import { ChipGroup, PaneSection } from './scheduler-controls'
 
@@ -76,6 +78,8 @@ function codexClient(codex: Block, key: string) {
 export function OpenaiPane({
   websocket,
   codex,
+  failover,
+  onFailoverChange,
   onWebsocketChange,
   onCodexChange,
   saving = false,
@@ -84,13 +88,13 @@ export function OpenaiPane({
 }: {
   websocket: Block
   codex: Block
+  failover: Block
+  onFailoverChange: (patch: Block) => void
   onWebsocketChange: (next: Block) => void
   onCodexChange: (next: Block) => void
   saving?: boolean
   pending?: boolean
-  pendingQuotaCards?: Partial<
-    Record<'strategy' | 'gates' | 'concurrency' | 'rpm' | 'sessions', boolean>
-  >
+  pendingQuotaCards?: Partial<SettingsPendingCards['openai']>
 }) {
   const routeOn = codex.enabled !== false
   const globalWs = asBlock(websocket).enabled !== false
@@ -368,6 +372,13 @@ export function OpenaiPane({
           })}
         </div>
       </PaneSection>
+
+      <CodexOverloadSettings
+        failover={failover}
+        onFailoverChange={onFailoverChange}
+        pending={pendingQuotaCards?.overload}
+        saving={saving}
+      />
 
       <OpenaiQuotaSection
         quota={quota}

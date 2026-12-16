@@ -822,6 +822,14 @@ export type GeminiRoutingPoolConfig = {
   usage_probe_account_ids?: string[]
 }
 
+/** 同一所有者下的 Codex 上游账号和模型共享熔断状态。 */
+export type CodexOverloadConfig = {
+  enabled: boolean
+  cooldown_sec: number
+  backoff_enabled: boolean
+  max_cooldown_sec: number
+}
+
 /** `routing.failover`：全池共享的容灾与单请求账号总数上限（Web SSOT）。 */
 export type RoutingFailoverConfig = {
   /** 单次请求最多尝试的不同账号总数（含首号，1..3，权威上限）。 */
@@ -835,6 +843,7 @@ export type RoutingFailoverConfig = {
   total_retry_deadline_ms?: number
   oauth_401_cooldown_ms?: number
   signature_repair?: boolean
+  codex_overload?: Partial<CodexOverloadConfig>
   delivery_mode?: 'realtime' | 'verified'
   stream_idle_timeout_ms?: number
   eager_tool_streaming?: boolean

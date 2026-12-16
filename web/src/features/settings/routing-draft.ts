@@ -3,6 +3,7 @@ import {
   MODE_B_BUILDER_PROFILES,
   MODE_B_MAX_BUILDERS_MAX,
   MODE_B_MAX_BUILDERS_MIN,
+  type CodexOverloadConfig,
   type ModeBBuilderProfile,
 } from '@/types/panel-routing'
 import type { OpenAIQuotaPolicy, QuotaTierPolicy } from '@/types/panel-vm'
@@ -59,6 +60,12 @@ export function normalizeIdleFirstWindowSeconds(value: unknown): number | null {
 }
 
 export const FAILOVER_DEFAULTS = {
+  codex_overload: {
+    enabled: true,
+    cooldown_sec: 60,
+    backoff_enabled: true,
+    max_cooldown_sec: 300,
+  } satisfies CodexOverloadConfig,
   max_accounts_per_request: 4,
   max_same_account_retries: 3,
   same_account_retry_delay_ms: 500,
@@ -70,6 +77,48 @@ export const FAILOVER_DEFAULTS = {
   signature_repair: false,
   stream_idle_timeout_ms: 180000,
   eager_tool_streaming: true,
+}
+
+export function retryAccountLimits(failover: Obj) {
+  const requestedSwitches = Math.max(
+    0,
+    Math.floor(
+      numberOf(
+        failover.max_account_switches,
+        FAILOVER_DEFAULTS.max_account_switches
+      )
+    )
+  )
+  const accountCap = Math.min(
+    16,
+    Math.max(
+      1,
+      Math.floor(
+        numberOf(failover.max_accounts_per_request, requestedSwitches + 1)
+      )
+    )
+  )
+  return { accountCap, switches: Math.min(requestedSwitches, accountCap - 1) }
+}
+
+export function normalizeCodexOverload(value: unknown): CodexOverloadConfig {
+  const config = recordOf(value)
+  const defaults = FAILOVER_DEFAULTS.codex_overload
+  const seconds = (raw: unknown, fallback: number) =>
+    typeof raw === 'number' && Number.isInteger(raw) && raw >= 0
+      ? Math.min(3600, Math.max(1, raw))
+      : fallback
+  const initial = seconds(config.cooldown_sec, defaults.cooldown_sec)
+  return {
+    ...config,
+    enabled: config.enabled !== false,
+    cooldown_sec: initial,
+    backoff_enabled: config.backoff_enabled !== false,
+    max_cooldown_sec: Math.max(
+      initial,
+      seconds(config.max_cooldown_sec, defaults.max_cooldown_sec)
+    ),
+  }
 }
 
 export const DEFAULT_CODEX_USER_AGENT = 'auto'
@@ -463,12 +512,15 @@ export function dirtySettingsTabLabels(
       if (!sameJson(df.signature_repair, sf.signature_repair)) {
         tabs.add('thinking-signatures')
       }
+      if (!sameJson(df.codex_overload, sf.codex_overload)) tabs.add('openai')
       const dfRest = { ...df }
       const sfRest = { ...sf }
       delete dfRest.max_request_mib
       delete sfRest.max_request_mib
       delete dfRest.signature_repair
       delete sfRest.signature_repair
+      delete dfRest.codex_overload
+      delete sfRest.codex_overload
       if (!sameJson(dfRest, sfRest)) tabs.add('pool')
       continue
     }
@@ -610,19 +662,13 @@ export function buildRoutingSavePayload(
   if (changedSections.has('failover') && server) {
     const failover = objOf(body, 'failover')
     const previous = objOf(server, 'failover')
-    const rest = { ...failover }
-    const restPrevious = { ...previous }
-    delete rest.signature_repair
-    delete restPrevious.signature_repair
-    if (
-      Object.prototype.hasOwnProperty.call(failover, 'signature_repair') &&
-      !sameJson(failover.signature_repair, previous.signature_repair) &&
-      sameJson(rest, restPrevious)
-    ) {
-      body.failover = {
-        signature_repair: failover.signature_repair === true,
-      }
-    }
+    // The routing endpoint merges failover fields. A cooldown edit must not
+    // re-submit unrelated limits (including legacy account caps).
+    body.failover = Object.fromEntries(
+      Object.entries(failover).filter(
+        ([key, value]) => !sameJson(value, previous[key])
+      )
+    )
   }
   if (changedSections.has('inference')) {
     const inference = objOf(body, 'inference')
@@ -929,6 +975,7 @@ export type SettingsPendingCards = {
   }
   openai: {
     strategy?: boolean
+    overload: boolean
     gates: boolean
     concurrency: boolean
     rpm: boolean
@@ -970,6 +1017,7 @@ export function computePendingCards(
       },
       openai: {
         strategy: false,
+        overload: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -1087,6 +1135,10 @@ export function computePendingCards(
       ),
     },
     openai: {
+      overload: !sameJson(
+        objOf(draft, 'failover').codex_overload,
+        objOf(server, 'failover').codex_overload
+      ),
       strategy:
         normalizeOptionalMainPoolStrategy(
           recordOf(objOf(draft, 'codex').pool).strategy

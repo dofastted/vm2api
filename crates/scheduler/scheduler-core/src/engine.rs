@@ -749,7 +749,10 @@ impl SchedulerEngine {
             .credential_health
             .mode_for_node_type(lease.node_type);
         let eff_class = health::infer_error_class(failure);
-        if mode == CredentialHealthMode::Off || health::is_request_scoped_failure(failure) {
+        if mode == CredentialHealthMode::Off
+            || eff_class == scheduler_proto::ErrorClass::CodexOverload
+            || health::is_request_scoped_failure(failure)
+        {
             return health::apply_failure(
                 lease,
                 failure,

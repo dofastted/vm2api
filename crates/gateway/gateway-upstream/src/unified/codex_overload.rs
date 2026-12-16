@@ -19,6 +19,31 @@ pub(super) struct CodexOverload {
     code: &'static str,
 }
 
+/// Match the upstream code only. A message or generic HTTP 5xx is insufficient.
+pub(super) fn overload_code(code: &str) -> Option<&'static str> {
+    [
+        "server_is_overloaded",
+        "overloaded",
+        "overloaded_error",
+        "provider_overloaded",
+    ]
+    .into_iter()
+    .find(|candidate| *candidate == code)
+}
+
+pub(super) fn http_overload_code(body: &[u8]) -> Option<&'static str> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = value
+        .get("error")
+        .filter(|v| !v.is_null())
+        .or_else(|| value.pointer("/response/error"))?;
+    let code = error
+        .get("code")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&error["type"]);
+    overload_code(code.as_str()?)
+}
+
 impl CodexReceipt {
     pub(super) fn new(
         routing: &Value,
@@ -55,32 +80,8 @@ impl CodexReceipt {
         })
     }
 
-    pub(super) fn http_error(self, body: &[u8]) -> Option<CodexOverload> {
-        // The HTTP classifier also infers overload from status or message. Only use the
-        // original structured code here, before truncating the body for diagnostics.
-        let value: Value = serde_json::from_slice(body).ok()?;
-        let error = value
-            .get("error")
-            .filter(|v| !v.is_null())
-            .or_else(|| value.pointer("/response/error"))?;
-        self.error(
-            error
-                .get("code")
-                .filter(|v| !v.is_null())
-                .unwrap_or(&error["type"])
-                .as_str()?,
-        )
-    }
-
     pub(super) fn error(self, code: &str) -> Option<CodexOverload> {
-        let code = [
-            "server_is_overloaded",
-            "overloaded",
-            "overloaded_error",
-            "provider_overloaded",
-        ]
-        .into_iter()
-        .find(|candidate| *candidate == code)?;
+        let code = overload_code(code)?;
         // Same JSON tuple as recordCodexOverloadAttempt. A runtime may already supply
         // the canonical usage key instead of the bare ChatGPT account ID.
         let usage_id = if self.account.starts_with("openai:") {
@@ -197,7 +198,7 @@ mod tests {
         let classify = |body: &[u8]| {
             receipt(&enabled, codex, Some("1"), 503, acct)
                 .unwrap()
-                .http_error(body)
+                .error(http_overload_code(body)?)
         };
         assert!(classify(br#"{"error":{"message":"server_is_overloaded"}}"#).is_none());
         assert!(

@@ -21,6 +21,7 @@
 //!    -> `ClientStreamEncoder` (SSE / JSON Array / WS bare JSON, never fabricating terminal frames
 //!    on truncated streams) or `FlatResultCollector` + `ClientResponseRenderer` + `write_error_as`.
 
+pub(crate) mod codex_breaker;
 mod codex_overload;
 pub(crate) mod quota_reads;
 use codex_overload::{CodexOverload, CodexReceipt};
@@ -2862,6 +2863,21 @@ struct PendingAttemptFailure {
 }
 
 impl PendingAttemptFailure {
+    fn mark_codex_overload(
+        &mut self,
+        attempt: Option<&mut codex_breaker::Attempt>,
+        code: Option<&'static str>,
+        fleet: &dyn gateway_store::FleetSnapshotStore,
+        excluded: &mut Vec<NodeKey>,
+    ) {
+        if let (Some(attempt), Some(_)) = (attempt, code) {
+            attempt.overload(Instant::now());
+            attempt.exclude_siblings(fleet, excluded);
+            self.error_class = ErrorClass::CodexOverload;
+            self.retry_same_account = false;
+        }
+    }
+
     fn from_canonical(
         mut canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
@@ -3934,6 +3950,7 @@ async fn resolve_unified_pre_commit_failure_inner(
     // AuthError / PermanentBan) and `model_not_found`, while retaining home wait/retry on
     // `KernelBusy` (529) and transient `5xx`.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
+        || pending.error_class == ErrorClass::CodexOverload
         || pending.canonical.code.as_str() == "model_not_found";
     if is_home_node && !break_home_lock {
         if !pending.canonical.retryable {
@@ -8110,6 +8127,11 @@ impl FailoverRunner {
                 session_id.as_str(),
             )
         });
+        let codex_route = if model_family == ModelFamily::Openai {
+            self.codex_breaker.route(&routing_snap.raw, sched_model)
+        } else {
+            None
+        };
         let build_acq_req = |attempt_no: u32,
                              mut excluded: Vec<NodeKey>,
                              transient_tried: Vec<NodeKey>,
@@ -8176,6 +8198,9 @@ impl FailoverRunner {
                 if pinned_node_key.as_ref() != Some(nk) && !excluded.contains(nk) {
                     excluded.push(nk.clone());
                 }
+            }
+            if let Some(route) = &codex_route {
+                route.exclude(self.fleet_store().as_ref(), &mut excluded, Instant::now());
             }
             // Google AI Plan / dual-transport candidate filtering:
             // - Standalone `GoogleAiPlanOnly`: only GeminiEnv accounts with ready Google AI Plan OAuth credentials.
@@ -8316,7 +8341,13 @@ impl FailoverRunner {
             }
         };
 
-        for attempt_idx in 1..=max_attempts {
+        // Scheduler attempt numbers are idempotency keys. A lost race for a
+        // half-open permit needs a fresh key, but spends no upstream retry budget.
+        let mut scheduler_attempt = 0u32;
+        let mut attempt_idx = 0usize;
+        while attempt_idx < max_attempts {
+            scheduler_attempt += 1;
+            attempt_idx += 1;
             if active_lease.is_none() && Instant::now() >= deadline {
                 let err = CanonicalStreamError {
                     code: CompactString::const_new("gateway_timeout"),
@@ -8386,7 +8417,7 @@ impl FailoverRunner {
                     return Err(GatewayError::Schedule(sched_err));
                 }
                 let next_acq = build_acq_req(
-                    attempt_idx as u32,
+                    scheduler_attempt,
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
@@ -8441,7 +8472,7 @@ impl FailoverRunner {
                 }
             } else {
                 let acq_req = build_acq_req(
-                    1,
+                    scheduler_attempt,
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
@@ -8586,6 +8617,42 @@ impl FailoverRunner {
                     &err,
                 )));
             }
+
+            let mut codex_attempt = match (&codex_route, target_channel, vm_rec.as_deref()) {
+                (Some(route), TargetChannel::CodexOAuth, Some(vm)) => {
+                    let Some(permit) = route.admit(vm, Instant::now()) else {
+                        if let Some((guard, _)) = active_lease.take() {
+                            let _ = guard.release_aborted(Some("codex_overload".into()));
+                        }
+                        if pinned_node_key.is_some()
+                            || active_file_pin.is_some()
+                            || hard_exclude_nodes.contains(&node.node_key)
+                        {
+                            let err = scheduler_proto::ScheduleError::PoolExhausted {
+                                retry_after_sec: None,
+                                explain: Box::new(acquired.explain.clone()),
+                            };
+                            self.record_schedule_rejection(
+                                &ctx,
+                                &parsed_inbound,
+                                &facts,
+                                &origin_pool_id,
+                                effective_pre_session_id.as_ref(),
+                                effective_device_id.as_ref(),
+                                started_at,
+                                &err,
+                            );
+                            return Err(GatewayError::Schedule(err));
+                        }
+                        hard_exclude_nodes.push(node.node_key.clone());
+                        home_node_key = None;
+                        attempt_idx -= 1;
+                        continue;
+                    };
+                    Some(permit)
+                }
+                _ => None,
+            };
 
             distinct_nodes.insert(node.node_key.clone());
             *node_attempt_counts
@@ -10013,6 +10080,12 @@ impl FailoverRunner {
                 cancel_state.inbound_device_id = session_id_for_log(effective_device_id.as_deref());
                 cancel_state.reasoning_effort = attempt_reasoning_effort.clone();
 
+                if up_headers
+                    .get("x-kin-upstream-sent")
+                    .is_some_and(|v| v == "0")
+                {
+                    codex_attempt = None;
+                }
                 let codex_receipt = CodexReceipt::new(
                     &routing_snap.raw,
                     target_channel,
@@ -10711,7 +10784,7 @@ impl FailoverRunner {
                         } else {
                             class.error_class
                         };
-                    let pending = PendingAttemptFailure {
+                    let mut pending = PendingAttemptFailure {
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
@@ -10739,8 +10812,19 @@ impl FailoverRunner {
                         },
                         upstream_body,
                     );
+                    let overload_code = (codex_attempt.is_some() || codex_receipt.is_some())
+                        .then(|| codex_overload::http_overload_code(&err_bytes))
+                        .flatten();
                     attempt_log.overload =
-                        codex_receipt.and_then(|receipt| receipt.http_error(&err_bytes));
+                        codex_receipt.and_then(|receipt| receipt.error(overload_code?));
+                    if up_status.is_server_error() {
+                        pending.mark_codex_overload(
+                            codex_attempt.as_mut(),
+                            overload_code,
+                            self.fleet_store().as_ref(),
+                            &mut hard_exclude_nodes,
+                        );
+                    }
                     let resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,
@@ -11403,6 +11487,9 @@ impl FailoverRunner {
                             if let Some(read) = pending_read {
                                 read.finish(collected.usage);
                             }
+                            if let Some(attempt) = &mut codex_attempt {
+                                attempt.success();
+                            }
                             if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
                                 self.sanitizer_prefix_cache()
                                     .lock()
@@ -11850,6 +11937,12 @@ impl FailoverRunner {
                             );
                             attempt_log.overload = codex_receipt
                                 .and_then(|receipt| receipt.error(&pending.canonical.code));
+                            pending.mark_codex_overload(
+                                codex_attempt.as_mut(),
+                                codex_overload::overload_code(&pending.canonical.code),
+                                self.fleet_store().as_ref(),
+                                &mut hard_exclude_nodes,
+                            );
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -13081,6 +13174,12 @@ impl FailoverRunner {
                                 );
                                 attempt_log.overload = codex_receipt
                                     .and_then(|receipt| receipt.error(&pending.canonical.code));
+                                pending.mark_codex_overload(
+                                    codex_attempt.as_mut(),
+                                    codex_overload::overload_code(&pending.canonical.code),
+                                    self.fleet_store().as_ref(),
+                                    &mut hard_exclude_nodes,
+                                );
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
                                     is_home_node,
@@ -13767,12 +13866,22 @@ impl FailoverRunner {
                         }
 
                         if truncated || saw_error_event {
+                            let mut error_class = ErrorClass::Server5xx;
+                            if let Some(attempt) = &mut codex_attempt
+                                && stream_error_code
+                                    .as_deref()
+                                    .and_then(codex_overload::overload_code)
+                                    .is_some()
+                            {
+                                attempt.overload(Instant::now());
+                                error_class = ErrorClass::CodexOverload;
+                            }
                             let exit_id = lease_guard.exit_id().map(str::to_owned);
                             let _ = lease_guard.release_failure(
                                 ReleaseOutcome::Error,
                                 FailureReport {
                                     http_status: 502,
-                                    error_class: ErrorClass::Server5xx,
+                                    error_class,
                                     quota_headers: quota_hdrs,
                                     exit_id,
                                     ..FailureReport::default()
@@ -13785,6 +13894,9 @@ impl FailoverRunner {
                                 decoder.last_message_id(),
                             ) {
                                 record_session_last_message_id(sk, &acct_id_str, &slot_id_str, mid);
+                            }
+                            if let Some(attempt) = &mut codex_attempt {
+                                attempt.success();
                             }
                             let _ = lease_guard.release_ok(None, None, quota_hdrs);
                         }
@@ -16161,10 +16273,17 @@ async fn hold_until_first_stream_commit(
                     }
                 }
 
-                let has_meaningful = buffered
-                    .iter()
-                    .any(|e| !matches!(e, FlatStreamEvent::KeepAlive));
-                if has_meaningful {
+                // Responses emits MessageStart for response.created / response.in_progress.
+                // Keep its ID and model buffered so a failure in the next read is handled
+                // exactly like one in the same read, before committing the attempt.
+                let should_commit = buffered.iter().any(|event| match event {
+                    FlatStreamEvent::KeepAlive => false,
+                    FlatStreamEvent::MessageStart { .. } => {
+                        !matches!(decoder, AnyUpstreamDecoder::Responses(_))
+                    }
+                    _ => true,
+                });
+                if should_commit {
                     return Ok((buffered, false, framer, utf8_rem));
                 }
             }

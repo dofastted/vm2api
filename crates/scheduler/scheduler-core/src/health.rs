@@ -423,6 +423,12 @@ pub fn apply_failure(
         apply_quota_headers(&node_rt, qh);
     }
 
+    // The gateway already holds this account + model across all its slots.
+    // Preserve quota headers without stacking a node-wide 5xx penalty or poison rollback.
+    if effective_class == ErrorClass::CodexOverload {
+        return FailureVerdict::Recorded;
+    }
+
     // 2. Permanent account ban / unrecoverable fault
     if effective_class == ErrorClass::PermanentBan {
         let mut st = node_rt.inner.lock();
@@ -1132,6 +1138,7 @@ pub fn apply_failure(
             | ErrorClass::ContextTooLong
             | ErrorClass::RequestProtocol
             | ErrorClass::KernelBusy
+            | ErrorClass::CodexOverload
             | ErrorClass::PermanentBan => {}
         }
         // Q1 = B: the single half-open probe failed with a transient fault -> ban again for 30s.

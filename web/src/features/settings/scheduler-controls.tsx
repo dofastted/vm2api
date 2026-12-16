@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { Minus, Plus, RotateCcw, type LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -259,6 +260,8 @@ export function StepperSetting({
   fallback?: number
   onChange: (value: number) => void
 }) {
+  // 输入 480 时，首位 4 和前两位 48 都可能小于下限。离开输入框时再校正。
+  const [partial, setPartial] = useState<string>()
   const clamp = (n: number) => Math.min(max, Math.max(min, n))
   return (
     <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-2'>
@@ -301,10 +304,20 @@ export function StepperSetting({
             min={min}
             max={max}
             step={step}
-            value={value}
+            value={partial ?? value}
             onChange={(event) => {
-              const n = Number(event.target.value)
+              const raw = event.target.value
+              const n = Number(raw)
+              if (raw === '' || n < min) {
+                setPartial(raw)
+                return
+              }
+              setPartial(undefined)
               if (Number.isFinite(n)) onChange(clamp(n))
+            }}
+            onBlur={() => {
+              if (partial) onChange(clamp(Number(partial)))
+              setPartial(undefined)
             }}
             className='h-8 w-14 rounded-none border-0 border-x px-1 text-center tabular-nums shadow-none focus-visible:ring-0'
           />

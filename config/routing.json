@@ -73,6 +73,12 @@
   },
   "failover": {
     "max_accounts_per_request": 4,
+    "codex_overload": {
+      "enabled": true,
+      "cooldown_sec": 60,
+      "backoff_enabled": true,
+      "max_cooldown_sec": 300
+    },
     "max_total_attempts": 12,
     "max_account_switches": 3,
     "max_same_account_retries": 3,

@@ -622,7 +622,12 @@ impl RoutingRuntime {
             );
         }
         if let Some(v) = fo.filter(|v| truthy(Some(v))) {
-            let m = merge2(draft.get("failover").filter(|v| truthy(Some(v))), Some(v));
+            let previous = draft.get("failover").filter(|v| truthy(Some(v)));
+            let mut m = merge2(previous, Some(v));
+            if let Some(patch) = v.get("codex_overload") {
+                let value = validate::codex_overload(prop(previous, "codex_overload"), patch)?;
+                set(&mut m, "codex_overload", value);
+            }
             draft.insert("failover".into(), Value::Object(m));
         }
         if let Some(v) = prop(b, "inference").filter(|v| truthy(Some(v))) {
@@ -1263,6 +1268,54 @@ mod tests {
                 .unwrap()
                 .push((mode.to_owned(), gemini_policy.clone()));
         }
+    }
+
+    #[tokio::test]
+    async fn codex_overload_settings_validate_and_survive_reload_without_changing_retry_limits() {
+        let path =
+            std::env::temp_dir().join(format!("vm2-codex-overload-{}.json", std::process::id()));
+        let seed = json!({"codex":{"skip_session_gate":true},"failover":{
+            "max_accounts_per_request":3, "max_account_switches":3,
+            "codex_overload":{"enabled":false,"cooldown_sec":45,"max_cooldown_sec":120}
+        }});
+        let rt = RoutingRuntime::new(path.clone(), seed, Arc::new(NoRoutingHooks));
+        rt.put(json!({"failover":{"codex_overload":{"enabled":true,"backoff_enabled":false}}}))
+            .await
+            .unwrap();
+        let stored = std::fs::read(&path).unwrap();
+        for invalid in [
+            json!(1),
+            json!({"enabled":"true"}),
+            json!({"backoff_enabled":1}),
+            json!({"cooldown_sec":0}),
+            json!({"max_cooldown_sec":3601}),
+            json!({"cooldown_sec":1.5}),
+            json!({"max_cooldown_sec":40}),
+        ] {
+            let err = rt
+                .put(json!({"failover":{"codex_overload":invalid}}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.body["error"]["code"], "invalid_codex_overload");
+            assert_eq!(std::fs::read(&path).unwrap(), stored);
+        }
+        let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        let response = reloaded.view().await;
+        let view = &response["data"];
+        assert_eq!(
+            view["failover"]["codex_overload"],
+            json!({
+                "enabled":true,"backoff_enabled":false,"cooldown_sec":45,"max_cooldown_sec":120
+            })
+        );
+        assert_eq!(view["failover"]["max_account_switches"], 3);
+        assert_eq!(
+            view["failover"]["max_accounts_per_request"].as_f64(),
+            Some(3.0)
+        );
+        assert_eq!(reloaded.current()["codex"]["skip_session_gate"], true);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
