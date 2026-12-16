@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.216 — 2026-12-17
+
+本版全面升级 **Codex 原生能力与纯 Rust 控制面生命周期闭环**，修复 **故障切号会话稳定性与 Anthropic 外发句柄清洗**，新增 **纯 Rust Gemini 登录终端与三段式 Onboarding 门禁闭环**，并默认升级 CRAG 至 `6.0.29`（零密钥轮换）：
+
+- **升级 Codex 原生能力、WS 生命周期池与 `/v1/responses` 协议契约**（#4400、#4401、#4405）：升级 Codex 原生能力、WebSocket 生命周期连接池、遥测与 HTTP 自动回退（#4400）；修复 OpenAI/Codex 协议与工具 400、补齐 `CodexKernelOptions` 与 `codex.model_mappings` 映射接线及单工具降级重试（#4401）；补齐 WS `/v1/responses` 协议契约与 `image-model-bridge` 远程图像物化（#4405）。
+- **纯 Rust 控制面补齐 Codex 共享内核单写者、远程节点、调度与目录对齐**（#4397、#4399、#4402、#4403、#4406、#4407）：补齐 Codex 槽位身份回退/导出与瞬态 `ETXTBSY` 启动重试（#4397）；收口共享内核刷新与包导入单写者语义，修复出口换绑身份同步、建槽地理/IP 继承、`computer_profile` 返回与换核即时回收（#4399）；对齐纯 Rust 凭证导入与刷新吊销摘池逻辑（#4402）；补齐纯 Rust 调度器 `credits` 豁免、PG 运行态回写、`usage_limit` 分类与 per-slot 401 重放（#4403）；补齐远程节点/Docker Codex 槽位生命周期、`revive`/清理、迁移停核与管理接口适配（#4406）；对齐 OpenAI `test-models`、`health_probe` 巡检、`daily_session_limit` 接缝与模型目录 `-fast` 暴露（#4407）。
+- **修复故障切号 `outbound_epoch` 稳定化与 Anthropic 外发跨槽清洗**（#4398、#4408）：提取 Responses `thread` 会话粘性键并在 Anthropic 出站侧清洗外来 `thread`/`client_metadata` 等跨协议句柄（#4398）；根治 409 漂移切号后 `outbound_epoch` 归零引发的二次轮换 Session UUID，按 `outbound_epoch` 隔离 `previous_message_id` 并对齐 CC `2.1.337` 顶层字段线序（#4408）。
+- **修复纯 Rust Gemini `agy` 登录终端与三段式 Onboarding 严格门禁闭环**（#4411）：修复纯 Rust 面板 `agy` 登录终端交互，引入持久化四步登录后 Onboarding 状态机，前端面板支持分步进度展示、重试控制与未完成门禁状态隔离。
+- **默认升级 CRAG 至 `6.0.29`**（#4410）：默认钉选 `payload-2026.12.17-crag-6.0.29`（对齐 `dofastted/crag#111`，零密钥轮换），提供伴生 PTY 遥测独立配置/OAuth 隔离、DSR 转义边界修复、冷启动遥测回执 12 秒门控与空闲脏内存自动轮转守卫。
+- **配套版本与升级说明**：无新增数据库迁移，支持直接平滑升级；默认纯 Rust 控制面 + 默认全平台 Rust 数据面；配套 CRAG `6.0.29`（`payload-2026.12.17-crag-6.0.29`，零密钥轮换）、CRAGGemini `0.6.46`（`payload-2026.12.17-gemini-0.6.46`，零密钥轮换）、Claude Code `2.1.337`、AGY `1.5.20`–`1.5.31`（默认 `1.5.27`）、Codex 共享内核 `0.5.9`。宿主机 CRAG 载荷随升级自动对齐至 `6.0.29`。
+
 ## 2.0.215 — 2026-12-17
 
 本版聚焦 **Codex / OpenAI 专项修复** 与 **Gemini 并发及面板稳定性修复**，同步默认升级 CRAG 至 `6.0.28` 并上线 CRAGGemini `0.6.46`：纯 Rust 控制面全面打通 Codex/GPT 槽位全生命周期并补齐共享与独立内核 `client_environment` 透传，集中解决 Codex 凭据诊断误报、SOCKS5 代理 502、流式首字前过载未切号、Responses 续传丢工具、虚拟池排队超时及 `gpt-image-2` 目录缺失等高频问题；同时修复纯 Rust 面板 Gemini 在途并发锁死为 `1` 与调度并发容错，并完整对齐 Claude Code `2.1.337` 协议。
