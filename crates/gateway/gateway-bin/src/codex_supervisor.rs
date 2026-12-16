@@ -45,6 +45,10 @@ const ADMIN_TIMEOUT_MS: u64 = 10_000;
 const RECONCILE_TIMEOUT_MS: u64 = 15_000;
 const MAX_RESTARTS_WINDOW: usize = 5;
 const RESTART_WINDOW_MS: u64 = 60_000;
+const DEFAULT_SHARED_MAX_ACCOUNTS: usize = 1024;
+const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 30_000;
+const DEFAULT_ACCOUNT_CONCURRENCY: u32 = 8;
+const DEFAULT_MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
 
 /// True when `value` is a 64-char lowercase hex SHA-256 digest (`isCodexDigest`).
 pub fn is_codex_digest(value: &str) -> bool {
@@ -321,9 +325,9 @@ impl PerSlotCodexKernelPaths {
             cfg_path: run_dir.join("codex-kernel.json"),
             limit_path: run_dir.join("codex-kernel.limit"),
             bin_marker_path: run_dir.join("codex-kernel.bin"),
-            token_path: vm_dir.join("internal.token"),
+            token_path: run_dir.join("internal.token"),
             cred_path: vm_dir.join("codex-credentials.json"),
-            installation_id_path: vm_dir.join("codex-installation-id"),
+            installation_id_path: run_dir.join("codex-installation-id"),
             log_path: run_dir.join("codex-kernel.log"),
             vm_dir,
             run_dir,
@@ -391,16 +395,115 @@ fn ensure_random_token_file(path: &Path) -> std::io::Result<String> {
     Ok(tok)
 }
 
-fn ensure_installation_id(path: &Path) -> String {
+fn looks_like_uuid(value: &str) -> bool {
+    let mut groups = value.split('-');
+    let lens = [8usize, 4, 4, 4, 12];
+    for expected in lens {
+        let Some(group) = groups.next() else {
+            return false;
+        };
+        if group.len() != expected || !group.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    groups.next().is_none()
+}
+
+fn resolve_device_id(vm: &Value, path: &Path) -> String {
     if let Ok(raw) = fs::read_to_string(path) {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() {
+        if looks_like_uuid(trimmed) {
             return trimmed.to_owned();
         }
     }
-    let id = Uuid::new_v4().to_string();
+    let vm_candidate = vm
+        .get("codex")
+        .and_then(|c| c.get("installation_id"))
+        .or_else(|| vm.get("device_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| looks_like_uuid(s))
+        .map(str::to_owned);
+    let id = vm_candidate.unwrap_or_else(|| Uuid::new_v4().to_string());
     let _ = atomic_write_file(path, format!("{id}\n").as_bytes(), 0o600);
     id
+}
+
+fn max_request_bytes_for_routing(routing: &Value) -> u64 {
+    let bytes =
+        vm2_core::config::max_request_bytes(Some(routing), DEFAULT_MAX_REQUEST_BYTES as f64);
+    if bytes.is_finite() && bytes > 0.0 {
+        bytes as u64
+    } else {
+        DEFAULT_MAX_REQUEST_BYTES
+    }
+}
+
+fn codex_upstream_transport(routing: &Value) -> &'static str {
+    let root = routing
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing);
+    let ws_off = root
+        .get("websocket")
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let codex_ws_off = root
+        .get("codex")
+        .and_then(|c| c.get("websocket"))
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let explicit_http = root
+        .get("codex")
+        .and_then(|c| c.get("upstream_transport"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
+    if ws_off || codex_ws_off || explicit_http {
+        "http"
+    } else {
+        "prefer_websocket"
+    }
+}
+
+fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {
+    let rt = vm.get("runtime")?.as_object()?;
+    let collected = rt.get("identity_collected_at")?;
+    if collected.is_null() || collected == &Value::Bool(false) || collected.as_str() == Some("") {
+        return None;
+    }
+    let os = rt
+        .get("guest_platform")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let version = rt
+        .get("guest_os_version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let arch = rt
+        .get("guest_arch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(json!({
+        "runtime_os": os,
+        "runtime_os_version": version,
+        "runtime_arch": arch,
+    }))
+}
+
+fn build_shared_kernel_config_doc(sock_path: &Path, token: &str) -> Value {
+    let test_endpoints = std::env::var("KIN_CODEX_TEST_ENDPOINTS").ok().as_deref() == Some("1");
+    json!({
+        "socket_path": sock_path.to_string_lossy(),
+        "internal_token": token,
+        "max_accounts": DEFAULT_SHARED_MAX_ACCOUNTS,
+        "breaker_cooldown_ms": DEFAULT_BREAKER_COOLDOWN_MS,
+        "test_endpoints": test_endpoints,
+    })
 }
 
 /// Build clean environment for `kin-codex-kernel` (strips ambient proxy env vars so outbound
@@ -597,6 +700,8 @@ pub struct CodexKernelSupervisor {
     account_generations: Mutex<HashMap<String, u64>>,
     shutting_down: AtomicBool,
     stats: SupervisorStats,
+    #[cfg(test)]
+    bin_override: Option<PathBuf>,
 }
 
 impl CodexKernelSupervisor {
@@ -612,7 +717,17 @@ impl CodexKernelSupervisor {
             account_generations: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             stats: SupervisorStats::default(),
+            #[cfg(test)]
+            bin_override: None,
         }
+    }
+
+    fn resolve_bin_path(&self) -> (PathBuf, &'static str) {
+        #[cfg(test)]
+        if let Some(ref p) = self.bin_override {
+            return (p.clone(), "test");
+        }
+        codex_kernel_bin_path(&self.project_root)
     }
 
     pub fn project_root(&self) -> &Path {
@@ -633,7 +748,7 @@ impl CodexKernelSupervisor {
 
     /// Cached SHA-256 digest of the effective `kin-codex-kernel` binary (`codexKernelBinDigest`).
     pub fn current_bin_digest(&self) -> Option<String> {
-        let (bin_path, _) = codex_kernel_bin_path(&self.project_root);
+        let (bin_path, _) = self.resolve_bin_path();
         self.bin_digest_for(&bin_path)
     }
 
@@ -653,7 +768,7 @@ impl CodexKernelSupervisor {
 
     /// Check whether the current binary supports shared ABI 2 (`kernelSupportsSharedAbi2`).
     pub async fn kernel_supports_shared_abi2(&self) -> bool {
-        let (bin_path, _) = codex_kernel_bin_path(&self.project_root);
+        let (bin_path, _) = self.resolve_bin_path();
         let Some(fp) = FileFingerprint::of(&bin_path) else {
             return false;
         };
@@ -965,7 +1080,7 @@ impl CodexKernelSupervisor {
         }
         let _guard = self.shared_lock.lock().await;
         let paths = self.shared_paths();
-        let (bin_path, _source) = codex_kernel_bin_path(&self.project_root);
+        let (bin_path, _source) = self.resolve_bin_path();
         let token = ensure_random_token_file(&paths.token_path)
             .map_err(|e| format!("create shared codex token failed: {e}"))?;
 
@@ -1049,12 +1164,7 @@ impl CodexKernelSupervisor {
         // 4. Write shared daemon config JSON and spawn detached process.
         fs::create_dir_all(&paths.run_dir)
             .map_err(|e| format!("create shared run dir failed: {e}"))?;
-        let cfg_doc = json!({
-            "mode": "shared",
-            "socket_path": paths.sock_path.to_string_lossy(),
-            "internal_token": token,
-            "project_root": self.project_root.to_string_lossy(),
-        });
+        let cfg_doc = build_shared_kernel_config_doc(&paths.sock_path, &token);
         let cfg_bytes = serde_json::to_vec_pretty(&cfg_doc)
             .map_err(|e| format!("serialize shared codex config failed: {e}"))?;
         atomic_write_file(&paths.cfg_path, &cfg_bytes, 0o600)
@@ -1074,7 +1184,6 @@ impl CodexKernelSupervisor {
 
         let mut cmd = Command::new(&bin_path);
         cmd.arg("--shared")
-            .arg("--config")
             .arg(&paths.cfg_path)
             .env_clear()
             .envs(codex_kernel_env())
@@ -1185,7 +1294,7 @@ impl CodexKernelSupervisor {
         })
     }
 
-    /// Build the shared ABI 2 account spec payload for a Codex VM (`buildSharedAccountSpec`).
+    /// Build the shared ABI 2 `AccountEnv` payload for a Codex VM (`buildSharedAccountEnv`).
     pub fn build_shared_account_spec(&self, vm: &Value, routing: &Value) -> Value {
         let vm_id = vm
             .get("id")
@@ -1194,10 +1303,18 @@ impl CodexKernelSupervisor {
             .trim()
             .to_owned();
         let ps = self.per_slot_paths(&vm_id);
-        let installation_id = ensure_installation_id(&ps.installation_id_path);
-        let proxy_url = crate::cp_routes::vm_codex::host_proxy_url_for_vm(vm);
-        let user_agent = crate::cp_routes::vm_codex::codex_user_agent_override(routing)
-            .unwrap_or_else(|| crate::cp_routes::vm_codex::CODEX_DEFAULT_USER_AGENT.to_owned());
+        let device_id = resolve_device_id(vm, &ps.installation_id_path);
+        let proxy_url = crate::cp_routes::vm_codex::host_proxy_url_for_vm(vm).unwrap_or_default();
+        let proxy_required = !proxy_url.is_empty();
+        let enabled = vm.get("enabled").and_then(Value::as_bool) != Some(false);
+        let max_request_bytes = max_request_bytes_for_routing(routing);
+        let max_concurrency = vm
+            .get("max_concurrency")
+            .or_else(|| vm.get("codex").and_then(|c| c.get("max_concurrency")))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_ACCOUNT_CONCURRENCY);
 
         let env_generation = vm
             .get("slot_epoch")
@@ -1206,60 +1323,74 @@ impl CodexKernelSupervisor {
             .unwrap_or(1)
             .max(1);
 
-        let computer_dir = self.project_root.join("vms").join(&vm_id).join("computer");
-        let computer_profile =
-            vm2_slot::identity::unified::read_computer_profile(&computer_dir.to_string_lossy())
-                .map(|o| {
-                    vm2_slot::json_bridge::to_serde(
-                        &vm2_slot::jscompat_local::json::JsValue::Object(o),
-                    )
-                });
+        let mut spec = Map::new();
+        spec.insert("ref".into(), json!(vm_id));
+        spec.insert("env_generation".into(), json!(env_generation));
+        spec.insert("expected_env_generation".into(), json!(0u64));
+        spec.insert("enabled".into(), json!(enabled));
+        spec.insert(
+            "credential_path".into(),
+            json!(ps.cred_path.to_string_lossy()),
+        );
+        spec.insert("device_id".into(), json!(device_id));
+        if let Some(tr) = telemetry_runtime_for_vm(vm) {
+            spec.insert("telemetry_runtime".into(), tr);
+        }
+        spec.insert("proxy_url".into(), json!(proxy_url));
+        spec.insert("proxy_required".into(), json!(proxy_required));
+        spec.insert("max_request_bytes".into(), json!(max_request_bytes));
+        spec.insert("max_concurrency".into(), json!(max_concurrency));
+        Value::Object(spec)
+    }
 
-        let account_email = vm
-            .get("codex")
-            .and_then(|c| c.get("email"))
-            .or_else(|| vm.get("email"))
+    async fn fetch_shared_registry_snapshot(
+        &self,
+        sock_path: &Path,
+        token: Option<&str>,
+    ) -> Option<(Option<String>, String, HashMap<String, u64>)> {
+        let resp = codex_uds_json_request(
+            sock_path,
+            Method::GET,
+            "/internal/v1/accounts",
+            token,
+            None,
+            Duration::from_millis(ADMIN_TIMEOUT_MS),
+        )
+        .await;
+        if !resp.ok {
+            return None;
+        }
+        let json = resp.json.as_ref()?;
+        let revision = json
+            .get("registry_revision")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-
-        let mut spec = Map::new();
-        spec.insert("ref".into(), json!(vm_id));
-        spec.insert("vm_id".into(), json!(vm_id));
-        spec.insert("env_generation".into(), json!(env_generation));
-        spec.insert("cred_file".into(), json!(ps.cred_path.to_string_lossy()));
-        spec.insert("installation_id".into(), json!(installation_id));
-        spec.insert("user_agent".into(), json!(user_agent));
-        if let Some(px) = proxy_url {
-            spec.insert("proxy_url".into(), json!(px));
-        }
-        if let Some(em) = account_email {
-            spec.insert("email".into(), json!(em));
-        }
-        if let Some(cp) = computer_profile {
-            spec.insert("computer_profile".into(), cp);
-        }
-        if let Some(tz) = vm
-            .get("timezone")
+        let state = json
+            .get("registry_state")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            spec.insert("timezone".into(), json!(tz));
+            .unwrap_or("")
+            .to_owned();
+        let mut gens = HashMap::new();
+        if let Some(arr) = json.get("accounts").and_then(Value::as_array) {
+            for item in arr {
+                if let (Some(r), Some(g)) = (
+                    item.get("ref").and_then(Value::as_str).map(str::trim),
+                    item.get("env_generation").and_then(Value::as_u64),
+                ) {
+                    if !r.is_empty() && g >= 1 {
+                        gens.insert(r.to_owned(), g);
+                    }
+                }
+            }
         }
-        let spec_val = Value::Object(spec.clone());
-        let config_hash = sha256_hex_bytes(
-            serde_json::to_string(&spec_val)
-                .unwrap_or_default()
-                .as_bytes(),
-        );
-        spec.insert("config_hash".into(), json!(config_hash));
-        Value::Object(spec)
+        Some((revision, state, gens))
     }
 
     /// Upsert one Codex slot into the shared ABI 2 host daemon (`upsertSharedCodexAccount`).
-    /// Handles `503 registry_not_ready` and `409 generation_conflict` retries cleanly.
+    /// Handles `503 registry_not_ready` (triggers initial reconcile) and `409 generation_conflict`
+    /// retries cleanly.
     pub async fn upsert_shared_codex_account(
         &self,
         vm: &Value,
@@ -1277,6 +1408,17 @@ impl CodexKernelSupervisor {
         self.ensure_per_slot_stopped_before_shared(&vm_id).await?;
         let handle = self.ensure_shared_codex_kernel().await?;
         let mut spec = self.build_shared_account_spec(vm, routing);
+        if let Some(prev_gen) = self.account_generations.lock().get(&vm_id).copied() {
+            if let Some(obj) = spec.as_object_mut() {
+                let next_gen = obj
+                    .get("env_generation")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .max(prev_gen.saturating_add(1));
+                obj.insert("env_generation".into(), json!(next_gen));
+                obj.insert("expected_env_generation".into(), json!(prev_gen));
+            }
+        }
         let encoded = encode_path_segment(&vm_id);
         let path = format!("/internal/v1/accounts/{encoded}");
 
@@ -1303,11 +1445,32 @@ impl CodexKernelSupervisor {
                 return Ok(env_gen);
             }
             if resp.status == 503 && attempt < 2 {
+                // ABI 2 shared daemon starts with `registry_state == "empty"` and requires an
+                // initial reconcile before single-account PUT is accepted.
+                let body = json!({ "accounts": [&spec] });
+                let rec = codex_uds_json_request(
+                    &handle.socket_path,
+                    Method::POST,
+                    "/internal/v1/accounts/reconcile",
+                    handle.token.as_deref(),
+                    Some(&body),
+                    Duration::from_millis(RECONCILE_TIMEOUT_MS),
+                )
+                .await;
+                if rec.ok {
+                    let env_gen = spec
+                        .get("env_generation")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1);
+                    self.account_generations.lock().insert(vm_id, env_gen);
+                    return Ok(env_gen);
+                }
                 tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
                 continue;
             }
             if resp.status == 409 && attempt < 2 {
-                if let Some(current_gen) = resp
+                let current_gen = resp
                     .json
                     .as_ref()
                     .and_then(|v| {
@@ -1315,10 +1478,21 @@ impl CodexKernelSupervisor {
                             .or_else(|| v.get("env_generation"))
                             .or_else(|| v.get("error").and_then(|e| e.get("env_generation")))
                     })
-                    .and_then(Value::as_u64)
-                {
+                    .and_then(Value::as_u64);
+                let kernel_gen = match current_gen {
+                    Some(g) => Some(g),
+                    None => self
+                        .fetch_shared_registry_snapshot(
+                            &handle.socket_path,
+                            handle.token.as_deref(),
+                        )
+                        .await
+                        .and_then(|(_, _, gens)| gens.get(&vm_id).copied()),
+                };
+                if let Some(current_gen) = kernel_gen {
                     let next_gen = current_gen.saturating_add(1).max(1);
                     if let Some(obj) = spec.as_object_mut() {
+                        obj.insert("expected_env_generation".into(), json!(current_gen));
                         obj.insert("env_generation".into(), json!(next_gen));
                     }
                     continue;
@@ -1344,14 +1518,24 @@ impl CodexKernelSupervisor {
             return Ok(());
         }
         let tok = read_codex_token_file(&paths.token_path);
+        let cached_gen = self.account_generations.lock().get(vm_id).copied();
+        let env_gen = match cached_gen {
+            Some(g) if g >= 1 => g,
+            _ => self
+                .fetch_shared_registry_snapshot(&paths.sock_path, tok.as_deref())
+                .await
+                .and_then(|(_, _, gens)| gens.get(vm_id).copied())
+                .unwrap_or(1),
+        };
         let encoded = encode_path_segment(vm_id);
-        let path = format!("/internal/v1/accounts/{encoded}");
+        let path = format!("/internal/v1/accounts/{encoded}?force=1");
+        let body = json!({ "env_generation": env_gen });
         let resp = codex_uds_json_request(
             &paths.sock_path,
             Method::DELETE,
             &path,
             tok.as_deref(),
-            None,
+            Some(&body),
             Duration::from_millis(ADMIN_TIMEOUT_MS),
         )
         .await;
@@ -1420,8 +1604,48 @@ impl CodexKernelSupervisor {
             }
         };
 
-        let body = json!({ "accounts": specs });
-        let resp = codex_uds_json_request(
+        let build_reconcile_body =
+            |base_specs: &[Value],
+             revision: Option<&str>,
+             state: &str,
+             kernel_gens: &HashMap<String, u64>| {
+                let adjusted: Vec<Value> = base_specs
+                    .iter()
+                    .cloned()
+                    .map(|mut spec| {
+                        if let Some(obj) = spec.as_object_mut() {
+                            if let Some(r) = obj.get("ref").and_then(Value::as_str) {
+                                if let Some(&kgen) = kernel_gens.get(r) {
+                                    let cur = obj
+                                        .get("env_generation")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(1);
+                                    if cur < kgen {
+                                        obj.insert("env_generation".into(), json!(kgen));
+                                    }
+                                    obj.insert("expected_env_generation".into(), json!(kgen));
+                                }
+                            }
+                        }
+                        spec
+                    })
+                    .collect();
+                let mut body = Map::new();
+                body.insert("accounts".into(), Value::Array(adjusted));
+                if state != "empty" {
+                    if let Some(rev) = revision {
+                        body.insert("expected_registry_revision".into(), json!(rev));
+                    }
+                }
+                Value::Object(body)
+            };
+
+        let snap = self
+            .fetch_shared_registry_snapshot(&handle.socket_path, handle.token.as_deref())
+            .await;
+        let (rev, state, kgens) = snap.unwrap_or_else(|| (None, String::new(), HashMap::new()));
+        let body = build_reconcile_body(&specs, rev.as_deref(), &state, &kgens);
+        let mut resp = codex_uds_json_request(
             &handle.socket_path,
             Method::POST,
             "/internal/v1/accounts/reconcile",
@@ -1430,6 +1654,24 @@ impl CodexKernelSupervisor {
             Duration::from_millis(RECONCILE_TIMEOUT_MS),
         )
         .await;
+        // Retry once on conditional reconcile CAS conflict (`409 generation_conflict`).
+        if !resp.ok && resp.status == 409 {
+            if let Some((rev2, state2, kgens2)) = self
+                .fetch_shared_registry_snapshot(&handle.socket_path, handle.token.as_deref())
+                .await
+            {
+                let body2 = build_reconcile_body(&specs, rev2.as_deref(), &state2, &kgens2);
+                resp = codex_uds_json_request(
+                    &handle.socket_path,
+                    Method::POST,
+                    "/internal/v1/accounts/reconcile",
+                    handle.token.as_deref(),
+                    Some(&body2),
+                    Duration::from_millis(RECONCILE_TIMEOUT_MS),
+                )
+                .await;
+            }
+        }
 
         if !resp.ok {
             self.stats
@@ -1630,7 +1872,7 @@ impl CodexKernelSupervisor {
             }
         }
 
-        let (bin_path, _) = codex_kernel_bin_path(&self.project_root);
+        let (bin_path, _) = self.resolve_bin_path();
         if !is_executable_file(&bin_path) {
             return Err(format!(
                 "kin-codex-kernel binary not found or not executable: {}",
@@ -1640,18 +1882,50 @@ impl CodexKernelSupervisor {
 
         fs::create_dir_all(&paths.run_dir)
             .map_err(|e| format!("create per-slot run dir failed: {e}"))?;
-        let spec = self.build_shared_account_spec(vm, routing);
-        let cfg_doc = json!({
-            "mode": "per-slot",
-            "vm_id": vm_id,
-            "socket_path": paths.sock_path.to_string_lossy(),
-            "internal_token": token,
-            "cred_file": paths.cred_path.to_string_lossy(),
-            "installation_id": spec.get("installation_id"),
-            "proxy_url": spec.get("proxy_url"),
-            "user_agent": spec.get("user_agent"),
-            "computer_profile": spec.get("computer_profile"),
-        });
+        let device_id = resolve_device_id(vm, &paths.installation_id_path);
+        let proxy_url = crate::cp_routes::vm_codex::host_proxy_url_for_vm(vm).unwrap_or_default();
+        let proxy_required = !proxy_url.is_empty();
+        let max_request_bytes = max_request_bytes_for_routing(routing);
+        let upstream_transport = codex_upstream_transport(routing);
+        let user_agent = crate::cp_routes::vm_codex::codex_user_agent_override(routing)
+            .unwrap_or_else(|| "auto".to_owned());
+        let client_features = routing
+            .get("codex")
+            .and_then(|c| c.get("client_features"))
+            .and_then(|f| f.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let analytics = routing
+            .get("codex")
+            .and_then(|c| c.get("analytics"))
+            .and_then(|a| a.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let test_endpoints = std::env::var("KIN_CODEX_TEST_ENDPOINTS").ok().as_deref() == Some("1");
+        let mut cfg_map = Map::new();
+        cfg_map.insert("vm_id".into(), json!(vm_id));
+        cfg_map.insert("device_id".into(), json!(device_id));
+        cfg_map.insert(
+            "socket_path".into(),
+            json!(paths.sock_path.to_string_lossy()),
+        );
+        cfg_map.insert(
+            "credential_path".into(),
+            json!(paths.cred_path.to_string_lossy()),
+        );
+        cfg_map.insert("proxy_url".into(), json!(proxy_url));
+        cfg_map.insert("proxy_required".into(), json!(proxy_required));
+        cfg_map.insert("internal_token".into(), json!(token));
+        cfg_map.insert("max_request_bytes".into(), json!(max_request_bytes));
+        cfg_map.insert("upstream_transport".into(), json!(upstream_transport));
+        cfg_map.insert("user_agent".into(), json!(user_agent));
+        cfg_map.insert("client_features".into(), json!(client_features));
+        cfg_map.insert("analytics".into(), json!(analytics));
+        if let Some(tr) = telemetry_runtime_for_vm(vm) {
+            cfg_map.insert("telemetry_runtime".into(), tr);
+        }
+        cfg_map.insert("test_endpoints".into(), json!(test_endpoints));
+        let cfg_doc = Value::Object(cfg_map);
         let cfg_bytes = serde_json::to_vec_pretty(&cfg_doc)
             .map_err(|e| format!("serialize per-slot config failed: {e}"))?;
         atomic_write_file(&paths.cfg_path, &cfg_bytes, 0o600)
@@ -1670,8 +1944,7 @@ impl CodexKernelSupervisor {
         let stderr_cfg = log_file.map(Stdio::from).unwrap_or_else(Stdio::null);
 
         let mut cmd = Command::new(&bin_path);
-        cmd.arg("--config")
-            .arg(&paths.cfg_path)
+        cmd.arg(&paths.cfg_path)
             .env_clear()
             .envs(codex_kernel_env())
             .stdin(Stdio::null())
@@ -1830,12 +2103,7 @@ impl CodexKernelSupervisor {
         let sock_path = tmp_dir.join("probe.sock");
         let cfg_path = tmp_dir.join("probe.json");
         let token = format!("probe-{}", Uuid::new_v4().simple());
-        let cfg_doc = json!({
-            "mode": "shared",
-            "socket_path": sock_path.to_string_lossy(),
-            "internal_token": token,
-            "project_root": tmp_dir.to_string_lossy(),
-        });
+        let cfg_doc = build_shared_kernel_config_doc(&sock_path, &token);
         let _ = atomic_write_file(
             &cfg_path,
             serde_json::to_string_pretty(&cfg_doc)
@@ -1846,7 +2114,6 @@ impl CodexKernelSupervisor {
 
         let mut cmd = Command::new(bin_path);
         cmd.arg("--shared")
-            .arg("--config")
             .arg(&cfg_path)
             .env_clear()
             .envs(codex_kernel_env())
@@ -2075,7 +2342,7 @@ impl CodexKernelSupervisor {
 
     /// Snapshot matching `codex_kernel_supervisor` in `src/lib/db/database-metrics.mjs`.
     pub fn supervisor_stats(&self) -> Value {
-        let (bin_path, bin_source) = codex_kernel_bin_path(&self.project_root);
+        let (bin_path, bin_source) = self.resolve_bin_path();
         let current_digest = self.bin_digest_for(&bin_path);
         let per_slot_running = self.per_slot.lock().len();
         json!({
@@ -2189,6 +2456,7 @@ fn parse_describe_response(resp: &CodexUdsJsonResponse) -> CodexProbeResult {
         .unwrap_or_default();
     let version = v
         .get("version")
+        .or_else(|| v.get("kernel_version"))
         .or_else(|| v.get("software_version"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -2292,5 +2560,649 @@ mod handover_tests {
         assert!(!result.recycled_shared);
         assert!(supervisor.stats.reconcile_runs.load(Ordering::Relaxed) > 0);
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cli_contract_tests {
+    use super::*;
+
+    /// Strict mock of `kin-codex-kernel 0.5.9`:
+    /// - Enforces exact CLI syntax: `<config.json>` | `--shared <shared.json>` | `--version`.
+    ///   Any `--config` flag, unknown flag, or wrong arity prints `usage:` to stderr and exits `2`.
+    /// - Enforces `SharedConfig`, `SingleAccountConfig`, `AccountEnv`, and `AccountDelete` schemas.
+    /// - Records every invocation's argv JSON line to `argv_log`.
+    fn write_strict_mock_kernel(bin_path: &Path, argv_log: &Path) {
+        if let Some(parent) = bin_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let log_str = argv_log
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import http.server
+import json
+import os
+import signal
+import socket
+import socketserver
+import sys
+import threading
+
+ARGV_LOG = '{log_str}'
+args = sys.argv[1:]
+with open(ARGV_LOG, 'a', encoding='utf-8') as f:
+    f.write(json.dumps(args) + '\n')
+
+def usage_exit():
+    sys.stderr.write('usage: kin-codex-kernel <config.json> | --shared <shared.json> | --version\n')
+    sys.stderr.flush()
+    sys.exit(2)
+
+if args == ['--version']:
+    sys.stdout.write('kin-codex-kernel 0.5.9 (mock)\n')
+    sys.exit(0)
+elif len(args) == 2 and args[0] == '--shared' and not args[1].startswith('-'):
+    mode = 'shared'
+    cfg_path = args[1]
+elif len(args) == 1 and not args[0].startswith('-'):
+    mode = 'per-slot'
+    cfg_path = args[0]
+else:
+    usage_exit()
+
+with open(cfg_path, 'r', encoding='utf-8') as f:
+    cfg = json.load(f)
+
+def fail_cfg(msg):
+    sys.stderr.write(f'config error: {{msg}}\n')
+    sys.stderr.flush()
+    sys.exit(1)
+
+if mode == 'shared':
+    sock_path = cfg.get('socket_path')
+    token = cfg.get('internal_token')
+    max_accounts = cfg.get('max_accounts', 1024)
+    if not isinstance(sock_path, str) or not sock_path.strip():
+        fail_cfg('missing socket_path')
+    if not isinstance(token, str) or not token.strip():
+        fail_cfg('missing internal_token')
+    if not isinstance(max_accounts, int) or max_accounts <= 0:
+        fail_cfg('invalid max_accounts')
+else:
+    for req in ('vm_id', 'device_id', 'socket_path', 'credential_path', 'internal_token'):
+        val = cfg.get(req)
+        if not isinstance(val, str) or not val.strip():
+            fail_cfg(f'missing or empty {{req}}')
+    if 'proxy_url' in cfg and not isinstance(cfg['proxy_url'], str):
+        fail_cfg('proxy_url must be string, not null')
+    if 'proxy_required' in cfg and not isinstance(cfg['proxy_required'], bool):
+        fail_cfg('proxy_required must be bool')
+    if cfg.get('proxy_required') and not cfg.get('proxy_url', '').strip():
+        fail_cfg('proxy required')
+    sock_path = cfg['socket_path']
+    token = cfg['internal_token']
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+state_lock = threading.Lock()
+registry_state = 'empty'
+registry_rev = 1
+accounts = {{}}
+
+def validate_account_env(item):
+    if not isinstance(item, dict):
+        return 'account entry must be object'
+    for req in ('ref', 'credential_path', 'device_id'):
+        val = item.get(req)
+        if not isinstance(val, str) or not val.strip():
+            return f'missing field {{req}}'
+    gen = item.get('env_generation')
+    if not isinstance(gen, int) or gen < 1:
+        return 'invalid env_generation'
+    mc = item.get('max_concurrency')
+    if not isinstance(mc, int) or mc < 1:
+        return 'missing or invalid max_concurrency'
+    if 'proxy_url' in item and not isinstance(item['proxy_url'], str):
+        return 'proxy_url must be string'
+    if 'proxy_required' in item and not isinstance(item['proxy_required'], bool):
+        return 'proxy_required must be bool'
+    return None
+
+class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, format, *args):
+        return
+
+    def send_json(self, code, payload):
+        raw = json.dumps(payload).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(raw)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def check_auth(self):
+        kin_tok = self.headers.get('X-Kin-Internal-Token', '')
+        int_tok = self.headers.get('X-Internal-Token', '')
+        if kin_tok != token and int_tok != token:
+            self.send_json(401, {{'ok': False, 'code': 'unauthorized'}})
+            return False
+        return True
+
+    def read_json_body(self):
+        length = int(self.headers.get('Content-Length', '0') or '0')
+        if length <= 0:
+            return None
+        return json.loads(self.rfile.read(length).decode('utf-8'))
+
+    def do_GET(self):
+        if not self.check_auth():
+            return
+        path = self.path.split('?', 1)[0]
+        if path == '/internal/health':
+            if mode == 'shared':
+                with state_lock:
+                    rs = registry_state
+                    cnt = len(accounts)
+                self.send_json(200, {{
+                    'ok': True,
+                    'abi': 2,
+                    'pid': os.getpid(),
+                    'version': '0.5.9',
+                    'registry_state': rs,
+                    'accounts': {{'total': cnt, 'ready': cnt, 'failing': 0}},
+                }})
+            else:
+                self.send_json(200, {{
+                    'ok': True,
+                    'abi': 1,
+                    'pid': os.getpid(),
+                    'vm_id': cfg['vm_id'],
+                    'device_id': cfg['device_id'],
+                    'version': '0.5.9',
+                }})
+            return
+        if path == '/internal/v1/describe':
+            if mode == 'shared':
+                self.send_json(200, {{
+                    'abi': 2,
+                    'kernel': 'kin-codex-kernel',
+                    'kernel_version': '0.5.9',
+                    'capabilities': ['multi_account', 'uds_packed_v1', 'account_ops'],
+                }})
+            else:
+                self.send_json(200, {{
+                    'abi': 1,
+                    'kernel': 'kin-codex-kernel',
+                    'kernel_version': '0.5.9',
+                    'capabilities': ['responses', 'uds_packed_v1'],
+                }})
+            return
+        if path == '/internal/v1/accounts' and mode == 'shared':
+            with state_lock:
+                rows = [
+                    {{'ref': k, 'env_generation': v['env_generation'], 'state': 'ready'}}
+                    for k, v in accounts.items()
+                ]
+                self.send_json(200, {{
+                    'registry_revision': f'{{registry_rev:016x}}',
+                    'registry_state': registry_state,
+                    'accounts': rows,
+                }})
+            return
+        self.send_json(404, {{'ok': False, 'code': 'not_found'}})
+
+    def do_POST(self):
+        global registry_state, registry_rev
+        if not self.check_auth():
+            return
+        path = self.path.split('?', 1)[0]
+        if path == '/internal/v1/accounts/reconcile' and mode == 'shared':
+            body = self.read_json_body()
+            if not isinstance(body, dict) or not isinstance(body.get('accounts'), list):
+                self.send_json(400, {{'ok': False, 'code': 'invalid_body'}})
+                return
+            for item in body['accounts']:
+                err = validate_account_env(item)
+                if err:
+                    self.send_json(400, {{'ok': False, 'code': 'invalid_body', 'error': err}})
+                    return
+            with state_lock:
+                exp = body.get('expected_registry_revision')
+                cur_rev = f'{{registry_rev:016x}}'
+                if registry_state != 'empty' and exp is not None and exp != cur_rev:
+                    self.send_json(409, {{'ok': False, 'code': 'generation_conflict'}})
+                    return
+                accounts.clear()
+                for item in body['accounts']:
+                    accounts[item['ref']] = item
+                registry_state = 'ready'
+                registry_rev += 1
+                self.send_json(200, {{
+                    'ok': True,
+                    'registry_state': 'ready',
+                    'accounts': len(accounts),
+                }})
+            return
+        self.send_json(404, {{'ok': False, 'code': 'not_found'}})
+
+    def do_PUT(self):
+        global registry_rev
+        if not self.check_auth():
+            return
+        path = self.path.split('?', 1)[0]
+        if path.startswith('/internal/v1/accounts/') and mode == 'shared':
+            ref = path[len('/internal/v1/accounts/'):]
+            body = self.read_json_body()
+            err = validate_account_env(body)
+            if err:
+                self.send_json(400, {{'ok': False, 'code': 'invalid_body', 'error': err}})
+                return
+            with state_lock:
+                if registry_state == 'empty':
+                    self.send_json(503, {{'ok': False, 'code': 'registry_not_ready'}})
+                    return
+                existing = accounts.get(ref)
+                if existing and body['env_generation'] <= existing['env_generation']:
+                    self.send_json(409, {{
+                        'ok': False,
+                        'code': 'generation_conflict',
+                        'current_generation': existing['env_generation'],
+                    }})
+                    return
+                accounts[ref] = body
+                registry_rev += 1
+                status = 200 if existing else 201
+                self.send_json(status, {{
+                    'ok': True,
+                    'ref': ref,
+                    'env_generation': body['env_generation'],
+                }})
+            return
+        self.send_json(404, {{'ok': False, 'code': 'not_found'}})
+
+    def do_DELETE(self):
+        global registry_rev
+        if not self.check_auth():
+            return
+        path = self.path.split('?', 1)[0]
+        if path.startswith('/internal/v1/accounts/') and mode == 'shared':
+            ref = path[len('/internal/v1/accounts/'):]
+            body = self.read_json_body()
+            if not isinstance(body, dict) or not isinstance(body.get('env_generation'), int):
+                self.send_json(400, {{'ok': False, 'code': 'invalid_body', 'error': 'env_generation required'}})
+                return
+            with state_lock:
+                accounts.pop(ref, None)
+                registry_rev += 1
+                self.send_json(200, {{
+                    'ok': True,
+                    'ref': ref,
+                    'tombstone_generation': body['env_generation'],
+                    'inflight': 0,
+                }})
+            return
+        self.send_json(404, {{'ok': False, 'code': 'not_found'}})
+
+server = UnixHTTPServer(sock_path, Handler)
+
+def stop_handler(_signum, _frame):
+    threading.Thread(target=server.shutdown, daemon=True).start()
+
+signal.signal(signal.SIGTERM, stop_handler)
+signal.signal(signal.SIGINT, stop_handler)
+try:
+    server.serve_forever()
+finally:
+    server.server_close()
+    if os.path.exists(sock_path):
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+"#
+        );
+        fs::write(bin_path, script).unwrap();
+        fs::set_permissions(bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn read_recorded_argvs(argv_log: &Path) -> Vec<Vec<String>> {
+        fs::read_to_string(argv_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Vec<String>>(l).unwrap())
+            .collect()
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn short_test_root(tag: &str) -> TempDirGuard {
+        let dir = PathBuf::from("/tmp").join(format!(
+            "kck-{tag}-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    #[tokio::test]
+    async fn shared_start_uses_strict_cli_args_and_reconciles_account_env() {
+        let root_guard = short_test_root("shared");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
+        supervisor.mode = CodexKernelMode::Shared;
+        supervisor.bin_override = Some(bin);
+
+        let handle = supervisor
+            .ensure_shared_codex_kernel()
+            .await
+            .expect("shared kernel must start without --config flag");
+        assert_eq!(handle.mode, CodexKernelMode::Shared);
+        assert_eq!(handle.abi_version, 2);
+
+        let argvs = read_recorded_argvs(&argv_log);
+        let expected_cfg = supervisor
+            .shared_paths()
+            .cfg_path
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            argvs,
+            vec![vec!["--shared".to_owned(), expected_cfg.clone()]],
+            "shared start must invoke `kin-codex-kernel --shared <cfg_path>` with no `--config`"
+        );
+
+        let cfg_raw: Value =
+            serde_json::from_str(&fs::read_to_string(&expected_cfg).unwrap()).unwrap();
+        assert_eq!(
+            cfg_raw.get("socket_path").and_then(Value::as_str),
+            Some(
+                supervisor
+                    .shared_paths()
+                    .sock_path
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert!(
+            cfg_raw
+                .get("internal_token")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(
+            cfg_raw.get("max_accounts").and_then(Value::as_u64),
+            Some(DEFAULT_SHARED_MAX_ACCOUNTS as u64)
+        );
+        assert_eq!(
+            cfg_raw.get("breaker_cooldown_ms").and_then(Value::as_u64),
+            Some(DEFAULT_BREAKER_COOLDOWN_MS)
+        );
+
+        let info = supervisor.shared_kernel_info();
+        assert_eq!(info.get("version").and_then(Value::as_str), Some("0.5.9"));
+
+        let vms = vec![
+            json!({"id": "vm-01", "enabled": true}),
+            json!({"id": "vm-codex-01", "enabled": true, "proxy": {"url": "socks5h://127.0.0.1:1080"}}),
+        ];
+        let routing = json!({});
+        let outcome = supervisor
+            .reconcile_shared_codex_accounts_verified(&vms, &routing, 2)
+            .await;
+        assert!(
+            outcome.ok,
+            "verified reconcile must succeed against strict AccountEnv schema: {outcome:?}"
+        );
+        assert_eq!(outcome.registered, 2);
+        assert!(outcome.missing.is_empty());
+
+        let upserted_gen = supervisor
+            .upsert_shared_codex_account(&vms[0], &routing)
+            .await
+            .expect("PUT upsert must succeed after reconcile");
+        assert!(upserted_gen >= 2);
+
+        supervisor
+            .remove_shared_codex_account("vm-codex-01")
+            .await
+            .expect("DELETE account with env_generation body must succeed");
+
+        supervisor.stop_shared_codex_kernel().await;
+    }
+
+    #[tokio::test]
+    async fn per_slot_start_uses_strict_cli_args_and_single_account_config() {
+        let root_guard = short_test_root("slot");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
+        supervisor.mode = CodexKernelMode::PerSlot;
+        supervisor.bin_override = Some(bin);
+
+        let vm = json!({
+            "id": "vm-slot-1",
+            "runtime": {
+                "identity_collected_at": "2026-12-16T00:00:00Z",
+                "guest_platform": "linux",
+                "guest_os_version": "24.04",
+                "guest_arch": "x86_64"
+            }
+        });
+        let routing = json!({
+            "codex": {
+                "upstream_transport": "http",
+                "analytics": { "enabled": true }
+            }
+        });
+
+        let handle = supervisor
+            .ensure_per_slot_codex_kernel(&vm, &routing)
+            .await
+            .expect("per-slot kernel must start without --config flag");
+        assert_eq!(handle.mode, CodexKernelMode::PerSlot);
+        assert_eq!(handle.abi_version, 1);
+
+        let paths = supervisor.per_slot_paths("vm-slot-1");
+        let expected_cfg = paths.cfg_path.to_string_lossy().into_owned();
+        let argvs = read_recorded_argvs(&argv_log);
+        assert_eq!(
+            argvs,
+            vec![vec![expected_cfg.clone()]],
+            "per-slot start must invoke `kin-codex-kernel <cfg_path>` with no `--config`"
+        );
+        assert_eq!(paths.token_path, paths.run_dir.join("internal.token"));
+        assert_eq!(
+            paths.installation_id_path,
+            paths.run_dir.join("codex-installation-id")
+        );
+
+        let cfg_raw: Value =
+            serde_json::from_str(&fs::read_to_string(&expected_cfg).unwrap()).unwrap();
+        assert_eq!(
+            cfg_raw.get("vm_id").and_then(Value::as_str),
+            Some("vm-slot-1")
+        );
+        assert!(
+            cfg_raw
+                .get("device_id")
+                .and_then(Value::as_str)
+                .is_some_and(looks_like_uuid)
+        );
+        assert_eq!(
+            cfg_raw.get("credential_path").and_then(Value::as_str),
+            Some(paths.cred_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(cfg_raw.get("proxy_url").and_then(Value::as_str), Some(""));
+        assert_eq!(
+            cfg_raw.get("proxy_required").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            cfg_raw.get("upstream_transport").and_then(Value::as_str),
+            Some("http")
+        );
+        assert_eq!(
+            cfg_raw.get("analytics").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(cfg_raw.get("cred_file").is_none());
+
+        supervisor
+            .stop_per_slot_codex_kernel("vm-slot-1")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_uses_strict_cli_args_and_detects_abi2() {
+        let root_guard = short_test_root("probe");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+
+        let supervisor = CodexKernelSupervisor::new(root);
+        let probe = supervisor.probe_codex_kernel(&bin).await;
+        assert!(
+            probe.ok && probe.shared_abi2,
+            "probe_codex_kernel must pass strict CLI parsing and report ABI 2: {probe:?}"
+        );
+        assert_eq!(probe.abi_version, 2);
+        assert_eq!(probe.version.as_deref(), Some("0.5.9"));
+
+        let argvs = read_recorded_argvs(&argv_log);
+        assert_eq!(argvs.len(), 1);
+        assert_eq!(
+            argvs[0].len(),
+            2,
+            "probe must pass exactly 2 args [`--shared`, `<probe.json>`], got {:?}",
+            argvs[0]
+        );
+        assert_eq!(argvs[0][0], "--shared");
+        assert!(
+            argvs[0][1].ends_with("/probe.json"),
+            "second arg must be probe.json path, got {:?}",
+            argvs[0][1]
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_on_empty_shared_registry_reconciles_cleanly() {
+        let root_guard = short_test_root("upsert");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+
+        let mut supervisor = CodexKernelSupervisor::new(root);
+        supervisor.mode = CodexKernelMode::Shared;
+        supervisor.bin_override = Some(bin);
+
+        let vm = json!({"id": "vm-fresh-01"});
+        let routing = json!({});
+        let handle = supervisor
+            .ensure_codex_kernel(&vm, &routing)
+            .await
+            .expect("ensure_codex_kernel on fresh empty shared daemon must reconcile and succeed");
+        assert_eq!(handle.mode, CodexKernelMode::Shared);
+        assert_eq!(handle.account_ref, "vm-fresh-01");
+        assert_eq!(handle.env_generation, 1);
+
+        supervisor.stop_shared_codex_kernel().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KIN_CODEX_REAL_KERNEL_TEST_BIN pointing to a real kin-codex-kernel 0.5.9+ binary"]
+    async fn real_kin_codex_kernel_binary_end_to_end_smoke() {
+        let bin = PathBuf::from(
+            std::env::var("KIN_CODEX_REAL_KERNEL_TEST_BIN")
+                .expect("KIN_CODEX_REAL_KERNEL_TEST_BIN must be set"),
+        );
+        assert!(
+            is_executable_file(&bin),
+            "binary not executable: {}",
+            bin.display()
+        );
+
+        let root_guard = short_test_root("real");
+        let root = root_guard.0.clone();
+        let mut supervisor = CodexKernelSupervisor::new(root);
+        supervisor.mode = CodexKernelMode::Shared;
+        supervisor.bin_override = Some(bin.clone());
+
+        // 1. Probe real binary
+        let probe = supervisor.probe_codex_kernel(&bin).await;
+        assert!(
+            probe.ok && probe.shared_abi2,
+            "real probe failed: {probe:?}"
+        );
+        assert_eq!(probe.abi_version, 2);
+
+        // 2. Shared start + verified reconcile + PUT upsert + DELETE remove
+        let shared_handle = supervisor
+            .ensure_shared_codex_kernel()
+            .await
+            .expect("real shared start failed");
+        assert_eq!(shared_handle.abi_version, 2);
+
+        let vms = vec![
+            json!({"id": "vm-01", "enabled": true}),
+            json!({"id": "vm-codex-01", "enabled": true}),
+        ];
+        let routing = json!({});
+        let rec = supervisor
+            .reconcile_shared_codex_accounts_verified(&vms, &routing, 2)
+            .await;
+        assert!(rec.ok, "real reconcile failed: {rec:?}");
+        assert_eq!(rec.registered, 2);
+
+        let gen_after_put = supervisor
+            .upsert_shared_codex_account(&vms[0], &routing)
+            .await
+            .expect("real PUT upsert failed");
+        assert!(gen_after_put >= 2);
+
+        supervisor
+            .remove_shared_codex_account("vm-codex-01")
+            .await
+            .expect("real DELETE account failed");
+        supervisor.stop_shared_codex_kernel().await;
+
+        // 3. Per-slot ABI 1 start + stop
+        let ps_handle = supervisor
+            .ensure_per_slot_codex_kernel(&json!({"id": "vm-perslot-01"}), &routing)
+            .await
+            .expect("real per-slot start failed");
+        assert_eq!(ps_handle.mode, CodexKernelMode::PerSlot);
+        assert_eq!(ps_handle.abi_version, 1);
+        supervisor
+            .stop_per_slot_codex_kernel("vm-perslot-01")
+            .await
+            .expect("real per-slot stop failed");
     }
 }
