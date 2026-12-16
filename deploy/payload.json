@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.12-codex-kernel-0.5.9",
-  "crag_release": "payload-2026.12.16-crag-6.0.27",
+  "crag_release": "payload-2026.12.17-crag-6.0.28",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.27-crag-v2",
+      "asset": "crag-v2-amd64-v6.0.28-crag-v2",
       "size": 824512,
-      "sha256": "947f36a41980b9e2ecb1b0495c6d578803c1840002a99b8ccd73485ee241c53d"
+      "sha256": "f530a1c51db875992c977dbad5e4d6b87d8afc3a59423a8ad68599ce073aa495"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.27-crag-v2.payload.enc",
-      "size": 9660124,
-      "sha256": "8ef09f8f19e73c2ab9cdd86874b4ac4f5b4404931f1186ed802bed2758182c41"
+      "asset": "crag-v2-amd64-v6.0.28-crag-v2.payload.enc",
+      "size": 9869252,
+      "sha256": "9ec4345e44b679061d371e6bee029b77235028aecfdb85e515d0091e3c57ccb9"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.27-manifest.json",
-      "size": 3311,
-      "sha256": "23adada8ffff388fad10cd059a808a1741311cf7d9867b5714916566c3bd7a0f"
+      "asset": "crag-v2-amd64-v6.0.28-manifest.json",
+      "size": 3481,
+      "sha256": "b26cc5bff45309af9088ec7c856314d329e17217a6ef8a7d41574bc466ad9d10"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204074693,
-      "sha256": "90c95ad027778b19fd44a222540e13731cbb7feba5c6ecd6d92f755cca9f8e0f"
+      "size": 204283760,
+      "sha256": "f2c0efe1b08d9a0f6080b569b2036113c1ec4480ff4d75d4d029b5f342893532"
     }
   ]
 }
