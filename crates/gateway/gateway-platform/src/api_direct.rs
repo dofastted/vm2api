@@ -294,6 +294,17 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
                 }
             }
         }
+        if let Some(enum_values) = draft
+            .params()
+            .response_format
+            .as_ref()
+            .and_then(crate::enum_response_format_values)
+        {
+            system_blocks.push(json!({
+                "type": "text",
+                "text": crate::format_enum_response_directive(&enum_values),
+            }));
+        }
         let mut system = (!system_blocks.is_empty()).then_some(system_blocks);
 
         // 3) Messages (strictly alternating `user` / `assistant`, `tool_result` first in `user`,
@@ -726,7 +737,12 @@ fn build_anthropic_direct_betas(
         );
     }
 
-    let wants_structured_outputs = draft.params().response_format.is_some()
+    let wants_structured_outputs = draft
+        .params()
+        .response_format
+        .as_ref()
+        .and_then(crate::cc_native::convert_response_format_to_anthropic)
+        .is_some()
         || draft.tools().iter().any(|t| t.strict == Some(true));
     if wants_structured_outputs {
         push_beta_token(
@@ -785,21 +801,13 @@ fn build_anthropic_direct_tools(
     }
     let mut out = Vec::with_capacity(draft.tools().len());
     for tool in draft.tools() {
-        if let Some(srv_ty) = tool.server_tool_type.as_deref() {
-            if let Some(spec) = &tool.raw_server_spec {
-                let mut cloned = spec.clone();
-                if srv_ty.starts_with("advisor_") {
-                    if let Some(obj) = cloned.as_object_mut() {
-                        obj.remove("input_schema");
-                    }
-                }
-                out.push(cloned);
-            } else if srv_ty.starts_with("web_search") {
-                out.push(json!({
-                    "type": "web_search_20250305",
-                    "name": "web_search",
-                }));
-            }
+        if tool.server_tool_type.is_some() {
+            let empty_rejected: HashSet<&str> = HashSet::new();
+            crate::cc_native::append_sanitized_anthropic_server_tool(
+                &mut out,
+                tool,
+                &empty_rejected,
+            );
             continue;
         }
         let name = tool.name.trim();
@@ -1671,6 +1679,7 @@ pub enum OpenAiApiDirectPayload {
 pub struct OpenAiApiDirectBuilder {
     pub mode: OpenAiDirectWireMode,
     pub model_map: BTreeMap<String, String>,
+    pub instructions_kept: bool,
 }
 
 impl OpenAiApiDirectBuilder {
@@ -1678,11 +1687,17 @@ impl OpenAiApiDirectBuilder {
         Self {
             mode,
             model_map: BTreeMap::new(),
+            instructions_kept: false,
         }
     }
 
     pub fn with_model_map(mut self, model_map: BTreeMap<String, String>) -> Self {
         self.model_map = model_map;
+        self
+    }
+
+    pub fn with_instructions_kept(mut self, instructions_kept: bool) -> Self {
+        self.instructions_kept = instructions_kept;
         self
     }
 }
@@ -1786,12 +1801,13 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 })
             }
             OpenAiDirectWireMode::Responses => {
-                let instructions_kept = draft
-                    .passthrough()
-                    .extra_fields
-                    .get("instructions_kept")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let instructions_kept = self.instructions_kept
+                    || draft
+                        .passthrough()
+                        .extra_fields
+                        .get("instructions_kept")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                 let (instructions, input) = build_responses_instructions_and_input_for_slot(
                     draft,
                     instructions_kept,
@@ -1934,6 +1950,9 @@ fn normalize_openai_chat_response_format(rf: &Value) -> Option<Value> {
     match ty {
         "json_object" => Some(json!({ "type": "json_object" })),
         "text" => Some(json!({ "type": "text" })),
+        // Gemini `text/x.enum` (`{"type":"enum","values":[...]}`) is not valid for OpenAI Chat
+        // `response_format`; enforced via system prompt directive in `build_openai_chat_messages`.
+        "enum" => None,
         "json_schema" => {
             if obj.get("json_schema").is_some_and(Value::is_object) {
                 Some(rf.clone())
@@ -2083,6 +2102,18 @@ fn build_openai_chat_messages(draft: &AttemptDraft) -> Vec<Value> {
                 after_item_dirs.entry(idx).or_default().push(dir);
             }
         }
+    }
+
+    if let Some(enum_values) = draft
+        .params()
+        .response_format
+        .as_ref()
+        .and_then(crate::enum_response_format_values)
+    {
+        messages.push(json!({
+            "role": "system",
+            "content": crate::format_enum_response_directive(&enum_values),
+        }));
     }
 
     let replay_reasoning = draft
@@ -3812,14 +3843,82 @@ fn build_gemini_direct_contents(
                         push_part(&mut turns, "user", flat_media_to_gemini_part(att));
                     }
                 }
+                FlatBlock::Thinking {
+                    sealed:
+                        Some(SealedBlob::Opaque {
+                            proto: VendorProto::OpenAiResponses,
+                            payload,
+                        }),
+                    ..
+                } => {
+                    if let Some((call_id, fallback_name, output_text)) =
+                        crate::gemini_native::responses_builtin_opaque_to_gemini_output(payload)
+                    {
+                        let upstream_id = draft.id_map.to_upstream_tool_id(&call_id);
+                        let resolved_name = call_id_to_name
+                            .get(&call_id)
+                            .cloned()
+                            .or_else(|| call_id_to_name.get(upstream_id).cloned())
+                            .unwrap_or_else(|| {
+                                draft
+                                    .id_map
+                                    .to_upstream_tool_name(&fallback_name)
+                                    .to_owned()
+                            });
+                        let response_obj =
+                            wrap_gemini_function_response_object(&output_text, false);
+                        let mut fr = Map::new();
+                        if !upstream_id.is_empty() {
+                            fr.insert("id".to_owned(), Value::String(upstream_id.to_owned()));
+                        }
+                        fr.insert("name".to_owned(), Value::String(resolved_name));
+                        fr.insert("response".to_owned(), response_obj);
+                        push_part(
+                            &mut turns,
+                            "user",
+                            json!({ "functionResponse": Value::Object(fr) }),
+                        );
+                    }
+                }
                 FlatBlock::Thinking { .. }
                 | FlatBlock::ToolCall { .. }
                 | FlatBlock::InlineToolOp(_) => {}
             },
             FlatRole::Assistant => match &item.block {
                 FlatBlock::Thinking {
-                    text, signature, ..
+                    text,
+                    signature,
+                    sealed,
                 } => {
+                    if let Some(SealedBlob::Opaque {
+                        proto: VendorProto::OpenAiResponses,
+                        payload,
+                    }) = sealed
+                    {
+                        if let Some((call_id, tool_name, args_obj)) =
+                            crate::gemini_native::responses_builtin_opaque_to_gemini_call(payload)
+                        {
+                            let upstream_id = draft.id_map.to_upstream_tool_id(&call_id);
+                            let upstream_name = draft.id_map.to_upstream_tool_name(&tool_name);
+                            if !call_id.is_empty() {
+                                call_id_to_name.insert(call_id.clone(), upstream_name.to_owned());
+                                call_id_to_name
+                                    .insert(upstream_id.to_owned(), upstream_name.to_owned());
+                            }
+                            let mut fc = Map::new();
+                            if !upstream_id.is_empty() {
+                                fc.insert("id".to_owned(), Value::String(upstream_id.to_owned()));
+                            }
+                            fc.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+                            fc.insert("args".to_owned(), args_obj);
+                            push_part(
+                                &mut turns,
+                                "model",
+                                json!({ "functionCall": Value::Object(fc) }),
+                            );
+                            continue;
+                        }
+                    }
                     let valid_sig = gemini_valid_signature(signature.as_ref(), ctx);
                     let drop_unverified_thought =
                         ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
@@ -4040,10 +4139,19 @@ fn build_gemini_direct_tools_and_config(
 
     for tool in draft.tools() {
         if let Some(srv_ty) = tool.server_tool_type.as_deref() {
+            if srv_ty.eq_ignore_ascii_case("image_generation") {
+                continue;
+            }
             if srv_ty.starts_with("web_search") || srv_ty == "google_search" {
                 google_tools.push(json!({ "googleSearch": {} }));
+            } else if let Some(builtin_decl) =
+                crate::gemini_native::responses_builtin_client_tool_gemini_decl(srv_ty, tool)
+            {
+                fn_decls.push(builtin_decl);
             } else if let Some(spec) = &tool.raw_server_spec {
-                google_tools.push(spec.clone());
+                if let Some(filtered) = crate::gemini_native::filter_gemini_google_tool_spec(spec) {
+                    google_tools.push(filtered);
+                }
             }
             continue;
         }
@@ -4172,6 +4280,16 @@ fn build_gemini_direct_generation_config(
             {
                 cfg.insert("responseJsonSchema".to_owned(), schema.clone());
             }
+        } else if let Some(enum_values) = crate::enum_response_format_values(rf) {
+            cfg.insert(
+                "responseMimeType".to_owned(),
+                Value::String("text/x.enum".to_owned()),
+            );
+            cfg.remove("responseJsonSchema");
+            cfg.insert(
+                "responseSchema".to_owned(),
+                json!({ "type": "STRING", "enum": enum_values }),
+            );
         }
     }
 
@@ -6375,5 +6493,155 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b, FlatBlock::Text { text, .. } if text == "hello gem"))
         );
+    }
+
+    #[test]
+    fn openai_direct_responses_emits_normalized_tool_input_schema() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.items.push(FlatItem::user_text(0, "hi"));
+        req.tools.push(FlatToolDef::function(
+            "lookup",
+            Some("lookup item".to_owned()),
+            json!({
+                "allOf": [{
+                    "type": "object",
+                    "properties": { "key": { "type": "string" } },
+                    "required": ["key"]
+                }]
+            }),
+        ));
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+            "ep-1",
+        );
+        let outbound = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+            .fill(&draft, &ctx)
+            .unwrap();
+        let val = serde_json::to_value(&outbound.payload).unwrap();
+        assert!(val["tools"][0]["parameters"].get("allOf").is_none());
+        assert_eq!(val["tools"][0]["parameters"]["type"], "object");
+        assert_eq!(
+            val["tools"][0]["parameters"]["properties"]["key"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn anthropic_direct_sanitizes_web_search_alias_and_drops_unsupported_openai_server_tools() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "claude-sonnet-4-6".to_owned();
+        req.items.push(FlatItem::user_text(0, "find news"));
+
+        let mut ws = FlatToolDef::function("web_search_preview", None, Value::Null);
+        ws.server_tool_type = Some(CompactString::const_new("web_search_preview"));
+        ws.raw_server_spec = Some(json!({
+            "type": "web_search_preview",
+            "search_context_size": "medium",
+            "allowed_domains": ["example.com"]
+        }));
+        req.tools.push(ws);
+
+        for foreign in ["image_generation", "code_interpreter", "file_search", "mcp"] {
+            let mut ft = FlatToolDef::function(foreign, None, Value::Null);
+            ft.server_tool_type = Some(CompactString::from(foreign));
+            ft.raw_server_spec = Some(json!({ "type": foreign }));
+            req.tools.push(ft);
+        }
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-anth");
+        let outbound = AnthropicApiDirectBuilder::new().fill(&draft, &ctx).unwrap();
+        let tools = outbound.payload.tools.expect("web_search tool present");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "web_search_20250305");
+        assert_eq!(tools[0]["name"], "web_search");
+        assert_eq!(tools[0]["allowed_domains"], json!(["example.com"]));
+        assert!(tools[0].get("search_context_size").is_none());
+    }
+
+    #[test]
+    fn openai_chat_and_gemini_direct_handle_text_x_enum_safely() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.params.response_format = Some(json!({ "type": "enum", "values": ["OK", "RETRY"] }));
+        req.items.push(FlatItem::user_text(0, "status?"));
+
+        let draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+        let chat_ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+            "ep-chat",
+        );
+        let chat_out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
+            .fill(&draft, &chat_ctx)
+            .unwrap();
+        let chat_val = serde_json::to_value(&chat_out.payload).unwrap();
+        assert!(chat_val.get("response_format").is_none());
+        let sys_msg = chat_val["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "system")
+            .expect("enum directive system message");
+        assert!(sys_msg["content"].as_str().unwrap().contains("OK\nRETRY"));
+
+        req.facts.requested_model = "gemini-2.5-pro".to_owned();
+        let gem_draft = AttemptDraft::from_shared(Arc::new(req));
+        let gem_ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "ep-gem");
+        let gem_out = GeminiApiDirectBuilder::new()
+            .fill(&gem_draft, &gem_ctx)
+            .unwrap();
+        let gc = gem_out.payload.generation_config.expect("generationConfig");
+        assert_eq!(gc["responseMimeType"], "text/x.enum");
+        assert_eq!(
+            gc["responseSchema"],
+            json!({ "type": "STRING", "enum": ["OK", "RETRY"] })
+        );
+    }
+
+    #[test]
+    fn gemini_direct_maps_responses_builtin_client_tools_and_filters_foreign_server_specs() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let body = json!({
+            "model": "gemini-2.5-pro",
+            "tools": [
+                { "type": "shell" },
+                { "type": "apply_patch" },
+                { "type": "code_interpreter" },
+                { "type": "file_search" }
+            ],
+            "input": [
+                { "type": "message", "role": "user", "content": "patch and run" },
+                { "type": "shell_call", "call_id": "sh_9", "action": { "commands": ["echo hi"] } },
+                { "type": "shell_call_output", "call_id": "sh_9", "output": "hi" },
+                { "type": "apply_patch_call", "call_id": "ap_9", "operation": { "type": "update_file", "path": "x.rs", "diff": "+1" } },
+                { "type": "apply_patch_call_output", "call_id": "ap_9", "status": "completed", "output": "done" }
+            ]
+        });
+        let req = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Gemini),
+            "ep-gem-tools",
+        );
+        let out = GeminiApiDirectBuilder::new().fill(&draft, &ctx).unwrap();
+
+        let tools = out.payload.tools.expect("tools");
+        // Must have ONLY functionDeclarations (code_interpreter & file_search must NOT leak raw).
+        assert_eq!(tools.len(), 1);
+        let decls = tools[0]["functionDeclarations"].as_array().unwrap();
+        let names: Vec<&str> = decls.iter().filter_map(|d| d["name"].as_str()).collect();
+        assert_eq!(names, vec!["shell", "apply_patch"]);
+
+        let contents_str = serde_json::to_string(&out.payload.contents).unwrap();
+        assert!(contents_str.contains("\"functionCall\""));
+        assert!(contents_str.contains("\"functionResponse\""));
+        assert!(contents_str.contains("\"shell\""));
+        assert!(contents_str.contains("\"apply_patch\""));
     }
 }

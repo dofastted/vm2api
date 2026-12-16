@@ -15389,3 +15389,651 @@ async fn codex_files_and_realtime_abi2_security_isolation_stickiness_and_ws_rela
     gw_task.abort();
     kernel_srv.abort();
 }
+
+#[cfg(unix)]
+async fn rfc6455_write_masked_binary(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let mask = [0x11u8, 0x22, 0x33, 0x44];
+    let mut frame = Vec::with_capacity(6 + payload.len());
+    frame.push(0x82); // FIN + Binary opcode
+    assert!(payload.len() <= 125);
+    frame.push(0x80 | (payload.len() as u8));
+    frame.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream
+        .write_all(&frame)
+        .await
+        .expect("write binary ws frame");
+}
+
+#[cfg(unix)]
+async fn rfc6455_read_server_close_code(stream: &mut tokio::net::TcpStream) -> u16 {
+    use tokio::io::AsyncReadExt;
+    loop {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).await.expect("read ws hdr");
+        let opcode = hdr[0] & 0x0f;
+        let len = (hdr[1] & 0x7f) as usize;
+        let actual_len = if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        } else {
+            len
+        };
+        let mut payload = vec![0u8; actual_len];
+        if actual_len > 0 {
+            stream.read_exact(&mut payload).await.unwrap();
+        }
+        if opcode == 0x8 {
+            assert!(payload.len() >= 2, "close frame missing status code");
+            return u16::from_be_bytes([payload[0], payload[1]]);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn open_raw_responses_ws(
+    ws_state: GatewayHttpState,
+    raw_key: &str,
+) -> (tokio::task::JoinHandle<()>, tokio::net::TcpStream) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let ws_app = build_gateway_router(ws_state);
+    let gw_task = tokio::spawn(async move {
+        axum::serve(gw_listener, ws_app).await.unwrap();
+    });
+    let mut tcp = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+    let upgrade_req = format!(
+        "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {raw_key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    tcp.write_all(upgrade_req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(&mut tcp);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(
+        status_line.starts_with("HTTP/1.1 101"),
+        "expected 101 upgrade, got {status_line}"
+    );
+    let mut lines = reader.lines();
+    while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+    (gw_task, tcp)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_replay_without_postgres() {
+    use axum::routing::post;
+    use gateway_bin::DataplanePlatforms;
+    use gateway_store::{AuthStoreConfig, GatewayAuthStore};
+    use hyper_util::rt::TokioIo;
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new("ws-contract-nopg");
+    let data_dir = tmp.path.join("data");
+    let run_dir = data_dir.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let routing_path = tmp.path.join("routing.json");
+    fs::write(&routing_path, r#"{"websocket":{"enabled":true}}"#).unwrap();
+
+    // Mock UDS Codex kernel: normal turns complete immediately, turns with "HOLD_STREAM" hold
+    // open so we can exercise mid-stream `response.interrupt` cancellation and queue overflow (32).
+    let codex_sock = run_dir.join("codex-kernel.sock");
+    let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured_bodies);
+    let codex_listener = tokio::net::UnixListener::bind(&codex_sock).unwrap();
+    let codex_task = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/internal/v1/codex/responses",
+            post(move |body: Bytes| {
+                let cap = Arc::clone(&cap_srv);
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let raw_str = v.to_string();
+                    let n = {
+                        let mut g = cap.lock().unwrap();
+                        g.push(v);
+                        g.len()
+                    };
+                    if raw_str.contains("HOLD_STREAM") {
+                        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                        tokio::spawn(async move {
+                            let first = format!(
+                                concat!(
+                                    "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_hold_{n}\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\"}}}}\n\n",
+                                    "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"holding...\"}}\n\n",
+                                ),
+                                n = n
+                            );
+                            let _ = tx.send(Ok(Bytes::from(first))).await;
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        });
+                        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        return (
+                            StatusCode::OK,
+                            [(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("text/event-stream"),
+                            )],
+                            Body::from_stream(body_stream),
+                        );
+                    }
+                    let sse = format!(
+                        concat!(
+                            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_c_{n}\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\"}}}}\n\n",
+                            "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"Reply {n}\"}}\n\n",
+                            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_c_{n}\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Reply {n}\"}}]}}],\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}\n\n",
+                        ),
+                        n = n
+                    );
+                    (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        )],
+                        Body::from(sse),
+                    )
+                }
+            }),
+        );
+        while let Ok((stream, _)) = codex_listener.accept().await {
+            let svc = app.clone();
+            tokio::spawn(async move {
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(
+                    TokioIo::new(stream),
+                    hyper_util::service::TowerToHyperService::new(svc),
+                )
+                .await;
+            });
+        }
+    });
+
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir,
+        routing_file: routing_path,
+        database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
+        pg_connect_timeout_ms: 500,
+        manage_node: false,
+        ..Default::default()
+    };
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-ws-contract"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("codex_vm:cvm1"),
+                node_type: NodeType::CodexVm,
+                node_id: CompactString::const_new("cvm1"),
+                provider: Provider::Openai,
+                protocol: None,
+                owner_id: None,
+                plan_tier: Some(CompactString::const_new("plus")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 9,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm1"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut wired = WiredGatewayRuntime::open(&cfg, engine).await.unwrap();
+    wired.stop_background_jobs();
+    let raw_key = uuid::Uuid::new_v4().to_string();
+    let mut dp = wired.dataplane.clone();
+    dp.auth_store = GatewayAuthStore::new(
+        wired.store.db.clone(),
+        Arc::clone(&wired.store.cache),
+        AuthStoreConfig {
+            master_api_key: Some(raw_key.clone()),
+            ..Default::default()
+        },
+    );
+    let ws_state = GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(dp),
+    )
+    .with_dataplane_platforms(DataplanePlatforms::all());
+
+    // 1. Binary frame -> Close Code 1003
+    {
+        let (gw_task, mut tcp) = open_raw_responses_ws(ws_state.clone(), &raw_key).await;
+        rfc6455_write_masked_binary(&mut tcp, &[0xde, 0xad, 0xbe, 0xef]).await;
+        let code = tokio::time::timeout(
+            Duration::from_secs(3),
+            rfc6455_read_server_close_code(&mut tcp),
+        )
+        .await
+        .expect("timed out waiting for 1003 close");
+        assert_eq!(code, 1003);
+        gw_task.abort();
+    }
+
+    // 2. Protocol validation errors (`type != response.create`, `stream: false`), implicit multi-turn
+    //    `WsConnectionReplay` without `previous_response_id`, unknown `previous_response_id`, and
+    //    mid-stream `response.interrupt` -> `response.interrupt.accepted`!
+    {
+        let (gw_task, mut tcp) = open_raw_responses_ws(ws_state.clone(), &raw_key).await;
+
+        rfc6455_write_masked_text(&mut tcp, r#"{"type":"response.bogus","model":"gpt-5.4"}"#).await;
+        let e1: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+        assert_eq!(e1["type"], "error");
+        assert_eq!(e1["status"], 400);
+        assert_eq!(e1["error"]["code"], "invalid_value");
+
+        rfc6455_write_masked_text(
+            &mut tcp,
+            r#"{"type":"response.create","model":"gpt-5.4","stream":false,"input":"hi"}"#,
+        )
+        .await;
+        let e2: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+        assert_eq!(e2["type"], "error");
+        assert_eq!(e2["status"], 400);
+        assert_eq!(e2["error"]["code"], "websocket_stream_false");
+
+        // Turn 1 completes
+        rfc6455_write_masked_text(
+            &mut tcp,
+            r#"{"type":"response.create","model":"gpt-5.4","instructions":"Stay brief","input":"First turn question"}"#,
+        )
+        .await;
+        loop {
+            let v: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+            if v["type"] == "response.completed" {
+                break;
+            }
+        }
+
+        // Turn 2 WITHOUT `previous_response_id` auto-chains Turn 1 + Reply 1 + instructions
+        rfc6455_write_masked_text(
+            &mut tcp,
+            r#"{"type":"response.create","model":"gpt-5.4","input":"Second turn followup"}"#,
+        )
+        .await;
+        loop {
+            let v: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+            if v["type"] == "response.completed" {
+                break;
+            }
+        }
+        {
+            let bodies = captured_bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            let turn2_str = bodies[1].to_string();
+            assert!(
+                turn2_str.contains("First turn question")
+                    && turn2_str.contains("Reply 1")
+                    && turn2_str.contains("Second turn followup")
+                    && turn2_str.contains("Stay brief"),
+                "Turn 2 implicit connection replay missing prior history: {turn2_str}"
+            );
+        }
+
+        // Unknown explicit `previous_response_id` -> 400 `previous_response_not_found`
+        rfc6455_write_masked_text(
+            &mut tcp,
+            r#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_unknown_xyz","input":"hi"}"#,
+        )
+        .await;
+        let e3: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+        assert_eq!(e3["type"], "error");
+        assert_eq!(e3["status"], 400);
+        assert_eq!(e3["error"]["code"], "previous_response_not_found");
+
+        // Mid-stream `response.interrupt` cancels held stream and emits `response.interrupt.accepted`
+        rfc6455_write_masked_text(
+            &mut tcp,
+            r#"{"type":"response.create","model":"gpt-5.4","input":"HOLD_STREAM please"}"#,
+        )
+        .await;
+        let created: Value =
+            serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+        assert_eq!(created["type"], "response.created");
+        let active_id = created["response"]["id"].as_str().unwrap().to_owned();
+        rfc6455_write_masked_text(
+            &mut tcp,
+            &json!({ "type": "response.interrupt", "response_id": active_id }).to_string(),
+        )
+        .await;
+        let ack: Value = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let v: Value =
+                    serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+                if v["type"] == "response.interrupt.accepted" {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for response.interrupt.accepted");
+        assert_eq!(ack["type"], "response.interrupt.accepted");
+        assert_eq!(ack["response_id"], active_id);
+
+        gw_task.abort();
+    }
+
+    // 3. Queue limit 32: hold Turn 1 open, send 33 more `response.create` -> `websocket_queue_full` + Close 1008
+    {
+        let (gw_task, mut tcp) = open_raw_responses_ws(ws_state.clone(), &raw_key).await;
+        rfc6455_write_masked_text(
+            &mut tcp,
+            r#"{"type":"response.create","model":"gpt-5.4","input":"HOLD_STREAM queue test"}"#,
+        )
+        .await;
+        let first: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+        assert_eq!(first["type"], "response.created");
+        for i in 0..33 {
+            let msg =
+                format!(r#"{{"type":"response.create","model":"gpt-5.4","input":"queued {i}"}}"#);
+            rfc6455_write_masked_text(&mut tcp, &msg).await;
+        }
+        let qerr: Value = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let v: Value =
+                    serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+                if v["type"] == "error" {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for websocket_queue_full");
+        assert_eq!(qerr["type"], "error");
+        assert_eq!(qerr["status"], 400);
+        assert_eq!(qerr["error"]["code"], "websocket_queue_full");
+        let close_code = tokio::time::timeout(
+            Duration::from_secs(3),
+            rfc6455_read_server_close_code(&mut tcp),
+        )
+        .await
+        .expect("timed out waiting for 1008 close");
+        assert_eq!(close_code, 1008);
+        gw_task.abort();
+    }
+
+    codex_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn image_model_bridge_chat_and_responses_json_sse_and_quota_headers_without_postgres() {
+    use axum::routing::post;
+    use gateway_bin::DataplanePlatforms;
+    use gateway_store::{AuthStoreConfig, GatewayAuthStore};
+    use hyper_util::rt::TokioIo;
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new("img-bridge-nopg");
+    let data_dir = tmp.path.join("data");
+    let run_dir = data_dir.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let routing_path = tmp.path.join("routing.json");
+    fs::write(&routing_path, r#"{"codex":{"enabled":true}}"#).unwrap();
+
+    let codex_sock = run_dir.join("codex-kernel.sock");
+    let recorded_ops: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ops_srv = Arc::clone(&recorded_ops);
+    let codex_listener = tokio::net::UnixListener::bind(&codex_sock).unwrap();
+    let codex_task = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/internal/v1/accounts/{acct}/ops/{op}",
+            post(
+                move |axum::extract::Path((_acct, op)): axum::extract::Path<(String, String)>,
+                      body: Bytes| {
+                    let ops = Arc::clone(&ops_srv);
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        ops.lock().unwrap().push((op, v));
+                    let resp_body = json!({
+                        "created": 1_700_000_000,
+                        "output_format": "png",
+                        "size": "1024x1024",
+                        "data": [{ "b64_json": "iVBORw0KGgo=", "revised_prompt": "a vivid fox" }],
+                        "usage": { "input_tokens": 10, "output_tokens": 120, "total_tokens": 130 }
+                    });
+                    (
+                        StatusCode::OK,
+                        [
+                            (
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            ),
+                            (
+                                header::HeaderName::from_static("x-image-gen-primary-used-percent"),
+                                HeaderValue::from_static("37"),
+                            ),
+                        ],
+                        Body::from(resp_body.to_string()),
+                    )
+                }
+            }),
+        );
+        while let Ok((stream, _)) = codex_listener.accept().await {
+            let svc = app.clone();
+            tokio::spawn(async move {
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(
+                    TokioIo::new(stream),
+                    hyper_util::service::TowerToHyperService::new(svc),
+                )
+                .await;
+            });
+        }
+    });
+
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir,
+        routing_file: routing_path,
+        database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
+        pg_connect_timeout_ms: 500,
+        manage_node: false,
+        ..Default::default()
+    };
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-img-bridge"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("codex_vm:cvm1"),
+                node_type: NodeType::CodexVm,
+                node_id: CompactString::const_new("cvm1"),
+                provider: Provider::Openai,
+                protocol: None,
+                owner_id: None,
+                plan_tier: Some(CompactString::const_new("plus")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 9,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm1"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut wired = WiredGatewayRuntime::open(&cfg, engine).await.unwrap();
+    wired.stop_background_jobs();
+    let raw_key = uuid::Uuid::new_v4().to_string();
+    let mut dp = wired.dataplane.clone();
+    dp.auth_store = GatewayAuthStore::new(
+        wired.store.db.clone(),
+        Arc::clone(&wired.store.cache),
+        AuthStoreConfig {
+            master_api_key: Some(raw_key.clone()),
+            ..Default::default()
+        },
+    );
+    let state = GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(dp),
+    )
+    .with_dataplane_platforms(DataplanePlatforms::all());
+    let app = build_gateway_router(state);
+
+    // 1. Chat Completions non-streaming generation
+    let chat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"gpt-image-2","messages":[{"role":"user","content":"paint a fox"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-image-gen-primary-used-percent")
+            .unwrap(),
+        "37"
+    );
+    let chat_body: Value =
+        serde_json::from_slice(&chat_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(chat_body["object"], "chat.completion");
+    assert!(
+        chat_body["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("![image 1](data:image/png;base64,iVBORw0KGgo=)")
+    );
+    assert_eq!(chat_body["usage"]["prompt_tokens"], 10);
+    assert_eq!(chat_body["usage"]["completion_tokens"], 120);
+
+    // 2. Responses SSE edit with `input_image`
+    let resp_sse_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"gpt-image-2","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"make it blue"},{"type":"input_image","image_url":"data:image/png;base64,AAA"}]}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_sse_res.status(), StatusCode::OK);
+    assert_eq!(
+        resp_sse_res
+            .headers()
+            .get("x-image-gen-primary-used-percent")
+            .unwrap(),
+        "37"
+    );
+    let sse_text = String::from_utf8(
+        resp_sse_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sse_text.contains("event: response.created\n"));
+    assert!(sse_text.contains("event: response.image_generation_call.completed\n"));
+    assert!(sse_text.contains("event: response.completed\n"));
+    assert!(sse_text.contains("iVBORw0KGgo="));
+    assert!(!sse_text.contains("[DONE]"));
+
+    let ops = recorded_ops.lock().unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0].0, "images_generate");
+    assert_eq!(ops[1].0, "images_edit");
+
+    codex_task.abort();
+}

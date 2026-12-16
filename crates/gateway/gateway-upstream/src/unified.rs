@@ -79,7 +79,7 @@ use gateway_platform::cc_native::{
     ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit,
 };
 use gateway_platform::codex_oauth::{
-    CodexKernelEnvelopeConfig, CodexKernelOptions, CodexOAuthBuilder, DEFAULT_CODEX_USER_AGENT,
+    CodexKernelEnvelopeConfig, CodexKernelOptions, CodexOAuthBuilder,
     ResponsesUpstreamEventDecoder, default_codex_client_environment,
     default_codex_telemetry_runtime, ensure_uuid_v4_installation_id,
 };
@@ -94,7 +94,7 @@ use gateway_platform::google_interactions::{
     GoogleInteractionsBuilder, GoogleInteractionsErrorKind, GoogleInteractionsUpstreamEventDecoder,
     classify_google_interactions_error, is_google_ai_plan_model, resolve_google_ai_plan_model,
 };
-use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder, UnfitFeatureKey};
+use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder};
 use gateway_proto::health_probe::{
     HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, decide_health_probe_intercept,
     render_health_probe_http_response, render_health_probe_ws_frames,
@@ -4082,14 +4082,195 @@ fn is_unsatisfiable_schema_400(status: StatusCode, body_text: &str) -> bool {
         || lower.contains("invalid schema for function")
 }
 
-fn compute_tools_signature_hash(draft: &AttemptDraft) -> CompactString {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for t in draft.tools() {
-        t.name.hash(&mut hasher);
-        t.input_schema.to_string().hash(&mut hasher);
+const DEFAULT_CODEX_MODEL_MAPPING_ALIAS: &str = "codex-auto-review";
+const DEFAULT_CODEX_MODEL_MAPPING_TARGET: &str = "gpt-6-luna";
+const DEFAULT_CODEX_MODEL_MAPPING_FALLBACK: &str = "gpt-6.1-sol";
+
+fn is_known_gpt_catalog_model(bare_lower: &str) -> bool {
+    matches!(
+        bare_lower,
+        "gpt-6.2-astra"
+            | "gpt-6.2-sol"
+            | "gpt-6.1-sol"
+            | "gpt-6-astra"
+            | "gpt-6-sol"
+            | "gpt-6-luna"
+            | "gpt-5.4"
+            | "gpt-5.4-mini"
+            | "gpt-5.3-codex"
+            | "gpt-5.3-codex-spark"
+            | "gpt-5.2"
+            | "gpt-5.2-codex"
+            | "gpt-5.1"
+            | "gpt-5.1-codex"
+            | "gpt-5.1-codex-max"
+            | "gpt-5.1-codex-mini"
+            | "gpt-5"
+            | "gpt-5-codex"
+            | "gpt-5-codex-mini"
+            | "gpt-5-mini"
+            | "gpt-5-nano"
+    )
+}
+
+fn is_valid_codex_mapping_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
     }
-    CompactString::from(format!("{:016x}", hasher.finish()))
+    let bare = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = bare.to_ascii_lowercase();
+    let base = lower.strip_suffix("-fast").unwrap_or(&lower);
+    !base.is_empty()
+        && (base.starts_with("gpt-")
+            || base.starts_with("chatgpt-")
+            || base.starts_with("codex")
+            || base.starts_with("o1")
+            || base.starts_with("o3")
+            || base.starts_with("o4"))
+}
+
+fn rewrite_model_preserving_prefix(original: &str, target: &str) -> String {
+    let trimmed = original.trim();
+    let mut parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 1 || target.contains('/') {
+        return target.to_owned();
+    }
+    if let Some(last) = parts.last_mut() {
+        *last = target;
+    }
+    parts.join("/")
+}
+
+/// Resolves inbound `routing.codex.model_mappings` (aligned with `codex-model-mapping.mjs:13-175`).
+///
+/// Returns:
+/// - `Ok(Some(upstream_model))` when `requested_model` matches a configured/default alias
+///   (preserving any leading provider prefix while keeping `facts.requested_model` untouched for
+///   client echo semantics).
+/// - `Ok(None)` when no alias applies (or when the bare id is an actual GPT catalog model).
+/// - `Err(CanonicalStreamError)` with HTTP 400 `codex_model_mapping_invalid` when a matched
+///   override points to a non-GPT target.
+pub(crate) fn resolve_codex_inbound_model_mapping(
+    requested_model: &str,
+    routing_raw: &Value,
+) -> Result<Option<String>, CanonicalStreamError> {
+    let trimmed = requested_model.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bare = trimmed
+        .split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let bare_lower = bare.to_ascii_lowercase();
+    if is_known_gpt_catalog_model(&bare_lower) {
+        return Ok(None);
+    }
+
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    let mut normalized: BTreeMap<String, String> = BTreeMap::new();
+    normalized.insert(
+        DEFAULT_CODEX_MODEL_MAPPING_ALIAS.to_owned(),
+        DEFAULT_CODEX_MODEL_MAPPING_TARGET.to_owned(),
+    );
+    if let Some(raw_map) = root
+        .get("codex")
+        .and_then(|c| c.get("model_mappings"))
+        .and_then(Value::as_object)
+    {
+        for (raw_key, raw_val) in raw_map {
+            let alias = raw_key.trim();
+            if alias.is_empty() {
+                continue;
+            }
+            let alias_lower = alias.to_ascii_lowercase();
+            let cleared =
+                raw_val.is_null() || raw_val.as_str().is_some_and(|s| s.trim().is_empty());
+            if cleared {
+                if alias_lower == DEFAULT_CODEX_MODEL_MAPPING_ALIAS {
+                    normalized.insert(alias_lower, DEFAULT_CODEX_MODEL_MAPPING_FALLBACK.to_owned());
+                } else {
+                    normalized.remove(&alias_lower);
+                }
+            } else if let Some(target) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                normalized.insert(alias_lower, target.to_owned());
+            }
+        }
+    }
+
+    let Some(target) = normalized.get(&bare_lower) else {
+        return Ok(None);
+    };
+    if !is_valid_codex_mapping_target(target) {
+        return Err(CanonicalStreamError {
+            code: CompactString::const_new("codex_model_mapping_invalid"),
+            message: format!(
+                "model mapping target '{target}' must be an enabled GPT chat model id"
+            ),
+            status: 400,
+            retryable: false,
+            is_context_length_exceeded: false,
+        });
+    }
+    Ok(Some(rewrite_model_preserving_prefix(trimmed, target)))
+}
+
+/// Computes per-hop [`CodexKernelOptions`] policy fields from live `routing` config, aligned with
+/// `codexKernelRequestOptions` (`codex-kernel-supervisor.mjs:339-360`, `handle-codex.mjs:1532-1536`).
+pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKernelOptions {
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    let codex = root.get("codex");
+    let ws_off = root
+        .get("websocket")
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let codex_ws_off = codex
+        .and_then(|c| c.get("websocket"))
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let explicit_http = codex
+        .and_then(|c| c.get("upstream_transport"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
+    let upstream_transport = if ws_off || codex_ws_off || explicit_http {
+        "http".to_owned()
+    } else {
+        "prefer_websocket".to_owned()
+    };
+    let user_agent = codex
+        .and_then(|c| c.get("user_agent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_owned();
+    let client_features = codex
+        .and_then(|c| c.get("client_features"))
+        .and_then(|f| f.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let analytics = codex
+        .and_then(|c| c.get("analytics"))
+        .and_then(|a| a.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    CodexKernelOptions {
+        upstream_transport: Some(upstream_transport),
+        user_agent: Some(user_agent),
+        client_features: Some(client_features),
+        analytics: Some(analytics),
+        ..Default::default()
+    }
 }
 
 fn render_wire_error_response(proto: WireProtocol, err: &WireError) -> RenderedClientResponse {
@@ -6691,9 +6872,26 @@ impl FailoverRunner {
             .is_some()
         };
 
+        let codex_mapped_model = if key_cat == "api" && has_virtual_api_pool {
+            None
+        } else {
+            match resolve_codex_inbound_model_mapping(&facts.requested_model, &routing_snap.raw) {
+                Ok(mapped) => mapped,
+                Err(err) => {
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &err,
+                    )));
+                }
+            }
+        };
+        let effective_routing_model = codex_mapped_model
+            .as_deref()
+            .unwrap_or(facts.requested_model.as_str());
+
         let (model_family, default_virtual_pool) = match classify_model_family_for_request(
             &ctx.endpoint_kind,
-            &facts.requested_model,
+            effective_routing_model,
             &ctx.api_key,
             explicit_pool.as_deref(),
             &routing_snap.raw,
@@ -8118,12 +8316,13 @@ impl FailoverRunner {
                     || gap_canonical_model
                         .is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
             };
-        let sched_model =
-            if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
-                gap_canonical_model.unwrap_or(facts.requested_model.as_str())
-            } else {
-                facts.requested_model.as_str()
-            };
+        let sched_model = if model_family == ModelFamily::Openai {
+            effective_routing_model
+        } else if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
+            gap_canonical_model.unwrap_or(facts.requested_model.as_str())
+        } else {
+            facts.requested_model.as_str()
+        };
 
         let scheduler_request_id = if model_family == ModelFamily::Gemini {
             CompactString::new(uuid::Uuid::new_v4().to_string())
@@ -8816,7 +9015,11 @@ impl FailoverRunner {
                 slot_os_family,
                 effective_work_root,
                 persona_preset: resolved_persona_preset,
-                model_override: api_model_override.map(|s| s.to_string()),
+                model_override: api_model_override.map(|s| s.to_string()).or_else(|| {
+                    (target_channel == TargetChannel::CodexOAuth)
+                        .then(|| codex_mapped_model.clone())
+                        .flatten()
+                }),
                 previous_message_id: if !is_official_aux
                     && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
                     && !sticky_switched
@@ -10282,17 +10485,17 @@ impl FailoverRunner {
                         && is_unsatisfiable_schema_400(up_status, &err_text)
                     {
                         codex_schema_retried = true;
-                        let sig_hash = compute_tools_signature_hash(&draft);
                         let scope = if !slot_ctx.slot_id.is_empty() {
-                            slot_ctx.slot_id.clone()
+                            slot_ctx.slot_id.as_str()
                         } else {
-                            CompactString::const_new("codex_vm")
+                            "codex_vm"
                         };
-                        self.unfit_cache()
-                            .mark_unfit(UnfitFeatureKey::UnsatisfiableToolSchema {
-                                target_scope: scope,
-                                tool_signature_hash: sig_hash,
-                            });
+                        gateway_platform::codex_oauth::mark_unsatisfiable_tools_for_draft(
+                            self.unfit_cache(),
+                            scope,
+                            &draft,
+                            &err_text,
+                        );
                         continue;
                     }
 
@@ -14653,6 +14856,9 @@ impl FailoverRunner {
                     })
                     .to_string()
                 };
+                let mut codex_options = codex_kernel_options_from_routing(routing_raw);
+                let instructions_kept =
+                    gateway_platform::codex_oauth::should_keep_responses_instructions(draft);
                 let codex_slot_seed = if !slot_ctx.slot_id.is_empty() {
                     slot_ctx.slot_id.as_str()
                 } else {
@@ -14662,16 +14868,6 @@ impl FailoverRunner {
                     vm_rec.and_then(|v| v.fingerprint_machine_id.as_deref()),
                     codex_slot_seed,
                 );
-                let codex_upstream_transport = self
-                    .fleet_store()
-                    .routing()
-                    .raw
-                    .get("codex")
-                    .and_then(|c| c.get("upstream_transport"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
                 let codex_ws_replay = if slot_ctx.slot_switched {
                     None
                 } else {
@@ -14689,22 +14885,18 @@ impl FailoverRunner {
                                 .map(|id| serde_json::json!({ "previous_response_id": id }))
                         })
                 };
+                codex_options.installation_id = Some(codex_install_id);
+                codex_options.client_environment = Some(default_codex_client_environment());
+                codex_options.telemetry_runtime = Some(default_codex_telemetry_runtime());
+                codex_options.ws_replay = codex_ws_replay;
                 let builder = CodexOAuthBuilder::new()
+                    .with_instructions_kept(instructions_kept)
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
                     .with_envelope_config(CodexKernelEnvelopeConfig {
                         inbound_headers: ctx.headers.clone(),
                         session_id: Some(codex_session_id.clone()),
                         request_id: Some(ctx.request_id.to_string()),
-                        options: CodexKernelOptions {
-                            installation_id: Some(codex_install_id),
-                            client_environment: Some(default_codex_client_environment()),
-                            telemetry_runtime: Some(default_codex_telemetry_runtime()),
-                            user_agent: Some(DEFAULT_CODEX_USER_AGENT.to_owned()),
-                            upstream_transport: codex_upstream_transport,
-                            client_features: Some(true),
-                            analytics: Some(true),
-                            ws_replay: codex_ws_replay,
-                        },
+                        options: codex_options,
                         ..CodexKernelEnvelopeConfig::default()
                     });
                 let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {
@@ -15182,7 +15374,12 @@ impl FailoverRunner {
                         ))
                     }
                     WireProtocol::OpenAiResponses => {
+                        let instructions_kept =
+                            gateway_platform::codex_oauth::should_keep_responses_instructions(
+                                draft,
+                            );
                         let outbound = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+                            .with_instructions_kept(instructions_kept)
                             .fill(draft, slot_ctx)
                             .map_err(|e| {
                                 GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -31286,5 +31483,86 @@ mod tests {
             "sess-cross-day-1",
         );
         assert!(other_key.is_empty());
+    }
+
+    #[test]
+    fn codex_kernel_options_from_routing_maps_transport_ua_and_toggles() {
+        let default_opts = codex_kernel_options_from_routing(&json!({}));
+        assert_eq!(
+            default_opts.upstream_transport.as_deref(),
+            Some("prefer_websocket")
+        );
+        assert_eq!(default_opts.user_agent.as_deref(), Some("auto"));
+        assert_eq!(default_opts.client_features, Some(false));
+        assert_eq!(default_opts.analytics, Some(false));
+
+        let custom_opts = codex_kernel_options_from_routing(&json!({
+            "codex": {
+                "upstream_transport": "http",
+                "user_agent": "codex_cli_rs/0.181.0",
+                "client_features": { "enabled": true },
+                "analytics": { "enabled": true }
+            }
+        }));
+        assert_eq!(custom_opts.upstream_transport.as_deref(), Some("http"));
+        assert_eq!(
+            custom_opts.user_agent.as_deref(),
+            Some("codex_cli_rs/0.181.0")
+        );
+        assert_eq!(custom_opts.client_features, Some(true));
+        assert_eq!(custom_opts.analytics, Some(true));
+
+        let ws_off_opts = codex_kernel_options_from_routing(&json!({
+            "websocket": { "enabled": false },
+            "codex": { "upstream_transport": "prefer_websocket" }
+        }));
+        assert_eq!(ws_off_opts.upstream_transport.as_deref(), Some("http"));
+    }
+
+    #[test]
+    fn codex_model_mappings_rewrites_aliases_and_protects_catalog_models() {
+        // Default codex-auto-review -> gpt-6-luna (preserving optional provider prefix).
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("codex-auto-review", &json!({})).unwrap(),
+            Some("gpt-6-luna".to_owned())
+        );
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("openai/codex-auto-review", &json!({})).unwrap(),
+            Some("openai/gpt-6-luna".to_owned())
+        );
+
+        // Clearing codex-auto-review falls back to gpt-6.1-sol.
+        let cleared = json!({ "codex": { "model_mappings": { "codex-auto-review": "" } } });
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("codex-auto-review", &cleared).unwrap(),
+            Some("gpt-6.1-sol".to_owned())
+        );
+
+        // Custom alias resolves case-insensitively.
+        let custom = json!({
+            "codex": {
+                "model_mappings": {
+                    "team-review": "gpt-5.4-fast",
+                    "gpt-5.4": "gpt-5.2"
+                }
+            }
+        });
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("TEAM-REVIEW", &custom).unwrap(),
+            Some("gpt-5.4-fast".to_owned())
+        );
+        // Real GPT catalog model is never hijacked by model_mappings.
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("gpt-5.4", &custom).unwrap(),
+            None
+        );
+
+        // Non-GPT mapping target fails closed with HTTP 400 codex_model_mapping_invalid.
+        let invalid = json!({
+            "codex": { "model_mappings": { "bad-alias": "claude-sonnet-4-6" } }
+        });
+        let err = resolve_codex_inbound_model_mapping("bad-alias", &invalid).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code.as_str(), "codex_model_mapping_invalid");
     }
 }
