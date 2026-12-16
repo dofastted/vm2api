@@ -23,6 +23,266 @@ pub const DEFAULT_UNFIT_FEATURE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Default capacity ceiling for [`UnfitFeatureCache`] to bound memory growth.
 pub const DEFAULT_UNFIT_CACHE_MAX_ENTRIES: usize = 8_192;
 
+/// True when the caller explicitly requested a forced tool call (`any`, `required`, or named `tool`).
+pub(crate) fn is_forced_tool_choice(tc: &gateway_ir::ToolChoice) -> bool {
+    match tc {
+        gateway_ir::ToolChoice::Any | gateway_ir::ToolChoice::Tool { .. } => true,
+        gateway_ir::ToolChoice::Allowed { submode, .. } => {
+            submode.eq_ignore_ascii_case("any") || submode.eq_ignore_ascii_case("required")
+        }
+        gateway_ir::ToolChoice::Auto | gateway_ir::ToolChoice::None => false,
+    }
+}
+
+/// Sanitizes OpenAI API-Direct `service_tier`, ensuring Anthropic `"fast"` / `"standard"`
+/// NEVER leaks into OpenAI `service_tier`.
+pub(crate) fn sanitize_openai_direct_service_tier(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "priority" | "auto" | "default" | "flex" | "scale" => Some(lower),
+        _ => None,
+    }
+}
+
+/// Folds a Responses `custom` tool's `format` (`syntax` / `definition` grammar) into `description`
+/// when translating to non-Responses targets (Anthropic, OpenAI Chat, Gemini).
+pub(crate) fn custom_tool_folded_description(tool: &gateway_ir::FlatToolDef) -> Option<String> {
+    let base = tool.description.clone();
+    if !tool.custom_tool {
+        return base;
+    }
+    let fmt_obj = tool
+        .raw_server_spec
+        .as_ref()
+        .and_then(|v| v.get("format"))
+        .and_then(serde_json::Value::as_object);
+    let Some(fmt) = fmt_obj else {
+        return base;
+    };
+    let syntax = fmt
+        .get("syntax")
+        .or_else(|| fmt.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let definition = fmt
+        .get("definition")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if syntax.is_none() && definition.is_none() {
+        return base;
+    }
+    let mut note = String::from("[Custom tool format");
+    if let Some(s) = syntax {
+        note.push_str(" (syntax=");
+        note.push_str(s);
+        note.push(')');
+    }
+    if let Some(def) = definition {
+        note.push_str(": ");
+        note.push_str(def);
+    }
+    note.push(']');
+    match base {
+        Some(mut d) if !d.trim().is_empty() => {
+            if !d.contains("[Custom tool format") {
+                d.push('\n');
+                d.push_str(&note);
+            }
+            Some(d)
+        }
+        _ => Some(note),
+    }
+}
+
+/// Normalizes a tool's `input_schema` / `parameters` for Anthropic & OpenAI targets
+/// (aligned with `tool-input-schema.mjs:21-64`):
+/// - Flattens root single-branch `allOf`/`anyOf`/`oneOf` and mergeable object `allOf` branches
+///   into a canonical root `{"type": "object", ...}` schema.
+/// - Rejects irreducible multi-branch non-object root unions (`anyOf`/`oneOf` without root
+///   `"type": "object"`) with `BuildError::InvalidDraft` (HTTP 400).
+pub(crate) fn normalize_outbound_tool_input_schema(
+    tool_name: &str,
+    schema: &serde_json::Value,
+) -> Result<serde_json::Value, BuildError> {
+    use serde_json::{Map, Value, json};
+
+    let Some(map) = schema.as_object() else {
+        return Ok(json!({ "type": "object", "properties": {} }));
+    };
+
+    let has_root_object_type = map
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("object"));
+
+    for kw in ["allOf", "anyOf", "oneOf"] {
+        if let Some(branches) = map.get(kw).and_then(Value::as_array) {
+            if branches.len() == 1 {
+                if let Some(branch_obj) = branches[0].as_object() {
+                    let mut merged = map.clone();
+                    merged.remove(kw);
+                    merge_object_schema_into(&mut merged, branch_obj);
+                    if !merged.contains_key("type") {
+                        merged.insert("type".to_owned(), Value::String("object".to_owned()));
+                    }
+                    if !merged.contains_key("properties") {
+                        merged.insert("properties".to_owned(), Value::Object(Map::new()));
+                    }
+                    return normalize_outbound_tool_input_schema(tool_name, &Value::Object(merged));
+                }
+            } else if kw == "allOf" && !branches.is_empty() {
+                let all_object_like = branches.iter().all(|b| {
+                    b.as_object().is_some_and(|bo| {
+                        let ty_ok = bo
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_none_or(|t| t.eq_ignore_ascii_case("object"));
+                        ty_ok && !bo.contains_key("anyOf") && !bo.contains_key("oneOf")
+                    })
+                });
+                if all_object_like {
+                    let mut merged = map.clone();
+                    merged.remove("allOf");
+                    for b in branches {
+                        if let Some(bo) = b.as_object() {
+                            merge_object_schema_into(&mut merged, bo);
+                        }
+                    }
+                    merged.insert("type".to_owned(), Value::String("object".to_owned()));
+                    if !merged.contains_key("properties") {
+                        merged.insert("properties".to_owned(), Value::Object(Map::new()));
+                    }
+                    return Ok(Value::Object(merged));
+                }
+            } else if (kw == "anyOf" || kw == "oneOf")
+                && branches.len() > 1
+                && !has_root_object_type
+            {
+                return Err(BuildError::InvalidDraft(format!(
+                    "tool `{tool_name}` input_schema has irreducible multi-branch root `{kw}` without root type \"object\""
+                )));
+            }
+        }
+    }
+
+    if let Some(ty) = map.get("type").and_then(Value::as_str) {
+        if !ty.eq_ignore_ascii_case("object") {
+            return Err(BuildError::InvalidDraft(format!(
+                "tool `{tool_name}` input_schema root type must be \"object\", got \"{ty}\""
+            )));
+        }
+        return Ok(schema.clone());
+    }
+
+    let mut out = map.clone();
+    out.insert("type".to_owned(), Value::String("object".to_owned()));
+    if !out.contains_key("properties") {
+        out.insert("properties".to_owned(), Value::Object(Map::new()));
+    }
+    Ok(Value::Object(out))
+}
+
+fn merge_object_schema_into(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    src: &serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::{Map, Value};
+    for (k, v) in src {
+        match k.as_str() {
+            "properties" => {
+                if let Some(src_props) = v.as_object() {
+                    let entry = target
+                        .entry("properties".to_owned())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(t_props) = entry.as_object_mut() {
+                        for (pk, pv) in src_props {
+                            t_props.insert(pk.clone(), pv.clone());
+                        }
+                    }
+                }
+            }
+            "required" => {
+                if let Some(src_req) = v.as_array() {
+                    let entry = target
+                        .entry("required".to_owned())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(t_req) = entry.as_array_mut() {
+                        for r in src_req {
+                            if !t_req.contains(r) {
+                                t_req.push(r.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                target.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+}
+
+/// Ensures every tool name exceeding 59 chars or containing `[^A-Za-z0-9_-]` is deterministically
+/// registered in `draft.id_map` via saltless short-hash compaction for lossless bidirectional mapping.
+pub fn ensure_canonical_wire_tool_names(draft: &mut gateway_ir::AttemptDraft) {
+    let needs_any = draft.tools().iter().any(|t| {
+        t.server_tool_type.is_none()
+            && !t.name.trim().is_empty()
+            && draft.id_map.to_upstream_tool_name(t.name.trim()) == t.name.trim()
+            && !gateway_proto::is_valid_canonical_wire_tool_name(
+                t.name.trim(),
+                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+            )
+    });
+    if !needs_any {
+        return;
+    }
+    let mut used: std::collections::HashSet<String> = draft
+        .tools()
+        .iter()
+        .filter(|t| t.server_tool_type.is_none())
+        .map(|t| draft.id_map.to_upstream_tool_name(t.name.trim()).to_owned())
+        .filter(|n| {
+            gateway_proto::is_valid_canonical_wire_tool_name(
+                n,
+                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+            )
+        })
+        .collect();
+    let pairs: Vec<(String, String)> = draft
+        .tools()
+        .iter()
+        .filter(|t| t.server_tool_type.is_none())
+        .filter_map(|t| {
+            let name = t.name.trim();
+            if name.is_empty()
+                || draft.id_map.to_upstream_tool_name(name) != name
+                || gateway_proto::is_valid_canonical_wire_tool_name(
+                    name,
+                    gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+                )
+            {
+                return None;
+            }
+            let mapped = gateway_proto::map_long_or_invalid_tool_name(
+                name,
+                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+                Some(&mut used),
+            );
+            (mapped != name).then(|| (name.to_owned(), mapped))
+        })
+        .collect();
+    for (orig, mapped) in pairs {
+        draft.id_map.record_tool_name(orig, mapped);
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BuildError {
     #[error("invalid draft for target platform: {0}")]
@@ -82,6 +342,161 @@ pub trait UpstreamEventDecoder: Send {
     fn finish(&mut self, out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
         let _ = out;
         Ok(())
+    }
+
+    /// Decodes a complete non-streaming upstream JSON response directly from `&serde_json::Value`
+    /// into canonical `FlatStreamEvent`s without `Value -> to_string -> re-parse` round-tripping.
+    fn decode_json_events(
+        &mut self,
+        val: &serde_json::Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
+        let s = serde_json::to_string(val)?;
+        self.decode_chunk(None, &s, out)?;
+        self.finish(out)
+    }
+
+    /// Decodes a complete non-streaming upstream JSON response directly into [`CollectedFlatResponse`].
+    fn decode_json(
+        &mut self,
+        val: &serde_json::Value,
+    ) -> Result<gateway_ir::CollectedFlatResponse, DecodeError> {
+        let mut events = Vec::new();
+        self.decode_json_events(val, &mut events)?;
+        let mut collector = gateway_ir::FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev);
+        }
+        collector
+            .finish()
+            .map_err(|e| DecodeError::MalformedFrame(e.to_string()))
+    }
+}
+
+/// Polymorphic Step 5 upstream decoder across all 5 upstream wire formats, supporting
+/// both incremental SSE decoding and direct non-streaming `decode_json(&Value)`.
+#[derive(Debug)]
+pub enum AnyUpstreamDecoder {
+    Anthropic(cc_native::ClaudeUpstreamEventDecoder),
+    Responses(codex_oauth::ResponsesUpstreamEventDecoder),
+    OpenAiChat(api_direct::OpenAiChatUpstreamEventDecoder),
+    Gemini(Box<gemini_native::GeminiUpstreamEventDecoder>),
+    GoogleInteractions(Box<google_interactions::GoogleInteractionsUpstreamEventDecoder>),
+}
+
+impl AnyUpstreamDecoder {
+    pub fn decode_chunk(
+        &mut self,
+        event: Option<&str>,
+        data: &str,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
+        match self {
+            Self::Anthropic(d) => d.decode_chunk(event, data, out),
+            Self::Responses(d) => d.decode_chunk(event, data, out),
+            Self::OpenAiChat(d) => d.decode_chunk(event, data, out),
+            Self::Gemini(d) => d.decode_chunk(event, data, out),
+            Self::GoogleInteractions(d) => d.decode_chunk(event, data, out),
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
+        match self {
+            Self::Anthropic(d) => d.finish(out),
+            Self::Responses(d) => d.finish(out),
+            Self::OpenAiChat(d) => d.finish(out),
+            Self::Gemini(d) => d.finish(out),
+            Self::GoogleInteractions(d) => d.finish(out),
+        }
+    }
+
+    pub fn decode_json_events(
+        &mut self,
+        val: &serde_json::Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
+        match self {
+            Self::Anthropic(d) => d.decode_json_events(val, out),
+            Self::Responses(d) => d.decode_json_events(val, out),
+            Self::OpenAiChat(d) => d.decode_json_events(val, out),
+            Self::Gemini(d) => d.decode_json_events(val, out),
+            Self::GoogleInteractions(d) => d.decode_json_events(val, out),
+        }
+    }
+
+    pub fn decode_json(
+        &mut self,
+        val: &serde_json::Value,
+    ) -> Result<gateway_ir::CollectedFlatResponse, DecodeError> {
+        match self {
+            Self::Anthropic(d) => d.decode_json(val),
+            Self::Responses(d) => d.decode_json(val),
+            Self::OpenAiChat(d) => d.decode_json(val),
+            Self::Gemini(d) => d.decode_json(val),
+            Self::GoogleInteractions(d) => d.decode_json(val),
+        }
+    }
+
+    pub fn is_gemini(&self) -> bool {
+        matches!(self, Self::Gemini(_))
+    }
+
+    pub fn vendor_wire_protocol(&self) -> gateway_ir::WireProtocol {
+        match self {
+            Self::Anthropic(_) => gateway_ir::WireProtocol::Anthropic,
+            Self::Responses(_) => gateway_ir::WireProtocol::OpenAiResponses,
+            Self::OpenAiChat(_) => gateway_ir::WireProtocol::OpenAiChat,
+            Self::Gemini(_) | Self::GoogleInteractions(_) => gateway_ir::WireProtocol::Gemini,
+        }
+    }
+
+    pub fn upstream_service_tier(&self) -> Option<CompactString> {
+        match self {
+            Self::Anthropic(d) => d.upstream_service_tier().map(CompactString::from),
+            _ => None,
+        }
+    }
+
+    pub fn usage_iterations(&self) -> Option<&[serde_json::Value]> {
+        match self {
+            Self::Anthropic(d) => d.usage_iterations(),
+            _ => None,
+        }
+    }
+
+    pub fn last_message_id(&self) -> Option<&str> {
+        match self {
+            Self::Anthropic(d) => d.last_message_id(),
+            _ => None,
+        }
+    }
+
+    pub fn stop_details_category(&self) -> Option<CompactString> {
+        match self {
+            Self::Anthropic(d) => d.stop_details_category().map(CompactString::from),
+            _ => None,
+        }
+    }
+
+    pub fn gemini_provider_result_meta(&self) -> Option<&gemini_native::GeminiProviderResultMeta> {
+        match self {
+            Self::Gemini(d) => Some(d.provider_result_meta()),
+            _ => None,
+        }
+    }
+
+    pub fn gemini_observed_tool_calls(&self) -> &[gemini_native::GeminiObservedToolCall] {
+        match self {
+            Self::Gemini(d) => d.observed_tool_calls(),
+            _ => &[],
+        }
+    }
+
+    pub fn gemini_last_error_json(&self) -> Option<&str> {
+        match self {
+            Self::Gemini(d) => d.last_error_json(),
+            _ => None,
+        }
     }
 }
 
