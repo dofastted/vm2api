@@ -385,6 +385,42 @@ pub fn decode_openai_jwt_claims(
     (account_id, email, plan_type, active_until)
 }
 
+/// `enrichCodexAccountIdentity(account)` (codex-slot.mjs:296): the id token's plan type and
+/// subscription end win; `email` / `chatgpt_account_id` are filled from the tokens (id token
+/// first, then access token) only when the account lacks them.
+pub fn enrich_codex_account_identity(account: &mut Map<String, Value>) {
+    let tok = |a: &Map<String, Value>, k: &str| {
+        a.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let id_token = tok(account, "id_token");
+    let (id_acct, id_email, id_plan, id_until) = if id_token.is_empty() {
+        (None, None, None, None)
+    } else {
+        decode_openai_jwt_claims(&id_token)
+    };
+    let (at_acct, at_email, _, _) = decode_openai_jwt_claims(&tok(account, "access_token"));
+    if let Some(u) = id_until {
+        account.insert("chatgpt_subscription_active_until".into(), json!(u));
+    }
+    if let Some(p) = id_plan {
+        account.insert("chatgpt_plan_type".into(), json!(p));
+    }
+    if tok(account, "email").is_empty()
+        && let Some(e) = id_email.or(at_email)
+    {
+        account.insert("email".into(), json!(e));
+    }
+    if tok(account, "chatgpt_account_id").is_empty()
+        && let Some(a) = id_acct.or(at_acct)
+    {
+        account.insert("chatgpt_account_id".into(), json!(a));
+    }
+}
+
 #[derive(Clone)]
 pub struct LoadedCodexSlot {
     pub vm: Value,
@@ -3072,6 +3108,51 @@ mod tests {
             Some(("refresh_failed".to_owned(), 502))
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enrich_fills_missing_identity_from_the_tokens_and_keeps_explicit_fields() {
+        use base64::Engine as _;
+        let jwt = |payload: Value| {
+            let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&payload).unwrap());
+            format!("h.{b}.s")
+        };
+        let access = jwt(json!({
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct-at"},
+            "https://api.openai.com/profile": {"email": "at@example.invalid"}
+        }));
+        let id = jwt(json!({
+            "email": "id@example.invalid",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "pro",
+                "chatgpt_subscription_active_until": "2027-01-01T00:00:00Z"
+            }
+        }));
+        let mut bare = json!({"access_token": access, "id_token": id, "chatgpt_plan_type": "free"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        enrich_codex_account_identity(&mut bare);
+        assert_eq!(bare["email"], "id@example.invalid", "id token first");
+        assert_eq!(
+            bare["chatgpt_account_id"], "acct-at",
+            "access token fills the gap"
+        );
+        assert_eq!(bare["chatgpt_plan_type"], "pro", "id token claim wins");
+        assert_eq!(
+            bare["chatgpt_subscription_active_until"],
+            "2027-01-01T00:00:00Z"
+        );
+
+        let mut explicit = json!({"access_token": access, "email": "pkg@example.invalid", "chatgpt_account_id": "acct-pkg"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        enrich_codex_account_identity(&mut explicit);
+        assert_eq!(explicit["email"], "pkg@example.invalid");
+        assert_eq!(explicit["chatgpt_account_id"], "acct-pkg");
+        assert!(explicit.get("chatgpt_plan_type").is_none());
     }
 
     #[test]

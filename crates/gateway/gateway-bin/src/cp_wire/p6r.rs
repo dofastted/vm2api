@@ -2485,10 +2485,12 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
                 message,
             };
         let vm_val = to_serde(&JsValue::Object(vm.clone()));
-        let account = match to_serde(&JsValue::Object(account.clone())) {
+        let mut account = match to_serde(&JsValue::Object(account.clone())) {
             Value::Object(m) => m,
             _ => Map::new(),
         };
+        // `writeCodexPackageCredential` hands the kernel the enriched account.
+        crate::cp_routes::vm_codex::enrich_codex_account_identity(&mut account);
         let routing = self.routing.current();
         let fut = self
             .codex_supervisor
