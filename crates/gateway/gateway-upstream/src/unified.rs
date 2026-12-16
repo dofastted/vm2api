@@ -769,7 +769,12 @@ impl PreviousResponseStore {
         if !req.passthrough.responses_explicit_tools && !prev_turn.tools.is_empty() {
             let mut merged = prev_turn.tools;
             for tool in std::mem::take(&mut req.tools) {
-                if !merged.iter().any(|existing| existing.name == tool.name) {
+                if let Some(existing) = merged
+                    .iter_mut()
+                    .find(|existing| existing.name == tool.name)
+                {
+                    *existing = tool;
+                } else {
                     merged.push(tool);
                 }
             }
@@ -29993,7 +29998,7 @@ mod tests {
         );
 
         // Turn 2: `previous_response_id` + `custom_tool_call_output` + `additional_tools`
-        // (including duplicate `read_file`, duplicate `collaboration__spawn_agent`, new `collaboration__wait_agent`,
+        // (including updated `read_file`, duplicate `collaboration__spawn_agent`, new `collaboration__wait_agent`,
         // new top-level `write_file`, and new namespace `fs__list_dir`).
         let turn2_raw = serde_json::to_vec(&json!({
             "model": "gpt-5.4",
@@ -30007,7 +30012,7 @@ mod tests {
                 {
                     "type": "additional_tools",
                     "tools": [
-                        {"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                        {"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
                         {"type": "function", "name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
                         {
                             "type": "namespace",
@@ -30071,6 +30076,12 @@ mod tests {
             ],
             "prev_turn.tools + additional_tools must merge without dropping or duplicating"
         );
+        let read_file = turn2
+            .tools
+            .iter()
+            .find(|tool| tool.name == "read_file")
+            .unwrap();
+        assert_eq!(read_file.input_schema["required"], json!(["path"]));
         let ns_map = turn2.effective_namespaced_tools();
         assert!(ns_map.contains_key("collaboration__spawn_agent"));
         assert!(ns_map.contains_key("collaboration__wait_agent"));
