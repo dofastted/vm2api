@@ -303,7 +303,7 @@ pub async fn preflight_node(
     }
     match &input.image_ref {
         Err(msg) => add("image", false, "error", msg.clone()),
-        Ok(r) if info.is_some() => match docker.image_id_or_null(r).await {
+        Ok(r) if info.is_some() && !r.is_empty() => match docker.image_id_or_null(r).await {
             Ok(id) => {
                 image["present"] = json!(id.is_some());
                 let c = slot_image_check(r, id.is_some());

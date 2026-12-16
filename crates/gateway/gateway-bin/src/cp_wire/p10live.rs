@@ -1352,7 +1352,11 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
             .map(|s| {
                 let id = s.get("id").map(to_js_string).unwrap_or_default();
                 let summary = match by_id.get(&id) {
-                    Some(raw) => vm2_panel::handlers::slots::summary::summarize_vm(raw, now),
+                    Some(raw) => vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+                        raw,
+                        now,
+                        Some(&inputs.routing),
+                    ),
                     None => s,
                 };
                 vm2_panel::handlers::slots::view::enrich_vm(&summary, &inputs, "admin", now)
@@ -1429,7 +1433,88 @@ impl vm2_panel::p10::OauthWorker for ProcessOauthWorker {
         })
     }
 
-    async fn refresh(&self, _vm_id: &str) -> Value {
-        json!({ "ok": false, "error": "worker_unavailable" })
+    async fn refresh(&self, vm_id: &str) -> Value {
+        let Some(vm) = slot_record(&self.rt.slots.vm_store, vm_id) else {
+            return json!({
+                "ok": false,
+                "vm_id": vm_id,
+                "error": { "code": "vm_not_found", "message": "VM not found" }
+            });
+        };
+        let cx = vm2_panel::handlers::slots::credw::commit::CommitCtx {
+            rt: Arc::clone(&self.rt)
+                as Arc<dyn vm2_panel::handlers::slots::credw::port::SlotCredRuntime>,
+            lc: Arc::clone(&self.rt.slots.lifecycle),
+            oauth: Arc::clone(&self.rt.slots.refresh),
+            clock: Arc::new(|| vm2_jscompat::time::now_millis() as i64),
+            import_retry_ms: 100,
+        };
+        vm2_panel::handlers::slots::credw::refresh::refresh_slot_for_admin(&cx, vm_id, &vm).await
+    }
+}
+
+#[cfg(test)]
+mod codex_routing_summary_tests {
+    use super::*;
+    use crate::cp_wire::panel::{FileLegacySlots, SlotRecordsDirectory};
+    use vm2_panel::p10::LegacySlots;
+    use vm2_panel::services::SlotDirectory;
+    use vm2_slot::jscompat_local::json::JsObject;
+    use vm2_slot::util::SystemClock;
+    use vm2_slot::vm_file::VmStore;
+
+    #[tokio::test]
+    async fn slot_directories_and_legacy_slots_propagate_codex_routing_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "kin-p10live-codex-routing-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        let store = Arc::new(VmStore::new(
+            dir.to_string_lossy().to_string(),
+            Arc::new(SystemClock),
+        ));
+        let mut vm = JsObject::new();
+        vm.set("id", "vm-cx-dir");
+        vm.set("platform", "openai");
+        vm.set("codex_kernel", true);
+        vm.set("runtime", JsObject::new().with("type", "host"));
+        store.write("vm-cx-dir", &vm).unwrap();
+
+        let routing: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(|| {
+            json!({
+                "codex": {
+                    "quota": {
+                        "max_sessions": 7,
+                        "max_concurrency": 3,
+                    }
+                }
+            })
+        });
+
+        let slot_dir = SlotRecordsDirectory {
+            vm_store: store.clone(),
+            routing: routing.clone(),
+        };
+        let views = slot_dir.list_views().await;
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0]["max_sessions"], json!(7));
+        assert_eq!(views[0]["scheduling_inherited"]["max_sessions"], json!(7));
+        assert_eq!(views[0]["quota_policy"]["max_sessions"], json!(7));
+
+        let legacy = FileLegacySlots {
+            vm_store: store,
+            project_root: dir.clone(),
+            routing,
+        };
+        let list = legacy.list().await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["max_sessions"], json!(7));
+
+        let one = legacy.summary("vm-cx-dir").await.expect("summary exists");
+        assert_eq!(one["max_sessions"], json!(7));
+        assert_eq!(one["quota_policy"]["max_sessions"], json!(7));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

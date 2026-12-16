@@ -944,6 +944,7 @@ pub fn register(
         nodes: Arc::clone(&nodes),
         holds: Arc::clone(&slots.holds),
         log: Arc::clone(&log),
+        env: i.host.env.clone(),
     });
     let idle = vm2_slotjobs::idle_reload::IdleReload::new(
         Arc::clone(&records),

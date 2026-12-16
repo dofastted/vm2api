@@ -126,16 +126,24 @@ pub fn panel_env(env: &vm2_core::EnvMap) -> PanelEnv {
 /// `listVms(projectRoot)` credential-free summaries from the slot records.
 pub struct SlotRecordsDirectory {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
+    pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
 #[async_trait::async_trait]
 impl SlotDirectory for SlotRecordsDirectory {
     async fn list_views(&self) -> Vec<Value> {
         let now = vm2_jscompat::time::now_millis();
+        let routing = (self.routing)();
         vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir())
             .0
             .iter()
-            .map(|(_, vm)| vm2_panel::handlers::slots::summary::summarize_vm(&vm_value(vm), now))
+            .map(|(_, vm)| {
+                vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+                    &vm_value(vm),
+                    now,
+                    Some(&routing),
+                )
+            })
             .collect()
     }
 
@@ -181,25 +189,37 @@ impl vm2_panel::p7::SlotViews for SlotRecordsDirectory {
 pub struct FileLegacySlots {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub project_root: PathBuf,
+    pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
 #[async_trait::async_trait]
 impl vm2_panel::p10::LegacySlots for FileLegacySlots {
     async fn list(&self) -> Vec<Value> {
         let now = vm2_jscompat::time::now_millis();
+        let routing = (self.routing)();
         vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir())
             .0
             .iter()
-            .map(|(_, vm)| vm2_panel::handlers::slots::summary::summarize_vm(&vm_value(vm), now))
+            .map(|(_, vm)| {
+                vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+                    &vm_value(vm),
+                    now,
+                    Some(&routing),
+                )
+            })
             .collect()
     }
 
     async fn summary(&self, id: &str) -> Option<Value> {
         let vm = self.vm_store.read(id).ok().flatten()?;
-        Some(vm2_panel::handlers::slots::summary::summarize_vm(
-            &vm_value(&vm),
-            vm2_jscompat::time::now_millis(),
-        ))
+        let routing = (self.routing)();
+        Some(
+            vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+                &vm_value(&vm),
+                vm2_jscompat::time::now_millis(),
+                Some(&routing),
+            ),
+        )
     }
 
     fn active_vm_id(&self) -> Option<String> {
@@ -416,7 +436,13 @@ impl FileSlotData {
             let now = vm2_jscompat::time::now_millis();
             let summaries: Vec<Value> = records
                 .iter()
-                .map(|r| vm2_panel::handlers::slots::summary::summarize_vm(r, now))
+                .map(|r| {
+                    vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+                        r,
+                        now,
+                        Some(&inputs.routing),
+                    )
+                })
                 .collect();
             let accounts: Vec<Value> = inputs
                 .account_snapshot
@@ -568,6 +594,10 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
 
     fn project(&self) -> Option<String> {
         Some(self.project_root.to_string_lossy().into_owned())
+    }
+
+    fn routing(&self) -> Option<Value> {
+        Some((self.routing)())
     }
 }
 
@@ -951,6 +981,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     let config = PanelConfig::from_env(panel_env(i.env));
     let dir = Arc::new(SlotRecordsDirectory {
         vm_store: i.slots.vm_store.clone(),
+        routing: i.live_routing.clone(),
     });
     let usage = i.usage.clone();
 
@@ -1050,6 +1081,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     p10.slots = Arc::new(FileLegacySlots {
         vm_store: i.slots.vm_store.clone(),
         project_root: i.project_root.clone(),
+        routing: i.live_routing.clone(),
     });
     let panel_prices = PanelPrices::shared(
         i.price_catalog.clone(),
