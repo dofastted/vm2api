@@ -3122,8 +3122,7 @@ const server = http.createServer(async (req, res) => {
       return await handleKeySelf(req, res, url)
     }
     if (req.method === 'POST' && (p === '/v1/messages/count_tokens' || p === '/messages/count_tokens')) {
-      // Off by default: the handler and its Go-worker hop were kept when 94b6f728
-      // stubbed this entry, so the switch only decides whether to reach them.
+      // Open by default; only explicit `routing.compatibility.count_tokens === false` returns 404.
       if (!countTokensEnabled(routingConfig)) return json(res, 404, { error: { message: 'not found: ' + p } })
       return await handleUserCountTokens(req, res, {
         json,

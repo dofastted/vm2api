@@ -2006,7 +2006,13 @@ pub async fn test_chat(
     ok(rt.test_chat(&seg4(&meta.path), &args).await)
 }
 
-/// `POST /api/panel/vms/:id/count-tokens` (404 unless `compatibility.count_tokens === true`).
+/// Matches `gateway_proto::is_count_tokens_enabled`: open by default, disabled only when
+/// `routing.compatibility.count_tokens === false`.
+pub(crate) fn is_count_tokens_enabled(routing: &Value) -> bool {
+    super::js::path(Some(routing), &["compatibility", "count_tokens"]) != Some(&Value::Bool(false))
+}
+
+/// `POST /api/panel/vms/:id/count-tokens` (open by default; 404 only when `compatibility.count_tokens === false`).
 pub async fn count_tokens(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -2016,9 +2022,7 @@ pub async fn count_tokens(
         Ok(v) => v,
         Err(r) => return r,
     };
-    if super::js::path(Some(&rt.routing()), &["compatibility", "count_tokens"])
-        != Some(&Value::Bool(true))
-    {
+    if !is_count_tokens_enabled(&rt.routing()) {
         return err(404, "not_found", "not found");
     }
     let id = seg4(&meta.path);
@@ -2158,4 +2162,22 @@ pub async fn desktop_post(
         );
     }
     ok(json!({ "enabled": r.get("enabled").cloned(), "state": r.get("state").cloned() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_count_tokens_enabled;
+    use serde_json::json;
+
+    #[test]
+    fn panel_count_tokens_switch_defaults_open_and_only_explicit_false_disables() {
+        assert!(is_count_tokens_enabled(&json!({})));
+        assert!(is_count_tokens_enabled(&json!({ "compatibility": {} })));
+        assert!(is_count_tokens_enabled(
+            &json!({ "compatibility": { "count_tokens": true } })
+        ));
+        assert!(!is_count_tokens_enabled(
+            &json!({ "compatibility": { "count_tokens": false } })
+        ));
+    }
 }

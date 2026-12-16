@@ -34,7 +34,7 @@ x-api-key: sk-vm-…
 | 方法 | 路径 | 入站 | 出站给客户端 |
 |------|------|------|--------------|
 | `POST` | `/v1/messages` 或 `/messages` | Anthropic Messages | Anthropic Messages / SSE |
-| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | 按 `count_tokens_mode` 返回校算或本地估算 `{ input_tokens }`（CRAG/API Key 走上游，Gemini/Codex 本地估算）。**默认开**（显式 `false` 关），见下 |
+| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | 仅本地 CJK 感知与结构化开销估算 `{ input_tokens }`，不请求上游、不选号、不绑定 sticky、不耗 RPM 与计费。**默认开**（显式 `false` 关），见下 |
 | `GET` | `/v1/usage` | — | 当前账户 5H/7D，Claude 与 GPT 均可（`unit=percent_used`） |
 | `GET` | `/v1/me/quota` | — | 本 Key 的额度、窗口、RPM、并发，以及现在会不会被拦（只限托管 Key） |
 | `GET` | `/v1/me/usage` | — | 本 Key 今天 / 近 7 天 / 近 30 天用量（按模型）和最近请求（只限托管 Key） |
@@ -250,11 +250,10 @@ curl -sS http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $KEY"
 
 ## count_tokens / usage
 
-`POST /v1/messages/count_tokens` 受 `routing.compatibility.count_tokens` 控制，**默认开启**（显式设为 `false` 时返回 404；面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。同时支持 `routing.compatibility.count_tokens_mode` 切换计算/校算方式（`calibrated` 默认算法校算 / `local` 纯本地估算 / `passthrough` 上游原值透传）：
+`POST /v1/messages/count_tokens`（含 `/messages/count_tokens`）受 `routing.compatibility.count_tokens` 控制，**默认开启**（仅显式设为 `false` 时返回 404；面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。`routing.compatibility.count_tokens_mode` 固定为 `local`（缺省以及历史 `calibrated` / `passthrough` 等旧值均强制走本地估算，保存配置时自动归一化为 `local`）：
 
-- `calibrated`（默认）：选当前可用槽位（**只 peek，不写、不拆 sticky，不计 RPM 与费用**）转发上游 `/v1/messages/count_tokens` 后，按网关注入提示词与 `mcp__` 工具改写净开销自动校算，返回调用方真实入站 `input_tokens`；无上游 count_tokens 的协议（如 Gemini / Google AI Plan / OpenAI Responses）或上游返回 404/405/501 时自动回退到 CJK 感知本地校准算法
-- `local`：不发起上游请求，直接使用本地 CJK 感知与结构化开销算法估算 `{ input_tokens }`
-- `passthrough`：直接透传上游返回的原始 `input_tokens`（仅按 `usage_passthrough_presets` 扣减），不支持时回退本地估算（Node 兜底路径下不含 `count_tokens_v1` 的旧式 OAuth 槽仍返回 5H/7D）
+- 所有计数入口（Anthropic `/v1/messages/count_tokens`、`/messages/count_tokens` 返回 `{ input_tokens }`；OpenAI `/v1/responses/input_tokens` 返回 `{ object: "response.input_tokens", input_tokens }`；Gemini `:countTokens` 返回 `{ totalTokens }`）均在认证、Key 范围、模型校验、`claude_code_only`、`blocked_clients` 与风控等前置门禁通过后直接本地短路
+- 仅使用本地 CJK 感知与结构化开销算法估算，**不进入调度、不选号、不建连、不绑定 sticky、不消耗 RPM、不计费、不发起真实上游请求**；前置门禁通过且池中无可用 VM/账号时仍返回 200 与零 RPM 消耗
 
 ```bash
 curl -sS http://127.0.0.1:8787/v1/messages/count_tokens \
