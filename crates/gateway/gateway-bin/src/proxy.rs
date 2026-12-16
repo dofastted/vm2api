@@ -4915,7 +4915,7 @@ async fn run_responses_ws_session(
             }
         };
 
-        let parsed_res = OpenAiResponsesWireParser.parse_normalized(&frame_bytes, &headers);
+        let parsed_res = OpenAiResponsesWireParser.parse(&frame_bytes, &headers);
         let mut parsed = match parsed_res {
             Ok(p) => p,
             Err(e) => {
@@ -4963,7 +4963,7 @@ async fn run_responses_ws_session(
             }
             dp.failover
                 .previous_responses()
-                .expand_into_request(&mut parsed);
+                .expand_and_finalize(&mut parsed);
             let now_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())

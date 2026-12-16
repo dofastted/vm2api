@@ -571,6 +571,7 @@ impl<'de> Visitor<'de> for SingleResponsesItemFactsSeed<'_> {
         let mut role = String::new();
         let mut item_texts: Vec<String> = Vec::new();
         let mut img_url: Option<String> = None;
+        let mut item_has_tools = false;
 
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
             match key.as_ref() {
@@ -600,6 +601,15 @@ impl<'de> Visitor<'de> for SingleResponsesItemFactsSeed<'_> {
                         if !enc.is_empty() {
                             self.0.has_sealed_context = true;
                         }
+                    }
+                }
+                "tools" => {
+                    map.next_value_seed(ResponsesToolsFactsSeed(&mut item_has_tools))?;
+                }
+                "tool" => {
+                    let v = map.next_value::<Value>()?;
+                    if v.as_object().is_some_and(|o| !o.is_empty()) {
+                        item_has_tools = true;
                     }
                 }
                 "summary" => {
@@ -676,6 +686,11 @@ impl<'de> Visitor<'de> for SingleResponsesItemFactsSeed<'_> {
             | "tool_search_output"
             | "web_search_call_output" => {
                 self.0.has_tools = true;
+            }
+            "additional_tools" => {
+                if item_has_tools {
+                    self.0.has_tools = true;
+                }
             }
             "input_image" | "output_image" => {
                 self.0.has_media = true;
@@ -922,6 +937,12 @@ fn unwrap_responses_envelope(root: Value) -> Result<UnwrappedResponsesEnvelope, 
     };
 
     let outer_generate = outer.get("generate").and_then(Value::as_bool);
+    let outer_prev_id = outer
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     if let Some(ws_type) = outer.get("type").and_then(Value::as_str) {
         if ws_type != "response.create" {
@@ -944,6 +965,11 @@ fn unwrap_responses_envelope(root: Value) -> Result<UnwrappedResponsesEnvelope, 
                 .or(outer_generate);
             if let Some(g) = gen_flag {
                 merged.insert("generate".to_owned(), Value::Bool(g));
+            }
+            if merged.get("previous_response_id").is_none() {
+                if let Some(pid) = outer_prev_id {
+                    merged.insert("previous_response_id".to_owned(), Value::String(pid));
+                }
             }
             return Ok(UnwrappedResponsesEnvelope {
                 payload: merged,
@@ -1034,6 +1060,7 @@ fn parse_responses_full(
         let arr = tools_val
             .as_array()
             .ok_or_else(|| WireError::InvalidRequest("`tools` must be a JSON array".into()))?;
+        req.passthrough.responses_explicit_tools = true;
         parse_responses_tools(arr, &mut req.tools)?;
     }
     if let Some(tc_val) = obj.get("tool_choice").filter(|v| !v.is_null()) {
@@ -5914,6 +5941,91 @@ mod tests {
         assert_eq!(
             cross_body["output"][2]["arguments"],
             "{\"path\":\"Cargo.toml\"}"
+        );
+    }
+
+    #[test]
+    fn extract_facts_recognizes_additional_tools_in_input() {
+        let headers = HeaderMap::new();
+
+        // 1) HTTP request with `input[].additional_tools` (non-empty `tools` array)
+        let http_add = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "extra_fn", "parameters": {"type": "object"}}]}
+            ]
+        }))
+        .unwrap();
+        let facts_add = OpenAiResponsesWireParser
+            .extract_facts(&http_add, &headers)
+            .unwrap();
+        assert!(
+            facts_add.has_tools,
+            "extract_facts must set has_tools=true when input[].additional_tools carries tools"
+        );
+
+        // 2) Reversed key order (`tools` before `type`)
+        let reversed_raw = br#"{"model":"gpt-5.4","input":[{"tools":[{"type":"function","name":"rev_fn","parameters":{"type":"object"}}],"type":"additional_tools"}]}"#;
+        let facts_rev = OpenAiResponsesWireParser
+            .extract_facts(reversed_raw, &headers)
+            .unwrap();
+        assert!(
+            facts_rev.has_tools,
+            "extract_facts must handle `tools` appearing before `type` inside additional_tools"
+        );
+
+        // 3) Singular `tool` field inside `additional_tools`
+        let singular_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "additional_tools", "tool": {"type": "function", "name": "single_fn", "parameters": {"type": "object"}}}
+            ]
+        }))
+        .unwrap();
+        let facts_single = OpenAiResponsesWireParser
+            .extract_facts(&singular_raw, &headers)
+            .unwrap();
+        assert!(
+            facts_single.has_tools,
+            "extract_facts must set has_tools=true when additional_tools carries singular `tool`"
+        );
+
+        // 4) WS `response.create` nested `response.input[].additional_tools`
+        let ws_raw = serde_json::to_vec(&json!({
+            "type": "response.create",
+            "response": {
+                "model": "gpt-5.4",
+                "input": [
+                    {"role": "user", "content": "hi"},
+                    {"type": "additional_tools", "tools": [{"type": "namespace", "name": "mcp", "tools": [{"type": "function", "name": "fetch", "parameters": {"type": "object"}}]}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let facts_ws = OpenAiResponsesWireParser
+            .extract_facts(&ws_raw, &headers)
+            .unwrap();
+        assert!(
+            facts_ws.has_tools,
+            "extract_facts must set has_tools=true for WS response.input[].additional_tools"
+        );
+
+        // 5) Empty `additional_tools.tools: []` must NOT falsely mark `has_tools=true`
+        let empty_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": []}
+            ]
+        }))
+        .unwrap();
+        let facts_empty = OpenAiResponsesWireParser
+            .extract_facts(&empty_raw, &headers)
+            .unwrap();
+        assert!(
+            !facts_empty.has_tools,
+            "empty additional_tools.tools must not mark has_tools=true"
         );
     }
 }
