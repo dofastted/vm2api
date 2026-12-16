@@ -399,6 +399,11 @@ fn resolve_unified_scheduler_identity(
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
     let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
+    let has_auxiliary_class_header = ctx
+        .headers
+        .get("x-claude-code-request-class")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("auxiliary"));
     let is_auxiliary_or_side_call = !is_explicit_cache
         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
         && (matches!(
@@ -407,7 +412,8 @@ fn resolve_unified_scheduler_identity(
                 tier: OfficialCcOriginTier::OfficialAuxiliary,
                 ..
             }
-        ) || resolved.session_id_source.as_deref() == Some("summary_fork")
+        ) || has_auxiliary_class_header
+            || resolved.session_id_source.as_deref() == Some("summary_fork")
             || is_official_auxiliary_request(inbound_body_json, None)
             || is_session_side_call(inbound_body_json));
     let is_ephemeral_probe = is_anthropic_count_tokens
