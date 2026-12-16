@@ -241,11 +241,8 @@ pub struct HostNodeBootEnv {
     pub license: Arc<vm2_crag::license::slot::FsLicense>,
     /// `projectRemoteGrant(vm, code)` for `projectCragUniversalVm` of a node slot.
     pub remote_grant: Option<RemoteGrantFn>,
-    /// How a node KVM guest is reached (`slotExecArgv` on the node's daemon, I2c H-4); `None` =
-    /// node KVM licence publication refused.
-    pub guest: Option<Arc<dyn vm2_crag::kvm::GuestTransport>>,
-    /// In-flight node licence publications by slot instance (`publishing`, I2c H-4).
-    pub publishing: Arc<NodeLicensePublishing>,
+    /// Node guest licence publication, shared with admission and resync.
+    pub node_kvm: Arc<NodeKvmLicensePublisher>,
     /// `resolveEgressBin({ cluster: true })` (Go `kin-egress` or `kin-proxy`).
     pub egress_bin: PathBuf,
     pub egress_go: bool,
@@ -321,19 +318,11 @@ impl NodeBootEnv for HostNodeBootEnv {
         // Node `publishKvmCragLicense(projectRoot, vm, { force: true })` for a node KVM slot
         // (kvm-crag-license.mjs:39, I2c H-4).
         Box::pin(async move {
-            let Some(guest) = self.guest.as_ref() else {
-                return Err("kvm_crag_license_remote_unwired".to_owned());
-            };
-            publish_node_kvm_license(
-                &self.project_root,
-                &self.env,
-                self.license.as_ref(),
-                guest.as_ref(),
-                &self.publishing,
-                &to_serde(vm),
-            )
-            .await
-            .map(|_| ())
+            self.node_kvm
+                .publish(&to_serde(vm), true)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.code)
         })
     }
     fn crag_payload(&self, required: bool) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
@@ -444,43 +433,21 @@ struct NodeLicenseState {
     order: std::collections::VecDeque<String>,
 }
 
-/// `publishKvmCragLicense(projectRoot, vm, { force: true })` for a node slot (kvm-crag-license.mjs:39,
-/// the branch after the local and custom-erofs ones): `readKvmCragLicense` → `false` when there
+/// `publishKvmCragLicense(projectRoot, vm, { force })` for a legacy node slot:
+/// `readKvmCragLicense` → `false` when there
 /// is none; else the guest licence script (`docker/kin-kvm/guest/kin-crag-license`) runs as root in
 /// the guest through `slotExecArgv` on the node's daemon with `JSON.stringify(files)` on stdin
 /// (4 s). A second publication of the same slot instance with other bytes while one is in flight
 /// is refused (`crag_guest_license_changed`); with the same bytes it waits for the first one and
 /// publishes again (Node shares the first one's promise; the guest write is idempotent).
-/// A custom-erofs node guest (agent RPC, `publishRemoteCustomKvmCragLicense`) is refused: none in
-/// production (DIFFERENCES H-4 / H-5).
-pub async fn publish_node_kvm_license(
+async fn publish_legacy_node_kvm_license(
     project_root: &Path,
-    env: &SlotEnv,
-    license: &dyn vm2_crag::kvm::GuestFiles,
-    guest: &dyn vm2_crag::kvm::GuestTransport,
-    state: &NodeLicensePublishing,
-    vm: &Value,
-) -> Result<bool, String> {
-    publish_node_kvm_license_with(project_root, env, license, guest, state, vm, true).await
-}
-
-/// [`publish_node_kvm_license`] with Node's `force` option: without it a slot instance whose last
-/// publication carried the same bytes answers `true` without running the guest script again
-/// (`if (!force && published.get(key) === digest) return true`) — the admission of every
-/// request on a node KVM slot (`admitOnce` → `publishKvmBinding(projectRoot, vm)`) takes this path.
-pub async fn publish_node_kvm_license_with(
-    project_root: &Path,
-    env: &SlotEnv,
     license: &dyn vm2_crag::kvm::GuestFiles,
     guest: &dyn vm2_crag::kvm::GuestTransport,
     state: &NodeLicensePublishing,
     vm: &Value,
     force: bool,
 ) -> Result<bool, String> {
-    let js_vm = vm2_slot::json_bridge::from_serde(vm);
-    if vm2_slot::kind::is_custom_kvm_mode(&js_vm, &vm2_slot::kind::ModeOpts::default(), env) {
-        return Err("kvm_crag_license_custom_node_unsupported".to_owned());
-    }
     let files = match license.kvm_license(vm) {
         Ok(Some(f)) => f,
         Ok(None) => return Ok(false),
@@ -552,17 +519,31 @@ pub async fn publish_node_kvm_license_with(
 
 /// The node KVM publisher of the subscription host (`SlotSubscriptionHost::node_kvm`): admission,
 /// roster and resync publish a node KVM slot's grant into its guest exactly like Node's
-/// `publishKvmCragLicense(projectRoot, vm, { force })` (kvm-crag-license.mjs:39) — the guest
-/// licence script through the node's Docker — instead of the Docker-only cluster file delivery,
-/// which never has files for a KVM slot (`readCragClusterSubscription`) and so answered `false`
-/// = `license_crag_host_usage_unverified` for every request. Shares [`NodeLicensePublishing`] with
-/// the node boot so both see the same in-flight / published state.
+/// `publishKvmCragLicense(projectRoot, vm, { force })` through the guest agent or legacy script.
 pub struct NodeKvmLicensePublisher {
     pub project_root: PathBuf,
-    pub env: SlotEnv,
+    pub projection: Arc<vm2_crag::kvm::KvmProjection>,
     pub license: Arc<dyn vm2_crag::kvm::GuestFiles>,
     pub guest: Arc<dyn vm2_crag::kvm::GuestTransport>,
     pub state: Arc<NodeLicensePublishing>,
+}
+
+impl NodeKvmLicensePublisher {
+    pub async fn publish(&self, vm: &Value, force: bool) -> vm2_crag::CragResult<bool> {
+        if (self.projection.is_custom)(vm) {
+            return self.projection.publish_license(vm, force).await;
+        }
+        publish_legacy_node_kvm_license(
+            &self.project_root,
+            self.license.as_ref(),
+            self.guest.as_ref(),
+            &self.state,
+            vm,
+            force,
+        )
+        .await
+        .map_err(|code| vm2_crag::CragError::new(&code, 503))
+    }
 }
 
 impl vm2_kernelops::subhost::ClusterPublisher for NodeKvmLicensePublisher {
@@ -571,18 +552,6 @@ impl vm2_kernelops::subhost::ClusterPublisher for NodeKvmLicensePublisher {
         vm: &'a Value,
         force: bool,
     ) -> vm2_crag::subscription::BoxFut<'a, vm2_crag::CragResult<bool>> {
-        Box::pin(async move {
-            publish_node_kvm_license_with(
-                &self.project_root,
-                &self.env,
-                self.license.as_ref(),
-                self.guest.as_ref(),
-                &self.state,
-                vm,
-                force,
-            )
-            .await
-            .map_err(|code| vm2_crag::CragError::new(&code, 503))
-        })
+        Box::pin(self.publish(vm, force))
     }
 }
