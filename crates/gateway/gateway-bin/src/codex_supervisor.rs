@@ -395,6 +395,22 @@ fn ensure_random_token_file(path: &Path) -> std::io::Result<String> {
     Ok(tok)
 }
 
+/// Retry `Command::spawn()` transiently on Linux `ETXTBSY`, which can happen briefly
+/// when another thread writes an executable while a sibling subprocess forks.
+async fn spawn_retrying_etxtbsy(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut attempt = 0u32;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 15 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn looks_like_uuid(value: &str) -> bool {
     let mut groups = value.split('-');
     let lens = [8usize, 4, 4, 4, 12];
@@ -1765,7 +1781,7 @@ impl CodexKernelSupervisor {
             .stderr(stderr_cfg)
             .process_group(0);
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = spawn_retrying_etxtbsy(&mut cmd).await.map_err(|e| {
             self.stats.shared_failures.fetch_add(1, Ordering::Relaxed);
             let msg = format!("spawn shared kin-codex-kernel failed: {e}");
             self.shared.lock().last_error = Some(msg.clone());
@@ -2550,8 +2566,8 @@ impl CodexKernelSupervisor {
             .stderr(stderr_cfg)
             .process_group(0);
 
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_retrying_etxtbsy(&mut cmd)
+            .await
             .map_err(|e| format!("spawn per-slot kin-codex-kernel for {vm_id} failed: {e}"))?;
         let pid = child.id();
         self.stats.per_slot_starts.fetch_add(1, Ordering::Relaxed);
@@ -2721,7 +2737,7 @@ impl CodexKernelSupervisor {
             .stderr(Stdio::null())
             .process_group(0);
 
-        let Ok(mut child) = cmd.spawn() else {
+        let Ok(mut child) = spawn_retrying_etxtbsy(&mut cmd).await else {
             let _ = fs::remove_dir_all(&tmp_dir);
             return CodexProbeResult {
                 ok: false,
