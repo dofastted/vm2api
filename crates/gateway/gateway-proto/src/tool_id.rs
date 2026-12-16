@@ -64,6 +64,30 @@ fn base62_digit(b: u8) -> Option<u8> {
 /// (leaves room for upstream namespace/prefix ceilings such as Anthropic 64B / Codex 64B).
 pub const MAX_CANONICAL_WIRE_TOOL_NAME_LEN: usize = 59;
 
+/// Maximum length accepted by Codex OAuth for tool `call_id` fields (`codex-proxy-rs/compat/chat.rs`).
+pub const MAX_CODEX_CALL_ID_LEN: usize = 64;
+
+/// Deterministically shortens an overlong `call_id` (`len > 64 && chars > 64`) to a Codex-safe
+/// `call_<sha256_hex>` identifier (`<= 64` ASCII bytes), avoiding collisions with `used`.
+pub fn shorten_codex_call_id(raw: &str, used: &mut std::collections::HashSet<String>) -> String {
+    let digest = crate::crypto_util::sha256(raw.as_bytes());
+    let mut base = String::with_capacity(5 + 64);
+    base.push_str("call_");
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut base, "{b:02x}");
+    }
+    let mut candidate = base[..base.len().min(MAX_CODEX_CALL_ID_LEN)].to_owned();
+    let mut index = 0usize;
+    while !used.insert(candidate.clone()) {
+        index += 1;
+        let suffix = format!("_{index}");
+        let prefix_len = MAX_CODEX_CALL_ID_LEN.saturating_sub(suffix.len());
+        candidate = format!("{}{suffix}", &base[..base.len().min(prefix_len)]);
+    }
+    candidate
+}
+
 /// True when `name` already fits within `max_len` and contains only `[A-Za-z0-9_-]`.
 #[inline]
 pub fn is_valid_canonical_wire_tool_name(name: &str, max_len: usize) -> bool {

@@ -79,7 +79,9 @@ use gateway_platform::cc_native::{
     ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit,
 };
 use gateway_platform::codex_oauth::{
-    CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
+    CodexKernelEnvelopeConfig, CodexKernelOptions, CodexOAuthBuilder, DEFAULT_CODEX_USER_AGENT,
+    ResponsesUpstreamEventDecoder, default_codex_client_environment,
+    default_codex_telemetry_runtime, ensure_uuid_v4_installation_id,
 };
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
@@ -14567,11 +14569,58 @@ impl FailoverRunner {
                     })
                     .to_string()
                 };
+                let codex_slot_seed = if !slot_ctx.slot_id.is_empty() {
+                    slot_ctx.slot_id.as_str()
+                } else {
+                    slot_ctx.account_id.as_str()
+                };
+                let codex_install_id = ensure_uuid_v4_installation_id(
+                    vm_rec.and_then(|v| v.fingerprint_machine_id.as_deref()),
+                    codex_slot_seed,
+                );
+                let codex_upstream_transport = self
+                    .fleet_store()
+                    .routing()
+                    .raw
+                    .get("codex")
+                    .and_then(|c| c.get("upstream_transport"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let codex_ws_replay = if slot_ctx.slot_switched {
+                    None
+                } else {
+                    draft
+                        .passthrough()
+                        .extra_fields
+                        .get("ws_replay")
+                        .cloned()
+                        .or_else(|| {
+                            draft
+                                .passthrough()
+                                .previous_response_id
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|id| serde_json::json!({ "previous_response_id": id }))
+                        })
+                };
                 let builder = CodexOAuthBuilder::new()
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
                     .with_envelope_config(CodexKernelEnvelopeConfig {
                         inbound_headers: ctx.headers.clone(),
                         session_id: Some(codex_session_id.clone()),
+                        request_id: Some(ctx.request_id.to_string()),
+                        options: CodexKernelOptions {
+                            installation_id: Some(codex_install_id),
+                            client_environment: Some(default_codex_client_environment()),
+                            telemetry_runtime: Some(default_codex_telemetry_runtime()),
+                            user_agent: Some(DEFAULT_CODEX_USER_AGENT.to_owned()),
+                            upstream_transport: codex_upstream_transport,
+                            client_features: Some(true),
+                            analytics: Some(true),
+                            ws_replay: codex_ws_replay,
+                        },
                         ..CodexKernelEnvelopeConfig::default()
                     });
                 let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {

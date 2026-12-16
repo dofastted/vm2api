@@ -3434,8 +3434,12 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
             if url.is_empty() {
                 return None;
             }
-            MediaSource::Url {
-                url: url.to_owned(),
+            if let Some((_data_mime, data)) = split_data_url(url) {
+                MediaSource::Base64 { data }
+            } else {
+                MediaSource::Url {
+                    url: url.to_owned(),
+                }
             }
         }
         "file" => {
@@ -3493,6 +3497,13 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         CompactString::from(raw_mime)
     };
 
+    let detail = bobj
+        .get("detail")
+        .or_else(|| src.get("detail"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
     let context = bobj
         .get("context")
         .and_then(Value::as_str)
@@ -3504,7 +3515,7 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         kind,
         media_type,
         source,
-        detail: None,
+        detail,
         filename,
         context,
         citations,
@@ -5406,6 +5417,7 @@ fn extract_flat_usage_from_anthropic_value(u: &Map<String, Value>) -> FlatUsage 
             .get("server_tool_use")
             .and_then(|s| s.get("web_search_requests"))
             .and_then(Value::as_u64),
+        ..Default::default()
     }
 }
 
@@ -6798,6 +6810,7 @@ mod tests {
                 cache_creation_1h_tokens: Some(2048),
                 reasoning_tokens: None,
                 web_search_requests: None,
+                ..Default::default()
             }),
             FlatStreamEvent::ThinkingStart {
                 index: 0,

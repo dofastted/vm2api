@@ -46,6 +46,7 @@ pub enum CodexBodyStream {
         finished: bool,
     },
     Http(ApiDirectBodyStream),
+    Channel(tokio::sync::mpsc::Receiver<Result<Bytes, UpstreamStreamError>>),
     Buffered(Option<Bytes>),
 }
 
@@ -53,6 +54,7 @@ impl CodexBodyStream {
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, UpstreamStreamError>> {
         match self {
             Self::Http(s) => s.next_chunk().await,
+            Self::Channel(rx) => rx.recv().await,
             Self::Buffered(slot) => slot.take().filter(|b| !b.is_empty()).map(Ok),
             Self::Uds {
                 incoming,
@@ -1246,8 +1248,10 @@ pub struct CodexUdsClient {
     project_root: PathBuf,
     fleet_store: Arc<dyn FleetSnapshotStore>,
     http_bridge: Arc<ApiDirectClient>,
+    direct_ws_http: Arc<crate::codex_ws::CodexDirectWsHttpTransport>,
     pool: DashMap<PathBuf, VecDeque<PooledUdsSender>>,
     shared_account_gens: DashMap<(PathBuf, String), (u64, Option<u64>, Instant)>,
+    shared_account_gen_inflight: DashMap<PathBuf, Arc<tokio::sync::Notify>>,
     kernel_capabilities: DashMap<String, (HashSet<String>, Instant)>,
     connect_timeout: Duration,
     idle_ttl: Duration,
@@ -1264,13 +1268,19 @@ impl CodexUdsClient {
             project_root,
             fleet_store,
             http_bridge,
+            direct_ws_http: Arc::new(crate::codex_ws::CodexDirectWsHttpTransport::default()),
             pool: DashMap::new(),
             shared_account_gens: DashMap::new(),
+            shared_account_gen_inflight: DashMap::new(),
             kernel_capabilities: DashMap::new(),
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
         }
+    }
+
+    pub fn direct_ws_http(&self) -> &Arc<crate::codex_ws::CodexDirectWsHttpTransport> {
+        &self.direct_ws_http
     }
 
     pub fn with_direct_dialer(mut self, dialer: Arc<ClusterDirectDialer>) -> Self {
@@ -1466,12 +1476,67 @@ impl CodexUdsClient {
         if ref_clean.is_empty() {
             return None;
         }
-        let cache_key = (sock_path.to_path_buf(), ref_clean.to_owned());
+        let sock_key = sock_path.to_path_buf();
+        let cache_key = (sock_key.clone(), ref_clean.to_owned());
         let now = Instant::now();
         if !force_refresh {
             if let Some(entry) = self.shared_account_gens.get(&cache_key) {
                 let (env_gen, binding_gen, fetched_at) = *entry.value();
                 if now.duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL && env_gen >= 1 {
+                    return Some((env_gen, binding_gen));
+                }
+            }
+        }
+
+        // Singleflight per shared daemon socket: deduplicate concurrent `/internal/v1/accounts`
+        // refreshes so bursts (>=20 RPM) issue only 1 UDS round-trip instead of N stampedes.
+        let waiter = {
+            use dashmap::mapref::entry::Entry;
+            match self.shared_account_gen_inflight.entry(sock_key.clone()) {
+                Entry::Occupied(occ) => Some(Arc::clone(occ.get())),
+                Entry::Vacant(vac) => {
+                    vac.insert(Arc::new(tokio::sync::Notify::new()));
+                    None
+                }
+            }
+        };
+        if let Some(notify) = waiter {
+            let wait_timeout = self.connect_timeout.min(Duration::from_secs(5));
+            let _ = tokio::time::timeout(wait_timeout, notify.notified()).await;
+            if let Some(entry) = self.shared_account_gens.get(&cache_key) {
+                let (env_gen, binding_gen, fetched_at) = *entry.value();
+                if Instant::now().duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL
+                    && env_gen >= 1
+                {
+                    return Some((env_gen, binding_gen));
+                }
+            }
+            return None;
+        }
+
+        struct SingleflightGuard<'a> {
+            map: &'a DashMap<PathBuf, Arc<tokio::sync::Notify>>,
+            key: PathBuf,
+        }
+        impl Drop for SingleflightGuard<'_> {
+            fn drop(&mut self) {
+                if let Some((_, notify)) = self.map.remove(&self.key) {
+                    notify.notify_waiters();
+                }
+            }
+        }
+        let _sf_guard = SingleflightGuard {
+            map: &self.shared_account_gen_inflight,
+            key: sock_key,
+        };
+
+        // Re-check cache after winning singleflight slot in case a prior leader just updated it.
+        if !force_refresh {
+            if let Some(entry) = self.shared_account_gens.get(&cache_key) {
+                let (env_gen, binding_gen, fetched_at) = *entry.value();
+                if Instant::now().duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL
+                    && env_gen >= 1
+                {
                     return Some((env_gen, binding_gen));
                 }
             }
@@ -1569,52 +1634,55 @@ impl CodexUdsClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
-        // Optional HTTP mock bridge (e.g. `cli-replay serve` capturing raw Codex `/v1/responses` JSON).
+        self.dispatch_responses_with_cancel(
+            vm,
+            envelope,
+            use_packed,
+            first_byte_timeout,
+            stream_idle_timeout,
+            None,
+        )
+        .await
+    }
+
+    pub async fn dispatch_responses_with_cancel(
+        &self,
+        vm: &VmRuntimeRecord,
+        envelope: &CodexKernelEnvelope,
+        use_packed: bool,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        cancel: Option<crate::codex_ws::CancelToken>,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        // Optional direct/mock WS+HTTP bridge (e.g. `cli-replay serve` or direct Codex endpoint):
+        // uses WS-first with 800ms fast-path budget, pre-send HTTP SSE fallback, 5m cooldown, and
+        // `CancelToken` propagation.
         if let Some(mock_base) = self.resolve_http_mock_url(vm) {
-            let body_bytes = Bytes::from(
-                serde_json::to_vec(&envelope.body)
-                    .map_err(|e| GatewayError::Upstream(format!("serialize codex body: {e}")))?,
-            );
-            let mut hdrs = HeaderMap::new();
-            for (k, v) in &envelope.headers {
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                ) {
-                    hdrs.insert(hn, hv);
-                }
+            let mut eff_env = envelope.clone();
+            if vm.dataplane.eq_ignore_ascii_case("http_mock")
+                && eff_env
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.upstream_transport.as_deref())
+                    .is_none()
+            {
+                eff_env
+                    .options
+                    .get_or_insert_with(Default::default)
+                    .upstream_transport = Some("http".to_owned());
             }
-            let ep = ApiEndpointRecord {
-                id: vm.vm_id.clone(),
-                node_key: vm.node_key.clone(),
-                base_url: mock_base,
-                api_key: String::new(),
-                protocol: "openai_responses".into(),
-                proxy_url: None,
-                headers: BTreeMap::new(),
-                body_policy: None,
-                model_map: BTreeMap::new(),
-                enabled: true,
-                ..Default::default()
-            };
-            let resp = self
-                .http_bridge
-                .dispatch_typed_http(
-                    &ep,
-                    "/v1/responses",
-                    envelope.body.model.clone(),
-                    body_bytes,
-                    hdrs,
-                    UpstreamTlsMode::Default,
+            return self
+                .direct_ws_http
+                .dispatch_responses_envelope(
+                    &mock_base,
+                    None,
+                    vm.account_id.as_deref(),
+                    &eff_env,
                     first_byte_timeout,
                     stream_idle_timeout,
+                    cancel,
                 )
-                .await?;
-            return Ok(CodexUpstreamResponse {
-                status: resp.status,
-                headers: resp.headers,
-                body: CodexBodyStream::Http(resp.body),
-            });
+                .await;
         }
 
         let path = if use_packed {
@@ -1657,6 +1725,7 @@ impl CodexUdsClient {
                 patched.account = Some(CodexKernelAccount {
                     account_ref: account_ref.clone(),
                     env_generation: env_gen,
+                    binding_generation: None,
                 });
                 let bytes = Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
                     GatewayError::Upstream(format!("serialize codex envelope: {e}"))
@@ -1709,6 +1778,7 @@ impl CodexUdsClient {
                         patched.account = Some(CodexKernelAccount {
                             account_ref,
                             env_generation: next_gen,
+                            binding_generation: None,
                         });
                         let retry_bytes =
                             Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
@@ -1770,6 +1840,7 @@ impl CodexUdsClient {
                         patched.account = Some(CodexKernelAccount {
                             account_ref: account_ref.clone(),
                             env_generation: next_gen,
+                            binding_generation: None,
                         });
                         let retry_bytes =
                             Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
@@ -3259,15 +3330,18 @@ mod tests {
                 service_tier: None,
                 prompt_cache_key: None,
                 include: vec![],
+                client_metadata: None,
                 store: false,
                 stream: true,
             },
             headers: BTreeMap::new(),
             stream: true,
             session: CodexKernelSession::default(),
+            request_id: None,
             account: Some(CodexKernelAccount {
                 account_ref: "acct-1".to_owned(),
                 env_generation: 1,
+                binding_generation: None,
             }),
             options: None,
         }
@@ -4911,7 +4985,7 @@ mod tests {
                 "term": "screen-256color"
             })),
             telemetry_runtime: None,
-            ws_replay: None,
+            ..Default::default()
         });
         let resp2 = client
             .dispatch_responses(
@@ -4963,6 +5037,79 @@ mod tests {
         );
         assert_eq!(reqs[2]["options"]["installation_id"], install_id);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn shared_account_generations_singleflight_coalesces_concurrent_gets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "codex_sf_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sock_path = tmp.join("codex-shared.sock");
+        let tok_path = tmp.join("codex-shared.token");
+        std::fs::write(&tok_path, "sf-secret-token").unwrap();
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let hit_count = Arc::new(AtomicU64::new(0));
+        let hit_count_srv = Arc::clone(&hit_count);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hit_count_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    // Hold briefly so concurrent callers definitely collide on singleflight.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let body = r#"{"accounts":[{"ref":"acct-a","env_generation":7}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Arc::new(CodexUdsClient::new(
+            tmp.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        ));
+        let mut futs = Vec::new();
+        for _ in 0..20 {
+            let c = Arc::clone(&client);
+            let sp = sock_path.clone();
+            futs.push(tokio::spawn(async move {
+                c.resolve_shared_account_generations(&sp, Some("sf-secret-token"), "acct-a", false)
+                    .await
+            }));
+        }
+        for f in futs {
+            let gens = f.await.unwrap().expect("generation tuple");
+            assert_eq!(gens, (7, None));
+        }
+        assert_eq!(
+            hit_count.load(Ordering::SeqCst),
+            1,
+            "20 concurrent cold callers must coalesce into exactly 1 UDS GET /v1/accounts"
+        );
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
