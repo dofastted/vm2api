@@ -2821,7 +2821,37 @@ async fn codex_kernel_select(cp: &CpRoutesState, body: &Value) -> Result<Value, 
     .map_err(|_| CodexMaintError::new(500, "codex_kernel_io", "无法保存 Codex 内核选择"))?;
 
     drop(_pending_guard);
+    spawn_codex_kernel_recycle(cp);
     Ok(codex_maintenance_status(cp))
+}
+
+/// After a kernel switch: recycle the shared / per-slot kernels still running the previous
+/// binary (`recycleStaleCodexKernels`) in the background, so the selection takes effect now
+/// instead of at the next handover exclusive pass. Only on an exclusive leader (re-checked in
+/// the task); the supervisor compares digests, leaves busy kernels alone and re-registers the
+/// accounts into the fresh shared daemon.
+fn spawn_codex_kernel_recycle(cp: &CpRoutesState) {
+    if !codex_maint_exclusive(cp) {
+        return;
+    }
+    let sup = cp.codex_supervisor.clone();
+    let handover = cp.handover.clone();
+    let vm_store = cp.vm_store.clone();
+    let routing = cp.routing.clone();
+    tokio::spawn(async move {
+        let exclusive = handover.role() == GatewayRole::Leader && !handover.is_shutting_down();
+        let inflight = handover.in_flight_count() as u64;
+        let vms = crate::control_plane::collect_local_codex_vms(&vm_store);
+        let routing_cur = (*routing.current()).clone();
+        let outcome = sup
+            .recycle_stale_codex_kernels(exclusive, inflight, &vms, &routing_cur)
+            .await;
+        tracing::info!(
+            recycled_shared = outcome.recycled_shared,
+            recycled_per_slot = ?outcome.recycled_per_slot,
+            "codex kernel switch: stale kernel recycle pass"
+        );
+    });
 }
 
 async fn codex_kernel_post(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> Response {
