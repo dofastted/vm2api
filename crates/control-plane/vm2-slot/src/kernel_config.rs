@@ -917,6 +917,13 @@ pub fn resolve_slot_claude(
                         cc.clone()
                     }
                 }
+                // Docker mounts cli-home at the slot user's home, which can differ from /home/kincli.
+                None if matches!(dataplane, Some("wrap" | "cc"))
+                    && runtime_kind(vm) == RuntimeKind::Docker =>
+                {
+                    let bin = if wrap { "cli-node" } else { "cc-node" };
+                    format!("{}/.kin/{bin}", slot_home(vm, mode, env))
+                }
                 None => if wrap {
                     CONTAINER_CLI_NODE_BIN
                 } else {
@@ -1970,4 +1977,61 @@ pub fn kernel_json_text(
     opts: &KernelOpts,
 ) -> String {
     config_text(&plan_kernel_config(ctx, record, vm, previous, secret, opts).config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_uses_mounted_home_unless_host_supplies_bins() {
+        let env = SlotEnv::default();
+        let mut ctx = KernelCtx {
+            project_root: "",
+            env: &env,
+            routing_file: None,
+            model_policy_models: None,
+            process_arch: "x64",
+            dev_kvm: false,
+            vhost_vsock_usable: false,
+            crag_claude_version: "",
+            host: HostShape::default(),
+            privilege: Privilege {
+                root: false,
+                gid: 0,
+            },
+        };
+        let resolve = |vm: &JsValue, ctx: &KernelCtx<'_>| {
+            resolve_slot_claude(
+                vm,
+                &JsValue::Null,
+                ctx,
+                "",
+                None,
+                &ModeOpts::default(),
+                None,
+                None,
+            )
+            .bin
+        };
+        let default_vm = jsjson::parse(r#"{"runtime_type":"docker","dataplane":"wrap"}"#).unwrap();
+        let custom_vm = jsjson::parse(
+            r#"{"runtime_type":"docker","dataplane":"wrap","fingerprint":{"username":"demo_user"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(&default_vm, &ctx), "/home/kincli/.kin/cli-node");
+        assert_eq!(resolve(&custom_vm, &ctx), "/home/demo_user/.kin/cli-node");
+
+        let cc_vm = jsjson::parse(
+            r#"{"runtime_type":"docker","dataplane":"cc","fingerprint":{"username":"demo_user"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(&cc_vm, &ctx), "/home/demo_user/.kin/cc-node");
+
+        ctx.host.bins = Some((
+            "/opt/kin-live/cli-node".into(),
+            "/opt/kin-live/cc-node".into(),
+        ));
+        assert_eq!(resolve(&custom_vm, &ctx), "/opt/kin-live/cli-node");
+    }
 }
