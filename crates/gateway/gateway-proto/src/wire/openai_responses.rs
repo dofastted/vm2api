@@ -42,6 +42,7 @@ use gateway_ir::{
     extract_custom_tool_raw_input,
 };
 use http::{HeaderMap, StatusCode};
+use serde::Serialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -169,7 +170,7 @@ fn unix_timestamp_secs() -> u64 {
 fn qualify_namespaced_tool(namespace: Option<&str>, name: &str) -> String {
     let ns = namespace.map(str::trim).unwrap_or("");
     let n = name.trim();
-    if ns.is_empty() || n.is_empty() {
+    if ns.is_empty() || ns.eq_ignore_ascii_case("functions") || n.is_empty() {
         return n.to_owned();
     }
     let prefix = format!("{ns}__");
@@ -399,7 +400,7 @@ impl<'de> Visitor<'de> for ResponsesMapFactsSeed<'_> {
                 "tools" => {
                     map.next_value_seed(ResponsesToolsFactsSeed(&mut self.facts.has_tools))?;
                 }
-                "input" => {
+                "input" | "messages" => {
                     map.next_value_seed(ResponsesInputFactsSeed(self.facts))?;
                 }
                 _ => {
@@ -685,8 +686,13 @@ impl<'de> Visitor<'de> for SingleResponsesItemFactsSeed<'_> {
                     self.0.has_remote_images = true;
                 }
             }
-            "input_file" | "input_audio" | "output_audio" | "audio_url" | "video_url"
-            | "input_video" => {
+            "input_file"
+            | "input_audio"
+            | "output_audio"
+            | "audio_url"
+            | "video_url"
+            | "input_video"
+            | "input_video_reference" => {
                 self.0.has_media = true;
             }
             _ => {}
@@ -842,8 +848,13 @@ impl<'de> Visitor<'de> for SingleResponsesPartFactsSeed<'_> {
                     self.facts.has_remote_images = true;
                 }
             }
-            "input_file" | "input_audio" | "output_audio" | "audio_url" | "video_url"
-            | "input_video" => {
+            "input_file"
+            | "input_audio"
+            | "output_audio"
+            | "audio_url"
+            | "video_url"
+            | "input_video"
+            | "input_video_reference" => {
                 self.facts.has_media = true;
             }
             _ => {}
@@ -900,10 +911,15 @@ struct UnwrappedResponsesEnvelope {
     generate: Option<bool>,
 }
 
-fn unwrap_responses_envelope(root: &Value) -> Result<UnwrappedResponsesEnvelope, WireError> {
-    let outer = root.as_object().ok_or_else(|| {
-        WireError::InvalidRequest("OpenAI Responses payload must be a JSON object".into())
-    })?;
+fn unwrap_responses_envelope(root: Value) -> Result<UnwrappedResponsesEnvelope, WireError> {
+    let mut outer = match root {
+        Value::Object(m) => m,
+        _ => {
+            return Err(WireError::InvalidRequest(
+                "OpenAI Responses payload must be a JSON object".into(),
+            ));
+        }
+    };
 
     let outer_generate = outer.get("generate").and_then(Value::as_bool);
 
@@ -913,13 +929,15 @@ fn unwrap_responses_envelope(root: &Value) -> Result<UnwrappedResponsesEnvelope,
                 "unsupported Responses WebSocket message type {ws_type:?}"
             )));
         }
-        if let Some(inner_val) = outer.get("response") {
-            let inner = inner_val.as_object().ok_or_else(|| {
-                WireError::InvalidRequest(
-                    "`response.create` inner `response` must be an object".into(),
-                )
-            })?;
-            let mut merged = inner.clone();
+        if let Some(inner_val) = outer.remove("response") {
+            let mut merged = match inner_val {
+                Value::Object(m) => m,
+                _ => {
+                    return Err(WireError::InvalidRequest(
+                        "`response.create` inner `response` must be an object".into(),
+                    ));
+                }
+            };
             let gen_flag = merged
                 .get("generate")
                 .and_then(Value::as_bool)
@@ -933,17 +951,16 @@ fn unwrap_responses_envelope(root: &Value) -> Result<UnwrappedResponsesEnvelope,
                 generate: gen_flag,
             });
         }
-        let mut flat = outer.clone();
-        flat.remove("type");
+        outer.remove("type");
         return Ok(UnwrappedResponsesEnvelope {
-            payload: flat,
+            payload: outer,
             is_ws: true,
             generate: outer_generate,
         });
     }
 
     Ok(UnwrappedResponsesEnvelope {
-        payload: outer.clone(),
+        payload: outer,
         is_ws: false,
         generate: outer_generate,
     })
@@ -955,10 +972,12 @@ fn parse_responses_full(
 ) -> Result<NormalizedFlatRequest, WireError> {
     let root: Value = serde_json::from_slice(raw)?;
     let UnwrappedResponsesEnvelope {
-        payload: obj,
+        payload: raw_obj,
         is_ws: is_ws_envelope,
         generate: generate_flag,
-    } = unwrap_responses_envelope(&root)?;
+    } = unwrap_responses_envelope(root)?;
+    let merged_obj = super::merge_extra_body(&raw_obj)?;
+    let obj: &Map<String, Value> = merged_obj.as_ref();
 
     let model = obj
         .get("model")
@@ -1009,50 +1028,8 @@ fn parse_responses_full(
         .is_some_and(|s| !s.trim().is_empty());
     let is_warmup = generate_flag == Some(false);
 
-    if let Some(input_val) = obj.get("input").filter(|v| !v.is_null()) {
-        match input_val {
-            Value::String(s) => {
-                if s.is_empty() && !is_warmup && !has_prev_response_id {
-                    return Err(WireError::InvalidRequest(
-                        "`input` must not be empty".to_owned(),
-                    ));
-                }
-                preview.push_tail(s);
-                req.passthrough
-                    .extra_fields
-                    .insert("responses_input_was_string".to_owned(), Value::Bool(true));
-                if !s.is_empty() {
-                    push_anthropic_text_segments(
-                        FlatRole::User,
-                        s,
-                        None,
-                        None,
-                        false,
-                        req_mut(&mut req),
-                    );
-                }
-            }
-            Value::Array(items) => {
-                if items.is_empty() && !is_warmup && !has_prev_response_id {
-                    return Err(WireError::InvalidRequest(
-                        "`input` array must not be empty".to_owned(),
-                    ));
-                }
-                parse_responses_input_items(items, &mut req, &mut preview)?;
-            }
-            _ => {
-                return Err(WireError::InvalidRequest(
-                    "`input` must be a string or array of items".to_owned(),
-                ));
-            }
-        }
-    } else if !is_warmup && !has_prev_response_id {
-        return Err(WireError::InvalidRequest(
-            "`input` is required and must not be empty".to_owned(),
-        ));
-    }
-
-    // 3. `tools` & `tool_choice`
+    // 2a. Parse top-level `tools` & `tool_choice` before `input` so `additional_tools` /
+    // `configuration_update` items inside `input[]` merge cleanly on top of top-level declarations.
     if let Some(tools_val) = obj.get("tools").filter(|v| !v.is_null()) {
         let arr = tools_val
             .as_array()
@@ -1064,18 +1041,17 @@ fn parse_responses_full(
             parse_responses_tool_choice(tc_val, &mut req.passthrough.namespaced_tools)?;
     }
 
-    // 4. `GenerationParams`
-    if let Some(mot) = obj
-        .get("max_output_tokens")
-        .or_else(|| obj.get("max_tokens"))
-        .and_then(Value::as_u64)
+    // 2b. `GenerationParams` (parsed before `input[]` so `configuration_update` can override)
+    if let Some(mot) = super::parse_opt_u32(obj, "max_output_tokens")?
+        .or(super::parse_opt_u32(obj, "max_tokens")?)
+        .or(super::parse_opt_u32(obj, "max_completion_tokens")?)
     {
-        req.params.max_tokens = Some(mot.min(u32::MAX as u64) as u32);
+        req.params.max_tokens = Some(mot);
     }
-    if let Some(temp) = obj.get("temperature").and_then(Value::as_f64) {
+    if let Some(temp) = super::parse_opt_f64(obj, "temperature")? {
         req.params.temperature = Some(temp);
     }
-    if let Some(tp) = obj.get("top_p").and_then(Value::as_f64) {
+    if let Some(tp) = super::parse_opt_f64(obj, "top_p")? {
         req.params.top_p = Some(tp);
     }
     if let Some(ptc) = obj.get("parallel_tool_calls").and_then(Value::as_bool) {
@@ -1114,6 +1090,61 @@ fn parse_responses_full(
         .filter(|s| !s.is_empty())
     {
         req.params.service_tier = Some(CompactString::from(tier));
+    }
+    super::apply_cross_protocol_params(obj, &mut req)?;
+
+    // 3. `input` (or fallback `messages` when `input` is absent, e.g. omp 19.4 / mixed clients)
+    if let Some(input_val) = obj.get("input").filter(|v| !v.is_null()) {
+        match input_val {
+            Value::String(s) => {
+                if s.is_empty() && !is_warmup && !has_prev_response_id {
+                    return Err(WireError::InvalidRequest(
+                        "`input` must not be empty".to_owned(),
+                    ));
+                }
+                preview.push_tail(s);
+                req.passthrough
+                    .extra_fields
+                    .insert("responses_input_was_string".to_owned(), Value::Bool(true));
+                if !s.is_empty() {
+                    push_anthropic_text_segments(
+                        FlatRole::User,
+                        s,
+                        None,
+                        None,
+                        false,
+                        req_mut(&mut req),
+                    );
+                }
+            }
+            Value::Array(items) => {
+                if items.is_empty() && !is_warmup && !has_prev_response_id {
+                    return Err(WireError::InvalidRequest(
+                        "`input` array must not be empty".to_owned(),
+                    ));
+                }
+                parse_responses_input_items(items, &mut req, &mut preview)?;
+            }
+            _ => {
+                return Err(WireError::InvalidRequest(
+                    "`input` must be a string or array of items".to_owned(),
+                ));
+            }
+        }
+    } else if let Some(msgs_val) = obj.get("messages").filter(|v| !v.is_null()) {
+        let msgs = msgs_val.as_array().ok_or_else(|| {
+            WireError::InvalidRequest("`messages` must be a JSON array".to_owned())
+        })?;
+        if msgs.is_empty() && !is_warmup && !has_prev_response_id {
+            return Err(WireError::InvalidRequest(
+                "`messages` array must not be empty".to_owned(),
+            ));
+        }
+        parse_responses_input_items(msgs, &mut req, &mut preview)?;
+    } else if !is_warmup && !has_prev_response_id {
+        return Err(WireError::InvalidRequest(
+            "`input` is required and must not be empty".to_owned(),
+        ));
     }
 
     // 5. `PlatformPassthrough` & `session_key`
@@ -1173,24 +1204,34 @@ fn parse_responses_full(
             })
         });
 
-    for (k, v) in &obj {
+    for (k, v) in obj {
         if matches!(
             k.as_str(),
             "model"
                 | "instructions"
                 | "input"
+                | "messages"
                 | "tools"
                 | "tool_choice"
                 | "max_output_tokens"
                 | "max_tokens"
+                | "max_completion_tokens"
+                | "max_tokens_to_sample"
                 | "temperature"
                 | "top_p"
+                | "top_k"
+                | "frequency_penalty"
+                | "presence_penalty"
+                | "seed"
                 | "parallel_tool_calls"
                 | "service_tier"
+                | "speed"
                 | "prompt_cache_key"
                 | "previous_response_id"
                 | "include"
                 | "stream"
+                | "extra_body"
+                | "google"
         ) || super::is_reserved_internal_extra_key(k.as_str())
         {
             continue;
@@ -1274,12 +1315,50 @@ fn parse_responses_input_items(
                     continue;
                 }
 
+                if r_lower == "tool" {
+                    let call_id = iobj
+                        .get("tool_call_id")
+                        .or_else(|| iobj.get("call_id"))
+                        .or_else(|| iobj.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let tool_name = iobj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| call_names.get(call_id.as_str()).cloned());
+                    let (output_text, attachments) = extract_responses_tool_output(
+                        iobj.get("content").or_else(|| iobj.get("output")),
+                    )?;
+                    req.items.push(FlatItem {
+                        turn_index: 0,
+                        role: FlatRole::User,
+                        block: FlatBlock::ToolResult {
+                            call_id,
+                            tool_name,
+                            output_text,
+                            attachments,
+                            is_error: iobj
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            loaded_tools: Vec::new(),
+                        },
+                        block_boundary: true,
+                        cache_ttl: None,
+                        cache_scope: None,
+                        is_system_context: false,
+                        readonly_protected: false,
+                    });
+                    continue;
+                }
                 let flat_role = match r_lower.as_str() {
                     "assistant" => {
                         seen_assistant = true;
                         FlatRole::Assistant
                     }
-                    "user" | "tool" => FlatRole::User,
+                    "user" => FlatRole::User,
                     other => {
                         return Err(WireError::InvalidRequest(format!(
                             "input[{idx}]: unsupported message role {other:?}"
@@ -1464,6 +1543,163 @@ fn parse_responses_input_items(
                     readonly_protected: false,
                 });
             }
+            "additional_tools" => {
+                let mut incoming: Vec<FlatToolDef> = Vec::new();
+                if let Some(t_arr) = iobj.get("tools").and_then(Value::as_array) {
+                    parse_responses_tools(t_arr, &mut incoming)?;
+                } else if let Some(single) = iobj.get("tool") {
+                    parse_responses_tools(std::slice::from_ref(single), &mut incoming)?;
+                }
+                for new_tool in incoming {
+                    if let Some(existing) = req.tools.iter().find(|t| t.name == new_tool.name) {
+                        if existing.input_schema != new_tool.input_schema {
+                            return Err(WireError::InvalidRequest(format!(
+                                "additional_tools defines conflicting schema for tool `{}`",
+                                new_tool.name
+                            )));
+                        }
+                        // Identical schema -> idempotent dedup.
+                    } else {
+                        req.tools.push(new_tool);
+                    }
+                }
+            }
+            "configuration_update" => {
+                let cfg_obj = iobj
+                    .get("configuration")
+                    .or_else(|| iobj.get("config"))
+                    .and_then(Value::as_object)
+                    .unwrap_or(iobj);
+                if let Some(inst) = cfg_obj
+                    .get("instructions")
+                    .or_else(|| cfg_obj.get("system"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !seen_assistant {
+                        preview.push_system(inst);
+                    }
+                    let position = if req.items.is_empty() {
+                        DirectivePos::Leading
+                    } else {
+                        DirectivePos::AfterItem(req.items.len() - 1)
+                    };
+                    push_classified_directive(
+                        inst,
+                        DirectiveRole::System,
+                        position,
+                        false,
+                        seen_assistant,
+                        None,
+                        None,
+                        &mut req.directives,
+                    );
+                }
+                if let Some(tc_val) = cfg_obj.get("tool_choice").filter(|v| !v.is_null()) {
+                    req.tool_choice =
+                        parse_responses_tool_choice(tc_val, &mut req.passthrough.namespaced_tools)?;
+                }
+                if let Some(ptc) = cfg_obj.get("parallel_tool_calls").and_then(Value::as_bool) {
+                    req.params.parallel_tool_calls = Some(ptc);
+                }
+                if let Some(r_obj) = cfg_obj.get("reasoning").and_then(Value::as_object) {
+                    if let Some(eff) = r_obj
+                        .get("effort")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if matches!(
+                            eff.to_ascii_lowercase().as_str(),
+                            "none" | "off" | "disabled" | "0"
+                        ) {
+                            req.params.thinking = ThinkingMode::Disabled;
+                            req.params.effort = Some(CompactString::const_new("none"));
+                        } else {
+                            req.params.effort = Some(CompactString::from(eff));
+                            req.params.thinking = ThinkingMode::Level {
+                                level: CompactString::from(eff),
+                            };
+                        }
+                    }
+                } else if let Some(eff) = cfg_obj
+                    .get("reasoning_effort")
+                    .or_else(|| cfg_obj.get("effort"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if matches!(
+                        eff.to_ascii_lowercase().as_str(),
+                        "none" | "off" | "disabled" | "0"
+                    ) {
+                        req.params.thinking = ThinkingMode::Disabled;
+                        req.params.effort = Some(CompactString::const_new("none"));
+                    } else {
+                        req.params.effort = Some(CompactString::from(eff));
+                        req.params.thinking = ThinkingMode::Level {
+                            level: CompactString::from(eff),
+                        };
+                    }
+                }
+                if let Some(fmt_val) = cfg_obj
+                    .get("text")
+                    .and_then(Value::as_object)
+                    .and_then(|t| t.get("format"))
+                    .or_else(|| cfg_obj.get("response_format"))
+                    .filter(|v| !v.is_null())
+                {
+                    req.params.response_format = Some(fmt_val.clone());
+                }
+            }
+            "agent_message" => {
+                seen_assistant = true;
+                let is_trailing_item = idx + 1 == items.len();
+                let phase = iobj
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(CompactString::from);
+                if let Some(content) = iobj.get("content") {
+                    parse_responses_message_content(
+                        FlatRole::Assistant,
+                        Some(content),
+                        phase.as_ref(),
+                        seen_assistant,
+                        is_trailing_item,
+                        req,
+                        preview,
+                    )?;
+                } else if let Some(text) = iobj
+                    .get("text")
+                    .or_else(|| iobj.get("message"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    preview.push_assistant_tail_text(text, is_trailing_item);
+                    let start_len = req.items.len();
+                    push_anthropic_text_segments(
+                        FlatRole::Assistant,
+                        text,
+                        None,
+                        None,
+                        seen_assistant,
+                        req,
+                    );
+                    if let Some(p) = phase.as_ref() {
+                        for item in &mut req.items[start_len..] {
+                            if let FlatBlock::Text {
+                                phase: ref mut phase_slot,
+                                ..
+                            } = item.block
+                            {
+                                *phase_slot = Some(p.clone());
+                            }
+                        }
+                    }
+                }
+            }
             "input_image" | "output_image" | "input_file" | "input_audio" | "output_audio"
             | "audio_url" | "video_url" | "input_video" => {
                 if let Some(media) = parse_responses_media_part(itype, iobj) {
@@ -1483,6 +1719,8 @@ fn parse_responses_input_items(
             | "local_shell_call_output"
             | "computer_call_output"
             | "tool_search_output"
+            | "video_metadata_call_output"
+            | "video_read_call_output"
             | "web_search_call_output"
             | "mcp_call_output" => {
                 req.items.push(FlatItem {
@@ -1896,7 +2134,17 @@ fn parse_responses_message_content(
                             });
                         }
                     }
-                    "compaction" | "compaction_summary" | "compactionSummary" => {
+                    // A native reference is not a file attachment or a URL. Keep it
+                    // in sequence with the other content parts for Responses replay.
+                    "input_video_reference" if role != FlatRole::User => {
+                        return Err(WireError::InvalidRequest(
+                            "input_video_reference requires a user message".into(),
+                        ));
+                    }
+                    "input_video_reference"
+                    | "compaction"
+                    | "compaction_summary"
+                    | "compactionSummary" => {
                         req.items.push(FlatItem {
                             turn_index: 0,
                             role,
@@ -2025,7 +2273,10 @@ fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                         continue;
                     }
                     let mut def = build_responses_single_tool(ity, qname, iobj, inner);
-                    if !ns_name.is_empty() && !raw_name.is_empty() {
+                    if !ns_name.is_empty()
+                        && !ns_name.eq_ignore_ascii_case("functions")
+                        && !raw_name.is_empty()
+                    {
                         def.namespace = Some(CompactString::from(ns_name));
                         def.namespace_raw_name = Some(raw_name.to_owned());
                         def.namespace_description = ns_desc.clone();
@@ -2047,7 +2298,7 @@ fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                     .get("namespace")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("functions"));
                 let qname = qualify_namespaced_tool(ns, raw_name);
                 if qname.is_empty() {
                     return Err(WireError::InvalidRequest(format!(
@@ -2061,6 +2312,40 @@ fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                         def.namespace_raw_name = Some(raw_name.to_owned());
                     }
                 }
+                out.push(def);
+            }
+            "tool_search"
+                if tobj
+                    .get("execution")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.eq_ignore_ascii_case("client")) =>
+            {
+                let name = tobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tool_search")
+                    .to_owned();
+                let description = tobj
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let input_schema = tobj
+                    .get("parameters")
+                    .or_else(|| tobj.get("input_schema"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string" }
+                            },
+                            "required": ["query"]
+                        })
+                    });
+                let mut def = FlatToolDef::function(name, description, input_schema);
+                def.raw_server_spec = Some(tool_val.clone());
                 out.push(def);
             }
             _ => {
@@ -2117,7 +2402,8 @@ fn build_responses_single_tool(
                 "properties": {
                     "input": { "type": "string" }
                 },
-                "required": ["input"]
+                "required": ["input"],
+                "additionalProperties": false
             }),
             strict: None,
             defer_loading: false,
@@ -2598,17 +2884,18 @@ impl OpenAiResponsesStreamEncoder {
         self.response_id.clone()
     }
 
-    fn emit_event(&mut self, out: &mut BytesMut, event_type: &str, mut fields: Map<String, Value>) {
-        let seq = self.seq;
-        self.seq += 1;
-        fields.insert("type".to_owned(), Value::String(event_type.to_owned()));
-        fields.insert("sequence_number".to_owned(), Value::Number(seq.into()));
-        let val = Value::Object(fields);
-
+    #[inline]
+    fn write_typed_event_payload<T: Serialize>(
+        &self,
+        out: &mut BytesMut,
+        event_type: &str,
+        payload: &T,
+    ) {
+        use bytes::BufMut as _;
         if self.ws_bare_json {
-            if let Ok(bytes) = serde_json::to_vec(&val) {
-                out.extend_from_slice(&bytes);
-            } else {
+            let start = out.len();
+            if serde_json::to_writer(out.writer(), payload).is_err() {
+                out.truncate(start);
                 out.extend_from_slice(b"{}");
             }
             out.extend_from_slice(b"\n");
@@ -2616,13 +2903,22 @@ impl OpenAiResponsesStreamEncoder {
             out.extend_from_slice(b"event: ");
             out.extend_from_slice(event_type.as_bytes());
             out.extend_from_slice(b"\ndata: ");
-            if let Ok(bytes) = serde_json::to_vec(&val) {
-                out.extend_from_slice(&bytes);
-            } else {
+            let start = out.len();
+            if serde_json::to_writer(out.writer(), payload).is_err() {
+                out.truncate(start);
                 out.extend_from_slice(b"{}");
             }
             out.extend_from_slice(b"\n\n");
         }
+    }
+
+    fn emit_event(&mut self, out: &mut BytesMut, event_type: &str, mut fields: Map<String, Value>) {
+        let seq = self.seq;
+        self.seq += 1;
+        fields.insert("type".to_owned(), Value::String(event_type.to_owned()));
+        fields.insert("sequence_number".to_owned(), Value::Number(seq.into()));
+        let val = Value::Object(fields);
+        self.write_typed_event_payload(out, event_type, &val);
     }
 
     fn ensure_preamble(&mut self, out: &mut BytesMut) {
@@ -3175,15 +3471,30 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.emit_event(out, "response.reasoning_summary_part.added", part_added);
                 }
 
-                let mut delta_fields = Map::new();
-                delta_fields.insert("item_id".to_owned(), Value::String(item_id));
-                delta_fields.insert(
-                    "output_index".to_owned(),
-                    Value::Number(output_index.into()),
+                #[derive(Serialize)]
+                struct ReasoningSummaryDelta<'a> {
+                    item_id: &'a str,
+                    output_index: usize,
+                    summary_index: u32,
+                    delta: &'a str,
+                    #[serde(rename = "type")]
+                    event_type: &'static str,
+                    sequence_number: u64,
+                }
+                let seq = self.seq;
+                self.seq += 1;
+                self.write_typed_event_payload(
+                    out,
+                    "response.reasoning_summary_text.delta",
+                    &ReasoningSummaryDelta {
+                        item_id: &item_id,
+                        output_index,
+                        summary_index: 0,
+                        delta: &text,
+                        event_type: "response.reasoning_summary_text.delta",
+                        sequence_number: seq,
+                    },
                 );
-                delta_fields.insert("summary_index".to_owned(), Value::Number(0.into()));
-                delta_fields.insert("delta".to_owned(), Value::String(text));
-                self.emit_event(out, "response.reasoning_summary_text.delta", delta_fields);
             }
             FlatStreamEvent::SealedThinking { index, sealed } => {
                 match sealed {
@@ -3362,15 +3673,30 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     _ => unreachable!(),
                 };
 
-                let mut delta_fields = Map::new();
-                delta_fields.insert("item_id".to_owned(), Value::String(item_id));
-                delta_fields.insert(
-                    "output_index".to_owned(),
-                    Value::Number(output_index.into()),
+                #[derive(Serialize)]
+                struct OutputTextDelta<'a> {
+                    item_id: &'a str,
+                    output_index: usize,
+                    content_index: u32,
+                    delta: &'a str,
+                    #[serde(rename = "type")]
+                    event_type: &'static str,
+                    sequence_number: u64,
+                }
+                let seq = self.seq;
+                self.seq += 1;
+                self.write_typed_event_payload(
+                    out,
+                    "response.output_text.delta",
+                    &OutputTextDelta {
+                        item_id: &item_id,
+                        output_index,
+                        content_index: 0,
+                        delta: &text,
+                        event_type: "response.output_text.delta",
+                        sequence_number: seq,
+                    },
                 );
-                delta_fields.insert("content_index".to_owned(), Value::Number(0.into()));
-                delta_fields.insert("delta".to_owned(), Value::String(text));
-                self.emit_event(out, "response.output_text.delta", delta_fields);
             }
             FlatStreamEvent::ToolCallStart {
                 index,
@@ -3503,34 +3829,53 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 } else {
                     None
                 };
+                #[derive(Serialize)]
+                struct ToolArgsDeltaFrame<'a> {
+                    item_id: &'a str,
+                    output_index: usize,
+                    delta: &'a str,
+                    #[serde(rename = "type")]
+                    event_type: &'static str,
+                    sequence_number: u64,
+                }
                 match maybe_delta {
                     Some(PendingToolDelta::Function {
                         item_id,
                         output_index,
                         delta: piece,
                     }) => {
-                        let mut delta = Map::new();
-                        delta.insert("item_id".to_owned(), Value::String(item_id));
-                        delta.insert(
-                            "output_index".to_owned(),
-                            Value::Number(output_index.into()),
+                        let seq = self.seq;
+                        self.seq += 1;
+                        self.write_typed_event_payload(
+                            out,
+                            "response.function_call_arguments.delta",
+                            &ToolArgsDeltaFrame {
+                                item_id: &item_id,
+                                output_index,
+                                delta: &piece,
+                                event_type: "response.function_call_arguments.delta",
+                                sequence_number: seq,
+                            },
                         );
-                        delta.insert("delta".to_owned(), Value::String(piece));
-                        self.emit_event(out, "response.function_call_arguments.delta", delta);
                     }
                     Some(PendingToolDelta::Custom {
                         item_id,
                         output_index,
                         delta: piece,
                     }) => {
-                        let mut delta = Map::new();
-                        delta.insert("item_id".to_owned(), Value::String(item_id));
-                        delta.insert(
-                            "output_index".to_owned(),
-                            Value::Number(output_index.into()),
+                        let seq = self.seq;
+                        self.seq += 1;
+                        self.write_typed_event_payload(
+                            out,
+                            "response.custom_tool_call_input.delta",
+                            &ToolArgsDeltaFrame {
+                                item_id: &item_id,
+                                output_index,
+                                delta: &piece,
+                                event_type: "response.custom_tool_call_input.delta",
+                                sequence_number: seq,
+                            },
                         );
-                        delta.insert("delta".to_owned(), Value::String(piece));
-                        self.emit_event(out, "response.custom_tool_call_input.delta", delta);
                     }
                     None => {}
                 }

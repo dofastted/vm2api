@@ -339,7 +339,7 @@ impl PlatformBuilder for CodexOAuthBuilder {
             self.unfit_cache.as_deref(),
             target_scope,
             force_compatible_tools,
-        );
+        )?;
         let tool_choice = build_responses_tool_choice(draft, !tools.is_empty());
         let responses_lite = has_codex_responses_lite_header(
             &self.envelope_config.inbound_headers,
@@ -858,7 +858,7 @@ pub(crate) fn build_codex_function_tools(
     unfit_cache: Option<&UnfitFeatureCache>,
     target_scope: &str,
     force_strict_false: bool,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, BuildError> {
     let mut out: Vec<Value> = Vec::with_capacity(draft.tools().len());
     let mut ns_positions: HashMap<CompactString, usize> = HashMap::new();
     for tool in draft.tools() {
@@ -899,6 +899,10 @@ pub(crate) fn build_codex_function_tools(
                     let prefix = format!("{ns}__");
                     trimmed_name.strip_prefix(&prefix).unwrap_or(trimmed_name)
                 });
+            if !tool.custom_tool {
+                let _ =
+                    crate::normalize_outbound_tool_input_schema(trimmed_name, &tool.input_schema)?;
+            }
             if let Some(inner_val) = flat_tool_to_responses_value_inner(
                 tool,
                 raw_name,
@@ -932,6 +936,9 @@ pub(crate) fn build_codex_function_tools(
             continue;
         }
 
+        if !tool.custom_tool {
+            let _ = crate::normalize_outbound_tool_input_schema(trimmed_name, &tool.input_schema)?;
+        }
         if let Some(fn_val) = flat_tool_to_responses_value_inner(
             tool,
             upstream_name,
@@ -944,7 +951,7 @@ pub(crate) fn build_codex_function_tools(
             out.push(fn_val);
         }
     }
-    out
+    Ok(out)
 }
 
 fn flat_tool_to_responses_value_inner(
@@ -1361,12 +1368,19 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                             sealed.as_ref(),
                             slot_ctx,
                         ) {
-                            flush_user(
-                                &mut input,
-                                &mut pending_user_parts,
-                                &mut promoted_tool_attachments,
-                            );
-                            input.push(opaque_val);
+                            // Unlike standalone replay items, references belong inside message.content.
+                            if opaque_val.get("type").and_then(Value::as_str)
+                                == Some("input_video_reference")
+                            {
+                                pending_user_parts.push(opaque_val);
+                            } else {
+                                flush_user(
+                                    &mut input,
+                                    &mut pending_user_parts,
+                                    &mut promoted_tool_attachments,
+                                );
+                                input.push(opaque_val);
+                            }
                         }
                     }
                     FlatBlock::ToolCall { .. } | FlatBlock::InlineToolOp(_) => {}
@@ -2575,7 +2589,162 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
             return Ok(());
         }
 
+        if let Some(ev_name) = event.map(str::trim)
+            && matches!(
+                ev_name,
+                "response.output_text.delta"
+                    | "response.reasoning_summary_text.delta"
+                    | "response.reasoning_text.delta"
+                    | "response.function_call_arguments.delta"
+                    | "response.custom_tool_call_input.delta"
+            )
+        {
+            #[derive(Deserialize)]
+            struct FastRespDelta<'a> {
+                #[serde(rename = "type", default, borrow)]
+                event_type: Option<std::borrow::Cow<'a, str>>,
+                #[serde(default)]
+                output_index: Option<u64>,
+                #[serde(default, borrow)]
+                item_id: Option<std::borrow::Cow<'a, str>>,
+                #[serde(default, borrow)]
+                delta: Option<std::borrow::Cow<'a, str>>,
+            }
+            if let Ok(frame) = serde_json::from_str::<FastRespDelta<'_>>(trimmed)
+                && frame
+                    .event_type
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ev_name)
+                    == ev_name
+            {
+                self.saw_stream_activity = true;
+                let idx_key = frame.output_index.map(|i| format!("out:{i}"));
+                let id_key = frame
+                    .item_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|id| format!("id:{id}"));
+                match ev_name {
+                    "response.output_text.delta" => {
+                        if let Some(delta) = frame.delta
+                            && !delta.is_empty()
+                        {
+                            if let Some(open_idx) = self.open_tool_slot {
+                                self.close_tool_slot(open_idx, out);
+                                self.flush_waiting_tools(false, out);
+                            }
+                            self.ensure_message_started(out);
+                            let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                            let slot = &mut self.text_slots[t_idx];
+                            slot.streamed_text.push_str(&delta);
+                            if slot.phase.is_some() {
+                                slot.phase_emitted = true;
+                            }
+                            out.push(FlatStreamEvent::TextDelta {
+                                index: slot.flat_index,
+                                text: delta.into_owned(),
+                                phase: slot.phase.clone(),
+                            });
+                        }
+                        return Ok(());
+                    }
+                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                        if let Some(delta) = frame.delta
+                            && !delta.is_empty()
+                        {
+                            if let Some(open_idx) = self.open_tool_slot {
+                                self.close_tool_slot(open_idx, out);
+                                self.flush_waiting_tools(false, out);
+                            }
+                            self.ensure_message_started(out);
+                            let r_idx = self
+                                .bind_reasoning_slot(&[idx_key, id_key], frame.item_id.as_deref());
+                            let slot = &mut self.reasoning_slots[r_idx];
+                            if !slot.started {
+                                slot.started = true;
+                                out.push(FlatStreamEvent::ThinkingStart {
+                                    index: slot.flat_index,
+                                    item_id: slot.item_id.clone(),
+                                });
+                            }
+                            slot.emitted_delta = true;
+                            slot.streamed_summary.push_str(&delta);
+                            out.push(FlatStreamEvent::ThinkingDelta {
+                                index: slot.flat_index,
+                                text: delta.into_owned(),
+                            });
+                        }
+                        return Ok(());
+                    }
+                    "response.function_call_arguments.delta"
+                    | "response.custom_tool_call_input.delta" => {
+                        let is_custom = ev_name == "response.custom_tool_call_input.delta";
+                        let slot_idx = self.bind_tool_slot(
+                            &[idx_key, id_key],
+                            frame.output_index,
+                            None,
+                            None,
+                            None,
+                            Some(is_custom),
+                        );
+                        let delta = frame.delta.as_deref().unwrap_or("");
+                        if self.open_tool_slot.is_none() || self.open_tool_slot == Some(slot_idx) {
+                            self.open_tool_slot = Some(slot_idx);
+                            self.ensure_tool_started(slot_idx, out);
+                            if !delta.is_empty() {
+                                self.emit_tool_raw_piece(slot_idx, delta, out);
+                            }
+                        } else if !delta.is_empty() {
+                            self.tool_slots[slot_idx].buffered_raw_args.push_str(delta);
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let val: Value = serde_json::from_str(trimmed)?;
+        self.decode_parsed_value(event, &val, out)
+    }
+
+    fn finish(&mut self, _out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
+        if self.saw_stream_activity && !self.terminated {
+            // Iron Rule 6: NEVER synthesize a fake Stop event on truncated streams!
+            // Fail closed at EOF so streaming callers record `incomplete` instead of `verified`.
+            return Err(DecodeError::MalformedFrame(
+                "truncated Responses SSE stream: missing terminal response event".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn decode_json_events(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
+        if val.get("type").and_then(Value::as_str) == Some("response.completed") {
+            self.decode_parsed_value(Some("response.completed"), val, out)?;
+        } else {
+            let wrapped = json!({
+                "type": "response.completed",
+                "response": val,
+            });
+            self.decode_parsed_value(Some("response.completed"), &wrapped, out)?;
+        }
+        self.finish(out)
+    }
+}
+
+impl ResponsesUpstreamEventDecoder {
+    fn decode_parsed_value(
+        &mut self,
+        event: Option<&str>,
+        val: &Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
         let ev_type = val
             .get("type")
             .and_then(Value::as_str)
@@ -2775,18 +2944,18 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                 if let Some(open_idx) = self.open_tool_slot {
                     self.close_tool_slot(open_idx, out);
                 }
-                let err = extract_responses_stream_error(&val);
+                let err = extract_responses_stream_error(val);
                 self.terminated = true;
                 out.push(FlatStreamEvent::Error(err));
             }
             "response.completed" | "response.done" | "response.incomplete" => {
-                let resp = val.get("response").unwrap_or(&val);
+                let resp = val.get("response").unwrap_or(val);
                 let status_str = resp.get("status").and_then(Value::as_str).unwrap_or("");
                 if status_str == "failed" || resp.get("error").is_some_and(|e| !e.is_null()) {
                     if let Some(open_idx) = self.open_tool_slot {
                         self.close_tool_slot(open_idx, out);
                     }
-                    let err = extract_responses_stream_error(&val);
+                    let err = extract_responses_stream_error(val);
                     self.terminated = true;
                     out.push(FlatStreamEvent::Error(err));
                     return Ok(());
@@ -2827,17 +2996,6 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
             _ => {}
         }
 
-        Ok(())
-    }
-
-    fn finish(&mut self, _out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
-        if self.saw_stream_activity && !self.terminated {
-            // Iron Rule 6: NEVER synthesize a fake Stop event on truncated streams!
-            // Fail closed at EOF so streaming callers record `incomplete` instead of `verified`.
-            return Err(DecodeError::MalformedFrame(
-                "truncated Responses SSE stream: missing terminal response event".to_owned(),
-            ));
-        }
         Ok(())
     }
 }
@@ -3035,6 +3193,97 @@ mod tests {
         FlatItem, FlatResultCollector, NormalizedFlatRequest, ReminderWrapper, RoutingFacts,
         TargetChannel, WireProtocol,
     };
+
+    #[test]
+    fn responses_video_references_stay_in_user_content() {
+        use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+        let parser = OpenAiResponsesWireParser;
+        for (execution, id_field, id) in [
+            ("client", "video_id", "clip"),
+            ("server", "file_id", "file-clip"),
+        ] {
+            let reference = json!({"type":"input_video_reference","execution":execution,
+                (id_field):id,"prompt_cache_breakpoint":{"mode":"explicit"}});
+            let content = json!([{"type":"input_text","text":"before"}, reference,
+                {"type":"input_text","text":"after"}]);
+            let tools = json!([{"type":"video_read","execution":execution}]);
+            let raw = serde_json::to_vec(&json!({"model":"gpt-6.3-astra","tools":tools,
+                "input":[{"role":"user","content":content}]}))
+            .unwrap();
+            let headers = HeaderMap::new();
+            let mut req = parser.parse(&raw, &headers).unwrap();
+            req.after_parse();
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let ctx = SlotContext::new(TargetChannel::CodexOAuth, "video-slot");
+            let payload = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap().payload;
+            assert_eq!(payload.input.len(), 1);
+            assert_eq!(payload.input[0]["content"], content);
+            assert_eq!(serde_json::to_value(payload.tools).unwrap(), tools);
+            assert!(parser.extract_facts(&raw, &headers).unwrap().has_media);
+            let mut switched = ctx;
+            switched.slot_switched = true;
+            let retry = CodexOAuthBuilder::new()
+                .fill(&draft, &switched)
+                .unwrap()
+                .payload;
+            assert!(
+                !serde_json::to_string(&retry.input)
+                    .unwrap()
+                    .contains("input_video_reference")
+            );
+        }
+    }
+
+    #[test]
+    fn responses_video_reference_preserves_following_directive() {
+        use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+        let reference =
+            json!({"type":"input_video_reference","execution":"client","video_id":"clip"});
+        let raw = serde_json::to_vec(&json!({"model":"gpt-6.3-astra","input":[
+            {"role":"user","content":"start"},
+            {"role":"assistant","content":"ready"},
+            {"role":"user","content":[reference]},
+            {"role":"developer","content":"only report the colors"},
+            {"role":"user","content":"go"}
+        ]}))
+        .unwrap();
+        let mut req = OpenAiResponsesWireParser
+            .parse(&raw, &HeaderMap::new())
+            .unwrap();
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "video-slot");
+        let payload = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap().payload;
+        assert_eq!(payload.input[2]["content"][0], reference);
+        assert_eq!(payload.input[3]["role"], "developer");
+        assert_eq!(
+            payload.input[3]["content"][0]["text"],
+            "only report the colors"
+        );
+        assert_eq!(payload.input[4]["content"][0]["text"], "go");
+    }
+
+    #[test]
+    fn responses_video_tool_outputs_replay_as_user_items() {
+        use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+        for name in ["video_metadata_call", "video_read_call"] {
+            let call = json!({"type":name,"call_id":"vc_1","video_id":"clip"});
+            let result = json!({"type":format!("{name}_output"),"call_id":"vc_1","output":[]});
+            let raw = serde_json::to_vec(&json!({"model":"gpt-6.3-astra",
+                "input":[{"role":"user","content":"inspect clip"},call,result]}))
+            .unwrap();
+            let mut req = OpenAiResponsesWireParser
+                .parse(&raw, &HeaderMap::new())
+                .unwrap();
+            req.after_parse();
+            assert_eq!(req.items.last().unwrap().role, FlatRole::User);
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let ctx = SlotContext::new(TargetChannel::CodexOAuth, "video-slot");
+            let payload = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap().payload;
+            assert_eq!(payload.input[1], call);
+            assert_eq!(payload.input[2], result);
+        }
+    }
 
     #[test]
     fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer_and_envelope()

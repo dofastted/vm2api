@@ -123,6 +123,20 @@ struct State {
     pending: HashMap<String, usize>,
 }
 
+impl State {
+    fn cache_publication(&mut self, key: String, cached: Cached) {
+        self.order
+            .retain(|entry| entry != &key && self.published.contains_key(entry));
+        self.published.insert(key.clone(), cached);
+        self.order.push_back(key);
+        if self.published.len() > MAX_PUBLISHED_CACHE_ENTRIES {
+            if let Some(old) = self.order.pop_front() {
+                self.published.remove(&old);
+            }
+        }
+    }
+}
+
 /// `CUSTOM_STATUS_SCRIPT` (vm/kvm-crag-subscription.mjs:134): the custom-erofs guest's
 /// read-only check of the projected subscription (`kvmCragSubscriptionStatusCommand`).
 pub const CUSTOM_STATUS_SCRIPT: &str = "import ctypes, hashlib, json, os, re, sys\nROOT, RUN = \"/run/vm2api-crag\", \"/run/kin\"\nclass StatFs(ctypes.Structure):\n    _fields_ = [(\"f_type\", ctypes.c_long), (\"_pad\", ctypes.c_byte * 256)]\ndef fs_magic(p):\n    s = StatFs()\n    if ctypes.CDLL(None).statfs(p.encode(), ctypes.byref(s)) != 0: raise OSError()\n    return int(s.f_type) & 0xffffffff\ndef mount_opts(target):\n    found = None\n    for line in open(\"/proc/self/mountinfo\", encoding=\"utf8\"):\n        f = line.split()\n        if len(f) < 6: continue\n        m = re.sub(r\"\\\\([0-7]{3})\", lambda g: chr(int(g.group(1), 8)), f[4])\n        if m == target: found = set(f[5].split(\",\"))\n    return found\ndef same_dir(a, b):\n    sa, sb = os.stat(a, follow_symlinks=False), os.stat(b, follow_symlinks=False)\n    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)\ntry:\n    if os.geteuid() != 0 or fs_magic(ROOT) != 0x01021994: raise ValueError()\n    lic, host = ROOT + \"/license\", ROOT + \"/host\"\n    for src, dst in ((lic, RUN + \"/crag-license\"), (host, RUN + \"/crag-host\")):\n        if \"ro\" not in (mount_opts(dst) or set()) or not same_dir(src, dst): raise ValueError()\n    if os.path.lexists(host + \"/sync-pending\") or os.path.lexists(lic + \"/sync-pending\"): raise ValueError()\n    fd = os.open(lic + \"/device.json\", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n    try: dev = json.loads(os.read(fd, 65537))\n    finally: os.close(fd)\n    mid = open(\"/etc/machine-id\", encoding=\"ascii\").read(64).strip()\n    exp_mid = sys.argv[1] if len(sys.argv) > 1 else None\n    exp_vm = sys.argv[2] if len(sys.argv) > 2 else None\n    if not re.fullmatch(r\"[a-f0-9]{32}\", mid): raise ValueError()\n    if dev.get(\"machine_id_hash\") != hashlib.sha256(mid.encode()).hexdigest(): raise ValueError()\n    if exp_mid is not None and exp_mid != mid: raise ValueError()\n    if exp_vm is not None and exp_vm != dev.get(\"vm_id\"): raise ValueError()\n    print('{\"ok\":true}')\nexcept Exception:\n    sys.stderr.write(\"CRAG guest subscription projection failed\\n\")\n    sys.exit(1)";
@@ -200,6 +214,7 @@ impl KvmProjection {
         let rt = vm.get("runtime");
         js::stringify(&json!([
             self.root.to_string_lossy(),
+            vm.get("node_id"),
             vm.get("id"),
             rt.and_then(|r| r.get("container_id"))
                 .filter(|v| js::truthy(Some(v)))
@@ -578,7 +593,7 @@ impl KvmProjection {
                 if s.root_gens.get(&self.root).copied().unwrap_or(0) == root_gen
                     && s.slot_gens.get(&slot).copied().unwrap_or(0) == slot_gen
                 {
-                    s.published.insert(
+                    s.cache_publication(
                         cache_key.clone(),
                         Cached {
                             digest,
@@ -586,14 +601,6 @@ impl KvmProjection {
                             slot_gen,
                         },
                     );
-                    s.order.push_back(cache_key.clone());
-                    if s.published.len() > MAX_PUBLISHED_CACHE_ENTRIES {
-                        while let Some(old) = s.order.pop_front() {
-                            if s.published.remove(&old).is_some() {
-                                break;
-                            }
-                        }
-                    }
                 }
                 Ok(true)
             }
@@ -615,8 +622,51 @@ impl KvmProjection {
         self.publish_local(vm, force, true).await
     }
 
-    /// `publishLocalKvmCragLicense` (S1 or U1).
+    /// `publishKvmCragLicense` for local and custom-erofs node slots (S1 or U1).
     pub async fn publish_license(&self, vm: &Value, force: bool) -> CragResult<bool> {
+        if js::truthy(vm.get("node_id")) && is_kvm_runtime(vm) && (self.is_custom)(vm) {
+            return self
+                .queued(vm, async {
+                    let key = self.cache_key(vm, true);
+                    let Some(files) = self.files.kvm_license(vm)? else {
+                        self.st().published.remove(&key);
+                        return Ok(false);
+                    };
+                    let universal = is_universal(&files);
+                    let digest = files_digest(&files, universal);
+                    if !force
+                        && self
+                            .st()
+                            .published
+                            .get(&key)
+                            .is_some_and(|cached| cached.digest == digest)
+                    {
+                        return Ok(true);
+                    }
+                    self.st().published.remove(&key);
+                    self.project_via_agent(
+                        vm,
+                        if universal {
+                            "publish-universal"
+                        } else {
+                            "publish"
+                        },
+                        Some(&files),
+                        force,
+                    )
+                    .await?;
+                    self.st().cache_publication(
+                        key,
+                        Cached {
+                            digest,
+                            root_gen: 0,
+                            slot_gen: 0,
+                        },
+                    );
+                    Ok(true)
+                })
+                .await;
+        }
         self.publish_local(vm, force, false).await
     }
 
@@ -707,4 +757,152 @@ fn agent_universal_synced(status: &Value, permit: &str) -> bool {
     l.get("registration.code").and_then(Value::as_str) == Some(sha(permit).as_str())
         && l.get("device.json").is_none()
         && h.as_object().is_some_and(|o| o.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeTransport {
+        machine_id: String,
+        ops: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl GuestTransport for FakeTransport {
+        fn running<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, ExecResult> {
+            Box::pin(async {
+                ExecResult {
+                    ok: true,
+                    code: Some(0),
+                    stdout: "true".into(),
+                    stderr: String::new(),
+                }
+            })
+        }
+        fn guest_python<'a>(
+            &'a self,
+            _vm: &'a Value,
+            _script: &'a str,
+            _args: &'a [String],
+            _input: Option<&'a str>,
+            _timeout_ms: u64,
+        ) -> BoxFut<'a, ExecResult> {
+            Box::pin(async { ExecResult::default() })
+        }
+        fn agent<'a>(
+            &'a self,
+            _vm: &'a Value,
+            op: &'a str,
+            params: Value,
+        ) -> BoxFut<'a, AgentResult> {
+            let op = op.to_owned();
+            Box::pin(async move {
+                self.ops.lock().unwrap().push((op.clone(), params));
+                match op.as_str() {
+                    "status" => AgentResult {
+                        ok: true,
+                        error: String::new(),
+                        result: json!({
+                            "tmpfs_ok": true,
+                            "machine_id": self.machine_id,
+                        }),
+                    },
+                    _ => AgentResult {
+                        ok: true,
+                        error: String::new(),
+                        result: json!({}),
+                    },
+                }
+            })
+        }
+    }
+
+    struct DynamicFiles(Mutex<Option<Value>>);
+
+    impl GuestFiles for DynamicFiles {
+        fn subscription_files(&self, _vm: &Value) -> CragResult<Option<Value>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn kvm_license(&self, _vm: &Value) -> CragResult<Option<Value>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_custom_kvm_publish_dedupes_invalidates_and_supports_universal() {
+        let machine_id = "abcdef0123456789abcdef0123456789";
+        let device = json!({
+            "vm_id": "vm-node-1",
+            "machine_id_hash": sha(machine_id),
+        })
+        .to_string();
+        let s1_files = json!({
+            "device": device,
+            "permit": "CRAGL1.permit",
+            "hostId": "host-1",
+            "entitlement": "CRAGS1.ent",
+        });
+
+        let transport = Arc::new(FakeTransport {
+            machine_id: machine_id.to_owned(),
+            ops: Mutex::new(Vec::new()),
+        });
+        let files = Arc::new(DynamicFiles(Mutex::new(Some(s1_files.clone()))));
+        let mut proj = KvmProjection::new(
+            Path::new("/tmp/vm2-crag-test"),
+            transport.clone(),
+            files.clone(),
+            GuestScripts {
+                subscription: String::new(),
+                license: String::new(),
+            },
+        );
+        proj.is_custom = Arc::new(|_| true);
+
+        let vm = json!({
+            "id": "vm-node-1",
+            "node_id": "node-a",
+            "kernel": "crag-debian13",
+            "runtime": { "type": "kvm", "container_id": "cid-1", "started_at": "t1" },
+            "fingerprint": { "guest_machine_id": machine_id },
+        });
+
+        // 1. First publish sends status, block(host), publish(license), publish(host).
+        assert!(proj.publish_license(&vm, false).await.unwrap());
+        let first_count = transport.ops.lock().unwrap().len();
+        assert_eq!(first_count, 4);
+
+        // 2. Unchanged grants with force=false hit cache.
+        assert!(proj.publish_license(&vm, false).await.unwrap());
+        assert_eq!(transport.ops.lock().unwrap().len(), first_count);
+
+        // 3. force=true bypasses cache.
+        assert!(proj.publish_license(&vm, true).await.unwrap());
+        let after_force = transport.ops.lock().unwrap().len();
+        assert_eq!(after_force, first_count + 4);
+
+        // 4. Disappearing grants invalidate cache; reappearing grants re-send even with force=false.
+        *files.0.lock().unwrap() = None;
+        assert!(!proj.publish_license(&vm, false).await.unwrap());
+        *files.0.lock().unwrap() = Some(s1_files);
+        assert!(proj.publish_license(&vm, false).await.unwrap());
+        let after_reappear = transport.ops.lock().unwrap().len();
+        assert_eq!(after_reappear, after_force + 4);
+
+        // 5. Different node_id uses distinct cache key.
+        let mut vm_node_b = vm.clone();
+        vm_node_b["node_id"] = json!("node-b");
+        assert!(proj.publish_license(&vm_node_b, false).await.unwrap());
+        let after_node_b = transport.ops.lock().unwrap().len();
+        assert_eq!(after_node_b, after_reappear + 4);
+
+        // 6. Universal U1 license uses clear(host) + publish_universal(license).
+        *files.0.lock().unwrap() = Some(json!({ "permit": "CRAGU1.universal" }));
+        assert!(proj.publish_license(&vm, false).await.unwrap());
+        let ops: Vec<String> = transport.ops.lock().unwrap()[after_node_b..]
+            .iter()
+            .map(|(op, _)| op.clone())
+            .collect();
+        assert_eq!(ops, vec!["status", "clear", "publish_universal"]);
+    }
 }

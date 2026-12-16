@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
+aho-corasick.workspace = true
 compact_str.workspace = true
 dashmap.workspace = true
 gateway-ir.workspace = true

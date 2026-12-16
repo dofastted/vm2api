@@ -7,6 +7,7 @@ import type {
   VmClosedWindow,
 } from '@/types/panel-vm'
 import { fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
+import { isCodexVm } from '@/lib/vm-kind'
 
 function num(v: unknown): number {
   const n = Number(v)
@@ -359,6 +360,30 @@ export function vmTotalRequests(vm: Vm, accounts?: UsageAccountRow[]): number {
   )
 }
 
+export function sumVmLifetimeUsage(vms: Vm[], accounts?: UsageAccountRow[]) {
+  const seen = new Set<string>()
+  let cost = 0
+  let tokens = 0
+  for (const vm of vms) {
+    const lifecycleId = shouldUseLifecycleTotals(vm)
+      ? vm.credential_lifecycle?.lifecycle_id
+      : null
+    const accountKey = isCodexVm(vm)
+      ? `openai:${vm.org_uuid || vm.id}`
+      : vm.account_uuid || vm.id
+    const key = lifecycleId
+      ? `lifecycle:${lifecycleId}`
+      : vm.lifetime_usage
+        ? `account:${accountKey}`
+        : null
+    if (key && seen.has(key)) continue
+    if (key) seen.add(key)
+    cost += vmTotalCost(vm, accounts)
+    tokens += vmTotalTokens(vm, accounts)
+  }
+  return { cost, tokens }
+}
+
 /** 将生命周期毫秒时长格式化为紧凑中文时长（如 `3天4时` / `2时15分` / `45分`）。 */
 export function formatLifecycleDuration(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return '—'
@@ -395,6 +420,12 @@ export function credentialLifecycleTooltip(
   parts.push(`${fmtNum(num(lc.total_tokens))} tok`)
   parts.push(fmtUsd(num(lc.total_cost), 2))
   return parts.join(' · ')
+}
+
+export function vmLifetimeCostTooltip(vm: Vm): string {
+  return vm.credential_lifecycle
+    ? credentialLifecycleTooltip(vm.credential_lifecycle)
+    : '单凭证全生命周期总消耗（按官方 API 列表价估算）'
 }
 
 export type VmLedgerRow = {

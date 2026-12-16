@@ -773,17 +773,23 @@ impl vm2_panel::backup::RestoreHook for FullReload {
             tracing::warn!(error = %e, "[backup-restore] slot mirror reconcile failed");
         }
         self.store.cache().clear_all_local("backup_restore");
-        let prefixes: Vec<String> = vec![
-            "api_keys".into(),
-            "settings".into(),
-            "proxies".into(),
-            "vms".into(),
-            "routing".into(),
-            "scheduler_pools".into(),
-            "scheduler_pool_members".into(),
-            "users".into(),
-            "accounts".into(),
-        ];
+        // The cache domains of the restored tables (real key prefixes, not table names).
+        let prefixes = vm2_store::cache::topology_prefixes(&[
+            "api_keys",
+            "api_key_pool_bindings",
+            "settings",
+            "proxies",
+            "vms",
+            "vm_pools",
+            "scheduler_pools",
+            "scheduler_pool_members",
+            "users",
+            "groups",
+            "accounts",
+            "refusal_session_blocks",
+            "refusal_device_blocks",
+            "refusal_guards",
+        ]);
         let _ = self
             .gateway_store
             .cache

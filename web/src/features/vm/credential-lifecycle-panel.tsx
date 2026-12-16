@@ -90,6 +90,9 @@ export function CredentialLifecycleStrip({
         {fmtNum(reqs)} 请求
         {reqs > 0 ? ` (${successRateText(reqs, ok)})` : ''}
       </span>
+      <span className='tabular-nums'>
+        累计消耗 {fmtUsd(Number(lifecycle.total_cost || 0), 2)}
+      </span>
       {refreshCount > 0 ? (
         <span className='tabular-nums'>
           刷新 {refreshCount}次

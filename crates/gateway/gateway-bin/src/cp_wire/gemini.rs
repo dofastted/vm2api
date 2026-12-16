@@ -97,6 +97,43 @@ fn to_serde_obj(o: &vm2_slot::jscompat_local::json::JsObject) -> Value {
     vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(o.clone()))
 }
 
+fn to_js_obj(v: &Value) -> Option<vm2_slot::jscompat_local::json::JsObject> {
+    match vm2_slot::json_bridge::from_serde(v) {
+        vm2_slot::jscompat_local::json::JsValue::Object(o) => Some(o),
+        _ => None,
+    }
+}
+
+fn proxy_spec_obj(v: &Value) -> Option<vm2_slot::jscompat_local::json::JsObject> {
+    let mut o = to_js_obj(v)?;
+    if !o.get("scheme").is_some_and(|s| s.truthy())
+        && let Some(kind) = o.get("kind").filter(|k| k.truthy()).cloned()
+    {
+        o.set("scheme", kind);
+    }
+    Some(o)
+}
+
+fn run_cp<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<T> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Some(tokio::task::block_in_place(|| h.block_on(f)))
+        }
+        _ => std::thread::scope(|sc| {
+            sc.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .map(|rt| rt.block_on(f))
+            })
+            .join()
+            .ok()
+            .flatten()
+        }),
+    }
+}
+
 fn owner_of_row(p: &Value) -> Option<String> {
     p.get("owner_user_id")
         .filter(|v| gjs::truthy(v))
@@ -135,6 +172,20 @@ pub(crate) fn exit_ctl(
 impl ServiceProxyView {
     fn ctl(&self) -> Option<ExitCtlGuard<'_>> {
         exit_ctl(&self.svc)
+    }
+
+    fn persist_if_changed(
+        &self,
+        ctl: &ExitCtlGuard<'_>,
+        before: &[vm2_slot::jscompat_local::json::JsObject],
+    ) {
+        if ctl.pool.rows() != before {
+            let rows = ctl.pool.rows();
+            let config = &ctl.pool.config;
+            if let Some(Err(e)) = run_cp(self.svc.persistence.save(rows, config)) {
+                tracing::warn!(error = %e, "[gemini] proxy pool save failed");
+            }
+        }
     }
 }
 
@@ -176,6 +227,93 @@ impl ProxyPoolView for ServiceProxyView {
             vm2_slot::proxy_pool::GEMINI_BIND_LIMIT_DEFAULT,
         ))
     }
+
+    fn label_of(&self, id: &str) -> Option<Option<String>> {
+        let ctl = self.ctl()?;
+        let label = ctl.pool.pool.row(id).and_then(|r| {
+            r.get("label")
+                .filter(|v| v.truthy())
+                .map(vm2_slot::jscompat_local::json::JsValue::to_js_string)
+        });
+        Some(label)
+    }
+
+    fn find_socks(&self, spec: &Value) -> Option<Value> {
+        let spec_obj = proxy_spec_obj(spec)?;
+        let key = vm2_slot::proxy_pool::parse_socks5_fields(&spec_obj)?.key();
+        let ctl = self.ctl()?;
+        let config = ctl.pool.config.clone();
+        let facts = vm2_panel::handlers::proxy_view::SlotFacts {
+            vms: &[],
+            nodes: &[],
+        };
+        let row = ctl
+            .pool
+            .rows()
+            .iter()
+            .find(|r| vm2_slot::proxy_pool::row_dedup_key(r) == key)?;
+        Some(vm2_panel::handlers::proxy_view::public_proxy(
+            row, &config, &facts, None,
+        ))
+    }
+
+    fn ensure_socks(
+        &self,
+        spec: &Value,
+        owner: Option<&str>,
+        label: Option<&str>,
+    ) -> Option<Value> {
+        let Some(spec_obj) = proxy_spec_obj(spec) else {
+            return Some(json!({ "ok": false, "error": "invalid_proxy" }));
+        };
+        let mut ctl = self.ctl()?;
+        let before = ctl.pool.rows().to_vec();
+        let owner_v = owner.map(vm2_slot::jscompat_local::json::JsValue::from);
+        let out = match ctl.pool.ensure_socks(&spec_obj, owner_v.as_ref(), label) {
+            Ok((created, row)) => {
+                self.persist_if_changed(&ctl, &before);
+                let mut proxy = vm2_slot::exit_control::with_auth(&row);
+                if let Some(bound) = row.get("bound_vm_ids").cloned() {
+                    proxy.set("bound_vm_ids", bound);
+                }
+                json!({
+                    "ok": true,
+                    "created": created,
+                    "proxy": to_serde_obj(&proxy),
+                })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "error": e.code_str(),
+            }),
+        };
+        Some(out)
+    }
+
+    fn update(&self, id: &str, patch: &Value) -> bool {
+        let Some(patch_obj) = to_js_obj(patch) else {
+            return false;
+        };
+        let Some(mut ctl) = self.ctl() else {
+            return false;
+        };
+        let before = ctl.pool.rows().to_vec();
+        if ctl.pool.update(id, &patch_obj).is_err() {
+            return false;
+        }
+        self.persist_if_changed(&ctl, &before);
+        true
+    }
+
+    fn remove(&self, id: &str) {
+        let Some(mut ctl) = self.ctl() else {
+            return;
+        };
+        let before = ctl.pool.rows().to_vec();
+        if ctl.pool.remove(id).is_ok() {
+            self.persist_if_changed(&ctl, &before);
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------- env owners
@@ -205,23 +343,17 @@ impl OwnersStore for PgOwners {
                 }
             }
         }
-        let (store, gw, id, o) = (
+        let (store, id, o) = (
             self.store.clone(),
-            Arc::clone(&self.gateway_store),
             env_id.to_owned(),
             owner.map(str::to_owned),
         );
         tokio::spawn(async move {
             match store.gemini_owners().set_owner(&id, o.as_deref()).await {
+                // The hub is bridged to the data-plane cache: the `gemini_environment_owners`
+                // routing (owners + scheduler revision) reaches it and peers.
                 Ok(c) => {
                     let _ = c.publish(store.cache().as_ref());
-                    let prefixes =
-                        vec!["gemini".to_owned(), "gemini_environment_owners".to_owned()];
-                    let _ = gw
-                        .cache
-                        .invalidate_prefixes_async(&prefixes, Some("gemini_owner_set"))
-                        .await;
-                    gw.cache.publish_invalidation(&prefixes, Some(&gw.db)).await;
                 }
                 Err(e) => tracing::warn!(error = %e, "[gemini] owner write failed"),
             }
@@ -230,20 +362,10 @@ impl OwnersStore for PgOwners {
 
     fn remove(&self, env_id: &str) {
         self.cache.write().remove(env_id);
-        let (store, gw, id) = (
-            self.store.clone(),
-            Arc::clone(&self.gateway_store),
-            env_id.to_owned(),
-        );
+        let (store, id) = (self.store.clone(), env_id.to_owned());
         tokio::spawn(async move {
             if let Ok(c) = store.gemini_owners().remove(&id).await {
                 let _ = c.publish(store.cache().as_ref());
-                let prefixes = vec!["gemini".to_owned(), "gemini_environment_owners".to_owned()];
-                let _ = gw
-                    .cache
-                    .invalidate_prefixes_async(&prefixes, Some("gemini_owner_remove"))
-                    .await;
-                gw.cache.publish_invalidation(&prefixes, Some(&gw.db)).await;
             }
         });
     }
@@ -1460,4 +1582,610 @@ pub fn register_jobs(runner: &Arc<vm2_jobs::JobRunner>, plane: &GeminiPlane, crs
         monitor,
         crs_mock,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vm2_gemini_admin::panel::MaintenanceApi;
+    use vm2_panel::auth::{AuthContext, AuthKind};
+    use vm2_panel::handlers::RequestMeta;
+    use vm2_panel::handlers::proxies::{
+        EgressRunner, NodeList, ProxyNet, ProxyPersistence, ProxyService, SharedSlots,
+    };
+    use vm2_panel::node_headers::NodeHeaders;
+    use vm2_slot::exit_control::SlotRecords;
+    use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+    use vm2_slot::proxy_pool::Pool;
+
+    #[derive(Default)]
+    struct MemSlots;
+    impl SlotRecords for MemSlots {
+        fn get(&self, _id: &str) -> Option<JsObject> {
+            None
+        }
+        fn ids(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn put(&mut self, _id: &str, _vm: JsObject) {}
+        fn remove(&mut self, _id: &str) {}
+    }
+
+    #[derive(Default)]
+    struct RecordingPersistence {
+        saves: parking_lot::Mutex<Vec<Vec<JsObject>>>,
+    }
+
+    #[async_trait]
+    impl ProxyPersistence for RecordingPersistence {
+        async fn save(&self, rows: &[JsObject], _config: &JsObject) -> Result<(), String> {
+            self.saves.lock().push(rows.to_vec());
+            Ok(())
+        }
+    }
+
+    struct StubEgress;
+    #[async_trait]
+    impl EgressRunner for StubEgress {
+        fn live(&self) -> bool {
+            false
+        }
+        async fn ensure(&self, _proxy_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn stop(&self, _proxy_id: &str) {}
+        async fn reload_slot(&self, _vm_id: &str, _hold_tag: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn follows(&self, _vm_id: &str, _proxy_id: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn slots_still_on(&self, _network: &str) -> Vec<String> {
+            Vec::new()
+        }
+        async fn reload_shared(&self, _dns_primary: &Value) -> Option<Value> {
+            None
+        }
+        async fn sync_ipv6(&self) -> Vec<Value> {
+            Vec::new()
+        }
+    }
+
+    struct StubProxyNet;
+    #[async_trait]
+    impl ProxyNet for StubProxyNet {
+        async fn probe(&self, _svc: &ProxyService, _id: &str) -> Value {
+            json!({})
+        }
+        async fn probe_all(&self, _svc: &ProxyService) -> Value {
+            json!({})
+        }
+        async fn anthropic(&self, _svc: &ProxyService, _id: &str) -> Value {
+            json!({})
+        }
+        async fn geo(&self, _svc: &ProxyService, _id: &str, _force: bool) -> Value {
+            json!({})
+        }
+        async fn geo_all(&self, _svc: &ProxyService, _only_enabled: bool, _force: bool) -> Value {
+            json!({})
+        }
+    }
+
+    struct StubNodes;
+    impl NodeList for StubNodes {
+        fn nodes(&self) -> Vec<Value> {
+            Vec::new()
+        }
+    }
+
+    struct StubMaintenance;
+    #[async_trait]
+    impl MaintenanceApi for StubMaintenance {
+        async fn call(
+            &self,
+            _op: vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp,
+            _body: Value,
+        ) -> Result<Value, GeminiError> {
+            Ok(json!({}))
+        }
+    }
+
+    struct FakeGeminiHost {
+        env: Option<Value>,
+        credential: Option<Value>,
+        fail_create: bool,
+        created_payloads: parking_lot::Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl HostApi for FakeGeminiHost {
+        async fn call(&self, op: &str, payload: Value) -> Result<Value, PanelError> {
+            match op {
+                "get" => self
+                    .env
+                    .clone()
+                    .ok_or_else(|| PanelError::host("gemini_env_not_found", 404)),
+                "credential-json" => self
+                    .credential
+                    .clone()
+                    .ok_or_else(|| PanelError::host("gemini_credential_not_found", 404)),
+                "list" => Ok(json!({ "environments": [] })),
+                "create" => {
+                    self.created_payloads.lock().push(payload.clone());
+                    if self.fail_create {
+                        return Err(PanelError::host("gemini_host_unavailable", 503));
+                    }
+                    let id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("gemini-imported-01")
+                        .to_owned();
+                    let name = payload
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("g-01")
+                        .to_owned();
+                    let proxy_id = payload
+                        .get("proxy_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let auth_method = payload
+                        .get("auth_method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("oauth")
+                        .to_owned();
+                    Ok(json!({
+                        "id": id,
+                        "name": name,
+                        "proxy_id": proxy_id,
+                        "auth_state": "authorized",
+                        "auth_method": auth_method,
+                        "runtime_ready": true,
+                        "account": { "email": "gem@example.com" },
+                        "models": [],
+                    }))
+                }
+                other => Err(PanelError::host(&format!("unexpected_op:{other}"), 500)),
+            }
+        }
+    }
+
+    fn make_proxy_service(
+        initial_rows: Vec<JsObject>,
+    ) -> (Arc<ProxyService>, Arc<RecordingPersistence>) {
+        let mut pool = Pool::load(&initial_rows, None, 1_700_000_000_000);
+        let seq = Arc::new(AtomicUsize::new(1));
+        pool.new_id = Box::new(move || format!("px-new-{}", seq.fetch_add(1, Ordering::Relaxed)));
+        let persistence = Arc::new(RecordingPersistence::default());
+        let svc = Arc::new(ProxyService::new(
+            pool,
+            SharedSlots::new(Box::new(MemSlots), Arc::new(|| 1_700_000_000_000)),
+            persistence.clone(),
+            Arc::new(StubEgress),
+            Arc::new(StubProxyNet),
+            Arc::new(StubNodes),
+        ));
+        (svc, persistence)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_proxy_row(
+        id: &str,
+        scheme: &str,
+        host: &str,
+        port: f64,
+        username: Option<&str>,
+        password: Option<&str>,
+        label: Option<&str>,
+        domain_forward: bool,
+        dns_disable_svcb_https: bool,
+        owner: Option<&str>,
+        bound_vm_ids: &[&str],
+    ) -> JsObject {
+        let mut r = JsObject::new();
+        r.set("id", id);
+        r.set("scheme", scheme);
+        r.set("host", host);
+        r.set("port", port);
+        r.set("username", username.map_or(JsValue::Null, JsValue::from));
+        r.set("password", password.map_or(JsValue::Null, JsValue::from));
+        r.set("label", label.map_or(JsValue::Null, JsValue::from));
+        r.set("status", "ok");
+        r.set("enabled", true);
+        r.set("domain_forward", domain_forward);
+        r.set("dns_disable_svcb_https", dns_disable_svcb_https);
+        r.set("owner_user_id", owner.map_or(JsValue::Null, JsValue::from));
+        r.set(
+            "bound_vm_ids",
+            JsValue::Array(bound_vm_ids.iter().map(|s| JsValue::from(*s)).collect()),
+        );
+        r
+    }
+
+    fn make_gemini_panel(svc: Arc<ProxyService>, host: Arc<FakeGeminiHost>) -> Arc<GeminiPanel> {
+        let mut deps = GeminiPanelDeps::new(host, Arc::new(StubMaintenance));
+        deps.proxy_pool = Some(Arc::new(ServiceProxyView { svc }));
+        Arc::new(GeminiPanel::new(deps))
+    }
+
+    fn admin_auth() -> AuthContext {
+        AuthContext {
+            kind: AuthKind::Master,
+            user: Some("master".into()),
+            role: Some("admin".into()),
+            user_id: None,
+            vm_create_quota: None,
+            buyer_owner: None,
+            token: String::new(),
+        }
+    }
+
+    fn panel_meta(method: &str, path: &str) -> RequestMeta {
+        RequestMeta {
+            method: method.into(),
+            raw_url: path.into(),
+            path: path.into(),
+            search: String::new(),
+            headers: NodeHeaders::default(),
+            remote_addr: None,
+            encrypted: false,
+        }
+    }
+
+    async fn resp_json(resp: axum::response::Response) -> (axum::http::StatusCode, Value) {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn sample_oauth_package(proxy: Value) -> Value {
+        json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "stateless": true,
+            "vm": {
+                "name": "gem-test",
+                "platform": "gemini",
+                "family": "gemini",
+                "runtime_type": "host",
+                "auth_method": "oauth",
+                "schedulable": true
+            },
+            "account": {
+                "email": "gem@example.com"
+            },
+            "proxy": proxy,
+            "environment": null,
+            "credential": {
+                "platform": "gemini",
+                "auth_method": "oauth",
+                "data": {
+                    "refresh_token": "1//0test-refresh-token-value",
+                    "email": "gem@example.com"
+                }
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gemini_package_export_and_import_round_trip_preserves_proxy_and_label() {
+        // 1. Export from source pool carrying SOCKS5 auth, label, and egress flags.
+        let src_row = make_proxy_row(
+            "px-src-1",
+            "socks5",
+            "203.0.113.10",
+            1080.0,
+            Some("u1"),
+            Some("p1"),
+            Some("us-gem-01"),
+            true,
+            true,
+            None,
+            &[],
+        );
+        let (src_svc, _src_persist) = make_proxy_service(vec![src_row]);
+        let src_host = Arc::new(FakeGeminiHost {
+            env: Some(json!({
+                "id": "gemini-src-01",
+                "name": "gem-src",
+                "proxy_id": "px-src-1",
+                "auth_state": "authorized",
+                "auth_method": "oauth",
+                "account": { "email": "gem@example.com" },
+            })),
+            credential: Some(json!({
+                "auth_method": "oauth",
+                "format": "antigravity_rt",
+                "credential": {
+                    "refresh_token": "1//0test-refresh-token-value",
+                    "email": "gem@example.com",
+                }
+            })),
+            fail_create: false,
+            created_payloads: parking_lot::Mutex::new(Vec::new()),
+        });
+        let src_panel = make_gemini_panel(src_svc, src_host);
+        let auth = admin_auth();
+        let export_path = "/api/panel/gemini/environments/gemini-src-01/package";
+        let (status, exported) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &src_panel,
+                &panel_meta("GET", export_path),
+                Some(&auth),
+                "GET",
+                export_path,
+                Vec::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let pkg = exported["data"].clone();
+        assert_eq!(pkg["type"], "vm2api-vm-package");
+        assert_eq!(pkg["proxy"]["kind"], "socks5");
+        assert_eq!(pkg["proxy"]["host"], "203.0.113.10");
+        assert_eq!(pkg["proxy"]["port"], 1080);
+        assert_eq!(pkg["proxy"]["username"], "u1");
+        assert_eq!(pkg["proxy"]["password"], "p1");
+        assert_eq!(pkg["proxy"]["label"], "us-gem-01");
+        assert_eq!(pkg["proxy"]["domain_forward"], true);
+        assert_eq!(pkg["proxy"]["dns_disable_svcb_https"], true);
+
+        // 2. Import that exact exported package into an empty target pool via the same buffered
+        //    dispatcher that `POST /api/panel/vms/package` delegates to.
+        let (dst_svc, dst_persist) = make_proxy_service(Vec::new());
+        let dst_host = Arc::new(FakeGeminiHost {
+            env: None,
+            credential: None,
+            fail_create: false,
+            created_payloads: parking_lot::Mutex::new(Vec::new()),
+        });
+        let dst_panel = make_gemini_panel(Arc::clone(&dst_svc), Arc::clone(&dst_host));
+        let (status, imported) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &dst_panel,
+                &panel_meta("POST", "/api/panel/vms/package"),
+                Some(&auth),
+                "POST",
+                "/api/panel/gemini/package",
+                serde_json::to_vec(&pkg).unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::CREATED,
+            "unexpected import response: {imported}"
+        );
+        assert_eq!(imported["data"]["platform"], "gemini");
+        assert_eq!(imported["data"]["proxy_created"], true);
+
+        // Verify in-memory pool row and persisted snapshot both carry proxy + label + flags.
+        let ctl = dst_svc.ctl.lock().await;
+        assert_eq!(ctl.pool.rows().len(), 1);
+        let row = &ctl.pool.rows()[0];
+        let created_id = row.get("id").unwrap().to_js_string();
+        assert_eq!(row.get("scheme").unwrap().to_js_string(), "socks5");
+        assert_eq!(row.get("host").unwrap().to_js_string(), "203.0.113.10");
+        assert_eq!(row.get("port").and_then(JsValue::as_f64), Some(1080.0));
+        assert_eq!(row.get("username").unwrap().to_js_string(), "u1");
+        assert_eq!(row.get("password").unwrap().to_js_string(), "p1");
+        assert_eq!(row.get("label").unwrap().to_js_string(), "us-gem-01");
+        assert_eq!(row.get("domain_forward"), Some(&JsValue::Bool(true)));
+        assert_eq!(
+            row.get("dns_disable_svcb_https"),
+            Some(&JsValue::Bool(true))
+        );
+        drop(ctl);
+
+        {
+            let saves = dst_persist.saves.lock();
+            assert!(!saves.is_empty(), "proxy pool mutations must persist");
+            let last_saved = saves.last().unwrap();
+            assert_eq!(last_saved.len(), 1);
+            assert_eq!(
+                last_saved[0].get("domain_forward"),
+                Some(&JsValue::Bool(true))
+            );
+            assert_eq!(
+                last_saved[0].get("dns_disable_svcb_https"),
+                Some(&JsValue::Bool(true))
+            );
+        }
+
+        {
+            let creates = dst_host.created_payloads.lock();
+            assert_eq!(creates.len(), 1);
+            assert_eq!(creates[0]["proxy_id"], created_id);
+            assert_eq!(creates[0]["proxy_url"], "socks5h://u1:p1@203.0.113.10:1080");
+        }
+
+        // 3. HTTP inline proxy also creates and binds cleanly.
+        let http_pkg = sample_oauth_package(json!({
+            "kind": "http",
+            "host": "198.51.100.20",
+            "port": 8080,
+            "label": "jp-http-01"
+        }));
+        let (status, http_res) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &dst_panel,
+                &panel_meta("POST", "/api/panel/gemini/package"),
+                Some(&auth),
+                "POST",
+                "/api/panel/gemini/package",
+                serde_json::to_vec(&http_pkg).unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::CREATED,
+            "unexpected http import response: {http_res}"
+        );
+        assert_eq!(http_res["data"]["proxy_created"], true);
+        let creates = dst_host.created_payloads.lock();
+        assert_eq!(creates.len(), 2);
+        assert_eq!(creates[1]["proxy_url"], "http://198.51.100.20:8080");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gemini_package_import_reuses_existing_proxy_and_protects_bound_flags() {
+        let existing = make_proxy_row(
+            "px-exist",
+            "socks5",
+            "203.0.113.20",
+            1080.0,
+            Some("u2"),
+            Some("p2"),
+            Some("shared-exit"),
+            false,
+            false,
+            None,
+            &["vm-01"],
+        );
+        let (svc, persist) = make_proxy_service(vec![existing]);
+        let host = Arc::new(FakeGeminiHost {
+            env: None,
+            credential: None,
+            fail_create: false,
+            created_payloads: parking_lot::Mutex::new(Vec::new()),
+        });
+        let panel = make_gemini_panel(Arc::clone(&svc), Arc::clone(&host));
+        let auth = admin_auth();
+
+        let pkg = sample_oauth_package(json!({
+            "kind": "socks5",
+            "host": "203.0.113.20",
+            "port": 1080,
+            "username": "u2",
+            "password": "p2",
+            "domain_forward": true,
+            "dns_disable_svcb_https": true
+        }));
+        let (status, body) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("POST", "/api/panel/gemini/package"),
+                Some(&auth),
+                "POST",
+                "/api/panel/gemini/package",
+                serde_json::to_vec(&pkg).unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        assert_eq!(body["data"]["proxy_created"], false);
+        assert_eq!(host.created_payloads.lock()[0]["proxy_id"], "px-exist");
+
+        let ctl = svc.ctl.lock().await;
+        assert_eq!(ctl.pool.rows().len(), 1);
+        assert_eq!(
+            ctl.pool.rows()[0].get("domain_forward"),
+            Some(&JsValue::Bool(false))
+        );
+        assert_eq!(
+            ctl.pool.rows()[0].get("dns_disable_svcb_https"),
+            Some(&JsValue::Bool(false))
+        );
+        assert!(persist.saves.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gemini_package_import_enforces_proxy_tenant_ownership_via_find_socks() {
+        let tenant_row = make_proxy_row(
+            "px-tenant-a",
+            "socks5",
+            "203.0.113.30",
+            1080.0,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some("tenant-a"),
+            &[],
+        );
+        let (svc, _persist) = make_proxy_service(vec![tenant_row]);
+        let host = Arc::new(FakeGeminiHost {
+            env: None,
+            credential: None,
+            fail_create: false,
+            created_payloads: parking_lot::Mutex::new(Vec::new()),
+        });
+        let panel = make_gemini_panel(Arc::clone(&svc), Arc::clone(&host));
+        let auth = admin_auth();
+
+        let pkg = sample_oauth_package(json!({
+            "kind": "socks5",
+            "host": "203.0.113.30",
+            "port": 1080
+        }));
+        let (status, body) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("POST", "/api/panel/gemini/package"),
+                Some(&auth),
+                "POST",
+                "/api/panel/gemini/package",
+                serde_json::to_vec(&pkg).unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "proxy_forbidden");
+        assert!(host.created_payloads.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gemini_package_import_rolls_back_created_proxy_on_host_create_failure() {
+        let (svc, persist) = make_proxy_service(Vec::new());
+        let host = Arc::new(FakeGeminiHost {
+            env: None,
+            credential: None,
+            fail_create: true,
+            created_payloads: parking_lot::Mutex::new(Vec::new()),
+        });
+        let panel = make_gemini_panel(Arc::clone(&svc), Arc::clone(&host));
+        let auth = admin_auth();
+
+        let pkg = sample_oauth_package(json!({
+            "kind": "socks5",
+            "host": "203.0.113.40",
+            "port": 1080,
+            "label": "rollback-me"
+        }));
+        let (status, _body) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("POST", "/api/panel/gemini/package"),
+                Some(&auth),
+                "POST",
+                "/api/panel/gemini/package",
+                serde_json::to_vec(&pkg).unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+
+        let ctl = svc.ctl.lock().await;
+        assert!(
+            ctl.pool.rows().is_empty(),
+            "failed import must remove newly created proxy from pool"
+        );
+        let saves = persist.saves.lock();
+        assert!(saves.len() >= 2, "expected save on create and on rollback");
+        assert!(
+            saves.last().unwrap().is_empty(),
+            "rollback removal must be persisted"
+        );
+    }
 }

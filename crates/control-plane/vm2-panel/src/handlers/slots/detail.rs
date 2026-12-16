@@ -2,7 +2,10 @@
 //! the drawer view of one slot — the list projection plus account, billing detail, official-CC
 //! status and kernel health. Live facts come from [`DetailFacts`] (slot data source).
 
-use super::billing::{apply_cost_fields, index_billing_accounts, lookup_billing};
+use super::billing::{
+    apply_cost_fields, apply_lifetime_usage, index_billing_accounts, index_lifetime_accounts,
+    lookup_billing,
+};
 use super::js::{Obj, at, num, number_or0, or_null, path, string, truthy};
 use super::quota::quota_from_account;
 use super::summary::normalize_owner;
@@ -635,32 +638,8 @@ pub fn build_vm_detail(
     let covered = billing.and_then(|b| b.get("log_coverage_start")).cloned();
     if let Value::Object(m) = &mut summary {
         apply_cost_fields(m, cost.as_ref(), covered.as_ref(), now);
-        if let Some(Value::Array(rows)) = billing.and_then(|b| b.get("lifetime_accounts")) {
-            let lt: std::collections::HashMap<String, Value> = rows
-                .iter()
-                .map(|r| (string(r.get("account_id")), r.clone()))
-                .collect();
-            let key = if truthy(m.get("has_token")) && truthy(m.get("account_uuid")) {
-                Some(string(m.get("account_uuid")))
-            } else {
-                None
-            };
-            let row = key.and_then(|k| lt.get(&k));
-            let archive = row.is_some_and(|r| {
-                number_or0(r.get("total_cost")) > 0.0 || number_or0(r.get("total_tokens")) > 0.0
-            });
-            match m
-                .get("credential_lifecycle")
-                .filter(|v| truthy(Some(v)))
-                .cloned()
-            {
-                Some(lcv) if !archive => {
-                    m.insert("lifetime_usage".into(), json!({ "cost": num(number_or0(lcv.get("total_cost"))), "tokens": num(number_or0(lcv.get("total_tokens"))), "requests": num(number_or0(lcv.get("requests"))) }));
-                }
-                _ => {
-                    m.insert("lifetime_usage".into(), json!({ "cost": num(number_or0(row.and_then(|r| r.get("total_cost")))), "tokens": num(number_or0(row.and_then(|r| r.get("total_tokens")))) }));
-                }
-            }
+        if let Some(lifetime) = billing.and_then(index_lifetime_accounts) {
+            apply_lifetime_usage(m, &lifetime);
         }
     }
     let _ = fleet;

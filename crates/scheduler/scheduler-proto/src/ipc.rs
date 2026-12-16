@@ -316,6 +316,15 @@ pub struct ConfigSyncResponse {
     pub config_version: u64,
 }
 
+/// Optional gateway evidence for one candidate. The request-wide estimate stays cold.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VerifiedQuotaRead {
+    pub node_key: NodeKey,
+    pub account_id: CompactString,
+    pub expires_at_ms: u64,
+    pub uncached_tokens: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcquireRequest {
     pub request_id: RequestId,
@@ -397,6 +406,8 @@ pub struct AcquireRequest {
     /// Optional marginal uncached input token estimate (for Anthropic critical-band guard).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_uncached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_quota_read: Option<VerifiedQuotaRead>,
     /// True when the requested model belongs to the Anthropic Fable family.
     #[serde(default)]
     pub is_fable_model: bool,
@@ -445,6 +456,7 @@ impl Default for AcquireRequest {
             quota_group: None,
             is_large_cold: false,
             estimated_uncached_tokens: None,
+            verified_quota_read: None,
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,

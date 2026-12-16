@@ -1195,8 +1195,10 @@ dependencies = [
 name = "gateway-ir"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "bytes",
  "compact_str",
+ "parking_lot",
  "regex",
  "serde",
  "serde_json",
@@ -1208,6 +1210,7 @@ dependencies = [
 name = "gateway-platform"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "bytes",
  "compact_str",
  "dashmap",
@@ -1228,11 +1231,14 @@ dependencies = [
 name = "gateway-proto"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "bytes",
  "compact_str",
  "gateway-ir",
  "http",
+ "memchr",
+ "parking_lot",
  "regex",
  "scheduler-proto",
  "serde",
@@ -1283,9 +1289,11 @@ dependencies = [
 name = "gateway-sanitize"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "compact_str",
  "gateway-ir",
  "gateway-proto",
+ "parking_lot",
  "regex",
  "serde",
  "serde_json",

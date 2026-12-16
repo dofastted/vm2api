@@ -11,7 +11,11 @@ import {
   vmCredDead,
   type FleetGroup,
 } from '@/lib/vm-status'
-import { vmCostLedger, type VmLedgerRow } from '@/lib/vm-usage'
+import {
+  sumVmLifetimeUsage,
+  vmCostLedger,
+  type VmLedgerRow,
+} from '@/lib/vm-usage'
 import { fableRow } from '@/features/vm/usage-meter'
 
 /**
@@ -289,7 +293,6 @@ export function rackTotals(
     seatsUnknown: 0,
     ledger: [],
   }
-  const seenAccounts = new Set<string>()
   for (const vm of vms) {
     t.groups[fleetGroup(vm)] += 1
     const capacity = rackCapacity(vm)
@@ -298,23 +301,21 @@ export function rackTotals(
       t.seatsUsed += capacity.used ?? 0
       t.seatsMax += capacity.max
     }
-    const rows = vmCostLedger(vm, accounts)
-    const accountKey = isCodexVm(vm)
-      ? `openai:${vm.org_uuid || vm.id}`
-      : vm.account_uuid || vm.id
-    const countTotal = !vm.lifetime_usage || !seenAccounts.has(accountKey)
-    if (vm.lifetime_usage) seenAccounts.add(accountKey)
-    const mixed = rows.map(({ note: _note, ...r }) =>
-      r.key === 'total' ? { ...r, label: '总费用' } : r
-    )
+    const mixed = vmCostLedger(vm, accounts).slice(0, 2)
     t.ledger = t.ledger.length
       ? t.ledger.map((r, i) => ({
           ...r,
-          cost: r.cost + (r.key === 'total' && !countTotal ? 0 : mixed[i].cost),
-          tokens:
-            r.tokens + (r.key === 'total' && !countTotal ? 0 : mixed[i].tokens),
+          cost: r.cost + mixed[i].cost,
+          tokens: r.tokens + mixed[i].tokens,
         }))
       : mixed
+  }
+  if (vms.length) {
+    t.ledger.push({
+      key: 'total',
+      label: '总费用',
+      ...sumVmLifetimeUsage(vms, accounts),
+    })
   }
   return t
 }

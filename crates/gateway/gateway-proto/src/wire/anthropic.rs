@@ -48,6 +48,7 @@ use gateway_ir::{
 };
 use http::{HeaderMap, StatusCode};
 use regex::Regex;
+use serde::Serialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1284,7 +1285,47 @@ fn extract_anthropic_facts_streaming(
                         out.stream = map.next_value::<Option<bool>>()?.unwrap_or(false);
                     }
                     "max_tokens" => {
-                        out.max_tokens = map.next_value::<Option<u64>>()?;
+                        struct FlexOptU64(Option<u64>);
+                        impl<'de> serde::Deserialize<'de> for FlexOptU64 {
+                            fn deserialize<D: serde::Deserializer<'de>>(
+                                d: D,
+                            ) -> Result<Self, D::Error> {
+                                struct V;
+                                impl<'de> serde::de::Visitor<'de> for V {
+                                    type Value = Option<u64>;
+                                    fn expecting(
+                                        &self,
+                                        f: &mut std::fmt::Formatter<'_>,
+                                    ) -> std::fmt::Result {
+                                        f.write_str("optional u64 or numeric string")
+                                    }
+                                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                                        Ok(None)
+                                    }
+                                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                                        Ok(None)
+                                    }
+                                    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                                        Ok(Some(v))
+                                    }
+                                    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                                        Ok(u64::try_from(v).ok())
+                                    }
+                                    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                                        if v.is_finite() && v >= 0.0 && v.fract() == 0.0 {
+                                            Ok(Some(v as u64))
+                                        } else {
+                                            Ok(None)
+                                        }
+                                    }
+                                    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                                        Ok(s.trim().parse::<u64>().ok())
+                                    }
+                                }
+                                d.deserialize_any(V).map(FlexOptU64)
+                            }
+                        }
+                        out.max_tokens = map.next_value::<FlexOptU64>()?.0;
                     }
                     "metadata" => {
                         out.metadata = map.next_value::<Option<Value>>()?;
@@ -1621,9 +1662,11 @@ fn parse_anthropic_full(
     count_tokens: bool,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
-    let obj = body
+    let raw_obj = body
         .as_object()
         .ok_or_else(|| WireError::InvalidRequest("Anthropic body must be a JSON object".into()))?;
+    let merged_obj = super::merge_extra_body(raw_obj)?;
+    let obj: &Map<String, Value> = merged_obj.as_ref();
 
     validate_inbound_anthropic_cache_controls(obj)?;
 
@@ -1708,18 +1751,20 @@ fn parse_anthropic_full(
         }
     }
 
-    // 4. Parse `GenerationParams`
-    if let Some(mt) = obj.get("max_tokens").and_then(Value::as_u64) {
-        req.params.max_tokens = Some(mt.min(u32::MAX as u64) as u32);
+    // 4. Parse `GenerationParams` (with string-number coercion + speed/service_tier separation)
+    if let Some(mt) = super::parse_opt_u32(obj, "max_tokens")?
+        .or(super::parse_opt_u32(obj, "max_tokens_to_sample")?)
+    {
+        req.params.max_tokens = Some(mt);
     }
-    if let Some(temp) = obj.get("temperature").and_then(Value::as_f64) {
+    if let Some(temp) = super::parse_opt_f64(obj, "temperature")? {
         req.params.temperature = Some(temp);
     }
-    if let Some(tp) = obj.get("top_p").and_then(Value::as_f64) {
+    if let Some(tp) = super::parse_opt_f64(obj, "top_p")? {
         req.params.top_p = Some(tp);
     }
-    if let Some(tk) = obj.get("top_k").and_then(Value::as_u64) {
-        req.params.top_k = Some(tk.min(u32::MAX as u64) as u32);
+    if let Some(tk) = super::parse_opt_u32(obj, "top_k")? {
+        req.params.top_k = Some(tk);
     }
     if let Some(stops) = obj.get("stop_sequences").and_then(Value::as_array) {
         req.params.stop_sequences = stops
@@ -1730,7 +1775,9 @@ fn parse_anthropic_full(
     }
     if let Some(th_val) = obj.get("thinking") {
         if !th_val.is_null() {
-            req.params.thinking = parse_anthropic_thinking_mode(th_val);
+            let (mode, binding) = super::parse_unified_thinking_object(th_val)?;
+            req.params.thinking = mode;
+            req.params.thinking_block_binding = binding;
         }
     }
     if let Some(oc_val) = obj.get("output_config") {
@@ -1757,15 +1804,23 @@ fn parse_anthropic_full(
             }
         }
     }
+    if let Some(sp) = obj
+        .get("speed")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req.params.speed = Some(CompactString::from(sp));
+    }
     if let Some(tier) = obj
         .get("service_tier")
-        .or_else(|| obj.get("speed"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         req.params.service_tier = Some(CompactString::from(tier));
     }
+    super::apply_cross_protocol_params(obj, &mut req)?;
 
     // 5. Populate `PlatformPassthrough` (never placing `anthropic-beta` into outbound JSON body)
     req.passthrough.anthropic_metadata = obj.get("metadata").filter(|v| !v.is_null()).cloned();
@@ -1906,6 +1961,14 @@ fn parse_anthropic_full(
                 | "stream"
                 | "anthropic-beta"
                 | "betas"
+                | "extra_body"
+                | "google"
+                | "frequency_penalty"
+                | "presence_penalty"
+                | "seed"
+                | "max_tokens_to_sample"
+                | "max_completion_tokens"
+                | "max_output_tokens"
         ) || super::is_reserved_internal_extra_key(k.as_str())
         {
             continue;
@@ -2086,14 +2149,22 @@ pub fn is_top_system_boilerplate_text(text: &str, _verified_official: bool) -> b
     if trimmed.is_empty() {
         return false;
     }
-    let non_empty_lines: Vec<&str> = trimmed.lines().filter(|l| !l.trim().is_empty()).collect();
-    if !non_empty_lines.is_empty()
-        && non_empty_lines.iter().all(|l| {
-            l.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("x-anthropic-billing-header:")
-        })
-    {
+    let mut saw_non_empty = false;
+    let mut all_billing = true;
+    for l in trimmed.lines() {
+        let t = l.trim_start();
+        if t.trim().is_empty() {
+            continue;
+        }
+        saw_non_empty = true;
+        if !(t.len() >= 27
+            && t.as_bytes()[..27].eq_ignore_ascii_case(b"x-anthropic-billing-header:"))
+        {
+            all_billing = false;
+            break;
+        }
+    }
+    if saw_non_empty && all_billing {
         return true;
     }
     let cleaned_owned = crate::body_prep::strip_billing_lines_from_text(trimmed);
@@ -2134,7 +2205,71 @@ pub fn is_top_system_boilerplate_text(text: &str, _verified_official: bool) -> b
     false
 }
 
+struct DirectiveClassifyCacheEntry {
+    orig: std::sync::Arc<str>,
+    verified_official: bool,
+    seen_assistant: bool,
+    origin: DirectiveOrigin,
+}
+
+const DIRECTIVE_CLASSIFY_CACHE_MAX: usize = 256;
+
+type DirectiveClassifyCacheMap =
+    std::collections::HashMap<(u64, u64, usize, u8), Vec<DirectiveClassifyCacheEntry>>;
+
+static DIRECTIVE_CLASSIFY_CACHE: std::sync::LazyLock<
+    parking_lot::Mutex<DirectiveClassifyCacheMap>,
+> = std::sync::LazyLock::new(|| {
+    parking_lot::Mutex::new(std::collections::HashMap::with_capacity(64))
+});
+
 pub(crate) fn classify_directive_text(
+    inner: &str,
+    verified_official: bool,
+    seen_assistant: bool,
+) -> DirectiveOrigin {
+    if inner.len() >= 48 {
+        let flags = (verified_official as u8) | ((seen_assistant as u8) << 1);
+        let key = (
+            crate::crypto_util::xxh64(inner.as_bytes(), 0),
+            crate::crypto_util::xxh64(inner.as_bytes(), 0x9e37_79b9_7f4a_7c15),
+            inner.len(),
+            flags,
+        );
+        {
+            let cache = DIRECTIVE_CLASSIFY_CACHE.lock();
+            if let Some(bucket) = cache.get(&key)
+                && let Some(e) = bucket.iter().find(|e| {
+                    e.verified_official == verified_official
+                        && e.seen_assistant == seen_assistant
+                        && e.orig.as_ref() == inner
+                })
+            {
+                return e.origin;
+            }
+        }
+        let origin = classify_directive_text_uncached(inner, verified_official, seen_assistant);
+        {
+            let mut cache = DIRECTIVE_CLASSIFY_CACHE.lock();
+            if cache.len() >= DIRECTIVE_CLASSIFY_CACHE_MAX {
+                cache.clear();
+            }
+            let bucket = cache.entry(key).or_default();
+            if bucket.len() < 4 {
+                bucket.push(DirectiveClassifyCacheEntry {
+                    orig: std::sync::Arc::from(inner),
+                    verified_official,
+                    seen_assistant,
+                    origin,
+                });
+            }
+        }
+        return origin;
+    }
+    classify_directive_text_uncached(inner, verified_official, seen_assistant)
+}
+
+fn classify_directive_text_uncached(
     inner: &str,
     verified_official: bool,
     seen_assistant: bool,
@@ -2224,7 +2359,56 @@ pub fn split_leading_official_prefix_lines(raw_text: &str) -> (&str, &str) {
 /// - `None` if nothing changed (block is clean non-official text),
 /// - `Some(String::new())` if the entire block was official boilerplate and should be dropped,
 /// - `Some(cleaned)` if leading billing/official lines were peeled leaving non-empty custom text.
+struct BoilerplateStripCacheEntry {
+    orig: std::sync::Arc<str>,
+    result: Option<String>,
+}
+
+const BOILERPLATE_STRIP_CACHE_MAX: usize = 256;
+
+type BoilerplateStripCacheMap =
+    std::collections::HashMap<(u64, u64, usize), Vec<BoilerplateStripCacheEntry>>;
+
+static BOILERPLATE_STRIP_CACHE: std::sync::LazyLock<parking_lot::Mutex<BoilerplateStripCacheMap>> =
+    std::sync::LazyLock::new(|| {
+        parking_lot::Mutex::new(std::collections::HashMap::with_capacity(64))
+    });
+
 pub fn strip_official_boilerplate_from_text(raw_text: &str) -> Option<String> {
+    if raw_text.len() >= 48 {
+        let key = (
+            crate::crypto_util::xxh64(raw_text.as_bytes(), 0),
+            crate::crypto_util::xxh64(raw_text.as_bytes(), 0x243f_6a88_85a3_08d3),
+            raw_text.len(),
+        );
+        {
+            let cache = BOILERPLATE_STRIP_CACHE.lock();
+            if let Some(bucket) = cache.get(&key)
+                && let Some(e) = bucket.iter().find(|e| e.orig.as_ref() == raw_text)
+            {
+                return e.result.clone();
+            }
+        }
+        let computed = strip_official_boilerplate_from_text_uncached(raw_text);
+        {
+            let mut cache = BOILERPLATE_STRIP_CACHE.lock();
+            if cache.len() >= BOILERPLATE_STRIP_CACHE_MAX {
+                cache.clear();
+            }
+            let bucket = cache.entry(key).or_default();
+            if bucket.len() < 4 {
+                bucket.push(BoilerplateStripCacheEntry {
+                    orig: std::sync::Arc::from(raw_text),
+                    result: computed.clone(),
+                });
+            }
+        }
+        return computed;
+    }
+    strip_official_boilerplate_from_text_uncached(raw_text)
+}
+
+fn strip_official_boilerplate_from_text_uncached(raw_text: &str) -> Option<String> {
     let near_cc_cleaned = crate::body_prep::strip_near_cc_prompts_and_identities(raw_text);
     let working = near_cc_cleaned.as_deref().unwrap_or(raw_text);
     let trimmed = working.trim();
@@ -2563,6 +2747,48 @@ fn parse_anthropic_messages(
             continue;
         }
 
+        // Absorb OpenAI-style `role: "tool"` (or `"function"`) into canonical User `ToolResult`.
+        if role_str.eq_ignore_ascii_case("tool") || role_str.eq_ignore_ascii_case("function") {
+            let call_id = mobj
+                .get("tool_call_id")
+                .or_else(|| mobj.get("tool_use_id"))
+                .or_else(|| mobj.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let tool_name = mobj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let is_error = mobj
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (output_text, attachments) =
+                extract_anthropic_tool_result_content(mobj.get("content"));
+            let msg_cc = parse_cache_control_mark(mobj.get("cache_control"));
+            req.items.push(FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id,
+                    tool_name,
+                    output_text,
+                    attachments,
+                    is_error,
+                    loaded_tools: Vec::new(),
+                },
+                block_boundary: true,
+                cache_ttl: msg_cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
+                cache_scope: msg_cc.and_then(|c| c.scope),
+                is_system_context: false,
+                readonly_protected: false,
+            });
+            continue;
+        }
+
         let role = if role_str.eq_ignore_ascii_case("user") {
             FlatRole::User
         } else if role_str.eq_ignore_ascii_case("assistant") {
@@ -2576,25 +2802,50 @@ fn parse_anthropic_messages(
 
         let is_trailing_msg = msg_idx + 1 == msgs.len();
         let msg_cc = parse_cache_control_mark(mobj.get("cache_control"));
+
+        // Absorb OpenAI-style assistant `reasoning_content` (no foreign signature).
+        let mut emitted_openai_asst_fields = false;
+        if role == FlatRole::Assistant {
+            if let Some(rc) = mobj
+                .get("reasoning_content")
+                .or_else(|| mobj.get("reasoning"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::Thinking {
+                        text: Some(rc.to_owned()),
+                        signature: None,
+                        sealed: None,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+                emitted_openai_asst_fields = true;
+            }
+        }
+
         match mobj.get("content") {
             None | Some(Value::Null) => {
-                return Err(WireError::InvalidRequest(format!(
-                    "messages[{msg_idx}].content is required"
-                )));
+                // Single empty/null-content message is safely skipped when other valid messages
+                // exist (or assistant carries OpenAI `tool_calls`/`function_call`/`reasoning_content`);
+                // if the entire request has zero valid items/controls, checked after the loop.
             }
             Some(Value::String(s)) => {
-                match role {
-                    FlatRole::User => preview.push_tail(s),
-                    FlatRole::Assistant => preview.push_assistant_tail_text(s, is_trailing_msg),
+                if !s.is_empty() {
+                    match role {
+                        FlatRole::User => preview.push_tail(s),
+                        FlatRole::Assistant => preview.push_assistant_tail_text(s, is_trailing_msg),
+                    }
+                    push_anthropic_text_segments(role, s, None, msg_cc, seen_assistant, req);
                 }
-                push_anthropic_text_segments(role, s, None, msg_cc, seen_assistant, req);
             }
             Some(Value::Array(blocks)) => {
-                if blocks.is_empty() {
-                    return Err(WireError::InvalidRequest(format!(
-                        "messages[{msg_idx}].content must not be an empty array"
-                    )));
-                }
                 for (blk_idx, blk) in blocks.iter().enumerate() {
                     if let Some(s) = blk.as_str() {
                         match role {
@@ -2628,6 +2879,130 @@ fn parse_anthropic_messages(
                 )));
             }
         }
+
+        // Absorb OpenAI-style assistant `tool_calls[]` and legacy `function_call`.
+        if role == FlatRole::Assistant {
+            if let Some(tcs) = mobj.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let Some(tc_obj) = tc.as_object() else {
+                        continue;
+                    };
+                    let call_id = tc_obj
+                        .get("id")
+                        .or_else(|| tc_obj.get("call_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let fn_obj = tc_obj
+                        .get("function")
+                        .or_else(|| tc_obj.get("custom"))
+                        .and_then(Value::as_object)
+                        .unwrap_or(tc_obj);
+                    let name = fn_obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let args_json = match fn_obj.get("arguments").or_else(|| fn_obj.get("input")) {
+                        Some(Value::String(s)) => {
+                            let t = s.trim();
+                            if t.is_empty() {
+                                "{}".to_owned()
+                            } else if serde_json::from_str::<Value>(t).is_ok() {
+                                t.to_owned()
+                            } else {
+                                serde_json::to_string(&json!({ "input": s }))
+                                    .unwrap_or_else(|_| "{}".to_owned())
+                            }
+                        }
+                        Some(other) if !other.is_null() => {
+                            serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned())
+                        }
+                        _ => "{}".to_owned(),
+                    };
+                    req.items.push(FlatItem {
+                        turn_index: 0,
+                        role: FlatRole::Assistant,
+                        block: FlatBlock::ToolCall {
+                            call_id,
+                            name,
+                            args_json,
+                            signature: None,
+                        },
+                        block_boundary: true,
+                        cache_ttl: None,
+                        cache_scope: None,
+                        is_system_context: false,
+                        readonly_protected: false,
+                    });
+                    emitted_openai_asst_fields = true;
+                }
+            }
+            if let Some(fc_obj) = mobj.get("function_call").and_then(Value::as_object) {
+                let name = fc_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !name.is_empty() {
+                    let args_json = match fc_obj.get("arguments") {
+                        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+                        Some(other) if !other.is_null() => {
+                            serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned())
+                        }
+                        _ => "{}".to_owned(),
+                    };
+                    req.items.push(FlatItem {
+                        turn_index: 0,
+                        role: FlatRole::Assistant,
+                        block: FlatBlock::ToolCall {
+                            call_id: format!("call_fc_{msg_idx}"),
+                            name,
+                            args_json,
+                            signature: None,
+                        },
+                        block_boundary: true,
+                        cache_ttl: None,
+                        cache_scope: None,
+                        is_system_context: false,
+                        readonly_protected: false,
+                    });
+                    emitted_openai_asst_fields = true;
+                }
+            }
+            let _ = emitted_openai_asst_fields;
+        }
+    }
+
+    let has_turn_control = req.directives.iter().any(|d| d.turn_controls.is_some());
+    let has_any_non_null_block_msg = msgs.iter().any(|m| {
+        let Some(mo) = m.as_object() else {
+            return false;
+        };
+        match mo.get("content") {
+            Some(Value::Array(a)) if !a.is_empty() => true,
+            Some(Value::String(s)) if !s.is_empty() => true,
+            _ => {
+                mo.get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                    || mo.get("function_call").is_some_and(Value::is_object)
+                    || mo
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+            }
+        }
+    });
+    if req.items.is_empty() && !has_turn_control && !has_any_non_null_block_msg {
+        return Err(WireError::InvalidRequest(
+            "`messages` must contain at least one non-empty message".to_owned(),
+        ));
     }
 
     Ok(())
@@ -2830,12 +3205,72 @@ fn extract_origin_account_from_block_or_sig(
     lookup_anthropic_signature_owner(sig_str)
 }
 
-fn parse_anthropic_inbound_signature(bobj: &Map<String, Value>, s: &str) -> VendorSignature {
-    if let Some(gem_owner) = crate::wire::gemini::lookup_gemini_signature_owner(s) {
-        return VendorSignature::new(VendorProto::Gemini, Some(gem_owner), s);
+fn extract_anthropic_tool_result_content(content: Option<&Value>) -> (String, Vec<FlatMedia>) {
+    let Some(val) = content else {
+        return (String::new(), Vec::new());
+    };
+    match val {
+        Value::Null => (String::new(), Vec::new()),
+        Value::String(s) => (s.clone(), Vec::new()),
+        Value::Array(arr) => {
+            let mut texts = Vec::new();
+            let mut attachments = Vec::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    texts.push(s.to_owned());
+                    continue;
+                }
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let btype = obj.get("type").and_then(Value::as_str).unwrap_or("text");
+                if btype == "text"
+                    || btype == "input_text"
+                    || btype == "output_text"
+                    || btype.is_empty()
+                {
+                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                        texts.push(t.to_owned());
+                    }
+                } else if let Some(kind) = match btype {
+                    "image" => Some(MediaKind::Image),
+                    "document" => Some(MediaKind::Document),
+                    "audio" => Some(MediaKind::Audio),
+                    "video" => Some(MediaKind::Video),
+                    _ => None,
+                } {
+                    if let Some(media) = parse_anthropic_media_block(kind, obj) {
+                        attachments.push(media);
+                    }
+                }
+            }
+            (texts.join("\n"), attachments)
+        }
+        other => (other.to_string(), Vec::new()),
     }
-    let owner = extract_origin_account_from_block_or_sig(bobj, s);
-    VendorSignature::new(VendorProto::Anthropic, owner, s)
+}
+
+fn parse_anthropic_inbound_signature(
+    bobj: &Map<String, Value>,
+    s: &str,
+) -> Option<VendorSignature> {
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || crate::wire::gemini::is_forged_gemini_thought_signature(trimmed)
+        || crate::wire::gemini::is_mock_thought_signature(trimmed)
+        || trimmed.starts_with("rs_")
+    {
+        return None;
+    }
+    if let Some(gem_owner) = crate::wire::gemini::lookup_gemini_signature_owner(trimmed) {
+        return Some(VendorSignature::new(
+            VendorProto::Gemini,
+            Some(gem_owner),
+            trimmed,
+        ));
+    }
+    let owner = extract_origin_account_from_block_or_sig(bobj, trimmed);
+    Some(VendorSignature::new(VendorProto::Anthropic, owner, trimmed))
 }
 
 fn parse_inline_tool_op(btype: &str, bobj: &Map<String, Value>) -> Option<InlineToolOp> {
@@ -3025,7 +3460,7 @@ fn parse_anthropic_content_block(
                 .get("signature")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| parse_anthropic_inbound_signature(bobj, s));
+                .and_then(|s| parse_anthropic_inbound_signature(bobj, s));
             push_anthropic_text_segments(role, text, sig, cc, seen_assistant, req);
         }
         "thinking" => {
@@ -3038,7 +3473,7 @@ fn parse_anthropic_content_block(
                 .get("signature")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| parse_anthropic_inbound_signature(bobj, s));
+                .and_then(|s| parse_anthropic_inbound_signature(bobj, s));
             req.items.push(FlatItem {
                 turn_index: 0,
                 role: FlatRole::Assistant,
@@ -3134,7 +3569,7 @@ fn parse_anthropic_content_block(
                 .get("signature")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| parse_anthropic_inbound_signature(bobj, s));
+                .and_then(|s| parse_anthropic_inbound_signature(bobj, s));
             let has_sig = sig.is_some();
             req.items.push(FlatItem {
                 turn_index: 0,
@@ -3477,37 +3912,11 @@ fn parse_anthropic_tool_choice(tc_val: &Value) -> Result<(ToolChoice, Option<boo
     Ok((choice, disable_parallel))
 }
 
+#[allow(dead_code)]
 fn parse_anthropic_thinking_mode(th_val: &Value) -> ThinkingMode {
-    let Some(obj) = th_val.as_object() else {
-        return ThinkingMode::Unspecified;
-    };
-    let ty = obj
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let display = obj
-        .get("display")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(CompactString::from);
-    match ty.as_str() {
-        "disabled" => ThinkingMode::Disabled,
-        "adaptive" => ThinkingMode::Adaptive { display },
-        "enabled" => {
-            let budget_tokens = obj
-                .get("budget_tokens")
-                .and_then(Value::as_u64)
-                .map(|b| b.min(u32::MAX as u64) as u32);
-            ThinkingMode::Enabled {
-                budget_tokens,
-                display,
-            }
-        }
-        _ => ThinkingMode::Unspecified,
-    }
+    super::parse_unified_thinking_object(th_val)
+        .map(|(m, _)| m)
+        .unwrap_or(ThinkingMode::Unspecified)
 }
 
 // ============================================================================
@@ -3922,17 +4331,30 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 self.has_thinking_content = true;
                 let c_idx =
                     self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Thinking);
-                write_named_sse(
+                #[derive(Serialize)]
+                struct ThinkingDeltaInner<'a> {
+                    #[serde(rename = "type")]
+                    delta_type: &'static str,
+                    thinking: &'a str,
+                }
+                #[derive(Serialize)]
+                struct ThinkingDeltaFrame<'a> {
+                    #[serde(rename = "type")]
+                    event_type: &'static str,
+                    index: u32,
+                    delta: ThinkingDeltaInner<'a>,
+                }
+                write_named_sse_typed(
                     out,
                     "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": c_idx,
-                        "delta": {
-                            "type": "thinking_delta",
-                            "thinking": text,
-                        }
-                    }),
+                    &ThinkingDeltaFrame {
+                        event_type: "content_block_delta",
+                        index: c_idx,
+                        delta: ThinkingDeltaInner {
+                            delta_type: "thinking_delta",
+                            thinking: &text,
+                        },
+                    },
                 );
             }
             FlatStreamEvent::ThinkingSignature { index, signature } => {
@@ -4121,17 +4543,30 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 }
                 let c_idx = self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Text);
                 if !text.is_empty() {
-                    write_named_sse(
+                    #[derive(Serialize)]
+                    struct TextDeltaInner<'a> {
+                        #[serde(rename = "type")]
+                        delta_type: &'static str,
+                        text: &'a str,
+                    }
+                    #[derive(Serialize)]
+                    struct TextDeltaFrame<'a> {
+                        #[serde(rename = "type")]
+                        event_type: &'static str,
+                        index: u32,
+                        delta: TextDeltaInner<'a>,
+                    }
+                    write_named_sse_typed(
                         out,
                         "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": c_idx,
-                            "delta": {
-                                "type": "text_delta",
-                                "text": text,
-                            }
-                        }),
+                        &TextDeltaFrame {
+                            event_type: "content_block_delta",
+                            index: c_idx,
+                            delta: TextDeltaInner {
+                                delta_type: "text_delta",
+                                text: &text,
+                            },
+                        },
                     );
                 }
             }
@@ -4232,17 +4667,30 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     if blk.open && blk.kind == AnthropicBlockKind::ToolUse {
                         blk.emitted_args = true;
                         let c_idx = blk.client_index;
-                        write_named_sse(
+                        #[derive(Serialize)]
+                        struct InputJsonDeltaInner<'a> {
+                            #[serde(rename = "type")]
+                            delta_type: &'static str,
+                            partial_json: &'a str,
+                        }
+                        #[derive(Serialize)]
+                        struct InputJsonDeltaFrame<'a> {
+                            #[serde(rename = "type")]
+                            event_type: &'static str,
+                            index: u32,
+                            delta: InputJsonDeltaInner<'a>,
+                        }
+                        write_named_sse_typed(
                             out,
                             "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": c_idx,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": partial_json,
-                                }
-                            }),
+                            &InputJsonDeltaFrame {
+                                event_type: "content_block_delta",
+                                index: c_idx,
+                                delta: InputJsonDeltaInner {
+                                    delta_type: "input_json_delta",
+                                    partial_json: &partial_json,
+                                },
+                            },
                         );
                     }
                 }
@@ -4388,16 +4836,22 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
     }
 }
 
-fn write_named_sse(out: &mut BytesMut, event_name: &str, payload: &Value) {
+#[inline]
+fn write_named_sse_typed<T: Serialize>(out: &mut BytesMut, event_name: &str, payload: &T) {
+    use bytes::BufMut as _;
     out.extend_from_slice(b"event: ");
     out.extend_from_slice(event_name.as_bytes());
     out.extend_from_slice(b"\ndata: ");
-    if let Ok(bytes) = serde_json::to_vec(payload) {
-        out.extend_from_slice(&bytes);
-    } else {
+    let start = out.len();
+    if serde_json::to_writer(out.writer(), payload).is_err() {
+        out.truncate(start);
         out.extend_from_slice(b"{}");
     }
     out.extend_from_slice(b"\n\n");
+}
+
+fn write_named_sse(out: &mut BytesMut, event_name: &str, payload: &Value) {
+    write_named_sse_typed(out, event_name, payload);
 }
 
 fn anthropic_wire_stop_reason(reason: &FlatStopReason) -> &str {

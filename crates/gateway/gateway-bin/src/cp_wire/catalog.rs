@@ -96,7 +96,7 @@ impl PolicySettings for PgPolicySettings {
                         .map(|_| ())
                         .map_err(|e| e.to_string());
                     if r.is_ok() {
-                        let prefixes = vec!["settings".to_owned()];
+                        let prefixes = vm2_store::cache::table_prefixes(&["settings"]);
                         let _ = gw
                             .cache
                             .invalidate_prefixes_async(&prefixes, Some("model_policy_set"))

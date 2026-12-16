@@ -1866,8 +1866,8 @@ fn build_gemini_tools(
         }
         let mut decl = Map::new();
         decl.insert("name".to_owned(), Value::String(wire_name));
-        if let Some(desc) = tool.description.as_deref().filter(|s| !s.is_empty()) {
-            decl.insert("description".to_owned(), Value::String(desc.to_owned()));
+        if let Some(desc) = crate::custom_tool_folded_description(tool).filter(|s| !s.is_empty()) {
+            decl.insert("description".to_owned(), Value::String(desc));
         }
         let params = sanitize_gemini_parameters_schema(&tool.input_schema, 0);
         decl.insert("parameters".to_owned(), params);
@@ -2331,6 +2331,10 @@ fn resolve_thinking_config(
             ThinkingMode::Enabled {
                 budget_tokens,
                 display,
+            }
+            | ThinkingMode::BetweenTools {
+                budget_tokens,
+                display,
             } => {
                 if budget_tokens == &Some(0) {
                     return Some(json!({
@@ -2399,6 +2403,10 @@ fn resolve_thinking_config(
                 "includeThoughts": false
             })),
             ThinkingMode::Enabled {
+                budget_tokens,
+                display,
+            }
+            | ThinkingMode::BetweenTools {
                 budget_tokens,
                 display,
             } => {
@@ -4066,6 +4074,146 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
             return Ok(());
         }
 
+        // Fast typed single-part text/thought delta path: avoids json_stream_buf copy + Value DOM.
+        if self.json_stream_buf.is_empty()
+            && event != Some("kin_provider_result")
+            && trimmed.starts_with('{')
+            && trimmed.ends_with('}')
+            && !trimmed.contains("\"error\"")
+            && !trimmed.contains("\"usageMetadata\"")
+            && !trimmed.contains("\"finishReason\"")
+            && !trimmed.contains("\"functionCall\"")
+            && !trimmed.contains("\"thoughtSignature\"")
+            && !trimmed.contains("\"thought_signature\"")
+            && !trimmed.contains("\"groundingMetadata\"")
+            && !trimmed.contains("\"inlineData\"")
+            && !trimmed.contains("\"inline_data\"")
+            && !trimmed.contains("\"executableCode\"")
+            && !trimmed.contains("\"codeExecutionResult\"")
+        {
+            #[derive(Deserialize)]
+            struct FastGeminiChunk<'a> {
+                #[serde(rename = "modelVersion", default, borrow)]
+                model_version: Option<std::borrow::Cow<'a, str>>,
+                #[serde(rename = "responseId", default, borrow)]
+                response_id: Option<std::borrow::Cow<'a, str>>,
+                #[serde(borrow)]
+                candidates: [FastGeminiCand<'a>; 1],
+            }
+            #[derive(Deserialize)]
+            struct FastGeminiCand<'a> {
+                #[serde(default, borrow)]
+                content: Option<FastGeminiContent<'a>>,
+            }
+            #[derive(Deserialize)]
+            struct FastGeminiContent<'a> {
+                #[serde(borrow)]
+                parts: [FastGeminiPart<'a>; 1],
+            }
+            #[derive(Deserialize)]
+            struct FastGeminiPart<'a> {
+                #[serde(default)]
+                thought: Option<bool>,
+                #[serde(default, borrow)]
+                text: Option<std::borrow::Cow<'a, str>>,
+            }
+
+            if let Ok(fc) = serde_json::from_str::<FastGeminiChunk<'_>>(trimmed) {
+                if let Some(mv) = fc
+                    .model_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if self.provider_result_meta.provider_model_version.as_deref() != Some(mv) {
+                        self.provider_result_meta.provider_model_version = Some(mv.to_owned());
+                    }
+                }
+                if self.provider_result_meta.response_id.is_none()
+                    && let Some(rid) = fc
+                        .response_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    self.provider_result_meta.response_id = Some(rid.to_owned());
+                }
+                if !self.emitted_message_start {
+                    self.emitted_message_start = true;
+                    let default_model = if self.fallback_model.is_empty() {
+                        "gemini"
+                    } else {
+                        self.fallback_model.as_str()
+                    };
+                    let model = fc
+                        .model_version
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(self.provider_result_meta.provider_model_version.as_deref())
+                        .unwrap_or(default_model)
+                        .to_owned();
+                    let msg_id = fc
+                        .response_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(self.provider_result_meta.response_id.as_deref())
+                        .map(str::to_owned)
+                        .unwrap_or_else(generate_gemini_response_id);
+                    out.push(FlatStreamEvent::MessageStart {
+                        message_id: msg_id,
+                        model,
+                        role: FlatRole::Assistant,
+                    });
+                }
+                if let Some(content) = fc.candidates.into_iter().next().and_then(|c| c.content) {
+                    for part in content.parts {
+                        if part.thought == Some(true) {
+                            self.active_text_idx = None;
+                            let idx = match self.active_thinking_idx {
+                                Some(existing) => existing,
+                                None => {
+                                    let i = self.alloc_block_index();
+                                    self.active_thinking_idx = Some(i);
+                                    self.last_thinking_idx = Some(i);
+                                    out.push(FlatStreamEvent::ThinkingStart {
+                                        index: i,
+                                        item_id: None,
+                                    });
+                                    i
+                                }
+                            };
+                            if let Some(t) = part.text
+                                && !t.is_empty()
+                            {
+                                out.push(FlatStreamEvent::ThinkingDelta {
+                                    index: idx,
+                                    text: t.into_owned(),
+                                });
+                            }
+                        } else if let Some(t) = part.text
+                            && !t.is_empty()
+                        {
+                            self.active_thinking_idx = None;
+                            let idx = match self.active_text_idx {
+                                Some(i) => i,
+                                None => {
+                                    let i = self.alloc_block_index();
+                                    self.active_text_idx = Some(i);
+                                    i
+                                }
+                            };
+                            out.push(FlatStreamEvent::TextDelta {
+                                index: idx,
+                                text: t.into_owned(),
+                                phase: None,
+                            });
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+
         self.json_stream_buf.push_str(data);
         self.drain_complete_json_objects(event, out)
     }
@@ -4097,6 +4245,15 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
 
         self.emit_pending_stop(out);
         Ok(())
+    }
+
+    fn decode_json_events(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
+        self.process_gemini_object(None, val.clone(), out)?;
+        self.finish(out)
     }
 }
 

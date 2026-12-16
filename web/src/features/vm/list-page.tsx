@@ -111,8 +111,7 @@ const SORT_CHIPS = [
   ['expiry', '订阅到期'],
   ['remain', '5H 剩余'],
   ['today', '今日花费 · 北京时间'],
-  ['cost7', '7 天窗口费用'],
-  ['total', '总计费用'],
+  ['total', '全周期总消耗'],
   ['cache', '缓存命中'],
 ] as const
 

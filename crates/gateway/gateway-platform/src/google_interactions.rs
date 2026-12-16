@@ -265,7 +265,8 @@ fn resolve_requested_thinking_level(
             return Some(level.trim().to_ascii_lowercase());
         }
         ThinkingMode::Disabled => return Some("off".to_owned()),
-        ThinkingMode::Enabled { budget_tokens, .. } => {
+        ThinkingMode::Enabled { budget_tokens, .. }
+        | ThinkingMode::BetweenTools { budget_tokens, .. } => {
             if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
                 return Some(e.to_ascii_lowercase());
             }
@@ -1724,6 +1725,31 @@ impl UpstreamEventDecoder for GoogleInteractionsUpstreamEventDecoder {
         }
 
         let val: Value = serde_json::from_str(trimmed)?;
+        self.decode_event_value(&val, out)
+    }
+
+    fn finish(&mut self, out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
+        self.finish_impl(out)
+    }
+
+    fn decode_json_events(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
+        if self.completed_status.is_none() && !self.terminal_error {
+            self.decode_event_value(val, out)?;
+        }
+        self.finish_impl(out)
+    }
+}
+
+impl GoogleInteractionsUpstreamEventDecoder {
+    fn decode_event_value(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
         let event_type = val.get("event_type").and_then(Value::as_str).unwrap_or("");
 
         match event_type {
@@ -2028,7 +2054,7 @@ impl UpstreamEventDecoder for GoogleInteractionsUpstreamEventDecoder {
         Ok(())
     }
 
-    fn finish(&mut self, out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
+    fn finish_impl(&mut self, out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
         if self.terminal_error || self.completed_status.is_some() {
             return Ok(());
         }

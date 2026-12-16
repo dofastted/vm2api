@@ -215,6 +215,126 @@ fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
+/// Streaming XXH64 hasher producing bit-identical results to [`xxh64`] with zero copies.
+pub(crate) struct Xxh64Hasher {
+    seed: u64,
+    total_len: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    mem: [u8; 32],
+    mem_len: usize,
+}
+
+impl Xxh64Hasher {
+    #[inline]
+    pub(crate) fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            total_len: 0,
+            v1: seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2),
+            v2: seed.wrapping_add(PRIME64_2),
+            v3: seed,
+            v4: seed.wrapping_sub(PRIME64_1),
+            mem: [0u8; 32],
+            mem_len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update(&mut self, mut buf: &[u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(buf.len() as u64);
+
+        if self.mem_len + buf.len() < 32 {
+            self.mem[self.mem_len..self.mem_len + buf.len()].copy_from_slice(buf);
+            self.mem_len += buf.len();
+            return;
+        }
+
+        if self.mem_len > 0 {
+            let fill = 32 - self.mem_len;
+            self.mem[self.mem_len..32].copy_from_slice(&buf[..fill]);
+            self.v1 = xxh64_round(self.v1, read_u64_le(&self.mem, 0));
+            self.v2 = xxh64_round(self.v2, read_u64_le(&self.mem, 8));
+            self.v3 = xxh64_round(self.v3, read_u64_le(&self.mem, 16));
+            self.v4 = xxh64_round(self.v4, read_u64_le(&self.mem, 24));
+            buf = &buf[fill..];
+            self.mem_len = 0;
+        }
+
+        let mut p = 0usize;
+        while p + 32 <= buf.len() {
+            self.v1 = xxh64_round(self.v1, read_u64_le(buf, p));
+            self.v2 = xxh64_round(self.v2, read_u64_le(buf, p + 8));
+            self.v3 = xxh64_round(self.v3, read_u64_le(buf, p + 16));
+            self.v4 = xxh64_round(self.v4, read_u64_le(buf, p + 24));
+            p += 32;
+        }
+
+        if p < buf.len() {
+            let rem = buf.len() - p;
+            self.mem[..rem].copy_from_slice(&buf[p..]);
+            self.mem_len = rem;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish(&self) -> u64 {
+        let mut h64 = if self.total_len >= 32 {
+            let mut h = self
+                .v1
+                .rotate_left(1)
+                .wrapping_add(self.v2.rotate_left(7))
+                .wrapping_add(self.v3.rotate_left(12))
+                .wrapping_add(self.v4.rotate_left(18));
+            h = xxh64_merge_round(h, self.v1);
+            h = xxh64_merge_round(h, self.v2);
+            h = xxh64_merge_round(h, self.v3);
+            xxh64_merge_round(h, self.v4)
+        } else {
+            self.seed.wrapping_add(PRIME64_5)
+        };
+
+        h64 = h64.wrapping_add(self.total_len);
+
+        let buf = &self.mem[..self.mem_len];
+        let mut p = 0usize;
+        while p + 8 <= buf.len() {
+            let k1 = xxh64_round(0, read_u64_le(buf, p));
+            h64 ^= k1;
+            h64 = h64
+                .rotate_left(27)
+                .wrapping_mul(PRIME64_1)
+                .wrapping_add(PRIME64_4);
+            p += 8;
+        }
+        if p + 4 <= buf.len() {
+            h64 ^= (read_u32_le(buf, p) as u64).wrapping_mul(PRIME64_1);
+            h64 = h64
+                .rotate_left(23)
+                .wrapping_mul(PRIME64_2)
+                .wrapping_add(PRIME64_3);
+            p += 4;
+        }
+        while p < buf.len() {
+            h64 ^= (buf[p] as u64).wrapping_mul(PRIME64_5);
+            h64 = h64.rotate_left(11).wrapping_mul(PRIME64_1);
+            p += 1;
+        }
+
+        h64 ^= h64 >> 33;
+        h64 = h64.wrapping_mul(PRIME64_2);
+        h64 ^= h64 >> 29;
+        h64 = h64.wrapping_mul(PRIME64_3);
+        h64 ^= h64 >> 32;
+        h64
+    }
+}
+
 pub(crate) fn xxh64(buf: &[u8], seed: u64) -> u64 {
     let len = buf.len();
     let mut p = 0usize;

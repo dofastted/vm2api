@@ -30,10 +30,9 @@ use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamE
 use compact_str::CompactString;
 use gateway_ir::{
     AttemptDraft, CacheControlMark, CacheTtl, CanonicalStreamError, DirectiveOrigin, DirectivePos,
-    FlatBlock, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef, FlatUsage,
-    InlineToolOp, MediaKind, MediaSource, OfficialHarnessKind, ReminderWrapper, SealedBlob,
-    SlotContext, SystemDirective, TargetChannel, ThinkingMode, ToolChoice, VendorProto,
-    VendorSignature,
+    FlatBlock, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, InlineToolOp,
+    MediaKind, MediaSource, OfficialHarnessKind, ReminderWrapper, SealedBlob, SlotContext,
+    SystemDirective, TargetChannel, ThinkingMode, ToolChoice, VendorProto, VendorSignature,
 };
 use gateway_proto::wire::anthropic::{
     record_advisor_block_owner, record_anthropic_signature_owner,
@@ -613,12 +612,15 @@ impl CcNativeBuilder {
         );
         let has_unsigned_open_loop_assistant =
             has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
-        let thinking_val = if is_non_main_class {
+        let forced_tool_choice =
+            !draft.tools().is_empty() && crate::is_forced_tool_choice(draft.tool_choice());
+        let mut thinking_val = if is_non_main_class || forced_tool_choice {
             None
         } else {
             build_cc_thinking_value(
                 &model_lower,
                 &draft.params().thinking,
+                draft.params().effort.as_deref(),
                 max_tokens,
                 is_official_cc_inbound,
                 has_unsigned_open_loop_assistant,
@@ -677,16 +679,59 @@ impl CcNativeBuilder {
         {
             active_betas.push(BETA_TASK_BUDGETS.to_owned());
         }
-        if (has_unsigned_open_loop_assistant || is_non_main_class) && thinking_val.is_none() {
+        if (has_unsigned_open_loop_assistant || is_non_main_class || forced_tool_choice)
+            && thinking_val.is_none()
+        {
             active_betas.retain(|b| {
                 let lower = b.to_ascii_lowercase();
                 !lower.starts_with("thinking-") && lower != BETA_INTERLEAVED_THINKING
             });
         }
+        let inbound_has_binding_beta = draft
+            .passthrough()
+            .extra_fields
+            .get("inbound_anthropic_betas")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|b| {
+                    b.as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case(BETA_THINKING_BINDING))
+                })
+            });
+        if draft.params().thinking_block_binding.is_some()
+            && inbound_has_binding_beta
+            && !rejected_betas.contains(BETA_THINKING_BINDING)
+            && !active_betas
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(BETA_THINKING_BINDING))
+        {
+            active_betas.push(BETA_THINKING_BINDING.to_owned());
+        }
         let active_beta_lower: HashSet<String> = active_betas
             .iter()
             .map(|b| b.to_ascii_lowercase())
             .collect();
+        if let Some(Value::Object(ref mut th_obj)) = thinking_val {
+            if th_obj.get("display").and_then(Value::as_str) == Some("updates")
+                && !active_beta_lower.contains(BETA_THINKING_DISPLAY_UPDATES)
+            {
+                th_obj.remove("display");
+            }
+            if let Some(binding) = draft
+                .params()
+                .thinking_block_binding
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if active_beta_lower.contains(BETA_THINKING_BINDING) {
+                    th_obj.insert(
+                        "block_binding".to_owned(),
+                        Value::String(binding.to_owned()),
+                    );
+                }
+            }
+        }
 
         let allow_per_turn_control = active_beta_lower.contains(BETA_PER_TURN_CONTROL)
             && !is_auto_model
@@ -848,14 +893,8 @@ impl CcNativeBuilder {
 
         // 11. Build `tools` (`Option<Vec<Value>>`), honoring `ToolChoice` filtering & atomic beta stripping.
         let eager_streaming = opts.eager_tool_streaming.unwrap_or(false);
-        let mut tools_val = build_cc_tools_array(
-            draft.tools(),
-            draft.tool_choice(),
-            eager_streaming,
-            default_ttl,
-            &rejected_betas,
-            &spec,
-        );
+        let mut tools_val =
+            build_cc_tools_array(draft, eager_streaming, default_ttl, &rejected_betas, &spec)?;
 
         // 12. Rolling cache breakpoint placement & global `<= 4` budget + monotonic TTL repair
         //     (including CC 2.1.328+ top-level automatic `body.cache_control`).
@@ -932,7 +971,22 @@ impl CcNativeBuilder {
         //     (respecting atomic sticky-beta stripping; stripping non-CC sampling/tool_choice).
         let allow_compact_20260112 = !rejected_betas.contains(BETA_COMPACT_20260112);
         let allow_compact_20260904 = !rejected_betas.contains(BETA_COMPACT_20260904);
-        let context_management_val = if is_count_tokens || !allow_context_mgmt {
+        let has_compaction_history = draft.items().iter().any(|item| {
+            matches!(
+                &item.block,
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload,
+                    }),
+                    ..
+                } if payload.get("type").and_then(Value::as_str) == Some("compaction")
+            )
+        });
+        let need_auto_compact_20260112 = has_compaction_history
+            && compact_beta == Some(BETA_COMPACT_20260112)
+            && allow_compact_20260112;
+        let mut context_management_val = if is_count_tokens || !allow_context_mgmt {
             None
         } else if let Some(mut existing) = draft.passthrough().anthropic_context_management.clone()
         {
@@ -969,6 +1023,19 @@ impl CcNativeBuilder {
         } else {
             None
         };
+        if need_auto_compact_20260112 && !is_count_tokens && allow_context_mgmt {
+            let cm = context_management_val.get_or_insert_with(|| json!({ "edits": [] }));
+            if let Some(edits) = cm.get_mut("edits").and_then(Value::as_array_mut) {
+                let has_compact_edit = edits.iter().any(|e| {
+                    e.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|ty| ty.starts_with("compact_"))
+                });
+                if !has_compact_edit {
+                    edits.push(json!({ "type": "compact_20260112" }));
+                }
+            }
+        }
 
         let allow_task_budgets = active_beta_lower.contains(BETA_TASK_BUDGETS);
         let output_config_val = build_top_level_output_config(
@@ -1040,7 +1107,12 @@ impl CcNativeBuilder {
         };
 
         let extra = &draft.passthrough().extra_fields;
-        let speed = extra.get("speed").filter(|v| !v.is_null()).cloned();
+        let speed = draft
+            .params()
+            .speed
+            .as_deref()
+            .map(|s| Value::String(s.to_owned()))
+            .or_else(|| extra.get("speed").filter(|v| !v.is_null()).cloned());
         let service_tier = extra
             .get("service_tier")
             .filter(|v| !v.is_null())
@@ -3672,18 +3744,19 @@ fn serialize_inline_tool_op(
 }
 
 fn build_cc_tools_array(
-    tools: &[FlatToolDef],
-    tool_choice: &ToolChoice,
+    draft: &AttemptDraft,
     eager_tool_streaming: bool,
     default_ttl: CacheTtl,
     rejected_betas: &HashSet<String>,
     spec: &ClaudeCodeSpec,
-) -> Option<Vec<Value>> {
+) -> Result<Option<Vec<Value>>, BuildError> {
+    let tools = draft.tools();
+    let tool_choice = draft.tool_choice();
     if matches!(tool_choice, ToolChoice::None) {
-        return None;
+        return Ok(None);
     }
     if tools.is_empty() {
-        return Some(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     let filter_set: Option<HashSet<&str>> = match tool_choice {
@@ -3738,23 +3811,13 @@ fn build_cc_tools_array(
             continue;
         }
 
+        let upstream_name = draft.id_map.to_upstream_tool_name(tool.name.trim());
         let mut obj = Map::new();
-        obj.insert("name".to_owned(), Value::String(tool.name.clone()));
-        if let Some(ref desc) = tool.description {
-            obj.insert("description".to_owned(), Value::String(desc.clone()));
+        obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+        if let Some(desc) = crate::custom_tool_folded_description(tool) {
+            obj.insert("description".to_owned(), Value::String(desc));
         }
-        let schema = match &tool.input_schema {
-            Value::Object(map) => {
-                if map.contains_key("type") {
-                    tool.input_schema.clone()
-                } else {
-                    let mut m = map.clone();
-                    m.insert("type".to_owned(), Value::String("object".to_owned()));
-                    Value::Object(m)
-                }
-            }
-            _ => json!({ "type": "object", "properties": {} }),
-        };
+        let schema = crate::normalize_outbound_tool_input_schema(&tool.name, &tool.input_schema)?;
         obj.insert("input_schema".to_owned(), schema);
 
         if tool.defer_loading && !rejected_tool_fields.contains("defer_loading") {
@@ -3794,7 +3857,7 @@ fn build_cc_tools_array(
         }
         out.push(Value::Object(obj));
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn strip_rejected_tool_beta_fields_in_value(
@@ -4483,6 +4546,10 @@ fn resolve_cc_max_tokens(
     if let ThinkingMode::Enabled {
         budget_tokens: Some(budget),
         ..
+    }
+    | ThinkingMode::BetweenTools {
+        budget_tokens: Some(budget),
+        ..
     } = thinking
     {
         if *budget >= chosen {
@@ -4621,9 +4688,14 @@ fn is_haiku_4_5_model(model_lower: &str) -> bool {
         && (model_lower.contains("haiku-4-5") || model_lower.contains("4-5-haiku"))
 }
 
+pub(crate) fn supports_adaptive_thinking_model(model_lower: &str) -> bool {
+    supports_adaptive_thinking(model_lower)
+}
+
 fn build_cc_thinking_value(
     model_lower: &str,
     mode: &ThinkingMode,
+    effort_hint: Option<&str>,
     max_tokens: u32,
     is_official_cc_inbound: bool,
     has_unsigned_open_loop_assistant: bool,
@@ -4636,11 +4708,42 @@ fn build_cc_thinking_value(
     match mode {
         ThinkingMode::Disabled => None,
         ThinkingMode::Adaptive { display } => {
+            if !supports_adaptive_thinking(model_lower) {
+                let budget = effort_hint
+                    .and_then(gateway_ir::effort_to_budget_tokens)
+                    .unwrap_or(8_192)
+                    .max(1_024)
+                    .min(max_tokens.saturating_sub(1).max(1_024));
+                let mut obj = Map::new();
+                obj.insert("budget_tokens".to_owned(), Value::from(budget));
+                obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
+                if let Some(d) = display {
+                    obj.insert("display".to_owned(), Value::String(d.to_string()));
+                } else if !legacy_haiku {
+                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                }
+                return Some(Value::Object(obj));
+            }
             let disp = display.as_deref().unwrap_or("updates");
             Some(json!({
                 "type": "adaptive",
                 "display": disp,
             }))
+        }
+        ThinkingMode::BetweenTools {
+            budget_tokens,
+            display,
+        } => {
+            let mut obj = Map::new();
+            obj.insert("type".to_owned(), Value::String("between_tools".to_owned()));
+            if let Some(b) = budget_tokens {
+                let budget = (*b).max(1_024).min(max_tokens.saturating_sub(1).max(1_024));
+                obj.insert("budget_tokens".to_owned(), Value::from(budget));
+            }
+            if let Some(d) = display {
+                obj.insert("display".to_owned(), Value::String(d.to_string()));
+            }
+            Some(Value::Object(obj))
         }
         ThinkingMode::Enabled {
             budget_tokens,
@@ -4654,9 +4757,10 @@ fn build_cc_thinking_value(
                 }));
             }
             let budget = budget_tokens
-                .unwrap_or(10_000)
-                .max(1024)
-                .min(max_tokens.saturating_sub(1).max(1024));
+                .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
+                .unwrap_or(8_192)
+                .max(1_024)
+                .min(max_tokens.saturating_sub(1).max(1_024));
             let mut obj = Map::new();
             obj.insert("budget_tokens".to_owned(), Value::from(budget));
             obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
@@ -4674,12 +4778,10 @@ fn build_cc_thinking_value(
                     "display": "updates",
                 }))
             } else {
-                let budget = match level.as_str() {
-                    "low" | "minimal" => 4_096u32,
-                    "high" | "xhigh" | "max" => 24_576,
-                    _ => 10_000,
-                }
-                .min(max_tokens.saturating_sub(1).max(1024));
+                let budget = gateway_ir::effort_to_budget_tokens(level.as_str())
+                    .unwrap_or(8_192)
+                    .max(1_024)
+                    .min(max_tokens.saturating_sub(1).max(1_024));
                 let mut obj = Map::new();
                 obj.insert("budget_tokens".to_owned(), Value::from(budget));
                 obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
@@ -4760,7 +4862,7 @@ fn build_top_level_output_config(
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value> {
+pub(crate) fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value> {
     let obj = fmt.as_object()?;
     let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
     if ty == "json_schema" {
@@ -4773,6 +4875,14 @@ fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value> {
         return Some(json!({
             "type": "json_schema",
             "schema": schema,
+        }));
+    }
+    if ty == "json_object" {
+        // Align with `sanitize.mjs:99`: NEVER attach `additionalProperties: false` to a bare
+        // `{"type": "object"}` lacking `properties` (doing so restricts output strictly to `{}`).
+        return Some(json!({
+            "type": "json_schema",
+            "schema": { "type": "object" },
         }));
     }
     None
@@ -4788,6 +4898,7 @@ pub(crate) fn ensure_additional_properties_false(node: &mut Value, depth: usize)
                 .get("type")
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.eq_ignore_ascii_case("object"))
+                && map.contains_key("properties")
                 && !map.contains_key("additionalProperties")
             {
                 map.insert("additionalProperties".to_owned(), Value::Bool(false));
@@ -5860,6 +5971,115 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             if matches!(ev_name, "kin_outbound_headers" | "response_headers") {
                 return Ok(());
             }
+            if ev_name == "ping" {
+                out.push(FlatStreamEvent::KeepAlive);
+                return Ok(());
+            }
+            if ev_name == "content_block_delta" {
+                #[derive(Deserialize)]
+                struct FastClaudeDeltaFrame<'a> {
+                    index: Option<u32>,
+                    #[serde(borrow)]
+                    delta: Option<FastClaudeDelta<'a>>,
+                }
+                #[derive(Deserialize)]
+                struct FastClaudeDelta<'a> {
+                    #[serde(rename = "type", default, borrow)]
+                    delta_type: std::borrow::Cow<'a, str>,
+                    #[serde(default, borrow)]
+                    text: Option<std::borrow::Cow<'a, str>>,
+                    #[serde(default, borrow)]
+                    thinking: Option<std::borrow::Cow<'a, str>>,
+                    #[serde(default, borrow)]
+                    signature: Option<std::borrow::Cow<'a, str>>,
+                    #[serde(default, borrow)]
+                    partial_json: Option<std::borrow::Cow<'a, str>>,
+                }
+                if let Ok(frame) = serde_json::from_str::<FastClaudeDeltaFrame<'_>>(trimmed)
+                    && let (Some(index), Some(delta)) = (frame.index, frame.delta)
+                {
+                    match delta.delta_type.as_ref() {
+                        "text_delta" => {
+                            self.saw_stream_activity = true;
+                            if let Some(t) = delta.text
+                                && !t.is_empty()
+                            {
+                                out.push(FlatStreamEvent::TextDelta {
+                                    index,
+                                    text: t.into_owned(),
+                                    phase: None,
+                                });
+                            }
+                            return Ok(());
+                        }
+                        "thinking_delta" => {
+                            self.saw_stream_activity = true;
+                            if let Some(t) = delta.thinking
+                                && !t.is_empty()
+                            {
+                                out.push(FlatStreamEvent::ThinkingDelta {
+                                    index,
+                                    text: t.into_owned(),
+                                });
+                            }
+                            return Ok(());
+                        }
+                        "signature_delta" => {
+                            self.saw_stream_activity = true;
+                            if let Some(sig_part) = delta.signature
+                                && !sig_part.is_empty()
+                            {
+                                match self.active_blocks.get_mut(&index) {
+                                    Some(
+                                        ActiveAnthropicBlock::Thinking { sig_buf }
+                                        | ActiveAnthropicBlock::Text { sig_buf },
+                                    ) => sig_buf.push_str(&sig_part),
+                                    _ => {
+                                        self.active_blocks.insert(
+                                            index,
+                                            ActiveAnthropicBlock::Thinking {
+                                                sig_buf: sig_part.into_owned(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        "input_json_delta" => {
+                            self.saw_stream_activity = true;
+                            let partial_json = delta
+                                .partial_json
+                                .map(std::borrow::Cow::into_owned)
+                                .unwrap_or_default();
+                            if let Some(ActiveAnthropicBlock::ServerToolUse { input_buf, .. }) =
+                                self.active_blocks.get_mut(&index)
+                            {
+                                input_buf.push_str(&partial_json);
+                            } else {
+                                let call_id = match self.active_blocks.get_mut(&index) {
+                                    Some(ActiveAnthropicBlock::ToolCall {
+                                        call_id,
+                                        has_delta,
+                                        ..
+                                    }) => {
+                                        *has_delta = true;
+                                        Some(call_id.clone())
+                                    }
+                                    _ => None,
+                                };
+                                out.push(FlatStreamEvent::ToolCallArgsDelta {
+                                    index,
+                                    call_id,
+                                    partial_json,
+                                });
+                            }
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
         let parsed: Value = serde_json::from_str(trimmed)?;
@@ -6196,6 +6416,179 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                 "truncated Anthropic SSE stream: unclosed content_block at EOF".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    fn decode_json_events(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("msg_direct")
+            .to_owned();
+        let model = val
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        self.last_message_id = Some(id.clone());
+        out.push(FlatStreamEvent::MessageStart {
+            message_id: id,
+            model,
+            role: FlatRole::Assistant,
+        });
+        if let Some(arr) = val.get("content").and_then(Value::as_array) {
+            for (i, blk) in arr.iter().enumerate() {
+                let idx = i as u32;
+                match blk.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "thinking" => {
+                        out.push(FlatStreamEvent::ThinkingStart {
+                            index: idx,
+                            item_id: None,
+                        });
+                        if let Some(t) = blk.get("thinking").and_then(Value::as_str) {
+                            out.push(FlatStreamEvent::ThinkingDelta {
+                                index: idx,
+                                text: t.to_owned(),
+                            });
+                        }
+                        if let Some(sig) = blk
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(acct) =
+                                self.origin_account_id.as_deref().filter(|a| !a.is_empty())
+                            {
+                                gateway_proto::wire::anthropic::record_anthropic_signature_owner(
+                                    sig, acct,
+                                );
+                            }
+                            out.push(FlatStreamEvent::ThinkingSignature {
+                                index: idx,
+                                signature: VendorSignature::new(
+                                    VendorProto::Anthropic,
+                                    self.origin_account_id.clone(),
+                                    sig,
+                                ),
+                            });
+                        }
+                    }
+                    "redacted_thinking" => {
+                        if let Some(data) = blk.get("data").and_then(Value::as_str) {
+                            if let Some(acct) =
+                                self.origin_account_id.as_deref().filter(|a| !a.is_empty())
+                            {
+                                gateway_proto::wire::anthropic::record_anthropic_signature_owner(
+                                    data, acct,
+                                );
+                            }
+                            out.push(FlatStreamEvent::SealedThinking {
+                                index: idx,
+                                sealed: SealedBlob::AnthropicRedactedThinking {
+                                    data: data.to_owned(),
+                                    origin_account_id: self.origin_account_id.clone(),
+                                },
+                            });
+                        }
+                    }
+                    "text" => {
+                        if let Some(t) = blk.get("text").and_then(Value::as_str) {
+                            out.push(FlatStreamEvent::TextDelta {
+                                index: idx,
+                                text: t.to_owned(),
+                                phase: None,
+                            });
+                        }
+                    }
+                    "tool_use" => {
+                        let cid = blk
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("toolu_auto")
+                            .to_owned();
+                        let name = blk
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let args = blk
+                            .get("input")
+                            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
+                            .unwrap_or_else(|| "{}".to_owned());
+                        out.push(FlatStreamEvent::ToolCallStart {
+                            index: idx,
+                            call_id: cid.clone(),
+                            name,
+                            signature: None,
+                            is_custom: false,
+                            namespace: None,
+                        });
+                        out.push(FlatStreamEvent::ToolCallArgsDelta {
+                            index: idx,
+                            call_id: Some(cid.clone()),
+                            partial_json: args,
+                        });
+                        out.push(FlatStreamEvent::ToolCallEnd {
+                            index: idx,
+                            call_id: Some(cid),
+                        });
+                    }
+                    "compaction"
+                    | "server_tool_use"
+                    | "mcp_tool_use"
+                    | "advisor_tool_result"
+                    | "advisor_redacted_result"
+                    | "web_search_tool_result"
+                    | "web_fetch_tool_result"
+                    | "code_execution_tool_result"
+                    | "bash_code_execution_tool_result"
+                    | "text_editor_code_execution_tool_result"
+                    | "tool_search_tool_result"
+                    | "mcp_tool_result" => {
+                        // Server-side blocks stay opaque (never client `ToolCallStart`), and
+                        // advisor `encrypted_content` is bound to its issuing account (#4337).
+                        if let Some(acct) =
+                            self.origin_account_id.as_deref().filter(|a| !a.is_empty())
+                        {
+                            record_advisor_block_owner(blk, acct);
+                        }
+                        out.push(FlatStreamEvent::SealedThinking {
+                            index: idx,
+                            sealed: SealedBlob::Opaque {
+                                proto: VendorProto::Anthropic,
+                                payload: blk.clone(),
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(usage_obj) = val.get("usage").and_then(Value::as_object) {
+            self.capture_usage_service_tier(usage_obj);
+            out.push(FlatStreamEvent::Usage(
+                parse_anthropic_usage(usage_obj).unwrap_or_default(),
+            ));
+        }
+        let reason = map_anthropic_stop_reason(
+            val.get("stop_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("end_turn"),
+        );
+        let stop_sequence = val
+            .get("stop_sequence")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.saw_message_stop = true;
+        out.push(FlatStreamEvent::Stop {
+            reason,
+            stop_sequence,
+        });
         Ok(())
     }
 }
@@ -6581,6 +6974,7 @@ fn classify_anthropic_error(raw_type: &str) -> (u16, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gateway_ir::FlatToolDef;
     use gateway_ir::{
         CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, ClientOrigin, DirectiveRole, FlatItem,
         FlatResultCollector, NormalizedFlatRequest, OfficialCcOriginTier, RoutingFacts,

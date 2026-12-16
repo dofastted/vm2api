@@ -2698,10 +2698,7 @@ const STANDALONE_OFFICIAL_IDENTITIES: &[&str] = &[
 
 /// Remove any `x-anthropic-billing-header:` lines (ASCII case-insensitive) from text.
 pub fn strip_billing_lines_from_text(text: &str) -> String {
-    if !text
-        .to_ascii_lowercase()
-        .contains("x-anthropic-billing-header:")
-    {
+    if !crate::inbound::contains_ignore_ascii_case(text, "x-anthropic-billing-header:") {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
@@ -3027,15 +3024,16 @@ struct CcShingleRef {
     shingles: Vec<u64>,
 }
 
-fn fnv1a_shingle4(w0: &str, w1: &str, w2: &str, w3: &str) -> u64 {
+#[inline]
+fn fnv1a_shingle4_bytes(w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for (idx, w) in [w0, w1, w2, w3].iter().enumerate() {
         if idx > 0 {
             h ^= 0x1f;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        for &b in w.as_bytes() {
-            h ^= b as u64;
+        for &b in *w {
+            h ^= b.to_ascii_lowercase() as u64;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
@@ -3043,24 +3041,28 @@ fn fnv1a_shingle4(w0: &str, w1: &str, w2: &str, w3: &str) -> u64 {
 }
 
 fn extract_sorted_4gram_shingles(text: &str) -> Vec<u64> {
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            cur.push(ch.to_ascii_lowercase());
-        } else if !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
+    let bytes = text.as_bytes();
+    let mut words: Vec<&[u8]> = Vec::with_capacity(bytes.len() / 6 + 4);
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        while i < len && !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
         }
-    }
-    if !cur.is_empty() {
-        words.push(cur);
+        let start = i;
+        while i < len && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i > start {
+            words.push(&bytes[start..i]);
+        }
     }
     if words.len() < 4 {
         return Vec::new();
     }
     let mut shingles: Vec<u64> = Vec::with_capacity(words.len() - 3);
     for win in words.windows(4) {
-        shingles.push(fnv1a_shingle4(&win[0], &win[1], &win[2], &win[3]));
+        shingles.push(fnv1a_shingle4_bytes(win[0], win[1], win[2], win[3]));
     }
     shingles.sort_unstable();
     shingles.dedup();
@@ -3293,7 +3295,53 @@ fn is_official_cc_heading_only(text: &str) -> bool {
 /// instructions (including CodeBuddy / Hermes / OpenCode custom sections and fenced code blocks).
 ///
 /// Returns `None` if unchanged, `Some(String::new())` if everything was stripped, or `Some(cleaned)`.
+struct NearCcCacheEntry {
+    orig: std::sync::Arc<str>,
+    result: Option<String>,
+}
+
+const NEAR_CC_STRIP_CACHE_MAX: usize = 256;
+
+type NearCcStripCacheMap = std::collections::HashMap<(u64, u64, usize), Vec<NearCcCacheEntry>>;
+
+static NEAR_CC_STRIP_CACHE: LazyLock<parking_lot::Mutex<NearCcStripCacheMap>> =
+    LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::with_capacity(64)));
+
 pub fn strip_near_cc_prompts_and_identities(raw_text: &str) -> Option<String> {
+    if raw_text.len() >= 64 {
+        let key = (
+            crate::crypto_util::xxh64(raw_text.as_bytes(), 0),
+            crate::crypto_util::xxh64(raw_text.as_bytes(), 0x517c_c1b7_2722_0a95),
+            raw_text.len(),
+        );
+        {
+            let cache = NEAR_CC_STRIP_CACHE.lock();
+            if let Some(bucket) = cache.get(&key)
+                && let Some(entry) = bucket.iter().find(|e| e.orig.as_ref() == raw_text)
+            {
+                return entry.result.clone();
+            }
+        }
+        let computed = strip_near_cc_prompts_and_identities_uncached(raw_text);
+        {
+            let mut cache = NEAR_CC_STRIP_CACHE.lock();
+            if cache.len() >= NEAR_CC_STRIP_CACHE_MAX {
+                cache.clear();
+            }
+            let bucket = cache.entry(key).or_default();
+            if bucket.len() < 4 {
+                bucket.push(NearCcCacheEntry {
+                    orig: std::sync::Arc::from(raw_text),
+                    result: computed.clone(),
+                });
+            }
+        }
+        return computed;
+    }
+    strip_near_cc_prompts_and_identities_uncached(raw_text)
+}
+
+fn strip_near_cc_prompts_and_identities_uncached(raw_text: &str) -> Option<String> {
     let billing_cleaned = strip_billing_lines_from_text(raw_text);
     let cowork_cleaned = RE_COWORK_APP_DETAILS_PROTO
         .replace_all(&billing_cleaned, "")

@@ -597,6 +597,7 @@ export function VmDetailBody({
           <VmOverviewTab
             kernel={kernel}
             vm={vm}
+            lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
             acc={acc}
             proxy={proxy}
             dash={EMPTY_DASH}

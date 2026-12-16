@@ -4,7 +4,6 @@ import type {
   OpenAIQuotaPolicy,
 } from '@/types/panel-vm'
 import { validTimezone } from '@/lib/timezone'
-import { cn } from '@/lib/utils'
 
 export type Obj = Record<string, unknown>
 
@@ -188,12 +187,4 @@ export function openaiPolicy(
   source: Partial<OpenAIQuotaPolicy> | undefined
 ): OpenAIQuotaPolicy {
   return { ...OPENAI_DEFAULTS, ...source }
-}
-export function quotaDialogClass(kind: string, tall: boolean) {
-  return cn(
-    'max-h-[90dvh] overflow-hidden sm:max-w-2xl',
-    tall && (kind === 'gates' || kind === 'daily_sessions')
-      ? 'grid h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto]'
-      : 'flex flex-col'
-  )
 }

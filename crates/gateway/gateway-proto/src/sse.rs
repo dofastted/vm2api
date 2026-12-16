@@ -179,6 +179,34 @@ impl Utf8SseFrameDecoder {
             Some(self.buf.split().freeze())
         }
     }
+
+    /// Push raw bytes and drain every complete SSE event as an `(event, data)` pair.
+    /// Frames without any `data:` line (comments, bare `event:` lines) are skipped.
+    pub fn push_events(&mut self, chunk: &[u8]) -> Result<Vec<SseEventData>, ProtoError> {
+        Ok(self
+            .push(chunk)?
+            .iter()
+            .filter_map(|frame| parse_sse_frame_event(frame))
+            .collect())
+    }
+
+    /// Flush the trailing (unterminated) frame at EOF as an `(event, data)` pair.
+    pub fn finish_events(&mut self) -> Option<SseEventData> {
+        self.finish()
+            .and_then(|frame| parse_sse_frame_event(&frame))
+    }
+}
+
+/// One dispatched SSE event: optional `event:` name plus the `\n`-joined `data:` payload.
+pub type SseEventData = (Option<String>, String);
+
+/// Parses one raw SSE frame (as produced by [`Utf8SseFrameDecoder`]) into `(event, data)`.
+/// Returns `None` when the frame carries no `data:` line. Invalid UTF-8 is replaced lossily.
+pub fn parse_sse_frame_event(frame: &[u8]) -> Option<SseEventData> {
+    let text = String::from_utf8_lossy(frame);
+    let meta = inspect_frame_text(&text);
+    let data = meta.data_payload?;
+    Some((meta.event_name.map(str::to_owned), data))
 }
 
 /// Locate the byte offset immediately after the first SSE blank-line delimiter (`\n\n` or `\r\n\r\n`).
@@ -186,16 +214,15 @@ impl Utf8SseFrameDecoder {
 /// scanning raw bytes is 100% UTF-8 safe.
 fn find_frame_delimiter(buf: &[u8]) -> Option<usize> {
     let mut i = 0usize;
-    while i < buf.len() {
-        if buf[i] == b'\n' {
-            if i + 1 < buf.len() && buf[i + 1] == b'\n' {
-                return Some(i + 2);
-            }
-            if i + 2 < buf.len() && buf[i + 1] == b'\r' && buf[i + 2] == b'\n' {
-                return Some(i + 3);
-            }
+    while let Some(rel) = memchr::memchr(b'\n', &buf[i..]) {
+        let pos = i + rel;
+        if pos + 1 < buf.len() && buf[pos + 1] == b'\n' {
+            return Some(pos + 2);
         }
-        i += 1;
+        if pos + 2 < buf.len() && buf[pos + 1] == b'\r' && buf[pos + 2] == b'\n' {
+            return Some(pos + 3);
+        }
+        i = pos + 1;
     }
     None
 }

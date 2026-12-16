@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 compact_str.workspace = true
+parking_lot.workspace = true
+aho-corasick.workspace = true
 gateway-ir.workspace = true
 gateway-proto.workspace = true
 regex.workspace = true

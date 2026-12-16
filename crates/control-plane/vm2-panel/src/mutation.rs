@@ -9,6 +9,7 @@
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
+use vm2_store::cache::Invalidation;
 
 fn is_read_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "OPTIONS")
@@ -143,6 +144,63 @@ impl MutationPlan {
             None => {}
         }
         out
+    }
+
+    /// The cache keys / prefixes [`MutationPlan::calls`] drop, as real cache-key prefixes
+    /// (`table_prefixes` for the tables, `dash:<alias>:` for the namespaces, the entity / billing /
+    /// risk domains of the `clear_*` flags), sorted and de-duplicated.
+    pub fn invalidation(&self) -> Invalidation {
+        use vm2_store::cache as c;
+        let mut prefixes = c::table_prefixes(&self.tables);
+        let mut namespaces = self.namespaces.clone();
+        if self.clear_billing {
+            // `billing.invalidateAll()` + `requestLog.invalidateBillingCache()` namespaces.
+            prefixes.extend(
+                [c::BILLING_BALANCE_PREFIX, c::BILLING_RATE_LIMIT_PREFIX].map(String::from),
+            );
+            namespaces.extend([
+                "billing-stats",
+                "panel",
+                "stats",
+                "stats-filtered",
+                "overview",
+                "logs-summary",
+            ]);
+        }
+        prefixes.extend(namespaces.iter().flat_map(|ns| c::dashboard_prefixes(ns)));
+        if self.clear_users {
+            prefixes.push(c::USER_PREFIX.to_owned());
+        }
+        if self.clear_groups {
+            prefixes.push(c::GROUP_PREFIX.to_owned());
+        }
+        if self.clear_pool_access {
+            prefixes.push(c::POOL_ACCESS_PREFIX.to_owned());
+        }
+        match self.risk_ban {
+            Some(RiskBanScope::Session) => prefixes.push(c::RISK_BANS_SESSION_PREFIX.to_owned()),
+            Some(RiskBanScope::All) => prefixes.push(c::RISK_BANS_PREFIX.to_owned()),
+            None => {}
+        }
+        let mut keys = Vec::new();
+        if let Some(id) = &self.vm_owner {
+            keys.push(format!("{}{id}", c::VM_OWNER_PREFIX));
+        }
+        match &self.names {
+            Some(NamesScope::All) => {
+                prefixes.extend([c::NAMES_PREFIX, c::OWNER_KEYS_PREFIX].map(String::from));
+            }
+            Some(NamesScope::Table(t)) => {
+                prefixes.push(format!("{}{t}:", c::NAMES_PREFIX));
+                if *t == "api_keys" {
+                    prefixes.push(c::OWNER_KEYS_PREFIX.to_owned());
+                }
+            }
+            None => {}
+        }
+        prefixes.sort();
+        prefixes.dedup();
+        Invalidation { keys, prefixes }
     }
 }
 
