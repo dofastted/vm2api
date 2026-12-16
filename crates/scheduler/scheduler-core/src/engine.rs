@@ -3580,20 +3580,25 @@ impl SchedulerEngine {
                 );
             }
             let own_continuing_node = own_stick.as_ref().map(|s| s.pinned_node.clone());
-            let continuing_node = own_continuing_node.clone().or_else(|| {
-                if !cur_pool.session_sticky_enabled {
-                    return None;
-                }
-                let pid = req.parent_session_id.as_deref().filter(|s| !s.is_empty())?;
-                let p_key = ScopedSessionKey::for_api_key(
-                    &cur_pool.id,
-                    req.model_family,
-                    &req.api_key_scope.api_key_id,
-                    pid,
-                );
-                affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
-                    .map(|s| s.pinned_node)
-            });
+            let parent_stick = if own_continuing_node.is_none() && cur_pool.session_sticky_enabled {
+                req.parent_session_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|pid| {
+                        let p_key = ScopedSessionKey::for_api_key(
+                            &cur_pool.id,
+                            req.model_family,
+                            &req.api_key_scope.api_key_id,
+                            pid,
+                        );
+                        affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
+                    })
+            } else {
+                None
+            };
+            let continuing_node = own_continuing_node
+                .clone()
+                .or_else(|| parent_stick.as_ref().map(|s| s.pinned_node.clone()));
 
             let eff_recovery_wait_ms = if !dry_run && !req.no_queue && cur_pool.queue_wait_ms > 0 {
                 cur_pool.recovery_wait_ms
@@ -3725,12 +3730,28 @@ impl SchedulerEngine {
                     Occupancy::none()
                 };
 
-                // Ephemeral (summary fork, seatless probe): read-only follow of session's (or parent's) pin.
+                // Ephemeral (auxiliary/summary fork, seatless probe): read-only follow of session's
+                // (or parent's) pinned slot. Inherit the followed stick's `stood_in` flag (normally
+                // `false`) so auxiliary requests on the same pinned slot keep `outbound_epoch = vm:...`
+                // and share the main session's rebuilt `X-Claude-Code-Session-Id` instead of splitting
+                // onto `standin:...`, while `preserve_machine_home = true` & `is_ephemeral_probe = true`
+                // still guarantee zero sticky/machine-stick mutation.
                 if req.is_ephemeral_probe && cur_pool.session_sticky_enabled {
                     if let Some(cand) = continuing_node
                         .as_ref()
                         .and_then(|p| admitted.iter().find(|c| c.node_key == *p))
                     {
+                        let follow_stood_in = own_stick
+                            .as_ref()
+                            .filter(|s| s.pinned_node == cand.node_key)
+                            .map(|s| s.stood_in)
+                            .or_else(|| {
+                                parent_stick
+                                    .as_ref()
+                                    .filter(|s| s.pinned_node == cand.node_key)
+                                    .map(|s| s.stood_in)
+                            })
+                            .unwrap_or(false);
                         if let Some(slot) = self.try_reserve_candidate(
                             &mut probe_budget,
                             &mut explain,
@@ -3739,7 +3760,7 @@ impl SchedulerEngine {
                             cand,
                             req,
                             &s_key,
-                            true,
+                            follow_stood_in,
                             true,
                             false,
                             dry_run,

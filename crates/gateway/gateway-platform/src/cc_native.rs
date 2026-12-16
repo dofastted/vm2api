@@ -100,6 +100,8 @@ const BETA_THINKING_TOKEN_COUNT: &str = "thinking-token-count-2026-05-13";
 const BETA_ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
 const BETA_MID_CONV_CLEAR_AT: &str = "mid-conversation-system-clear-at-2026-08-21";
 const BETA_EFFORT: &str = "effort-2025-11-24";
+const BETA_SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
+const BETA_FALLBACK_CREDIT: &str = "fallback-credit-2026-06-01";
 const BETA_THINKING_BINDING: &str = "thinking-binding-controls-2026-08-01";
 const BETA_THINKING_DISPLAY_UPDATES: &str = "thinking-display-updates-2026-08-18";
 const BETA_EXTENDED_CACHE_TTL: &str = "extended-cache-ttl-2025-04-11";
@@ -611,10 +613,11 @@ impl CcNativeBuilder {
             detect_cc_builtin_task_kind(draft, prompt_mode, is_crag_native_channel);
         let subagent_telemetry =
             resolve_cc_subagent_telemetry(draft, is_crag_native_channel, builtin_task_kind);
+        let is_compaction_class = subagent_telemetry.code_request_class == "compaction";
         let is_non_main_class = !matches!(
             subagent_telemetry.code_request_class,
             "main" | "subagent" | "workflow"
-        );
+        ) && (!is_compaction_class || is_crag_native_channel);
         let max_tokens = resolve_cc_max_tokens(
             &model_lower,
             draft.params().max_tokens,
@@ -674,6 +677,32 @@ impl CcNativeBuilder {
             active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_ADVANCED_TOOL_USE));
         }
         let allow_inbound_beta_override = !is_crag_native_channel;
+        // Native CC 2.1.337 compaction parity: omit `extended-cache-ttl-2025-04-11` and emit
+        // `server-side-fallback-2026-06-01,fallback-credit-2026-06-01` right after `effort-2025-11-24`
+        // (or when caller supplies `fallbacks`).
+        let has_inbound_fallbacks = draft
+            .passthrough()
+            .extra_fields
+            .get("fallbacks")
+            .is_some_and(|v| !v.is_null());
+        if !is_count_tokens && is_compaction_class {
+            active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_EXTENDED_CACHE_TTL));
+        }
+        if !is_count_tokens && (is_compaction_class || has_inbound_fallbacks) {
+            let mut insert_pos = active_betas
+                .iter()
+                .position(|b| b.eq_ignore_ascii_case(BETA_EFFORT))
+                .map(|idx| idx + 1)
+                .unwrap_or(active_betas.len());
+            for fb_beta in [BETA_SERVER_SIDE_FALLBACK, BETA_FALLBACK_CREDIT] {
+                if !rejected_betas.contains(fb_beta)
+                    && !active_betas.iter().any(|b| b.eq_ignore_ascii_case(fb_beta))
+                {
+                    active_betas.insert(insert_pos, fb_beta.to_owned());
+                    insert_pos += 1;
+                }
+            }
+        }
         if !is_count_tokens
             && !rejected_betas.contains(BETA_DANGEROUS_TOOL_USE)
             && (has_non_empty_safeguards(draft)
@@ -1604,8 +1633,8 @@ fn resolve_cc_subagent_telemetry(
             .map(str::to_owned)
     });
     let wiggly_dove = clean_str("inbound_cc_wiggly_dove");
-    let compaction_request = clean_str("inbound_cc_compaction_request");
-    let claude_code_compaction = clean_str("inbound_claude_code_compaction");
+    let mut compaction_request = clean_str("inbound_cc_compaction_request");
+    let mut claude_code_compaction = clean_str("inbound_claude_code_compaction");
     let context_compacted = clean_str("inbound_cc_context_compacted");
     let claude_code_context_compacted = clean_str("inbound_claude_code_context_compacted");
     let billing_subagent =
@@ -1650,6 +1679,15 @@ fn resolve_cc_subagent_telemetry(
         })
     };
 
+    if code_request_class == "compaction" {
+        if compaction_request.is_none() {
+            compaction_request = claude_code_compaction.clone();
+        }
+        if claude_code_compaction.is_none() {
+            claude_code_compaction = compaction_request.clone();
+        }
+    }
+
     let first_party_request_class = if !is_spoofed && (agent_id.is_some() || billing_subagent) {
         if first_party_opt == Some("background-task") {
             "background-task"
@@ -1659,7 +1697,7 @@ fn resolve_cc_subagent_telemetry(
     } else {
         first_party_opt.unwrap_or(if code_request_class == "subagent" {
             "blocking-subagent"
-        } else if code_request_class == "main" {
+        } else if matches!(code_request_class, "main" | "compaction") {
             DEFAULT_CC_REQUEST_CLASS
         } else {
             "summary-extraction"
@@ -13302,6 +13340,285 @@ mod tests {
         assert!(
             !no_compact_betas.contains(BETA_COMPACT_20260112),
             "caller compact-2026-01-12 beta override must be ignored on CRAG: {no_compact_betas}"
+        );
+    }
+
+    #[test]
+    fn cc_native_compaction_2_1_337_parity_preserves_main_class_thinking_fallbacks_and_prev_msg() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        let mut ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "acc-a");
+        ctx.account_id = "b377e96c-6bea-4480-a13e-b0d8a101927d".into();
+        ctx.previous_message_id = Some("msg_prev_turn_3".to_owned());
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-claude-code-session-id",
+            "7f070a86-5062-42c7-9f2f-e63f9ecf2091".parse().unwrap(),
+        );
+        hdrs.insert("x-claude-code-request-class", "compaction".parse().unwrap());
+        hdrs.insert("x-claude-code-compaction", "manual".parse().unwrap());
+        hdrs.insert("x-cc-compaction-request", "manual".parse().unwrap());
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "stream": true,
+            "fallbacks": [{"model": "claude-opus-5"}],
+            "messages": [{"role": "user", "content": "compact conversation"}]
+        }))
+        .unwrap();
+        let mut req = AnthropicWireParser.parse(&raw, &hdrs).unwrap();
+        req.passthrough
+            .extra_fields
+            .insert("inbound_cc_compaction_request".to_owned(), json!("manual"));
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+
+        let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+        assert_eq!(
+            out.headers.get("x-claude-1p-request-class").unwrap(),
+            "main",
+            "compaction must default x-claude-1p-request-class to main"
+        );
+        assert_eq!(
+            out.headers.get("x-claude-code-request-class").unwrap(),
+            "compaction"
+        );
+        assert_eq!(
+            out.headers.get("x-cc-compaction-request").unwrap(),
+            "manual"
+        );
+        assert_eq!(
+            out.headers.get("x-claude-code-compaction").unwrap(),
+            "manual"
+        );
+        assert!(out.headers.get("x-claude-code-prompt-id").is_none());
+        assert_eq!(
+            out.payload.fallbacks,
+            Some(json!([{"model": "claude-opus-5"}]))
+        );
+        assert!(
+            out.payload.thinking.is_some(),
+            "compaction on opus-5-5 must retain adaptive thinking"
+        );
+        assert!(
+            out.payload.context_management.is_some(),
+            "compaction on opus-5-5 must retain context_management"
+        );
+        assert_eq!(
+            out.payload.diagnostics,
+            Some(json!({"previous_message_id": "msg_prev_turn_3"}))
+        );
+        let betas: Vec<&str> = out
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(',')
+            .collect();
+        assert!(betas.contains(&BETA_SERVER_SIDE_FALLBACK));
+        assert!(betas.contains(&BETA_FALLBACK_CREDIT));
+        assert!(
+            !betas.contains(&BETA_EXTENDED_CACHE_TTL),
+            "compaction must omit extended-cache-ttl-2025-04-11: {betas:?}"
+        );
+    }
+
+    #[test]
+    fn cc_native_auxiliary_reuses_main_session_uuid_while_preserving_isolation_and_failover() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        let caller_sess = "7f070a86-5062-42c7-9f2f-e63f9ecf2091";
+        let acct_a = "b377e96c-6bea-4480-a13e-b0d8a101927d";
+        let acct_b = "c488f07d-7cfb-4591-b24f-c1e9b212038e";
+
+        let mut ctx_a = SlotContext::new(TargetChannel::CcNativeCrag, "acc-a");
+        ctx_a.account_id = acct_a.into();
+        let opts_a = CcNativeBuildOptions {
+            outbound_session_mode: Some("rebuild".to_owned()),
+            outbound_epoch: Some(format!("vm:acc-a:{acct_a}")),
+            ..CcNativeBuildOptions::default()
+        };
+
+        let mut main_hdrs = HeaderMap::new();
+        main_hdrs.insert("x-claude-code-session-id", caller_sess.parse().unwrap());
+        let raw_main = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "main turn"}]
+        }))
+        .unwrap();
+        let mut p_main = AnthropicWireParser.parse(&raw_main, &main_hdrs).unwrap();
+        p_main.after_parse();
+        let out_main = CcNativeBuilder
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(p_main)),
+                &ctx_a,
+                &opts_a,
+            )
+            .unwrap();
+
+        let mut aux_hdrs = HeaderMap::new();
+        aux_hdrs.insert("x-claude-code-session-id", caller_sess.parse().unwrap());
+        aux_hdrs.insert("x-claude-code-request-class", "auxiliary".parse().unwrap());
+        aux_hdrs.insert(
+            "x-claude-1p-request-class",
+            "summary-extraction".parse().unwrap(),
+        );
+        let raw_aux = serde_json::to_vec(&json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Summarize title"}]
+        }))
+        .unwrap();
+        let mut p_aux = AnthropicWireParser.parse(&raw_aux, &aux_hdrs).unwrap();
+        p_aux.after_parse();
+        let out_aux = CcNativeBuilder
+            .fill_with_options(&AttemptDraft::from_shared(Arc::new(p_aux)), &ctx_a, &opts_a)
+            .unwrap();
+
+        let main_sid = out_main
+            .headers
+            .get("x-claude-code-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let aux_sid = out_aux
+            .headers
+            .get("x-claude-code-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_ne!(
+            main_sid, caller_sess,
+            "rebuild must still rewrite caller session"
+        );
+        assert_eq!(
+            aux_sid, main_sid,
+            "auxiliary on the same pinned slot must reuse main session UUID"
+        );
+
+        // Concurrent independent session on the same slot stays isolated.
+        let mut other_hdrs = HeaderMap::new();
+        other_hdrs.insert(
+            "x-claude-code-session-id",
+            "11111111-2222-4333-8444-555555555555".parse().unwrap(),
+        );
+        let mut p_other = AnthropicWireParser.parse(&raw_main, &other_hdrs).unwrap();
+        p_other.after_parse();
+        let out_other = CcNativeBuilder
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(p_other)),
+                &ctx_a,
+                &opts_a,
+            )
+            .unwrap();
+        assert_ne!(
+            out_other.headers.get("x-claude-code-session-id").unwrap(),
+            main_sid
+        );
+
+        // Slot switch (`acc-a -> acc-b`) mints a fresh session UUID.
+        let mut ctx_b = SlotContext::new(TargetChannel::CcNativeCrag, "acc-b");
+        ctx_b.account_id = acct_b.into();
+        ctx_b.slot_switched = true;
+        let opts_b = CcNativeBuildOptions {
+            outbound_session_mode: Some("rebuild".to_owned()),
+            outbound_epoch: Some(format!("vm:acc-b:{acct_b}")),
+            ..CcNativeBuildOptions::default()
+        };
+        let mut p_sw = AnthropicWireParser.parse(&raw_main, &main_hdrs).unwrap();
+        p_sw.after_parse();
+        let out_sw = CcNativeBuilder
+            .fill_with_options(&AttemptDraft::from_shared(Arc::new(p_sw)), &ctx_b, &opts_b)
+            .unwrap();
+        assert_ne!(
+            out_sw.headers.get("x-claude-code-session-id").unwrap(),
+            main_sid
+        );
+    }
+
+    #[test]
+    fn cc_native_standard_builtin_bash_never_leaks_mcp_ext_in_sandy_plover_or_durations() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        let ctx_crag = SlotContext::new(TargetChannel::CcNativeCrag, "acc-a");
+        let ctx_direct =
+            SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "acc-a");
+        let hdrs = HeaderMap::new();
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "tools": [
+                {"name": "Bash", "input_schema": {"type": "object"}},
+                {"name": "mcp__ext__my_custom_tool", "input_schema": {"type": "object"}}
+            ],
+            "messages": [
+                {"role": "user", "content": "run bash"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let mut req = AnthropicWireParser.parse(&raw, &hdrs).unwrap();
+        req.passthrough.extra_fields.insert(
+            "inbound_cc_prev_tool_durations".to_owned(),
+            json!("Bash=36;my_custom_tool=42"),
+        );
+        req.after_parse();
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        draft
+            .id_map
+            .record_tool_name("my_custom_tool", "mcp__ext__my_custom_tool");
+
+        let out_crag = CcNativeBuilder.fill(&draft, &ctx_crag).unwrap();
+        let plover = out_crag
+            .headers
+            .get("x-claude-code-sandy-plover")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let crag_durations = out_crag
+            .headers
+            .get("x-claude-code-prev-tool-durations")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            !plover.contains("mcp__ext__Bash"),
+            "sandy-plover must never leak mcp__ext__Bash: {plover}"
+        );
+        assert!(
+            plover.contains(r#"{"name":"Bash"}"#),
+            "sandy-plover must record builtin Bash without mcp:true: {plover}"
+        );
+        assert!(
+            !crag_durations.contains("mcp__ext__Bash"),
+            "CRAG prev-tool-durations must never leak mcp__ext__Bash: {crag_durations}"
+        );
+        assert!(
+            crag_durations.contains("Bash="),
+            "got CRAG durations: {crag_durations}"
+        );
+
+        let out_direct = CcNativeBuilder.fill(&draft, &ctx_direct).unwrap();
+        let durations = out_direct
+            .headers
+            .get("x-claude-code-prev-tool-durations")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            !durations.contains("mcp__ext__Bash"),
+            "prev-tool-durations must never leak mcp__ext__Bash: {durations}"
+        );
+        assert!(durations.contains("Bash=36"), "got: {durations}");
+        assert!(
+            durations.contains("mcp__ext__my_custom_tool=42"),
+            "got: {durations}"
         );
     }
 }

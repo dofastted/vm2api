@@ -4630,3 +4630,89 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
     assert!(m1.len() <= 59);
     assert!(crate::is_valid_canonical_wire_tool_name(&m1, 59));
 }
+
+#[test]
+fn cc_2_1_337_standard_builtins_preserve_name_while_custom_tools_bridge_mcp_ext() {
+    let spec = current_spec();
+    for builtin in [
+        "Bash",
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "Agent",
+        "ToolSearch",
+    ] {
+        assert_eq!(
+            wire_tool_name_with_spec(builtin, false, false, true, None, false, &spec),
+            builtin,
+            "standard CC 2.1.337 builtin {builtin} must not leak mcp__ext__ prefix"
+        );
+        assert_eq!(
+            wire_tool_name_with_spec(builtin, true, false, true, None, false, &spec),
+            builtin
+        );
+    }
+    // Lowercase & non-official custom tools MUST still bridge to mcp__ext__*
+    for (raw, expected) in [
+        ("bash", "mcp__ext__bash"),
+        ("my_custom_tool", "mcp__ext__my_custom_tool"),
+        ("FutureCcTool_2027", "mcp__ext__FutureCcTool_2027"),
+        ("session_search", "mcp__ext__session_search"),
+        ("memory", "mcp__ext__memory"),
+    ] {
+        assert_eq!(
+            wire_tool_name_with_spec(raw, false, false, true, None, false, &spec),
+            expected
+        );
+    }
+
+    // Verify `wire_tool_name` + `restore_tool_names_in_response` roundtrip on the unified SSOT path:
+    // standard builtins never enter the reverse map, while bridged custom tools restore cleanly.
+    let mut reverse = std::collections::BTreeMap::new();
+    let wire_names: Vec<String> = ["Bash", "my_custom_tool", "FutureCcTool_2027"]
+        .into_iter()
+        .map(|orig| {
+            let wired = wire_tool_name(orig, false, true, None, false);
+            if wired != orig {
+                reverse.insert(wired.clone(), orig.to_owned());
+            }
+            wired
+        })
+        .collect();
+    assert_eq!(
+        wire_names,
+        vec![
+            "Bash".to_owned(),
+            "mcp__ext__my_custom_tool".to_owned(),
+            "mcp__ext__FutureCcTool_2027".to_owned()
+        ]
+    );
+    assert!(!reverse.contains_key("mcp__ext__Bash"));
+    assert_eq!(
+        reverse.get("mcp__ext__my_custom_tool").map(String::as_str),
+        Some("my_custom_tool")
+    );
+    assert_eq!(
+        reverse
+            .get("mcp__ext__FutureCcTool_2027")
+            .map(String::as_str),
+        Some("FutureCcTool_2027")
+    );
+
+    let mut resp = json!({
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}},
+            {"type": "tool_use", "id": "toolu_2", "name": "mcp__ext__my_custom_tool", "input": {}},
+            {"type": "tool_use", "id": "toolu_3", "name": "mcp__ext__FutureCcTool_2027", "input": {}}
+        ]
+    });
+    assert!(restore_tool_names_in_response(&mut resp, &reverse));
+    assert_eq!(resp["content"][0]["name"], "Bash");
+    assert_eq!(resp["content"][1]["name"], "my_custom_tool");
+    assert_eq!(resp["content"][2]["name"], "FutureCcTool_2027");
+}
