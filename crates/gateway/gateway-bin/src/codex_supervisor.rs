@@ -3283,6 +3283,20 @@ finally:
         }
     }
 
+    #[test]
+    fn build_shared_account_spec_does_not_disable_invalid_bound_proxy() {
+        let root_guard = short_test_root("spec-invalid-proxy");
+        let supervisor = CodexKernelSupervisor::new(root_guard.0.clone());
+        let raw_url = "socks5://proxy.example.com:65536";
+        let vm = json!({
+            "id": "vm-invalid-bound-proxy",
+            "proxy": { "id": "px-invalid", "url": raw_url }
+        });
+        let spec = supervisor.build_shared_account_spec(&vm, &json!({}));
+        assert_eq!(spec["proxy_required"], true);
+        assert_eq!(spec["proxy_url"], raw_url);
+    }
+
     #[tokio::test]
     async fn per_slot_start_normalizes_socks5_proxy_url_in_codex_kernel_json() {
         let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;

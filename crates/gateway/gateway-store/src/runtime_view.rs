@@ -2177,6 +2177,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_vm_runtime_record_preserves_non_ascii_legacy_proxy_value() {
+        let raw = serde_json::json!({
+            "id": "vm-legacy-proxy",
+            "proxy": { "id": "px-legacy", "raw": "代理出口:1080" }
+        });
+        let record = parse_vm_runtime_record(Path::new("/tmp"), &raw, &serde_json::json!({}))
+            .expect("legacy VM record parses");
+        assert_eq!(record.proxy_url.as_deref(), Some("代理出口:1080"));
+    }
+
     const CRED_V1: &str = r#"{"t":"v1"}"#;
     const CRED_V2: &str = r#"{"t":"v2-refreshed"}"#;
 
