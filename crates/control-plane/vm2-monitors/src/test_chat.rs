@@ -1,12 +1,16 @@
-//! `runVmTestChat` (admin/vm-test-chat.mjs:1107), the Claude path: the per-slot request the test
-//! schedule (`runTest`) and the health probe (`runChat`, with `x-kin-health-real: 1`) send.
+//! `runVmTestChat` (admin/vm-test-chat.mjs:1107): the per-slot request the test schedule
+//! (`runTest`) and the health probe (`runChat`, with `x-kin-health-real: 1`) send.
 //!
-//! It validates the slot (credential, bound proxy, model), builds the plain gateway inbound
-//! (`POST /v1/messages`, master key, `x-kin-vm: <id>`, `kin-console-test/1.0`, stream, thinking off
-//! unless the model is adaptive-only), sends it through [`ChatTransport`] (vm2d: the in-process data
-//! plane entry; Node: a loopback HTTP request) and turns the reply into Node's result object
-//! (`consumeMessagesResponse` + `extractError`). Codex slots are refused like any non-Claude model
-//! (the platform is gone; DIFFERENCES S9c-03).
+//! - Claude slots validate the Claude credential, bound proxy, and Claude model policy, then build
+//!   plain gateway inbound (`POST /v1/messages`, master key, `x-kin-vm: <id>`,
+//!   `kin-console-test/1.0`, stream, thinking off unless the model is adaptive-only).
+//! - Codex/GPT slots validate the Codex credential, bound proxy, and GPT model policy (including
+//!   `-fast` alias resolution), then build OpenAI Responses inbound (`POST /v1/responses`,
+//!   `codex_cli_rs/<version> (linux x86_64)`, `x-codex-installation-id`, `session-id`,
+//!   `reasoning.effort`, `store: false`, `stream: true`) and parse Responses SSE/JSON replies.
+//!
+//! Both paths send through [`ChatTransport`] (vm2d: the in-process data plane entry; Node: a
+//! loopback HTTP request) and turn the reply into Node's result object.
 
 use serde_json::{Map, Value, json};
 use vm2_sched_helpers::dataplane::model_policy::ModelPolicy;
@@ -17,6 +21,9 @@ use crate::js::{number, path, present, string, trim, truthy};
 const DEFAULT_PROMPT: &str = "hello";
 const DEFAULT_MAX_TOKENS: f64 = 64.0;
 pub const TEST_USER_AGENT: &str = "kin-console-test/1.0";
+pub const CODEX_CATALOG_ORIGINATOR: &str = "codex_cli_rs";
+pub const CODEX_CATALOG_DEFAULT_VERSION: &str = "0.180.0";
+pub const DEFAULT_CODEX_REASONING_EFFORT: &str = "medium";
 
 /// One request handed to the transport (Node `postV1Loopback` arguments).
 #[derive(Clone, Debug, PartialEq)]
@@ -57,23 +64,36 @@ pub struct ChatInputs<'a> {
     pub vm_id: &'a str,
     pub routing: &'a Value,
     pub policy: &'a ModelPolicy,
+    /// Live GPT model policy document (`gpt_model_policy`) used by Codex slots.
+    pub gpt_policy: Option<&'a Value>,
     pub api_key: &'a str,
     pub model: &'a str,
     pub prompt: &'a str,
     pub max_tokens: Option<&'a Value>,
+    /// Optional Codex reasoning effort (`reasoning_effort` / `effort`).
+    pub reasoning_effort: Option<&'a str>,
     pub timeout_ms: Option<&'a Value>,
     pub extra_headers: &'a [(&'a str, &'a str)],
     pub now: &'a (dyn Fn() -> i64 + Send + Sync),
-    /// `listTestableModels('anthropic')[0]?.id` when no model was given.
+    /// `listTestableModels(platform)[0]?.id` when no model was given.
     pub default_model: Option<&'a str>,
+    /// Pre-resolved Codex credential presence (`codex-credentials.json` + `vm.codex`).
+    pub codex_has_credential: Option<bool>,
+    /// Pre-resolved Codex catalog client version (or error code such as `invalid_catalog_version`).
+    pub codex_catalog_version: Option<Result<&'a str, &'a str>>,
+    /// Require terminal `status: completed` / `response.completed` on `/v1/responses` (preheat).
+    pub require_codex_terminal: bool,
 }
 
 fn str_or_empty(v: Option<&Value>) -> String {
     if truthy(v) { string(v) } else { String::new() }
 }
 
-/// `credentialModeOfVm` / `testChatCredentialMode` (Claude).
+/// `credentialModeOfVm` / `testChatCredentialMode` (Claude or Codex).
 pub fn credential_mode(vm: &Value) -> &'static str {
+    if vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm)) {
+        return "codex";
+    }
     let c = vm.get("claude");
     let typed = [path(c, &["type"]), path(c, &["mode"])]
         .iter()
@@ -373,6 +393,10 @@ fn extract_text(body: Option<&Value>) -> String {
     if let Some(Value::String(s)) = b.get("output_text").filter(|v| truthy(Some(v))) {
         return s.clone();
     }
+    let responses_text = extract_responses_text(b);
+    if !responses_text.is_empty() {
+        return responses_text;
+    }
     if let Some(e @ Value::Object(_)) = b.get("error") {
         let bits: Vec<String> = ["message", "type", "code"]
             .iter()
@@ -401,8 +425,13 @@ fn has_word(hay: &str, words: &[&str]) -> bool {
     words.iter().any(|w| l.contains(w))
 }
 
-/// `extractError(result, { wrapHop: true })`.
-fn extract_error(status: u16, headers: &Map<String, Value>, body: Option<&Value>) -> Value {
+/// `extractError(result, { wrapHop })`.
+fn extract_error(
+    status: u16,
+    headers: &Map<String, Value>,
+    body: Option<&Value>,
+    wrap_hop: bool,
+) -> Value {
     let err = body
         .and_then(|b| b.get("error"))
         .filter(|e| e.is_object())
@@ -420,29 +449,40 @@ fn extract_error(status: u16, headers: &Map<String, Value>, body: Option<&Value>
     let code = str_or_empty(err.get("code"));
     let blob = format!("{code}{message}");
     let lb = blob.to_lowercase();
-    if lb.contains("glibc_2.38")
-        || lb.contains("glibc_2.39")
-        || lb.contains("glibc 2.36")
-        || (lb.contains("ld-linux") && lb.contains("not found"))
+    if !wrap_hop
+        && (lb.contains("enoent")
+            || lb.contains("bin_missing")
+            || lb.contains("codex-kernel")
+            || lb.contains("codex_kernel"))
+    {
+        message = "Codex 内核未就绪（GPT 实例使用独立 Codex kernel，不走 cli-hop）。".into();
+    } else if wrap_hop
+        && (lb.contains("glibc_2.38")
+            || lb.contains("glibc_2.39")
+            || lb.contains("glibc 2.36")
+            || (lb.contains("ld-linux") && lb.contains("not found")))
     {
         message = "本地 cli-hop 内核未就绪：当前系统 Debian 12 / glibc 2.36 不兼容该内核版本；为避免触发 OAuth 额外计费未降级直连。".into();
-    } else if has_word(
-        &blob,
-        &[
-            "rust_unavailable",
-            "bin_missing",
-            "kernel_binary",
-            "kernel_start_failed",
-            "kernel_health",
-            "kernel.sock",
-        ],
-    ) {
+    } else if wrap_hop
+        && has_word(
+            &blob,
+            &[
+                "rust_unavailable",
+                "bin_missing",
+                "kernel_binary",
+                "kernel_start_failed",
+                "kernel_health",
+                "kernel.sock",
+            ],
+        )
+    {
         message = "本地 cli-hop 内核未就绪，请检查实例运行状态或尝试「恢复服务」；为避免触发 OAuth 额外计费未降级直连。".into();
-    } else if has_word(&blob, &["no free slot", "slot_busy"]) {
+    } else if wrap_hop && has_word(&blob, &["no free slot", "slot_busy"]) {
         message =
             "实例本地并发已占满（非 Anthropic 上游故障），通常因前序中断会话尚未释放并发位所致。"
                 .into();
-    } else if lb.contains("provider error:")
+    } else if wrap_hop
+        && lb.contains("provider error:")
         && lb[lb.find("provider error:").unwrap()..].contains("connection error")
     {
         message =
@@ -452,7 +492,12 @@ fn extract_error(status: u16, headers: &Map<String, Value>, body: Option<&Value>
             || message.to_lowercase().contains("rate_limit")
             || message == "upstream error")
     {
-        message = "上游返回 429 限流（OAuth 额外计费限制或当前模型额度耗尽）。".into();
+        message = if wrap_hop {
+            "上游返回 429 限流（OAuth 额外计费限制或当前模型额度耗尽）。"
+        } else {
+            "上游返回 429 限流。"
+        }
+        .into();
     }
     let slot_busy = has_word(&blob, &["no free slot", "slot_busy"]);
     let wrap_conn = (lb.contains("provider error:")
@@ -726,11 +771,461 @@ fn consume(reply: &ChatReply) -> Consumed {
     }
 }
 
+fn extract_responses_text(body: &Value) -> String {
+    let Some(obj) = body.as_object() else {
+        return String::new();
+    };
+    if let Some(s) = obj.get("output_text").and_then(Value::as_str) {
+        if !s.is_empty() {
+            return s.to_owned();
+        }
+    }
+    let Some(items) = obj.get("output").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in items {
+        let Some(content) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for c in content {
+            let ty = c.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(ty, "output_text" | "text") {
+                if let Some(t) = c.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        parts.push(t.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    parts.join("")
+}
+
+fn terminal_responses_failure(code: &str, message: String, mut base: Consumed) -> Consumed {
+    let mut body = match std::mem::replace(&mut base.body, Value::Null) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    body.insert(
+        "error".into(),
+        json!({ "type": "terminal_error", "code": code, "message": message }),
+    );
+    base.ok = false;
+    base.body = Value::Object(body);
+    base
+}
+
+/// `consumeResponsesResponse(res, { requireTerminal })`.
+fn consume_responses(reply: &ChatReply, require_terminal: bool) -> Consumed {
+    let text_body = String::from_utf8_lossy(&reply.body).into_owned();
+    let st = reply.status;
+    if !(200..300).contains(&st) {
+        let body = serde_json::from_str::<Value>(&text_body).unwrap_or_else(|_| {
+            let msg = if text_body.is_empty() {
+                "upstream error"
+            } else {
+                &text_body
+            };
+            json!({ "error": { "message": msg } })
+        });
+        return Consumed {
+            ok: false,
+            status: st,
+            headers: reply.headers.clone(),
+            body,
+            text: String::new(),
+            usage: Value::Null,
+            stop_reason: Value::Null,
+            model: Value::Null,
+            vm_id: Value::Null,
+        };
+    }
+    let ct = reply.content_type.to_lowercase();
+    if !ct.contains("text/event-stream") && !ct.contains("text/plain") {
+        let body = serde_json::from_str::<Value>(&text_body).unwrap_or(Value::Null);
+        let text = extract_responses_text(&body);
+        let usage = body
+            .get("usage")
+            .filter(|v| truthy(Some(v)))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let stop_reason = body
+            .get("status")
+            .or_else(|| body.get("stop_reason"))
+            .filter(|v| truthy(Some(v)))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let model = body
+            .get("model")
+            .filter(|v| truthy(Some(v)))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let vm_id = path(Some(&body), &["kin", "vm_id"])
+            .filter(|v| truthy(Some(v)))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if require_terminal {
+            let raw_st = body.get("status").and_then(Value::as_str).unwrap_or("");
+            if raw_st != "completed" {
+                let (code, msg) = if raw_st == "incomplete" {
+                    (
+                        "response_incomplete",
+                        "upstream response ended incomplete".to_owned(),
+                    )
+                } else if !raw_st.is_empty() {
+                    (
+                        "response_not_completed",
+                        format!("upstream response status={raw_st}"),
+                    )
+                } else {
+                    (
+                        "no_terminal_event",
+                        "upstream JSON missing status=completed".to_owned(),
+                    )
+                };
+                return terminal_responses_failure(
+                    code,
+                    msg,
+                    Consumed {
+                        ok: false,
+                        status: st,
+                        headers: reply.headers.clone(),
+                        body,
+                        text,
+                        usage,
+                        stop_reason,
+                        model,
+                        vm_id: Value::Null,
+                    },
+                );
+            }
+        }
+        return Consumed {
+            ok: true,
+            status: st,
+            headers: reply.headers.clone(),
+            body,
+            text,
+            usage,
+            stop_reason,
+            model,
+            vm_id,
+        };
+    }
+
+    let mut text = String::new();
+    let mut usage = Value::Null;
+    let mut model = Value::Null;
+    let mut response_id = Value::Null;
+    let mut last_err: Option<Value> = None;
+    let mut stop_reason = Value::Null;
+    let mut saw_completed_terminal = false;
+    let mut terminal_fail: Option<(&'static str, String)> = None;
+
+    for line in text_body.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some(raw) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if !ev.is_object() {
+            continue;
+        }
+        let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "response.output_text.delta" {
+            let delta = ev
+                .get("delta")
+                .and_then(Value::as_str)
+                .or_else(|| ev.get("text").and_then(Value::as_str))
+                .unwrap_or("");
+            text.push_str(delta);
+            continue;
+        }
+        if ty == "response.incomplete" {
+            if let Some(resp) = ev.get("response").filter(|v| v.is_object()) {
+                if truthy(resp.get("id")) {
+                    response_id = resp["id"].clone();
+                }
+                if truthy(resp.get("model")) {
+                    model = resp["model"].clone();
+                }
+                if truthy(resp.get("usage")) {
+                    usage = resp["usage"].clone();
+                }
+                stop_reason = resp
+                    .get("status")
+                    .filter(|v| truthy(Some(v)))
+                    .cloned()
+                    .unwrap_or_else(|| json!("incomplete"));
+                if require_terminal {
+                    terminal_fail = Some((
+                        "response_incomplete",
+                        "upstream response.incomplete".to_owned(),
+                    ));
+                }
+                continue;
+            }
+        }
+        if ty == "response.completed" {
+            if let Some(resp) = ev.get("response").filter(|v| v.is_object()) {
+                if truthy(resp.get("id")) {
+                    response_id = resp["id"].clone();
+                }
+                if truthy(resp.get("model")) {
+                    model = resp["model"].clone();
+                }
+                if truthy(resp.get("usage")) {
+                    usage = resp["usage"].clone();
+                }
+                let completed = extract_responses_text(resp);
+                if !completed.is_empty() && text.is_empty() {
+                    text = completed;
+                }
+                let raw_status = resp.get("status").and_then(Value::as_str).unwrap_or("");
+                stop_reason = if raw_status.is_empty() {
+                    json!("completed")
+                } else {
+                    json!(raw_status)
+                };
+                if require_terminal {
+                    if raw_status == "completed" {
+                        saw_completed_terminal = true;
+                    } else if raw_status == "incomplete" {
+                        terminal_fail = Some((
+                            "response_incomplete",
+                            "upstream response status=incomplete".to_owned(),
+                        ));
+                    } else if raw_status.is_empty() {
+                        terminal_fail = Some((
+                            "no_terminal_event",
+                            "response.completed missing status=completed".to_owned(),
+                        ));
+                    } else {
+                        terminal_fail = Some((
+                            "response_not_completed",
+                            format!("upstream response status={raw_status}"),
+                        ));
+                    }
+                }
+                continue;
+            }
+        }
+        if ty == "error" || ty == "response.failed" {
+            last_err = Some(
+                ev.get("error")
+                    .filter(|v| truthy(Some(v)))
+                    .or_else(|| ev.pointer("/response/error").filter(|v| truthy(Some(v))))
+                    .cloned()
+                    .unwrap_or_else(|| ev.clone()),
+            );
+        }
+        if truthy(ev.get("model")) {
+            model = ev["model"].clone();
+        }
+    }
+
+    if let Some(e) = last_err {
+        return Consumed {
+            ok: false,
+            status: st,
+            headers: reply.headers.clone(),
+            body: json!({ "error": e, "id": response_id }),
+            text,
+            usage,
+            stop_reason,
+            model,
+            vm_id: Value::Null,
+        };
+    }
+    if require_terminal {
+        let partial = || Consumed {
+            ok: false,
+            status: st,
+            headers: reply.headers.clone(),
+            body: json!({ "id": response_id, "status": stop_reason }),
+            text: text.clone(),
+            usage: usage.clone(),
+            stop_reason: stop_reason.clone(),
+            model: model.clone(),
+            vm_id: Value::Null,
+        };
+        if let Some((code, msg)) = terminal_fail {
+            return terminal_responses_failure(code, msg, partial());
+        }
+        if !saw_completed_terminal {
+            return terminal_responses_failure(
+                "no_terminal_event",
+                "Responses stream ended without response.completed".to_owned(),
+                partial(),
+            );
+        }
+    }
+    let body_status = if truthy(Some(&stop_reason)) {
+        stop_reason.clone()
+    } else {
+        json!("completed")
+    };
+    Consumed {
+        ok: true,
+        status: st,
+        headers: reply.headers.clone(),
+        body: json!({
+            "id": response_id,
+            "object": "response",
+            "model": model,
+            "output_text": text,
+            "usage": usage,
+            "status": body_status,
+        }),
+        text,
+        usage,
+        stop_reason,
+        model,
+        vm_id: Value::Null,
+    }
+}
+
+fn bare_model_id(model: &str) -> &str {
+    let raw = trim(model);
+    if raw.is_empty() {
+        return "";
+    }
+    raw.split('/').rfind(|p| !p.is_empty()).unwrap_or(raw)
+}
+
+fn gpt_policy_entry<'a>(gpt_policy: Option<&'a Value>, id: &str) -> Option<(&'a str, &'a Value)> {
+    let models = gpt_policy?.get("models")?.as_object()?;
+    if let Some((k, v)) = models.get_key_value(id) {
+        return Some((k.as_str(), v));
+    }
+    models
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(id))
+        .map(|(k, v)| (k.as_str(), v))
+}
+
+enum FastAliasResolution {
+    Normal,
+    Actual,
+    Fast {
+        base: String,
+        service_tier: &'static str,
+    },
+    Unavailable,
+}
+
+fn resolve_gpt_fast_alias(gpt_policy: Option<&Value>, model: &str) -> FastAliasResolution {
+    let alias = bare_model_id(model);
+    let lower = alias.to_ascii_lowercase();
+    if !lower.starts_with("gpt-") || !lower.ends_with("-fast") {
+        return FastAliasResolution::Normal;
+    }
+    if gpt_policy_entry(gpt_policy, alias).is_some() {
+        return FastAliasResolution::Actual;
+    }
+    let base_id = &alias[..alias.len() - 5];
+    let Some((base_exact, row)) = gpt_policy_entry(gpt_policy, base_id) else {
+        return FastAliasResolution::Unavailable;
+    };
+    if row.get("enabled") == Some(&Value::Bool(false)) {
+        return FastAliasResolution::Unavailable;
+    }
+    if row.get("expose_fast") != Some(&Value::Bool(true)) {
+        return FastAliasResolution::Unavailable;
+    }
+    let has_priority = row
+        .pointer("/catalog/service_tiers")
+        .and_then(Value::as_array)
+        .is_some_and(|tiers| {
+            tiers
+                .iter()
+                .any(|t| t.get("id").and_then(Value::as_str) == Some("priority"))
+        });
+    if !has_priority {
+        return FastAliasResolution::Unavailable;
+    }
+    FastAliasResolution::Fast {
+        base: base_exact.to_owned(),
+        service_tier: "priority",
+    }
+}
+
+fn is_gpt_model_enabled(gpt_policy: Option<&Value>, id: &str) -> bool {
+    if !is_gpt(id) {
+        return false;
+    }
+    let Some(gp) = gpt_policy else {
+        return true;
+    };
+    if let Some((_, row)) = gpt_policy_entry(Some(gp), id) {
+        return row.get("enabled") != Some(&Value::Bool(false));
+    }
+    let is_codex_source = gp.get("source").and_then(Value::as_str) == Some("codex");
+    let has_models = gp
+        .get("models")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    !(is_codex_source && has_models)
+}
+
+fn normalize_codex_reasoning_effort(raw: &str) -> &'static str {
+    let effort = trim(raw).to_ascii_lowercase();
+    match effort.as_str() {
+        "" | "none" | "off" => "",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        "ultra" => "ultra",
+        _ => DEFAULT_CODEX_REASONING_EFFORT,
+    }
+}
+
+fn normalize_semver3(raw: &str) -> Option<String> {
+    let t = trim(raw);
+    let s = t
+        .strip_prefix('v')
+        .or_else(|| t.strip_prefix('V'))
+        .unwrap_or(t);
+    let parts: Vec<&str> = s.split('.').collect();
+    (parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+    .then(|| s.to_owned())
+}
+
+fn looks_like_codex_unauthorized(status: u16, headers: &Map<String, Value>, body: &Value) -> bool {
+    if status == 401 {
+        return true;
+    }
+    let err = extract_error(status, headers, Some(body), false);
+    let blob = format!(
+        "{status} {} {} {body}",
+        str_or_empty(err.get("code")),
+        str_or_empty(err.get("message"))
+    )
+    .to_ascii_lowercase();
+    if blob.contains("unauthorized") {
+        return true;
+    }
+    blob.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "401")
+}
+
 fn log_line(log: &mut Vec<Value>, now: i64, level: &str, message: String) {
     log.push(json!({ "at": vm2_slot::util::iso_from_ms(now), "level": level, "message": message }));
 }
 
-/// `runVmTestChat(opts)` for a Claude slot.
+/// `runVmTestChat(opts)` for both Claude (`/v1/messages`) and Codex/GPT (`/v1/responses`) slots.
 pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) -> Value {
     let started = (i.now)();
     let mut log: Vec<Value> = Vec::new();
@@ -764,39 +1259,72 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     );
     let js_vm = vm2_slot::json_bridge::from_serde(vm);
     let js_routing = vm2_slot::json_bridge::from_serde(i.routing);
-    // normalizeInferenceEngine: every value (and none) resolves to `rust` → cli-hop.
-    let engine = "rust".to_owned();
-    let cli_hop = true;
-    let dataplane =
-        vm2_slot::engine::resolve_kernel_dataplane(&js_vm, &js_routing).unwrap_or("wrap");
-    let crag_v = if dataplane == "crag" {
+    let is_codex = vm2_slot::kind::is_codex_vm(&js_vm);
+    // normalizeInferenceEngine: every Claude value resolves to `rust` → cli-hop.
+    let engine = if is_codex {
+        None
+    } else {
+        Some("rust".to_owned())
+    };
+    let cli_hop = !is_codex;
+    let dataplane = if is_codex {
+        None
+    } else {
+        Some(
+            vm2_slot::engine::resolve_kernel_dataplane(&js_vm, &js_routing)
+                .unwrap_or("wrap")
+                .to_owned(),
+        )
+    };
+    let crag_v = if dataplane.as_deref() == Some("crag") {
         vm2_slot::engine::resolve_crag_kernel_version(&js_vm, &js_routing)
     } else {
         None
     };
-    let route = match (dataplane, crag_v) {
-        ("crag", Some("v2")) => "CRAG v2 原生内核",
-        ("crag", _) => "CRAG（旧配置已退役）",
-        ("cc", _) => "wrap kernel（旧 cc 配置已退役）",
+    let route = match (dataplane.as_deref(), crag_v) {
+        (Some("crag"), Some("v2")) => "CRAG v2 原生内核",
+        (Some("crag"), _) => "CRAG（旧配置已退役）",
+        (Some("cc"), _) => "wrap kernel（旧 cc 配置已退役）",
         _ => "cli-node + wrap kernel",
     };
     log_line(
         &mut log,
         now(),
         "info",
-        if cli_hop {
-            format!("推理 {engine} / {route}")
+        if is_codex {
+            "推理 codex-kernel / ChatGPT".to_owned()
+        } else if cli_hop {
+            format!("推理 {} / {route}", engine.as_deref().unwrap_or("rust"))
         } else {
-            format!("推理 {engine} / http hop")
+            format!("推理 {} / http hop", engine.as_deref().unwrap_or("rust"))
         },
     );
-    let cred = credential_mode(vm);
-    let has_cred = {
+    let cred = if is_codex {
+        "codex"
+    } else {
+        credential_mode(vm)
+    };
+    let has_cred = if is_codex {
+        i.codex_has_credential.unwrap_or_else(|| {
+            let non_empty = |v: Option<&Value>| {
+                v.and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            };
+            vm.pointer("/codex/has_access") == Some(&Value::Bool(true))
+                || vm.pointer("/codex/has_refresh") == Some(&Value::Bool(true))
+                || non_empty(vm.pointer("/codex/access_token"))
+                || non_empty(vm.pointer("/codex/refresh_token"))
+        })
+    } else {
         let c = vm.get("claude");
         vm2_panel::handlers::slots::summary::has_access_presence(c)
             || vm2_panel::handlers::slots::summary::has_refresh_presence(c)
     };
     if !has_cred {
+        if is_codex {
+            log_line(&mut log, now(), "error", "无 Codex OAuth".into());
+            return json!({ "ok": false, "vm_id": vm_id, "error": { "code": "no_credential", "message": "VM has no Codex credential" }, "log": log, "duration_ms": now() - started });
+        }
         log_line(
             &mut log,
             now(),
@@ -814,18 +1342,27 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     } else {
         None
     };
-    let suffix = if dataplane == "crag" {
-        format!(" · {route}")
-    } else if cli_hop {
-        if layout == Some("zero") {
-            " · cli-hop · 零注入模式".into()
-        } else {
-            " · cli-hop · CLI 官方提示词".into()
-        }
+    if is_codex {
+        log_line(
+            &mut log,
+            now(),
+            "info",
+            "凭证 Codex OAuth · OpenAI Responses 入站".into(),
+        );
     } else {
-        " · 网关统一提示词入站".into()
-    };
-    log_line(&mut log, now(), "info", format!("凭证 {cred}{suffix}"));
+        let suffix = if dataplane.as_deref() == Some("crag") {
+            format!(" · {route}")
+        } else if cli_hop {
+            if layout == Some("zero") {
+                " · cli-hop · 零注入模式".into()
+            } else {
+                " · cli-hop · CLI 官方提示词".into()
+            }
+        } else {
+            " · 网关统一提示词入站".into()
+        };
+        log_line(&mut log, now(), "info", format!("凭证 {cred}{suffix}"));
+    }
     if !truthy(path(Some(vm), &["proxy", "url"])) && !truthy(path(Some(vm), &["proxy", "host"])) {
         log_line(
             &mut log,
@@ -841,32 +1378,81 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         .unwrap_or_else(|| "bound".into());
     log_line(&mut log, now(), "info", format!("代理 {host}"));
     let mut model = trim(i.model).to_owned();
+    let mut service_tier: Option<&'static str> = None;
     if model.is_empty() {
         model = i
             .default_model
             .filter(|m| !m.is_empty())
-            .unwrap_or("claude-haiku-4-5-20251001")
-            .to_owned();
+            .map(str::to_owned)
+            .or_else(|| {
+                if is_codex {
+                    i.gpt_policy.and_then(default_gpt_test_model)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if is_codex {
+                    "gpt-5.4".to_owned()
+                } else {
+                    "claude-haiku-4-5-20251001".to_owned()
+                }
+            });
     }
     log_line(&mut log, now(), "info", format!("模型 {model}"));
-    let ids = vm2_sched_helpers::dataplane::catalog::filter_public_model_ids(i.policy, &[]);
-    if let Err(e) = validate_official_model(i.policy, &model, &ids) {
-        log_line(
-            &mut log,
-            now(),
-            "error",
-            format!("模型不可用: {}", str_or_empty(e.get("message"))),
-        );
-        return json!({ "ok": false, "vm_id": vm_id, "model": model, "error": e, "log": log, "duration_ms": now() - started });
-    }
-    if i.policy.entry(&model).get("enabled") == Some(&Value::Bool(false)) {
-        log_line(&mut log, now(), "error", "模型在策略中已禁用".into());
-        return json!({ "ok": false, "vm_id": vm_id, "model": model, "error": { "code": "model_disabled", "message": "model disabled by policy" }, "log": log, "duration_ms": now() - started });
-    }
-    if is_gpt(&model) {
-        let message = "Claude slot only accepts Claude models";
-        log_line(&mut log, now(), "error", message.into());
-        return json!({ "ok": false, "vm_id": vm_id, "model": model, "error": { "code": "model_not_allowed", "message": message }, "log": log, "duration_ms": now() - started });
+    if is_codex {
+        match resolve_gpt_fast_alias(i.gpt_policy, &model) {
+            FastAliasResolution::Unavailable => {
+                log_line(&mut log, now(), "error", format!("模型不可用: {model}"));
+                return json!({
+                    "ok": false,
+                    "vm_id": vm_id,
+                    "model": model,
+                    "error": { "code": "model_fast_unavailable", "message": "Fast alias is unavailable" },
+                    "log": log,
+                    "duration_ms": now() - started
+                });
+            }
+            FastAliasResolution::Fast {
+                base,
+                service_tier: tier,
+            } => {
+                model = base;
+                service_tier = Some(tier);
+            }
+            FastAliasResolution::Normal | FastAliasResolution::Actual => {}
+        }
+        if !is_gpt(&model) || !is_gpt_model_enabled(i.gpt_policy, &model) {
+            log_line(&mut log, now(), "error", format!("模型不可用: {model}"));
+            return json!({
+                "ok": false,
+                "vm_id": vm_id,
+                "model": model,
+                "error": { "code": "model_not_allowed", "message": "GPT slot only accepts GPT models" },
+                "log": log,
+                "duration_ms": now() - started
+            });
+        }
+    } else {
+        let ids = vm2_sched_helpers::dataplane::catalog::filter_public_model_ids(i.policy, &[]);
+        if let Err(e) = validate_official_model(i.policy, &model, &ids) {
+            log_line(
+                &mut log,
+                now(),
+                "error",
+                format!("模型不可用: {}", str_or_empty(e.get("message"))),
+            );
+            return json!({ "ok": false, "vm_id": vm_id, "model": model, "error": e, "log": log, "duration_ms": now() - started });
+        }
+        if i.policy.entry(&model).get("enabled") == Some(&Value::Bool(false)) {
+            log_line(&mut log, now(), "error", "模型在策略中已禁用".into());
+            return json!({ "ok": false, "vm_id": vm_id, "model": model, "error": { "code": "model_disabled", "message": "model disabled by policy" }, "log": log, "duration_ms": now() - started });
+        }
+        if is_gpt(&model) {
+            let message = "Claude slot only accepts Claude models";
+            log_line(&mut log, now(), "error", message.into());
+            return json!({ "ok": false, "vm_id": vm_id, "model": model, "error": { "code": "model_not_allowed", "message": message }, "log": log, "duration_ms": now() - started });
+        }
     }
     let prompt = {
         let p = trim(if i.prompt.is_empty() {
@@ -881,9 +1467,24 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
             p
         }
     };
-    let entry = i.policy.entry(&model);
+    let entry = if is_codex {
+        gpt_policy_entry(i.gpt_policy, &model)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| json!({}))
+    } else {
+        i.policy.entry(&model)
+    };
     let params = entry.get("params").cloned().unwrap_or(json!({}));
     let caps = entry.get("capabilities").cloned().unwrap_or(json!({}));
+    let effort = if is_codex {
+        let raw_effort = i
+            .reasoning_effort
+            .filter(|s| !trim(s).is_empty())
+            .unwrap_or(DEFAULT_CODEX_REASONING_EFFORT);
+        normalize_codex_reasoning_effort(raw_effort)
+    } else {
+        ""
+    };
     let mut max_tokens = number(i.max_tokens);
     if !max_tokens.is_finite() || max_tokens <= 0.0 {
         let d = number(params.get("max_tokens_default"));
@@ -902,45 +1503,150 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         }
     };
     let max_tokens = max_tokens.floor().max(1.0).min(cap);
-    let adaptive = caps.get("requires_adaptive") == Some(&Value::Bool(true))
-        || caps.get("thinking_mode") == Some(&json!("adaptive_only"));
+    let adaptive = !is_codex
+        && (caps.get("requires_adaptive") == Some(&Value::Bool(true))
+            || caps.get("thinking_mode") == Some(&json!("adaptive_only")));
+    let prompt_json_prefix = vm2_core::jscompat_local::utf16_prefix(
+        &serde_json::to_string(&prompt).unwrap_or_default(),
+        120,
+    )
+    .to_owned();
     log_line(
         &mut log,
         now(),
         "info",
-        format!(
-            "prompt={} max_tokens={} thinking={}",
-            vm2_core::jscompat_local::utf16_prefix(
-                &serde_json::to_string(&prompt).unwrap_or_default(),
-                120
-            ),
-            crate::js::num_to_string(max_tokens),
-            if caps.get("requires_adaptive") == Some(&Value::Bool(true)) {
-                "adaptive"
-            } else {
-                "off"
+        if is_codex {
+            format!(
+                "prompt={prompt_json_prefix} effort={}",
+                if effort.is_empty() { "none" } else { effort }
+            )
+        } else {
+            format!(
+                "prompt={prompt_json_prefix} max_tokens={} thinking={}",
+                crate::js::num_to_string(max_tokens),
+                if caps.get("requires_adaptive") == Some(&Value::Bool(true)) {
+                    "adaptive"
+                } else {
+                    "off"
+                }
+            )
+        },
+    );
+    let (inbound, inbound_ua, identity_source, v1_path, mut headers) = if is_codex {
+        let catalog_ver = match i.codex_catalog_version {
+            Some(Ok(v)) => v.to_owned(),
+            Some(Err(code)) => {
+                let message = "无法获取 Codex catalog client 版本";
+                log_line(&mut log, now(), "error", message.into());
+                return json!({
+                    "ok": false,
+                    "vm_id": vm_id,
+                    "model": model,
+                    "error": { "code": code, "message": message },
+                    "log": log,
+                    "duration_ms": now() - started
+                });
             }
-        ),
-    );
-    let inbound = json!({
-        "model": model,
-        "max_tokens": crate::js::num(max_tokens),
-        "stream": true,
-        "temperature": 1,
-        "thinking": { "type": if adaptive { "adaptive" } else { "disabled" } },
-        "messages": [{ "role": "user", "content": prompt }],
-    });
+            None => {
+                let configured = i
+                    .routing
+                    .pointer("/codex/catalog_client_version")
+                    .and_then(Value::as_str)
+                    .map(trim)
+                    .unwrap_or("");
+                if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
+                    match normalize_semver3(configured) {
+                        Some(v) => v,
+                        None => {
+                            let message = "无法获取 Codex catalog client 版本";
+                            log_line(&mut log, now(), "error", message.into());
+                            return json!({
+                                "ok": false,
+                                "vm_id": vm_id,
+                                "model": model,
+                                "error": { "code": "invalid_catalog_version", "message": message },
+                                "log": log,
+                                "duration_ms": now() - started
+                            });
+                        }
+                    }
+                } else {
+                    CODEX_CATALOG_DEFAULT_VERSION.to_owned()
+                }
+            }
+        };
+        let mut body = json!({
+            "model": model,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": prompt }],
+            }],
+            "stream": true,
+            "store": false,
+        });
+        if !effort.is_empty() {
+            body["reasoning"] = json!({ "effort": effort });
+        }
+        if let Some(tier) = service_tier {
+            body["service_tier"] = json!(tier);
+        }
+        let ua = format!("{CODEX_CATALOG_ORIGINATOR}/{catalog_ver} (linux x86_64)");
+        let install_id = vm
+            .get("device_id")
+            .filter(|v| truthy(Some(v)))
+            .map(|v| string(Some(v)))
+            .unwrap_or_else(|| vm_id.clone());
+        let hdrs: Vec<(String, String)> = vec![
+            ("content-type".into(), "application/json".into()),
+            ("authorization".into(), format!("Bearer {api_key}")),
+            ("x-api-key".into(), api_key.clone()),
+            ("x-kin-vm".into(), vm_id.clone()),
+            ("x-session-id".into(), String::new()),
+            ("user-agent".into(), ua.clone()),
+            ("x-codex-installation-id".into(), install_id),
+            ("session-id".into(), format!("kin-test-{vm_id}")),
+            ("accept".into(), "text/event-stream".into()),
+        ];
+        (body, ua, "codex", "/v1/responses", hdrs)
+    } else {
+        let body = json!({
+            "model": model,
+            "max_tokens": crate::js::num(max_tokens),
+            "stream": true,
+            "temperature": 1,
+            "thinking": { "type": if adaptive { "adaptive" } else { "disabled" } },
+            "messages": [{ "role": "user", "content": prompt }],
+        });
+        let hdrs: Vec<(String, String)> = vec![
+            ("content-type".into(), "application/json".into()),
+            ("authorization".into(), format!("Bearer {api_key}")),
+            ("x-api-key".into(), api_key.clone()),
+            ("x-kin-vm".into(), vm_id.clone()),
+            ("x-session-id".into(), String::new()),
+            ("user-agent".into(), TEST_USER_AGENT.into()),
+            ("anthropic-version".into(), "2023-06-01".into()),
+            ("accept".into(), "text/event-stream".into()),
+        ];
+        (
+            body,
+            TEST_USER_AGENT.to_owned(),
+            "slot",
+            "/v1/messages",
+            hdrs,
+        )
+    };
     log_line(
         &mut log,
         now(),
         "info",
-        format!("入站 ua={TEST_USER_AGENT} beta=(none) identity=slot"),
+        format!("入站 ua={inbound_ua} beta=(none) identity={identity_source}"),
     );
     log_line(
         &mut log,
         now(),
         "info",
-        format!("入站请求 POST /v1/messages（定向实例 {vm_id}，经网关标准用户路径）"),
+        format!("入站请求 POST {v1_path}（定向实例 {vm_id}，经网关标准用户路径）"),
     );
     let t = number(i.timeout_ms);
     let timeout_ms = (if t.is_finite() && t != 0.0 {
@@ -949,29 +1655,25 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         90_000.0
     })
     .clamp(10_000.0, 180_000.0) as u64;
-    let mut headers: Vec<(String, String)> = vec![
-        ("content-type".into(), "application/json".into()),
-        ("authorization".into(), format!("Bearer {api_key}")),
-        ("x-api-key".into(), api_key.clone()),
-        ("x-kin-vm".into(), vm_id.clone()),
-        ("x-session-id".into(), String::new()),
-        ("user-agent".into(), TEST_USER_AGENT.into()),
-        ("anthropic-version".into(), "2023-06-01".into()),
-        ("accept".into(), "text/event-stream".into()),
-    ];
     for (k, v) in i.extra_headers {
         let k = k.to_lowercase();
         headers.retain(|(h, _)| *h != k);
         headers.push((k, (*v).to_owned()));
     }
     let req = ChatRequest {
-        path: "/v1/messages",
+        path: v1_path,
         headers,
         body: inbound.clone(),
         timeout_ms,
     };
     let consumed = match transport.send(&req).await {
-        Ok(reply) => consume(&reply),
+        Ok(reply) => {
+            if is_codex {
+                consume_responses(&reply, i.require_codex_terminal)
+            } else {
+                consume(&reply)
+            }
+        }
         Err(e) => Consumed {
             ok: false,
             status: 0,
@@ -979,7 +1681,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
             body: json!({ "error": {
                 "type": if e.aborted { "cancelled" } else { "worker_error" },
                 "code": if e.aborted { "aborted".to_owned() } else if e.code.is_empty() { "fetch_error".to_owned() } else { e.code.clone() },
-                "message": if e.aborted { "loopback /v1/messages timed out".to_owned() } else { vm2_core::jscompat_local::utf16_prefix(&e.message, 300).to_owned() },
+                "message": if e.aborted { format!("loopback {v1_path} timed out") } else { vm2_core::jscompat_local::utf16_prefix(&e.message, 300).to_owned() },
             } }),
             text: String::new(),
             usage: Value::Null,
@@ -1007,7 +1709,12 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     let mut err = if consumed.ok {
         Value::Null
     } else {
-        extract_error(consumed.status, &consumed.headers, Some(&consumed.body))
+        extract_error(
+            consumed.status,
+            &consumed.headers,
+            Some(&consumed.body),
+            !is_codex,
+        )
     };
     if !consumed.ok
         && consumed.status == 401
@@ -1024,6 +1731,11 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         err["message"] = json!(format!(
             "{m}。已按 Console API Key 方式校验；上游仍返回 401 表示密钥无效或已停用。"
         ));
+    } else if !consumed.ok
+        && cred == "codex"
+        && looks_like_codex_unauthorized(consumed.status, &consumed.headers, &consumed.body)
+    {
+        err["code"] = json!("oauth_unauthorized");
     }
     let stop = if truthy(Some(&consumed.stop_reason)) {
         consumed.stop_reason.clone()
@@ -1115,6 +1827,17 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     .flatten()
     .cloned()
     .unwrap_or(Value::Null);
+    let inbound_class = if is_codex {
+        "openai_responses"
+    } else if cli_hop {
+        "cli_hop_passthrough"
+    } else if cred == "apikey" {
+        "unofficial_apikey"
+    } else if cred == "setup-token" || cred == "official-setup-token" {
+        "unofficial_setup_token"
+    } else {
+        "unofficial_oauth"
+    };
     json!({
         "ok": consumed.ok,
         "vm_id": vm_id,
@@ -1134,20 +1857,20 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         "credential_mode": cred,
         "inference_engine": engine,
         "dataplane": dataplane,
-        "official_cc_inference": if cli_hop { "cli-hop" } else { "http" },
+        "official_cc_inference": if cli_hop { json!("cli-hop") } else { Value::Null },
         "debug": {
-            "path": "/v1/messages",
+            "path": v1_path,
             "pin_vm": vm_id,
-            "inbound_ua": TEST_USER_AGENT,
+            "inbound_ua": inbound_ua,
             "inbound_beta": null,
-            "inbound_class": if cli_hop { "cli_hop_passthrough" } else if cred == "apikey" { "unofficial_apikey" } else if cred == "setup-token" || cred == "official-setup-token" { "unofficial_setup_token" } else { "unofficial_oauth" },
+            "inbound_class": inbound_class,
             "rewritten": false,
-            "thinking": inbound["thinking"]["type"],
+            "thinking": if is_codex { Value::Null } else { inbound["thinking"]["type"].clone() },
             "hit_vm": consumed.vm_id,
             "upstream_model": if truthy(Some(&consumed.model)) { consumed.model.clone() } else { consumed.body.get("model").cloned().unwrap_or(Value::Null) },
             "inference_engine": engine,
             "dataplane": dataplane,
-            "official_cc_inference": if cli_hop { "cli-hop" } else { "http" },
+            "official_cc_inference": if cli_hop { json!("cli-hop") } else { Value::Null },
         },
         "log": log,
     })
@@ -1193,4 +1916,477 @@ pub fn default_test_model(policy: &ModelPolicy) -> Option<String> {
             .then_with(|| crate::js::locale_cmp(a, b))
     });
     ids.into_iter().next()
+}
+
+fn gpt_rank(id: &str) -> i64 {
+    let s = id.to_ascii_lowercase();
+    let mini = if s.contains("mini") || s.contains("nano") {
+        1_i64
+    } else {
+        0_i64
+    };
+    let parse_ver = |prefix: &str| -> Option<(i64, i64)> {
+        let pos = s.find(prefix)?;
+        let rest = &s[pos + prefix.len()..];
+        let mut digits = rest.split(|c: char| !c.is_ascii_digit());
+        let maj_str = digits.next().filter(|p| !p.is_empty())?;
+        let major: i64 = maj_str.parse().ok()?;
+        let after_maj = &rest[maj_str.len()..];
+        let minor = if let Some(dot_rest) = after_maj.strip_prefix('.') {
+            let min_str: String = dot_rest.chars().take_while(char::is_ascii_digit).collect();
+            min_str.parse::<i64>().unwrap_or(0)
+        } else {
+            0
+        };
+        Some((major, minor))
+    };
+    let (major, minor) = parse_ver("gpt-")
+        .or_else(|| parse_ver("codex-"))
+        .unwrap_or((0, 0));
+    mini * 1000 - major * 10 - minor
+}
+
+/// `listTestableModels('openai')[0]?.id` (`vm-test-chat.mjs:99-128`): enabled GPT models in
+/// `gpt_model_policy`, sorted by `gptRank(id)` then `localeCompare`.
+pub fn default_gpt_test_model(gpt_policy: &Value) -> Option<String> {
+    let models = gpt_policy.get("models").and_then(Value::as_object)?;
+    let mut ids: Vec<String> = models
+        .iter()
+        .filter(|(id, row)| is_gpt(id) && row.get("enabled") != Some(&Value::Bool(false)))
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort_by(|a, b| {
+        gpt_rank(a)
+            .cmp(&gpt_rank(b))
+            .then_with(|| crate::js::locale_cmp(a, b))
+    });
+    ids.into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct FakeTransport {
+        seen: Mutex<Vec<ChatRequest>>,
+        reply: Result<ChatReply, TransportError>,
+    }
+
+    impl ChatTransport for FakeTransport {
+        fn send<'a>(
+            &'a self,
+            req: &'a ChatRequest,
+        ) -> BoxFut<'a, Result<ChatReply, TransportError>> {
+            let reply = self.reply.clone();
+            self.seen.lock().unwrap().push(req.clone());
+            Box::pin(async move { reply })
+        }
+    }
+
+    fn gpt_policy_doc() -> Value {
+        json!({
+            "source": "codex",
+            "models": {
+                "gpt-5.4": {
+                    "id": "gpt-5.4",
+                    "enabled": true,
+                    "expose_fast": true,
+                    "params": { "max_tokens_default": 16384, "max_tokens_cap": 128000 },
+                    "catalog": { "service_tiers": [{ "id": "priority" }] }
+                },
+                "gpt-5.4-mini": {
+                    "id": "gpt-5.4-mini",
+                    "enabled": true,
+                    "expose_fast": false,
+                    "params": { "max_tokens_default": 16384, "max_tokens_cap": 128000 }
+                },
+                "gpt-5.3-codex": {
+                    "id": "gpt-5.3-codex",
+                    "enabled": false
+                }
+            }
+        })
+    }
+
+    fn codex_vm(with_cred: bool) -> Value {
+        json!({
+            "id": "vm-cx1",
+            "name": "codex-01",
+            "status": "running",
+            "schedulable": true,
+            "codex_kernel": true,
+            "device_id": "dev-cx-1",
+            "claude": { "refresh_error": "credential_required" },
+            "codex": { "has_access": with_cred, "has_refresh": false },
+            "proxy": { "id": "px1", "host": "127.0.0.1", "port": 1080 }
+        })
+    }
+
+    #[tokio::test]
+    async fn codex_test_chat_rejects_missing_credential_without_claude_error() {
+        let vm = codex_vm(false);
+        let policy = ModelPolicy::new(json!({ "models": {} }));
+        let gpt = gpt_policy_doc();
+        let routing = json!({});
+        let transport = FakeTransport {
+            seen: Mutex::new(Vec::new()),
+            reply: Ok(ChatReply {
+                status: 200,
+                headers: Map::new(),
+                content_type: "application/json".into(),
+                body: b"{}".to_vec(),
+            }),
+        };
+        let now = || 1_700_000_000_000_i64;
+        let out = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &routing,
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "sk-master",
+                model: "",
+                prompt: "ping",
+                max_tokens: None,
+                reasoning_effort: None,
+                timeout_ms: None,
+                extra_headers: &[],
+                now: &now,
+                default_model: None,
+                codex_has_credential: Some(false),
+                codex_catalog_version: None,
+                require_codex_terminal: false,
+            },
+            &transport,
+        )
+        .await;
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["error"]["code"], "no_credential");
+        assert_eq!(out["error"]["message"], "VM has no Codex credential");
+        assert!(transport.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn codex_test_chat_sends_responses_payload_and_parses_sse() {
+        let vm = codex_vm(true);
+        let policy = ModelPolicy::new(json!({ "models": {} }));
+        let gpt = gpt_policy_doc();
+        let routing = json!({});
+        let sse = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Codex!\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n",
+        );
+        let transport = FakeTransport {
+            seen: Mutex::new(Vec::new()),
+            reply: Ok(ChatReply {
+                status: 200,
+                headers: Map::new(),
+                content_type: "text/event-stream".into(),
+                body: sse.as_bytes().to_vec(),
+            }),
+        };
+        let now = || 1_700_000_000_000_i64;
+        let out = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &routing,
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "sk-master",
+                model: "",
+                prompt: "hello",
+                max_tokens: None,
+                reasoning_effort: None,
+                timeout_ms: None,
+                extra_headers: &[],
+                now: &now,
+                default_model: None,
+                codex_has_credential: Some(true),
+                codex_catalog_version: Some(Ok("0.181.2")),
+                require_codex_terminal: true,
+            },
+            &transport,
+        )
+        .await;
+        assert_eq!(out["ok"], true, "unexpected failure: {out}");
+        assert_eq!(out["model"], "gpt-5.4");
+        assert_eq!(out["text"], "Hello Codex!");
+        assert_eq!(out["status"], 200);
+        assert_eq!(out["stop_reason"], "completed");
+        assert_eq!(out["credential_mode"], "codex");
+        assert_eq!(out["inference_engine"], Value::Null);
+        assert_eq!(out["dataplane"], Value::Null);
+        assert_eq!(out["official_cc_inference"], Value::Null);
+        assert_eq!(out["debug"]["path"], "/v1/responses");
+        assert_eq!(out["debug"]["inbound_class"], "openai_responses");
+        assert_eq!(
+            out["debug"]["inbound_ua"],
+            "codex_cli_rs/0.181.2 (linux x86_64)"
+        );
+
+        let sent = transport.seen.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let req = &sent[0];
+        assert_eq!(req.path, "/v1/responses");
+        assert_eq!(req.body["model"], "gpt-5.4");
+        assert_eq!(req.body["stream"], true);
+        assert_eq!(req.body["store"], false);
+        assert_eq!(req.body["reasoning"]["effort"], "medium");
+        assert_eq!(
+            req.body["input"],
+            json!([{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hello" }] }])
+        );
+        assert!(!req.headers.iter().any(|(k, _)| k == "anthropic-version"));
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k == "x-codex-installation-id" && v == "dev-cx-1")
+        );
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k == "session-id" && v == "kin-test-vm-cx1")
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_test_chat_handles_fast_alias_policy_rejection_and_incomplete_terminal() {
+        let vm = codex_vm(true);
+        let policy = ModelPolicy::new(json!({ "models": {} }));
+        let gpt = gpt_policy_doc();
+        let routing = json!({});
+        let now = || 1_700_000_000_000_i64;
+
+        // 1. Valid -fast alias sets service_tier=priority and resolves base model
+        let transport = FakeTransport {
+            seen: Mutex::new(Vec::new()),
+            reply: Ok(ChatReply {
+                status: 200,
+                headers: Map::new(),
+                content_type: "application/json".into(),
+                body: serde_json::to_vec(&json!({
+                    "id": "resp_json",
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "output": [{ "content": [{ "type": "output_text", "text": "fast ok" }] }],
+                }))
+                .unwrap(),
+            }),
+        };
+        let fast_out = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &routing,
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "sk-master",
+                model: "gpt-5.4-fast",
+                prompt: "hi",
+                max_tokens: None,
+                reasoning_effort: Some("high"),
+                timeout_ms: None,
+                extra_headers: &[],
+                now: &now,
+                default_model: None,
+                codex_has_credential: Some(true),
+                codex_catalog_version: None,
+                require_codex_terminal: true,
+            },
+            &transport,
+        )
+        .await;
+        assert_eq!(fast_out["ok"], true);
+        assert_eq!(fast_out["model"], "gpt-5.4");
+        assert_eq!(fast_out["text"], "fast ok");
+        {
+            let sent = transport.seen.lock().unwrap();
+            assert_eq!(sent[0].body["service_tier"], "priority");
+            assert_eq!(sent[0].body["reasoning"]["effort"], "high");
+        }
+
+        // 2. Disabled model or Claude model is refused by GPT policy
+        let disabled_out = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &routing,
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "sk-master",
+                model: "gpt-5.3-codex",
+                prompt: "hi",
+                max_tokens: None,
+                reasoning_effort: None,
+                timeout_ms: None,
+                extra_headers: &[],
+                now: &now,
+                default_model: None,
+                codex_has_credential: Some(true),
+                codex_catalog_version: None,
+                require_codex_terminal: false,
+            },
+            &transport,
+        )
+        .await;
+        assert_eq!(disabled_out["ok"], false);
+        assert_eq!(disabled_out["error"]["code"], "model_not_allowed");
+
+        // 3. require_codex_terminal rejects SSE stream without response.completed
+        let no_term = FakeTransport {
+            seen: Mutex::new(Vec::new()),
+            reply: Ok(ChatReply {
+                status: 200,
+                headers: Map::new(),
+                content_type: "text/event-stream".into(),
+                body: b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+                    .to_vec(),
+            }),
+        };
+        let inc_out = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &routing,
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "sk-master",
+                model: "gpt-5.4",
+                prompt: "hi",
+                max_tokens: None,
+                reasoning_effort: Some("none"),
+                timeout_ms: None,
+                extra_headers: &[],
+                now: &now,
+                default_model: None,
+                codex_has_credential: Some(true),
+                codex_catalog_version: None,
+                require_codex_terminal: true,
+            },
+            &no_term,
+        )
+        .await;
+        assert_eq!(inc_out["ok"], false);
+        assert_eq!(inc_out["error"]["code"], "no_terminal_event");
+        assert!(
+            no_term.seen.lock().unwrap()[0]
+                .body
+                .get("reasoning")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_test_chat_default_model_unauthorized_and_unavailable_fast_alias() {
+        let gpt = json!({
+            "source": "codex",
+            "models": {
+                "gpt-5.4-mini": { "id": "gpt-5.4-mini", "enabled": true, "expose_fast": false },
+                "gpt-5.4": { "id": "gpt-5.4", "enabled": true },
+                "gpt-6.0": { "id": "gpt-6.0", "enabled": false }
+            }
+        });
+        assert_eq!(default_gpt_test_model(&gpt).as_deref(), Some("gpt-5.4"));
+
+        let vm = codex_vm(true);
+        let policy = ModelPolicy::new(json!({ "models": {} }));
+        let routing = json!({});
+        let now = || 1_700_000_000_000_i64;
+        let transport_401 = FakeTransport {
+            seen: Mutex::new(Vec::new()),
+            reply: Ok(ChatReply {
+                status: 401,
+                headers: Map::new(),
+                content_type: "application/json".into(),
+                body: serde_json::to_vec(&json!({ "error": { "message": "Unauthorized" } }))
+                    .unwrap(),
+            }),
+        };
+
+        // 1. Unavailable fast alias
+        let fast_unavail = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &routing,
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "sk-master",
+                model: "gpt-5.4-mini-fast",
+                prompt: "hi",
+                max_tokens: None,
+                reasoning_effort: None,
+                timeout_ms: None,
+                extra_headers: &[],
+                now: &now,
+                default_model: None,
+                codex_has_credential: None,
+                codex_catalog_version: None,
+                require_codex_terminal: false,
+            },
+            &transport_401,
+        )
+        .await;
+        assert_eq!(fast_unavail["ok"], false);
+        assert_eq!(fast_unavail["error"]["code"], "model_fast_unavailable");
+
+        // 2. Claude model on Codex slot rejected before transport
+        let claude_model = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &routing,
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "sk-master",
+                model: "claude-haiku-4-5-20251001",
+                prompt: "hi",
+                max_tokens: None,
+                reasoning_effort: None,
+                timeout_ms: None,
+                extra_headers: &[],
+                now: &now,
+                default_model: None,
+                codex_has_credential: None,
+                codex_catalog_version: None,
+                require_codex_terminal: false,
+            },
+            &transport_401,
+        )
+        .await;
+        assert_eq!(claude_model["ok"], false);
+        assert_eq!(claude_model["error"]["code"], "model_not_allowed");
+        assert!(transport_401.seen.lock().unwrap().is_empty());
+
+        // 3. 401 maps to oauth_unauthorized
+        let unauth = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &routing,
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "sk-master",
+                model: "",
+                prompt: "hi",
+                max_tokens: None,
+                reasoning_effort: None,
+                timeout_ms: None,
+                extra_headers: &[],
+                now: &now,
+                default_model: None,
+                codex_has_credential: None,
+                codex_catalog_version: None,
+                require_codex_terminal: false,
+            },
+            &transport_401,
+        )
+        .await;
+        assert_eq!(unauth["ok"], false);
+        assert_eq!(unauth["error"]["code"], "oauth_unauthorized");
+    }
 }
