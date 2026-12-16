@@ -143,6 +143,7 @@ zstd = "0.14"
 
 # vm2 scheduler-topology & risk/review crates (M1-M2)
 aho-corasick = "1.1"
+memchr = "2"
 getrandom = "0.2"
 rayon = "1.10"
 regress = "0.12"

@@ -134,11 +134,7 @@ describe('VM table column layout', () => {
   it('sanitizes unknown and duplicate ids and appends missing ids in default order', () => {
     expect(
       sanitizeColOrder(['total', 'bogus', 'today', 'total', null])
-    ).toEqual([
-      'total',
-      'today',
-      ...DEFAULT_COL_ORDER.filter((id) => id !== 'total' && id !== 'today'),
-    ])
+    ).toEqual(['today', ...DEFAULT_COL_ORDER.filter((id) => id !== 'today')])
     for (const raw of [undefined, null, {}, 'today', 1, []]) {
       expect(sanitizeColOrder(raw)).toEqual(DEFAULT_COL_ORDER)
     }
@@ -174,7 +170,7 @@ describe('VM table column layout', () => {
     const setItem = vi.fn<Storage['setItem']>()
     const removeItem = vi.fn<Storage['removeItem']>()
     const storage = { getItem, setItem, removeItem }
-    const order = moveCol([...DEFAULT_COL_ORDER], 'total', 'today', 'before')
+    const order = moveCol([...DEFAULT_COL_ORDER], 'spend', 'today', 'before')
     writeColOrder(order, storage)
     expect(setItem.mock.calls).toEqual([
       [COL_ORDER_STORAGE_KEY, JSON.stringify(order)],
@@ -204,7 +200,7 @@ describe('VM table column layout', () => {
   })
 
   it('keeps resized tracks attached to ids when reordered, hides unpinned tracks and preserves minimum totals', () => {
-    const order = moveCol([...DEFAULT_COL_ORDER], 'total', 'today', 'before')
+    const order = moveCol([...DEFAULT_COL_ORDER], 'spend', 'today', 'before')
     const widths = {
       account: 111,
       exit: 112,
@@ -213,13 +209,13 @@ describe('VM table column layout', () => {
       '5h': 105,
       '7d': 106,
       fable: 107,
-      total: 333,
+      spend: 333,
       today: 222,
     }
     expect(buildVmTableGridTemplate(false, null, widths, true, order)).toBe(
-      '34px minmax(240px,max-content) 111px 112px 201px 202px 105px 106px 107px 333px 222px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) 56px'
+      '34px minmax(240px,max-content) 111px 112px 201px 202px 105px 106px 107px 333px 222px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(60px,auto) minmax(62px,auto) 56px'
     )
-    const moved = moveCol(order, 'exit', 'total', 'after')
+    const moved = moveCol(order, 'exit', 'spend', 'after')
     expect(
       buildVmTableGridTemplate(false, null, widths, true, moved)
     ).toContain('107px 333px 112px 222px')
@@ -273,7 +269,7 @@ describe('VM table column layout', () => {
   })
 
   it('renders reordered header labels and first-row contents in the same order with every visible resizer', () => {
-    const order = moveCol([...DEFAULT_COL_ORDER], 'total', 'today', 'before')
+    const order = moveCol([...DEFAULT_COL_ORDER], 'spend', 'today', 'before')
     const html = withStorage(
       { ...PINNED, [COL_ORDER_STORAGE_KEY]: JSON.stringify(order) },
       () => render({ total_cost: 987, today_requests: 123 })
@@ -287,9 +283,11 @@ describe('VM table column layout', () => {
     )
     expect(headers).toEqual(order)
     expect(cells).toEqual(order)
-    expect(html.indexOf('总费用')).toBeLessThan(html.indexOf('今日请求数'))
+    expect(html.indexOf('全周期总消耗</button>')).toBeLessThan(
+      html.indexOf('今日请求数</button>')
+    )
     const contents = firstRowCells(html)
-    expect(contents[2 + order.indexOf('total')]).toContain('$987')
+    expect(contents[2 + order.indexOf('spend')]).toContain('$987.00')
     expect(contents[2 + order.indexOf('today')]).toBe('123</div>')
     for (const id of order) {
       expect(html).toContain(`data-col-resizer="${id}" draggable="false"`)
@@ -835,6 +833,58 @@ describe('VM account column kernel label', () => {
 })
 
 describe('VM list summary and toggles', () => {
+  it('shows lifetime cost in table and matrix rows, dedupes group and fleet totals', () => {
+    const shared: Vm = {
+      id: 'slot-a',
+      name: 'Slot A',
+      has_token: true,
+      availability_state: 'available',
+      account_uuid: 'shared',
+      lifetime_usage: { cost: 21.5, tokens: 420 },
+      window_7d_cost: 7.25,
+      utilization_7d: 0.42,
+    }
+    const independent: Vm = {
+      ...shared,
+      id: 'slot-c',
+      name: 'Slot C',
+      credential_lifecycle: {
+        lifecycle_id: 'lc-c',
+        credential_key: 'shared',
+        provider: 'anthropic',
+        status: 'active',
+        loaded_at: null,
+        requests: 1,
+        success_requests: 1,
+        error_requests: 0,
+        total_cost: 4.25,
+        total_tokens: 20,
+      },
+    }
+    const vms = [shared, { ...shared, id: 'slot-b' }, independent]
+    const html = withStorage(
+      { 'kin.vm.heat-group': '1', 'kin.vm.list-group': '1' },
+      () =>
+        renderToStaticMarkup(
+          <QueryClientProvider client={new QueryClient()}>
+            <VmTable vms={vms} />
+            <VmHeatmapMatrix vms={vms} />
+            <VmOpsSummaryStrip vms={vms} />
+          </QueryClientProvider>
+        )
+    )
+    expect(html).toContain('data-col-id="spend"')
+    expect(html).toContain('data-vm-heat-card="slot-a"')
+    expect(html).toContain('凭证全生命周期统计')
+    expect(html).toContain('单凭证全生命周期总消耗（按官方 API 列表价估算）')
+    expect(html).toContain('$21.50')
+    expect(html).toContain('$4.25')
+    expect(html.match(/\$25\.75/g)?.length).toBeGreaterThanOrEqual(3)
+    expect(html).not.toContain('$7.25')
+    expect(html).toContain('42%')
+    expect(html).toMatch(/最高 .*?\$21\.50/)
+  })
+
   it('renders the fleet summary and both list toggles', () => {
     const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
       i === 47 ? [9, 1] : [0, 0]
@@ -846,9 +896,10 @@ describe('VM list summary and toggles', () => {
     expect(html).toContain('>近 24h 请求</div>')
     expect(html).not.toContain('>24h 请求')
     expect(html).toContain('北京时间今日 0')
-    expect(html).toContain('>7 天窗口花费</button>')
-    expect(html).toContain('>7 天窗口花费</div>')
-    expect(html.match(/7 天窗口花费/g)).toHaveLength(2)
+    expect(html).toContain('>全周期总消耗</button>')
+    expect(html).toContain('>全周期总消耗</div>')
+    expect(html).not.toContain('data-col-id="total"')
+    expect(html).not.toContain('7 天窗口花费')
     expect(html).not.toContain('7D 花费')
     expect(html).not.toContain('>今日</div>')
     expect(html).toContain('>90.0%</b>')
@@ -1072,8 +1123,8 @@ describe('Gemini VM page full UI alignment', () => {
     expect(table).not.toContain('不适用')
     expect(table).not.toContain('CRAGAnti')
     expect(table).toContain('1/1')
-    expect(table).toContain('$12.34')
-    expect(table).toContain('$29')
+    expect(table).toContain('$28.90')
+    expect(table).not.toContain('$12.34')
     expect(table).toContain('>Pro</span>')
     expect(table).toContain('>gem@example.com</span>')
     expect(table).not.toContain('普通槽 24h')
@@ -1209,6 +1260,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(detailWithLifecycle).toContain('data-credential-lifecycle-strip')
     expect(detailWithLifecycle).toContain('凭证累计')
     expect(detailWithLifecycle).toContain('50 请求 (98.0%)')
+    expect(detailWithLifecycle).toMatch(/累计消耗.*\$28\.90/)
 
     // 6. Probed Gemini participates in remain sort alongside normal slots
     const claudeLow: Vm = {
@@ -1432,13 +1484,13 @@ describe('VM table first-column resize and Gemini presentation', () => {
 
     expect(buildVmTableGridTemplate(false, 360)).toMatch(/^34px 360px /)
     expect(buildVmTableGridTemplate(true, 360)).toMatch(/^34px 34px 360px /)
-    expect(buildVmTableMinWidth(false, 360)).toBe(1624)
-    expect(buildVmTableMinWidth(true, 360)).toBe(1658)
+    expect(buildVmTableMinWidth(false, 360)).toBe(1560)
+    expect(buildVmTableMinWidth(true, 360)).toBe(1594)
     // 常显时多出「账号」「出口」两列，第 3 参 colWidths 与第 4 参 accountCol 互不冲突。
     expect(buildVmTableGridTemplate(false, 360, {}, true)).toMatch(
       /^34px 360px minmax\(96px,auto\) minmax\(96px,auto\) /
     )
-    expect(buildVmTableMinWidth(false, 360, {}, true)).toBe(1816)
+    expect(buildVmTableMinWidth(false, 360, {}, true)).toBe(1752)
 
     // Verify VmTable reads persisted localStorage width and renders reset button + aligned sticky offsets
     const prevStorage = globalThis.localStorage
@@ -1460,7 +1512,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       )
       expect(customHtml).toContain('data-first-col-mode="custom"')
       expect(customHtml).toContain('grid-template-columns:34px 34px 360px')
-      expect(customHtml).toContain('min-width:max(100%, 1658px)')
+      expect(customHtml).toContain('min-width:max(100%, 1594px)')
       expect(customHtml).toContain('left-[68px]')
       expect(customHtml).toContain('还原首列宽度')
     } finally {
@@ -1987,11 +2039,17 @@ describe('VM table tail data-column resize', () => {
     // 读回：过滤未知键与非正数，越界值收进钳制区间。
     store.set(
       DATA_COL_WIDTHS_STORAGE_KEY,
-      JSON.stringify({ today: 96, bogus: 300, seats: -1, total: 5000 })
+      JSON.stringify({
+        today: 96,
+        bogus: 300,
+        seats: -1,
+        total: 5000,
+        spend: 5000,
+      })
     )
     expect(readDataColWidths(fakeStorage)).toEqual({
       today: 96,
-      total: DATA_COL_MAX_WIDTH,
+      spend: DATA_COL_MAX_WIDTH,
     })
     expect(clampDataColWidth(3)).toBe(DATA_COL_MIN_WIDTH)
     expect(clampDataColWidth(5000)).toBe(DATA_COL_MAX_WIDTH)
@@ -2015,15 +2073,15 @@ describe('VM table tail data-column resize', () => {
     expect(
       buildVmTableGridTemplate(false, null, { today: 96, seats: 120 })
     ).toBe(
-      `34px minmax(240px,max-content) ${mid} 96px 120px minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) minmax(64px,auto) 56px`
+      `34px minmax(240px,max-content) ${mid} 96px 120px minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) 56px`
     )
     // 勾选形态头部多一根 34px，数据列键位不受影响（对齐契约）。
     expect(buildVmTableGridTemplate(true, 360, { today: 96 })).toBe(
-      `34px 34px 360px ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) minmax(64px,auto) 56px`
+      `34px 34px 360px ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) 56px`
     )
     // 常显账号/出口列与尾部自定义列宽同时启用时，轨道与最小宽度均准确对齐。
     expect(buildVmTableGridTemplate(true, 360, { today: 96 }, true)).toBe(
-      `34px 34px 360px minmax(96px,auto) minmax(96px,auto) ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) minmax(64px,auto) 56px`
+      `34px 34px 360px minmax(96px,auto) minmax(96px,auto) ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) 56px`
     )
     // 最小宽度随覆盖同步增长。
     expect(buildVmTableMinWidth(false, null, { today: 96, seats: 120 })).toBe(
@@ -2336,7 +2394,7 @@ describe('VM list secondary info columns', () => {
       family: 'codex',
       email: 'codex.user@example.com',
       has_token: true,
-      window_7d_cost: 18,
+      lifetime_usage: { cost: 18.25, tokens: 200 },
     }
     const tableBoundShow = renderView(
       <VmTable vms={[boundUpgraded]} showSlotCode />
@@ -2345,7 +2403,7 @@ describe('VM list secondary info columns', () => {
     expect(tableBoundShow).toContain('>codex.user@example.com</span>')
     // 列表首列只出现 1 次 badge，无重复 vm-c-01 备注
     expect(tableBoundShow.match(/>vm-c-01</g)).toHaveLength(1)
-    expect(tableBoundShow).toContain('最高 vm-c-01 $18')
+    expect(tableBoundShow).toContain('最高 vm-c-01 $18.25')
 
     const tableBoundHide = renderView(
       <VmTable vms={[boundUpgraded]} showSlotCode={false} />
@@ -2353,7 +2411,7 @@ describe('VM list secondary info columns', () => {
     expect(tableBoundHide).toContain('>codex.user@example.com</span>')
     expect(tableBoundHide).not.toContain('data-slot-code="vm-c-01"')
     expect(visibleText(tableBoundHide)).not.toContain('vm-c-01')
-    expect(tableBoundHide).toContain('最高 codex.user@example.com $18')
+    expect(tableBoundHide).toContain('最高 codex.user@example.com $18.25')
     expect(tableBoundHide).toContain('title="vm-c-01 · codex.user@example.com')
 
     for (const size of ['l', 's'] as const) {

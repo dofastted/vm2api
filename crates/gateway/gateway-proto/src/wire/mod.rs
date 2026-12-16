@@ -102,6 +102,541 @@ pub trait ClientResponseRenderer: Send + Sync {
     -> Result<RenderedClientResponse, WireError>;
 }
 
+/// Zero-alloc fast path when `"extra_body"` is absent; otherwise safely expands `"extra_body"`
+/// into a cloned top-level JSON object with precedence `explicit top-level > extra_body > default`.
+/// Enforces [`is_reserved_internal_extra_key`] on all expanded keys so callers cannot smuggle
+/// internal gateway/policy keys through `extra_body`.
+pub(crate) fn merge_extra_body<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+) -> Result<std::borrow::Cow<'a, serde_json::Map<String, serde_json::Value>>, WireError> {
+    let Some(eb_val) = obj.get("extra_body") else {
+        return Ok(std::borrow::Cow::Borrowed(obj));
+    };
+    if eb_val.is_null() {
+        return Ok(std::borrow::Cow::Borrowed(obj));
+    }
+    let Some(eb_obj) = eb_val.as_object() else {
+        return Err(WireError::InvalidRequest(
+            "`extra_body` must be a JSON object".to_owned(),
+        ));
+    };
+    let mut merged = obj.clone();
+    merged.remove("extra_body");
+    for (k, v) in eb_obj {
+        if is_reserved_internal_extra_key(k.as_str()) {
+            return Err(WireError::InvalidRequest(format!(
+                "reserved internal key `{k}` is not allowed inside `extra_body`"
+            )));
+        }
+        if k == "google" {
+            if let Some(g_obj) = v.as_object() {
+                for gk in g_obj.keys() {
+                    if is_reserved_internal_extra_key(gk.as_str()) {
+                        return Err(WireError::InvalidRequest(format!(
+                            "reserved internal key `{gk}` is not allowed inside `extra_body.google`"
+                        )));
+                    }
+                }
+            }
+        }
+        let top_present = merged.get(k).is_some_and(|existing| !existing.is_null());
+        if !top_present {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(std::borrow::Cow::Owned(merged))
+}
+
+/// Parses an optional JSON finite `f64` from either a JSON number or a valid numeric string
+/// (e.g. `"0.7"`), returning 400 (`WireError::InvalidRequest`) on invalid strings like `"abc"` or `"NaN"`.
+pub(crate) fn parse_opt_f64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<f64>, WireError> {
+    let Some(v) = obj.get(key) else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .map(Some)
+            .ok_or_else(|| WireError::InvalidRequest(format!("`{key}` must be a finite number"))),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(WireError::InvalidRequest(format!(
+                    "`{key}` must be a valid finite number"
+                )));
+            }
+            let parsed = trimmed.parse::<f64>().map_err(|_| {
+                WireError::InvalidRequest(format!("`{key}` must be a valid finite number"))
+            })?;
+            if !parsed.is_finite() {
+                return Err(WireError::InvalidRequest(format!(
+                    "`{key}` must be a valid finite number"
+                )));
+            }
+            Ok(Some(parsed))
+        }
+        _ => Err(WireError::InvalidRequest(format!(
+            "`{key}` must be a number or numeric string"
+        ))),
+    }
+}
+
+/// Parses an optional non-negative `u32` from a JSON number or numeric string (e.g. `"4096"`).
+/// Rejects negative numbers, NaN, and non-numeric strings with 400.
+pub(crate) fn parse_opt_u32(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<u32>, WireError> {
+    let Some(v) = obj.get(key) else {
+        return Ok(None);
+    };
+    parse_value_opt_u32(v, key)
+}
+
+pub(crate) fn parse_value_opt_u32(
+    v: &serde_json::Value,
+    key: &str,
+) -> Result<Option<u32>, WireError> {
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(u.min(u32::MAX as u64) as u32))
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 {
+                    Ok(Some((f as u64).min(u32::MAX as u64) as u32))
+                } else {
+                    Err(WireError::InvalidRequest(format!(
+                        "`{key}` must be a non-negative integer"
+                    )))
+                }
+            } else {
+                Err(WireError::InvalidRequest(format!(
+                    "`{key}` must be a non-negative integer"
+                )))
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(WireError::InvalidRequest(format!(
+                    "`{key}` must be a non-negative integer"
+                )));
+            }
+            if let Ok(u) = trimmed.parse::<u64>() {
+                Ok(Some(u.min(u32::MAX as u64) as u32))
+            } else if let Ok(f) = trimmed.parse::<f64>() {
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 {
+                    Ok(Some((f as u64).min(u32::MAX as u64) as u32))
+                } else {
+                    Err(WireError::InvalidRequest(format!(
+                        "`{key}` must be a non-negative integer"
+                    )))
+                }
+            } else {
+                Err(WireError::InvalidRequest(format!(
+                    "`{key}` must be a non-negative integer"
+                )))
+            }
+        }
+        _ => Err(WireError::InvalidRequest(format!(
+            "`{key}` must be a non-negative integer"
+        ))),
+    }
+}
+
+/// Parses an optional `i64` from a JSON integer or numeric string.
+pub(crate) fn parse_opt_i64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<i64>, WireError> {
+    let Some(v) = obj.get(key) else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Some(i))
+            } else if let Some(u) = n.as_u64() {
+                Ok(Some(u.min(i64::MAX as u64) as i64))
+            } else {
+                Err(WireError::InvalidRequest(format!(
+                    "`{key}` must be an integer"
+                )))
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            trimmed
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| WireError::InvalidRequest(format!("`{key}` must be an integer")))
+        }
+        _ => Err(WireError::InvalidRequest(format!(
+            "`{key}` must be an integer"
+        ))),
+    }
+}
+
+/// Parses an Anthropic-style `thinking` JSON object (`enabled`, `adaptive`, `disabled`,
+/// `between_tools`, camelCase `budgetTokens`, `display`, `block_binding`).
+pub(crate) fn parse_unified_thinking_object(
+    th_val: &serde_json::Value,
+) -> Result<(gateway_ir::ThinkingMode, Option<compact_str::CompactString>), WireError> {
+    let Some(obj) = th_val.as_object() else {
+        return Ok((gateway_ir::ThinkingMode::Unspecified, None));
+    };
+    let ty = obj
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let display = obj
+        .get("display")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(compact_str::CompactString::from);
+    let block_binding = obj
+        .get("block_binding")
+        .or_else(|| obj.get("blockBinding"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(compact_str::CompactString::from);
+    let raw_budget = obj.get("budget_tokens").or_else(|| obj.get("budgetTokens"));
+    let budget_tokens = match raw_budget {
+        Some(v) => parse_value_opt_u32(v, "thinking.budget_tokens")?,
+        None => None,
+    };
+    let mode = match ty.as_str() {
+        "disabled" | "none" | "off" => gateway_ir::ThinkingMode::Disabled,
+        "adaptive" => gateway_ir::ThinkingMode::Adaptive { display },
+        "between_tools" => gateway_ir::ThinkingMode::BetweenTools {
+            budget_tokens,
+            display,
+        },
+        "enabled" => gateway_ir::ThinkingMode::Enabled {
+            budget_tokens,
+            display,
+        },
+        "" if budget_tokens.is_some() => {
+            if budget_tokens == Some(0) {
+                gateway_ir::ThinkingMode::Disabled
+            } else {
+                gateway_ir::ThinkingMode::Enabled {
+                    budget_tokens,
+                    display,
+                }
+            }
+        }
+        _ => gateway_ir::ThinkingMode::Unspecified,
+    };
+    Ok((mode, block_binding))
+}
+
+/// Applies Gemini `thinkingConfig` / `thinking_config` object onto `req.params` (without overwriting
+/// already-set native fields).
+pub(crate) fn apply_google_thinking_config_to_params(
+    tc_val: &serde_json::Value,
+    req: &mut NormalizedFlatRequest,
+) -> Result<(), WireError> {
+    let Some(tc) = tc_val.as_object() else {
+        return Ok(());
+    };
+    let include_thoughts = tc
+        .get("includeThoughts")
+        .or_else(|| tc.get("include_thoughts"))
+        .and_then(serde_json::Value::as_bool);
+    let display = if include_thoughts == Some(false) {
+        Some(compact_str::CompactString::const_new("omitted"))
+    } else {
+        None
+    };
+    if let Some(level_str) = tc
+        .get("thinkingLevel")
+        .or_else(|| tc.get("thinking_level"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lower = level_str.to_ascii_lowercase();
+        let stripped = lower.strip_prefix("thinking_level_").unwrap_or(&lower);
+        match stripped {
+            "none" | "off" | "disabled" | "0" => {
+                if req.params.thinking == gateway_ir::ThinkingMode::Unspecified {
+                    req.params.thinking = gateway_ir::ThinkingMode::Disabled;
+                }
+                if req.params.effort.is_none() {
+                    req.params.effort = Some(compact_str::CompactString::const_new("none"));
+                }
+            }
+            "auto" | "adaptive" => {
+                if req.params.thinking == gateway_ir::ThinkingMode::Unspecified {
+                    req.params.thinking = gateway_ir::ThinkingMode::Adaptive { display };
+                }
+                if req.params.effort.is_none() {
+                    req.params.effort = Some(compact_str::CompactString::const_new("auto"));
+                }
+            }
+            other => {
+                let canon = match other {
+                    "min" => "minimal",
+                    "med" => "medium",
+                    "extra_high" | "extra-high" | "ultra" => "xhigh",
+                    s => s,
+                };
+                if req.params.effort.is_none() {
+                    req.params.effort = Some(compact_str::CompactString::from(canon));
+                }
+                if req.params.thinking == gateway_ir::ThinkingMode::Unspecified {
+                    req.params.thinking = gateway_ir::ThinkingMode::Level {
+                        level: compact_str::CompactString::from(canon),
+                    };
+                }
+            }
+        }
+        return Ok(());
+    }
+    if let Some(raw_budget) = tc
+        .get("thinkingBudget")
+        .or_else(|| tc.get("thinking_budget"))
+        .filter(|v| !v.is_null())
+    {
+        if let Some(i) = raw_budget.as_i64() {
+            if req.params.thinking == gateway_ir::ThinkingMode::Unspecified {
+                if i == 0 {
+                    req.params.thinking = gateway_ir::ThinkingMode::Disabled;
+                } else if i < 0 {
+                    req.params.thinking = gateway_ir::ThinkingMode::Adaptive { display };
+                } else {
+                    req.params.thinking = gateway_ir::ThinkingMode::Enabled {
+                        budget_tokens: Some(i.min(u32::MAX as i64) as u32),
+                        display,
+                    };
+                }
+            }
+            return Ok(());
+        }
+        if let Some(b) = parse_value_opt_u32(raw_budget, "thinking_budget")? {
+            if req.params.thinking == gateway_ir::ThinkingMode::Unspecified {
+                if b == 0 {
+                    req.params.thinking = gateway_ir::ThinkingMode::Disabled;
+                } else {
+                    req.params.thinking = gateway_ir::ThinkingMode::Enabled {
+                        budget_tokens: Some(b),
+                        display,
+                    };
+                }
+            }
+        }
+    } else if include_thoughts == Some(true)
+        && req.params.thinking == gateway_ir::ThinkingMode::Unspecified
+    {
+        req.params.thinking = gateway_ir::ThinkingMode::Adaptive { display: None };
+    }
+    Ok(())
+}
+
+/// Applies cross-protocol parameters (including keys expanded from `extra_body`) onto
+/// `req.params` without overriding already-populated native protocol fields.
+pub(crate) fn apply_cross_protocol_params(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    req: &mut NormalizedFlatRequest,
+) -> Result<(), WireError> {
+    if req.params.max_tokens.is_none() {
+        for key in [
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "max_tokens_to_sample",
+        ] {
+            if let Some(v) = parse_opt_u32(obj, key)? {
+                req.params.max_tokens = Some(v);
+                break;
+            }
+        }
+    }
+    if req.params.temperature.is_none() {
+        req.params.temperature = parse_opt_f64(obj, "temperature")?;
+    }
+    if req.params.top_p.is_none() {
+        req.params.top_p = parse_opt_f64(obj, "top_p")?;
+    }
+    if req.params.top_k.is_none() {
+        req.params.top_k = parse_opt_u32(obj, "top_k")?;
+    }
+    if req.params.frequency_penalty.is_none() {
+        req.params.frequency_penalty = parse_opt_f64(obj, "frequency_penalty")?;
+    }
+    if req.params.presence_penalty.is_none() {
+        req.params.presence_penalty = parse_opt_f64(obj, "presence_penalty")?;
+    }
+    if req.params.seed.is_none() {
+        req.params.seed = parse_opt_i64(obj, "seed")?;
+    }
+
+    if req.params.speed.is_none() {
+        if let Some(sp) = obj
+            .get("speed")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req.params.speed = Some(compact_str::CompactString::from(sp));
+        }
+    }
+    if req.params.service_tier.is_none() {
+        if let Some(tier) = obj
+            .get("service_tier")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req.params.service_tier = Some(compact_str::CompactString::from(tier));
+        }
+    }
+
+    // Cross-protocol `thinking` object
+    if let Some(th_val) = obj.get("thinking").filter(|v| !v.is_null()) {
+        let (mode, binding) = parse_unified_thinking_object(th_val)?;
+        if req.params.thinking == gateway_ir::ThinkingMode::Unspecified
+            && mode != gateway_ir::ThinkingMode::Unspecified
+        {
+            req.params.thinking = mode;
+        }
+        if req.params.thinking_block_binding.is_none() {
+            req.params.thinking_block_binding = binding;
+        }
+    }
+
+    // Cross-protocol `output_config`
+    if let Some(oc_obj) = obj
+        .get("output_config")
+        .and_then(serde_json::Value::as_object)
+    {
+        if req.params.effort.is_none() {
+            if let Some(eff) = oc_obj
+                .get("effort")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                req.params.effort = Some(compact_str::CompactString::from(eff));
+            }
+        }
+        if req.params.response_format.is_none() {
+            if let Some(fmt_val) = oc_obj.get("format").filter(|v| !v.is_null()) {
+                req.params.response_format = Some(fmt_val.clone());
+            }
+        }
+        if let Some(tb_val) = oc_obj.get("task_budget").filter(|v| !v.is_null()) {
+            req.passthrough
+                .extra_fields
+                .entry("output_config_task_budget".to_owned())
+                .or_insert_with(|| tb_val.clone());
+        }
+    }
+
+    // Cross-protocol `reasoning` object
+    if let Some(r_obj) = obj.get("reasoning").and_then(serde_json::Value::as_object) {
+        if let Some(eff) = r_obj
+            .get("effort")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(
+                eff.to_ascii_lowercase().as_str(),
+                "none" | "off" | "disabled" | "0"
+            ) {
+                if req.params.thinking == gateway_ir::ThinkingMode::Unspecified {
+                    req.params.thinking = gateway_ir::ThinkingMode::Disabled;
+                }
+            } else {
+                if req.params.effort.is_none() {
+                    req.params.effort = Some(compact_str::CompactString::from(eff));
+                }
+                if req.params.thinking == gateway_ir::ThinkingMode::Unspecified {
+                    req.params.thinking = gateway_ir::ThinkingMode::Level {
+                        level: compact_str::CompactString::from(eff),
+                    };
+                }
+            }
+        }
+    }
+
+    // Top-level `reasoning_effort` or `effort`
+    for key in ["reasoning_effort", "effort"] {
+        if let Some(eff) = obj
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(
+                eff.to_ascii_lowercase().as_str(),
+                "none" | "off" | "disabled" | "0"
+            ) {
+                if req.params.thinking == gateway_ir::ThinkingMode::Unspecified {
+                    req.params.thinking = gateway_ir::ThinkingMode::Disabled;
+                }
+            } else {
+                if req.params.effort.is_none() {
+                    req.params.effort = Some(compact_str::CompactString::from(eff));
+                }
+                if req.params.thinking == gateway_ir::ThinkingMode::Unspecified {
+                    req.params.thinking = gateway_ir::ThinkingMode::Level {
+                        level: compact_str::CompactString::from(eff),
+                    };
+                }
+            }
+            break;
+        }
+    }
+
+    // `google.thinking_config` / `google.thinkingConfig` (including from `extra_body.google.thinking_config`)
+    if let Some(g_obj) = obj.get("google").and_then(serde_json::Value::as_object) {
+        if let Some(tc_val) = g_obj
+            .get("thinking_config")
+            .or_else(|| g_obj.get("thinkingConfig"))
+            .filter(|v| !v.is_null())
+        {
+            apply_google_thinking_config_to_params(tc_val, req)?;
+        }
+    }
+    if let Some(tc_val) = obj
+        .get("thinkingConfig")
+        .or_else(|| obj.get("thinking_config"))
+        .filter(|v| !v.is_null())
+    {
+        apply_google_thinking_config_to_params(tc_val, req)?;
+    }
+
+    // Cross-protocol structured output (`response_format` / `text.format`)
+    if req.params.response_format.is_none() {
+        if let Some(rf) = obj.get("response_format").filter(|v| !v.is_null()) {
+            req.params.response_format = Some(rf.clone());
+        } else if let Some(fmt_val) = obj
+            .get("text")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|t| t.get("format"))
+            .filter(|v| !v.is_null())
+        {
+            req.params.response_format = Some(fmt_val.clone());
+        }
+    }
+
+    Ok(())
+}
+
 /// Top-level JSON keys reserved for internal gateway/routing/policy state or cross-protocol
 /// system fields that untrusted inbound request bodies MUST NOT inject into `extra_fields`.
 pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {

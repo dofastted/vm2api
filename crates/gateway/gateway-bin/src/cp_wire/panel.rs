@@ -1113,6 +1113,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     p10.persona = Arc::new(PersonaPreviewVars);
     let _ = i.p6r.models.set(i.policy_store.clone());
     let _ = i.p6r.gemini_host.set(i.gemini_host.clone());
+    let _ = i.p6r.gemini_panel.set(i.gemini_panel.clone());
 
     // P6 SlotsService (with full HostPatchRuntime + HostSwitchRuntime + P6Runtime).
     let mut slots_svc = vm2_panel::handlers::slots::SlotsService::new(

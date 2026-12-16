@@ -544,6 +544,7 @@ pub struct FailoverRunner {
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
     conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
+    pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
@@ -623,6 +624,7 @@ impl FailoverRunner {
             conversation_cache_ttl_pin: Arc::new(std::sync::Mutex::new(
                 gateway_proto::ConversationCacheTtlPin::default(),
             )),
+            quota_reads: Arc::default(),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
@@ -2486,6 +2488,7 @@ impl FailoverRunner {
             quota_group: None,
             is_large_cold: req.is_large_cold,
             estimated_uncached_tokens: req.estimated_uncached_tokens,
+            verified_quota_read: None,
             is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
             model_group: None,
             bypass_model_group_quota: false,

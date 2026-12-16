@@ -219,8 +219,10 @@ impl FlatStreamEvent {
                 *cid = id_map.to_client_tool_id(cid).to_owned();
             }
             Self::TextDelta { text, .. } | Self::ThinkingDelta { text, .. } => {
-                if !text.is_empty() {
-                    *text = restore_mapped_text(id_map, text);
+                if !text.is_empty() && id_map.has_text_rewrites() {
+                    if let std::borrow::Cow::Owned(updated) = id_map.restore_mapped_text_cow(text) {
+                        *text = updated;
+                    }
                 }
             }
             Self::SealedThinking {
@@ -238,10 +240,9 @@ impl FlatStreamEvent {
     }
 }
 
+#[allow(dead_code)]
 fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
-    let unmasked = id_map.unmask_redacted_text(text);
-    let path_restored = id_map.restore_virtual_paths_in_text(&unmasked);
-    id_map.restore_git_shas_in_text(&path_restored)
+    id_map.restore_mapped_text_cow(text).into_owned()
 }
 
 fn restore_anthropic_opaque_tool_ids(val: &mut Value, id_map: &AttemptIdMap) {

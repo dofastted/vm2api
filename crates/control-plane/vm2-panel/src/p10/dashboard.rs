@@ -16,6 +16,7 @@
 
 use super::{P10Deps, deps};
 use crate::handlers::RequestMeta;
+use crate::handlers::slots::billing::{apply_lifetime_usage, index_lifetime_accounts};
 use crate::response::ok;
 use crate::routes::spec::Method;
 use crate::state::PanelState;
@@ -865,36 +866,6 @@ fn apply_cost_fields(
     t.extend(window_estimates(&snapshot, cost, covered, codex, now));
 }
 
-/// `applyLifetimeUsage(vm, index)` (Claude slots; Codex keys do not exist in the rewrite).
-fn apply_lifetime_usage(
-    t: &mut Map<String, Value>,
-    index: &std::collections::HashMap<String, Value>,
-) {
-    let key = if t.get("has_token").is_some_and(truthy) {
-        t.get("account_uuid")
-            .filter(|v| truthy(v))
-            .map(to_js_string)
-    } else {
-        None
-    };
-    let row = key.and_then(|k| index.get(&k));
-    let r = |k: &str| num0(row.and_then(|r| r.get(k)));
-    let archive_has_usage = row.is_some() && (r("total_cost") > 0.0 || r("total_tokens") > 0.0);
-    if let Some(lc) = t.get("credential_lifecycle").filter(|v| truthy(v)).cloned() {
-        if !archive_has_usage {
-            t.insert(
-                "lifetime_usage".into(),
-                json!({ "cost": n(num0(lc.get("total_cost"))), "tokens": n(num0(lc.get("total_tokens"))), "requests": n(num0(lc.get("requests"))) }),
-            );
-            return;
-        }
-    }
-    t.insert(
-        "lifetime_usage".into(),
-        json!({ "cost": n(r("total_cost")), "tokens": n(r("total_tokens")) }),
-    );
-}
-
 /// `stampVmBilling(vms, billing, accounts)`.
 fn stamp_vm_billing(
     vms: &mut [Value],
@@ -906,20 +877,7 @@ fn stamp_vm_billing(
         return Value::Null;
     };
     let index = index_billing(Some(b));
-    let lifetime: Option<std::collections::HashMap<String, Value>> = b
-        .get("lifetime_accounts")
-        .filter(|v| truthy(v))
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .map(|r| {
-                    (
-                        r.get("account_id").map(to_js_string).unwrap_or_default(),
-                        r.clone(),
-                    )
-                })
-                .collect()
-        });
+    let lifetime = index_lifetime_accounts(b);
     let covered = b.get("log_coverage_start");
     for vm in vms.iter_mut() {
         let cost = lookup_billing(&index, vm).cloned();

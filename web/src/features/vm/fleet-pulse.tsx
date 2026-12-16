@@ -5,7 +5,7 @@ import { fmtNum, fmtUsd, usedPctOf } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
 import { cn } from '@/lib/utils'
 import { isRestrictedSchedule } from '@/lib/vm-status'
-import { vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import { sumVmLifetimeUsage, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
 import {
   Tooltip,
   TooltipContent,
@@ -38,7 +38,7 @@ type Pulse = {
   todayCost: number
   todayReq: number
   todayTok: number
-  weekCost: number
+  lifetimeCost: number
   /** 今日花得最多的槽位，null 表示全队今天都没花钱。 */
   topBurner: { name: string; cost: number } | null
   weekKnown: boolean
@@ -54,7 +54,6 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
   let todayCost = 0
   let todayReq = 0
   let todayTok = 0
-  let weekCost = 0
   let weekSuccess = 0
   let weekFail = 0
   let weekKnown = false
@@ -76,7 +75,6 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
       topBurner = { name: vm.name || vm.id, cost: today.today }
     }
     const week = vmWeekOutcome(vm, accounts)
-    weekCost += week.cost
     if (week.known) {
       weekKnown = true
       weekSuccess += week.success
@@ -101,7 +99,7 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
     todayCost,
     todayReq,
     todayTok,
-    weekCost,
+    lifetimeCost: sumVmLifetimeUsage(vms, accounts).cost,
     topBurner,
     weekKnown,
     weekSuccess,
@@ -293,7 +291,7 @@ export function FleetPulse({
         className='xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>
-            7 天窗口 {fmtUsd(pulse.weekCost, 2)}
+            全周期总消耗 {fmtUsd(pulse.lifetimeCost, 2)}
           </span>
         }
       >

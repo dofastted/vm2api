@@ -979,9 +979,25 @@ pub enum ThinkingMode {
     Adaptive {
         display: Option<CompactString>,
     },
+    BetweenTools {
+        budget_tokens: Option<u32>,
+        display: Option<CompactString>,
+    },
     Level {
         level: CompactString,
     },
+}
+
+/// Unified SSOT effort-to-budget mapping shared across all 4 protocol builders.
+pub fn effort_to_budget_tokens(effort: &str) -> Option<u32> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "min" => Some(1_024),
+        "low" => Some(2_048),
+        "medium" | "med" => Some(8_192),
+        "high" => Some(16_384),
+        "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" => Some(32_768),
+        _ => None,
+    }
 }
 
 /// Protocol-neutral generation parameters.
@@ -996,9 +1012,20 @@ pub struct GenerationParams {
     pub stop_sequences: Vec<String>,
     pub effort: Option<CompactString>,
     pub thinking: ThinkingMode,
+    /// Anthropic `thinking.block_binding` control (requires `thinking-binding-controls-2026-08-01` beta).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_block_binding: Option<CompactString>,
     pub parallel_tool_calls: Option<bool>,
     pub response_format: Option<Value>,
+    /// Anthropic `speed` parameter (`"fast"` | `"standard"`), separated from OpenAI `service_tier`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<CompactString>,
+    /// OpenAI `service_tier` (`"priority"` | `"auto"` | `"default"` | `"flex"`).
     pub service_tier: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
     pub seed: Option<i64>,
 }
 

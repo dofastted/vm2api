@@ -3,6 +3,7 @@ import { expiresAtToMs, fableUsedOf, fableWeeklyFull } from '@/lib/fable-status'
 import { pct, usedPctOf } from '@/lib/format'
 import { isCodexVm } from '@/lib/vm-kind'
 import { accountUsable, claudeTier, fablePlanDenied } from '@/lib/vm-status'
+import { vmTotalCost } from '@/lib/vm-usage'
 
 /**
  * 号池三窗口（5h / 7d / Fable）的池级额度聚合。
@@ -20,6 +21,7 @@ import { accountUsable, claudeTier, fablePlanDenied } from '@/lib/vm-status'
 export type PoolQuotaSeg = {
   id: string
   name: string
+  lifetimeCost: number
   /** 已用 0-100，超量截断到 100（单凭证消耗不可能超过自身窗口）。 */
   usedPct: number
   /** false = 该窗口没有任何实测数据（未探测），消耗按 0 计。 */
@@ -97,17 +99,19 @@ export function poolQuota(vms: Vm[]): {
   const w7: PoolQuotaSeg[] = []
   const wf: PoolQuotaSeg[] = []
   for (const vm of usable) {
-    const name = String(vm.name || vm.id)
-    w5.push({
+    const identity = {
       id: vm.id,
-      name,
+      name: String(vm.name || vm.id),
+      lifetimeCost: vmTotalCost(vm),
+    }
+    w5.push({
+      ...identity,
       usedPct: usedPctOf(vm, '5h'),
       probed: windowProbed(vm, '5h'),
       resetAt: expiresAtToMs(vm.reset_5h),
     })
     w7.push({
-      id: vm.id,
-      name,
+      ...identity,
       usedPct: usedPctOf(vm, '7d'),
       probed: windowProbed(vm, '7d'),
       resetAt: expiresAtToMs(vm.reset_7d),
@@ -121,8 +125,7 @@ export function poolQuota(vms: Vm[]): {
       used != null || weeklyFull || Boolean(fb.ok) || Boolean(vm.reset_7d_oi)
     if (tier.key !== 'max' && !hasWindow) continue
     wf.push({
-      id: vm.id,
-      name,
+      ...identity,
       usedPct: weeklyFull ? 100 : used == null ? 0 : clampPct(used),
       probed: used != null || weeklyFull,
       resetAt: expiresAtToMs(vm.reset_7d_oi),

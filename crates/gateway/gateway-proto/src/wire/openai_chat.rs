@@ -36,6 +36,7 @@ use gateway_ir::{
     VendorProto, VendorSignature, WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
+use serde::Serialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -579,9 +580,11 @@ fn extract_chat_facts_streaming(
 
 fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
-    let obj = body.as_object().ok_or_else(|| {
+    let raw_obj = body.as_object().ok_or_else(|| {
         WireError::InvalidRequest("OpenAI Chat body must be a JSON object".into())
     })?;
+    let merged_obj = super::merge_extra_body(raw_obj)?;
+    let obj: &Map<String, Value> = merged_obj.as_ref();
 
     let model = obj
         .get("model")
@@ -649,24 +652,24 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
         req.tool_choice = parse_chat_tool_choice(fc_val)?;
     }
 
-    // Parse `GenerationParams`
-    if let Some(mct) = obj.get("max_completion_tokens").and_then(Value::as_u64) {
-        req.params.max_tokens = Some(mct.min(u32::MAX as u64) as u32);
+    // Parse `GenerationParams` (with string-number coercion + cross-protocol expansion)
+    if let Some(mct) = super::parse_opt_u32(obj, "max_completion_tokens")? {
+        req.params.max_tokens = Some(mct);
         req.passthrough.extra_fields.insert(
             "x_max_tokens_field".to_owned(),
             Value::String("max_completion_tokens".to_owned()),
         );
-    } else if let Some(mt) = obj.get("max_tokens").and_then(Value::as_u64) {
-        req.params.max_tokens = Some(mt.min(u32::MAX as u64) as u32);
+    } else if let Some(mt) = super::parse_opt_u32(obj, "max_tokens")? {
+        req.params.max_tokens = Some(mt);
         req.passthrough.extra_fields.insert(
             "x_max_tokens_field".to_owned(),
             Value::String("max_tokens".to_owned()),
         );
     }
-    if let Some(temp) = obj.get("temperature").and_then(Value::as_f64) {
+    if let Some(temp) = super::parse_opt_f64(obj, "temperature")? {
         req.params.temperature = Some(temp);
     }
-    if let Some(tp) = obj.get("top_p").and_then(Value::as_f64) {
+    if let Some(tp) = super::parse_opt_f64(obj, "top_p")? {
         req.params.top_p = Some(tp);
     }
     if let Some(stop_val) = obj.get("stop").filter(|v| !v.is_null()) {
@@ -678,7 +681,14 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        req.params.effort = Some(CompactString::from(eff));
+        if matches!(
+            eff.to_ascii_lowercase().as_str(),
+            "none" | "off" | "disabled" | "0"
+        ) {
+            req.params.thinking = gateway_ir::ThinkingMode::Disabled;
+        } else {
+            req.params.effort = Some(CompactString::from(eff));
+        }
     }
     if let Some(ptc) = obj.get("parallel_tool_calls").and_then(Value::as_bool) {
         req.params.parallel_tool_calls = Some(ptc);
@@ -694,9 +704,10 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
     {
         req.params.service_tier = Some(CompactString::from(tier));
     }
-    if let Some(seed) = obj.get("seed").and_then(Value::as_i64) {
+    if let Some(seed) = super::parse_opt_i64(obj, "seed")? {
         req.params.seed = Some(seed);
     }
+    super::apply_cross_protocol_params(obj, &mut req)?;
 
     // Passthrough & Session Key
     if let Some(pck) = obj
@@ -756,6 +767,14 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
                 | "response_format"
                 | "service_tier"
                 | "seed"
+                | "top_k"
+                | "frequency_penalty"
+                | "presence_penalty"
+                | "speed"
+                | "thinking"
+                | "output_config"
+                | "google"
+                | "extra_body"
                 | "prompt_cache_key"
                 | "stream"
         ) || super::is_reserved_internal_extra_key(k.as_str())
@@ -1864,22 +1883,49 @@ impl OpenAiChatStreamEncoder {
         write_anon_sse(out, &chunk);
     }
 
-    fn emit_delta_chunk(&mut self, out: &mut BytesMut, delta: Value, finish_reason: Option<&str>) {
+    #[inline]
+    fn emit_typed_delta_chunk<D: Serialize>(
+        &mut self,
+        out: &mut BytesMut,
+        delta: &D,
+        finish_reason: Option<&str>,
+    ) {
         self.ensure_preamble(out);
-        let id = self.effective_id();
+        if self.id.is_empty() {
+            let ts = self.created_ts();
+            self.id = synth_prefixed_id("chatcmpl-", &self.model, ts);
+        }
         let created = self.created_ts();
-        let chunk = json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": self.model,
-            "choices": [{
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish_reason,
-            }]
-        });
-        write_anon_sse(out, &chunk);
+        #[derive(Serialize)]
+        struct Choice<'a, D: Serialize> {
+            index: u32,
+            delta: &'a D,
+            finish_reason: Option<&'a str>,
+        }
+        #[derive(Serialize)]
+        struct Chunk<'a, D: Serialize> {
+            id: &'a str,
+            object: &'static str,
+            created: u64,
+            model: &'a str,
+            choices: [Choice<'a, D>; 1],
+        }
+        let chunk = Chunk {
+            id: &self.id,
+            object: "chat.completion.chunk",
+            created,
+            model: &self.model,
+            choices: [Choice {
+                index: 0,
+                delta,
+                finish_reason,
+            }],
+        };
+        write_anon_sse_typed(out, &chunk);
+    }
+
+    fn emit_delta_chunk(&mut self, out: &mut BytesMut, delta: Value, finish_reason: Option<&str>) {
+        self.emit_typed_delta_chunk(out, &delta, finish_reason);
     }
 }
 
@@ -1935,12 +1981,26 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
             }
             FlatStreamEvent::ThinkingDelta { text, .. } => {
                 if !text.is_empty() {
-                    self.emit_delta_chunk(out, json!({ "reasoning_content": text }), None);
+                    #[derive(Serialize)]
+                    struct ReasoningDelta<'a> {
+                        reasoning_content: &'a str,
+                    }
+                    self.emit_typed_delta_chunk(
+                        out,
+                        &ReasoningDelta {
+                            reasoning_content: &text,
+                        },
+                        None,
+                    );
                 }
             }
             FlatStreamEvent::TextDelta { text, .. } => {
                 if !text.is_empty() {
-                    self.emit_delta_chunk(out, json!({ "content": text }), None);
+                    #[derive(Serialize)]
+                    struct ContentDelta<'a> {
+                        content: &'a str,
+                    }
+                    self.emit_typed_delta_chunk(out, &ContentDelta { content: &text }, None);
                 }
             }
             FlatStreamEvent::ToolCallStart {
@@ -2000,16 +2060,29 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                 if let Some(slot) = self.tool_calls.get_mut(&index) {
                     let chat_idx = slot.chat_index;
                     slot.emitted_args = true;
-                    self.emit_delta_chunk(
+                    #[derive(Serialize)]
+                    struct FnArgs<'a> {
+                        arguments: &'a str,
+                    }
+                    #[derive(Serialize)]
+                    struct TcEntry<'a> {
+                        index: u32,
+                        function: FnArgs<'a>,
+                    }
+                    #[derive(Serialize)]
+                    struct TcDelta<'a> {
+                        tool_calls: [TcEntry<'a>; 1],
+                    }
+                    self.emit_typed_delta_chunk(
                         out,
-                        json!({
-                            "tool_calls": [{
-                                "index": chat_idx,
-                                "function": {
-                                    "arguments": partial_json,
-                                }
-                            }]
-                        }),
+                        &TcDelta {
+                            tool_calls: [TcEntry {
+                                index: chat_idx,
+                                function: FnArgs {
+                                    arguments: &partial_json,
+                                },
+                            }],
+                        },
                         None,
                     );
                 }
@@ -2133,14 +2206,20 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
     }
 }
 
-fn write_anon_sse(out: &mut BytesMut, payload: &Value) {
+#[inline]
+fn write_anon_sse_typed<T: Serialize>(out: &mut BytesMut, payload: &T) {
+    use bytes::BufMut as _;
     out.extend_from_slice(b"data: ");
-    if let Ok(bytes) = serde_json::to_vec(payload) {
-        out.extend_from_slice(&bytes);
-    } else {
+    let start = out.len();
+    if serde_json::to_writer(out.writer(), payload).is_err() {
+        out.truncate(start);
         out.extend_from_slice(b"{}");
     }
     out.extend_from_slice(b"\n\n");
+}
+
+fn write_anon_sse(out: &mut BytesMut, payload: &Value) {
+    write_anon_sse_typed(out, payload);
 }
 
 fn chat_wire_finish_reason(reason: &FlatStopReason) -> &'static str {

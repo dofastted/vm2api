@@ -643,10 +643,10 @@ pub async fn refresh_topology_from_db(
     }
 }
 
-fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
+pub(crate) fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
     prefixes.iter().any(|p| {
         p.starts_with("settings")
-            || p.starts_with("entity:settings")
+            || p.starts_with("entity:setting")
             || p.starts_with("afo:")
             || p.starts_with("cluster_node_direct_links")
             || p.starts_with("entity:cluster_node_direct_links")

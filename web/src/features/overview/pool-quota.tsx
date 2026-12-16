@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { statusColorForPct } from '@/lib/fable-status'
-import { fmtCountdown } from '@/lib/format'
+import { fmtCountdown, fmtUsd } from '@/lib/format'
 import { poolQuota, type PoolWindow } from '@/lib/pool-quota'
 import { useNow } from '@/hooks/use-now'
 import { PanelCard } from '@/features/overview/panel-card'
@@ -15,19 +15,23 @@ function SegBar({
   usedPct,
   probed,
   name,
+  lifetimeCost,
   live,
   delayMs,
 }: {
   usedPct: number
   probed: boolean
   name: string
+  lifetimeCost: number
   live: boolean
   delayMs: number
 }) {
+  const cost =
+    lifetimeCost > 0 ? ` · 全周期总消耗 ${fmtUsd(lifetimeCost, 2)}` : ''
   if (!probed) {
     return (
       <i
-        title={`${name} · 未探测`}
+        title={`${name} · 未探测${cost}`}
         className='h-full min-w-1 flex-1 rounded-[2px] border border-dashed border-[color:var(--status-none)] opacity-60'
         style={{ maxWidth: 18 }}
       />
@@ -35,7 +39,7 @@ function SegBar({
   }
   return (
     <i
-      title={`${name} · 已用 ${usedPct.toFixed(0)}%`}
+      title={`${name} · 已用 ${usedPct.toFixed(0)}%${cost}`}
       className='relative h-full min-w-1 flex-1 overflow-hidden rounded-[2px] bg-muted'
       style={{ maxWidth: 18 }}
     >
@@ -122,6 +126,7 @@ function WindowCell({
                 key={s.id}
                 usedPct={s.usedPct}
                 probed={s.probed}
+                lifetimeCost={s.lifetimeCost}
                 name={
                   s.resetAt > now
                     ? `${s.name} · 重置 ${fmtCountdown(s.resetAt - now)}`

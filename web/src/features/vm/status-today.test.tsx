@@ -1,8 +1,12 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { Tabs } from '@/components/ui/tabs'
+import { VmOverviewTab } from './detail-overview-tab'
 import { VmStatusBoard } from './detail-status-board'
+
+vi.mock('./persona-editor', () => ({ VmPersonaEditor: () => null }))
 
 const vm = {
   id: 'vm-01',
@@ -11,6 +15,66 @@ const vm = {
 } as Vm
 
 describe('status board today cost wording', () => {
+  it.each(['anthropic', 'openai'] as const)(
+    'renders the detail lifecycle in the %s overview',
+    (platform) => {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <Tabs defaultValue='overview'>
+            <VmOverviewTab
+              vm={{
+                ...vm,
+                platform,
+                lifetime_usage: { cost: 91.5, tokens: 890 },
+              }}
+              lifecycle={{
+                lifecycle_id: 'detail',
+                credential_key: 'credential',
+                provider: platform,
+                status: 'active',
+                loaded_at: null,
+                requests: 3,
+                success_requests: 2,
+                error_requests: 1,
+                total_cost: 18.75,
+                total_tokens: 600,
+              }}
+              acc={{}}
+              proxy={{}}
+              dash={{ data: undefined }}
+              u5={0}
+              u7={0}
+              now={0}
+              cost={{ today: 0, w: 0, tok: 0, total: 0, req: 0 }}
+              split={null}
+              conc={{
+                max: 1,
+                inf: 0,
+                fmax: 0,
+                fin: 0,
+                cooling: false,
+                hot: false,
+                title: '',
+              }}
+              rpm={null}
+              today={{ requests: 0, input: 0, output: 0 }}
+            />
+          </Tabs>
+        </QueryClientProvider>
+      )
+      expect(html).toContain('全生命周期总消耗')
+      expect(html).toContain('凭证全生命周期统计')
+      expect(html).not.toContain('$91.50')
+      expect(html.match(/3 req · 600 tok · 凭证累计/g)).toHaveLength(
+        platform === 'openai' ? 2 : 1
+      )
+      if (platform === 'openai') {
+        expect(html).toContain('>全生命周期</div>')
+        expect(html).toContain('sm:grid-cols-4')
+      }
+    }
+  )
+
   it('names Shanghai-calendar spend as Beijing time', () => {
     const html = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>

@@ -6,6 +6,9 @@ use crate::model::{
     FlatItem, FlatToolDef, GenerationParams, NormalizedFlatRequest, PlatformPassthrough,
     ProtocolSemantics, SystemDirective, ToolChoice,
 };
+use aho_corasick::{AhoCorasick, MatchKind};
+use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -67,7 +70,19 @@ impl BidirectionalMap {
 /// Bidirectional per-attempt mapping table recording all outbound rewrites so response
 /// decoders / stream middlewares can deterministically restore client-facing identifiers
 /// and redacted secrets without cross-attempt leakage.
-#[derive(Clone, Default, Eq, PartialEq)]
+struct CompiledAcTable {
+    ac: AhoCorasick,
+    replacements: Vec<String>,
+}
+
+#[derive(Default)]
+struct TextRewriteAcCache {
+    redactions: Option<Arc<CompiledAcTable>>,
+    virtual_paths: Option<Arc<CompiledAcTable>>,
+    git_shas: Option<Arc<CompiledAcTable>>,
+}
+
+#[derive(Default)]
 pub struct AttemptIdMap {
     tool_ids: BidirectionalMap,
     tool_names: BidirectionalMap,
@@ -82,7 +97,41 @@ pub struct AttemptIdMap {
     /// Active per-slot Feistel tool-ID seed (never printed in `Debug` output), used as fallback
     /// when unmapping brand-new Turn-1 upstream `toolu_01*`/`srvtoolu_01*`/`mcptoolu_01*` IDs.
     tool_id_seed: Option<String>,
+    ac_cache: Mutex<TextRewriteAcCache>,
 }
+
+impl Clone for AttemptIdMap {
+    fn clone(&self) -> Self {
+        Self {
+            tool_ids: self.tool_ids.clone(),
+            tool_names: self.tool_names.clone(),
+            tool_params_to_upstream: self.tool_params_to_upstream.clone(),
+            tool_params_to_client: self.tool_params_to_client.clone(),
+            virtual_paths: self.virtual_paths.clone(),
+            git_shas: self.git_shas.clone(),
+            redaction_placeholder_to_secret: self.redaction_placeholder_to_secret.clone(),
+            redaction_secret_to_placeholder: self.redaction_secret_to_placeholder.clone(),
+            tool_id_seed: self.tool_id_seed.clone(),
+            ac_cache: Mutex::new(TextRewriteAcCache::default()),
+        }
+    }
+}
+
+impl PartialEq for AttemptIdMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.tool_ids == other.tool_ids
+            && self.tool_names == other.tool_names
+            && self.tool_params_to_upstream == other.tool_params_to_upstream
+            && self.tool_params_to_client == other.tool_params_to_client
+            && self.virtual_paths == other.virtual_paths
+            && self.git_shas == other.git_shas
+            && self.redaction_placeholder_to_secret == other.redaction_placeholder_to_secret
+            && self.redaction_secret_to_placeholder == other.redaction_secret_to_placeholder
+            && self.tool_id_seed == other.tool_id_seed
+    }
+}
+
+impl Eq for AttemptIdMap {}
 
 impl fmt::Debug for AttemptIdMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -243,12 +292,80 @@ impl AttemptIdMap {
 
     // --- Virtual CWD / Path Mappings ---
 
+    /// Fast O(1) check whether any text-level rewrite (virtual paths, Git SHAs, or redactions)
+    /// is registered. Tool-ID / tool-name mappings and `tool_id_seed` do NOT trigger text scans.
+    #[inline]
+    pub fn has_text_rewrites(&self) -> bool {
+        !self.virtual_paths.is_empty()
+            || !self.git_shas.is_empty()
+            || !self.redaction_placeholder_to_secret.is_empty()
+    }
+
+    /// Zero-copy text restoration for streaming deltas. Returns `Cow::Borrowed(text)` when no
+    /// text rewrites are registered or no pattern matches in `text`.
+    pub fn restore_mapped_text_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if text.is_empty() || !self.has_text_rewrites() {
+            return Cow::Borrowed(text);
+        }
+        let mut cur: Cow<'a, str> = Cow::Borrowed(text);
+        if !self.redaction_placeholder_to_secret.is_empty() {
+            let table = self.get_or_compile_redaction_ac();
+            if let Some(replaced) = apply_compiled_ac(&cur, &table, false) {
+                cur = Cow::Owned(replaced);
+            }
+        }
+        if !self.virtual_paths.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_virtual_paths_ac();
+            if let Some(replaced) = apply_compiled_ac(&cur, &table, false) {
+                cur = Cow::Owned(replaced);
+            }
+        }
+        if !self.git_shas.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_git_shas_ac();
+            if let Some(replaced) = apply_compiled_ac(&cur, &table, true) {
+                cur = Cow::Owned(replaced);
+            }
+        }
+        cur
+    }
+
+    fn get_or_compile_redaction_ac(&self) -> Arc<CompiledAcTable> {
+        let mut guard = self.ac_cache.lock();
+        if let Some(ref existing) = guard.redactions {
+            return Arc::clone(existing);
+        }
+        let compiled = Arc::new(compile_ac_table(&self.redaction_placeholder_to_secret));
+        guard.redactions = Some(Arc::clone(&compiled));
+        compiled
+    }
+
+    fn get_or_compile_virtual_paths_ac(&self) -> Arc<CompiledAcTable> {
+        let mut guard = self.ac_cache.lock();
+        if let Some(ref existing) = guard.virtual_paths {
+            return Arc::clone(existing);
+        }
+        let compiled = Arc::new(compile_ac_table(&self.virtual_paths.upstream_to_client));
+        guard.virtual_paths = Some(Arc::clone(&compiled));
+        compiled
+    }
+
+    fn get_or_compile_git_shas_ac(&self) -> Arc<CompiledAcTable> {
+        let mut guard = self.ac_cache.lock();
+        if let Some(ref existing) = guard.git_shas {
+            return Arc::clone(existing);
+        }
+        let compiled = Arc::new(compile_ac_table(&self.git_shas.upstream_to_client));
+        guard.git_shas = Some(Arc::clone(&compiled));
+        compiled
+    }
+
     pub fn record_path_mapping(
         &mut self,
         client_path: impl Into<String>,
         slot_virtual_path: impl Into<String>,
     ) {
         self.virtual_paths.insert(client_path, slot_virtual_path);
+        self.ac_cache.get_mut().virtual_paths = None;
     }
 
     pub fn to_slot_path<'a>(&'a self, client_path: &'a str) -> &'a str {
@@ -261,13 +378,18 @@ impl AttemptIdMap {
 
     /// Replaces any slot virtual path occurrences in `text` back to client paths.
     pub fn restore_virtual_paths_in_text(&self, text: &str) -> String {
-        replace_pairs_single_pass(text, &self.virtual_paths.upstream_to_client, false)
+        if self.virtual_paths.upstream_to_client.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        let table = self.get_or_compile_virtual_paths_ac();
+        apply_compiled_ac(text, &table, false).unwrap_or_else(|| text.to_owned())
     }
 
     // --- Git SHA Mappings ---
 
     pub fn record_git_sha(&mut self, client_sha: impl Into<String>, slot_sha: impl Into<String>) {
         self.git_shas.insert(client_sha, slot_sha);
+        self.ac_cache.get_mut().git_shas = None;
     }
 
     pub fn to_slot_git_sha<'a>(&'a self, client_sha: &'a str) -> &'a str {
@@ -286,7 +408,11 @@ impl AttemptIdMap {
     /// sorted longest-first and guarded by strict hex word boundaries so short `7..=12` SHAs
     /// never match inside longer 16/40/64-char hex strings.
     pub fn restore_git_shas_in_text(&self, text: &str) -> String {
-        replace_pairs_single_pass(text, &self.git_shas.upstream_to_client, true)
+        if self.git_shas.upstream_to_client.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        let table = self.get_or_compile_git_shas_ac();
+        apply_compiled_ac(text, &table, true).unwrap_or_else(|| text.to_owned())
     }
 
     /// Maximum byte length of any recorded slot-side `virtual_path` token.
@@ -372,6 +498,7 @@ impl AttemptIdMap {
         placeholder: impl Into<String>,
         raw_secret: impl Into<String>,
     ) {
+        self.ac_cache.get_mut().redactions = None;
         let p = placeholder.into();
         let s = raw_secret.into();
         if p.is_empty() {
@@ -419,7 +546,11 @@ impl AttemptIdMap {
 
     /// Restores all recorded redaction placeholders inside a completed text chunk.
     pub fn unmask_redacted_text(&self, text: &str) -> String {
-        replace_pairs_single_pass(text, &self.redaction_placeholder_to_secret, false)
+        if self.redaction_placeholder_to_secret.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        let table = self.get_or_compile_redaction_ac();
+        apply_compiled_ac(text, &table, false).unwrap_or_else(|| text.to_owned())
     }
 }
 
@@ -453,6 +584,57 @@ fn find_next_needle(
 ///
 /// Never re-scans emitted replacement bytes, preventing cyclic or cascading double-rewrites
 /// when one entry's client value collides with another entry's upstream token or placeholder.
+fn compile_ac_table(map: &HashMap<String, String>) -> CompiledAcTable {
+    let mut pairs: Vec<(&str, &str)> = map
+        .iter()
+        .filter(|(k, v)| !k.is_empty() && k.as_str() != v.as_str())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+    let patterns: Vec<&str> = pairs.iter().map(|(k, _)| *k).collect();
+    let replacements: Vec<String> = pairs.iter().map(|(_, v)| (*v).to_owned()).collect();
+    let ac = AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(&patterns)
+        .expect("AhoCorasick build for AttemptIdMap");
+    CompiledAcTable { ac, replacements }
+}
+
+fn apply_compiled_ac(
+    text: &str,
+    table: &CompiledAcTable,
+    require_hex_boundaries: bool,
+) -> Option<String> {
+    if table.replacements.is_empty() || text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for m in table.ac.find_iter(text) {
+        let start = m.start();
+        let end = m.end();
+        if require_hex_boundaries {
+            let prev_is_hex = start > 0 && bytes[start - 1].is_ascii_hexdigit();
+            let next_is_hex = end < bytes.len() && bytes[end].is_ascii_hexdigit();
+            if prev_is_hex || next_is_hex {
+                continue;
+            }
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[last..start]);
+        buf.push_str(&table.replacements[m.pattern().as_usize()]);
+        last = end;
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&text[last..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
 fn replace_pairs_single_pass(
     haystack: &str,
     map: &HashMap<String, String>,

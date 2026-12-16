@@ -132,61 +132,65 @@ fn panel_config_root(project_root: &Path) -> std::path::PathBuf {
 // ---------------------------------------------------------------------------
 // Shared Store / Topology / Cache bridges
 
+/// Wakes the embedded topology resync and invalidates through the store's cache hub, which is
+/// bridged to `GatewayStore.cache` (`Vm2Store::from_gateway`): hub L1, data-plane L1 / auth
+/// snapshots / metadata wake synchronously, Redis and peers asynchronously.
 struct GatewayTopologyTrigger {
-    gateway_store: Arc<gateway_store::GatewayStore>,
+    cache: Arc<vm2_store::cache::CacheHub>,
     resync_wake: Option<Arc<Notify>>,
 }
 
 impl GatewayTopologyTrigger {
-    fn trigger(&self, reason: &str, scopes: &[&str]) {
+    /// Topology resync after writes to `tables` (`vm2_store::cache::topology_prefixes`).
+    fn trigger(&self, tables: &[&str]) {
+        self.invalidate(vm2_store::cache::Invalidation::prefixes(
+            vm2_store::cache::topology_prefixes(tables),
+        ));
+    }
+
+    fn invalidate(&self, inv: vm2_store::cache::Invalidation) {
         if let Some(ref wake) = self.resync_wake {
             wake.notify_one();
         }
-        let store = Arc::clone(&self.gateway_store);
-        let reason_s = reason.to_owned();
-        let prefixes: Vec<String> = if scopes.is_empty() {
-            vec![
-                "scheduler_pools".to_owned(),
-                "routing".to_owned(),
-                "vms".to_owned(),
-                "proxies".to_owned(),
-                "api_keys".to_owned(),
-            ]
-        } else {
-            scopes.iter().map(|s| (*s).to_owned()).collect()
-        };
-        tokio::spawn(async move {
-            let _ = store
-                .cache
-                .invalidate_prefixes_async(&prefixes, Some(&reason_s))
-                .await;
-            store
-                .cache
-                .publish_invalidation(&prefixes, Some(&store.db))
-                .await;
-        });
+        self.cache.invalidate(inv);
     }
 }
 
+/// Executes [`MutationPlan`]s: the plan's real cache prefixes, plus the scheduler revision when
+/// the route syncs the scheduler.
 struct GatewayMutationObserver {
     trigger: Arc<GatewayTopologyTrigger>,
+}
+
+impl GatewayMutationObserver {
+    fn invalidation(
+        plan: Option<&MutationPlan>,
+        sync_scheduler: bool,
+    ) -> vm2_store::cache::Invalidation {
+        let mut inv = plan.map(MutationPlan::invalidation).unwrap_or_default();
+        if sync_scheduler {
+            inv.prefixes = vm2_store::cache::topology_prefixes(&[])
+                .into_iter()
+                .chain(inv.prefixes)
+                .collect();
+            inv.prefixes.sort();
+            inv.prefixes.dedup();
+        }
+        inv
+    }
 }
 
 impl MutationObserver for GatewayMutationObserver {
     fn on_mutation(
         &self,
         _method: &str,
-        path: &str,
+        _path: &str,
         plan: Option<&MutationPlan>,
         sync_scheduler: bool,
     ) {
-        let mut scopes: Vec<&str> = Vec::new();
-        if let Some(p) = plan {
-            scopes.extend(p.tables.iter().copied());
-            scopes.extend(p.namespaces.iter().copied());
-        }
-        if sync_scheduler || !scopes.is_empty() {
-            self.trigger.trigger(path, &scopes);
+        let inv = Self::invalidation(plan, sync_scheduler);
+        if !inv.is_empty() {
+            self.trigger.invalidate(inv);
         }
     }
 }
@@ -270,21 +274,14 @@ impl ControlPlaneRuntime {
         let lifecycle_flusher = LifecycleFlusher::new(vm2_store.clone());
 
         let trigger = Arc::new(GatewayTopologyTrigger {
-            gateway_store: Arc::clone(&wired.store),
+            cache: Arc::clone(vm2_store.cache()),
             resync_wake: wired.topology_resync_wake(),
         });
         let trigger_for_slots = Arc::clone(&trigger);
-        let on_resync: ResyncCallback = Arc::new(move |reason: &str| {
-            trigger_for_slots.trigger(
-                reason,
-                &[
-                    "vms",
-                    "cluster_nodes",
-                    "scheduler_pools",
-                    "settings",
-                    "routing",
-                ],
-            );
+        // Slot / routing / tier events: only the scheduler revision moves (slot-record writes
+        // already route `vms` through the PG mirror's write hook).
+        let on_resync: ResyncCallback = Arc::new(move |_reason: &str| {
+            trigger_for_slots.trigger(&[]);
         });
 
         // 2. Shared model policy store (`PgPolicySettings`) + persistent GPT policy cache (PR #4294).
@@ -424,7 +421,7 @@ impl ControlPlaneRuntime {
                     if let Some(cache) = slots_cache_for_tags.get() {
                         cache.invalidate();
                     }
-                    trigger_for_tags.trigger("supplier_tags_changed", &["vms", "gemini"]);
+                    trigger_for_tags.trigger(&[]);
                 })),
             })
             .await,
@@ -480,8 +477,8 @@ impl ControlPlaneRuntime {
         // 6c. Real proxy probe loop (`cp_wire::probe::build`: HelperCheck + ClusterProbeNodes +
         //     uses_host_egress + on_cascade) attached to `SlotPlane` & `EngineSlotRuntime`.
         let trigger_for_probe = Arc::clone(&trigger);
-        let probe_on_change: ResyncCallback = Arc::new(move |reason: &str| {
-            trigger_for_probe.trigger(reason, &["proxies"]);
+        let probe_on_change: ResyncCallback = Arc::new(move |_reason: &str| {
+            trigger_for_probe.trigger(&["proxies"]);
         });
         let _probe_loop = crate::cp_wire::probe::build(&slot_plane, &env_map, probe_on_change);
 
@@ -1135,4 +1132,338 @@ fn collect_local_codex_vms(vm_store: &VmStore) -> Vec<Value> {
             (vm2_schedcfg::codex::is_codex_vm(&val) && !is_remote).then_some(val)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_store::traits::AuthStore;
+    use gateway_store::{
+        DbBackend, GatewayCache, GatewayCacheConfig, GatewayStore, StoreConfig, StoreDatabase,
+        build_pg_pool,
+    };
+    use std::sync::Mutex as StdMutex;
+    use vm2_panel::mutation::mutation_plan;
+    use vm2_store::cache::{
+        APIKEY_AUTH_PREFIX, CacheHub, Invalidation, SETTING_PREFIX, USER_ID_PREFIX,
+    };
+    use vm2_store::config::CacheConfig;
+
+    /// One listener call: `(prefixes, reason)`.
+    type ListenerCall = (Vec<String>, Option<String>);
+
+    fn plan_prefixes(method: &str, path: &str) -> Vec<String> {
+        let plan = mutation_plan(method, path).unwrap().unwrap();
+        GatewayMutationObserver::invalidation(Some(&plan), false).prefixes
+    }
+
+    /// Every executed panel plan names real cache-key prefixes (no bare table / namespace names),
+    /// key writes reach data-plane auth, and topology-relevant writes still wake the gateway's
+    /// metadata / topology sync.
+    #[test]
+    fn mutation_plans_translate_to_real_cache_prefixes_and_wake_metadata_sync() {
+        let real = |p: &str| {
+            gateway_store::cache::ALL_CACHE_PREFIXES
+                .iter()
+                .any(|root| p.starts_with(root))
+        };
+        for path in [
+            "/api/panel/api-keys/k1",
+            "/api/panel/users/u1",
+            "/api/panel/redeem/r1",
+            "/api/panel/groups/1",
+            "/api/panel/settings",
+            "/api/panel/proxies/p1",
+            "/api/panel/vms/vm1",
+            "/api/panel/vm-pools/p1",
+            "/api/panel/api-endpoints/e1",
+            "/api/panel/pricing",
+            "/api/panel/refusal-guards/g1",
+            "/api/panel/backups/b1/restore",
+        ] {
+            let plan = mutation_plan("POST", path).unwrap().unwrap();
+            let inv = GatewayMutationObserver::invalidation(Some(&plan), true);
+            for p in inv.prefixes.iter().chain(inv.keys.iter()) {
+                assert!(real(p), "{path}: `{p}` is not a cache key prefix");
+            }
+            assert!(
+                crate::wiring::should_wake_metadata_sync(&inv.prefixes),
+                "{path}: scheduler-synced mutation must wake metadata sync"
+            );
+        }
+        let has = |path: &str, p: &str| plan_prefixes("POST", path).iter().any(|x| x == p);
+        assert!(has("/api/panel/api-keys/k1", APIKEY_AUTH_PREFIX));
+        assert!(has("/api/panel/api-keys/k1", "billing:bal:"));
+        assert!(has("/api/panel/users/u1", APIKEY_AUTH_PREFIX));
+        assert!(has("/api/panel/users/u1", "entity:user:"));
+        assert!(has("/api/panel/users/u1", "entity:group:"));
+        assert!(has("/api/panel/users/u1", "dash:stats-filtered:"));
+        assert!(has("/api/panel/settings", SETTING_PREFIX));
+        assert!(has("/api/panel/settings", "dash:panel-vms:"));
+        assert!(has("/api/panel/pricing", "dash:billing-stats:"));
+        assert!(has("/api/panel/refusal-guards/g1", "risk:bans:"));
+        assert!(has("/api/panel/backups/b1/restore", "entity:names:"));
+        let vm = GatewayMutationObserver::invalidation(
+            Some(
+                &mutation_plan("POST", "/api/panel/vms/vm1")
+                    .unwrap()
+                    .unwrap(),
+            ),
+            false,
+        );
+        assert_eq!(vm.keys, vec!["entity:vm:owner:vm1".to_owned()]);
+
+        // Without a scheduler sync, settings / proxies / vms / pools / endpoints still wake it.
+        for tables in [
+            &["settings"][..],
+            &["proxies"],
+            &["vms"],
+            &["scheduler_pools"],
+            &["api_endpoints"],
+            &["cluster_nodes"],
+            &["accounts"],
+        ] {
+            assert!(
+                crate::wiring::should_wake_metadata_sync(&vm2_store::cache::table_prefixes(tables)),
+                "{tables:?} must wake metadata sync"
+            );
+        }
+        // Pure key / user writes do not churn topology.
+        assert!(!crate::wiring::should_wake_metadata_sync(
+            &vm2_store::cache::table_prefixes(&["api_keys", "users"])
+        ));
+    }
+
+    /// Hub writes reach the data-plane cache at once (L1, negative L1, listeners) without the two
+    /// sharing an L1; data-plane / peer invalidations clear the hub's L1 and never loop back.
+    #[tokio::test]
+    async fn cache_hub_bridges_both_ways_without_shared_l1_or_echo() {
+        let gw = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let hub = CacheHub::new(CacheConfig::from_env());
+        let db = StoreDatabase::Postgres(
+            build_pg_pool("postgresql://t:t@127.0.0.1:1/t", 1).expect("lazy pool"),
+        );
+        hub.bridge_gateway(Arc::clone(&gw), db);
+        let seen: Arc<StdMutex<Vec<ListenerCall>>> = Arc::default();
+        {
+            let seen = Arc::clone(&seen);
+            gw.register_listener(move |p, r| {
+                seen.lock()
+                    .unwrap()
+                    .push((p.to_vec(), r.map(str::to_owned)));
+            });
+        }
+        let users = hub.domain::<String>(USER_ID_PREFIX, 15_000);
+        let key = format!("{APIKEY_AUTH_PREFIX}h1");
+
+        // Separate L1s: same key, different value types.
+        gw.set_l1(key.clone(), &42u32, Duration::from_secs(60));
+        hub.gateway()
+            .set_l1(key.clone(), &"cp-record", Duration::from_secs(60));
+        assert_eq!(gw.get_l1::<u32>(&key), Some(42));
+        assert_eq!(
+            hub.gateway().get_l1::<String>(&key).as_deref(),
+            Some("cp-record")
+        );
+
+        // Outbound keys: data-plane L1 / negative L1 gone, auth listener told `apikey:auth:`.
+        gw.set_neg_cached("h2".to_owned(), Duration::from_secs(60));
+        hub.invalidate(Invalidation::keys([
+            key.clone(),
+            format!("{APIKEY_AUTH_PREFIX}h2"),
+        ]));
+        assert!(gw.get_l1::<u32>(&key).is_none());
+        assert!(hub.gateway().get_l1::<String>(&key).is_none());
+        assert!(!gw.is_neg_cached("h2"));
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p.contains(&APIKEY_AUTH_PREFIX.to_owned()))
+        );
+
+        // Outbound table routing reaches data-plane L1 synchronously.
+        gw.set_l1(format!("{SETTING_PREFIX}x"), &1u8, Duration::from_secs(60));
+        hub.on_tables_mutated(&["settings"]);
+        assert!(gw.get_l1::<u8>(&format!("{SETTING_PREFIX}x")).is_none());
+
+        // Inbound: a data-plane prefix invalidation clears the hub's L1, once.
+        users.put("u1", &"alice".to_owned());
+        let before = seen.lock().unwrap().len();
+        gateway_store::traits::CacheInvalidator::invalidate_prefixes(
+            gw.as_ref(),
+            &["entity:user:".to_owned()],
+            Some("dataplane"),
+        );
+        assert!(users.get("u1").is_none());
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before + 1,
+            "no echo back into gateway"
+        );
+
+        // Inbound: a peer payload (keys only) clears the hub's L1 without republishing.
+        users.put("u2", &"bob".to_owned());
+        let before = seen.lock().unwrap().len();
+        let payload = format!(r#"{{"origin":"peer","keys":["{USER_ID_PREFIX}u2"],"prefixes":[]}}"#);
+        assert!(gw.apply_remote_invalidation(&payload) <= 1);
+        assert!(users.get("u2").is_none());
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before + 1,
+            "no echo back into gateway"
+        );
+    }
+
+    /// End to end on PG18 (+ Redis 8 when `TEST_REDIS_URL` is set): an active key served from
+    /// the data-plane L1 / key snapshot / 300 s L2 stops authenticating the moment the control
+    /// plane disables or deletes it; user / group / settings / redeem writes reach both caches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_plane_key_disable_and_delete_fail_data_plane_auth_immediately() {
+        let Some(base) = std::env::var("TEST_PG_URL")
+            .or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        else {
+            eprintln!("skip: TEST_PG_URL not set");
+            return;
+        };
+        let redis_url = std::env::var("TEST_REDIS_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let schema = format!("t_cp_cache_{}", uuid::Uuid::new_v4().simple());
+        let admin = build_pg_pool(&base, 2).unwrap();
+        admin
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .unwrap();
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{sep}options=-csearch_path%3D{schema}");
+        let tmp = std::env::temp_dir().join(&schema);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = StoreConfig {
+            project_root: tmp.clone(),
+            data_dir: tmp.clone(),
+            db_driver: DbBackend::Postgres,
+            database_url: Some(url),
+            redis_url,
+            redis_key_prefix: format!("{schema}:"),
+            pg_pool_max: 4,
+            routing_file: tmp.join("routing.json"),
+            ..StoreConfig::default()
+        };
+        vm2_store::migrations::apply_migrations(
+            &cfg,
+            &vm2_store::migrations::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        let gw = Arc::new(GatewayStore::open(&cfg).await.unwrap());
+        let cp = Vm2Store::from_gateway(&gw);
+        let pool = cp.db().pool(vm2_store::pool::PoolRole::Write).clone();
+        let raw = ["sk-cp-disable", "sk-cp-delete", "sk-cp-user"];
+        let hashes: Vec<String> = raw.iter().map(|k| gw.auth.hash_api_key(k)).collect();
+        {
+            let c = pool.get().await.unwrap();
+            c.batch_execute(
+                "INSERT INTO users (id, email, username, password_hash) VALUES ('u1', 'u1@x', 'u1', 'x')",
+            )
+            .await
+            .unwrap();
+            for (i, h) in hashes.iter().enumerate() {
+                c.execute(
+                    "INSERT INTO api_keys (id, key, key_hash, status, user_id) VALUES ($1, $2, $3, 'active', 'u1')",
+                    &[&format!("k{i}"), &format!("enc-{i}"), h],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let auth_ok = |k: &'static str| {
+            let gw = Arc::clone(&gw);
+            async move { gw.auth.authenticate_api_key(k).await.unwrap().is_some() }
+        };
+        // Warm data-plane L1 / snapshots (and L2) plus the control plane's own auth cache.
+        for (k, h) in raw.iter().zip(&hashes) {
+            assert!(auth_ok(k).await);
+            assert!(
+                gw.cache
+                    .get_l1_raw(&format!("{APIKEY_AUTH_PREFIX}{h}"))
+                    .is_some()
+            );
+            assert!(cp.api_keys().auth_lookup(h).await.unwrap().is_some());
+        }
+        assert!(cp.caches().api_key_auth.get(&hashes[0]).is_some());
+
+        // Disable via the control-plane repo: rejected on the very next request.
+        let mut rec = cp.api_keys().get_by_id("k0").await.unwrap().unwrap();
+        rec.status = Some("disabled".to_owned());
+        cp.api_keys().update(&rec).await.unwrap();
+        let after = gw.auth.authenticate_api_key(raw[0]).await.unwrap();
+        assert!(
+            after.as_ref().is_none_or(|r| r.status != "active"),
+            "disabled key must not authenticate as active: {after:?}"
+        );
+        assert!(cp.caches().api_key_auth.get(&hashes[0]).is_none());
+
+        // Delete: the next request is a 401.
+        assert!(cp.api_keys().remove("k1").await.unwrap());
+        assert!(
+            !auth_ok(raw[1]).await,
+            "deleted key must stop authenticating"
+        );
+
+        // Owner disabled through the users repo (auth record embeds the owner status).
+        let before_user = cp.users().get_by_id("u1").await.unwrap();
+        assert!(before_user.is_some());
+        let c = pool.get().await.unwrap();
+        c.execute("UPDATE users SET status = 'disabled' WHERE id = 'u1'", &[])
+            .await
+            .unwrap();
+        cp.cache().on_tables_mutated(&["users"]);
+        assert!(!auth_ok(raw[2]).await, "disabled owner must fail key auth");
+        assert!(cp.caches().users_by_id.get("u1").is_none());
+
+        // Settings / groups / redeem routing reaches both caches.
+        gw.cache
+            .set_l1(format!("{SETTING_PREFIX}k"), &1u8, Duration::from_secs(60));
+        cp.settings().set("k", &json!(2)).await.unwrap();
+        assert!(
+            gw.cache
+                .get_l1::<u8>(&format!("{SETTING_PREFIX}k"))
+                .is_none()
+        );
+        for (tables, key) in [
+            (&["groups"][..], "entity:group:rate:1"),
+            (&["redeem_codes"], "billing:bal:u1"),
+        ] {
+            gw.cache.set_l1(key, &1u8, Duration::from_secs(60));
+            cp.cache()
+                .gateway()
+                .set_l1(key, &1u8, Duration::from_secs(60));
+            cp.cache().on_tables_mutated(tables);
+            assert!(
+                gw.cache.get_l1::<u8>(key).is_none(),
+                "{tables:?} -> gateway {key}"
+            );
+            assert!(
+                cp.cache().gateway().get_l1::<u8>(key).is_none(),
+                "{tables:?} -> hub {key}"
+            );
+        }
+
+        drop(c);
+        drop(cp);
+        drop(gw);
+        let _ = admin
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -61,7 +61,12 @@ import {
   vmManuallyOff,
   vmRequestingCount,
 } from '@/lib/vm-status'
-import { vmCostLedger, vmTodayStats } from '@/lib/vm-usage'
+import {
+  sumVmLifetimeUsage,
+  vmLifetimeCostTooltip,
+  vmTodayStats,
+  vmTotalCost,
+} from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -124,7 +129,7 @@ const MATRIX_SORT_CHIPS: readonly { key: MatrixSortKey; label: string }[] = [
   { key: 'health', label: '健康' },
   { key: '5h', label: '5H 用量' },
   { key: '7d', label: '7D 用量' },
-  { key: 'spend', label: '7D 花费' },
+  { key: 'spend', label: '全周期总消耗' },
   { key: 'today', label: '今日请求' },
   { key: 'queue', label: '排队' },
   { key: 'name', label: '名称' },
@@ -150,7 +155,6 @@ type CardMetrics = {
 }
 
 function buildCardMetrics(vm: Vm, accounts?: UsageAccountRow[]): CardMetrics {
-  const [, d7] = vmCostLedger(vm, accounts)
   const win: CardMetrics['win'] = {}
   for (const w of vmWindows(vm)) win[w.key] = w
   const h = healthSummary(vm.health_24h)
@@ -175,7 +179,7 @@ function buildCardMetrics(vm: Vm, accounts?: UsageAccountRow[]): CardMetrics {
     queue:
       vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
     inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
-    spend: d7.cost,
+    spend: vmTotalCost(vm, accounts),
     displayName,
   }
 }
@@ -496,7 +500,7 @@ function HeatCard({
           '[--row-bg:color-mix(in_oklab,var(--primary)_14%,var(--card))]'
       )}
     >
-      {/* k1: 详情按钮 / 勾选 + 状态图标 + 槽位名 + 套餐/内核/Credits + 7D 花费 + 展开/菜单 */}
+      {/* k1: 详情按钮 / 勾选 + 状态图标 + 槽位名 + 套餐/内核/Credits + 全周期总消耗 + 展开/菜单 */}
       <div className='flex min-h-5 min-w-0 flex-wrap items-center gap-x-[3px] gap-y-1 sm:h-5 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-8'>
         {selection ? (
           <span
@@ -597,9 +601,9 @@ function HeatCard({
             'mr-0.5 shrink-0 font-mono text-[12px] font-bold text-foreground tabular-nums',
             isDim && 'opacity-50'
           )}
-          title='7 天窗口花费（按官方 API 列表价估算）'
+          title={vmLifetimeCostTooltip(vm)}
         >
-          {m.spend ? fmtUsd(m.spend, 2) : '—'}
+          {fmtUsd(m.spend, 2)}
         </b>
         <button
           type='button'
@@ -1110,7 +1114,10 @@ export function VmHeatmapMatrix({
           const isCol = sec.head && collapsed.has(sec.key as VmZone)
           const secReq = sec.items.reduce((n, x) => n + x.hReq, 0)
           const secOk = sec.items.reduce((n, x) => n + x.hOk, 0)
-          const secSpend = sec.items.reduce((n, x) => n + x.spend, 0)
+          const secSpend = sumVmLifetimeUsage(
+            sec.items.map((item) => item.vm),
+            accounts
+          ).cost
           const secPct = secReq ? (secOk / secReq) * 100 : null
           return (
             <div key={sec.key} className='space-y-1.5'>
@@ -1146,7 +1153,7 @@ export function VmHeatmapMatrix({
                     </b>
                   </span>
                   <span>
-                    7D 花费{' '}
+                    全周期总消耗{' '}
                     <b className='font-mono text-foreground'>
                       {secSpend ? fmtUsd(secSpend, 2) : '—'}
                     </b>

@@ -127,13 +127,19 @@ impl Store {
 
     /// Build on the process's `GatewayStore`: the repositories borrow its PostgreSQL pool (no second
     /// pool, no DDL), cache settings and `VM2API_DB_SECRET` come from the Node environment variables.
+    /// The cache hub keeps its own L1 and is bridged both ways to `gateway.cache`
+    /// ([`CacheHub::bridge_gateway`]), so control-plane writes reach data-plane auth at once.
     pub fn from_gateway(gateway: &gateway_store::GatewayStore) -> Store {
-        Store::new(
+        let store = Store::new(
             Db::from_gateway(gateway),
             Arc::new(time::SystemClock),
             CacheConfig::from_env(),
             SecretBox::from_env(),
-        )
+        );
+        store
+            .cache()
+            .bridge_gateway(Arc::clone(&gateway.cache), gateway.db.clone());
+        store
     }
 
     pub fn db(&self) -> &Db {

@@ -55,7 +55,11 @@ pub(crate) fn resolve_anthropic_sampling(
     if thinking_active {
         (None, None, None)
     } else {
-        (params.temperature, params.top_p, params.top_k)
+        (
+            params.temperature.map(|t| t.clamp(0.0, 1.0)),
+            params.top_p.map(|p| p.clamp(0.0, 1.0)),
+            params.top_k,
+        )
     }
 }
 
@@ -250,8 +254,8 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         let model = resolve_api_direct_model(draft, ctx, &self.model_map)?;
         let mut cache_budget_used = 0usize;
 
-        // 1) Tools (preserving caller schema, capping total `cache_control <= 4`, zero `scope: "global"`)
-        let mut tools = build_anthropic_direct_tools(draft, &mut cache_budget_used);
+        // 1) Tools (normalizing root schema unions, capping total `cache_control <= 4`, zero `scope: "global"`)
+        let mut tools = build_anthropic_direct_tools(draft, &mut cache_budget_used)?;
         let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
 
         // 2) Top-level `system` (preserves caller custom system verbatim; never injects CC 4-block
@@ -316,12 +320,59 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             self.fill_missing_cache_ttl,
         );
 
+        let has_1h_cache = has_1h_cache_breakpoints(
+            system.as_deref(),
+            tools.as_deref(),
+            &messages,
+            top_level_cache_control.as_ref(),
+        );
+        let mut context_management = draft.passthrough().anthropic_context_management.clone();
+        let direct_betas =
+            build_anthropic_direct_betas(draft, ctx, context_management.as_ref(), has_1h_cache);
+        let direct_beta_lower: HashSet<String> = direct_betas
+            .iter()
+            .map(|b| b.to_ascii_lowercase())
+            .collect();
+
+        // Auto-add `compact_20260112` edit when compaction history is present & beta is active.
+        let has_compaction_history = draft.items().iter().any(|item| {
+            matches!(
+                &item.block,
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload,
+                    }),
+                    ..
+                } if payload.get("type").and_then(Value::as_str) == Some("compaction")
+            )
+        });
+        if has_compaction_history
+            && direct_beta_lower.contains(BETA_COMPACT_20260112)
+            && !direct_beta_lower.contains(BETA_COMPACT_20260904)
+        {
+            let cm = context_management.get_or_insert_with(|| json!({ "edits": [] }));
+            if let Some(edits) = cm.get_mut("edits").and_then(Value::as_array_mut) {
+                let has_compact_edit = edits.iter().any(|e| {
+                    e.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|ty| ty.starts_with("compact_"))
+                });
+                if !has_compact_edit {
+                    edits.push(json!({ "type": "compact_20260112" }));
+                }
+            }
+        }
+
         // 4) Thinking & generation parameters
+        // When caller explicitly specifies forced `tool_choice` (`any` or `tool`), prioritize
+        // preserving `tool_choice` and automatically disable conflicting extended thinking.
         let has_unsigned_open_loop =
             crate::cc_native::has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
+        let forced_tool_choice = has_tools && crate::is_forced_tool_choice(draft.tool_choice());
         let (mut thinking, mut max_tokens) =
-            resolve_anthropic_direct_thinking_and_max_tokens(draft);
-        if has_unsigned_open_loop {
+            resolve_anthropic_direct_thinking_and_max_tokens(draft, &model, &direct_beta_lower);
+        if has_unsigned_open_loop || forced_tool_choice {
             thinking = None;
         }
         let thinking_active = is_anthropic_thinking_active(thinking.as_ref());
@@ -335,14 +386,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             max_tokens = DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS;
         }
 
-        let has_1h_cache = has_1h_cache_breakpoints(
-            system.as_deref(),
-            tools.as_deref(),
-            &messages,
-            top_level_cache_control.as_ref(),
-        );
         let output_config = build_anthropic_direct_output_config(draft);
-        let context_management = draft.passthrough().anthropic_context_management.clone();
 
         let payload = AnthropicApiDirectPayload {
             model,
@@ -368,8 +412,6 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        let direct_betas =
-            build_anthropic_direct_betas(draft, ctx, context_management.as_ref(), has_1h_cache);
         if !direct_betas.is_empty() {
             if let Ok(val) = HeaderValue::from_str(&direct_betas.join(",")) {
                 headers.insert("anthropic-beta", val);
@@ -737,9 +779,9 @@ fn build_anthropic_direct_betas(
 fn build_anthropic_direct_tools(
     draft: &AttemptDraft,
     cache_budget_used: &mut usize,
-) -> Option<Vec<Value>> {
+) -> Result<Option<Vec<Value>>, BuildError> {
     if draft.tools().is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut out = Vec::with_capacity(draft.tools().len());
     for tool in draft.tools() {
@@ -765,15 +807,11 @@ fn build_anthropic_direct_tools(
             continue;
         }
         let upstream_name = draft.id_map.to_upstream_tool_name(name);
-        let schema = if tool.input_schema.is_object() {
-            tool.input_schema.clone()
-        } else {
-            json!({ "type": "object", "properties": {} })
-        };
+        let schema = crate::normalize_outbound_tool_input_schema(name, &tool.input_schema)?;
         let mut obj = Map::new();
         obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
-        if let Some(desc) = &tool.description {
-            obj.insert("description".to_owned(), Value::String(desc.clone()));
+        if let Some(desc) = crate::custom_tool_folded_description(tool) {
+            obj.insert("description".to_owned(), Value::String(desc));
         }
         obj.insert("input_schema".to_owned(), schema);
         if let Some(strict) = tool.strict {
@@ -801,7 +839,7 @@ fn build_anthropic_direct_tools(
         }
         out.push(Value::Object(obj));
     }
-    (!out.is_empty()).then_some(out)
+    Ok((!out.is_empty()).then_some(out))
 }
 
 fn build_anthropic_direct_tool_choice(
@@ -860,20 +898,75 @@ fn build_anthropic_direct_tool_choice(
     choice
 }
 
-fn resolve_anthropic_direct_thinking_and_max_tokens(draft: &AttemptDraft) -> (Option<Value>, u32) {
+fn resolve_anthropic_direct_thinking_and_max_tokens(
+    draft: &AttemptDraft,
+    model: &str,
+    active_beta_lower: &HashSet<String>,
+) -> (Option<Value>, u32) {
+    let model_lower = model.trim().to_ascii_lowercase();
+    let allow_display_updates = active_beta_lower.contains("thinking-display-updates-2026-08-18");
+    let allow_block_binding = active_beta_lower.contains("thinking-binding-controls-2026-08-01");
+    let filter_display = |d: Option<&str>| -> Option<String> {
+        let trimmed = d?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case("updates") && !allow_display_updates {
+            return None;
+        }
+        Some(trimmed.to_owned())
+    };
     let mut max_tokens = draft
         .params()
         .max_tokens
         .unwrap_or(DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS)
         .max(1);
-    let thinking = match &draft.params().thinking {
+    let mut thinking = match &draft.params().thinking {
         ThinkingMode::Unspecified => None,
         ThinkingMode::Disabled => Some(json!({ "type": "disabled" })),
         ThinkingMode::Adaptive { display } => {
+            if !crate::cc_native::supports_adaptive_thinking_model(&model_lower) {
+                let budget = draft
+                    .params()
+                    .effort
+                    .as_deref()
+                    .and_then(gateway_ir::effort_to_budget_tokens)
+                    .unwrap_or(8_192)
+                    .max(1_024);
+                if max_tokens <= budget {
+                    max_tokens = budget.saturating_add(4_096);
+                }
+                let mut obj = Map::new();
+                obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
+                obj.insert("budget_tokens".to_owned(), json!(budget));
+                if let Some(d) = filter_display(display.as_deref()) {
+                    obj.insert("display".to_owned(), Value::String(d));
+                }
+                Some(Value::Object(obj))
+            } else {
+                let mut obj = Map::new();
+                obj.insert("type".to_owned(), Value::String("adaptive".to_owned()));
+                if let Some(d) = filter_display(display.as_deref()) {
+                    obj.insert("display".to_owned(), Value::String(d));
+                }
+                Some(Value::Object(obj))
+            }
+        }
+        ThinkingMode::BetweenTools {
+            budget_tokens,
+            display,
+        } => {
             let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("adaptive".to_owned()));
-            if let Some(d) = display.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                obj.insert("display".to_owned(), Value::String(d.to_owned()));
+            obj.insert("type".to_owned(), Value::String("between_tools".to_owned()));
+            if let Some(b) = budget_tokens {
+                let budget = (*b).max(1_024);
+                if max_tokens <= budget {
+                    max_tokens = budget.saturating_add(4_096);
+                }
+                obj.insert("budget_tokens".to_owned(), json!(budget));
+            }
+            if let Some(d) = filter_display(display.as_deref()) {
+                obj.insert("display".to_owned(), Value::String(d));
             }
             Some(Value::Object(obj))
         }
@@ -881,28 +974,33 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(draft: &AttemptDraft) -> (Op
             budget_tokens,
             display,
         } => {
-            let budget = budget_tokens.unwrap_or(4_096).max(1_024);
+            let budget = budget_tokens
+                .or_else(|| {
+                    draft
+                        .params()
+                        .effort
+                        .as_deref()
+                        .and_then(gateway_ir::effort_to_budget_tokens)
+                })
+                .unwrap_or(8_192)
+                .max(1_024);
             if max_tokens <= budget {
                 max_tokens = budget.saturating_add(4_096);
             }
             let mut obj = Map::new();
             obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
             obj.insert("budget_tokens".to_owned(), json!(budget));
-            if let Some(d) = display.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                obj.insert("display".to_owned(), Value::String(d.to_owned()));
+            if let Some(d) = filter_display(display.as_deref()) {
+                obj.insert("display".to_owned(), Value::String(d));
             }
             Some(Value::Object(obj))
         }
         ThinkingMode::Level { level } => {
             let l = level.trim().to_ascii_lowercase();
-            if matches!(l.as_str(), "none" | "off") {
+            if matches!(l.as_str(), "none" | "off" | "disabled") {
                 Some(json!({ "type": "disabled" }))
             } else {
-                let budget = match l.as_str() {
-                    "minimal" | "low" => 2_048,
-                    "high" | "xhigh" | "max" | "ultra" => 16_384,
-                    _ => 8_192,
-                };
+                let budget = gateway_ir::effort_to_budget_tokens(&l).unwrap_or(8_192);
                 if max_tokens <= budget {
                     max_tokens = budget.saturating_add(4_096);
                 }
@@ -913,6 +1011,22 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(draft: &AttemptDraft) -> (Op
             }
         }
     };
+    if allow_block_binding {
+        if let (Some(Value::Object(obj)), Some(binding)) = (
+            thinking.as_mut(),
+            draft
+                .params()
+                .thinking_block_binding
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            obj.insert(
+                "block_binding".to_owned(),
+                Value::String(binding.to_owned()),
+            );
+        }
+    }
     (thinking, max_tokens)
 }
 
@@ -929,7 +1043,8 @@ fn build_anthropic_direct_output_config(draft: &AttemptDraft) -> Option<Value> {
             "low" | "minimal" => Some("low"),
             "medium" => Some("medium"),
             "high" => Some("high"),
-            "xhigh" | "max" | "ultra" => Some("max"),
+            "xhigh" | "extra_high" | "extra-high" => Some("xhigh"),
+            "max" | "ultra" => Some("max"),
             _ => None,
         };
         if let Some(e) = normalized {
@@ -937,20 +1052,8 @@ fn build_anthropic_direct_output_config(draft: &AttemptDraft) -> Option<Value> {
         }
     }
     if let Some(rf) = &draft.params().response_format {
-        if let Some(schema) = rf
-            .get("json_schema")
-            .and_then(|js| js.get("schema"))
-            .or_else(|| rf.get("schema"))
-        {
-            let mut normalized_schema = schema.clone();
-            crate::cc_native::ensure_additional_properties_false(&mut normalized_schema, 0);
-            cfg.insert(
-                "format".to_owned(),
-                json!({
-                    "type": "json_schema",
-                    "schema": normalized_schema,
-                }),
-            );
+        if let Some(formatted) = crate::cc_native::convert_response_format_to_anthropic(rf) {
+            cfg.insert("format".to_owned(), formatted);
         }
     }
     if let Some(tb) = draft
@@ -1536,6 +1639,8 @@ pub enum OpenAiApiDirectPayload {
         reasoning_effort: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         response_format: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        service_tier: Option<String>,
         stream: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         stream_options: Option<Value>,
@@ -1607,7 +1712,7 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
         match self.mode {
             OpenAiDirectWireMode::ChatCompletions => {
                 let messages = build_openai_chat_messages(draft);
-                let tools = build_openai_chat_tools(draft);
+                let tools = build_openai_chat_tools(draft)?;
                 let tool_choice = build_openai_chat_tool_choice(draft, !tools.is_empty());
 
                 let prefer_max_completion_tokens = draft
@@ -1649,6 +1754,10 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     None
                 };
 
+                let service_tier = crate::sanitize_openai_direct_service_tier(
+                    draft.params().service_tier.as_deref(),
+                );
+
                 let payload = OpenAiApiDirectPayload::ChatCompletions {
                     model,
                     messages,
@@ -1660,7 +1769,12 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     max_completion_tokens,
                     stop: draft.params().stop_sequences.clone(),
                     reasoning_effort,
-                    response_format: draft.params().response_format.clone(),
+                    response_format: draft
+                        .params()
+                        .response_format
+                        .as_ref()
+                        .and_then(normalize_openai_chat_response_format),
+                    service_tier,
                     stream,
                     stream_options,
                 };
@@ -1683,7 +1797,7 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     instructions_kept,
                     Some(ctx),
                 );
-                let tools = build_codex_function_tools(draft, None, "openai_api_direct", false);
+                let tools = build_codex_function_tools(draft, None, "openai_api_direct", false)?;
                 let tool_choice = build_responses_tool_choice(draft, !tools.is_empty());
                 let reasoning = build_standard_responses_reasoning(draft);
                 let text = build_responses_text_config(draft);
@@ -1696,11 +1810,9 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     .params()
                     .parallel_tool_calls
                     .filter(|_| !tools.is_empty());
-                let service_tier = draft
-                    .params()
-                    .service_tier
-                    .as_ref()
-                    .map(ToString::to_string);
+                let service_tier = crate::sanitize_openai_direct_service_tier(
+                    draft.params().service_tier.as_deref(),
+                );
                 let include = draft.passthrough().responses_include.clone();
                 let switched_or_purified = ctx.slot_switched || ctx.session_purified;
                 let previous_response_id = if switched_or_purified {
@@ -1806,7 +1918,9 @@ fn build_standard_responses_reasoning(draft: &AttemptDraft) -> Option<Value> {
         obj.insert("effort".to_owned(), Value::String(eff));
     } else if matches!(
         draft.params().thinking,
-        ThinkingMode::Enabled { .. } | ThinkingMode::Adaptive { .. }
+        ThinkingMode::Enabled { .. }
+            | ThinkingMode::Adaptive { .. }
+            | ThinkingMode::BetweenTools { .. }
     ) && !obj.contains_key("summary")
     {
         obj.insert("summary".to_owned(), Value::String("auto".to_owned()));
@@ -1814,7 +1928,40 @@ fn build_standard_responses_reasoning(draft: &AttemptDraft) -> Option<Value> {
     (!obj.is_empty()).then_some(Value::Object(obj))
 }
 
-fn build_openai_chat_tools(draft: &AttemptDraft) -> Vec<Value> {
+fn normalize_openai_chat_response_format(rf: &Value) -> Option<Value> {
+    let obj = rf.as_object()?;
+    let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    match ty {
+        "json_object" => Some(json!({ "type": "json_object" })),
+        "text" => Some(json!({ "type": "text" })),
+        "json_schema" => {
+            if obj.get("json_schema").is_some_and(Value::is_object) {
+                Some(rf.clone())
+            } else if let Some(schema) = obj.get("schema") {
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("response");
+                let mut js = Map::new();
+                js.insert("name".to_owned(), Value::String(name.to_owned()));
+                js.insert("schema".to_owned(), schema.clone());
+                if let Some(strict) = obj.get("strict").and_then(Value::as_bool) {
+                    js.insert("strict".to_owned(), Value::Bool(strict));
+                }
+                Some(json!({
+                    "type": "json_schema",
+                    "json_schema": Value::Object(js),
+                }))
+            } else {
+                Some(rf.clone())
+            }
+        }
+        _ => Some(rf.clone()),
+    }
+}
+
+fn build_openai_chat_tools(draft: &AttemptDraft) -> Result<Vec<Value>, BuildError> {
     let mut out = Vec::with_capacity(draft.tools().len());
     for tool in draft.tools() {
         if tool.server_tool_type.is_some() {
@@ -1825,15 +1972,12 @@ fn build_openai_chat_tools(draft: &AttemptDraft) -> Vec<Value> {
             continue;
         }
         let upstream_name = draft.id_map.to_upstream_tool_name(trimmed_name);
-        let parameters = if tool.input_schema.is_object() {
-            tool.input_schema.clone()
-        } else {
-            json!({ "type": "object", "properties": {} })
-        };
+        let parameters =
+            crate::normalize_outbound_tool_input_schema(trimmed_name, &tool.input_schema)?;
         let mut fn_obj = Map::new();
         fn_obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
-        if let Some(desc) = &tool.description {
-            fn_obj.insert("description".to_owned(), Value::String(desc.clone()));
+        if let Some(desc) = crate::custom_tool_folded_description(tool) {
+            fn_obj.insert("description".to_owned(), Value::String(desc));
         }
         fn_obj.insert("parameters".to_owned(), parameters);
         if let Some(strict) = tool.strict {
@@ -1844,7 +1988,7 @@ fn build_openai_chat_tools(draft: &AttemptDraft) -> Vec<Value> {
             "function": Value::Object(fn_obj),
         }));
     }
-    out
+    Ok(out)
 }
 
 fn build_openai_chat_tool_choice(draft: &AttemptDraft, has_tools: bool) -> Option<Value> {
@@ -2823,6 +2967,137 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
             return Ok(());
         }
 
+        // Fast typed decode for the 95%+ hot path: single-choice text/reasoning/tool-args delta
+        // with no error/usage/finish_reason/extra_content/annotations/function_call.
+        if !trimmed.contains("\"error\"")
+            && !trimmed.contains("\"usage\"")
+            && !trimmed.contains("\"function_call\"")
+            && !trimmed.contains("\"extra_content\"")
+            && !trimmed.contains("\"thought_signature\"")
+            && !trimmed.contains("\"annotations\"")
+            && !trimmed.contains("\"images\"")
+        {
+            #[derive(Deserialize)]
+            struct FastChatChunk<'a> {
+                #[serde(default, borrow)]
+                id: Option<std::borrow::Cow<'a, str>>,
+                #[serde(default, borrow)]
+                model: Option<std::borrow::Cow<'a, str>>,
+                #[serde(borrow)]
+                choices: [FastChatChoice<'a>; 1],
+            }
+            #[derive(Deserialize)]
+            struct FastChatChoice<'a> {
+                #[serde(default)]
+                index: Option<u64>,
+                #[serde(default, borrow)]
+                delta: Option<FastChatDelta<'a>>,
+                #[serde(default, borrow)]
+                finish_reason: Option<std::borrow::Cow<'a, str>>,
+            }
+            #[derive(Deserialize)]
+            struct FastChatDelta<'a> {
+                #[serde(default, borrow)]
+                content: Option<std::borrow::Cow<'a, str>>,
+                #[serde(default, borrow)]
+                reasoning_content: Option<std::borrow::Cow<'a, str>>,
+                #[serde(default, borrow)]
+                reasoning: Option<std::borrow::Cow<'a, str>>,
+                #[serde(default, borrow)]
+                tool_calls: Option<[FastChatToolDelta<'a>; 1]>,
+            }
+            #[derive(Deserialize)]
+            struct FastChatToolDelta<'a> {
+                #[serde(default)]
+                index: Option<u32>,
+                #[serde(default, borrow)]
+                id: Option<std::borrow::Cow<'a, str>>,
+                #[serde(default, borrow)]
+                function: Option<FastChatToolFn<'a>>,
+            }
+            #[derive(Deserialize)]
+            struct FastChatToolFn<'a> {
+                #[serde(default, borrow)]
+                name: Option<std::borrow::Cow<'a, str>>,
+                #[serde(default, borrow)]
+                arguments: Option<std::borrow::Cow<'a, str>>,
+            }
+
+            if let Ok(fc) = serde_json::from_str::<FastChatChunk<'_>>(trimmed)
+                && fc.choices[0]
+                    .finish_reason
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+            {
+                let c = &fc.choices[0];
+                let ok_simple_tool = c.delta.as_ref().is_none_or(|d| {
+                    d.tool_calls.as_ref().is_none_or(|tcs| {
+                        let tc = &tcs[0];
+                        let tc_idx = tc.index.unwrap_or(0);
+                        tc.id.as_deref().is_none_or(str::is_empty)
+                            && tc
+                                .function
+                                .as_ref()
+                                .is_none_or(|f| f.name.as_deref().is_none_or(str::is_empty))
+                            && self.held_tools.is_empty()
+                            && self
+                                .active_tool
+                                .as_ref()
+                                .is_some_and(|a| a.chat_index == tc_idx)
+                    })
+                });
+                if ok_simple_tool {
+                    self.ensure_started(
+                        fc.id.as_deref().unwrap_or(""),
+                        fc.model.as_deref().unwrap_or(""),
+                        out,
+                    );
+                    if let Some(c_idx) = c.index {
+                        match self.selected_choice_index {
+                            None => self.selected_choice_index = Some(c_idx),
+                            Some(sel) if sel != c_idx => return Ok(()),
+                            _ => {}
+                        }
+                    }
+                    if let Some(delta) = &c.delta {
+                        if let Some(r) = delta
+                            .reasoning_content
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| delta.reasoning.as_deref().filter(|s| !s.is_empty()))
+                        {
+                            self.emit_thinking_piece(r, out);
+                            if !self.in_think_tag && self.lead_buf.is_empty() {
+                                self.past_leading_think = true;
+                            }
+                        }
+                        if let Some(ct) = delta.content.as_deref().filter(|s| !s.is_empty()) {
+                            self.feed_content_with_think_tags(ct, out);
+                        }
+                        if let Some(tcs) = &delta.tool_calls {
+                            self.flush_held_text_lead(out);
+                            self.saw_tool_call = true;
+                            if let Some(args) = tcs[0]
+                                .function
+                                .as_ref()
+                                .and_then(|f| f.arguments.as_deref())
+                                .filter(|s| !s.is_empty())
+                                && let Some(active) = &mut self.active_tool
+                            {
+                                active.is_json_complete = active.whole.feed(args);
+                                out.push(FlatStreamEvent::ToolCallArgsDelta {
+                                    index: active.flat_index,
+                                    call_id: Some(active.call_id.clone()),
+                                    partial_json: args.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
         let chunk: Value = serde_json::from_str(trimmed)?;
         if let Some(err_val) = chunk.get("error").filter(|e| !e.is_null()) {
             self.pending_stop_reason = None;
@@ -2966,6 +3241,161 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
         }
         Ok(())
     }
+
+    fn decode_json_events(
+        &mut self,
+        val: &Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("chatcmpl_direct")
+            .to_owned();
+        let model = val
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        out.push(FlatStreamEvent::MessageStart {
+            message_id: id,
+            model,
+            role: FlatRole::Assistant,
+        });
+        // Thinking, text, and each tool call occupy distinct sequential block indices.
+        let mut next_idx = 0u32;
+        let mut reason = FlatStopReason::EndTurn;
+        if let Some(choice) = val
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        {
+            if let Some(msg) = choice.get("message").and_then(Value::as_object) {
+                if let Some(rc) = msg
+                    .get("reasoning_content")
+                    .or_else(|| msg.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push(FlatStreamEvent::ThinkingStart {
+                        index: next_idx,
+                        item_id: None,
+                    });
+                    out.push(FlatStreamEvent::ThinkingDelta {
+                        index: next_idx,
+                        text: rc.to_owned(),
+                    });
+                    next_idx += 1;
+                }
+                if let Some(content) = msg
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push(FlatStreamEvent::TextDelta {
+                        index: next_idx,
+                        text: content.to_owned(),
+                        phase: None,
+                    });
+                    if let Some(signature) = json_google_extra_signature(msg.get("extra_content")) {
+                        out.push(FlatStreamEvent::TextSignature {
+                            index: next_idx,
+                            signature,
+                        });
+                    }
+                    next_idx += 1;
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        let cid = tc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_auto")
+                            .to_owned();
+                        let fn_obj = tc
+                            .get("function")
+                            .and_then(Value::as_object)
+                            .or_else(|| tc.as_object());
+                        let name = fn_obj
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let args = fn_obj
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}")
+                            .to_owned();
+                        out.push(FlatStreamEvent::ToolCallStart {
+                            index: next_idx,
+                            call_id: cid.clone(),
+                            name,
+                            signature: json_google_extra_signature(tc.get("extra_content")),
+                            is_custom: false,
+                            namespace: None,
+                        });
+                        out.push(FlatStreamEvent::ToolCallArgsDelta {
+                            index: next_idx,
+                            call_id: Some(cid.clone()),
+                            partial_json: args,
+                        });
+                        out.push(FlatStreamEvent::ToolCallEnd {
+                            index: next_idx,
+                            call_id: Some(cid),
+                        });
+                        next_idx += 1;
+                    }
+                }
+            }
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                reason = match fr {
+                    "tool_calls" | "function_call" => FlatStopReason::ToolUse,
+                    "length" => FlatStopReason::MaxTokens,
+                    "content_filter" => FlatStopReason::ContentFilter,
+                    _ => FlatStopReason::EndTurn,
+                };
+            }
+        }
+        if let Some(u) = val.get("usage").and_then(Value::as_object) {
+            let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cached = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let reasoning = u
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(Value::as_u64);
+            out.push(FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(prompt.saturating_sub(cached)),
+                output_tokens: u.get("completion_tokens").and_then(Value::as_u64),
+                cache_read_input_tokens: (cached > 0).then_some(cached),
+                reasoning_tokens: reasoning,
+                ..FlatUsage::default()
+            }));
+        }
+        self.emitted_stop = true;
+        self.terminated = true;
+        out.push(FlatStreamEvent::Stop {
+            reason,
+            stop_sequence: None,
+        });
+        Ok(())
+    }
+}
+
+/// Non-streaming `extra_content.google.thought_signature` (Gemini OpenAI-compat) on a message or
+/// tool call; trimmed, ignoring empty and mock signatures.
+fn json_google_extra_signature(extra: Option<&Value>) -> Option<VendorSignature> {
+    let google = extra?.get("google")?;
+    let sig = google
+        .get("thought_signature")
+        .or_else(|| google.get("thoughtSignature"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !gateway_proto::wire::gemini::is_mock_thought_signature(s))?;
+    Some(VendorSignature::new(VendorProto::Gemini, None, sig))
 }
 
 fn parse_choice_index(raw: Option<&Value>) -> Option<u64> {
@@ -3624,8 +4054,8 @@ fn build_gemini_direct_tools_and_config(
         let upstream_name = draft.id_map.to_upstream_tool_name(trimmed_name);
         let mut decl = Map::new();
         decl.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
-        if let Some(desc) = &tool.description {
-            decl.insert("description".to_owned(), Value::String(desc.clone()));
+        if let Some(desc) = crate::custom_tool_folded_description(tool) {
+            decl.insert("description".to_owned(), Value::String(desc));
         }
         if tool.input_schema.is_object() {
             decl.insert(
@@ -3847,6 +4277,10 @@ fn build_gemini_direct_thinking_config(
             }
         }
         ThinkingMode::Enabled {
+            budget_tokens,
+            display,
+        }
+        | ThinkingMode::BetweenTools {
             budget_tokens,
             display,
         } => {
@@ -5570,6 +6004,376 @@ mod tests {
                     "name": "lookup"
                 }
             })
+        );
+    }
+    #[test]
+    fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice() {
+        // 1) Anthropic API Direct: forced tool_choice disables thinking, preserves tool_choice,
+        //    clamps temperature to [0, 1], preserves xhigh, emits json_object WITHOUT additionalProperties:false,
+        //    flattens root allOf tool schema, folds custom tool format grammar, auto-adds compact_20260112 edit!
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "claude-opus-5-5",
+            false,
+        ));
+        req.items.push(FlatItem::user_text(0, "Run patch"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({"type": "compaction", "content": "summary"}),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem::user_text(2, "Continue"));
+        req.params.temperature = Some(1.7);
+        req.params.top_p = Some(1.3);
+        req.params.effort = Some(CompactString::const_new("xhigh"));
+        req.params.thinking = ThinkingMode::Adaptive {
+            display: Some(CompactString::const_new("updates")),
+        };
+        req.params.response_format = Some(json!({ "type": "json_object" }));
+        req.tool_choice = ToolChoice::Tool {
+            name: "apply_patch".to_owned(),
+        };
+        let mut custom_tool = FlatToolDef::function(
+            "apply_patch",
+            Some("Apply a patch".to_owned()),
+            json!({
+                "allOf": [
+                    {
+                        "type": "object",
+                        "properties": { "input": { "type": "string" } },
+                        "required": ["input"]
+                    }
+                ]
+            }),
+        );
+        custom_tool.custom_tool = true;
+        custom_tool.raw_server_spec = Some(json!({
+            "type": "custom",
+            "name": "apply_patch",
+            "format": { "syntax": "lark", "definition": "start: TEXT" }
+        }));
+        req.tools.push(custom_tool);
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-anth");
+        let out = AnthropicApiDirectBuilder::default()
+            .fill(&draft, &ctx)
+            .unwrap();
+        let body = serde_json::to_value(&out.payload).unwrap();
+        assert!(
+            body.get("thinking").is_none(),
+            "forced tool_choice must disable thinking"
+        );
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type": "tool", "name": "apply_patch"})
+        );
+        assert_eq!(
+            body["temperature"],
+            json!(1.0),
+            "temperature clamped to 1.0"
+        );
+        assert_eq!(body["top_p"], json!(1.0), "top_p clamped to 1.0");
+        assert_eq!(body["output_config"]["effort"], json!("xhigh"));
+        assert_eq!(
+            body["output_config"]["format"],
+            json!({"type": "json_schema", "schema": {"type": "object"}})
+        );
+        assert!(
+            body["output_config"]["format"]["schema"]
+                .get("additionalProperties")
+                .is_none(),
+            "json_object must NEVER set additionalProperties: false"
+        );
+        assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        assert!(body["tools"][0]["input_schema"].get("allOf").is_none());
+        assert!(
+            body["tools"][0]["description"]
+                .as_str()
+                .unwrap()
+                .contains("syntax=lark")
+        );
+        assert!(
+            body["context_management"]["edits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["type"] == "compact_20260112")
+        );
+
+        // 2) Irreducible multi-branch non-object root union returns Err (400)
+        let mut bad_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-opus-5-5",
+            false,
+        ));
+        bad_req.items.push(FlatItem::user_text(0, "hi"));
+        bad_req.tools.push(FlatToolDef::function(
+            "bad_tool",
+            None,
+            json!({"anyOf": [{"type": "string"}, {"type": "integer"}]}),
+        ));
+        bad_req.after_parse();
+        assert!(
+            AnthropicApiDirectBuilder::default()
+                .fill(&AttemptDraft::from_shared(Arc::new(bad_req)), &ctx)
+                .is_err()
+        );
+
+        // 3) Haiku 4.5 adaptive downgrade + display:updates beta gate + block_binding beta gate
+        let mut haiku_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-haiku-4-5-20251001",
+            false,
+        ));
+        haiku_req.items.push(FlatItem::user_text(0, "hi"));
+        haiku_req.params.thinking = ThinkingMode::Adaptive {
+            display: Some(CompactString::const_new("updates")),
+        };
+        haiku_req.params.effort = Some(CompactString::const_new("low"));
+        haiku_req.params.thinking_block_binding = Some(CompactString::const_new("strict"));
+        haiku_req.passthrough.extra_fields.insert(
+            "inbound_anthropic_betas".to_owned(),
+            json!(["thinking-binding-controls-2026-08-01"]),
+        );
+        haiku_req.after_parse();
+        let haiku_out = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(haiku_req)), &ctx)
+            .unwrap();
+        let haiku_body = serde_json::to_value(&haiku_out.payload).unwrap();
+        assert_eq!(haiku_body["thinking"]["type"], "enabled");
+        assert_eq!(haiku_body["thinking"]["budget_tokens"], 2048);
+        assert!(haiku_body["thinking"].get("display").is_none());
+        assert_eq!(haiku_body["thinking"]["block_binding"], "strict");
+
+        // 4) OpenAI API Direct Responses NEVER emits service_tier: "fast"
+        let mut oai_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gpt-5.4",
+            false,
+        ));
+        oai_req.items.push(FlatItem::user_text(0, "hi"));
+        oai_req.params.speed = Some(CompactString::const_new("fast"));
+        oai_req.params.service_tier = Some(CompactString::const_new("fast"));
+        oai_req.after_parse();
+        let oai_ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+            "ep-oai",
+        );
+        let oai_out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+            .fill(&AttemptDraft::from_shared(Arc::new(oai_req)), &oai_ctx)
+            .unwrap();
+        let oai_body = serde_json::to_value(&oai_out.payload).unwrap();
+        assert!(
+            oai_body.get("service_tier").is_none(),
+            "ApiDirect must NEVER emit service_tier: fast"
+        );
+    }
+
+    #[test]
+    fn any_upstream_decoder_decode_json_preserves_nonstreaming_parity() {
+        // Chat: thinking / text / tool calls use distinct indices; Gemini OpenAI-compat
+        // `extra_content.google.thought_signature` survives (mock signatures dropped).
+        let mut chat =
+            crate::AnyUpstreamDecoder::OpenAiChat(OpenAiChatUpstreamEventDecoder::default());
+        let mut evs = Vec::new();
+        chat.decode_json_events(
+            &json!({
+                "id": "chatcmpl_ns", "model": "gemini-3-pro",
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "reasoning_content": "think", "content": "hi",
+                    "extra_content": {"google": {"thought_signature": " sig_text "}},
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"},
+                         "extra_content": {"google": {"thoughtSignature": "sig_tool"}}},
+                        {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"},
+                         "extra_content": {"google": {"thought_signature": "bW9jmock"}}}
+                    ]}}]
+            }),
+            &mut evs,
+        )
+        .unwrap();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, FlatStreamEvent::ThinkingStart { index: 0, .. }))
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, FlatStreamEvent::TextDelta { index: 1, .. }))
+        );
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::TextSignature { index: 1, signature } if signature.raw_signature == "sig_text"
+        )));
+        let tool_starts: Vec<(u32, bool)> = evs
+            .iter()
+            .filter_map(|e| match e {
+                FlatStreamEvent::ToolCallStart {
+                    index, signature, ..
+                } => Some((*index, signature.is_some())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_starts, vec![(2, true), (3, false)]);
+        let mut collector = FlatResultCollector::new();
+        collector.extend_events(evs);
+        let collected = collector.finish().unwrap();
+        assert_eq!(collected.blocks.len(), 4, "no index collisions");
+
+        // Anthropic: server-side blocks stay opaque, advisor `encrypted_content` is bound to the
+        // issuing account (#4337), and nested cache-creation usage is preserved.
+        let enc = "enc_adv_platform_decode_json_0001";
+        let mut anth = crate::AnyUpstreamDecoder::Anthropic(
+            crate::cc_native::ClaudeUpstreamEventDecoder::with_account_id("acct-pl"),
+        );
+        let mut evs = Vec::new();
+        anth.decode_json_events(
+            &json!({
+                "id": "msg_pl", "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                "content": [
+                    {"type": "server_tool_use", "id": "srvtoolu_pl", "name": "advisor", "input": {}},
+                    {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_pl",
+                     "content": {"type": "advisor_redacted_result", "encrypted_content": enc}},
+                    {"type": "text", "text": "ok"}
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 2, "service_tier": "priority",
+                          "cache_creation": {"ephemeral_1h_input_tokens": 7}}
+            }),
+            &mut evs,
+        )
+        .unwrap();
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, FlatStreamEvent::ToolCallStart { .. }))
+        );
+        assert_eq!(
+            evs.iter()
+                .filter(|e| matches!(e, FlatStreamEvent::SealedThinking { .. }))
+                .count(),
+            2
+        );
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::Usage(u) if u.cache_creation_1h_tokens == Some(7)
+        )));
+        assert_eq!(anth.upstream_service_tier().as_deref(), Some("priority"));
+        assert!(
+            gateway_proto::wire::anthropic::advisor_encrypted_content_allowed_on_account(
+                enc, "acct-pl", true
+            )
+        );
+        assert!(
+            !gateway_proto::wire::anthropic::advisor_encrypted_content_allowed_on_account(
+                enc,
+                "acct-other",
+                false
+            )
+        );
+
+        // Google Interactions: native `&Value` decode of a completed event (no re-parse).
+        let mut gap = crate::AnyUpstreamDecoder::GoogleInteractions(Box::new(
+            crate::google_interactions::GoogleInteractionsUpstreamEventDecoder::new("gemini-3-pro"),
+        ));
+        let mut evs = Vec::new();
+        gap.decode_json_events(
+            &json!({"event_type": "interaction.completed",
+                    "interaction": {"id": "inter_ns", "status": "completed"}}),
+            &mut evs,
+        )
+        .unwrap();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::MessageStart { message_id, .. } if message_id == "inter_ns"
+        )));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, FlatStreamEvent::Stop { .. }))
+        );
+        assert!(!evs.iter().any(|e| matches!(e, FlatStreamEvent::Error(_))));
+    }
+
+    #[test]
+    fn any_upstream_decoder_decode_json_works_for_all_four_protocols() {
+        let mut anth = crate::AnyUpstreamDecoder::Anthropic(
+            crate::cc_native::ClaudeUpstreamEventDecoder::new(),
+        );
+        let c1 = anth
+            .decode_json(&json!({
+                "id": "msg_1",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "hello anth"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }))
+            .unwrap();
+        assert!(
+            c1.blocks
+                .iter()
+                .any(|b| matches!(b, FlatBlock::Text { text, .. } if text == "hello anth"))
+        );
+
+        let mut chat =
+            crate::AnyUpstreamDecoder::OpenAiChat(OpenAiChatUpstreamEventDecoder::default());
+        let c2 = chat
+            .decode_json(&json!({
+                "id": "chatcmpl_1",
+                "model": "gpt-5.4",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello chat"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+            }))
+            .unwrap();
+        assert!(
+            c2.blocks
+                .iter()
+                .any(|b| matches!(b, FlatBlock::Text { text, .. } if text == "hello chat"))
+        );
+
+        let mut resp = crate::AnyUpstreamDecoder::Responses(
+            crate::codex_oauth::ResponsesUpstreamEventDecoder::default(),
+        );
+        let c3 = resp
+            .decode_json(&json!({
+                "id": "resp_1",
+                "model": "gpt-5.4",
+                "status": "completed",
+                "output": [{"type": "message", "id": "m1", "role": "assistant", "content": [{"type": "output_text", "text": "hello resp"}]}],
+                "usage": {"input_tokens": 8, "output_tokens": 4}
+            }))
+            .unwrap();
+        assert!(
+            c3.blocks
+                .iter()
+                .any(|b| matches!(b, FlatBlock::Text { text, .. } if text == "hello resp"))
+        );
+
+        let mut gem = crate::AnyUpstreamDecoder::Gemini(Box::new(
+            crate::gemini_native::GeminiUpstreamEventDecoder::new(None, "gemini-3-pro"),
+        ));
+        let c4 = gem
+            .decode_json(&json!({
+                "responseId": "gem_1",
+                "modelVersion": "gemini-3-pro",
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "hello gem"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3}
+            }))
+            .unwrap();
+        assert!(
+            c4.blocks
+                .iter()
+                .any(|b| matches!(b, FlatBlock::Text { text, .. } if text == "hello gem"))
         );
     }
 }

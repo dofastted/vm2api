@@ -41,6 +41,7 @@ use gateway_ir::{
     VendorProto, VendorSignature, WireProtocol, media_kind_from_mime,
 };
 use http::{HeaderMap, StatusCode};
+use serde::Serialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -234,10 +235,11 @@ fn lower_openapi_schema_types_inner(node: &Value, depth: usize) -> Value {
                 .collect(),
         ),
         Value::Object(map) => {
+            let is_nullable = map.get("nullable").and_then(Value::as_bool) == Some(true);
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 match k.as_str() {
-                    "propertyOrdering" => {}
+                    "propertyOrdering" | "nullable" => {}
                     "type" => {
                         if let Some(s) = v.as_str() {
                             if !s.eq_ignore_ascii_case("TYPE_UNSPECIFIED") {
@@ -280,6 +282,26 @@ fn lower_openapi_schema_types_inner(node: &Value, depth: usize) -> Value {
                     _ => {
                         out.insert(k.clone(), lower_openapi_schema_types_inner(v, depth + 1));
                     }
+                }
+            }
+            if is_nullable {
+                match out.get_mut("type") {
+                    Some(Value::String(t)) if t != "null" => {
+                        let base = t.clone();
+                        out.insert(
+                            "type".to_owned(),
+                            Value::Array(vec![
+                                Value::String(base),
+                                Value::String("null".to_owned()),
+                            ]),
+                        );
+                    }
+                    Some(Value::Array(arr)) => {
+                        if !arr.iter().any(|x| x.as_str() == Some("null")) {
+                            arr.push(Value::String("null".to_owned()));
+                        }
+                    }
+                    _ => {}
                 }
             }
             Value::Object(out)
@@ -1524,7 +1546,9 @@ fn parse_gemini_full(
     let outer_obj = body
         .as_object()
         .ok_or_else(|| WireError::InvalidRequest("Gemini body must be a JSON object".into()))?;
-    let obj = unwrap_gemini_request_envelope(outer_obj);
+    let raw_inner_obj = unwrap_gemini_request_envelope(outer_obj);
+    let merged_obj = super::merge_extra_body(raw_inner_obj)?;
+    let obj: &Map<String, Value> = merged_obj.as_ref();
 
     let (model, stream) = resolve_gemini_model_and_stream(parser, outer_obj, obj, headers);
 
@@ -1625,6 +1649,7 @@ fn parse_gemini_full(
     {
         req.passthrough.gemini_safety_settings = Some(ss_val.clone());
     }
+    super::apply_cross_protocol_params(obj, &mut req)?;
 
     let body_session = [
         "conversation_id",
@@ -1658,6 +1683,8 @@ fn parse_gemini_full(
                 | "image_config"
                 | "safetySettings"
                 | "safety_settings"
+                | "extra_body"
+                | "google"
         ) || super::is_reserved_internal_extra_key(k.as_str())
         {
             continue;
@@ -2280,7 +2307,7 @@ fn parse_gemini_tools(
                     .get("parametersJsonSchema")
                     .or_else(|| dobj.get("parameters_json_schema"))
                     .or_else(|| dobj.get("parameters"))
-                    .cloned()
+                    .map(lower_openapi_schema_types)
                     .unwrap_or_else(|| json!({"type": "object"}));
                 out_tools.push(FlatToolDef::function(name, description, schema));
             }
@@ -2355,29 +2382,29 @@ fn apply_gemini_generation_config(
     let Some(gc) = gc_val.as_object() else {
         return Ok(());
     };
-    if let Some(mot) = gc
-        .get("maxOutputTokens")
-        .or_else(|| gc.get("max_output_tokens"))
-        .and_then(Value::as_u64)
+    if let Some(mot) = super::parse_opt_u32(gc, "maxOutputTokens")?
+        .or(super::parse_opt_u32(gc, "max_output_tokens")?)
     {
-        req.params.max_tokens = Some(mot.min(u32::MAX as u64) as u32);
+        req.params.max_tokens = Some(mot);
     }
-    if let Some(temp) = gc.get("temperature").and_then(Value::as_f64) {
+    if let Some(temp) = super::parse_opt_f64(gc, "temperature")? {
         req.params.temperature = Some(temp);
     }
-    if let Some(tp) = gc
-        .get("topP")
-        .or_else(|| gc.get("top_p"))
-        .and_then(Value::as_f64)
-    {
+    if let Some(tp) = super::parse_opt_f64(gc, "topP")?.or(super::parse_opt_f64(gc, "top_p")?) {
         req.params.top_p = Some(tp);
     }
-    if let Some(tk) = gc
-        .get("topK")
-        .or_else(|| gc.get("top_k"))
-        .and_then(Value::as_u64)
+    if let Some(tk) = super::parse_opt_u32(gc, "topK")?.or(super::parse_opt_u32(gc, "top_k")?) {
+        req.params.top_k = Some(tk);
+    }
+    if let Some(fp) = super::parse_opt_f64(gc, "frequencyPenalty")?
+        .or(super::parse_opt_f64(gc, "frequency_penalty")?)
     {
-        req.params.top_k = Some(tk.min(u32::MAX as u64) as u32);
+        req.params.frequency_penalty = Some(fp);
+    }
+    if let Some(pp) = super::parse_opt_f64(gc, "presencePenalty")?
+        .or(super::parse_opt_f64(gc, "presence_penalty")?)
+    {
+        req.params.presence_penalty = Some(pp);
     }
     if let Some(stops) = gc
         .get("stopSequences")
@@ -2390,7 +2417,7 @@ fn apply_gemini_generation_config(
             .map(str::to_owned)
             .collect();
     }
-    if let Some(seed) = gc.get("seed").and_then(Value::as_i64) {
+    if let Some(seed) = super::parse_opt_i64(gc, "seed")? {
         req.params.seed = Some(seed);
     }
     if let Some(ic) = gc
@@ -2676,27 +2703,44 @@ impl GeminiStreamEncoder {
     }
 
     fn write_chunk(&mut self, out: &mut BytesMut, chunk_json: &Value) {
-        if self.alt_sse {
-            out.extend_from_slice(b"data: ");
-            if let Ok(bytes) = serde_json::to_vec(chunk_json) {
-                out.extend_from_slice(&bytes);
-            } else {
-                out.extend_from_slice(b"{}");
-            }
-            out.extend_from_slice(b"\n\n");
-        } else {
-            if !self.array_opened {
-                out.extend_from_slice(b"[");
-                self.array_opened = true;
-            } else {
-                out.extend_from_slice(b",\r\n");
-            }
-            if let Ok(bytes) = serde_json::to_vec(chunk_json) {
-                out.extend_from_slice(&bytes);
-            } else {
-                out.extend_from_slice(b"{}");
-            }
+        write_gemini_chunk_typed(self.alt_sse, &mut self.array_opened, out, chunk_json);
+    }
+
+    #[inline]
+    fn emit_single_part_typed<P: Serialize>(&mut self, out: &mut BytesMut, part: &P) {
+        if self.response_id.is_empty() {
+            let _ = self.effective_response_id();
         }
+        #[derive(Serialize)]
+        struct Content<'a, P: Serialize> {
+            role: &'static str,
+            parts: [&'a P; 1],
+        }
+        #[derive(Serialize)]
+        struct Candidate<'a, P: Serialize> {
+            content: Content<'a, P>,
+            index: u32,
+        }
+        #[derive(Serialize)]
+        struct Chunk<'a, P: Serialize> {
+            candidates: [Candidate<'a, P>; 1],
+            #[serde(rename = "modelVersion")]
+            model_version: &'a str,
+            #[serde(rename = "responseId")]
+            response_id: &'a str,
+        }
+        let chunk = Chunk {
+            candidates: [Candidate {
+                content: Content {
+                    role: "model",
+                    parts: [part],
+                },
+                index: 0,
+            }],
+            model_version: &self.model,
+            response_id: &self.response_id,
+        };
+        write_gemini_chunk_typed(self.alt_sse, &mut self.array_opened, out, &chunk);
     }
 
     fn emit_parts_chunk(&mut self, out: &mut BytesMut, parts: Vec<Value>) {
@@ -2742,6 +2786,37 @@ impl GeminiStreamEncoder {
         }
 
         self.emit_parts_chunk(out, vec![Value::Object(part)]);
+    }
+}
+
+#[inline]
+fn write_gemini_chunk_typed<T: Serialize>(
+    alt_sse: bool,
+    array_opened: &mut bool,
+    out: &mut BytesMut,
+    payload: &T,
+) {
+    use bytes::BufMut as _;
+    if alt_sse {
+        out.extend_from_slice(b"data: ");
+        let start = out.len();
+        if serde_json::to_writer(out.writer(), payload).is_err() {
+            out.truncate(start);
+            out.extend_from_slice(b"{}");
+        }
+        out.extend_from_slice(b"\n\n");
+    } else {
+        if !*array_opened {
+            out.extend_from_slice(b"[");
+            *array_opened = true;
+        } else {
+            out.extend_from_slice(b",\r\n");
+        }
+        let start = out.len();
+        if serde_json::to_writer(out.writer(), payload).is_err() {
+            out.truncate(start);
+            out.extend_from_slice(b"{}");
+        }
     }
 }
 
@@ -2812,10 +2887,18 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                 if text.is_empty() {
                     return Ok(());
                 }
-                let mut part = Map::new();
-                part.insert("thought".to_owned(), Value::Bool(true));
-                part.insert("text".to_owned(), Value::String(text));
-                self.emit_parts_chunk(out, vec![Value::Object(part)]);
+                #[derive(Serialize)]
+                struct ThoughtPart<'a> {
+                    thought: bool,
+                    text: &'a str,
+                }
+                self.emit_single_part_typed(
+                    out,
+                    &ThoughtPart {
+                        thought: true,
+                        text: &text,
+                    },
+                );
             }
             FlatStreamEvent::ThinkingSignature { signature, .. } => {
                 if !signature.raw_signature.is_empty()
@@ -2831,7 +2914,11 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
             }
             FlatStreamEvent::TextDelta { text, .. } => {
                 if !text.is_empty() {
-                    self.emit_parts_chunk(out, vec![json!({ "text": text })]);
+                    #[derive(Serialize)]
+                    struct TextPart<'a> {
+                        text: &'a str,
+                    }
+                    self.emit_single_part_typed(out, &TextPart { text: &text });
                 }
             }
             FlatStreamEvent::TextSignature { signature, .. } => {

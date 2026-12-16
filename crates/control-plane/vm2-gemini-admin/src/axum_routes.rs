@@ -62,6 +62,42 @@ fn identity_of(ctx: Option<&AuthContext>) -> PanelIdentity {
     }
 }
 
+/// Dispatches a pre-buffered HTTP request into `panel` under the given `method` and `path`
+/// (shared by the Gemini route handlers and `POST /api/panel/vms/package` delegation).
+pub async fn dispatch_buffered(
+    panel: &Arc<GeminiPanel>,
+    meta: &RequestMeta,
+    ctx: Option<&AuthContext>,
+    method: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> Response {
+    let mut preq = PanelRequest::new(method, path);
+    let orig_target = format!("{}{}", meta.path, meta.search);
+    preq.raw_url = if path == orig_target {
+        meta.raw_url.clone()
+    } else {
+        path.to_owned()
+    };
+    preq.headers = meta
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned()))
+        .collect();
+    preq.body = body;
+    preq.identity = identity_of(ctx);
+    preq.api_key_master =
+        ctx.is_some_and(|c| matches!(c.kind, AuthKind::Master | AuthKind::Integration));
+    preq.same_origin = meta.same_origin_post(panel.public_base_url());
+    match panel.handle(&preq).await {
+        Some(answer) => render(answer),
+        None => {
+            let plain_path = path.split('?').next().unwrap_or(path);
+            vm2_panel::response::not_implemented(method, plain_path)
+        }
+    }
+}
+
 async fn dispatch(
     State(_state): State<PanelState>,
     Extension(panel): Extension<Arc<GeminiPanel>>,
@@ -74,23 +110,16 @@ async fn dispatch(
         // Over the largest route limit: every route answers its own 413 for this.
         Err(_) => Bytes::from(vec![b' '; MAX_BODY_BYTES]),
     };
-    let mut preq = PanelRequest::new(&meta.method, &format!("{}{}", meta.path, meta.search));
-    preq.raw_url = meta.raw_url.clone();
-    preq.headers = meta
-        .headers
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned()))
-        .collect();
-    preq.body = body.to_vec();
-    preq.identity = identity_of(ctx.as_ref());
-    preq.api_key_master = ctx
-        .as_ref()
-        .is_some_and(|c| matches!(c.kind, AuthKind::Master | AuthKind::Integration));
-    preq.same_origin = meta.same_origin_post(panel.public_base_url());
-    match panel.handle(&preq).await {
-        Some(answer) => render(answer),
-        None => vm2_panel::response::not_implemented(&meta.method, &meta.path),
-    }
+    let target = format!("{}{}", meta.path, meta.search);
+    dispatch_buffered(
+        &panel,
+        &meta,
+        ctx.as_ref(),
+        &meta.method,
+        &target,
+        body.to_vec(),
+    )
+    .await
 }
 
 /// The 45 HTTP routes of the Gemini group (the terminal WebSocket is the panel's).

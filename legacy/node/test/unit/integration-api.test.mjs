@@ -1,12 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import {
   DEFAULT_INTEGRATION_SCOPES,
   INTEGRATION_SCOPES,
   IntegrationTokenStore,
   isLoopbackAddress,
+  normalizeRemoteIp,
 } from '../../src/lib/admin/integration-tokens.mjs'
 import {
   createIntegrationHandler,
@@ -16,6 +21,17 @@ import {
   matchIntegrationRoute,
 } from '../../src/lib/admin/integration-routes.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
+import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
+
+// Shared with the Rust integration guards (integration_v1.rs / vm2-panel integration.rs tests).
+const GOLDEN = JSON.parse(
+  fs.readFileSync(
+    fileURLToPath(new URL('../../../../test/fixtures/integration-guard-golden.json', import.meta.url)),
+    'utf8',
+  ),
+)
 
 function memorySettings() {
   const map = new Map()
@@ -620,4 +636,304 @@ test('integration package import enforces allowlist, multi-scope, proxies:write 
   )
   assert.equal(last.status, 403)
   assert.equal(last.body.error.required_scope, 'proxies:write')
+})
+
+test('remote IP normalization folds every IPv4-mapped IPv6 spelling and RFC 5952 forms (shared golden)', () => {
+  for (const c of GOLDEN.ip_cases) {
+    assert.equal(normalizeRemoteIp(c.input), c.normalized, `normalize ${c.input}`)
+    assert.equal(isLoopbackAddress(c.input), c.loopback, `loopback ${c.input}`)
+  }
+
+  // allowed_ips entries and the socket address meet in the same canonical form
+  for (const c of GOLDEN.allowed_ip_cases) {
+    const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'unit-secret', env: {} })
+    const { token } = store.createToken({ name: 'remote' })
+    store.updateConfig({ allow_remote: true, allowed_ips: [c.allowed] })
+    const ok = store.authenticate(makeReq({ headers: { authorization: `Bearer ${token}` }, remoteAddress: c.remote }))
+    assert.equal(ok.ok, true, `${c.remote} must match allowed ${c.allowed}`)
+    const denied = store.authenticate(
+      makeReq({ headers: { authorization: `Bearer ${token}` }, remoteAddress: '2001:db8::99' }),
+    )
+    assert.equal(denied.code, 'ip_not_allowed')
+  }
+
+  // An allowlist stored before normalization (raw settings value) still matches the canonical caller
+  const settings = memorySettings()
+  settings.set('integration_api_config', { allow_remote: true, allowed_ips: ['2001:0DB8:0:0:0:0:0:1'] })
+  const legacy = new IntegrationTokenStore({ settings, hashSecret: 'unit-secret', env: {} })
+  const { token: legacyToken } = legacy.createToken({ name: 'legacy' })
+  assert.equal(
+    legacy.authenticate(makeReq({ headers: { authorization: `Bearer ${legacyToken}` }, remoteAddress: '2001:db8::1' }))
+      .ok,
+    true,
+  )
+})
+
+test('integration token expires_at / expires_in_days reject non-string, non-numeric and out-of-range values (shared golden)', () => {
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'unit-secret', env: {} })
+  for (const c of GOLDEN.expiry_cases) {
+    const label = `${c.field}=${JSON.stringify(c.value)}`
+    const create = () => store.createToken({ name: 'exp', [c.field]: c.value })
+    if (c.valid) {
+      const created = create()
+      if (c.value != null) assert.ok(created.item.expires_at, `${label} sets an expiry`)
+    } else {
+      assert.throws(create, (err) => err.code === 'invalid_expires_at', `createToken ${label}`)
+    }
+  }
+  const { item } = store.createToken({ name: 'patch-me' })
+  for (const c of GOLDEN.expiry_cases.filter((x) => x.field === 'expires_at')) {
+    const label = `updateToken expires_at=${JSON.stringify(c.value)}`
+    if (c.valid) {
+      assert.ok(store.updateToken(item.id, { expires_at: c.value }), label)
+    } else {
+      assert.throws(
+        () => store.updateToken(item.id, { expires_at: c.value }),
+        (e) => e.code === 'invalid_expires_at',
+        label,
+      )
+    }
+  }
+})
+
+test('integration and admin routes reject non-object JSON bodies with 400 invalid_json (shared golden)', async () => {
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'unit-secret', env: {} })
+  const writer = store.createToken({ name: 'writer', scopes: INTEGRATION_SCOPES })
+  let delegated = 0
+  const handlePanel = async (_req, res) => {
+    delegated++
+    res._integrationJson(res, 201, { ok: true, item: { id: 'key_x' } })
+    return true
+  }
+  let last = null
+  const json = (_res, status, body) => {
+    last = { status, body }
+  }
+  const handler = createIntegrationHandler({ tokenStore: store, handlePanel, json, readBody })
+  for (const raw of GOLDEN.non_object_bodies) {
+    for (const [method, p] of [
+      ['POST', '/api/integration/v1/api-keys'],
+      ['POST', '/api/integration/v1/vms'],
+      ['POST', '/api/integration/v1/vms/package'],
+    ]) {
+      last = null
+      await handler(
+        makeReq({ method, path: p, headers: { authorization: `Bearer ${writer.token}` }, body: raw }),
+        makeRes(),
+        new URL(`http://127.0.0.1${p}`),
+      )
+      assert.equal(last?.status, 400, `${method} ${p} body ${raw}`)
+      assert.equal(last.body.error.code, 'invalid_json')
+    }
+  }
+  assert.equal(delegated, 0)
+
+  // Empty body is still `{}` and reaches the panel
+  await handler(
+    makeReq({ method: 'POST', path: '/api/integration/v1/vms', headers: { authorization: `Bearer ${writer.token}` } }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/vms'),
+  )
+  assert.equal(delegated, 1)
+
+  const { item } = store.createToken({ name: 'target' })
+  for (const raw of GOLDEN.non_object_bodies) {
+    for (const [method, p] of [
+      ['PUT', '/api/panel/integration/config'],
+      ['POST', '/api/panel/integration/tokens'],
+      ['PATCH', `/api/panel/integration/tokens/${item.id}`],
+    ]) {
+      last = null
+      await handleIntegrationAdminRoute(makeReq({ method, path: p, body: raw }), makeRes(), p, {
+        tokenStore: store,
+        json,
+        readBody,
+      })
+      assert.equal(last?.status, 400, `${method} ${p} body ${raw}`)
+      assert.equal(last.body.error.code, 'invalid_json')
+    }
+  }
+})
+
+test('api-key create/patch without keys:global is judged on the stored key merged with the patch (shared golden)', async () => {
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'unit-secret', env: {} })
+  const scoped = store.createToken({ name: 'scoped', scopes: DEFAULT_INTEGRATION_SCOPES })
+  const global = store.createToken({ name: 'global', scopes: INTEGRATION_SCOPES })
+  const lookups = []
+  const apiKeyStore = {
+    async getByIdAsync(id) {
+      lookups.push(id)
+      const rec = Object.values(GOLDEN.stored_keys).find((k) => k.id === id)
+      return rec ? structuredClone(rec) : null
+    },
+  }
+  const delegated = []
+  const handlePanel = async (req, res, url) => {
+    const body = await req._integrationReadBody(req)
+    delegated.push({ method: req.method, path: url.pathname, body })
+    res._integrationJson(res, req.method === 'POST' ? 201 : 200, { ok: true, item: { id: 'key_out', ...body } })
+    return true
+  }
+  let last = null
+  const json = (_res, status, body) => {
+    last = { status, body }
+  }
+  const handler = createIntegrationHandler({ tokenStore: store, apiKeyStore, handlePanel, json, readBody })
+
+  for (const c of GOLDEN.key_scope_cases) {
+    const existing = c.op === 'patch' ? GOLDEN.stored_keys[c.existing] : null
+    const p = c.op === 'patch' ? `/api/integration/v1/api-keys/${existing.id}` : '/api/integration/v1/api-keys'
+    const tok = c.allow_global ? global.token : scoped.token
+    const before = delegated.length
+    last = null
+    await handler(
+      makeReq({
+        method: c.op === 'patch' ? 'PATCH' : 'POST',
+        path: p,
+        headers: { authorization: `Bearer ${tok}` },
+        body: c.body,
+      }),
+      makeRes(),
+      new URL(`http://127.0.0.1${p}`),
+    )
+    assert.equal(last?.status, c.status, `${c.name}: ${JSON.stringify(last?.body)}`)
+    if (c.code) {
+      assert.equal(last.body.error.code, c.code, c.name)
+      assert.equal(delegated.length, before, `${c.name} must not reach the panel`)
+    } else {
+      assert.equal(delegated.length, before + 1, `${c.name} reaches the panel`)
+    }
+  }
+
+  // Unknown key: 404 before delegation, same message as the panel route
+  last = null
+  await handler(
+    makeReq({
+      method: 'PATCH',
+      path: '/api/integration/v1/api-keys/key_missing',
+      headers: { authorization: `Bearer ${scoped.token}` },
+      body: { name: 'x' },
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/api-keys/key_missing'),
+  )
+  assert.equal(last.status, 404)
+  assert.equal(last.body.error.message, 'api key not found')
+
+  // keys:global PATCH does not need (or read) the stored key
+  const lookupsBefore = lookups.length
+  await handler(
+    makeReq({
+      method: 'PATCH',
+      path: '/api/integration/v1/api-keys/key_missing',
+      headers: { authorization: `Bearer ${global.token}` },
+      body: { name: 'x' },
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/api-keys/key_missing'),
+  )
+  assert.equal(lookups.length, lookupsBefore)
+
+  // Without an apiKeyStore a scoped PATCH fails closed instead of skipping the check
+  const bare = createIntegrationHandler({ tokenStore: store, handlePanel, json, readBody })
+  await bare(
+    makeReq({
+      method: 'PATCH',
+      path: '/api/integration/v1/api-keys/key_pvm',
+      headers: { authorization: `Bearer ${scoped.token}` },
+      body: { name: 'x' },
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/api-keys/key_pvm'),
+  )
+  assert.equal(last.status, 503)
+})
+
+test('scoped PATCH on a real ApiKeyStore + panel handler keeps the stored scope', {
+  skip: !getTestPgUrl(),
+}, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-int-patch-'))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-01.json'),
+    JSON.stringify({ id: 'vm-01', name: 'vm-01', platform: 'anthropic', owner_user_id: null, status: 'stopped' }),
+  )
+  const { db, close } = await openTestDatabase()
+  try {
+    const apiKeyStore = new ApiKeyStore({ db })
+    const tokenStore = new IntegrationTokenStore({ db, hashSecret: 'unit-secret', env: {} })
+    const { token } = tokenStore.createToken({ name: 'scoped', scopes: DEFAULT_INTEGRATION_SCOPES })
+    let last = null
+    const json = (_res, status, body) => {
+      last = { status, body }
+    }
+    const handlePanel = createPanelHandler({
+      getDb: () => db,
+      integrationTokenStore: tokenStore,
+      json,
+      readBody,
+      requireAuth: () => true,
+      cfg: { paths: { project: root, data: root, root } },
+      routingConfig: { concurrency: { default_key_concurrency: 20 } },
+      apiKeyStore,
+    })
+    // Production wiring (server.mjs): the same ApiKeyStore backs the panel and the integration guard.
+    const handleIntegration = createIntegrationHandler({ tokenStore, apiKeyStore, handlePanel, json, readBody })
+    const call = async (method, p, body) => {
+      last = null
+      await handleIntegration(
+        makeReq({ method, path: p, headers: { 'x-integration-token': token }, body }),
+        makeRes(),
+        new URL(`http://127.0.0.1${p}`),
+      )
+      return last
+    }
+
+    const created = await call('POST', '/api/integration/v1/api-keys', {
+      name: 'vm-scoped',
+      group_type: 'anthropic',
+      allowed_vms: ['vm-01'],
+    })
+    assert.equal(created.status, 201, JSON.stringify(created.body))
+    const id = created.body.data.id
+    const tenant = await call('POST', '/api/integration/v1/api-keys', {
+      name: 'tenant',
+      permission_tier: 'tenant',
+      owner_id: 'supplier-a',
+      category: 'all',
+      group_type: 'all',
+    })
+    assert.equal(tenant.status, 201, JSON.stringify(tenant.body))
+
+    for (const body of [{ allowed_vms: [] }, { group_type: 'all' }, { owner_id: 'supplier-a' }]) {
+      const res = await call('PATCH', `/api/integration/v1/api-keys/${id}`, body)
+      assert.ok(res.status === 400 || res.status === 403, `${JSON.stringify(body)} -> ${res.status}`)
+    }
+    const stored = await apiKeyStore.getByIdAsync(id)
+    assert.equal(stored.group_type, 'anthropic')
+    assert.deepEqual(JSON.parse(stored.allowed_vms), ['vm-01'])
+
+    const renamed = await call('PATCH', `/api/integration/v1/api-keys/${id}`, {
+      name: 'renamed',
+      status: 'active',
+      rpm: 30,
+    })
+    assert.equal(renamed.status, 200, JSON.stringify(renamed.body))
+    assert.equal(renamed.body.data.name, 'renamed')
+    assert.deepEqual(renamed.body.data.allowed_vms, ['vm-01'])
+
+    const tenantMove = await call('PATCH', `/api/integration/v1/api-keys/${tenant.body.data.id}`, {
+      owner_id: 'supplier-b',
+    })
+    assert.equal(tenantMove.status, 403)
+    const tenantRename = await call('PATCH', `/api/integration/v1/api-keys/${tenant.body.data.id}`, {
+      name: 't2',
+      rpm: 5,
+    })
+    assert.equal(tenantRename.status, 200, JSON.stringify(tenantRename.body))
+    assert.equal((await apiKeyStore.getByIdAsync(tenant.body.data.id)).owner_id, 'supplier-a')
+  } finally {
+    await close()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
