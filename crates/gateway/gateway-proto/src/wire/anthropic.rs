@@ -7937,7 +7937,9 @@ mod tests {
         assert_eq!(body["content"][1]["type"], "tool_use");
     }
 
-    fn parse_sse_frames(buf: &BytesMut) -> Vec<(String, Value)> {
+    type SseFrames = Vec<(String, Value)>;
+
+    fn parse_sse_frames(buf: &BytesMut) -> SseFrames {
         let sse = std::str::from_utf8(buf).unwrap();
         sse.split("\n\n")
             .filter(|blk| !blk.trim().is_empty())
@@ -8495,7 +8497,7 @@ mod tests {
     #[cfg(test)]
     fn run_anthropic_sse_and_json_4159(
         events: Vec<FlatStreamEvent>,
-    ) -> (Vec<(u64, String)>, Vec<(String, Value)>, Value) {
+    ) -> (Vec<(u64, String)>, SseFrames, Value) {
         let mut enc = AnthropicStreamEncoder::new();
         let mut sse_buf = BytesMut::new();
         let mut collector = FlatResultCollector::new();
