@@ -100,8 +100,9 @@ use gateway_proto::health_probe::{
 use gateway_proto::wire::anthropic::{
     AnthropicCountTokensWireParser, AnthropicResponseRenderer, AnthropicStreamEncoder,
     AnthropicWireParser, assemble_native_anthropic_message_from_sse, detect_warmup_intercept,
-    finalize_native_anthropic_json, format_warmup_sse, record_anthropic_signature_owner,
-    render_anthropic_count_tokens, warmup_mock_message,
+    finalize_native_anthropic_json, format_warmup_sse, mark_advisor_encrypted_content_invalid,
+    record_advisor_block_owner, record_anthropic_signature_owner, render_anthropic_count_tokens,
+    warmup_mock_message,
 };
 use gateway_proto::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
 use gateway_proto::wire::gemini::{
@@ -2381,6 +2382,9 @@ fn decode_nonstreaming_upstream_json(
                         | "text_editor_code_execution_tool_result"
                         | "tool_search_tool_result"
                         | "mcp_tool_result" => {
+                            if let Some(acct) = origin_account_id.filter(|a| !a.is_empty()) {
+                                record_advisor_block_owner(blk, acct.as_str());
+                            }
                             out.push(FlatStreamEvent::SealedThinking {
                                 index: idx,
                                 sealed: SealedBlob::Opaque {
@@ -6191,8 +6195,12 @@ fn run_sanitizer_with_prefix_cache(
                 slot_ctx.official_passthrough && !slot_ctx.fixed_official,
                 false,
             );
+            // Advisor history strips (forced retry, invalid / foreign `encrypted_content`) bypass
+            // the prefix cache: a cached pre-strip turn would otherwise restore the dropped blob.
+            let advisor_strip = slot_ctx.needs_advisor_strip
+                || gateway_sanitize::anthropic::advisor_history_needs_strip(draft, slot_ctx);
             let scoped_key = session_seed
-                .filter(|s| !s.is_empty() && !slot_ctx.slot_switched)
+                .filter(|s| !s.is_empty() && !slot_ctx.slot_switched && !advisor_strip)
                 .map(|seed| {
                     let key_scope = if api_key_id.is_empty() {
                         "anon"
@@ -9426,6 +9434,7 @@ impl FailoverRunner {
                     .as_ref()
                     .is_some_and(|v| v.fingerprint_machine_id.is_some() || v.virtual_cwd.is_some()),
                 needs_signature_strip: session_purified,
+                needs_advisor_strip: false,
                 sticky_rejected_betas: self.sticky_rejected_betas_for(account_id.as_str()),
                 tool_id_seed: vm_rec
                     .as_ref()
@@ -9569,6 +9578,7 @@ impl FailoverRunner {
             let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
             let mut thinking_sig_retried = false;
+            let mut advisor_result_retried = false;
             let mut excluded_sub_keys: HashSet<String> = HashSet::new();
             let max_sub_key_retries = ep_rec
                 .as_ref()
@@ -9622,6 +9632,7 @@ impl FailoverRunner {
                     .sticky_rejected_betas
                     .extend_from_slice(&count_tokens_rejected_betas);
                 slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
+                slot_ctx.needs_advisor_strip = advisor_result_retried;
                 anthropic_sanitizer_cfg.preserve_thinking_signatures =
                     preserve_thinking_signatures && !thinking_sig_retried;
                 let make_pre_dispatch_log_snap =
@@ -10791,6 +10802,45 @@ impl FailoverRunner {
                         &err_text,
                     ) {
                         thinking_sig_retried = true;
+                        continue;
+                    }
+
+                    // Anthropic `Advisor tool result content could not be processed` 400 (foreign /
+                    // corrupted / replayed advisor `encrypted_content`): mark every replayed advisor
+                    // blob invalid and retry once on the same slot with advisor history stripped.
+                    if matches!(
+                        target_channel,
+                        TargetChannel::CcNativeCrag
+                            | TargetChannel::CcNativeShm
+                            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                    ) && !advisor_result_retried
+                        && is_advisor_tool_result_unprocessable_400(up_status, &err_text)
+                    {
+                        advisor_result_retried = true;
+                        let mut marked = 0usize;
+                        for item in &shared_flat.items {
+                            if let FlatBlock::Thinking {
+                                sealed:
+                                    Some(SealedBlob::Opaque {
+                                        proto: VendorProto::Anthropic,
+                                        payload,
+                                    }),
+                                ..
+                            } = &item.block
+                            {
+                                if let Some(enc) = gateway_proto::wire::anthropic::advisor_redacted_encrypted_content(payload) {
+                                    mark_advisor_encrypted_content_invalid(enc);
+                                    marked += 1;
+                                }
+                            }
+                        }
+                        tracing::warn!(
+                            request_id = %ctx.request_id,
+                            env_id = %node.node_id,
+                            account_id = %account_id,
+                            marked_invalid = marked,
+                            "anthropic advisor tool result unprocessable; retrying once on same slot with advisor history stripped"
+                        );
                         continue;
                     }
 
@@ -17884,6 +17934,15 @@ fn should_repair_thinking_signature(
         && is_invalid_thinking_signature_400(status, body_text)
 }
 
+fn is_advisor_tool_result_unprocessable_400(status: StatusCode, body_text: &str) -> bool {
+    if status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let lower = body_text.to_ascii_lowercase();
+    lower.contains("advisor tool result content could not be processed")
+        || (lower.contains("advisor_tool_result") && lower.contains("could not be processed"))
+}
+
 fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
     status == StatusCode::BAD_REQUEST
         && body_text
@@ -20059,6 +20118,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn advisor_strip_bypasses_sanitizer_prefix_cache_after_blob_invalidation() {
+        let enc = "enc_adv_prefix_cache_owner_a_0001";
+        gateway_proto::wire::anthropic::record_advisor_encrypted_content_owner(enc, "cache-a");
+        let body = json!({
+            "model":"claude-sonnet-5-5", "max_tokens":2048,
+            "messages":[
+                {"role":"user","content":"hello"},
+                {"role":"assistant","content":[
+                    {"type":"server_tool_use","id":"srvtoolu_cache","name":"advisor","input":{}},
+                    {"type":"advisor_tool_result","tool_use_id":"srvtoolu_cache",
+                     "content":{"type":"advisor_redacted_result","encrypted_content":enc}},
+                    {"type":"text","text":"answer"}
+                ]},
+                {"role":"user","content":"continue"}
+            ]
+        });
+        let parsed = Arc::new(
+            parse_normalized_for_endpoint(
+                &InboundEndpointKind::AnthropicMessages,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap(),
+        );
+        let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-cache");
+        ctx.account_id = "cache-a".into();
+        let run = |ctx: &SlotContext| {
+            let mut draft = AttemptDraft::from_shared(parsed.clone());
+            let pending = run_sanitizer_with_prefix_cache(
+                &cache,
+                ctx.channel,
+                &mut draft,
+                ctx,
+                &AnthropicSanitizerConfig::default(),
+                &GeminiWafConfig::default(),
+                "key",
+                Some("adv-cache"),
+                1,
+            )
+            .unwrap();
+            if let Some((kind, mut commit)) = pending {
+                assert!(
+                    cache
+                        .lock()
+                        .unwrap()
+                        .confirm_for_channel(kind, &mut commit, 1, None)
+                );
+            }
+            serde_json::to_string(&CcNativeBuilder::new().fill(&draft, ctx).unwrap().payload)
+                .unwrap()
+        };
+        // 1. Same-account turns: advisor pair replayed and committed to the prefix cache.
+        assert!(run(&ctx).contains(enc));
+        assert!(run(&ctx).contains(enc));
+        // 2. Forced 1-shot retry strip must not be undone by the cached prefix.
+        ctx.needs_advisor_strip = true;
+        let forced = run(&ctx);
+        assert!(!forced.contains(enc) && !forced.contains("srvtoolu_cache"));
+        assert!(forced.contains("answer"));
+        // 3. After the 400 marks the blob invalid, follow-up turns keep stripping it.
+        ctx.needs_advisor_strip = false;
+        gateway_proto::wire::anthropic::mark_advisor_encrypted_content_invalid(enc);
+        let follow_up = run(&ctx);
+        assert!(
+            !follow_up.contains(enc) && !follow_up.contains("srvtoolu_cache"),
+            "cached pre-strip prefix must not restore an invalidated advisor blob: {follow_up}"
+        );
+        assert!(follow_up.contains("answer"));
     }
 
     #[test]
@@ -24807,6 +24938,266 @@ mod tests {
 
         srv_a.abort();
         srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn anthropic_advisor_result_unprocessable_400_self_heals_on_same_slot_without_session_ban()
+     {
+        use http_body_util::BodyExt;
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct RecordingBanGate {
+            bans: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl gateway_risk::PreDispatchGate for RecordingBanGate {
+            async fn evaluate(
+                &self,
+                _: &gateway_risk::PreDispatchInput<'_>,
+            ) -> Result<PreDispatchDecision, gateway_risk::RiskError> {
+                Ok(PreDispatchDecision::Allow)
+            }
+            async fn record_upstream_400_refusal_or_session_ban(
+                &self,
+                _: &gateway_store::RiskPrincipal,
+                request_id: &str,
+                http_status: u16,
+                error_code: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<gateway_store::BanRecord>, gateway_risk::RiskError> {
+                self.bans
+                    .lock()
+                    .unwrap()
+                    .push(format!("{request_id}:{http_status}:{error_code:?}"));
+                Ok(None)
+            }
+        }
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        const ENC: &str = "enc_adv_e2e_unprocessable_blob_0001";
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let (base_url, srv_handle) = spawn_qa_mock_server(move |req| {
+            let cap = Arc::clone(&cap_srv);
+            async move {
+                let body_bytes = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .unwrap_or_default();
+                let n = {
+                    let mut guard = cap.lock().unwrap();
+                    guard.push(String::from_utf8_lossy(&body_bytes).into_owned());
+                    guard.len()
+                };
+                if n == 1 {
+                    http::Response::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Advisor tool result content could not be processed."}}"#,
+                        )))
+                        .unwrap()
+                } else {
+                    let ok_sse = concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_adv_heal\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ADVISOR_HEALED_OK\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(http_body_util::Full::new(Bytes::from(ok_sse)))
+                        .unwrap()
+                }
+            }
+        })
+        .await;
+
+        let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        eng.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-adv-heal"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("api_endpoint:ant-adv"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ant-adv"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    queue_wait_ms: 0,
+                    recovery_wait_ms: 0,
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("api_endpoint:ant-adv"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ant-adv"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                        prompt_mask_override: None,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: json!({
+                "failover": { "max_account_switches": 1 },
+                "anthropic": { "official_cc_passthrough_enabled": false }
+            }),
+            endpoints: vec![make_qa_endpoint("ant-adv", &base_url, "anthropic", true)],
+        });
+        let gate = Arc::new(RecordingBanGate {
+            bans: Mutex::new(Vec::new()),
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&eng),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            gate.clone(),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet.clone(),
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+
+        let body = json!({
+            "model": "claude-sonnet-5-5",
+            "stream": true,
+            "max_tokens": 64,
+            "tools": [{"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"}],
+            "messages": [
+                {"role": "user", "content": "plan it"},
+                {"role": "assistant", "content": [
+                    {"type": "server_tool_use", "id": "srvtoolu_01AdvHealPairIdAAAAAAA", "name": "advisor", "input": {}},
+                    {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_01AdvHealPairIdAAAAAAA",
+                     "content": {"type": "advisor_redacted_result", "encrypted_content": ENC}},
+                    {"type": "text", "text": "KEEP_PRIOR_ANSWER"}
+                ]},
+                {"role": "user", "content": "continue"}
+            ]
+        });
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-adv-heal"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak-adv-heal"),
+                    status: CompactString::const_new("active"),
+                    tier_policy: Some(json!({ "category": "api" })),
+                    allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                    ..Default::default()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let mut stream_resp = match out {
+            UnifiedExecutionOutcome::Stream(s) => s,
+            other => panic!("expected healed Stream 200 OK, got {other:?}"),
+        };
+        assert_eq!(stream_resp.status, StatusCode::OK);
+        let mut raw_collected = Vec::new();
+        while let Some(chunk) = stream_resp.body_rx.recv().await {
+            raw_collected.extend_from_slice(&chunk);
+        }
+        assert!(String::from_utf8_lossy(&raw_collected).contains("ADVISOR_HEALED_OK"));
+
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "expected 1 failing + 1 healed same-slot hop");
+        assert!(
+            reqs[0].contains(ENC),
+            "first hop must replay the advisor blob"
+        );
+        assert!(
+            !reqs[1].contains(ENC) && !reqs[1].contains("srvtoolu_01AdvHealPairIdAAAAAAA"),
+            "healed hop must strip the advisor pair: {}",
+            reqs[1]
+        );
+        assert!(reqs[1].contains("KEEP_PRIOR_ANSWER"));
+        assert!(
+            gate.bans.lock().unwrap().is_empty(),
+            "advisor self-heal must not write a 10m session ban"
+        );
+        assert!(
+            !gateway_proto::wire::anthropic::advisor_encrypted_content_allowed_on_account(
+                ENC, "", false
+            )
+        );
+        assert!(is_advisor_tool_result_unprocessable_400(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"messages.1.content.1: advisor_tool_result content could not be processed"}}"#
+        ));
+        assert!(!is_advisor_tool_result_unprocessable_400(
+            StatusCode::BAD_GATEWAY,
+            "Advisor tool result content could not be processed."
+        ));
+
+        srv_handle.abort();
     }
 
     #[tokio::test]
