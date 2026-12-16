@@ -2570,6 +2570,8 @@ mod tests {
                     filename: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 }],
                 is_error: false,
                 loaded_tools: vec![],

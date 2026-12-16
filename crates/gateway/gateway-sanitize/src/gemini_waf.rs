@@ -4773,6 +4773,8 @@ fn extract_or_fold_user_data_urls<'a>(
                     filename: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 });
                 buf.push_str(&format!(
                     "[inline {mime} data attached as media #{media_num}]"
@@ -9645,6 +9647,8 @@ mod tests {
                     filename: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 }),
                 block_boundary: true,
                 cache_ttl: None,
@@ -12230,6 +12234,8 @@ mod tests {
                     detail: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 }),
                 block_boundary: true,
                 cache_ttl: None,

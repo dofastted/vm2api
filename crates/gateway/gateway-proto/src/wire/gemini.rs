@@ -36,9 +36,9 @@ use compact_str::CompactString;
 use gateway_ir::{
     CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectiveOrigin, DirectivePos,
     DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent,
-    FlatToolDef, FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, OfficialHarnessKind,
-    RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice, VendorProto,
-    VendorSignature, WireProtocol,
+    FlatToolDef, FlatUsage, FlatVideoMetadata, MediaSource, NormalizedFlatRequest,
+    OfficialHarnessKind, RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice,
+    VendorProto, VendorSignature, WireProtocol, media_kind_from_mime,
 };
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -1768,19 +1768,6 @@ fn extract_gemini_part_signature(
     Some(VendorSignature::new(VendorProto::Gemini, owner, sig_raw))
 }
 
-fn media_kind_from_mime(mime: &str) -> MediaKind {
-    let lower = mime.trim().to_ascii_lowercase();
-    if lower.starts_with("image/") {
-        MediaKind::Image
-    } else if lower.starts_with("audio/") {
-        MediaKind::Audio
-    } else if lower.starts_with("video/") {
-        MediaKind::Video
-    } else {
-        MediaKind::Document
-    }
-}
-
 /// Unwraps Gemini `functionResponse.response` (`{"result": s}` / `{"error": s}` -> `(s, is_error)`).
 fn unwrap_gemini_function_response(resp_val: Option<&Value>) -> (String, bool) {
     let Some(v) = resp_val else {
@@ -2177,6 +2164,8 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
             filename: None,
             context: None,
             citations: None,
+            video_metadata: parse_part_video_metadata(pobj),
+            media_resolution: parse_part_media_resolution(pobj),
         });
     }
     if let Some(fd_val) = pobj
@@ -2208,10 +2197,51 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
                 filename: None,
                 context: None,
                 citations: None,
+                video_metadata: parse_part_video_metadata(pobj),
+                media_resolution: parse_part_media_resolution(pobj),
             });
         }
     }
     None
+}
+
+/// Part-level Gemini `videoMetadata` / `video_metadata` (`startOffset`, `endOffset`, `fps`).
+pub(crate) fn parse_part_video_metadata(pobj: &Map<String, Value>) -> Option<FlatVideoMetadata> {
+    let vm = pobj
+        .get("videoMetadata")
+        .or_else(|| pobj.get("video_metadata"))?
+        .as_object()?;
+    let offset = |camel: &str, snake: &str| {
+        vm.get(camel)
+            .or_else(|| vm.get(snake))
+            .and_then(|v| match v {
+                Value::String(s) => Some(CompactString::from(s.trim())),
+                Value::Number(n) => Some(CompactString::from(format!("{n}s"))),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+    };
+    let meta = FlatVideoMetadata {
+        start_offset: offset("startOffset", "start_offset"),
+        end_offset: offset("endOffset", "end_offset"),
+        fps: vm.get("fps").and_then(|v| match v {
+            Value::Number(n) => Some(n.clone()),
+            _ => None,
+        }),
+    };
+    (!meta.is_empty()).then_some(meta)
+}
+
+/// Part-level Gemini `mediaResolution` / `media_resolution` (string enum or `{level}` object).
+pub(crate) fn parse_part_media_resolution(pobj: &Map<String, Value>) -> Option<Value> {
+    pobj.get("mediaResolution")
+        .or_else(|| pobj.get("media_resolution"))
+        .filter(|v| match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => false,
+        })
+        .cloned()
 }
 
 fn parse_gemini_tools(

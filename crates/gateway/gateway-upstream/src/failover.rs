@@ -66,6 +66,8 @@ pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
 pub const DEFAULT_MAX_ACCOUNTS_PER_REQUEST: usize = 4;
 pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
 pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
+/// Gemini sampling/encoding of `video/*` input delays the first byte far beyond text turns.
+pub const GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER: u64 = 2;
 pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
@@ -379,6 +381,20 @@ impl FailoverConfig {
         (fb, idle)
     }
 
+    /// Video-weighted Gemini first-byte budget: a turn carrying `video/*` media gets
+    /// `GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER`x the resolved budget (e.g. 180s -> 360s), capped at
+    /// `STREAM_IDLE_TIMEOUT_MAX_MS`; anything else keeps the configured budget unchanged.
+    pub fn weight_gemini_first_byte_ms(first_byte_ms: u64, has_video: bool) -> u64 {
+        if has_video {
+            first_byte_ms
+                .saturating_mul(GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER)
+                .min(STREAM_IDLE_TIMEOUT_MAX_MS)
+                .max(first_byte_ms)
+        } else {
+            first_byte_ms
+        }
+    }
+
     /// Resolve `max_account_switches` for Gemini: inherit `settings/pool` (`routing.failover`)
     /// as SSOT, allowing an explicit non-null `routing.gemini.failover.max_account_switches` override.
     pub fn resolve_gemini_max_switches(&self, routing: &serde_json::Value) -> usize {
@@ -531,6 +547,8 @@ pub struct FailoverRunner {
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
+    codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
+    codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     config: FailoverConfig,
 }
 
@@ -608,6 +626,8 @@ impl FailoverRunner {
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
+            codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
+            codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             config,
         }
     }
@@ -664,6 +684,14 @@ impl FailoverRunner {
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
         &self.gemini_session_presets
+    }
+
+    pub fn codex_file_registry(&self) -> &Arc<crate::codex_uds::CodexFileOwnershipRegistry> {
+        &self.codex_files
+    }
+
+    pub fn codex_realtime_registry(&self) -> &Arc<crate::codex_uds::CodexRealtimeCallRegistry> {
+        &self.codex_realtime
     }
 
     /// Resolves prompt cache TTL following Node SSOT (`src/lib/protocol/cache-ttl.mjs`):

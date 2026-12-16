@@ -466,6 +466,18 @@ fn inbound_body_has_tools(val: &Value) -> bool {
     }
 }
 
+/// `true` when the attempt carries `video/*` media (top-level or inside a tool result); used to
+/// weight the Gemini first-byte budget for slow video sampling.
+fn draft_has_video(draft: &AttemptDraft) -> bool {
+    draft.items().iter().any(|it| match &it.block {
+        FlatBlock::Media(m) => m.kind == gateway_ir::MediaKind::Video,
+        FlatBlock::ToolResult { attachments, .. } => attachments
+            .iter()
+            .any(|m| m.kind == gateway_ir::MediaKind::Video),
+        _ => false,
+    })
+}
+
 const MAX_PREV_RESPONSES: usize = 2_048;
 const PREV_RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -8558,23 +8570,77 @@ impl FailoverRunner {
             .clone()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
+        // Codex uploaded `file_id` ownership & account stickiness:
+        // 1) Reject cross-tenant references to tracked `file_id`s with 403 before any scheduling.
+        // 2) Pin same-tenant Codex requests back to the uploading account so OpenAI `file_id`
+        //    resolves on the same account without bypassing pool/tenant/model policies.
+        let mut file_pinned_node_key: Option<NodeKey> = None;
+        for fid in crate::codex_uds::extract_referenced_file_ids(&inbound_body_json) {
+            match self
+                .codex_file_registry()
+                .lookup_checked(&fid, ctx.api_key.id.as_str())
+            {
+                crate::codex_uds::CodexFileLookupResult::NotTracked => {}
+                crate::codex_uds::CodexFileLookupResult::ForbiddenOwner => {
+                    let err = CanonicalStreamError {
+                        code: CompactString::const_new("file_access_denied"),
+                        message: format!(
+                            "Referenced file_id '{fid}' does not belong to this API key"
+                        ),
+                        status: 403,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    };
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &err,
+                    )));
+                }
+                crate::codex_uds::CodexFileLookupResult::Owned(rec) => {
+                    if let Some(ref existing) = file_pinned_node_key {
+                        if *existing != rec.node_key {
+                            let err = CanonicalStreamError {
+                                code: CompactString::const_new("conflicting_file_accounts"),
+                                message: "Referenced file_ids belong to different Codex accounts and cannot be combined in one request".to_owned(),
+                                status: 400,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            };
+                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &err,
+                            )));
+                        }
+                    } else {
+                        file_pinned_node_key = Some(rec.node_key);
+                    }
+                }
+            }
+        }
+        let active_file_pin = if model_family == ModelFamily::Openai {
+            file_pinned_node_key
+        } else {
+            None
+        };
+
         let pinned_node_key = if panel_diagnostics {
             resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
         } else {
             None
         };
-        let effective_node_cap = if pinned_node_key.is_some() {
+        let effective_node_cap = if pinned_node_key.is_some() || active_file_pin.is_some() {
             1
         } else {
             account_cap.min(max_switches.saturating_add(1))
         };
-        let max_attempts = if pinned_node_key.is_some() {
+        let max_attempts = if pinned_node_key.is_some() || active_file_pin.is_some() {
             1
         } else {
             eff_cfg.max_total_attempts.max(1)
         };
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
+                && active_file_pin.is_none()
                 && distinct_count < effective_node_cap
                 && Instant::now() < deadline
         };
@@ -8714,7 +8780,7 @@ impl FailoverRunner {
          -> AcquireRequest {
             let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
                 ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
-            let allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
+            let mut allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
                 || pool_binding_mode == PoolBindingMode::StrictPool
                 || !allowed_pool_ids.is_empty()
             {
@@ -8729,6 +8795,19 @@ impl FailoverRunner {
                     self.fleet_store().as_ref(),
                 )
             };
+            if pinned_node_key.is_none() {
+                if let Some(ref file_nk) = active_file_pin {
+                    if allowed_node_keys.is_empty() {
+                        allowed_node_keys.push(file_nk.clone());
+                    } else if allowed_node_keys.contains(file_nk) {
+                        allowed_node_keys.retain(|nk| nk == file_nk);
+                    } else {
+                        allowed_node_keys = vec![CompactString::const_new(
+                            gateway_store::NO_ELIGIBLE_NODE_SENTINEL,
+                        )];
+                    }
+                }
+            }
             let (sched_owner_id, strict_tenant_only) =
                 ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
             let mut allowed_models = ctx.api_key.effective_scheduler_allowed_models(sched_model);
@@ -14628,11 +14707,13 @@ impl FailoverRunner {
         {
             let (fb, idle) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
             // `timeout-scope.mjs`: long-context turns get a larger first-byte budget (never
-            // below the configured value).
+            // below the configured value), and video turns get the 2x video weight on top.
             let tokens =
                 crate::gemini_timeout_scope::estimate_input_tokens_from_raw(ctx.raw_body.as_ref());
+            let adaptive_fb =
+                crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens);
             (
-                crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens),
+                FailoverConfig::weight_gemini_first_byte_ms(adaptive_fb, draft_has_video(draft)),
                 idle,
             )
         } else {
@@ -17948,6 +18029,83 @@ fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gemini first-byte weighting: every inbound wire's real video shape (Gemini `inlineData`
+    /// / `fileData`, Chat `video_url`, Responses `input_file` video, tool-result video) flags the
+    /// attempt as video; audio-only and image turns keep the unweighted 180s-class budget.
+    #[test]
+    fn draft_has_video_detects_video_from_every_inbound_wire_shape() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::gemini::GeminiWireParser;
+        use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let headers = HeaderMap::new();
+        let has_video = |norm: NormalizedFlatRequest| {
+            draft_has_video(&AttemptDraft::from_shared(Arc::new(norm)))
+        };
+        let gem = |parts: Value| {
+            GeminiWireParser::new(Some("gemini-3-flash".to_owned()), false)
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({"contents": [{"role": "user", "parts": parts}]}))
+                        .unwrap(),
+                    &headers,
+                )
+                .unwrap()
+        };
+        let chat = |content: Value| {
+            OpenAiChatWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({"model": "gemini-3-flash",
+                        "messages": [{"role": "user", "content": content}]}))
+                    .unwrap(),
+                    &headers,
+                )
+                .unwrap()
+        };
+        let resp = |input: Value| {
+            OpenAiResponsesWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({"model": "gemini-3-flash", "input": input}))
+                        .unwrap(),
+                    &headers,
+                )
+                .unwrap()
+        };
+
+        assert!(has_video(gem(
+            json!([{"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}])
+        )));
+        assert!(has_video(gem(
+            json!([{"fileData": {"mimeType": "video/webm", "fileUri": "https://e.test/v.webm"}}])
+        )));
+        assert!(has_video(chat(
+            json!([{"type": "video_url", "video_url": {"url": "https://e.test/v.mp4"}}])
+        )));
+        assert!(has_video(chat(
+            json!([{"type": "file", "file": {"file_data": "data:video/mp4;base64,AAAA"}}])
+        )));
+        assert!(has_video(resp(
+            json!([{"type": "message", "role": "user", "content": [
+                {"type": "input_file", "filename": "clip.mov", "file_id": "file_v"}
+            ]}])
+        )));
+        assert!(has_video(resp(json!([
+            {"type": "function_call", "call_id": "c1", "name": "cam", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_file", "file_data": "data:video/mp4;base64,AAAA"}
+            ]}
+        ]))));
+
+        assert!(!has_video(gem(
+            json!([{"inlineData": {"mimeType": "audio/wav", "data": "AAAA"}}])
+        )));
+        assert!(!has_video(chat(json!([
+            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]))));
+        assert!(!has_video(resp(json!("plain text"))));
+    }
 
     /// The conversion encoder is the path a Responses stream actually takes today (the raw
     /// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both

@@ -3867,6 +3867,8 @@ mod tests {
                 filename: None,
                 context: None,
                 citations: None,
+                video_metadata: None,
+                media_resolution: None,
             }),
             block_boundary: true,
             cache_ttl: None,
@@ -7217,6 +7219,20 @@ mod tests {
         assert_eq!(eff.stream_idle_timeout_ms, 240_000);
         assert_eq!(eff.delivery_mode, SseMode::Verified);
         assert_eq!(eff.resolve_gemini_timeouts_ms(&routing), (90_000, 150_000));
+        // Video turns double the resolved first-byte budget (180s baseline -> 360s), capped at
+        // the 1h ceiling; non-video turns keep the configured budget byte-for-byte.
+        assert_eq!(
+            FailoverConfig::weight_gemini_first_byte_ms(180_000, false),
+            180_000
+        );
+        assert_eq!(
+            FailoverConfig::weight_gemini_first_byte_ms(180_000, true),
+            360_000
+        );
+        assert_eq!(
+            FailoverConfig::weight_gemini_first_byte_ms(STREAM_IDLE_TIMEOUT_MAX_MS, true),
+            STREAM_IDLE_TIMEOUT_MAX_MS
+        );
         assert_eq!(eff.resolve_gemini_max_switches(&routing), 2);
         // Without `gemini.pool.first_byte_timeout_ms`, Gemini waits the 180s pool default, not
         // the generic 600s `failover.first_byte_timeout_ms`.
