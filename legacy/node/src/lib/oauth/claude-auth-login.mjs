@@ -2,7 +2,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { inspectContainer } from '../vm/vm-runtime.mjs'
 import { execCapture, inspectContainerOrNull } from '../cluster/docker-remote.mjs'
-import { isCustomOsSlot, resolveHostSharedStoreDir, validateReadOnlyNoFollowPath } from '../vm/custom-os-runtime.mjs'
+import {
+  CUSTOM_OS_STORE_GUEST_DIR,
+  isCustomOsSlot,
+  resolveHostSharedStoreDir,
+  validateReadOnlyNoFollowPath,
+} from '../vm/custom-os-runtime.mjs'
+import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { resolveActiveCragClaude } from '../vm/slot-engine.mjs'
 import { slotExecCmd, slotExecContainer } from '../vm/slot-exec.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
@@ -150,6 +156,15 @@ function verifySharedStoreAuthClaude(projectRoot, vm, opts = null) {
 /** Login and operations select the same native CLI, never a PATH alias. */
 export function resolveAuthLoginClaude(vm, opts = null) {
   const host = slotHost(vm)
+  // Custom-erofs (crag-debian13) KVM guests — local or on a cluster node —
+  // execute native claude through the read-only shared store symlink
+  // (`/opt/kin/store/claude/current`). Cluster slots otherwise resolve through
+  // `slotHost().bakedKernel` to `/opt/kin-live/...`, a path custom-erofs
+  // guests do not have, so login readiness would fail with claude_cli_missing.
+  if (isCustomOsSlot(vm, opts) && isKvmRuntime(vm)) {
+    const storeGuestDir = String(opts?.storeGuestDir || CUSTOM_OS_STORE_GUEST_DIR).replace(/\/+$/, '')
+    return `${storeGuestDir}/claude/current`
+  }
   return resolveActiveCragClaude(opts?.projectRoot || '', vm, {
     ...(opts && typeof opts === 'object' ? opts : {}),
     bakedKernel: host.bakedKernel,

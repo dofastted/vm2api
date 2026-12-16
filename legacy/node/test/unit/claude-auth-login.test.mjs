@@ -409,6 +409,15 @@ test('auth readiness stages and resolves dynamic 2.1.337 Claude binary on fresh 
     resolveAuthLoginClaude({ id: 'vm-node', node_id: 'node-a', runtime: { arch } }, { projectRoot: root }),
     '/opt/kin-live/crag-v2/claude-code-2.1.337/claude',
   )
+
+  // 5. Cluster custom-erofs KVM slot -> shared-store symlink (custom-erofs guests have no /opt/kin-live)
+  assert.equal(
+    resolveAuthLoginClaude(
+      { id: 'vm-node-kvm', node_id: 'node-a', kernel: 'crag-debian13', runtime: { arch, type: 'kvm' } },
+      { projectRoot: root },
+    ),
+    '/opt/kin/store/claude/current',
+  )
 })
 
 test('assertAuthLoginReady passes a 30s timeoutMs to execCapture instead of the 10s default', async (t) => {
