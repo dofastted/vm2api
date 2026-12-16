@@ -269,7 +269,7 @@ pub fn models_dev_apply(
             {
                 tracing::warn!(error = %e, "[pricing] models.dev snapshot not persisted");
             }
-            let prefixes = vec!["settings".to_owned()];
+            let prefixes = vm2_store::cache::table_prefixes(&["settings"]);
             let _ = gw
                 .cache
                 .invalidate_prefixes_async(&prefixes, Some("models_dev_sync"))
@@ -338,7 +338,7 @@ impl PanelPrices {
     fn invalidate_settings_cache(&self) {
         let gw = Arc::clone(&self.gateway_store);
         tokio::spawn(async move {
-            let prefixes = vec!["settings".to_owned()];
+            let prefixes = vm2_store::cache::table_prefixes(&["settings"]);
             let _ = gw
                 .cache
                 .invalidate_prefixes_async(&prefixes, Some("pricing_update"))

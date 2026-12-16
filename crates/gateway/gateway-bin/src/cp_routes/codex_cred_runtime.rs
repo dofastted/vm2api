@@ -441,7 +441,7 @@ impl GatewaySlotCredRuntime {
         let store = Arc::clone(&self.gateway_store);
         let reason_s = reason.to_owned();
         tokio::spawn(async move {
-            let prefixes = vec!["vms".to_owned(), "codex_slot_runtime".to_owned()];
+            let prefixes = vm2_store::cache::topology_prefixes(&["vms", "codex_slot_runtime"]);
             let _ = store
                 .cache
                 .invalidate_prefixes_async(&prefixes, Some(&reason_s))
@@ -1358,7 +1358,7 @@ impl GatewaySlotPatchRuntime {
         let store = Arc::clone(&self.gateway_store);
         let reason_s = reason.to_owned();
         tokio::spawn(async move {
-            let prefixes = vec!["vms".to_owned(), "scheduler_pools".to_owned()];
+            let prefixes = vm2_store::cache::topology_prefixes(&["vms", "scheduler_pools"]);
             let _ = store
                 .cache
                 .invalidate_prefixes_async(&prefixes, Some(&reason_s))

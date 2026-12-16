@@ -3360,6 +3360,83 @@ impl GatewayCache {
         (removed, l2_ok)
     }
 
+    /// Control-plane write fan-out. Synchronously drops `keys` / `prefixes` from L1 + negative L1
+    /// and notifies listeners (auth snapshots, metadata wake, …); with Redis configured they stay
+    /// marked pending, so no L2 read can serve the pre-write value, until a spawned task completes
+    /// the Redis DEL / epoch INCR and broadcasts to peers (Redis Pub/Sub, PG NOTIFY fallback; keys
+    /// whose Redis DEL failed also go out as `bypass_l2_keys`). Outside a Tokio runtime only the
+    /// local part runs; pending bumps then flush on the next L2 read.
+    pub fn invalidate_and_publish(
+        self: &Arc<Self>,
+        keys: Vec<String>,
+        prefixes: Vec<String>,
+        reason: Option<&str>,
+        db: Option<StoreDatabase>,
+    ) -> usize {
+        let keys: Vec<String> = keys
+            .into_iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let mut removed = 0usize;
+        if !keys.is_empty() {
+            {
+                let _g = self.l1_invalidation_gate.write();
+                self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+                for k in &keys {
+                    removed += usize::from(self.l1.remove(k).is_some());
+                    removed += usize::from(self.neg_l1.remove(k).is_some());
+                    if let Some(hash) = k.strip_prefix("apikey:auth:") {
+                        removed += usize::from(self.neg_l1.remove(hash).is_some());
+                    }
+                    removed += self.mark_key_invalidation_pending_locked(k, &[]);
+                }
+            }
+            self.invalidations.fetch_add(1, Ordering::Relaxed);
+        }
+        removed += self
+            .invalidate_prefixes_internal(&prefixes, reason, self.is_redis_configured())
+            .0;
+        // Keys notify listeners with their own namespace (`apikey:auth:`, `entity:user:id:`, …).
+        let key_namespaces: Vec<String> = keys
+            .iter()
+            .filter_map(|k| Self::extract_key_prefixes(k, &[]).pop())
+            .filter(|p| !prefixes.contains(p))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !key_namespaces.is_empty() {
+            let listeners = self.listeners.read().clone();
+            for listener in listeners {
+                listener(&key_namespaces, reason);
+            }
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let cache = Arc::clone(self);
+            handle.spawn(async move {
+                cache.flush_all_pending_invalidations().await;
+                let bypass: Vec<String> = {
+                    let pending = cache.pending_key_invalidations.lock();
+                    keys.iter()
+                        .filter(|k| pending.contains(k))
+                        .cloned()
+                        .collect()
+                };
+                cache
+                    .publish_invalidation_payload(
+                        &keys,
+                        &prefixes,
+                        &bypass,
+                        false,
+                        &[],
+                        db.as_ref(),
+                    )
+                    .await;
+            });
+        }
+        removed
+    }
+
     fn evict_l1_by_prefix(&self, prefix: &str) -> usize {
         if prefix.is_empty() {
             return 0;
