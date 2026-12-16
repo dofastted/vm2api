@@ -5,6 +5,7 @@
 
 use super::regex_check::assert_safe_tool_description_regex;
 use super::tz::valid_timezone;
+use crate::config::{DEFAULT_MAX_ACCOUNTS_PER_REQUEST, MAX_ACCOUNTS_PER_REQUEST};
 use crate::jscompat_local::number::{is_integer, is_safe_integer, js_max, js_min, math_round};
 use crate::jscompat_local::string::{js_lower, js_trim, utf16_len, utf16_prefix};
 use crate::jscompat_local::value::{
@@ -112,13 +113,18 @@ pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-/// core/config.mjs:18 `maxAccountsPerRequest`.
+/// Mirror `maxAccountsPerRequest` in core/config.mjs for legacy switch-only configs.
 pub fn max_accounts_per_request(failover: Js<'_>) -> f64 {
     let cap = to_number(prop(failover, "max_accounts_per_request"));
-    if !is_safe_integer(cap) || cap <= 0.0 {
-        return 3.0;
+    if is_safe_integer(cap) && cap > 0.0 {
+        return cap.min(MAX_ACCOUNTS_PER_REQUEST);
     }
-    cap.min(3.0)
+    let switches = to_number(prop(failover, "max_account_switches"));
+    if switches.is_finite() && switches >= 0.0 {
+        (switches.floor() + 1.0).min(MAX_ACCOUNTS_PER_REQUEST)
+    } else {
+        DEFAULT_MAX_ACCOUNTS_PER_REQUEST
+    }
 }
 
 /// protocol/codex-route.mjs:75 `normalizeInferenceWebsocket`.
@@ -1184,5 +1190,27 @@ pub fn normalize_craggemini_system_placement(v: Js<'_>) -> &'static str {
             "system_prompt_append"
         }
         _ => "contents",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_cap_matches_gateway_defaults_and_legacy_switch_budget() {
+        assert_eq!(max_accounts_per_request(None), 4.0);
+        for (failover, expected) in [
+            (json!({"max_account_switches":0}), 1.0),
+            (json!({"max_account_switches":5}), 6.0),
+            (json!({"max_account_switches":30}), 16.0),
+            (
+                json!({"max_accounts_per_request":3,"max_account_switches":5}),
+                3.0,
+            ),
+            (json!({"max_accounts_per_request":99}), 16.0),
+        ] {
+            assert_eq!(max_accounts_per_request(Some(&failover)), expected);
+        }
     }
 }
