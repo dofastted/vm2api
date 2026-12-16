@@ -1110,6 +1110,98 @@ pub fn parse_vm_runtime_record(
             .map(str::to_owned)
     };
 
+    // Effective slot OS family & workspace root from `machine_profile` / `fingerprint`.
+    // Real KVM slots always run Linux (`"linux"`) and discard any stale non-Linux `work_root`.
+    let normalize_os_family = |raw: &str| -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" => Some("linux"),
+            "darwin" | "macos" | "osx" => Some("darwin"),
+            "win32" | "windows" | "win" => Some("win32"),
+            _ => None,
+        }
+    };
+    let path_matches_os = |path: &str, os: &str| -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        let b = trimmed.as_bytes();
+        let is_win = (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+            || trimmed.starts_with(r"\\");
+        let is_mac = trimmed == "/Users"
+            || trimmed.starts_with("/Users/")
+            || trimmed.starts_with("/Volumes/")
+            || trimmed.starts_with("/Applications/")
+            || trimmed.starts_with("/Library/");
+        let is_linux_home = trimmed == "/home"
+            || trimmed.starts_with("/home/")
+            || trimmed == "/root"
+            || trimmed.starts_with("/root/");
+        match os {
+            "win32" => is_win,
+            "darwin" => trimmed.starts_with('/') && !is_linux_home,
+            _ => trimmed.starts_with('/') && !is_mac,
+        }
+    };
+    let raw_os_family = obj
+        .get("machine_profile")
+        .and_then(|m| m.get("os_family"))
+        .or_else(|| obj.get("fingerprint").and_then(|f| f.get("os_family")))
+        .or_else(|| obj.get("os_family"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_os_family);
+    let effective_os = if is_kvm {
+        "linux"
+    } else {
+        raw_os_family.unwrap_or("linux")
+    };
+    let slot_os_family = if is_kvm || raw_os_family.is_some() {
+        Some(CompactString::const_new(effective_os))
+    } else {
+        None
+    };
+
+    let mp_str = |key: &str| -> Option<&str> {
+        obj.get("machine_profile")
+            .and_then(|m| m.get(key))
+            .or_else(|| obj.get("fingerprint").and_then(|f| f.get(key)))
+            .or_else(|| obj.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let candidate_work_root = mp_str("effective_work_root")
+        .or_else(|| mp_str("work_root"))
+        .map(str::to_owned)
+        .or_else(|| {
+            mp_str("machine_home").map(|home| match effective_os {
+                "win32" => format!(r"{}\work", home.trim_end_matches(['\\', '/'])),
+                _ => format!("{}/work", home.trim_end_matches(['\\', '/'])),
+            })
+        })
+        .or_else(|| {
+            mp_str("username").map(|user| match effective_os {
+                "darwin" => format!("/Users/{user}/work"),
+                "win32" => format!(r"C:\Users\{user}\work"),
+                _ => format!("/home/{user}/work"),
+            })
+        });
+    let slot_work_root = candidate_work_root
+        .filter(|root| path_matches_os(root, effective_os))
+        .or_else(|| {
+            // If KVM had a stale non-Linux `work_root`, still allow `/home/<username>/work`.
+            if is_kvm {
+                mp_str("username")
+                    .map(|user| format!("/home/{user}/work"))
+                    .filter(|root| path_matches_os(root, "linux"))
+            } else {
+                None
+            }
+        });
+
     let persona_preset = obj
         .get("persona_preset")
         .and_then(|v| v.as_str())
@@ -1169,6 +1261,8 @@ pub fn parse_vm_runtime_record(
         guest_machine_id,
         is_kvm,
         virtual_cwd,
+        slot_os_family,
+        slot_work_root,
         persona_preset,
         prompt_mask_override,
         model_denied_until,

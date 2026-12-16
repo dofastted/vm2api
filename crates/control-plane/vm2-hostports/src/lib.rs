@@ -41,6 +41,8 @@ pub mod slot_payload;
 pub mod slothost;
 pub mod stores;
 pub mod telemetry;
+#[cfg(test)]
+mod test_docker;
 
 /// A boxed future (the ports' async style).
 pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;

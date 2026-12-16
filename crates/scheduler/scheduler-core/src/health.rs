@@ -28,10 +28,81 @@ pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
 pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
 pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
+const ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC: u64 = 30;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
 const NODE_COOLDOWN_LADDER_MS: &[u64] = &[30_000, 60_000, 120_000, 300_000, 600_000];
+
+/// Returns `true` when `lease.node_key` has no other currently dispatchable same-type peer in
+/// `lease.resolved_pool_id`. Locks peer states one at a time and MUST be called without holding
+/// `lease.node_key`'s `NodeMutable` lock.
+fn is_last_dispatchable_node_in_pool(
+    lease: &ActiveLease,
+    snap: Option<&IndexedSnapshot>,
+    nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    now_ms: u64,
+) -> bool {
+    let Some(s) = snap else {
+        return false;
+    };
+    let Some(pool) = s.get_pool(&lease.resolved_pool_id) else {
+        return false;
+    };
+    let group_keys = crate::admission::applicable_gemini_group_keys(
+        lease.model_group.as_deref(),
+        lease.quota_group.as_deref(),
+    );
+    for member in &pool.members {
+        if !member.enabled || member.node_key == lease.node_key {
+            continue;
+        }
+        let Some(peer_cfg) = s.get_node(&member.node_key) else {
+            continue;
+        };
+        if !peer_cfg.enabled || peer_cfg.node_type != lease.node_type {
+            continue;
+        }
+        let peer_dispatchable = match nodes.get(&member.node_key) {
+            Some(rt) => {
+                let st = rt.inner.lock();
+                !st.permanent_unschedulable
+                    && st.effective_schedulable()
+                    && st.active_hours_ok
+                    && st.proxy_ready
+                    && st.effective_crag_license_ok()
+                    && !st.transient_ban_blocks_dispatch(now_ms)
+                    && st.node_cooldown_until_ms <= now_ms
+                    && !st
+                        .temp_unschedulable_until_ms
+                        .is_some_and(|until| until > now_ms)
+                    && crate::admission::active_model_cooldown(
+                        &st,
+                        &lease.model,
+                        lease.model_group.as_deref(),
+                        lease.quota_group.as_deref(),
+                        now_ms,
+                    )
+                    .is_none()
+                    && !group_keys.iter().any(|&g| {
+                        st.model_group_cooldowns
+                            .get(g)
+                            .is_some_and(|mc| mc.until_ms > now_ms)
+                            || st.model_group_quotas.get(g).is_some_and(|q| {
+                                q.exhausted
+                                    || q.remaining_fraction.is_some_and(|r| r <= 0.0)
+                                    || q.paused_until_ms.is_some_and(|until| until > now_ms)
+                            })
+                    })
+            }
+            None => true,
+        };
+        if peer_dispatchable {
+            return false;
+        }
+    }
+    true
+}
 
 fn resolve_cooldown_scope(
     lease: &ActiveLease,
@@ -500,6 +571,16 @@ pub fn apply_failure(
 
     let mut pre_snap = pre_snap;
 
+    // Pool-wide anti-avalanche guard (computed BEFORE taking `node_rt.inner.lock()` to avoid nested locks):
+    // when non-deterministic transient congestion (RateLimit429 / Overloaded529 without explicit long
+    // Retry-After / QuotaExhausted) would cool the last remaining dispatchable node in the pool, degrade
+    // hard cooldown (restricted_band = 2) to soft sink (restricted_band = 1) so the pool never deadlocks.
+    let is_last_dispatchable_in_pool = matches!(
+        effective_class,
+        ErrorClass::RateLimit429 | ErrorClass::Overloaded529
+    ) && !lease.is_probe_one
+        && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
+
     // 3. Apply cooldown / Sink state transitions under single non-nested NodeMutable lock.
     let mut emit_sunk = false;
     let mut emit_ban: Option<TransientBanCause> = None;
@@ -526,12 +607,19 @@ pub fn apply_failure(
                     .unwrap_or_else(|| st.effective_max_quota_pct(now_ms) >= 90.0);
                 let api_endpoint_timed_cooldown =
                     lease.node_type == NodeType::ApiEndpoint && failure.retry_after_sec != Some(0);
-                let apply_cooldown = lease.node_type == NodeType::GeminiEnv
-                    || api_endpoint_timed_cooldown
+                let deterministic_rate_limit = api_endpoint_timed_cooldown
+                    || header_reset_ms.is_some()
+                    || quota_near_limit
+                    || failure
+                        .retry_after_sec
+                        .is_some_and(|s| s >= ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC);
+                let wants_cooldown = api_endpoint_timed_cooldown
                     || failure.cooldown_scope.is_some()
                     || header_reset_ms.is_some()
                     || retry_ms.is_some_and(|ms| ms >= 2_000)
                     || quota_near_limit;
+                let apply_cooldown =
+                    wants_cooldown && (!is_last_dispatchable_in_pool || deterministic_rate_limit);
 
                 // Sink on 429 (global restricted_band = 1) EXCEPT when an ApiEndpoint enters a
                 // timed cooldown — otherwise `sink_seq > 0` leaves it permanently stuck in
@@ -667,8 +755,22 @@ pub fn apply_failure(
                 }
             }
             ErrorClass::Overloaded529 => {
+                let deterministic_overload = failure
+                    .quota_headers
+                    .as_ref()
+                    .and_then(|q| q.resets_at_ms)
+                    .is_some_and(|r| r > now_ms)
+                    || failure
+                        .retry_after_sec
+                        .is_some_and(|s| s >= ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC);
                 let scope = resolve_cooldown_scope(lease, failure, true);
-                if scope.as_str() == "*" {
+                if is_last_dispatchable_in_pool && !deterministic_overload {
+                    let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    st.sink_seq = seq;
+                    st.sink_is_rate_limit = true;
+                    st.sink_expires_at_ms = 0;
+                    emit_sunk = true;
+                } else if scope.as_str() == "*" {
                     let dur_ms = match failure.retry_after_sec {
                         Some(s) => s.saturating_mul(1000),
                         None => {
@@ -1315,7 +1417,14 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
             .flatten()
             .any(|detail| {
                 let lower = detail.to_ascii_lowercase();
-                lower.contains("runtime_queue_full") || lower.contains("runtime queue is full")
+                lower.contains("runtime_queue_full")
+                    || lower.contains("runtime queue is full")
+                    || lower.contains("acp_tool_conflict_worker_cap")
+                    || lower.contains("acp_worker_capacity_exhausted")
+                    || lower.contains("acp_mcp_bridge_not_ready")
+                    || lower.contains("queue_full")
+                    || lower.contains("input_busy")
+                    || lower.contains("slot_busy")
             })
     {
         return ErrorClass::KernelBusy;
@@ -1325,10 +1434,11 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
             sig.eq_ignore_ascii_case("gemini_upstream_unavailable")
                 || sig.eq_ignore_ascii_case("upstream_unavailable")
                 || sig.eq_ignore_ascii_case("provider_overloaded")
-        }) || f
-            .error_message
-            .as_deref()
-            .is_some_and(|msg| msg.to_ascii_lowercase().contains("no capacity available")))
+                || sig.eq_ignore_ascii_case("model_capacity_exhausted")
+        }) || f.error_message.as_deref().is_some_and(|msg| {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("no capacity available") || lower.contains("model_capacity_exhausted")
+        }))
     {
         return ErrorClass::Overloaded529;
     }
