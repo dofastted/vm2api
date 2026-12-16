@@ -1664,7 +1664,7 @@ impl CodexUdsClient {
                     .options
                     .as_ref()
                     .and_then(|o| o.upstream_transport.as_deref())
-                    .is_none()
+                    .is_none_or(|t| t.eq_ignore_ascii_case("prefer_websocket"))
             {
                 eff_env
                     .options
