@@ -343,23 +343,17 @@ impl OwnersStore for PgOwners {
                 }
             }
         }
-        let (store, gw, id, o) = (
+        let (store, id, o) = (
             self.store.clone(),
-            Arc::clone(&self.gateway_store),
             env_id.to_owned(),
             owner.map(str::to_owned),
         );
         tokio::spawn(async move {
             match store.gemini_owners().set_owner(&id, o.as_deref()).await {
+                // The hub is bridged to the data-plane cache: the `gemini_environment_owners`
+                // routing (owners + scheduler revision) reaches it and peers.
                 Ok(c) => {
                     let _ = c.publish(store.cache().as_ref());
-                    let prefixes =
-                        vec!["gemini".to_owned(), "gemini_environment_owners".to_owned()];
-                    let _ = gw
-                        .cache
-                        .invalidate_prefixes_async(&prefixes, Some("gemini_owner_set"))
-                        .await;
-                    gw.cache.publish_invalidation(&prefixes, Some(&gw.db)).await;
                 }
                 Err(e) => tracing::warn!(error = %e, "[gemini] owner write failed"),
             }
@@ -368,20 +362,10 @@ impl OwnersStore for PgOwners {
 
     fn remove(&self, env_id: &str) {
         self.cache.write().remove(env_id);
-        let (store, gw, id) = (
-            self.store.clone(),
-            Arc::clone(&self.gateway_store),
-            env_id.to_owned(),
-        );
+        let (store, id) = (self.store.clone(), env_id.to_owned());
         tokio::spawn(async move {
             if let Ok(c) = store.gemini_owners().remove(&id).await {
                 let _ = c.publish(store.cache().as_ref());
-                let prefixes = vec!["gemini".to_owned(), "gemini_environment_owners".to_owned()];
-                let _ = gw
-                    .cache
-                    .invalidate_prefixes_async(&prefixes, Some("gemini_owner_remove"))
-                    .await;
-                gw.cache.publish_invalidation(&prefixes, Some(&gw.db)).await;
             }
         });
     }

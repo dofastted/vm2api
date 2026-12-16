@@ -134,11 +134,25 @@ impl<V: Serialize + DeserializeOwned + Clone> TypedCache<V> {
     }
 }
 
+/// Listener reason of invalidations the hub forwards into the bridged data-plane cache. It is the
+/// peer-payload reason on purpose: data-plane listeners treat any other reason as a local write or
+/// reconnect purge and reload whole snapshots (risk index, pool policies), but a control-plane
+/// write only touches the prefixes it names. The inbound side skips it (peer payloads reach the
+/// hub through the payload listener, forwarded ones were applied before forwarding).
+pub const BRIDGE_REASON: &str = "remote_invalidation";
+
+/// The process's data-plane cache (`GatewayStore.cache`) and pool the hub forwards to.
+struct GatewayBridge {
+    cache: Arc<GatewayCache>,
+    db: StoreDatabase,
+}
+
 /// Registry of the store's cache domains plus routing of table mutations to invalidations.
 pub struct CacheHub {
     pub config: CacheConfig,
     gw: Arc<GatewayCache>,
     publish_to: RwLock<Option<deadpool_postgres::Pool>>,
+    bridge: RwLock<Option<GatewayBridge>>,
 }
 
 impl CacheHub {
@@ -154,7 +168,42 @@ impl CacheHub {
             config,
             gw,
             publish_to: RwLock::new(None),
+            bridge: RwLock::new(None),
         })
+    }
+
+    /// Bridge the hub to the process's data-plane cache without sharing its L1 (the same
+    /// `apikey:auth:<hash>` key holds a `vm2_store` `ApiKeyRecord` here and a `gateway_store`
+    /// `ApiKeyAuthRecord` there).
+    /// - Outbound: every [`CacheHub::invalidate`] is also applied to `cache` (L1 + listeners
+    ///   synchronously, Redis + peers asynchronously, see `GatewayCache::invalidate_and_publish`).
+    /// - Inbound: invalidations `cache` applies itself (data-plane writes, Redis Pub/Sub,
+    ///   PG NOTIFY, reconnect purges) clear the hub's L1 only, over the subscriptions `cache`
+    ///   already runs (no second LISTEN connection) and without forwarding them back.
+    pub fn bridge_gateway(self: &Arc<Self>, cache: Arc<GatewayCache>, db: StoreDatabase) {
+        let weak = Arc::downgrade(self);
+        cache.register_listener(move |prefixes, reason| {
+            if reason == Some(BRIDGE_REASON) {
+                return;
+            }
+            if let Some(hub) = weak.upgrade() {
+                hub.apply_local(&Invalidation::prefixes(prefixes.iter().cloned()));
+            }
+        });
+        let weak = Arc::downgrade(self);
+        cache.register_remote_payload_listener(move |payload| {
+            let Some(hub) = weak.upgrade() else { return };
+            let mut inv = Invalidation {
+                keys: payload.keys.clone(),
+                prefixes: payload.prefixes.clone(),
+            };
+            inv.keys.extend(payload.bypass_l2_keys.iter().cloned());
+            if payload.bypass_all_l2 {
+                inv.prefixes.push(APIKEY_PREFIX.to_string());
+            }
+            hub.apply_local(&inv);
+        });
+        *self.bridge.write() = Some(GatewayBridge { cache, db });
     }
 
     pub fn enabled(&self) -> bool {
@@ -218,12 +267,22 @@ impl CacheHub {
         }
     }
 
-    /// Drop the entries locally and (when the NOTIFY bridge runs) tell peers.
+    /// Drop the entries locally, then in the bridged data-plane cache (which also tells peers) or,
+    /// unbridged, through the NOTIFY bridge when it runs.
     pub fn invalidate(&self, inv: Invalidation) {
         if inv.is_empty() {
             return;
         }
         self.apply_local(&inv);
+        let bridge = self
+            .bridge
+            .read()
+            .as_ref()
+            .map(|b| (Arc::clone(&b.cache), b.db.clone()));
+        if let Some((cache, db)) = bridge {
+            cache.invalidate_and_publish(inv.keys, inv.prefixes, Some(BRIDGE_REASON), Some(db));
+            return;
+        }
         let Some(pool) = self.publish_to.read().clone() else {
             return;
         };
@@ -279,6 +338,9 @@ pub const DASH_PREFIX: &str = "dash:";
 /// Prefixes [`table_prefixes`] adds for Rust-only caches (not emitted by Node).
 pub const RUST_ONLY_PREFIXES: &[&str] = &[POOL_POLICY_PREFIX, RISK_GUARDS_PREFIX];
 
+/// Node `RISK_BAN_PREFIX` (intercept-gate.mjs:424): `invalidateRiskBanCache()` without a kind.
+pub const RISK_BANS_PREFIX: &str = "risk:bans:";
+
 /// `NAMESPACE_ALIASES` of dashboard-cache.mjs for the namespaces table writes touch.
 fn dash_namespace(ns: &str) -> &'static [&'static str] {
     match ns {
@@ -288,12 +350,34 @@ fn dash_namespace(ns: &str) -> &'static [&'static str] {
     }
 }
 
+/// `expandNamespacePrefixes(ns)` of dashboard-cache.mjs (`dashboard.invalidateNamespaces`):
+/// the `dash:<alias>:` prefixes of one dashboard namespace (unknown names map to themselves).
+pub fn dashboard_prefixes(ns: &str) -> Vec<String> {
+    let aliases: &[&str] = match ns.trim() {
+        "" => &[],
+        "overview" => &["overview", "usage-overview"],
+        "stats" => &[
+            "stats",
+            "statistics",
+            "statistics-leaderboard",
+            "stats-filtered",
+        ],
+        "panel" => &["panel", "panel-vms", "panel-totals", "ops-window"],
+        other => return vec![format!("{DASH_PREFIX}{other}:")],
+    };
+    aliases
+        .iter()
+        .map(|a| format!("{DASH_PREFIX}{a}:"))
+        .collect()
+}
+
 /// Node `onDbTablesMutated` (`src/lib/cache/index.mjs:220-340`) flattened into the cache prefixes
 /// it invalidates (auth / billing / entity domains, display names, vm owners, risk bans,
 /// scheduler revision `sched:` + `sched:snap:`, dashboard namespaces `dash:<ns>:`).
 /// `api_keys:usage` and `<table>:hit` tokens route nowhere. Sorted and de-duplicated; covered by
-/// a Node golden (tests/golden/cache_routing.json). Two Rust-only additions for caches Node did
-/// not have: `entity:pool:client_policy:` and `risk:guards:` (RUST_ONLY_PREFIXES).
+/// a Node golden (tests/golden/cache_routing.json). Rust-only additions: `entity:pool:client_policy:`
+/// and `risk:guards:` (RUST_ONLY_PREFIXES) for caches Node did not have, and the scheduler revision
+/// for endpoint / cluster-node writes and `codex_slot_runtime` (as Node's later `bumpRevision` list).
 pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
     let set: std::collections::HashSet<String> = tables.iter().map(|t| t.to_lowercase()).collect();
     let has = |t: &str| set.contains(t);
@@ -329,6 +413,11 @@ pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
             // Rust-only: the cached `vm_pools.claude_client_policy` (DIFFERENCES.md #6).
             push(POOL_POLICY_PREFIX);
             panel_ns.push("panel");
+        }
+        if has("users") || has("groups") {
+            // Rust-only: gateway auth records embed the owner's status / concurrency and the
+            // group's rate multiplier (`LEFT JOIN users` / `groups`), so they go stale too.
+            push(APIKEY_AUTH_PREFIX);
         }
         if has("users") {
             push(BILLING_BALANCE_PREFIX);
@@ -383,6 +472,7 @@ pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
         if [
             "accounts",
             "account_runtime",
+            "codex_slot_runtime",
             "account_groups",
             "groups",
             "vms",
@@ -393,6 +483,13 @@ pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
             "scheduler_pool_members",
             "api_key_pool_bindings",
             "proxies",
+            // Rust-only: Node re-read these on its own timers; here a write wakes the gateway's
+            // metadata / topology sync (`should_wake_metadata_sync`) through the revision.
+            "api_endpoints",
+            "api_endpoint_keys",
+            "api_endpoint_models",
+            "cluster_nodes",
+            "cluster_node_direct_links",
         ]
         .iter()
         .any(|t| has(t))
@@ -414,6 +511,17 @@ pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
         }
     }
     out.sort();
+    out
+}
+
+/// A scheduler topology resync after writes to `tables`: their [`table_prefixes`] plus the
+/// scheduler revision (`sched:` / `sched:snap:`), which wakes the gateway's metadata and topology
+/// sync whatever the tables were.
+pub fn topology_prefixes(tables: &[&str]) -> Vec<String> {
+    let mut out = table_prefixes(tables);
+    out.extend([SCHED_PREFIX, SCHED_SNAPSHOT_PREFIX].map(String::from));
+    out.sort();
+    out.dedup();
     out
 }
 
