@@ -1327,6 +1327,21 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                             || tool_name
                                 .as_deref()
                                 .is_some_and(|n| is_draft_custom_tool_name(draft, n));
+                        // Audio stays inside the tool output as official Codex
+                        // `FunctionCallOutputContentItem::InputAudio`; other media keeps the
+                        // promotion into the immediately following user message.
+                        let (audio, others): (Vec<&FlatMedia>, Vec<&FlatMedia>) =
+                            attachments.iter().partition(|m| m.kind == MediaKind::Audio);
+                        let output = if audio.is_empty() {
+                            Value::String(output_text.clone())
+                        } else {
+                            let mut items = Vec::with_capacity(audio.len() + 1);
+                            if !output_text.is_empty() {
+                                items.push(json!({ "type": "input_text", "text": output_text }));
+                            }
+                            items.extend(audio.into_iter().map(flat_media_to_responses_part));
+                            Value::Array(items)
+                        };
                         input.push(json!({
                             "type": if is_custom_output {
                                 "custom_tool_call_output"
@@ -1334,10 +1349,9 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                                 "function_call_output"
                             },
                             "call_id": upstream_call_id,
-                            "output": output_text,
+                            "output": output,
                         }));
-                        // Promote embedded tool_result media into the immediately following user message!
-                        for media in attachments {
+                        for media in others {
                             promoted_tool_attachments.push(flat_media_to_responses_part(media));
                         }
                     }
@@ -1571,22 +1585,25 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
                 }
             }
         }
-        // Inline audio has its own Responses part (`input_audio` + base64 `data` / `wav`|`mp3`
-        // `format`); only non-inline sources fall back to the `input_file` shape below.
+        // Official Codex `ContentItem::InputAudio` / `FunctionCallOutputContentItem::InputAudio`
+        // (`codex-rs/protocol/src/models.rs` `AudioReference`): `{audio_url: data:<mime>;base64}`
+        // with one of the five canonical MIME types, or `{file_id}` for an uploaded file.
         MediaKind::Audio if matches!(media.source, MediaSource::Base64 { .. }) => {
             let MediaSource::Base64 { data } = &media.source else {
                 unreachable!("guarded by the match arm above")
             };
-            let fmt = responses_audio_format(media.media_type.as_str());
-            let data = data
-                .split_once(";base64,")
-                .map_or(data.as_str(), |(_, b64)| b64)
-                .trim();
-            json!({
-                "type": "input_audio",
-                "input_audio": { "data": data, "format": fmt },
-            })
+            match codex_inline_audio_url(media.media_type.as_str(), data) {
+                Ok(audio_url) => json!({ "type": "input_audio", "audio_url": audio_url }),
+                Err(placeholder) => json!({ "type": "input_text", "text": placeholder }),
+            }
         }
+        MediaKind::Audio if matches!(media.source, MediaSource::FileId { .. }) => {
+            let MediaSource::FileId { file_id } = &media.source else {
+                unreachable!("guarded by the match arm above")
+            };
+            json!({ "type": "input_audio", "file_id": file_id })
+        }
+        // Responses has no `input_video`; video (and non-inline audio URLs) ride `input_file`.
         MediaKind::Document | MediaKind::Audio | MediaKind::Video => {
             let mut obj = Map::new();
             obj.insert("type".to_owned(), Value::String("input_file".to_owned()));
@@ -1602,11 +1619,28 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
                     } else {
                         media.media_type.as_str()
                     };
-                    if !obj.contains_key("filename") && mime == "application/pdf" {
-                        obj.insert(
-                            "filename".to_owned(),
-                            Value::String("document.pdf".to_owned()),
-                        );
+                    if !obj.contains_key("filename") {
+                        let default_name = match media.kind {
+                            MediaKind::Document if mime == "application/pdf" => {
+                                Some("document.pdf".to_owned())
+                            }
+                            MediaKind::Video => Some(format!(
+                                "video.{}",
+                                mime.strip_prefix("video/")
+                                    .map(|sub| match sub {
+                                        "quicktime" => "mov",
+                                        "x-matroska" => "mkv",
+                                        "x-msvideo" => "avi",
+                                        "3gpp" => "3gp",
+                                        other => other,
+                                    })
+                                    .unwrap_or("mp4")
+                            )),
+                            _ => None,
+                        };
+                        if let Some(name) = default_name {
+                            obj.insert("filename".to_owned(), Value::String(name));
+                        }
                     }
                     let file_data = if data.starts_with("data:") {
                         data.clone()
@@ -1633,23 +1667,59 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
     }
 }
 
-/// Responses `input_audio.format` only accepts `wav` / `mp3`; map the inbound MIME onto them.
-fn responses_audio_format(media_type: &str) -> &'static str {
-    let raw = media_type
-        .trim()
-        .trim_start_matches("audio/")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim();
-    if raw.eq_ignore_ascii_case("mp3")
-        || raw.eq_ignore_ascii_case("mpeg")
-        || raw.eq_ignore_ascii_case("mpga")
-    {
-        "mp3"
-    } else {
-        "wav"
+/// Official Codex `utils/audio` placeholders (kept byte-identical so the model sees the same hint).
+const CODEX_AUDIO_PROCESSING_ERROR_PLACEHOLDER: &str =
+    "audio content omitted because it could not be processed";
+const CODEX_AUDIO_TOO_LARGE_PLACEHOLDER: &str =
+    "audio content omitted because it exceeded the supported size limit; use a smaller audio file";
+const CODEX_UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER: &str =
+    "audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg";
+/// Official `MAX_PROMPT_AUDIO_INPUT_BYTES` (50 MiB decoded) expressed as a base64 length bound.
+const CODEX_MAX_AUDIO_BASE64_BYTES: usize = (50 * 1024 * 1024usize).div_ceil(3) * 4;
+
+/// Builds the canonical Codex `audio_url` (`data:<canonical mime>;base64,<payload>`), mirroring
+/// official `decode_audio` + `normalize_validated_header`. Errors return the official placeholder.
+fn codex_inline_audio_url(media_type: &str, data: &str) -> Result<String, &'static str> {
+    let raw = data.trim();
+    let (header_mime, payload) = match raw.get(..5) {
+        Some(p) if p.eq_ignore_ascii_case("data:") => {
+            let (meta, payload) = raw
+                .split_once(',')
+                .ok_or(CODEX_AUDIO_PROCESSING_ERROR_PLACEHOLDER)?;
+            let mut parts = meta[5..].split(';');
+            let mime = parts.next().unwrap_or("").trim();
+            if !parts.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+                return Err(CODEX_AUDIO_PROCESSING_ERROR_PLACEHOLDER);
+            }
+            (Some(mime), payload.trim())
+        }
+        _ => (None, raw),
+    };
+    let mime = header_mime
+        .filter(|m| !m.is_empty() && *m != "application/octet-stream")
+        .unwrap_or(media_type);
+    let canonical = gateway_ir::canonical_codex_audio_mime(mime)
+        .ok_or(CODEX_UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER)?;
+    if payload.len() > CODEX_MAX_AUDIO_BASE64_BYTES {
+        return Err(CODEX_AUDIO_TOO_LARGE_PLACEHOLDER);
     }
+    if !is_canonical_base64(payload) {
+        return Err(CODEX_AUDIO_PROCESSING_ERROR_PLACEHOLDER);
+    }
+    Ok(format!("data:{canonical};base64,{payload}"))
+}
+
+/// Standard padded base64 shape check (non-empty, `len % 4 == 0`, alphabet, trailing `=` only).
+fn is_canonical_base64(payload: &str) -> bool {
+    let b = payload.as_bytes();
+    if b.is_empty() || b.len() % 4 != 0 {
+        return false;
+    }
+    let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
+    pad <= 2
+        && b[..b.len() - pad]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
 }
 
 #[allow(dead_code)]
@@ -2462,6 +2532,8 @@ impl ResponsesUpstreamEventDecoder {
                         filename: None,
                         context: None,
                         citations: None,
+                        video_metadata: None,
+                        media_resolution: None,
                     },
                 });
             }
@@ -3039,6 +3111,8 @@ mod tests {
                         filename: None,
                         context: None,
                         citations: None,
+                        video_metadata: None,
+                        media_resolution: None,
                     }],
                     is_error: false,
                     loaded_tools: Vec::new(),
@@ -3717,10 +3791,12 @@ mod tests {
         );
     }
 
-    /// Issue #4128: inline audio was rendered as `input_file`, which Responses rejects/ignores
-    /// for audio. Only non-inline audio sources may keep the `input_file` fallback.
+    /// Issue #4128 + official Codex `AudioReference` (`codex-rs/protocol/src/models.rs`):
+    /// inline audio is `{type: input_audio, audio_url: data:<canonical>;base64,..}` and uploaded
+    /// audio is `{type: input_audio, file_id}`; the Chat-style `{input_audio: {data, format}}`
+    /// shape is not what Codex Responses accepts.
     #[test]
-    fn flat_media_audio_renders_as_responses_input_audio() {
+    fn flat_media_audio_renders_as_official_codex_input_audio() {
         let audio = |media_type: &str, source: MediaSource| FlatMedia {
             kind: MediaKind::Audio,
             media_type: CompactString::from(media_type),
@@ -3729,40 +3805,74 @@ mod tests {
             filename: None,
             context: None,
             citations: None,
+            video_metadata: None,
+            media_resolution: None,
         };
 
-        // 1) Inline base64 WAV -> `input_audio` with the bare base64 payload.
+        // 1) Inline base64 WAV -> canonical `audio_url` data URL; no Chat-style nested object.
         let wav = flat_media_to_responses_part(&audio(
-            "audio/wav",
+            "audio/x-wav",
             MediaSource::Base64 {
                 data: "UklGRg==".to_owned(),
             },
         ));
         assert_eq!(wav["type"], "input_audio");
-        assert_eq!(wav["input_audio"]["data"], "UklGRg==");
-        assert_eq!(wav["input_audio"]["format"], "wav");
+        assert_eq!(wav["audio_url"], "data:audio/wav;base64,UklGRg==");
+        assert!(wav.get("input_audio").is_none());
 
-        // 2) MP3 aliases normalize onto `mp3`; a `data:` prefix is stripped from `data`.
+        // 2) The `data:` header MIME wins and is canonicalized (`audio/mp3` -> `audio/mpeg`).
         let mp3 = flat_media_to_responses_part(&audio(
-            "audio/mpeg",
+            "application/octet-stream",
             MediaSource::Base64 {
-                data: "data:audio/mpeg;base64,SUQz".to_owned(),
+                data: "data:audio/mp3;base64,SUQz".to_owned(),
             },
         ));
-        assert_eq!(mp3["input_audio"]["format"], "mp3");
-        assert_eq!(mp3["input_audio"]["data"], "SUQz");
+        assert_eq!(mp3["audio_url"], "data:audio/mpeg;base64,SUQz");
+        for (mime, canonical) in [
+            ("audio/m4a", "audio/mp4"),
+            ("audio/webm", "audio/webm"),
+            ("audio/ogg", "audio/ogg"),
+        ] {
+            let part = flat_media_to_responses_part(&audio(
+                mime,
+                MediaSource::Base64 {
+                    data: "AAAA".to_owned(),
+                },
+            ));
+            assert_eq!(part["audio_url"], format!("data:{canonical};base64,AAAA"));
+        }
 
-        // 3) Unknown audio MIME still forwards as the only accepted default rather than dropping.
-        let unknown = flat_media_to_responses_part(&audio(
+        // 3) Formats outside the official five become the official text placeholder.
+        let flac = flat_media_to_responses_part(&audio(
             "audio/flac",
             MediaSource::Base64 {
                 data: "ZkxhQw==".to_owned(),
             },
         ));
-        assert_eq!(unknown["type"], "input_audio");
-        assert_eq!(unknown["input_audio"]["format"], "wav");
+        assert_eq!(flac["type"], "input_text");
+        assert_eq!(flac["text"], CODEX_UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER);
+        // ...and a malformed base64 payload never reaches upstream as `input_audio`.
+        let broken = flat_media_to_responses_part(&audio(
+            "audio/wav",
+            MediaSource::Base64 {
+                data: "not base64!".to_owned(),
+            },
+        ));
+        assert_eq!(broken["text"], CODEX_AUDIO_PROCESSING_ERROR_PLACEHOLDER);
 
-        // 4) Non-inline audio keeps the pre-existing `input_file` shape.
+        // 4) Uploaded audio keeps `input_audio` with `file_id` (not the `input_file` fallback).
+        let uploaded = flat_media_to_responses_part(&audio(
+            "audio/wav",
+            MediaSource::FileId {
+                file_id: "file_abc".to_owned(),
+            },
+        ));
+        assert_eq!(
+            uploaded,
+            json!({"type": "input_audio", "file_id": "file_abc"})
+        );
+
+        // 5) Remote audio URLs have no `input_audio` form; they keep the `input_file` shape.
         let remote = flat_media_to_responses_part(&audio(
             "audio/wav",
             MediaSource::Url {
@@ -3771,6 +3881,20 @@ mod tests {
         ));
         assert_eq!(remote["type"], "input_file");
         assert_eq!(remote["file_url"], "https://e.test/a.wav");
+
+        // 6) Video has no Responses `input_video`; inline video rides `input_file` with a name.
+        let video = flat_media_to_responses_part(&FlatMedia {
+            kind: MediaKind::Video,
+            ..audio(
+                "video/quicktime",
+                MediaSource::Base64 {
+                    data: "AAAA".to_owned(),
+                },
+            )
+        });
+        assert_eq!(video["type"], "input_file");
+        assert_eq!(video["filename"], "video.mov");
+        assert_eq!(video["file_data"], "data:video/quicktime;base64,AAAA");
 
         // 5) Images and documents are untouched by this arm.
         let img = flat_media_to_responses_part(&FlatMedia {
@@ -3783,6 +3907,8 @@ mod tests {
             filename: None,
             context: None,
             citations: None,
+            video_metadata: None,
+            media_resolution: None,
         });
         assert_eq!(img["type"], "input_image");
         let doc = flat_media_to_responses_part(&FlatMedia {
@@ -3795,8 +3921,110 @@ mod tests {
             filename: None,
             context: None,
             citations: None,
+            video_metadata: None,
+            media_resolution: None,
         });
         assert_eq!(doc["type"], "input_file");
+    }
+
+    /// Production entry (wire parser -> `CodexOAuthBuilder::fill`) for every inbound audio form:
+    /// official Codex Responses `{audio_url}` / `{file_id}` in a user message and inside
+    /// `function_call_output`, legacy Chat-style `{input_audio: {data, format}}`, and OpenAI Chat
+    /// `input_audio` / `audio` alias / `file` audio attachments.
+    #[test]
+    fn codex_oauth_audio_round_trips_official_shapes_from_responses_and_chat_wire() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let builder = CodexOAuthBuilder::default();
+        let ctx = SlotContext {
+            slot_id: CompactString::const_new("slot-codex-1"),
+            account_id: CompactString::const_new("acct-codex-1"),
+            ..SlotContext::default()
+        };
+        let fill = |norm: NormalizedFlatRequest| {
+            builder
+                .fill(&AttemptDraft::from_shared(Arc::new(norm)), &ctx)
+                .unwrap()
+                .payload
+                .input
+        };
+
+        let responses_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "transcribe both"},
+                    {"type": "input_audio", "audio_url": "data:audio/x-wav;base64,UklGRg=="},
+                    {"type": "input_audio", "file_id": "file_audio_1"},
+                    {"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}}
+                ]},
+                {"type": "function_call", "call_id": "call_rec", "name": "record", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_rec", "output": [
+                    {"type": "input_text", "text": "clip"},
+                    {"type": "input_audio", "audio_url": "data:audio/ogg;base64,T2dnUw=="}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let norm = OpenAiResponsesWireParser
+            .parse_normalized(&responses_raw, &HeaderMap::new())
+            .unwrap();
+        let input = fill(norm);
+        let user = &input[0]["content"];
+        assert_eq!(
+            user[1],
+            json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="})
+        );
+        assert_eq!(
+            user[2],
+            json!({"type": "input_audio", "file_id": "file_audio_1"})
+        );
+        assert_eq!(
+            user[3],
+            json!({"type": "input_audio", "audio_url": "data:audio/mpeg;base64,SUQz"})
+        );
+        let tool_out = input
+            .iter()
+            .find(|v| v["type"] == "function_call_output")
+            .expect("function_call_output present");
+        assert_eq!(
+            tool_out["output"],
+            json!([
+                {"type": "input_text", "text": "clip"},
+                {"type": "input_audio", "audio_url": "data:audio/ogg;base64,T2dnUw=="}
+            ])
+        );
+        assert!(
+            !input.iter().skip(1).any(|v| v["type"] == "message"
+                && v["content"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|p| p["type"] == "input_audio"))),
+            "tool-output audio must stay inside function_call_output, not be promoted"
+        );
+
+        let chat_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "listen"},
+                {"type": "input_audio", "input_audio": {"data": "data:audio/webm;base64,GkXfow==", "format": "webm"}},
+                {"type": "audio", "audio": {"data": "UklGRg==", "format": "wav"}},
+                {"type": "file", "file": {"file_id": "file_voice", "filename": "note.m4a"}}
+            ]}]
+        }))
+        .unwrap();
+        let norm = OpenAiChatWireParser
+            .parse_normalized(&chat_raw, &HeaderMap::new())
+            .unwrap();
+        let input = fill(norm);
+        let user = &input[0]["content"];
+        assert_eq!(user[1]["audio_url"], "data:audio/webm;base64,GkXfow==");
+        assert_eq!(user[2]["audio_url"], "data:audio/wav;base64,UklGRg==");
+        assert_eq!(
+            user[3],
+            json!({"type": "input_audio", "file_id": "file_voice"})
+        );
     }
 
     #[test]

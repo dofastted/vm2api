@@ -714,10 +714,33 @@ host_has_pg_npm_deps() {
   )
 }
 
+resolve_host_migrator_script() {
+  if [ -f "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
+    printf '%s\n' "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs"
+  else
+    printf '%s\n' "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs"
+  fi
+}
+
+resolve_host_pg_module() {
+  local rel="$1"
+  if [ -f "${INSTALL_DIR}/legacy/node/src/lib/db/pg/${rel}" ]; then
+    printf '%s\n' "${INSTALL_DIR}/legacy/node/src/lib/db/pg/${rel}"
+  else
+    printf '%s\n' "${INSTALL_DIR}/src/lib/db/pg/${rel}"
+  fi
+}
+
 ensure_host_migrator_script() {
-  local target="${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs"
+  local target
+  target="$(resolve_host_migrator_script)"
   if [ ! -f "$target" ]; then
-    if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../scripts/migrate-sqlite-to-pg.mjs" ]; then
+    if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
+      target="${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs"
+      mkdir -p "${INSTALL_DIR}/legacy/scripts"
+      cp -f "${SCRIPT_DIR}/../legacy/scripts/migrate-sqlite-to-pg.mjs" "$target"
+      ok "已同步迁移脚本至 ${target}"
+    elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../scripts/migrate-sqlite-to-pg.mjs" ]; then
       mkdir -p "${INSTALL_DIR}/scripts"
       cp -f "${SCRIPT_DIR}/../scripts/migrate-sqlite-to-pg.mjs" "$target"
       ok "已同步迁移脚本至 ${target}"
@@ -727,22 +750,31 @@ ensure_host_migrator_script() {
         ver="$(tr -d '[:space:]' <"${INSTALL_DIR}/VERSION" 2>/dev/null || true)"
         [ -n "$ver" ] && ref="v${ver#v}"
       fi
-      mkdir -p "${INSTALL_DIR}/scripts"
-      info "缺少 ${target}，正在自动获取 scripts/migrate-sqlite-to-pg.mjs (${ref})..."
+      target="${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs"
+      mkdir -p "${INSTALL_DIR}/legacy/scripts"
+      info "缺少 ${target}，正在自动获取 legacy/scripts/migrate-sqlite-to-pg.mjs (${ref})..."
       if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
-        "https://raw.githubusercontent.com/${GITHUB_REPO}/${ref}/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new"; then
+        "https://raw.githubusercontent.com/${GITHUB_REPO}/${ref}/legacy/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new"; then
         rm -f "${target}.new"
-        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
-          "https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new" || {
+        target="${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs"
+        mkdir -p "${INSTALL_DIR}/scripts"
+        if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+          "https://raw.githubusercontent.com/${GITHUB_REPO}/${ref}/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new"; then
           rm -f "${target}.new"
-          err "无法自动获取 ${target}，请手动同步最新 scripts/migrate-sqlite-to-pg.mjs 后重试（控制面尚未停止）"
-          return 1
-        }
+          curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+            "https://raw.githubusercontent.com/${GITHUB_REPO}/main/legacy/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new" || \
+            curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+              "https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new" || {
+              rm -f "${target}.new"
+              err "无法自动获取 ${target}，请手动同步最新 migrate-sqlite-to-pg.mjs 后重试（控制面尚未停止）"
+              return 1
+            }
+        fi
       fi
       mv -f "${target}.new" "$target"
       ok "已自动补齐迁移脚本: ${target}"
     else
-      err "缺少迁移脚本 ${target}（请先同步最新 scripts/migrate-sqlite-to-pg.mjs 或移除 --no-install-deps 自动获取；控制面尚未停止）"
+      err "缺少迁移脚本 ${target}（请先同步最新 legacy/scripts/migrate-sqlite-to-pg.mjs 或移除 --no-install-deps 自动获取；控制面尚未停止）"
       return 1
     fi
   fi
@@ -753,11 +785,12 @@ ensure_host_migrator_script() {
 }
 
 verify_pg_sync_rpc_safety() {
-  local sync_file="${INSTALL_DIR}/src/lib/db/pg/pg-sync-db.mjs"
-  local pool_file="${INSTALL_DIR}/src/lib/db/pg/pg-pool.mjs"
+  local sync_file pool_file
+  sync_file="$(resolve_host_pg_module pg-sync-db.mjs)"
+  pool_file="$(resolve_host_pg_module pg-pool.mjs)"
   if [ -f "$sync_file" ]; then
     if ! grep -q 'PG_SYNC_PROTOCOL_ERROR' "$sync_file" 2>/dev/null; then
-      err "当前 ${INSTALL_DIR} 的 PostgreSQL 同步桥接层（src/lib/db/pg/pg-sync-db.mjs）缺少 #1905 RPC 关联修复（>= v1.4.227），在 Atomics.wait 虚假唤醒或超时后会发生永久查询错位！"
+      err "当前 ${INSTALL_DIR} 的 PostgreSQL 同步桥接层（${sync_file}）缺少 #1905 RPC 关联修复（>= v1.4.227），在 Atomics.wait 虚假唤醒或超时后会发生永久查询错位！"
       err "控制面尚未停止（零停机中止）。请先将控制面升级至 >= v1.4.227 再切换 PostgreSQL。"
       return 1
     fi
@@ -766,7 +799,7 @@ verify_pg_sync_rpc_safety() {
   if [ -f "$pool_file" ]; then
     return 0
   fi
-  err "当前 ${INSTALL_DIR} 缺少 PostgreSQL 运行时模块（src/lib/db/pg/pg-pool.mjs 或含 #1905 修复的 pg-sync-db.mjs）。请先升级至 >= v1.4.227 再切换 PostgreSQL。"
+  err "当前 ${INSTALL_DIR} 缺少 PostgreSQL 运行时模块（pg-pool.mjs 或含 #1905 修复的 pg-sync-db.mjs）。请先升级至 >= v1.4.227 再切换 PostgreSQL。"
   return 1
 }
 
@@ -777,8 +810,10 @@ verify_pg_migrator_ready() {
 ensure_host_node_pg_deps() {
   local mode="$1"
   if [ "$mode" = "systemd" ]; then
-    if [ ! -f "${INSTALL_DIR}/src/lib/db/pg/config.mjs" ]; then
-      err "当前 ${INSTALL_DIR} 代码版本尚未包含 PostgreSQL 模块（缺少 src/lib/db/pg/config.mjs）。请先升级至支持 PostgreSQL 的版本再执行迁移！"
+    local cfg_file
+    cfg_file="$(resolve_host_pg_module config.mjs)"
+    if [ ! -f "$cfg_file" ]; then
+      err "当前 ${INSTALL_DIR} 代码版本尚未包含 PostgreSQL 模块（缺少 ${cfg_file}）。请先升级至支持 PostgreSQL 的版本再执行迁移！"
       return 1
     fi
     verify_pg_sync_rpc_safety || return 1
@@ -825,7 +860,7 @@ ensure_host_node_pg_deps() {
 }
 
 verify_docker_migrator_image() {
-  local probe_js="import fs from 'node:fs'; if (!fs.existsSync('/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs')) process.exit(2); const syncPath = '/opt/vm2api/src/lib/db/pg/pg-sync-db.mjs'; const poolPath = '/opt/vm2api/src/lib/db/pg/pg-pool.mjs'; if (fs.existsSync(syncPath)) { if (!fs.readFileSync(syncPath, 'utf8').includes('PG_SYNC_PROTOCOL_ERROR')) process.exit(3); } else if (!fs.existsSync(poolPath)) { process.exit(2); } await import('pg'); await import('ioredis'); await import('node:sqlite');"
+  local probe_js="import fs from 'node:fs'; const mig = ['/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs', '/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs'].find((p) => fs.existsSync(p)); if (!mig) process.exit(2); const syncPath = ['/opt/vm2api/legacy/node/src/lib/db/pg/pg-sync-db.mjs', '/opt/vm2api/src/lib/db/pg/pg-sync-db.mjs'].find((p) => fs.existsSync(p)); const poolPath = ['/opt/vm2api/legacy/node/src/lib/db/pg/pg-pool.mjs', '/opt/vm2api/src/lib/db/pg/pg-pool.mjs'].find((p) => fs.existsSync(p)); if (syncPath) { if (!fs.readFileSync(syncPath, 'utf8').includes('PG_SYNC_PROTOCOL_ERROR')) process.exit(3); } else if (!poolPath) { process.exit(2); } await import('pg'); await import('ioredis'); await import('node:sqlite');"
   info "校验 Docker 控制面镜像是否包含 PG 驱动（pg/ioredis）、迁移脚本及安全门禁..."
   local rc=0
   migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" -e "$probe_js" >/dev/null 2>&1 || rc=$?
@@ -1508,7 +1543,7 @@ run_sqlite_preflight() {
   [ -n "$dsn" ] && extra+=(--pg-url "$dsn")
   local raw_out="" rc=0
   if [ "$runner" = "host" ]; then
-    raw_out="$(node "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" \
+    raw_out="$(node "$(resolve_host_migrator_script)" \
       --sqlite "$sqlite_file" \
       --preflight \
       --json \
@@ -1516,8 +1551,9 @@ run_sqlite_preflight() {
   else
     local default_sqlite="$(resolve_host_data_dir)/kin.db"
     if [ "$sqlite_file" = "$default_sqlite" ]; then
-      raw_out="$(migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" \
-        /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
+      raw_out="$(migrator_compose_cmd run --rm --no-deps --entrypoint sh "$SERVICE_NAME" -c \
+        'm=/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs; [ -f "$m" ] || m=/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs; exec node "$m" "$@"' \
+        -- \
         --sqlite /opt/vm2api/data/kin.db \
         --preflight \
         --json \
@@ -1528,8 +1564,9 @@ run_sqlite_preflight() {
       src_base="$(basename "$sqlite_file")"
       raw_out="$(migrator_compose_cmd run --rm --no-deps \
         -v "${src_dir}:/tmp/vm2api-migrate-src:ro" \
-        --entrypoint node "$SERVICE_NAME" \
-        /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
+        --entrypoint sh "$SERVICE_NAME" -c \
+        'm=/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs; [ -f "$m" ] || m=/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs; exec node "$m" "$@"' \
+        -- \
         --sqlite "/tmp/vm2api-migrate-src/${src_base}" \
         --preflight \
         --json \
@@ -2134,13 +2171,16 @@ show_status() {
   echo "DB 驱动:    ${driver:-auto}"
   echo "SQLite 文件: ${sqlite_file} ($([ -f "$sqlite_file" ] && ls -lh "$sqlite_file" | awk '{print $5}' || echo '不存在'))"
   echo "宿主依赖:   psql=$(command -v psql >/dev/null 2>&1 && echo ok || echo missing) pg_dump=$(command -v pg_dump >/dev/null 2>&1 && echo ok || echo missing) docker=$(command -v docker >/dev/null 2>&1 && echo ok || echo missing) node=$(command -v node >/dev/null 2>&1 && node -v || echo missing)"
-  if [ -f "${INSTALL_DIR}/src/lib/db/pg/pg-sync-db.mjs" ]; then
-    if grep -q 'PG_SYNC_PROTOCOL_ERROR' "${INSTALL_DIR}/src/lib/db/pg/pg-sync-db.mjs" 2>/dev/null; then
+  local status_sync status_pool
+  status_sync="$(resolve_host_pg_module pg-sync-db.mjs)"
+  status_pool="$(resolve_host_pg_module pg-pool.mjs)"
+  if [ -f "$status_sync" ]; then
+    if grep -q 'PG_SYNC_PROTOCOL_ERROR' "$status_sync" 2>/dev/null; then
       echo "PG 同步桥:  safe (已含 #1905 RPC 关联与虚假唤醒修复)"
     else
       echo "PG 同步桥:  UNSAFE (缺少 #1905 修复，请立即升级控制面至 >= v1.4.227)"
     fi
-  elif [ -f "${INSTALL_DIR}/src/lib/db/pg/pg-pool.mjs" ]; then
+  elif [ -f "$status_pool" ]; then
     echo "PG 驱动:    native-async (纯异步 PG18 运行时)"
   fi
   if [ -f "$SYSTEMD_DROPIN_FILE" ]; then
@@ -2229,7 +2269,7 @@ MIGRATOR_RUNNER=""
 if [ "$MODE" = "systemd" ]; then
   ensure_host_node_pg_deps "$MODE"
   MIGRATOR_RUNNER="host"
-elif [ -f "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" ] && [ -f "${INSTALL_DIR}/src/lib/db/pg/config.mjs" ] && node_supports_sqlite; then
+elif [ -f "$(resolve_host_migrator_script)" ] && [ -f "$(resolve_host_pg_module config.mjs)" ] && node_supports_sqlite; then
   if host_has_pg_npm_deps; then
     MIGRATOR_RUNNER="host"
     ok "将使用宿主机 Node 运行时（pg + ioredis + node:sqlite 已就绪）"
@@ -2659,7 +2699,7 @@ MIGRATE_FLAGS=(--verify --rollup)
 
 info "执行流式全量迁移与一致性校验（执行器=${MIGRATOR_RUNNER}）..."
 if [ "$MIGRATOR_RUNNER" = "host" ]; then
-  node "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" \
+  node "$(resolve_host_migrator_script)" \
     --sqlite "$SRC_SQLITE" \
     --pg-url "$TARGET_DSN" \
     "${MIGRATE_FLAGS[@]}"
@@ -2667,8 +2707,9 @@ else
   # Docker image-only install: honor custom --sqlite path via read-only bind mount
   DEFAULT_SQLITE="${HOST_DATA_DIR}/kin.db"
   if [ "$SRC_SQLITE" = "$DEFAULT_SQLITE" ]; then
-    migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" \
-      /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
+    migrator_compose_cmd run --rm --no-deps --entrypoint sh "$SERVICE_NAME" -c \
+      'm=/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs; [ -f "$m" ] || m=/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs; exec node "$m" "$@"' \
+      -- \
       --sqlite /opt/vm2api/data/kin.db \
       --pg-url "$TARGET_DSN" \
       "${MIGRATE_FLAGS[@]}"
@@ -2677,8 +2718,9 @@ else
     SRC_BASE="$(basename "$SRC_SQLITE")"
     migrator_compose_cmd run --rm --no-deps \
       -v "${SRC_DIR}:/tmp/vm2api-migrate-src:ro" \
-      --entrypoint node "$SERVICE_NAME" \
-      /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
+      --entrypoint sh "$SERVICE_NAME" -c \
+      'm=/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs; [ -f "$m" ] || m=/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs; exec node "$m" "$@"' \
+      -- \
       --sqlite "/tmp/vm2api-migrate-src/${SRC_BASE}" \
       --pg-url "$TARGET_DSN" \
       "${MIGRATE_FLAGS[@]}"

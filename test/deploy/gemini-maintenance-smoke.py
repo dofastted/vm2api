@@ -114,7 +114,7 @@ def make_bundle(root, source, broker):
         target = bundle / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / relative, target)
-    verifier = bundle / "src/lib/gemini/payload.mjs"
+    verifier = bundle / "legacy/node/src/lib/gemini/payload.mjs"
     # Change only the fixture hash/version policy. Signatures, signed manifest
     # parsing, member verification, and staging are unmodified production code.
     code = verifier.read_text(encoding="utf-8")
@@ -656,7 +656,7 @@ def smoke(root, broker, *, direct=False):
         re.sub(rb"(?m)^ExecStart=.*$", line.encode(), fixture.unit.read_bytes())
     )
     manual_unit = fixture.unit.read_bytes()
-    verifier = fixture.runtime / "src/lib/gemini/payload.mjs"
+    verifier = fixture.runtime / "legacy/node/src/lib/gemini/payload.mjs"
     active_verifier = verifier.read_bytes()
     with fixture.serve(newer_daemon):
         fixture.job("diagnose")

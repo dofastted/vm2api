@@ -128,6 +128,129 @@ pub fn lookup_anthropic_signature_owner(raw_sig_or_data: &str) -> Option<Compact
         .and_then(|g| g.owners.get(&key).cloned())
 }
 
+const ADVISOR_ENC_OWNER_MAX_ENTRIES: usize = 16_384;
+const ADVISOR_ENC_INVALID_MAX_ENTRIES: usize = 4_096;
+
+#[derive(Default)]
+struct AdvisorEncInvalidRegistry {
+    keys: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+static ADVISOR_ENC_OWNERS: LazyLock<RwLock<SignatureOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(SignatureOwnerRegistry::default()));
+
+static INVALID_ADVISOR_ENC: LazyLock<RwLock<AdvisorEncInvalidRegistry>> =
+    LazyLock::new(|| RwLock::new(AdvisorEncInvalidRegistry::default()));
+
+/// Extracts the server-sealed `encrypted_content` of an Anthropic advisor block: the standard
+/// `advisor_tool_result.content = {type: "advisor_redacted_result", encrypted_content}` shape, or
+/// the legacy top-level `advisor_redacted_result` (`encrypted_content`, or string `content`).
+pub fn advisor_redacted_encrypted_content(block: &Value) -> Option<&str> {
+    let enc = match block.get("type").and_then(Value::as_str)? {
+        "advisor_tool_result" => {
+            let content = block.get("content")?;
+            if content.get("type").and_then(Value::as_str) != Some("advisor_redacted_result") {
+                return None;
+            }
+            content.get("encrypted_content").and_then(Value::as_str)?
+        }
+        "advisor_redacted_result" => block
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .or_else(|| block.get("content").and_then(Value::as_str))?,
+        _ => return None,
+    };
+    (!enc.trim().is_empty()).then_some(enc)
+}
+
+/// Binds an advisor `encrypted_content` blob to the `account_id` that issued it.
+pub fn record_advisor_encrypted_content_owner(raw_enc: &str, account_id: &str) {
+    let acct = account_id.trim();
+    if acct.is_empty() {
+        return;
+    }
+    let Some(key) = anthropic_signature_owner_key(raw_enc) else {
+        return;
+    };
+    if let Ok(guard) = ADVISOR_ENC_OWNERS.read() {
+        if guard.owners.get(&key).is_some_and(|v| v.as_str() == acct) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = ADVISOR_ENC_OWNERS.write() {
+        let existed = guard.owners.contains_key(&key);
+        guard.owners.insert(key.clone(), CompactString::from(acct));
+        if !existed {
+            if guard.order.len() >= ADVISOR_ENC_OWNER_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.owners.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key);
+        }
+    }
+}
+
+/// Records the owner of any advisor `encrypted_content` carried by `block` (no-op otherwise).
+pub fn record_advisor_block_owner(block: &Value, account_id: &str) {
+    if let Some(enc) = advisor_redacted_encrypted_content(block) {
+        record_advisor_encrypted_content_owner(enc, account_id);
+    }
+}
+
+/// Marks an advisor `encrypted_content` blob unprocessable so future rebuilds strip it.
+pub fn mark_advisor_encrypted_content_invalid(raw_enc: &str) {
+    let Some(key) = anthropic_signature_owner_key(raw_enc) else {
+        return;
+    };
+    if let Ok(guard) = INVALID_ADVISOR_ENC.read() {
+        if guard.keys.contains(&key) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = INVALID_ADVISOR_ENC.write() {
+        if guard.keys.insert(key.clone()) {
+            if guard.order.len() >= ADVISOR_ENC_INVALID_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.keys.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key);
+        }
+    }
+}
+
+/// Returns whether an advisor `encrypted_content` blob may be replayed on `target_account_id`.
+///
+/// Blobs marked invalid are always rejected. A known issuer must equal the target account; an
+/// unknown issuer is rejected only after a slot switch/purify with a known target account, so
+/// same-account multi-turn advisor history is never stripped just because lineage was evicted.
+pub fn advisor_encrypted_content_allowed_on_account(
+    raw_enc: &str,
+    target_account_id: &str,
+    switched_or_purified: bool,
+) -> bool {
+    let target = target_account_id.trim();
+    let Some(key) = anthropic_signature_owner_key(raw_enc) else {
+        return !(switched_or_purified && !target.is_empty());
+    };
+    if INVALID_ADVISOR_ENC
+        .read()
+        .is_ok_and(|g| g.keys.contains(&key))
+    {
+        return false;
+    }
+    let owner = ADVISOR_ENC_OWNERS
+        .read()
+        .ok()
+        .and_then(|g| g.owners.get(&key).cloned());
+    match owner {
+        Some(issuing) => target.is_empty() || issuing.as_str() == target,
+        None => !(switched_or_purified && !target.is_empty()),
+    }
+}
+
 static CLAUDE_CLI_UA_VER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^claude-cli/(\d+\.\d+\.\d+)\b").unwrap());
 static CODEX_UA_VER_RE: LazyLock<Regex> =
@@ -286,6 +409,114 @@ pub(crate) fn split_data_url(url: &str) -> Option<(CompactString, String)> {
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream");
     Some((CompactString::from(mime), payload.to_owned()))
+}
+
+/// Builds an audio/video [`FlatMedia`] from an OpenAI-style reference (`data:` URL, remote
+/// `http(s)` URL, or bare base64 with an optional declared format / MIME). Local file references
+/// (`file://`, absolute/relative paths) are rejected: the multi-tenant server never reads disk.
+pub(crate) fn av_media_from_reference(
+    kind: MediaKind,
+    raw: &str,
+    declared: Option<&str>,
+    filename: Option<String>,
+) -> Option<FlatMedia> {
+    let src = raw.trim();
+    if src.is_empty() || gateway_ir::is_local_file_reference(src) {
+        return None;
+    }
+    let normalize = |m: &str| match kind {
+        MediaKind::Video => gateway_ir::normalize_gemini_video_mime(m),
+        _ => CompactString::from(normalize_inbound_audio_mime(m)),
+    };
+    let declared = declared.map(str::trim).filter(|s| !s.is_empty());
+    let (media_type, source) = if let Some((mime, data)) = split_data_url(src) {
+        let mime = if mime.contains('/') && mime != "application/octet-stream" {
+            mime
+        } else {
+            declared.map_or_else(|| normalize(""), normalize)
+        };
+        (normalize(&mime), MediaSource::Base64 { data })
+    } else if gateway_ir::is_remote_http_url_str(src) {
+        let mime = declared.map(normalize).unwrap_or_else(|| {
+            gateway_ir::audio_video_mime_from_name(src)
+                .filter(|(k, _)| *k == kind)
+                .map_or_else(|| normalize(""), |(_, m)| CompactString::const_new(m))
+        });
+        (
+            mime,
+            MediaSource::Url {
+                url: src.to_owned(),
+            },
+        )
+    } else if src.contains("://") {
+        return None;
+    } else {
+        (
+            declared.map_or_else(|| normalize(""), normalize),
+            MediaSource::Base64 {
+                data: src.to_owned(),
+            },
+        )
+    };
+    Some(FlatMedia {
+        kind,
+        media_type,
+        source,
+        detail: None,
+        filename,
+        context: None,
+        citations: None,
+        video_metadata: None,
+        media_resolution: None,
+    })
+}
+
+/// Inbound audio MIME: a bare OpenAI `format` token (`wav`, `mp3`, `m4a`, ...) becomes the
+/// matching `audio/*` MIME; full MIME strings are kept (lower-cased, parameters stripped).
+fn normalize_inbound_audio_mime(raw: &str) -> String {
+    let m = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if m.is_empty() {
+        return "audio/wav".to_owned();
+    }
+    if m.contains('/') {
+        return m;
+    }
+    match m.as_str() {
+        "mp3" | "mpga" => "audio/mpeg".to_owned(),
+        "m4a" => "audio/mp4".to_owned(),
+        "opus" | "oga" => "audio/ogg".to_owned(),
+        other => format!("audio/{other}"),
+    }
+}
+
+/// Classifies an OpenAI `file` / `input_file` attachment by declared MIME, then filename
+/// extension; anything that is not audio/video stays a `Document` (the historical default).
+pub(crate) fn classify_file_attachment(
+    mime: Option<&str>,
+    filename: Option<&str>,
+) -> (MediaKind, CompactString) {
+    if let Some(m) = mime.map(str::trim).filter(|m| m.contains('/')) {
+        let kind = gateway_ir::media_kind_from_mime(m);
+        if m != "application/octet-stream" || filename.is_none() {
+            return (kind, CompactString::from(m));
+        }
+    }
+    if let Some((kind, m)) = filename.and_then(gateway_ir::audio_video_mime_from_name) {
+        return (kind, CompactString::const_new(m));
+    }
+    (
+        MediaKind::Document,
+        CompactString::from(
+            mime.map(str::trim)
+                .filter(|m| m.contains('/'))
+                .unwrap_or("application/pdf"),
+        ),
+    )
 }
 
 /// Infers an image MIME type from a URL path extension, defaulting to `image/png`.
@@ -1627,6 +1858,7 @@ fn parse_anthropic_full(
             "inbound_cc_prev_tool_durations",
         ),
         ("x-cc-compaction-request", "inbound_cc_compaction_request"),
+        ("x-claude-code-compaction", "inbound_claude_code_compaction"),
         ("x-cc-context-compacted", "inbound_cc_context_compacted"),
         (
             "x-claude-code-context-compacted",
@@ -2749,6 +2981,8 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         filename,
         context,
         citations,
+        video_metadata: None,
+        media_resolution: None,
     })
 }
 
@@ -4647,6 +4881,9 @@ fn record_message_signature_owners(msg: &Value, origin_account_id: Option<&str>)
                     record_anthropic_signature_owner(data, acct);
                 }
             }
+            "advisor_tool_result" | "advisor_redacted_result" => {
+                record_advisor_block_owner(blk, acct);
+            }
             _ => {}
         }
     }
@@ -5449,6 +5686,82 @@ mod tests {
     use super::*;
     use gateway_ir::FlatResultCollector;
     use http::HeaderValue;
+
+    #[test]
+    fn advisor_encrypted_content_extraction_owner_lineage_and_native_json_recording() {
+        // Standard `advisor_tool_result.content` shape and legacy top-level shapes.
+        let std_blk = json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_x",
+            "content": {"type": "advisor_redacted_result", "encrypted_content": "enc_adv_std_0001"}});
+        assert_eq!(
+            advisor_redacted_encrypted_content(&std_blk),
+            Some("enc_adv_std_0001")
+        );
+        let legacy =
+            json!({"type": "advisor_redacted_result", "encrypted_content": "enc_adv_top_0001"});
+        assert_eq!(
+            advisor_redacted_encrypted_content(&legacy),
+            Some("enc_adv_top_0001")
+        );
+        let legacy_str = json!({"type": "advisor_redacted_result", "content": "enc_adv_str_0001"});
+        assert_eq!(
+            advisor_redacted_encrypted_content(&legacy_str),
+            Some("enc_adv_str_0001")
+        );
+        let plain = json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_x",
+            "content": {"type": "advisor_result", "text": "ok"}});
+        assert_eq!(advisor_redacted_encrypted_content(&plain), None);
+
+        // Lineage: unknown is allowed unless switched/purified; known must match; invalid never.
+        let enc = "enc_adv_lineage_owner_a_0001";
+        assert!(advisor_encrypted_content_allowed_on_account(
+            enc, "acct-a", false
+        ));
+        assert!(!advisor_encrypted_content_allowed_on_account(
+            enc, "acct-a", true
+        ));
+        record_advisor_encrypted_content_owner(enc, "acct-a");
+        assert!(advisor_encrypted_content_allowed_on_account(
+            enc, "acct-a", true
+        ));
+        assert!(!advisor_encrypted_content_allowed_on_account(
+            enc, "acct-b", false
+        ));
+        mark_advisor_encrypted_content_invalid(enc);
+        assert!(!advisor_encrypted_content_allowed_on_account(
+            enc, "acct-a", false
+        ));
+
+        // Non-streaming native JSON passthrough records the issuing account.
+        let native = json!({
+            "id": "msg_adv_native", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-5-5", "stop_reason": "end_turn",
+            "content": [
+                {"type": "server_tool_use", "id": "srvtoolu_native", "name": "advisor", "input": {}},
+                {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_native",
+                 "content": {"type": "advisor_redacted_result", "encrypted_content": "enc_adv_native_json_0001"}},
+                {"type": "text", "text": "done"}
+            ],
+            "usage": {"input_tokens": 3, "output_tokens": 2}
+        });
+        finalize_native_anthropic_json(
+            &serde_json::to_vec(&native).unwrap(),
+            Some("acct-native"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(advisor_encrypted_content_allowed_on_account(
+            "enc_adv_native_json_0001",
+            "acct-native",
+            true
+        ));
+        assert!(!advisor_encrypted_content_allowed_on_account(
+            "enc_adv_native_json_0001",
+            "acct-other",
+            false
+        ));
+    }
 
     #[test]
     fn anthropic_parse_distinguishes_official_env_from_environment_variables_and_handles_2_1_337_reminders()

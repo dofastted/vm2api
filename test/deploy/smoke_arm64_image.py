@@ -128,7 +128,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { ensureSlotComputer } from './src/lib/identity/slot-computer.mjs'
+import { ensureSlotComputer } from './legacy/node/src/lib/identity/slot-computer.mjs'
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'computer-smoke-'))
 try {
   for (const type of ['docker', 'kvm']) {

@@ -438,7 +438,7 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 日常 CI 的业务结果统一为 `ci`，`changes` 负责识别改动目录：
 
 - 后端改动运行并行语法检查、契约门禁和精简核心集（6 文件），追加本次新增或修改的后端单测文件，不再无条件编 Rust 二进制；前端改动运行核心集（5 文件）、追加新增或修改及同名关联的前端测试文件，并执行类型检查与生产构建。本地 `test:ci` 命令只运行固定核心集。
-- `scheduler/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；`worker/`（保留基建）、`api-kernel/` 或 `redact/`（过渡辅助）改动运行对应 Go 测试；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
+- `crates/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；`worker/`（保留基建）、`legacy/go/api-kernel/` 或 `legacy/go/redact/`（过渡辅助）改动运行对应 Go 测试；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
 - 纯文档或 `VERSION` 改动只做目录识别与状态收尾，不安装依赖、不运行业务测试。
 - 全仓格式检查与 ARM 镜像构建不作为日常 CI 的必过条件。格式工具和仅处理改动文件的方法见 [docs/FORMAT.md](docs/FORMAT.md)。
 
@@ -446,14 +446,14 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 
 `test:unit`、`test:ci` 和 `test:e2e` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。
 
-逐文件预算：`test/unit/budgets.json` 给每个文件定墙钟和内存上限，替代上面的 5 分钟 / 4096 MB 默认值：默认 120 秒、1024 MB，个别重文件单列。超出即被 SIGKILL 并点名预算文件，防止某个文件悄悄变慢一倍或开始卡死、拖长整轮。预算由 `node scripts/test-budgets.mjs test/unit [耗时记录]` 按一次安静机器上的全量耗时生成（墙钟 ×5、峰值内存 ×2，不超过原来的全局上限）；新增的慢文件或确有必要变慢时重新生成并在 PR 里说明。设了 `VM2API_TEST_FILE_TIMEOUT_MS` / `VM2API_TEST_FILE_MAX_RSS_MB` 时仍以环境变量为准。
+逐文件预算：`legacy/node/test/unit/budgets.json` 给每个文件定墙钟和内存上限，替代上面的 5 分钟 / 4096 MB 默认值：默认 120 秒、1024 MB，个别重文件单列。超出即被 SIGKILL 并点名预算文件，防止某个文件悄悄变慢一倍或开始卡死、拖长整轮。预算由 `node scripts/test-budgets.mjs legacy/node/test/unit [耗时记录]` 按一次安静机器上的全量耗时生成（墙钟 ×5、峰值内存 ×2，不超过原来的全局上限）；新增的慢文件或确有必要变慢时重新生成并在 PR 里说明。设了 `VM2API_TEST_FILE_TIMEOUT_MS` / `VM2API_TEST_FILE_MAX_RSS_MB` 时仍以环境变量为准。
 
 全机排队：一次跑 50 个以上文件（如全量单测）时，运行器先经 `scripts/check-slot.sh` 拿一个全机检查槽位（默认 2 个，`/tmp/heyroute-check-slots`，与同机其他仓库的检查共用），都占满就排队并每 15 秒报一次谁占着；指定少量文件的定向跑、设了 `CI` 的环境不排队，`HEYROUTE_CHECK_SLOTS=0` 关闭。
 
 临时文件和残留：运行器给每个文件一个独立的 `TMPDIR`（`<tmp>/vt-<随机>/<序号>`），文件结束即删，整轮结束删掉整个运行目录。运行器全程对运行目录里的 `.lock` 持 flock；被 `kill -9` 后锁随之释放，下一次运行杀掉它留下的测试进程并删掉目录。死活只看锁不看进程号，所以容器里（进程号是 1）和宿主机上同时跑也不会互删。文件结束后，凡是它起的进程还活着（按环境变量 `VM2API_TEST_FILE` 认，脱离进程组的守护进程也认得出），或者它绕过 `TMPDIR` 直接在 `/tmp`、`/dev/shm` 建了东西，该文件记为失败并在输出里点名，残留进程会被杀掉；绕过 `TMPDIR` 的东西只报告，只在设了 `CI` 时删除（共享的机器上可能有人正在单跑同一个测试、用着同名目录）；仍挂着本轮临时目录的容器在最后报出。所以别绕过运行器直接 `node --test` 跑整个目录：那样测试建的上千个临时目录都会留下。要在 Node 22 容器里复现 CI，带上本人 uid，不要以 root 跑，否则挂进来的 `/dev/shm` 会积下删不掉的 root 目录：
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/shm -v "$PWD:$PWD" -w "$PWD" node:22-bookworm-slim node scripts/run-isolated-tests.mjs test/unit .test.mjs <名称…>
+docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/shm -v "$PWD:$PWD" -w "$PWD" node:22-bookworm-slim node scripts/run-isolated-tests.mjs legacy/node/test/unit .test.mjs <名称…>
 ```
 
 `test:unit`、`test:ci` 本地默认并行（`test:e2e` 仍默认串行：每个文件都要冷启动整套 gateway，几十个同时起会超过测试等就绪的 8 秒）：并发数取 `min(CPU 数的一半, 当前可用内存的一半 / 512 MB)`（CPU 数取 `os.availableParallelism()`，已按 cgroup 配额如 `docker --cpus` 折算），可用内存低于 `min(4 GB, 内存总量的 10%)` 时暂停启动新文件；每个文件结束打印墙钟、CPU 时间（user+sys，含它等待过的子进程）、进程组峰值常驻内存和退出码，这些数字记到 `node_modules/.cache/vm2api/test-timings.json`，下次并行时最慢的文件先跑。设了 `CI` 环境变量时仍逐个串行（CI 全量显式用 4 个）。`VM2API_TEST_CONCURRENCY` 指定并发数（`1` 为串行，`auto` 为上面的默认），`VM2API_TEST_FILE_RSS_BUDGET_MB`、`VM2API_TEST_MEM_RESERVE_MB` 调整每个并发的内存预算和保留量，`VM2API_TEST_TIMINGS_FILE` 换耗时记录位置（`0` 不读写）。

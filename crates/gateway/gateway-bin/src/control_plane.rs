@@ -519,6 +519,7 @@ impl ControlPlaneRuntime {
             crs_mock,
         });
         let usage_plane = p6_runtime.usage_plane();
+        p6_runtime.attach_official_cc_hooks();
         let _ = routing_hooks.usage_plane.set(Arc::clone(&usage_plane));
         {
             let uc = Arc::clone(&usage_plane.cache);

@@ -29,6 +29,7 @@ pub mod kernel;
 pub mod materialize;
 pub mod node_boot;
 pub mod node_console;
+pub mod official_cc;
 pub mod p6;
 pub mod package_exit;
 pub mod readiness;
@@ -39,6 +40,7 @@ pub mod shell;
 pub mod slot_payload;
 pub mod slothost;
 pub mod stores;
+pub mod telemetry;
 
 /// A boxed future (the ports' async style).
 pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;

@@ -704,6 +704,9 @@ pub struct VmRuntimeRecord {
 pub const CAP_HEADLESS_CLAUDE_BRIDGE_V1: &str = "headless_claude_bridge_v1";
 /// CRAG `prompt_spec` v1 capability (`isPromptSpecV1Caps`).
 pub const CAP_PROMPT_SPEC_V1: &str = "prompt_spec_v1";
+/// CRAG `caller_cwd` capability (legacy `"caller_cwd"` or V6 passthrough `"caller_cwd_env_passthrough_v1"`).
+pub const CAP_CALLER_CWD: &str = "caller_cwd";
+pub const CAP_CALLER_CWD_ENV_PASSTHROUGH_V1: &str = "caller_cwd_env_passthrough_v1";
 
 /// Which CRAG rolling-compat `body.crag_*` fields a Claude slot kernel accepts
 /// (Rust parity of Node `gateCragBody` in `src/lib/transport/go-worker-client.mjs`).
@@ -747,6 +750,23 @@ impl VmRuntimeRecord {
             headless_bridge: has(CAP_HEADLESS_CLAUDE_BRIDGE_V1),
             prompt_spec_v1: has(CAP_PROMPT_SPEC_V1),
         }
+    }
+
+    /// True when this slot is a CRAG kernel advertising `caller_cwd` or
+    /// `caller_cwd_env_passthrough_v1` (Rust parity of Node `acceptsCallerCwd`).
+    /// Non-CRAG slots (`wrap` / `cc` / `shm` / `bin/kin-kernel`) always return `false`.
+    pub fn accepts_caller_cwd(&self) -> bool {
+        self.accepts_caller_cwd_with_runtime(&BTreeMap::new())
+    }
+
+    /// [`Self::accepts_caller_cwd`] also honoring the scheduler's live per-node
+    /// `runtime_capabilities` (kernel `/health` cache and installed CRAG manifest).
+    pub fn accepts_caller_cwd_with_runtime(&self, runtime: &BTreeMap<String, bool>) -> bool {
+        if !self.dataplane.eq_ignore_ascii_case("crag") {
+            return false;
+        }
+        let has = |cap: &str| self.has_kernel_capability(cap) || runtime.get(cap) == Some(&true);
+        has(CAP_CALLER_CWD) || has(CAP_CALLER_CWD_ENV_PASSTHROUGH_V1)
     }
     /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
     /// in `model_states` at `now_ms`.

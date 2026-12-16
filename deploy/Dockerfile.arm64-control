@@ -13,17 +13,17 @@ WORKDIR /src
 COPY worker/go.mod worker/go.sum ./worker/
 RUN cd worker && go mod download
 COPY worker/ ./worker/
-COPY api-kernel/go.mod api-kernel/go.sum ./api-kernel/
-COPY redact/go.mod redact/go.sum ./redact/
-RUN cd api-kernel && go mod download && cd ../redact && go mod download
-COPY api-kernel/ ./api-kernel/
-COPY redact/ ./redact/
+COPY legacy/go/api-kernel/go.mod legacy/go/api-kernel/go.sum ./legacy/go/api-kernel/
+COPY legacy/go/redact/go.mod legacy/go/redact/go.sum ./legacy/go/redact/
+RUN cd legacy/go/api-kernel && go mod download && cd ../redact && go mod download
+COPY legacy/go/api-kernel/ ./legacy/go/api-kernel/
+COPY legacy/go/redact/ ./legacy/go/redact/
 RUN cd worker && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-egress ./cmd/kin-egress \
     && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-worker ./cmd/kin-worker \
     && GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-egress ./cmd/kin-egress \
     && GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-worker ./cmd/kin-worker \
     && CGO_ENABLED=0 GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-slot-gate ./cmd/kin-slot-gate \
-    && cd ../api-kernel && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-api-kernel ./cmd/kin-api-kernel \
+    && cd ../legacy/go/api-kernel && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-api-kernel ./cmd/kin-api-kernel \
     && cd ../redact && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-redact ./cmd/kin-redact
 
 FROM --platform=linux/arm64 ${RUST_IMAGE} AS scheduler
@@ -36,7 +36,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
 COPY crates/ ./crates/
 COPY config/claude-code-spec.json ./config/claude-code-spec.json
 COPY migrations/ ./migrations/
-COPY src/lib/admin/codex-kernel-updates.json ./src/lib/admin/codex-kernel-updates.json
+COPY legacy/node/src/lib/admin/codex-kernel-updates.json ./legacy/node/src/lib/admin/codex-kernel-updates.json
 # Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`;
 # cluster-bin-amd64 keeps static Go kin-egress as fallback unless the kin-proxy-linux-amd64
 # release asset is staged at /opt/vm2api/cluster-bin-amd64/kin-proxy.
@@ -93,7 +93,8 @@ COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/vm2api
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
-COPY src ./src
+COPY legacy/node/src ./legacy/node/src
+COPY legacy/scripts ./legacy/scripts
 COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
@@ -125,7 +126,7 @@ COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
 COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
     /opt/vm2api/image-wrap-cli/cli-node \
-    && rm -f /opt/vm2api/src/lib/oauth/auth.js \
+    && rm -f /opt/vm2api/legacy/node/src/lib/oauth/auth.js \
     && cp -a /opt/vm2api/config /opt/vm2api/image-config \
     && mkdir -p /opt/vm2api/src/lib/db/pg \
     && ln -s /opt/vm2api/migrations /opt/vm2api/src/lib/db/pg/pg-migrations \

@@ -194,7 +194,11 @@ sync_shared() {
   fi
   # Bind-mounted share starts empty on first boot, and upgrades may ship a newer
   # signed CRAG + native Claude Code package for the same issuer.
-  SEED_CRAG_OUT="$(node /opt/vm2api/scripts/seed-crag.mjs "$ROOT" /opt/vm2api/image-crag)"
+  GW_CLI="${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}"
+  if [ ! -x "$GW_CLI" ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
+    GW_CLI="$IMAGE_BIN/kin-gateway"
+  fi
+  SEED_CRAG_OUT="$("$GW_CLI" seed-crag "$ROOT" /opt/vm2api/image-crag)"
   printf '%s\n' "$SEED_CRAG_OUT"
   case "$SEED_CRAG_OUT" in
     *'"changed":true'*|*'"seeded":true'*|*'"upgraded":true'*|*'"store_changed":true'*)
@@ -214,9 +218,22 @@ fi
 
 if [ ! -S /var/run/docker.sock ]; then
   echo "vm2api: /var/run/docker.sock not mounted; slot create/start will fail." >&2
-elif [ -f /opt/vm2api/docker/kin-os/build.mjs ]; then
-  # 只拉预构建客体镜像；拉不到不阻塞启动，建槽时再兜底构建。
-  node /opt/vm2api/docker/kin-os/build.mjs --pull-only ubuntu || true
+else
+  if [ "$STANDBY" = 1 ] && [ -x "$IMAGE_BIN/kin-gateway" ] && [ "${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}" = "$ROOT/bin/kin-gateway" ]; then
+    GW_CLI="$IMAGE_BIN/kin-gateway"
+  else
+    GW_CLI="${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}"
+    if [ ! -x "$GW_CLI" ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
+      GW_CLI="$IMAGE_BIN/kin-gateway"
+    fi
+  fi
+  if [ -x "$GW_CLI" ]; then
+    # 只拉预构建客体镜像；拉不到不阻塞启动，建槽时再兜底构建。
+    "$GW_CLI" pull-os --pull-only ubuntu || true
+  elif [ -f /opt/vm2api/docker/kin-os/build.mjs ]; then
+    # 只拉预构建客体镜像；拉不到不阻塞启动，建槽时再兜底构建。
+    node /opt/vm2api/docker/kin-os/build.mjs --pull-only ubuntu || true
+  fi
 fi
 
 env_get_file() {
@@ -397,4 +414,4 @@ fi
 # KIN_SCHEDULER_TOPOLOGY_OWNER=rust must not make Node back off.
 unset KIN_SCHEDULER_TOPOLOGY_OWNER
 echo "vm2api: legacy pure-Node control plane (KIN_LEGACY_NODE=1 or KIN_GATEWAY_ENABLED=0)." >&2
-exec node src/server.mjs
+exec node legacy/node/src/server.mjs

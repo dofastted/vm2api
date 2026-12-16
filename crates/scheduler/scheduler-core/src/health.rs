@@ -405,7 +405,7 @@ pub fn apply_failure(
     // 1. Classify non-node faults that MUST NOT penalize or cool down the node.
     //    Infer first so callers that omit `error_class` (e.g. plain 400/404/413/422) are exempt too.
     let effective_class = infer_error_class(failure);
-    if is_request_fault(effective_class, failure.http_status) {
+    if is_request_scoped_failure(failure) {
         return FailureVerdict::Recorded;
     }
 
@@ -1355,6 +1355,27 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
         500..=599 => ErrorClass::Server5xx,
         _ => ErrorClass::Unknown,
     }
+}
+
+/// Error signature of a pre-commit first-byte timeout (CRAGGemini `504 first_byte_timeout`, the
+/// gateway's local first-byte timer, or a Gemini pre-commit deadline with no byte yet).
+pub const FIRST_BYTE_TIMEOUT_SIGNATURE: &str = "first_byte_timeout";
+
+/// A first-byte timeout means the turn was slow to start (deep thinking, long prefill, a large
+/// context), not that the account is broken: it never bans the node, never enters the node or
+/// model cooldown ladder and keeps sticky bindings. The gateway still cancels the turn and moves
+/// this request to another account. Other timeouts keep their staged escalation.
+pub fn is_first_byte_timeout(f: &FailureReport) -> bool {
+    infer_error_class(f) == ErrorClass::Timeout
+        && f.error_signature
+            .as_deref()
+            .is_some_and(|sig| sig.eq_ignore_ascii_case(FIRST_BYTE_TIMEOUT_SIGNATURE))
+}
+
+/// Failures attributed to the request instead of the node (see [`is_request_fault`] and
+/// [`is_first_byte_timeout`]).
+pub fn is_request_scoped_failure(f: &FailureReport) -> bool {
+    is_request_fault(infer_error_class(f), f.http_status) || is_first_byte_timeout(f)
 }
 
 /// Request-side faults and kernel queue saturation are not node faults:

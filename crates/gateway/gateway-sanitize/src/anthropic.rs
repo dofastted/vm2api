@@ -494,11 +494,6 @@ static RE_ANCHOR_OPEN_TAG: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-static RE_ENV_PRIMARY_CWD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*(?:-\s*)?(?:Primary working directory|Working directory):\s*([^\r\n<]+)$")
-        .unwrap()
-});
-
 static RE_ENV_PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?im)^([ \t]*(?:-\s*)?Platform:[ \t]*)(darwin|win32|windows|macos)([ \t]*(?:$|</|\r|\n))",
@@ -1827,37 +1822,7 @@ fn to_file_uri(path: &str) -> String {
 }
 
 fn detect_caller_cwd(draft: &AttemptDraft) -> Option<String> {
-    if let Some(explicit) = draft
-        .passthrough()
-        .extra_fields
-        .get("caller_cwd")
-        .and_then(Value::as_str)
-    {
-        let trimmed = trim_trailing_sep(explicit);
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-    for dir in draft.directives() {
-        if let Some(caps) = RE_ENV_PRIMARY_CWD.captures(&dir.text) {
-            let cand = trim_trailing_sep(&caps[1]);
-            if !cand.is_empty() {
-                return Some(cand.to_owned());
-            }
-        }
-    }
-    let bound = draft.first_assistant_index().unwrap_or(draft.items().len());
-    for item in &draft.items()[..bound] {
-        if let FlatBlock::Text { text, .. } = &item.block {
-            if let Some(caps) = RE_ENV_PRIMARY_CWD.captures(text) {
-                let cand = trim_trailing_sep(&caps[1]);
-                if !cand.is_empty() {
-                    return Some(cand.to_owned());
-                }
-            }
-        }
-    }
-    None
+    gateway_ir::extract_caller_cwd_from_draft(draft)
 }
 
 fn replace_path_outside_urls(text: &str, from: &str, to: &str) -> Option<String> {
@@ -2140,6 +2105,9 @@ impl AnthropicPreSanitizer {
     ) -> Result<(), SanitizeError> {
         draft.preserve_thinking_signatures = cfg.preserve_thinking_signatures;
         self.strip_incompatible_signatures(draft, ctx);
+        // Runs before the API-Direct exemption and before slot boundary mapping so advisor pairing
+        // compares client-domain `srvtoolu_*` ids on every Anthropic channel.
+        strip_unreplayable_advisor_history(draft, ctx);
 
         // Hard exemption 1 (C2/C4): API-Direct never runs managed slot brand scrubbing,
         // persona rewrite, or slot boundary mapping, but MUST still filter incompatible
@@ -2150,6 +2118,10 @@ impl AnthropicPreSanitizer {
             }
             return Ok(());
         }
+
+        // Capture real inbound `pwd` BEFORE purification / brand scrubbing / downstream
+        // `# Environment` stripping can alter or drop the caller's environment block.
+        draft.detected_caller_cwd = detect_caller_cwd(draft);
 
         // Step 2: Session-switch purification (`c09a05fc2` / C1).
         // Even verified official CC passthrough MUST run this when `slot_switched`, `session_purified`, or `attempt > 1`!
@@ -2703,13 +2675,39 @@ impl AnthropicPreSanitizer {
             self.apply_feistel_tool_ids(draft, seed);
         }
 
-        // 2. Virtual CWD path mapping
+        // 2. Virtual CWD path mapping & outbound `caller_cwd` resolution.
+        //    - Virtualization active (`ctx.virtual_cwd` non-empty) + caller supplied valid `pwd`:
+        //      rewrite request paths to `trimmed_vcwd` (recording reverse mappings in `draft.id_map`)
+        //      and emit `outbound_caller_cwd = Some(trimmed_vcwd)`.
+        //    - Virtualization off (`ctx.virtual_cwd == None`) + caller supplied valid `pwd`:
+        //      emit `outbound_caller_cwd = Some(detected_cwd)`.
+        //    - Caller did NOT supply a valid `pwd` (regardless of `ctx.virtual_cwd`):
+        //      emit `outbound_caller_cwd = None` so CRAG uses the VM's current system path.
+        let detected_cwd = draft
+            .detected_caller_cwd
+            .clone()
+            .or_else(|| detect_caller_cwd(draft));
+        draft.detected_caller_cwd = detected_cwd.clone();
+        let mut outbound_cwd = detected_cwd.clone();
         if let Some(ref vcwd) = ctx.virtual_cwd {
             let trimmed_vcwd = trim_trailing_sep(vcwd);
             if !trimmed_vcwd.is_empty() {
-                self.apply_virtual_cwd_rewrite(draft, trimmed_vcwd);
+                let rewrote =
+                    self.apply_virtual_cwd_rewrite(draft, trimmed_vcwd, detected_cwd.as_deref());
+                if detected_cwd.is_some() {
+                    outbound_cwd = if rewrote {
+                        gateway_ir::validate_caller_cwd(trimmed_vcwd)
+                            .or_else(|| Some(trimmed_vcwd.to_owned()))
+                    } else {
+                        detected_cwd.clone()
+                    };
+                } else {
+                    outbound_cwd = None;
+                }
             }
         }
+        draft.outbound_caller_cwd = outbound_cwd;
+        draft.caller_cwd_resolved = true;
 
         // 3. Git SHA masking (40-hex & git-context 7..40-hex)
         if ctx.slot_rewrite_required {
@@ -2804,9 +2802,16 @@ impl AnthropicPreSanitizer {
         }
     }
 
-    fn apply_virtual_cwd_rewrite(&self, draft: &mut AttemptDraft, slot_cwd: &str) {
-        let caller_cwd =
-            detect_caller_cwd(draft).filter(|c| c != slot_cwd && !is_protected_system_root(c));
+    fn apply_virtual_cwd_rewrite(
+        &self,
+        draft: &mut AttemptDraft,
+        slot_cwd: &str,
+        pre_detected_cwd: Option<&str>,
+    ) -> bool {
+        let caller_cwd = pre_detected_cwd
+            .map(str::to_owned)
+            .or_else(|| detect_caller_cwd(draft))
+            .filter(|c| c != slot_cwd && !is_protected_system_root(c));
 
         let slot_fwd = trim_trailing_sep(&slot_cwd.replace('\\', "/")).to_owned();
         let slot_home_user = slot_fwd
@@ -2848,6 +2853,14 @@ impl AnthropicPreSanitizer {
                     .id_map
                     .record_path_mapping(c_var.clone(), s_var.clone());
             }
+            // Re-assert native `caller_cwd -> slot_fwd` last so same-length variants (e.g.
+            // Windows forward-slash `C:/Users/bob/proj`) never clobber the authoritative native
+            // reverse-mapping target (`C:\Users\bob\proj`) in `upstream_to_client`.
+            if caller_cwd != &slot_fwd {
+                draft
+                    .id_map
+                    .record_path_mapping(caller_cwd.clone(), slot_fwd.clone());
+            }
         }
 
         let scope = TextVisitorScope::all_mutable()
@@ -2880,8 +2893,14 @@ impl AnthropicPreSanitizer {
             }
         });
         for (c_var, s_var) in extra_mappings {
-            draft.id_map.record_path_mapping(c_var, s_var);
+            // Preserve any authoritative reverse mapping already recorded for `s_var` (for
+            // example `caller_cwd -> slot_fwd` must not be clobbered by a secondary home-dir
+            // scrub such as `("/Users/alice", slot_fwd)` from `/Users/alice/.claude/CLAUDE.md`).
+            if draft.id_map.to_client_path(&s_var) == s_var {
+                draft.id_map.record_path_mapping(c_var, s_var);
+            }
         }
+        caller_cwd.is_some()
     }
 
     fn apply_git_sha_masking(&self, draft: &mut AttemptDraft, seed: &str) {
@@ -3282,6 +3301,182 @@ fn map_anthropic_opaque_tool_ids_in_place(
     }
 }
 
+enum AdvisorHistoryBlock<'a> {
+    ServerToolUse {
+        id: Option<&'a str>,
+    },
+    Result {
+        tool_use_id: Option<&'a str>,
+        well_formed: bool,
+        encrypted_content: Option<&'a str>,
+    },
+}
+
+fn classify_advisor_history_block<'a>(item: &'a FlatItem) -> Option<AdvisorHistoryBlock<'a>> {
+    let FlatBlock::Thinking {
+        sealed:
+            Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload,
+            }),
+        ..
+    } = &item.block
+    else {
+        return None;
+    };
+    let non_empty_str = |v: Option<&'a Value>| -> Option<&'a str> {
+        v.and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+    };
+    match payload.get("type").and_then(Value::as_str)? {
+        "server_tool_use" if payload.get("name").and_then(Value::as_str) == Some("advisor") => {
+            Some(AdvisorHistoryBlock::ServerToolUse {
+                id: non_empty_str(payload.get("id")),
+            })
+        }
+        "advisor_tool_result" => {
+            let content = payload.get("content");
+            let well_formed = match content.and_then(|c| c.get("type")).and_then(Value::as_str) {
+                Some("advisor_redacted_result") => {
+                    non_empty_str(content.and_then(|c| c.get("encrypted_content"))).is_some()
+                }
+                Some("advisor_result") => content
+                    .and_then(|c| c.get("text"))
+                    .is_some_and(Value::is_string),
+                Some("advisor_tool_result_error") => {
+                    non_empty_str(content.and_then(|c| c.get("error_code"))).is_some()
+                }
+                _ => false,
+            } && content.is_some_and(Value::is_object);
+            Some(AdvisorHistoryBlock::Result {
+                tool_use_id: non_empty_str(payload.get("tool_use_id")),
+                well_formed,
+                encrypted_content:
+                    gateway_proto::wire::anthropic::advisor_redacted_encrypted_content(payload),
+            })
+        }
+        "advisor_redacted_result" => {
+            let encrypted_content =
+                gateway_proto::wire::anthropic::advisor_redacted_encrypted_content(payload);
+            Some(AdvisorHistoryBlock::Result {
+                tool_use_id: non_empty_str(payload.get("tool_use_id")),
+                well_formed: encrypted_content.is_some(),
+                encrypted_content,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Computes which advisor history items must be dropped for `ctx` (`None` when nothing to drop).
+///
+/// An `advisor_tool_result` / `advisor_redacted_result` is dropped when the retry forces it
+/// (`needs_advisor_strip`), its `encrypted_content` is invalid / foreign / of unknown lineage
+/// after a switch or purify, its shape is malformed, or it has no preceding same-message
+/// `server_tool_use(name="advisor")`. Drops always remove the whole `srvtoolu_*` pair, and an
+/// advisor `server_tool_use` left without any result is dropped too (except inside a trailing
+/// assistant prefill, where `pause_turn` continuation can legitimately end on it).
+fn plan_advisor_history_strip(items: &[FlatItem], ctx: &SlotContext) -> Option<Vec<bool>> {
+    if !items
+        .iter()
+        .any(|it| classify_advisor_history_block(it).is_some())
+    {
+        return None;
+    }
+    let switched_or_purified = ctx.slot_switched || ctx.session_purified;
+    let mut drop = vec![false; items.len()];
+    let mut bad_ids: HashSet<&str> = HashSet::new();
+    let mut result_ids: HashSet<&str> = HashSet::new();
+    let mut run_server_ids: HashSet<&str> = HashSet::new();
+    let mut prev_role: Option<FlatRole> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if prev_role != Some(item.role) {
+            run_server_ids.clear();
+            prev_role = Some(item.role);
+        }
+        match classify_advisor_history_block(item) {
+            Some(AdvisorHistoryBlock::ServerToolUse { id: Some(id) }) => {
+                run_server_ids.insert(id);
+            }
+            Some(AdvisorHistoryBlock::Result {
+                tool_use_id,
+                well_formed,
+                encrypted_content,
+            }) => {
+                let paired = tool_use_id.is_some_and(|id| run_server_ids.contains(id));
+                let blob_ok = encrypted_content.is_none_or(|enc| {
+                    gateway_proto::wire::anthropic::advisor_encrypted_content_allowed_on_account(
+                        enc,
+                        &ctx.account_id,
+                        switched_or_purified,
+                    )
+                });
+                let bad = ctx.needs_advisor_strip || !well_formed || !paired || !blob_ok;
+                match (bad, tool_use_id) {
+                    (true, Some(id)) => {
+                        bad_ids.insert(id);
+                    }
+                    (true, None) => drop[idx] = true,
+                    (false, Some(id)) => {
+                        result_ids.insert(id);
+                    }
+                    (false, None) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let trailing_assistant_start = match items.last() {
+        Some(last) if last.role == FlatRole::Assistant => items
+            .iter()
+            .rposition(|it| it.role != FlatRole::Assistant)
+            .map_or(0, |p| p + 1),
+        _ => items.len(),
+    };
+    for (idx, item) in items.iter().enumerate() {
+        match classify_advisor_history_block(item) {
+            Some(AdvisorHistoryBlock::ServerToolUse { id }) => {
+                let pair_dropped = id.is_some_and(|id| bad_ids.contains(id));
+                let has_result = id.is_some_and(|id| result_ids.contains(id));
+                let pause_turn_tail = idx >= trailing_assistant_start && !ctx.needs_advisor_strip;
+                if pair_dropped || (!has_result && !pause_turn_tail) {
+                    drop[idx] = true;
+                }
+            }
+            Some(AdvisorHistoryBlock::Result {
+                tool_use_id: Some(id),
+                ..
+            }) if bad_ids.contains(id) => drop[idx] = true,
+            _ => {}
+        }
+    }
+    drop.iter().any(|&d| d).then_some(drop)
+}
+
+/// True when [`AnthropicPreSanitizer`] would drop advisor history from `draft` on `ctx`.
+/// Callers holding sanitized-prefix caches must bypass them in that case, otherwise a cached
+/// pre-strip turn would silently restore the dropped (invalid / foreign) advisor blob.
+pub fn advisor_history_needs_strip(draft: &AttemptDraft, ctx: &SlotContext) -> bool {
+    plan_advisor_history_strip(draft.items(), ctx).is_some()
+}
+
+fn strip_unreplayable_advisor_history(draft: &mut AttemptDraft, ctx: &SlotContext) {
+    let Some(drop) = plan_advisor_history_strip(draft.items(), ctx) else {
+        return;
+    };
+    let old_items = std::mem::take(draft.items_mut());
+    let mut old_to_new_last: Vec<Option<usize>> = vec![None; old_items.len()];
+    let mut kept: Vec<FlatItem> = Vec::with_capacity(old_items.len());
+    for (idx, item) in old_items.into_iter().enumerate() {
+        if drop[idx] {
+            continue;
+        }
+        old_to_new_last[idx] = Some(kept.len());
+        kept.push(item);
+    }
+    *draft.items_mut() = kept;
+    remap_draft_after_item_removal(draft, &old_to_new_last);
+}
+
 fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
     if items.is_empty() {
         return 0;
@@ -3483,6 +3678,252 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::Arc;
+
+    fn advisor_opaque_item(turn_index: u32, payload: Value) -> FlatItem {
+        FlatItem {
+            turn_index,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        }
+    }
+
+    fn advisor_pair(turn: u32, id: &str, content: Value) -> [FlatItem; 2] {
+        [
+            advisor_opaque_item(
+                turn,
+                json!({"type": "server_tool_use", "id": id, "name": "advisor", "input": {}}),
+            ),
+            advisor_opaque_item(
+                turn,
+                json!({"type": "advisor_tool_result", "tool_use_id": id, "content": content}),
+            ),
+        ]
+    }
+
+    fn advisor_payload_types(draft: &AttemptDraft) -> Vec<String> {
+        draft
+            .items()
+            .iter()
+            .map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::Opaque { payload, .. }),
+                    ..
+                } => format!(
+                    "{}:{}",
+                    payload["type"].as_str().unwrap_or(""),
+                    payload
+                        .get("id")
+                        .or_else(|| payload.get("tool_use_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                ),
+                FlatBlock::Text { text, .. } => format!("text:{text}"),
+                _ => "other".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn advisor_history_same_account_kept_foreign_or_unknown_after_switch_stripped_in_pairs() {
+        let enc_a = "enc_adv_sanitize_owner_a_0001";
+        gateway_proto::wire::anthropic::record_advisor_encrypted_content_owner(enc_a, "acct-a");
+        let enc_unknown = "enc_adv_sanitize_unknown_0001";
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "plan"));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_owned",
+            json!({"type": "advisor_redacted_result", "encrypted_content": enc_a}),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_unknown",
+            json!({"type": "advisor_redacted_result", "encrypted_content": enc_unknown}),
+        ));
+        req.items.push(FlatItem::assistant_text(1, "KEEP_TEXT"));
+        req.items.push(FlatItem::user_text(2, "next"));
+        req.after_parse();
+        let shared = Arc::new(req);
+        // Default config has `preserve_thinking_signatures == false`: must NOT strip advisor blobs.
+        assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures);
+
+        for channel in [
+            TargetChannel::CcNativeCrag,
+            TargetChannel::CcNativeShm,
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        ] {
+            // Same account, no switch: owned + unknown-lineage history are both replayed intact.
+            let mut ctx = SlotContext::new(channel, "slot-adv");
+            ctx.account_id = "acct-a".into();
+            let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+            AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+            let kinds = advisor_payload_types(&draft);
+            assert_eq!(
+                kinds
+                    .iter()
+                    .filter(|k| k.starts_with("advisor_tool_result"))
+                    .count(),
+                2,
+                "{channel:?} same-account advisor history must be kept: {kinds:?}"
+            );
+            assert!(!advisor_history_needs_strip(&draft, &ctx));
+
+            // Same account after purify: own blob kept, unknown-lineage pair stripped.
+            ctx.session_purified = true;
+            let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+            AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+            let kinds = advisor_payload_types(&draft);
+            assert!(kinds.iter().any(|k| k.ends_with("srvtoolu_owned")));
+            assert!(
+                !kinds.iter().any(|k| k.ends_with("srvtoolu_unknown")),
+                "{channel:?} unknown-lineage pair must be stripped after purify: {kinds:?}"
+            );
+
+            // Switched to another account: both pairs stripped, same-turn text kept, roles intact.
+            let mut ctx_b = SlotContext::new(channel, "slot-adv-b");
+            ctx_b.account_id = "acct-b".into();
+            ctx_b.slot_switched = true;
+            assert!(advisor_history_needs_strip(
+                &AttemptDraft::from_shared(Arc::clone(&shared)),
+                &ctx_b
+            ));
+            let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+            AnthropicPreSanitizer.sanitize(&mut draft, &ctx_b).unwrap();
+            let kinds = advisor_payload_types(&draft);
+            assert!(
+                !kinds.iter().any(|k| k.contains("srvtoolu_")),
+                "{channel:?} foreign advisor pairs must be stripped: {kinds:?}"
+            );
+            assert!(kinds.iter().any(|k| k == "text:KEEP_TEXT"));
+
+            // Known foreign owner is stripped even without a switch.
+            let mut ctx_c = SlotContext::new(channel, "slot-adv-c");
+            ctx_c.account_id = "acct-c".into();
+            let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+            AnthropicPreSanitizer.sanitize(&mut draft, &ctx_c).unwrap();
+            let kinds = advisor_payload_types(&draft);
+            assert!(!kinds.iter().any(|k| k.ends_with("srvtoolu_owned")));
+            assert!(kinds.iter().any(|k| k.ends_with("srvtoolu_unknown")));
+        }
+    }
+
+    #[test]
+    fn advisor_history_forced_invalid_malformed_and_orphan_blocks_are_cleaned() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "plan"));
+        // Well-formed: plain result + error result.
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_plain",
+            json!({"type": "advisor_result", "text": "ok"}),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_err",
+            json!({"type": "advisor_tool_result_error", "error_code": "overloaded"}),
+        ));
+        // Malformed: array content, missing encrypted_content, empty error_code, unknown type.
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_array",
+            json!([{"type": "advisor_result", "text": "x"}]),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_noenc",
+            json!({"type": "advisor_redacted_result"}),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_noerr",
+            json!({"type": "advisor_tool_result_error", "error_code": ""}),
+        ));
+        req.items.extend(advisor_pair(
+            1,
+            "srvtoolu_weird",
+            json!({"type": "advisor_mystery"}),
+        ));
+        // Orphan result (no server_tool_use) and orphan server_tool_use (no result).
+        req.items.push(advisor_opaque_item(
+            1,
+            json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_orphan_res",
+                "content": {"type": "advisor_result", "text": "orphan"}}),
+        ));
+        req.items.push(advisor_opaque_item(
+            1,
+            json!({"type": "server_tool_use", "id": "srvtoolu_orphan_use", "name": "advisor", "input": {}}),
+        ));
+        req.items.push(FlatItem::assistant_text(1, "KEEP_TEXT"));
+        // Assistant turn holding ONLY an invalidated advisor pair.
+        req.items.push(FlatItem::user_text(2, "next"));
+        let enc_bad = "enc_adv_marked_invalid_0001";
+        gateway_proto::wire::anthropic::record_advisor_encrypted_content_owner(enc_bad, "acct-a");
+        gateway_proto::wire::anthropic::mark_advisor_encrypted_content_invalid(enc_bad);
+        req.items.extend(advisor_pair(
+            3,
+            "srvtoolu_invalid",
+            json!({"type": "advisor_redacted_result", "encrypted_content": enc_bad}),
+        ));
+        req.items.push(FlatItem::user_text(4, "last"));
+        req.after_parse();
+        let shared = Arc::new(req);
+
+        let mut ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "s");
+        ctx.account_id = "acct-a".into();
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+        let kinds = advisor_payload_types(&draft);
+        assert_eq!(
+            kinds,
+            vec![
+                "text:plan",
+                "server_tool_use:srvtoolu_plain",
+                "advisor_tool_result:srvtoolu_plain",
+                "server_tool_use:srvtoolu_err",
+                "advisor_tool_result:srvtoolu_err",
+                "text:KEEP_TEXT",
+                "text:next",
+                "text:last",
+            ],
+        );
+        // Emptied assistant turn: surviving items keep a monotonic, role-alternating turn index.
+        let turns: Vec<(u32, FlatRole)> = draft
+            .items()
+            .iter()
+            .map(|it| (it.turn_index, it.role))
+            .collect();
+        assert_eq!(turns.last(), Some(&(2, FlatRole::User)));
+
+        // Forced strip (400 1-shot retry) removes every advisor pair, including well-formed ones.
+        ctx.needs_advisor_strip = true;
+        let mut draft = AttemptDraft::from_shared(shared);
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+        let kinds = advisor_payload_types(&draft);
+        assert_eq!(
+            kinds,
+            vec!["text:plan", "text:KEEP_TEXT", "text:next", "text:last"]
+        );
+    }
 
     #[test]
     fn api_direct_exempts_brand_scrub_and_purify_while_stripping_foreign_sealed_blobs() {
@@ -4378,9 +4819,7 @@ mod tests {
                 payload: json!({
                     "type": "advisor_tool_result",
                     "tool_use_id": fresh_up_srv_id,
-                    "content": [
-                        {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": fresh_up_srv_id}
-                    ]
+                    "content": {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": fresh_up_srv_id}
                 }),
             },
         };
@@ -4413,7 +4852,7 @@ mod tests {
             } => {
                 assert_eq!(payload["tool_use_id"], expected_client_t1_id);
                 assert_eq!(
-                    payload["content"][0]["parent_tool_use_id"],
+                    payload["content"]["parent_tool_use_id"],
                     expected_client_t1_id
                 );
             }
@@ -4470,9 +4909,7 @@ mod tests {
                     payload: json!({
                         "type": "advisor_tool_result",
                         "tool_use_id": expected_client_t1_id,
-                        "content": [
-                            {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": expected_client_t1_id}
-                        ]
+                        "content": {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": expected_client_t1_id}
                     }),
                 }),
             },
@@ -4522,7 +4959,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(payload["tool_use_id"], fresh_up_srv_id);
-                assert_eq!(payload["content"][0]["parent_tool_use_id"], fresh_up_srv_id);
+                assert_eq!(payload["content"]["parent_tool_use_id"], fresh_up_srv_id);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -5347,5 +5784,126 @@ mod tests {
             }
             other => panic!("expected advisor ToolRemoval, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn anthropic_sanitizer_resolves_outbound_caller_cwd_for_virtualized_raw_and_absent_pwd() {
+        let make_req = |env_text: Option<&str>, user_text: &str| {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                true,
+            ));
+            if let Some(env) = env_text {
+                req.directives.push(SystemDirective {
+                    origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                    role_hint: DirectiveRole::System,
+                    position: DirectivePos::Leading,
+                    wrapper: ReminderWrapper::Plain,
+                    text: env.to_owned(),
+                    cache_control: None,
+                    turn_controls: None,
+                });
+            }
+            req.items.push(FlatItem::user_text(0, user_text));
+            req
+        };
+
+        // 1. Non-virtualized slot (`virtual_cwd == None`) preserves caller's real `pwd` verbatim.
+        let mut draft_raw = AttemptDraft::from_shared(Arc::new(make_req(
+            Some(
+                "# Environment\nPrimary working directory: /Users/alice/my-repo/\nPlatform: darwin",
+            ),
+            "Check /Users/alice/my-repo/src/main.rs",
+        )));
+        let ctx_kvm = SlotContext::new(TargetChannel::CcNativeCrag, "slot-kvm");
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_raw, &ctx_kvm)
+            .unwrap();
+        assert!(draft_raw.caller_cwd_resolved);
+        assert_eq!(
+            draft_raw.detected_caller_cwd.as_deref(),
+            Some("/Users/alice/my-repo")
+        );
+        assert_eq!(
+            draft_raw.outbound_caller_cwd.as_deref(),
+            Some("/Users/alice/my-repo")
+        );
+
+        // 2. Virtualized slot (`virtual_cwd == Some(...)`) rewrites paths + records reverse map
+        //    and emits `outbound_caller_cwd = Some(trimmed_vcwd)`, keeping native Windows
+        //    backslashes authoritative in `upstream_to_client` even when home-dir paths also appear.
+        let mut draft_virt = AttemptDraft::from_shared(Arc::new(make_req(
+            Some("# Environment\n - Current working directory: C:\\Users\\bob\\proj\\\n"),
+            "Inspect C:\\Users\\bob\\proj\\Cargo.toml and C:\\Users\\bob\\.claude\\CLAUDE.md",
+        )));
+        let mut ctx_virt = SlotContext::new(TargetChannel::CcNativeCrag, "slot-docker");
+        ctx_virt.virtual_cwd = Some("/workspace/slot-1/".to_owned());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_virt, &ctx_virt)
+            .unwrap();
+        assert_eq!(
+            draft_virt.detected_caller_cwd.as_deref(),
+            Some(r"C:\Users\bob\proj")
+        );
+        assert_eq!(
+            draft_virt.outbound_caller_cwd.as_deref(),
+            Some("/workspace/slot-1")
+        );
+        assert_eq!(
+            draft_virt
+                .id_map
+                .restore_virtual_paths_in_text("Opened /workspace/slot-1/Cargo.toml"),
+            r"Opened C:\Users\bob\proj/Cargo.toml"
+        );
+
+        // 2b. P1 regression: macOS caller with both `Primary working directory: /Users/alice/my-repo`
+        //     and `/Users/alice/.claude/CLAUDE.md` MUST NOT let home-dir `extra_mappings` clobber
+        //     `upstream_to_client["/home/slot/work"]` and drop `/my-repo` on response restoration!
+        let mut draft_mac_home = AttemptDraft::from_shared(Arc::new(make_req(
+            Some(
+                "# Environment\n - Primary working directory: /Users/alice/my-repo\n - Platform: darwin",
+            ),
+            "Read /Users/alice/my-repo/src/main.rs and /Users/alice/.claude/CLAUDE.md",
+        )));
+        let mut ctx_mac_virt = SlotContext::new(TargetChannel::CcNativeCrag, "slot-mac-virt");
+        ctx_mac_virt.virtual_cwd = Some("/home/slot/work".to_owned());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_mac_home, &ctx_mac_virt)
+            .unwrap();
+        assert_eq!(
+            draft_mac_home.detected_caller_cwd.as_deref(),
+            Some("/Users/alice/my-repo")
+        );
+        assert_eq!(
+            draft_mac_home.outbound_caller_cwd.as_deref(),
+            Some("/home/slot/work")
+        );
+        assert_eq!(
+            draft_mac_home
+                .id_map
+                .restore_virtual_paths_in_text("/home/slot/work/src/main.rs"),
+            "/Users/alice/my-repo/src/main.rs"
+        );
+
+        // 3. Virtualized slot WITHOUT inbound `pwd` MUST NOT fabricate `outbound_caller_cwd`.
+        let mut draft_none = AttemptDraft::from_shared(Arc::new(make_req(None, "Hello world")));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_none, &ctx_virt)
+            .unwrap();
+        assert!(draft_none.caller_cwd_resolved);
+        assert_eq!(draft_none.detected_caller_cwd, None);
+        assert_eq!(draft_none.outbound_caller_cwd, None);
+
+        // 4. Internal probe path in `# Environment` is rejected fail-closed.
+        let mut draft_probe = AttemptDraft::from_shared(Arc::new(make_req(
+            Some("# Environment\n - Primary working directory: /run/kin/work\n"),
+            "hello",
+        )));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_probe, &ctx_kvm)
+            .unwrap();
+        assert_eq!(draft_probe.detected_caller_cwd, None);
+        assert_eq!(draft_probe.outbound_caller_cwd, None);
     }
 }

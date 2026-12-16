@@ -143,6 +143,8 @@ pub struct CragEnvironmentSectionSpec {
     pub model_extra: bool,
     pub timezone_value: Option<String>,
     pub locale_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 fn clean_short_spec_str(val: Option<&str>, max_len: usize) -> Option<String> {
@@ -174,6 +176,10 @@ impl CragEnvironmentSectionSpec {
             } else {
                 None
             },
+            cwd: self
+                .cwd
+                .as_deref()
+                .and_then(gateway_ir::validate_caller_cwd),
         }
     }
 }
@@ -556,6 +562,7 @@ pub struct CragDispatchRequest {
     pub cache_ttl: Option<String>,
     pub preserve_cache_breakpoints: Option<bool>,
     pub virtual_cwd: Option<String>,
+    pub caller_cwd: Option<String>,
     pub first_user_prefix: Option<String>,
     pub slot_switched: Option<bool>,
     pub is_tool_continuation: Option<bool>,
@@ -612,7 +619,15 @@ impl CragDispatchRequest {
             native_handoff_v1: self.native_handoff_v1,
             provider_result_v2: self.provider_result_v2,
         };
-        let vcwd = self.virtual_cwd.as_deref().filter(|s| !s.is_empty());
+        let vcwd = self
+            .virtual_cwd
+            .as_deref()
+            .and_then(gateway_ir::validate_caller_cwd);
+        let ccwd = self
+            .caller_cwd
+            .as_deref()
+            .and_then(gateway_ir::validate_caller_cwd)
+            .or_else(|| vcwd.clone());
         let prefix = EnvelopePrefix {
             request_id: self.request_id.as_str(),
             stream: self.stream,
@@ -624,8 +639,8 @@ impl CragDispatchRequest {
             gateway_policy: policy,
             cache_ttl: self.cache_ttl.as_deref().filter(|s| !s.is_empty()),
             preserve_cache_breakpoints: self.preserve_cache_breakpoints,
-            virtual_cwd: vcwd,
-            caller_cwd: vcwd,
+            virtual_cwd: vcwd.as_deref(),
+            caller_cwd: ccwd.as_deref(),
             first_user_prefix: self.first_user_prefix.as_deref().filter(|s| !s.is_empty()),
             slot_switched: self.slot_switched,
             is_tool_continuation: self.is_tool_continuation,
@@ -1645,6 +1660,7 @@ mod tests {
             cache_ttl: None,
             preserve_cache_breakpoints: None,
             virtual_cwd: None,
+            caller_cwd: None,
             first_user_prefix: None,
             slot_switched: None,
             is_tool_continuation: None,
@@ -1663,6 +1679,7 @@ mod tests {
             model_extra: false,
             timezone_value: Some("Asia/Shanghai".to_owned()),
             locale_value: Some("zh_CN.UTF-8".to_owned()),
+            cwd: None,
         };
         let sanitized = env_base_only.sanitized();
         assert!(sanitized.enabled);
@@ -1682,6 +1699,7 @@ mod tests {
             model_extra: true,
             timezone_value: Some("UTC".to_owned()),
             locale_value: Some("en_US.UTF-8".to_owned()),
+            cwd: None,
         };
         let sanitized_off = env_disabled.sanitized();
         assert!(!sanitized_off.enabled);
@@ -1720,6 +1738,7 @@ mod tests {
                     model_extra: true,
                     timezone_value: Some("America/New_York".to_owned()),
                     locale_value: Some("fr_FR.UTF-8".to_owned()),
+                    cwd: None,
                 },
             },
         );
@@ -2087,6 +2106,7 @@ mod tests {
                     model_extra: true,
                     timezone_value: Some("America/New_York".to_owned()),
                     locale_value: None,
+                    cwd: None,
                 },
             },
         )

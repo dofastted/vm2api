@@ -184,6 +184,31 @@ struct InferTargetResponse {
     protocol_capabilities: Option<Value>,
 }
 
+/// Blocked code for a submitted CRAGGemini turn that produced no first byte in time (local UDS
+/// first-byte timeout or the kernel's own `504 first_byte_timeout`). The turn is cancelled and
+/// the account is excluded for the rest of this request, but unlike `gemini_submission_uncertain`
+/// this is not an account fault: it carries no transient ban or cooldown.
+pub const GEMINI_FIRST_BYTE_TIMEOUT_CODE: &str = "first_byte_timeout";
+
+fn gemini_first_byte_timeout(message: String) -> GatewayError {
+    GatewayError::Blocked {
+        http_status: 504,
+        code: GEMINI_FIRST_BYTE_TIMEOUT_CODE.into(),
+        message,
+    }
+}
+
+/// Whether a dispatch error is the local first-byte timer firing.
+fn is_local_first_byte_timeout(err: &GatewayError) -> bool {
+    matches!(err, GatewayError::UpstreamTimeout(msg) if msg.contains("first-byte timeout"))
+}
+
+/// Whether a kernel error body says its own first-byte deadline elapsed.
+fn is_kernel_first_byte_timeout_body(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    text.contains("\"first_byte_timeout\"") || text.contains("native first byte timed out")
+}
+
 pub struct CragGeminiResponse<Body = CodexBodyStream> {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -496,16 +521,50 @@ impl CragGeminiClient {
             },
             None => dispatch.await,
         };
-        if turn.as_ref().is_some_and(|guard| guard.target.submitted())
-            && (result.is_err()
+        let mut result = result;
+        if turn.as_ref().is_some_and(|guard| guard.target.submitted()) {
+            // An explicit first-byte timeout (local timer, or the kernel's `504
+            // first_byte_timeout`) is a slow turn, not an uncertain submission: cancel it and keep
+            // the account out of this request, without the 5xx transient ban.
+            // `(message, kernel_ended_turn)`: the kernel's own `504 first_byte_timeout` reply
+            // proves its turn is over (it already cancelled it), so the session is released at
+            // once; after a local timer the turn may still be running and must be cancelled and
+            // confirmed first.
+            let first_byte_timeout = match &mut result {
+                Err(err) if is_local_first_byte_timeout(err) => Some((err.to_string(), false)),
+                Ok(response) if response.status == StatusCode::GATEWAY_TIMEOUT => {
+                    let mut body =
+                        std::mem::replace(&mut response.body, CodexBodyStream::Buffered(None));
+                    let bytes = body.collect_bounded(64 * 1024).await.unwrap_or_default();
+                    if is_kernel_first_byte_timeout_body(&bytes) {
+                        Some((String::from_utf8_lossy(&bytes).into_owned(), true))
+                    } else {
+                        response.body = CodexBodyStream::Buffered(Some(bytes));
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((message, kernel_ended_turn)) = first_byte_timeout {
+                if let Some(guard) = turn.take() {
+                    if kernel_ended_turn {
+                        guard.complete().await;
+                    } else {
+                        guard.abort_for_failover().await;
+                    }
+                }
+                return Err(gemini_first_byte_timeout(message));
+            }
+            if result.is_err()
                 || result
                     .as_ref()
-                    .is_ok_and(|response| matches!(response.status.as_u16(), 408 | 502 | 504)))
-        {
-            if let Some(guard) = turn.take() {
-                guard.abort_for_failover().await;
+                    .is_ok_and(|response| matches!(response.status.as_u16(), 408 | 502 | 504))
+            {
+                if let Some(guard) = turn.take() {
+                    guard.abort_for_failover().await;
+                }
+                return Err(blocked("gemini_submission_uncertain"));
             }
-            return Err(blocked("gemini_submission_uncertain"));
         }
         if !result
             .as_ref()

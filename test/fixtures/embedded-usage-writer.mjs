@@ -1,11 +1,11 @@
 // Run in a fresh process between two Rust writes. The parent owns the PG schema and Redis prefix.
 import assert from 'node:assert/strict'
-import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
-import { closeCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
-import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
-import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
-import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
-import { resolveEmbeddedControlPlanePolicy } from '../../src/lib/http/graceful-shutdown.mjs'
+import { ApiKeyStore } from '../../legacy/node/src/lib/admin/api-keys.mjs'
+import { closeCacheRuntime, initCacheRuntime } from '../../legacy/node/src/lib/cache/index.mjs'
+import { resolvePgConfig } from '../../legacy/node/src/lib/db/pg/config.mjs'
+import { createPgPool } from '../../legacy/node/src/lib/db/pg/pg-pool.mjs'
+import { createPgSyncDb } from '../../legacy/node/src/lib/db/pg/pg-sync-db.mjs'
+import { resolveEmbeddedControlPlanePolicy } from '../../legacy/node/src/lib/http/graceful-shutdown.mjs'
 
 const { TEST_PG_URL, TEST_REDIS_URL, TEST_REDIS_STATE_URL, TEST_KEY_PREFIX } = process.env
 assert.ok(TEST_PG_URL && TEST_REDIS_URL && TEST_KEY_PREFIX)

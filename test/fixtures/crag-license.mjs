@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { activateCragLicense, getCragLicense } from '../../src/lib/vm/crag-license.mjs'
+import { activateCragLicense, getCragLicense } from '../../legacy/node/src/lib/vm/crag-license.mjs'
 
 const authorities = new Map()
 const sha = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex')

@@ -1,5 +1,5 @@
-import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
-import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { MultiTierCacheClient } from '../../legacy/node/src/lib/cache/cache-client.mjs'
+import { createGeminiScheduler } from '../../legacy/node/src/lib/gemini/scheduler.mjs'
 import { Readable } from 'node:stream'
 
 const state = new MultiTierCacheClient({

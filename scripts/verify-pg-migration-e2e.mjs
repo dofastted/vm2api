@@ -26,12 +26,12 @@ import { performance, monitorEventLoopDelay } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
-import { seedMockSqlite, MOCK_DB_SECRET } from './seed-mock-sqlite.mjs'
-import { migrateSqliteToPostgres, MIGRATION_TABLES } from './migrate-sqlite-to-pg.mjs'
-import { createPgPool } from '../src/lib/db/pg/pg-pool.mjs'
-import { resolvePgConfig } from '../src/lib/db/pg/config.mjs'
-import { applyPgMigrations } from '../src/lib/db/pg/migrations-runner.mjs'
-import { runDashboardAggregation } from '../src/lib/db/pg/dashboard-aggregator.mjs'
+import { seedMockSqlite, MOCK_DB_SECRET } from '../legacy/scripts/seed-mock-sqlite.mjs'
+import { migrateSqliteToPostgres, MIGRATION_TABLES } from '../legacy/scripts/migrate-sqlite-to-pg.mjs'
+import { createPgPool } from '../legacy/node/src/lib/db/pg/pg-pool.mjs'
+import { resolvePgConfig } from '../legacy/node/src/lib/db/pg/config.mjs'
+import { applyPgMigrations } from '../legacy/node/src/lib/db/pg/migrations-runner.mjs'
+import { runDashboardAggregation } from '../legacy/node/src/lib/db/pg/dashboard-aggregator.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
@@ -229,7 +229,7 @@ async function startServer({ port, projectRoot, pgUrl, redisUrl, masterKey }) {
   }
 
   const logs = []
-  const child = spawn(process.execPath, [path.join(REPO_ROOT, 'src', 'server.mjs')], {
+  const child = spawn(process.execPath, [path.join(REPO_ROOT, 'legacy', 'node', 'src', 'server.mjs')], {
     cwd: REPO_ROOT,
     env: {
       ...process.env,
@@ -1209,7 +1209,7 @@ case "$CMD" in
       export KIN_PROJECT_ROOT="${cutDir}"
       export NO_PROXY="127.0.0.1,localhost"
       set +a
-      nohup node "${REPO_ROOT}/src/server.mjs" >"${srvLog}" 2>&1 </dev/null &
+      nohup node "${REPO_ROOT}/legacy/node/src/server.mjs" >"${srvLog}" 2>&1 </dev/null &
       echo $! > "$PID_FILE"
     )
     exit 0

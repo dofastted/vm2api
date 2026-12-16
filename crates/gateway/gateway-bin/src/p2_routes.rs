@@ -2885,9 +2885,9 @@ fn detect_image_magic_mime(bytes: &[u8], allow_gif: bool) -> Result<&'static str
     }
 }
 
-fn parse_content_disposition(hdr_val: &str) -> (Option<String>, bool) {
+fn parse_content_disposition(hdr_val: &str) -> (Option<String>, Option<String>) {
     let mut name = None;
-    let mut has_filename = false;
+    let mut filename = None;
     for part in hdr_val.split(';') {
         let trimmed = part.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
@@ -2896,28 +2896,35 @@ fn parse_content_disposition(hdr_val: &str) -> (Option<String>, bool) {
             if key == "name" {
                 name = Some(val.to_owned());
             } else if key == "filename" || key == "filename*" {
-                has_filename = true;
+                // RFC 5987 `filename*=UTF-8''a.mp3`: keep the bare name after the charset prefix.
+                let bare = val.rsplit_once("''").map_or(val, |(_, rest)| rest);
+                filename = Some(bare.to_owned());
             }
         }
     }
-    (name, has_filename)
+    (name, filename)
 }
 
-pub fn normalize_image_edit_body(
-    raw: &[u8],
+/// One `multipart/form-data` field: `is_file` is true when the part carries a `filename` or its
+/// own `Content-Type`.
+pub(crate) struct MultipartField<'a> {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub is_file: bool,
+    pub data: &'a [u8],
+}
+
+/// Splits a buffered `multipart/form-data` body into its named fields (unnamed parts are
+/// skipped). `None` means the body is not a well-formed multipart body for `content_type`.
+pub(crate) fn split_multipart_form<'a>(
+    raw: &'a [u8],
     content_type: &str,
-    allow_gif: bool,
-) -> Result<Value, String> {
-    let boundary = extract_multipart_boundary(content_type)
-        .ok_or_else(|| "Image edit multipart body is invalid".to_owned())?;
+) -> Option<Vec<MultipartField<'a>>> {
+    let boundary = extract_multipart_boundary(content_type)?;
     let delim = format!("--{boundary}").into_bytes();
-    let mut pos = find_subslice(raw, &delim, 0)
-        .ok_or_else(|| "Image edit multipart body is invalid".to_owned())?;
-    pos += delim.len();
-
-    let mut body = serde_json::Map::new();
-    let mut images: Vec<Value> = Vec::new();
-
+    let mut pos = find_subslice(raw, &delim, 0)? + delim.len();
+    let mut fields = Vec::new();
     loop {
         if raw.get(pos..pos + 2) == Some(b"--") {
             break;
@@ -2927,49 +2934,71 @@ pub fn normalize_image_edit_body(
         } else if raw.get(pos..pos + 1) == Some(b"\n") {
             pos += 1;
         } else {
-            return Err("Image edit multipart body is invalid".to_owned());
+            return None;
         }
 
         let (hdr_end, sep_len) = if let Some(idx) = find_subslice(raw, b"\r\n\r\n", pos) {
             (idx, 4)
-        } else if let Some(idx) = find_subslice(raw, b"\n\n", pos) {
-            (idx, 2)
         } else {
-            return Err("Image edit multipart body is invalid".to_owned());
+            (find_subslice(raw, b"\n\n", pos)?, 2)
         };
-        let hdr_str = std::str::from_utf8(&raw[pos..hdr_end])
-            .map_err(|_| "Image edit multipart body is invalid".to_owned())?;
+        let hdr_str = std::str::from_utf8(&raw[pos..hdr_end]).ok()?;
         let data_start = hdr_end + sep_len;
-        let next_delim = find_subslice(raw, &delim, data_start)
-            .ok_or_else(|| "Image edit multipart body is invalid".to_owned())?;
+        let next_delim = find_subslice(raw, &delim, data_start)?;
         let mut data_end = next_delim;
         if data_end >= data_start + 2 && &raw[data_end - 2..data_end] == b"\r\n" {
             data_end -= 2;
         } else if data_end > data_start && &raw[data_end - 1..data_end] == b"\n" {
             data_end -= 1;
         }
-        let part_bytes = &raw[data_start..data_end];
+        let data = &raw[data_start..data_end];
         pos = next_delim + delim.len();
 
         let mut field_name: Option<String> = None;
-        let mut is_file = false;
+        let mut filename: Option<String> = None;
+        let mut part_ct: Option<String> = None;
         for line in hdr_str.lines() {
             if let Some((hk, hv)) = line.split_once(':') {
                 let hk_l = hk.trim().to_ascii_lowercase();
                 if hk_l == "content-disposition" {
-                    let (n, has_fn) = parse_content_disposition(hv);
-                    field_name = n;
-                    if has_fn {
-                        is_file = true;
-                    }
+                    (field_name, filename) = parse_content_disposition(hv);
                 } else if hk_l == "content-type" {
-                    is_file = true;
+                    part_ct = Some(hv.trim().to_owned());
                 }
             }
         }
         let Some(name) = field_name else {
             continue;
         };
+        fields.push(MultipartField {
+            name,
+            is_file: filename.is_some() || part_ct.is_some(),
+            filename,
+            content_type: part_ct,
+            data,
+        });
+    }
+    Some(fields)
+}
+
+pub fn normalize_image_edit_body(
+    raw: &[u8],
+    content_type: &str,
+    allow_gif: bool,
+) -> Result<Value, String> {
+    let fields = split_multipart_form(raw, content_type)
+        .ok_or_else(|| "Image edit multipart body is invalid".to_owned())?;
+
+    let mut body = serde_json::Map::new();
+    let mut images: Vec<Value> = Vec::new();
+
+    for field in fields {
+        let MultipartField {
+            name,
+            is_file,
+            data: part_bytes,
+            ..
+        } = field;
 
         if name == "image" || name == "image[]" {
             let mime = detect_image_magic_mime(part_bytes, allow_gif).map_err(str::to_owned)?;
@@ -3069,7 +3098,7 @@ fn read_request_plain_bytes_err(err: DecompressError) -> Response {
     }
 }
 
-async fn read_decompressed_request_parts(
+pub(crate) async fn read_decompressed_request_parts(
     state: &GatewayHttpState,
     routing_raw: &Value,
     req: Request,
@@ -3346,19 +3375,19 @@ async fn run_pre_dispatch_gate(
     }
 }
 
-struct ActionAcquireSpec<'a> {
-    request_id: CompactString,
-    attempt_no: u32,
-    model_family: ModelFamily,
-    protocol: &'static str,
-    model: &'a str,
-    default_pool: &'static str,
-    jev_downgrade_pool_id: Option<CompactString>,
-    exclude_nodes: Vec<NodeKey>,
-    transient_tried_nodes: Vec<NodeKey>,
-    force_no_queue: bool,
-    session_id_override: Option<CompactString>,
-    max_wait_ms: Option<u64>,
+pub(crate) struct ActionAcquireSpec<'a> {
+    pub(crate) request_id: CompactString,
+    pub(crate) attempt_no: u32,
+    pub(crate) model_family: ModelFamily,
+    pub(crate) protocol: &'static str,
+    pub(crate) model: &'a str,
+    pub(crate) default_pool: &'static str,
+    pub(crate) jev_downgrade_pool_id: Option<CompactString>,
+    pub(crate) exclude_nodes: Vec<NodeKey>,
+    pub(crate) transient_tried_nodes: Vec<NodeKey>,
+    pub(crate) force_no_queue: bool,
+    pub(crate) session_id_override: Option<CompactString>,
+    pub(crate) max_wait_ms: Option<u64>,
 }
 
 fn resolve_action_session_identity(
@@ -3379,7 +3408,7 @@ fn resolve_action_session_identity(
     (session_id, is_ephemeral_probe)
 }
 
-fn build_action_acquire_request(
+pub(crate) fn build_action_acquire_request(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
@@ -3492,7 +3521,7 @@ fn build_action_acquire_request(
     }
 }
 
-fn schedule_error_to_response(err: ScheduleError) -> Response {
+pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
     let is_model_unsupported = matches!(
         &err,
         ScheduleError::PoolExhausted { explain, .. }
@@ -3541,7 +3570,10 @@ fn codex_vm_is_free_plan(vm: &VmRuntimeRecord) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case("free"))
 }
 
-async fn resolve_codex_env_generation(dp: &GatewayDataPlane, vm: &VmRuntimeRecord) -> u64 {
+pub(crate) async fn resolve_codex_env_generation(
+    dp: &GatewayDataPlane,
+    vm: &VmRuntimeRecord,
+) -> u64 {
     if let Ok(Some(extra)) = dp
         .auth_store
         .load_account_extra_json(vm.account_id.as_deref(), Some(vm.vm_id.as_str()))
@@ -3559,7 +3591,7 @@ async fn resolve_codex_env_generation(dp: &GatewayDataPlane, vm: &VmRuntimeRecor
     1
 }
 
-fn codex_account_ref(vm: &VmRuntimeRecord) -> &str {
+pub(crate) fn codex_account_ref(vm: &VmRuntimeRecord) -> &str {
     vm.account_id
         .as_deref()
         .map(str::trim)
@@ -4393,7 +4425,7 @@ async fn record_action_billing_and_log(
     dp.log_sink.enqueue_usage(row);
 }
 
-fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
+pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
     let routing = dp.fleet_store.routing();
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let max_attempts = cfg

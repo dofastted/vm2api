@@ -12,6 +12,7 @@
 //! 5. [`FlatStreamEvent`] (17 variants) + [`FlatResultCollector`] guarantee 100% streaming and
 //!    non-streaming response symmetry.
 
+pub mod caller_cwd;
 pub mod draft;
 pub mod facts;
 pub mod invariants;
@@ -20,6 +21,7 @@ pub mod protection;
 pub mod stream;
 pub mod visitor;
 
+pub use caller_cwd::*;
 pub use draft::*;
 pub use facts::*;
 pub use model::*;
