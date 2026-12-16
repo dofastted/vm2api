@@ -190,6 +190,9 @@ pub fn vm_has_schedulable_credential(project_root: &Path, vm: &Value, now: f64) 
 /// `vm.claude` stub (`refresh_error: "credential_required"`) is never misread.
 pub fn vm_credential_refresh_failed(vm: &Value, now: f64) -> bool {
     if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
+        if vm.pointer("/codex/refresh_error").and_then(Value::as_str) == Some("oauth_revoked") {
+            return true;
+        }
         let mut codex_view = vm.as_object().cloned().unwrap_or_default();
         codex_view.remove("claude");
         if let Some(cx @ Value::Object(_)) = vm.get("codex") {
@@ -734,9 +737,10 @@ pub fn schedule_check(vm: &Value) -> Value {
 
 /// The diagnosis document (without `checked_at`, which the caller stamps).
 pub fn diagnose(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
+    let credential_available = f.has_credential && (f.engine != "codex" || !f.refresh_failed);
     let mut checks = vec![
         record_check(vm),
-        credential_check(f.has_credential, f.refresh_failed),
+        credential_check(credential_available, f.refresh_failed),
     ];
     if let Some(n) = &f.node {
         checks.extend(n.checks.iter().cloned());
@@ -1073,5 +1077,59 @@ mod tests {
         assert_eq!(find_check(&doc, "credential")["status"], "ok");
         assert_eq!(doc["ok"], true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_diagnose_rejects_stale_credentials_after_refresh_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "kin-diagnose-stale-codex-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        crate::cp_routes::vm_codex::write_codex_accounts(
+            &root,
+            "vm-stale-codex",
+            &[json!({ "access_token": "old-access", "refresh_token": "old-refresh" })],
+        );
+        let now = 1_700_000_000_000.0;
+        let mut checks = Vec::new();
+        for (code, expires_at, expected) in [
+            ("oauth_revoked", 1_700_003_600_000_i64, "error"),
+            ("refresh_rejected", 1_699_999_999_000, "error"),
+            ("refresh_rejected", 1_700_003_600_000, "ok"),
+        ] {
+            let revoked = code == "oauth_revoked";
+            let vm = json!({
+                "id": "vm-stale-codex",
+                "status": if revoked { "paused" } else { "running" },
+                "schedulable": !revoked,
+                "unschedulable": revoked.then(|| json!({ "reason": "oauth_revoked" })),
+                "codex_kernel": true,
+                "refresh_error": code,
+                "codex": {
+                    "has_access": true,
+                    "has_refresh": true,
+                    "expires_at": expires_at,
+                    "refresh_error": code
+                }
+            });
+            let doc = diagnose(
+                &vm,
+                &Facts {
+                    engine: "codex".into(),
+                    has_credential: vm_has_schedulable_credential(&root, &vm, now),
+                    refresh_failed: vm_credential_refresh_failed(&vm, now),
+                    ..Default::default()
+                },
+                false,
+            );
+            checks.push((code, expected, find_check(&doc, "credential").clone()));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        for (code, expected, check) in checks {
+            assert_eq!(check["status"], expected, "{code}");
+            if expected == "error" {
+                assert_eq!(check["code"], "credential_refresh_failed", "{code}");
+            }
+        }
     }
 }
