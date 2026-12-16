@@ -269,14 +269,59 @@ fn is_gpt_series_id(id: &str) -> bool {
     s.starts_with("gpt") && !SKIP.iter().any(|p| s.starts_with(p))
 }
 
-/// `testModelsView(kind)` + `source` (vm-test-chat.mjs:137 / :396 `resolveTestModels`) for the
-/// Claude side: `official` = `listOfficialModels()`, `policy` = `listPolicyModels()` (used when the
-/// official list is empty). vm2d has no GPT / Codex: `openai` lists no model (Node lists the GPT
-/// policy; vm2 Rust has none, PRODV A7 / CATALOG-05).
-pub fn test_models_view(kind: &str, official: &Value, policy: &Value) -> Value {
+/// `gptRank(id)` (vm-test-chat.mjs:99-106): non-mini/nano newer major.minor first.
+fn gpt_rank(id: &str) -> i32 {
+    let s = id.to_lowercase();
+    let mini = if s.contains("mini") || s.contains("nano") {
+        1
+    } else {
+        0
+    };
+    let parse_ver = |prefix: &str| -> Option<(i32, i32)> {
+        let idx = s.find(prefix)?;
+        let rest = &s[idx + prefix.len()..];
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let major: i32 = rest[..digits_len].parse().ok()?;
+        let after = &rest[digits_len..];
+        let minor = if let Some(after_dot) = after.strip_prefix('.') {
+            let mlen = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if mlen > 0 {
+                after_dot[..mlen].parse().unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        Some((major, minor))
+    };
+    let (major, minor) = parse_ver("gpt-")
+        .or_else(|| parse_ver("codex-"))
+        .unwrap_or((0, 0));
+    mini * 1000 - major * 10 - minor
+}
+
+/// `testModelsView(kind)` + `source` (vm-test-chat.mjs:139-147 / :399-420 `resolveTestModels`):
+/// - For `openai` (`openai`/`codex`/`gpt`/`chatgpt`): lists enabled GPT policy models mapped to
+///   `{ id, label, family, source: "gpt-policy" }`, sorted by `gptRank`, with
+///   `protocol: "openai.responses"` and `inbound_path: "/v1/responses"`.
+/// - For `anthropic` / `all`: `official` = `listOfficialModels()`, falling back to enabled
+///   `policy` = `listPolicyModels()`, excluding GPT/Codex entries.
+pub fn test_models_view_with_gpt(
+    kind: &str,
+    official: &Value,
+    policy: &Value,
+    gpt_models: &Value,
+    source: &str,
+) -> Value {
     let kind = normalize_test_platform(kind);
-    // `rank(id)` for Claude ids (GPT ids are filtered out before sorting).
     let rank = |id: &str| -> i32 {
+        if kind == "openai" || is_gpt_series_id(id) {
+            return gpt_rank(id);
+        }
         let s = id.to_lowercase();
         if s.contains("haiku") {
             0
@@ -288,7 +333,7 @@ pub fn test_models_view(kind: &str, official: &Value, policy: &Value) -> Value {
             3
         }
     };
-    let map = |m: &Value, source: &str| -> Value {
+    let map = |m: &Value, item_source: &str| -> Value {
         let id = m.get("id").cloned().unwrap_or(Value::Null);
         let id_s = js::string(m.get("id"));
         let label = js::or(&[m.get("label"), m.get("display_name"), m.get("id")])
@@ -296,18 +341,29 @@ pub fn test_models_view(kind: &str, official: &Value, policy: &Value) -> Value {
             .unwrap_or(Value::Null);
         let family = match m.get("family").filter(|v| js::truthy(Some(v))) {
             Some(f) => f.clone(),
-            None => Value::String(if is_gpt_series_id(&id_s) {
+            None => Value::String(if kind == "openai" || is_gpt_series_id(&id_s) {
                 "codex".into()
             } else {
                 String::new()
             }),
         };
-        serde_json::json!({ "id": id, "label": label, "family": family, "source": source })
+        serde_json::json!({ "id": id, "label": label, "family": family, "source": item_source })
     };
+    let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let items: Vec<Value> = if kind == "openai" {
-        Vec::new()
+        let mut list: Vec<Value> = arr(gpt_models)
+            .iter()
+            .filter(|m| m.get("enabled") != Some(&Value::Bool(false)))
+            .map(|m| map(m, "gpt-policy"))
+            .collect();
+        list.sort_by(|a, b| {
+            let (ia, ib) = (js::string(a.get("id")), js::string(b.get("id")));
+            rank(&ia)
+                .cmp(&rank(&ib))
+                .then_with(|| crate::handlers::jsval::locale_compare(&ia, &ib))
+        });
+        list
     } else {
-        let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
         let effective: Vec<Value> = arr(official).iter().map(|m| map(m, "effective")).collect();
         let list = if effective.is_empty() {
             arr(policy)
@@ -344,13 +400,23 @@ pub fn test_models_view(kind: &str, official: &Value, policy: &Value) -> Value {
         ),
         _ => (Value::Null, Value::Null),
     };
+    let source_out = if source.trim().is_empty() {
+        "policy"
+    } else {
+        source.trim()
+    };
     serde_json::json!({
         "items": items,
         "platform": kind,
         "protocol": protocol,
         "inbound_path": inbound,
-        "source": "policy",
+        "source": source_out,
     })
+}
+
+/// Convenience wrapper for [`test_models_view_with_gpt`] with an empty GPT list and `"policy"` source.
+pub fn test_models_view(kind: &str, official: &Value, policy: &Value) -> Value {
+    test_models_view_with_gpt(kind, official, policy, &serde_json::json!([]), "policy")
 }
 
 /// `withSlotName(row)`: `{ ...row, slot_name }` (`slot_name` = the registry's `display_name` or null).
@@ -366,5 +432,35 @@ pub fn with_slot_name(row: Value, slot_name: Option<&str>) -> Value {
             Value::Object(m)
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_models_view_openai_aligns_schema_ranking_and_source() {
+        let gpt_models = json!([
+            { "id": "gpt-5.4-mini", "display_name": "GPT-5.4 Mini", "family": "codex", "enabled": true },
+            { "id": "gpt-5.4", "display_name": "GPT-5.4", "family": "codex", "enabled": true },
+            { "id": "gpt-6.2-astra", "display_name": "GPT-6.2 Astra", "enabled": true },
+            { "id": "gpt-5.3-codex", "display_name": "GPT-5.3 Codex", "enabled": false }
+        ]);
+        let view =
+            test_models_view_with_gpt("codex", &json!([]), &json!([]), &gpt_models, "chatgpt");
+        assert_eq!(view["platform"], "openai");
+        assert_eq!(view["protocol"], "openai.responses");
+        assert_eq!(view["inbound_path"], "/v1/responses");
+        assert_eq!(view["source"], "chatgpt");
+
+        let items = view["items"].as_array().expect("items array");
+        let ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+        // Newer major.minor non-mini first, mini last, disabled excluded.
+        assert_eq!(ids, vec!["gpt-6.2-astra", "gpt-5.4", "gpt-5.4-mini"]);
+        assert_eq!(items[0]["label"], "GPT-6.2 Astra");
+        assert_eq!(items[0]["family"], "codex");
+        assert_eq!(items[0]["source"], "gpt-policy");
     }
 }

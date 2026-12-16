@@ -804,6 +804,7 @@ struct GatheredTopology {
     ipv6_enabled: bool,
     daily_sessions_used: HashMap<String, u32>,
     daily_gate_enabled: bool,
+    codex_daily_gate_enabled: bool,
     cluster_node_statuses: HashMap<String, String>,
     pg_ok: bool,
 }
@@ -1136,6 +1137,10 @@ impl RustTopologyController {
             routing.pointer("/quota/daily_session_gate"),
         );
         let daily_gate_enabled = gate_cfg.get("enabled") == Some(&Value::Bool(true));
+        let codex_daily_gate_enabled = vm2_schedcfg::pools::codex_quota(&routing)
+            .get("daily_session_limit")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > 0);
         let reset_tz = gate_cfg
             .get("reset_timezone")
             .and_then(Value::as_str)
@@ -1335,6 +1340,7 @@ impl RustTopologyController {
             ipv6_enabled,
             daily_sessions_used,
             daily_gate_enabled,
+            codex_daily_gate_enabled,
             cluster_node_statuses,
             pg_ok,
         }
@@ -1465,17 +1471,24 @@ impl RustTopologyController {
             } else {
                 None
             };
-            let daily_sessions_used = if !codex {
-                let acc_key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+            let daily_sessions_used = {
+                let acc_key = if codex {
+                    vm2_schedcfg::codex::resolve_codex_account_session_key(vm)
+                } else {
+                    vm2_schedcfg::claude::resolve_account_session_key(vm)
+                };
+                let gate_enabled = if codex {
+                    gathered.codex_daily_gate_enabled || gathered.daily_gate_enabled
+                } else {
+                    gathered.daily_gate_enabled
+                };
                 if let Some(&used) = gathered.daily_sessions_used.get(&acc_key) {
                     Some(used)
-                } else if gathered.daily_gate_enabled && !acc_key.is_empty() {
+                } else if gate_enabled && !acc_key.is_empty() {
                     Some(0)
                 } else {
                     None
                 }
-            } else {
-                None
             };
             SlotLive {
                 gate,

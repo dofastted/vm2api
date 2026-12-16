@@ -180,10 +180,11 @@ pub trait TestSchedulePort: Send + Sync {
 
 pub const TEST_SCHEDULE_SWEEP_MS: u64 = 60_000;
 
-/// Health probe platforms that remain (OpenAI is dropped with Codex).
+/// Health probe platforms scheduled by the background job runner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbePlatform {
     Anthropic,
+    OpenAi,
     Google,
 }
 
@@ -196,6 +197,7 @@ pub fn health_probe_schedule(routing: &JsValue, p: ProbePlatform) -> Option<i64>
     }
     let (key, def, min) = match p {
         ProbePlatform::Anthropic => ("anthropic", 600.0, 30.0),
+        ProbePlatform::OpenAi => ("openai", 600.0, 30.0),
         ProbePlatform::Google => ("google", 3600.0, 60.0),
     };
     let plat = hp.and_then(|h| h.get(key));
@@ -280,4 +282,38 @@ impl RefreshPort for vm2_oauth::monitor::RefreshMonitor {
 /// Kernel-install resume (vm2-slot owns the journal and the rules).
 pub trait KernelInstallResumePort: Send + Sync {
     fn resume<'a>(&'a self) -> BoxFut<'a, ()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm2_slot::json_bridge::from_serde;
+
+    #[test]
+    fn health_probe_schedule_supports_openai_platform() {
+        let routing = from_serde(&serde_json::json!({
+            "health_probe": {
+                "realtime_probe": true,
+                "openai": { "enabled": true, "interval_sec": 120 }
+            }
+        }));
+        assert_eq!(
+            health_probe_schedule(&routing, ProbePlatform::OpenAi),
+            Some(120_000)
+        );
+        assert_eq!(
+            health_probe_schedule(&routing, ProbePlatform::Anthropic),
+            None
+        );
+
+        let default_interval = from_serde(&serde_json::json!({
+            "health_probe": {
+                "openai": { "enabled": true }
+            }
+        }));
+        assert_eq!(
+            health_probe_schedule(&default_interval, ProbePlatform::OpenAi),
+            Some(600_000)
+        );
+    }
 }

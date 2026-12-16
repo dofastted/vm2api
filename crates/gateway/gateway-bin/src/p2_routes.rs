@@ -1326,55 +1326,12 @@ fn default_claude_seed_models() -> Vec<Value> {
         .collect()
 }
 
+#[cfg(test)]
 fn default_gpt_seed_models() -> Vec<Value> {
-    let mut out = Vec::new();
-    for (id, display) in [
-        ("gpt-6.3-astra", "GPT-6.3 Astra"),
-        ("gpt-6.2-astra", "GPT-6.2 Astra"),
-        ("gpt-6.2-sol", "GPT-6.2 Sol"),
-        ("gpt-6-astra", "GPT-6 Astra"),
-        ("gpt-6.1-sol", "GPT-6.1 Sol"),
-        ("gpt-6.1-terra", "GPT-6.1 Terra"),
-        ("gpt-6-sol", "GPT-6 Sol"),
-        ("gpt-6-luna", "GPT-6 Luna"),
-        ("gpt-5.6-sol", "GPT-5.6 Sol"),
-        ("gpt-5.6-terra", "GPT-5.6 Terra"),
-        ("gpt-5.6-luna", "GPT-5.6 Luna"),
-        ("gpt-5.5", "GPT-5.5"),
-        ("gpt-5.4", "GPT-5.4"),
-        ("gpt-5.4-mini", "GPT-5.4 Mini"),
-        ("gpt-5.3-codex", "GPT-5.3 Codex"),
-    ] {
-        out.push(json!({
-            "id": id,
-            "object": "model",
-            "type": "model",
-            "display_name": display,
-            "owned_by": "openai",
-            "family": "codex",
-            "enabled": true,
-            "source": "gpt-model-policy",
-        }));
-    }
-    for (id, display) in [
-        ("gpt-image-2.6-flare", "GPT Image 2.6 Flare"),
-        ("gpt-image-2.6-sunburst", "GPT Image 2.6 Sunburst"),
-        ("gpt-image-2.5-flare", "GPT Image 2.5 Flare"),
-        ("gpt-image-2.5-sunburst", "GPT Image 2.5 Sunburst"),
-        ("gpt-image-2", "GPT Image 2"),
-    ] {
-        out.push(json!({
-            "id": id,
-            "object": "model",
-            "type": "model",
-            "display_name": display,
-            "owned_by": "openai",
-            "family": "gpt-image",
-            "enabled": true,
-            "source": "gpt-model-policy",
-        }));
-    }
-    out
+    let seed = crate::cp_routes::codex_catalog::seed_gpt_policy();
+    let (mut public_models, image_models) = build_gpt_public_and_image_models(&seed, &[]);
+    public_models.extend(image_models);
+    public_models
 }
 
 fn default_gemini_seed_models() -> Vec<Value> {
@@ -1692,16 +1649,20 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
                 || lower.starts_with("nano-banana-")
         }
         NodeType::ApiEndpoint => {
+            let bare = lower
+                .split('/')
+                .rfind(|s| !s.is_empty())
+                .unwrap_or(lower.as_str());
             let proto = node.protocol.as_deref().unwrap_or("anthropic");
             if proto.eq_ignore_ascii_case("anthropic") {
-                lower == "auto" || lower.starts_with("claude-")
+                bare == "auto" || bare.starts_with("claude-")
             } else if proto.eq_ignore_ascii_case("openai") {
-                lower.starts_with("gpt-") || lower.starts_with("codex-")
+                bare.starts_with("gpt-") || bare.starts_with("codex-")
             } else if proto.eq_ignore_ascii_case("gemini") {
-                lower.starts_with("gemini-")
-                    || lower.starts_with("anti-claude-")
-                    || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
-                    || lower.starts_with("nano-banana-")
+                bare.starts_with("gemini-")
+                    || bare.starts_with("anti-claude-")
+                    || (bare.starts_with("ag-") && !bare.starts_with("ag-claude-"))
+                    || bare.starts_with("nano-banana-")
             } else {
                 true
             }
@@ -1751,6 +1712,197 @@ fn resolve_pool_for_models_or_usage<'a>(
         return Err((403, "pool_disabled", format!("Pool '{pid}' is disabled")));
     }
     Ok((true, Some(pool)))
+}
+
+fn trim_api_base_url(url: &str) -> String {
+    let mut s = url.trim().trim_end_matches('/').to_owned();
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with("/v1beta") {
+        s.truncate(s.len() - "/v1beta".len());
+    } else if lower.ends_with("/v1") {
+        s.truncate(s.len() - "/v1".len());
+    }
+    s
+}
+
+fn is_official_claude_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
+    trim_api_base_url(&ep.base_url).eq_ignore_ascii_case("https://api.anthropic.com")
+}
+
+fn is_official_openai_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
+    trim_api_base_url(&ep.base_url).eq_ignore_ascii_case("https://api.openai.com")
+}
+
+fn is_official_gemini_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
+    trim_api_base_url(&ep.base_url)
+        .eq_ignore_ascii_case("https://generativelanguage.googleapis.com")
+}
+
+/// Build `(gpt_public_models, gpt_image_models)` from a `gpt_model_policy` document:
+/// - `gpt_public_models`: enabled GPT models + generated `<id>-fast` aliases (excluding collisions
+///   with actual policy ids or `codex.model_mappings` keys);
+/// - `gpt_image_models`: enabled `gpt-image-2*` tool models.
+fn build_gpt_public_and_image_models(
+    gpt_doc: &Value,
+    mapping_keys: &[String],
+) -> (Vec<Value>, Vec<Value>) {
+    let mut public_models =
+        models_from_policy_setting(gpt_doc, "openai", "codex", "gpt-model-policy");
+    if public_models.is_empty() {
+        let seed = crate::cp_routes::codex_catalog::seed_gpt_policy();
+        public_models = models_from_policy_setting(&seed, "openai", "codex", "gpt-model-policy");
+    }
+    public_models.extend(crate::cp_routes::codex_catalog::list_gpt_fast_aliases(
+        gpt_doc,
+        mapping_keys,
+    ));
+    let image_models: Vec<Value> = crate::cp_routes::codex_catalog::list_image_tool_models(gpt_doc)
+        .into_iter()
+        .filter(|img| img.get("enabled").and_then(Value::as_bool) == Some(true))
+        .map(|img| {
+            json!({
+                "id": img.get("id").cloned().unwrap_or(Value::Null),
+                "object": "model",
+                "type": "model",
+                "display_name": img.get("display_name").cloned().unwrap_or(Value::Null),
+                "owned_by": "openai",
+                "family": "gpt-image",
+                "enabled": true,
+                "source": "gpt-model-policy",
+            })
+        })
+        .collect();
+    (public_models, image_models)
+}
+
+/// Mirrors `modelIdsForEndpoint(ep, { forcePrefix })` (`legacy/node/src/lib/pool/api-scheduler.mjs:60-98`):
+/// - Emits `<alias>` (unless `force_prefix && !prefix.is_empty()`) and `<prefix>/<alias>` (when `prefix` is non-empty);
+/// - Expands full Claude / GPT / Gemini public model catalogs ONLY for official endpoints, never for
+///   third-party endpoints sharing the same wire protocol.
+fn model_ids_for_api_endpoint(
+    ep: &gateway_store::ApiEndpointRecord,
+    claude_models: &[Value],
+    gpt_public_models: &[Value],
+    gemini_models: &[Value],
+    force_prefix: bool,
+) -> Vec<String> {
+    let prefix = ep.prefix.as_deref().map(str::trim).unwrap_or("");
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |raw: &str| {
+        let alias = raw.trim();
+        if alias.is_empty() {
+            return;
+        }
+        if !force_prefix || prefix.is_empty() {
+            let k = alias.to_ascii_lowercase();
+            if seen.insert(k) {
+                ids.push(alias.to_owned());
+            }
+        }
+        if !prefix.is_empty() {
+            let pref = format!("{prefix}/{alias}");
+            let k = pref.to_ascii_lowercase();
+            if seen.insert(k) {
+                ids.push(pref);
+            }
+        }
+    };
+
+    for alias in ep.model_aliases.keys() {
+        add(alias);
+    }
+    for alias in ep.model_map.keys() {
+        add(alias);
+    }
+    if is_official_claude_endpoint(ep) {
+        for m in claude_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                add(id);
+            }
+        }
+    } else if is_official_openai_endpoint(ep) {
+        for m in gpt_public_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                add(id);
+            }
+        }
+    } else if is_official_gemini_endpoint(ep) {
+        for m in gemini_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                add(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Mirrors `ApiScheduler.catalog(...)` (`legacy/node/src/lib/pool/api-scheduler.mjs:272-291`).
+fn build_api_endpoints_catalog(
+    endpoints: &[Arc<gateway_store::ApiEndpointRecord>],
+    group_type: &str,
+    allowed_endpoint_ids: Option<&[CompactString]>,
+    claude_models: &[Value],
+    gpt_public_models: &[Value],
+    gemini_models: &[Value],
+    force_prefix: bool,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for ep in endpoints {
+        if !ep.enabled {
+            continue;
+        }
+        if let Some(pins) = allowed_endpoint_ids {
+            let matched = pins.iter().any(|p| {
+                let raw = p.as_str().trim();
+                let bare = raw.split_once(':').map(|(_, id)| id).unwrap_or(raw);
+                ep.id.as_str() == bare || ep.node_key.as_str() == raw
+            });
+            if !matched {
+                continue;
+            }
+        }
+        let ep_proto = ep.protocol.to_ascii_lowercase();
+        let proto_matches_group = match group_type {
+            "anthropic" => ep_proto == "anthropic",
+            "openai" => ep_proto == "openai",
+            "gemini" => ep_proto == "gemini",
+            _ => true,
+        };
+        if !proto_matches_group {
+            continue;
+        }
+        let owned_by = if ep_proto == "openai" {
+            "openai"
+        } else if ep_proto == "gemini" {
+            "google"
+        } else {
+            "anthropic"
+        };
+        for id in model_ids_for_api_endpoint(
+            ep,
+            claude_models,
+            gpt_public_models,
+            gemini_models,
+            force_prefix,
+        ) {
+            let key = id.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "type": "model",
+                    "display_name": id,
+                    "owned_by": owned_by,
+                    "family": ep_proto,
+                    "enabled": true,
+                    "source": "api-endpoint",
+                }));
+            }
+        }
+    }
+    out
 }
 
 pub async fn handle_models_route(
@@ -1848,18 +2000,34 @@ pub async fn handle_models_route(
         dp.auth_store.read_setting_json("gemini_model_policy"),
     );
 
+    let routing_snap = dp.fleet_store.routing();
+    let codex_mapping_keys =
+        crate::cp_routes::codex_catalog::extract_codex_mapping_keys(&routing_snap.raw);
+    let api_force_prefix = routing_snap
+        .raw
+        .pointer("/api/force_prefix")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_snap
+                .raw
+                .pointer("/api_direct/force_prefix")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+
     let claude_models = claude_setting
         .ok()
         .flatten()
         .map(|v| models_from_policy_setting(&v, "anthropic", "claude", "model-policy"))
         .filter(|v| !v.is_empty())
         .unwrap_or_else(default_claude_seed_models);
-    let gpt_models = gpt_setting
+    let gpt_doc = gpt_setting
         .ok()
         .flatten()
-        .map(|v| models_from_policy_setting(&v, "openai", "codex", "gpt-model-policy"))
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(default_gpt_seed_models);
+        .filter(|v| v.get("models").is_some_and(Value::is_object))
+        .unwrap_or_else(crate::cp_routes::codex_catalog::seed_gpt_policy);
+    let (gpt_public_models, gpt_image_models) =
+        build_gpt_public_and_image_models(&gpt_doc, &codex_mapping_keys);
     let gemini_models = gemini_setting
         .ok()
         .flatten()
@@ -1868,7 +2036,10 @@ pub async fn handle_models_route(
         .unwrap_or_else(default_gemini_seed_models);
 
     let group_type = api_key.effective_group_type();
-    let backend_api = api_key.effective_category() == "api";
+    let effective_category = api_key.effective_category();
+    let backend_api = effective_category == "api";
+    let backend_all = effective_category == "all";
+    let endpoint_pins = api_key.constrained_endpoint_pins();
 
     let mut catalog: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -1886,45 +2057,17 @@ pub async fn handle_models_route(
             push_unique(m);
         }
     } else if backend_api {
-        for ep in dp.fleet_store.list_api_endpoints() {
-            if !ep.enabled {
-                continue;
-            }
-            let ep_proto = ep.protocol.to_ascii_lowercase();
-            let proto_matches_group = match group_type {
-                "anthropic" => ep_proto == "anthropic",
-                "openai" => ep_proto == "openai",
-                "gemini" => ep_proto == "gemini",
-                _ => true,
-            };
-            if !proto_matches_group {
-                continue;
-            }
-            for k in ep.model_map.keys() {
-                push_unique(json!({
-                    "id": k,
-                    "object": "model",
-                    "type": "model",
-                    "display_name": k,
-                    "owned_by": if ep_proto == "openai" { "openai" } else if ep_proto == "gemini" { "google" } else { "anthropic" },
-                    "family": ep_proto,
-                    "enabled": true,
-                    "source": "api-endpoint",
-                }));
-            }
-            if ep_proto == "anthropic" {
-                for m in claude_models.clone() {
-                    push_unique(m);
-                }
-            } else if ep_proto == "openai" {
-                for m in gpt_models.clone() {
-                    push_unique(m);
-                }
-            } else if ep_proto == "gemini" {
-                for m in gemini_models.clone() {
-                    push_unique(m);
-                }
-            }
+        let api_items = build_api_endpoints_catalog(
+            &dp.fleet_store.list_api_endpoints(),
+            group_type,
+            endpoint_pins.as_deref(),
+            &claude_models,
+            &gpt_public_models,
+            &gemini_models,
+            api_force_prefix,
+        );
+        for m in api_items {
+            push_unique(m);
         }
     } else if is_v1beta || group_type == "gemini" {
         for m in gemini_models {
@@ -1932,17 +2075,34 @@ pub async fn handle_models_route(
         }
     } else {
         if group_type != "anthropic" {
-            for m in gpt_models {
-                push_unique(m);
+            for m in &gpt_public_models {
+                push_unique(m.clone());
+            }
+            for m in &gpt_image_models {
+                push_unique(m.clone());
             }
         }
         if group_type != "openai" {
-            for m in claude_models {
-                push_unique(m);
+            for m in &claude_models {
+                push_unique(m.clone());
             }
         }
         if group_type == "all" {
-            for m in gemini_models {
+            for m in &gemini_models {
+                push_unique(m.clone());
+            }
+        }
+        if backend_all {
+            let api_items = build_api_endpoints_catalog(
+                &dp.fleet_store.list_api_endpoints(),
+                group_type,
+                endpoint_pins.as_deref(),
+                &claude_models,
+                &gpt_public_models,
+                &gemini_models,
+                api_force_prefix,
+            );
+            for m in api_items {
                 push_unique(m);
             }
         }
@@ -2043,6 +2203,147 @@ pub async fn handle_models_route(
         );
     }
     resp
+}
+
+#[cfg(test)]
+mod models_catalog_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn make_endpoint(
+        id: &str,
+        base_url: &str,
+        protocol: &str,
+        prefix: Option<&str>,
+        aliases: &[&str],
+    ) -> Arc<gateway_store::ApiEndpointRecord> {
+        let mut model_map = BTreeMap::new();
+        let mut model_aliases = BTreeMap::new();
+        for a in aliases {
+            model_map.insert((*a).to_owned(), (*a).to_owned());
+            model_aliases.insert((*a).to_owned(), vec![(*a).to_owned()]);
+        }
+        Arc::new(gateway_store::ApiEndpointRecord {
+            id: CompactString::from(id),
+            node_key: CompactString::from(format!("api_endpoint:{id}")),
+            base_url: base_url.to_owned(),
+            api_key: "sk-test".to_owned(),
+            protocol: CompactString::from(protocol),
+            proxy_url: None,
+            headers: BTreeMap::new(),
+            body_policy: None,
+            model_map,
+            enabled: true,
+            api_key_entries: Vec::new(),
+            disable_cooling: false,
+            prefix: prefix.map(str::to_owned),
+            model_aliases,
+        })
+    }
+
+    #[test]
+    fn api_endpoints_catalog_respects_prefix_force_prefix_and_official_only_expansion() {
+        let gpt_policy = json!({
+            "models": {
+                "gpt-5.4": {
+                    "id": "gpt-5.4",
+                    "display_name": "GPT-5.4",
+                    "family": "codex",
+                    "enabled": true,
+                    "sort": 10,
+                    "expose_fast": true,
+                    "catalog": { "service_tiers": [{ "id": "priority", "name": "Priority" }] }
+                },
+                "gpt-5.4-mini": {
+                    "id": "gpt-5.4-mini",
+                    "display_name": "GPT-5.4 Mini",
+                    "family": "codex",
+                    "enabled": true,
+                    "sort": 20,
+                    "expose_fast": false
+                }
+            }
+        });
+        let (gpt_public, gpt_images) = build_gpt_public_and_image_models(&gpt_policy, &[]);
+        let gpt_ids: Vec<&str> = gpt_public.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(gpt_ids, vec!["gpt-5.4", "gpt-5.4-mini", "gpt-5.4-fast"]);
+        assert!(gpt_images.iter().any(|m| m["id"] == "gpt-image-2.6-flare"));
+
+        let claude = vec![json!({ "id": "claude-sonnet-4-6" })];
+        let gemini = vec![json!({ "id": "gemini-2.5-flash" })];
+
+        // Third-party OpenAI-protocol endpoint MUST NOT expand full GPT public models.
+        let third_party = make_endpoint(
+            "relay-1",
+            "https://relay.example.com/v1",
+            "openai",
+            Some("acme"),
+            &["deepseek-v3"],
+        );
+        let ids_unforced =
+            model_ids_for_api_endpoint(&third_party, &claude, &gpt_public, &gemini, false);
+        assert_eq!(ids_unforced, vec!["deepseek-v3", "acme/deepseek-v3"]);
+
+        let ids_forced =
+            model_ids_for_api_endpoint(&third_party, &claude, &gpt_public, &gemini, true);
+        assert_eq!(ids_forced, vec!["acme/deepseek-v3"]);
+
+        // Official OpenAI endpoint DOES expand full GPT public models (including -fast) with prefix.
+        let official_openai = make_endpoint(
+            "official-oai",
+            "https://api.openai.com/v1",
+            "openai",
+            Some("oai"),
+            &["o3-custom"],
+        );
+        let official_ids_forced =
+            model_ids_for_api_endpoint(&official_openai, &claude, &gpt_public, &gemini, true);
+        assert_eq!(
+            official_ids_forced,
+            vec![
+                "oai/o3-custom",
+                "oai/gpt-5.4",
+                "oai/gpt-5.4-mini",
+                "oai/gpt-5.4-fast",
+            ]
+        );
+
+        // `build_api_endpoints_catalog` honors endpoint pins & merges for `backend === 'all'`.
+        let eps = vec![third_party, official_openai];
+        let pin = vec![CompactString::const_new("api_endpoint:relay-1")];
+        let pinned_cat = build_api_endpoints_catalog(
+            &eps,
+            "all",
+            Some(&pin),
+            &claude,
+            &gpt_public,
+            &gemini,
+            false,
+        );
+        let pinned_ids: Vec<&str> = pinned_cat.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(pinned_ids, vec!["deepseek-v3", "acme/deepseek-v3"]);
+    }
+
+    #[test]
+    fn gpt_fast_alias_skips_codex_model_mapping_collisions() {
+        let gpt_policy = json!({
+            "models": {
+                "gpt-5.4": {
+                    "id": "gpt-5.4",
+                    "display_name": "GPT-5.4",
+                    "family": "codex",
+                    "enabled": true,
+                    "sort": 10,
+                    "expose_fast": true,
+                    "catalog": { "service_tiers": [{ "id": "priority", "name": "Priority" }] }
+                }
+            }
+        });
+        let mappings = vec!["gpt-5.4-fast".to_owned()];
+        let (gpt_public, _) = build_gpt_public_and_image_models(&gpt_policy, &mappings);
+        let ids: Vec<&str> = gpt_public.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["gpt-5.4"]);
+    }
 }
 
 // ============================================================================

@@ -8285,20 +8285,13 @@ impl FailoverRunner {
                 || !has_stable_scheduler_session
                 || codex_skip_session_gate
                 || derived_skip_session_gate;
-            let continuing_node_keys = if has_stable_scheduler_session
-                && matches!(model_family, ModelFamily::Claude | ModelFamily::Gemini)
-                && !session_id.is_empty()
-            {
-                let platform = match model_family {
-                    ModelFamily::Claude => Some("anthropic"),
-                    ModelFamily::Gemini => Some("gemini"),
-                    _ => None,
-                };
-                self.engine()
-                    .continuing_node_keys_for_session(session_id.as_str(), platform)
-            } else {
-                Vec::new()
-            };
+            let continuing_node_keys = resolve_continuing_node_keys_for_family(
+                self.engine(),
+                has_stable_scheduler_session,
+                model_family,
+                &ctx.api_key.id,
+                session_id.as_str(),
+            );
             let (anthropic_is_large_cold, anthropic_uncached_tokens) = anthropic_prompt_risk
                 .map(|risk| risk.for_attempt(attempt_no))
                 .unwrap_or((false, None));
@@ -17510,6 +17503,40 @@ fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> bool {
 
     let after = measure_flat_draft_text_bytes(draft);
     after < before
+}
+
+fn resolve_continuing_node_keys_for_family(
+    engine: &SchedulerEngine,
+    has_stable_scheduler_session: bool,
+    model_family: ModelFamily,
+    api_key_id: &str,
+    session_id: &str,
+) -> Vec<NodeKey> {
+    if !has_stable_scheduler_session
+        || session_id.is_empty()
+        || !matches!(
+            model_family,
+            ModelFamily::Claude | ModelFamily::Gemini | ModelFamily::Openai
+        )
+    {
+        return Vec::new();
+    }
+    let platform = match model_family {
+        ModelFamily::Claude => Some("anthropic"),
+        ModelFamily::Gemini => Some("gemini"),
+        ModelFamily::Openai => Some("openai"),
+        _ => None,
+    };
+    let lookup_sid = if model_family == ModelFamily::Openai {
+        scheduler_core::daily_gate::DailySessionLedger::session_key(
+            NodeType::CodexVm,
+            api_key_id,
+            &CompactString::from(session_id),
+        )
+    } else {
+        CompactString::from(session_id)
+    };
+    engine.continuing_node_keys_for_session(lookup_sid.as_str(), platform)
 }
 
 #[cfg(test)]
@@ -31161,5 +31188,103 @@ mod tests {
         );
 
         uds_handle.abort();
+    }
+
+    #[test]
+    fn resolve_continuing_node_keys_includes_openai_scoped_session_digest() {
+        use scheduler_core::daily_gate::DailySessionLedger;
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, DailySessionCreationDto,
+            NodeCapacityConfig, Provider, Role, WeightTierMode,
+        };
+
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let now_ms = engine.now_ms();
+        let scoped_sid = DailySessionLedger::session_key(
+            NodeType::CodexVm,
+            "key-alpha",
+            &CompactString::const_new("sess-cross-day-1"),
+        );
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("codex_vm:cx-1"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cx-1"),
+                    provider: Provider::Openai,
+                    protocol: Some(CompactString::const_new("openai")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        max_sessions: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: Some(CompactString::const_new("openai:acct-hash-1")),
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                ..Default::default()
+            },
+            daily_session_creations: vec![DailySessionCreationDto {
+                platform: CompactString::const_new("openai"),
+                account_key: CompactString::const_new("openai:acct-hash-1"),
+                day_key: CompactString::const_new("2025-10-08"),
+                session_id: scoped_sid,
+                vm_id: CompactString::const_new("cx-1"),
+                created_at_ms: now_ms.saturating_sub(12 * 3_600 * 1_000),
+            }],
+            ..Default::default()
+        });
+        engine.hydrate_daily_session_creations(
+            &[DailySessionCreationDto {
+                platform: CompactString::const_new("openai"),
+                account_key: CompactString::const_new("openai:acct-hash-1"),
+                day_key: CompactString::const_new("2025-10-08"),
+                session_id: DailySessionLedger::session_key(
+                    NodeType::CodexVm,
+                    "key-alpha",
+                    &CompactString::const_new("sess-cross-day-1"),
+                ),
+                vm_id: CompactString::const_new("cx-1"),
+                created_at_ms: engine.now_ms().saturating_sub(3_600_000),
+            }],
+            engine.now_ms(),
+        );
+
+        let keys = resolve_continuing_node_keys_for_family(
+            &engine,
+            true,
+            ModelFamily::Openai,
+            "key-alpha",
+            "sess-cross-day-1",
+        );
+        assert_eq!(keys, vec![CompactString::const_new("codex_vm:cx-1")]);
+
+        // Different API key scope must not match another key's Codex session continuation.
+        let other_key = resolve_continuing_node_keys_for_family(
+            &engine,
+            true,
+            ModelFamily::Openai,
+            "key-beta",
+            "sess-cross-day-1",
+        );
+        assert!(other_key.is_empty());
     }
 }

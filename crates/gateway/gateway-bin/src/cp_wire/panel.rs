@@ -1072,6 +1072,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     p10.models = Some(Arc::new(PanelModelCatalog {
         store: i.policy_store.clone(),
         gpt_policy: i.gpt_policy.clone(),
+        routing: Some(i.live_routing.clone()),
         kernel_sync: Some(ksync),
         syncs: Some(catalog_syncs),
         on_change: Some(i.on_resync.clone()),
