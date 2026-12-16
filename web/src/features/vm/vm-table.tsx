@@ -20,7 +20,7 @@ import {
   vmCredDead,
   vmFailedAt,
 } from '@/lib/vm-status'
-import { vmCacheHitPct, vmTotalCost, vmWindowCosts } from '@/lib/vm-usage'
+import { vmCacheHitPct, vmTotalCost } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import { PlatformChip } from '@/components/platform-chip'
 import { zoneOf, type VmZoneFilter } from '@/features/vm/vm-rack-model'
@@ -79,7 +79,6 @@ export function sortVms(
       case 'today':
         return Number(vm.today_cost || 0)
       case 'cost7':
-        return vmWindowCosts(vm, accounts).d7
       case 'total':
         return vmTotalCost(vm, accounts)
       // null (no prompt tokens) sorts below a real 0% hit rate

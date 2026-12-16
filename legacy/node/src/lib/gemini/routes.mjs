@@ -1137,7 +1137,8 @@ function geminiPeriodView(row) {
 
 async function indexGeminiBillingAccountsAsync(requestLog, { bypass = false, envIds = null } = {}) {
   const byEnvId = new Map()
-  if (!requestLog) return byEnvId
+  const lifetimeAccounts = new Map()
+  if (!requestLog) return { byEnvId, lifetimeAccounts }
   let billing = null
   const opts = bypass ? { bypass: true } : undefined
   try {
@@ -1148,10 +1149,13 @@ async function indexGeminiBillingAccountsAsync(requestLog, { bypass = false, env
     } else if (typeof requestLog.billingStats === 'function') {
       billing = requestLog.billingStats()
     } else {
-      return byEnvId
+      return { byEnvId, lifetimeAccounts }
     }
   } catch {
-    return byEnvId
+    return { byEnvId, lifetimeAccounts }
+  }
+  for (const row of billing?.lifetime_accounts || []) {
+    if (row?.account_id != null) lifetimeAccounts.set(String(row.account_id), row)
   }
   const knownEnvIds = envIds ? new Set([...envIds].map((x) => String(x || '').trim()).filter(Boolean)) : null
   for (const row of billing?.accounts || []) {
@@ -1166,7 +1170,18 @@ async function indexGeminiBillingAccountsAsync(requestLog, { bypass = false, env
     if (!envId) continue
     byEnvId.set(envId, mergeGeminiBillingRows(byEnvId.get(envId), row, envId))
   }
-  return byEnvId
+  return { byEnvId, lifetimeAccounts }
+}
+
+function geminiArchiveUsage(id, lifecycle, lifetimeAccounts) {
+  let cost = 0
+  let tokens = 0
+  for (const key of new Set([id, lifecycle?.credential_key, `gemini:slot:${id}`].filter(Boolean).map(String))) {
+    const row = lifetimeAccounts?.get(key)
+    cost += Number(row?.total_cost || 0)
+    tokens += Number(row?.total_tokens || 0)
+  }
+  return cost > 0 || tokens > 0 ? { cost, tokens } : null
 }
 
 function geminiEmailOf(env) {
@@ -1240,6 +1255,7 @@ function environmentView(
     billingReady = false,
     ownerUserId = null,
     usage = null,
+    lifetimeAccounts = null,
     inflight = null,
     completionEvidence = null,
     nowMs = Date.now(),
@@ -1508,20 +1524,30 @@ function environmentView(
   const usageHasData =
     usage &&
     (Number(usage.requests || 0) > 0 || Number(usage.total_cost || 0) > 0 || Number(usage.total_tokens || 0) > 0)
+  const archive = geminiArchiveUsage(value.id, credentialLifecycle, lifetimeAccounts)
   const resolvedLifetimeUsage =
-    credentialLifecycle && (lcHasUsage || !usageHasData)
+    credentialLifecycle && (lcHasUsage || (!archive && !usageHasData))
       ? {
           cost: Number(credentialLifecycle.total_cost || 0),
           tokens: Number(credentialLifecycle.total_tokens || 0),
           requests: Number(credentialLifecycle.requests || 0),
         }
-      : usage
+      : archive
         ? {
-            cost: Number(usage.total_cost || 0),
-            tokens: Number(usage.total_tokens || 0),
-            requests: Number(usage.requests || 0),
+            ...archive,
+            ...(credentialLifecycle?.requests != null
+              ? { requests: Number(credentialLifecycle.requests) }
+              : usage?.requests != null
+                ? { requests: Number(usage.requests) }
+                : {}),
           }
-        : null
+        : usage
+          ? {
+              cost: Number(usage.total_cost || 0),
+              tokens: Number(usage.total_tokens || 0),
+              requests: Number(usage.requests || 0),
+            }
+          : null
   const effectiveSubscription = resolveEffectiveSubscriptionExpiry({
     manualAt: slotPref?.subscription_expires_at ?? null,
     manualAccount: slotPref?.subscription_expires_account ?? null,
@@ -4319,6 +4345,8 @@ export function createGeminiPanelHandler({
     } catch {}
     return { cancelled: true, auto_stop: clear ? null : cancelledRecord }
   }
+  const slotLifecycleOf = (id) =>
+    lifecycleTracker ? (lifecycleTracker.getSlotLifecycleSummary?.(canonicalSlotId(id, 'gemini')) ?? null) : undefined
   const toEnvView = (value, opts = {}) => {
     const runtimeState = Object.hasOwn(opts, 'runtimeState')
       ? opts.runtimeState
@@ -4336,9 +4364,7 @@ export function createGeminiPanelHandler({
       : slotRegistry?.resolveSlotIdentity?.(value?.id ? canonicalSlotId(value.id, 'gemini') : value?.id) || null
     const credentialLifecycle = Object.hasOwn(opts, 'credentialLifecycle')
       ? opts.credentialLifecycle
-      : lifecycleTracker
-        ? (lifecycleTracker.getSlotLifecycleSummary?.(canonicalSlotId(value?.id, 'gemini')) ?? null)
-        : undefined
+      : slotLifecycleOf(value?.id)
     return environmentView(value, {
       proxyPool,
       proxyLookup: opts.proxyLookup || null,
@@ -4845,7 +4871,7 @@ export function createGeminiPanelHandler({
           at,
           rawView,
           subscription,
-          billingByEnvId,
+          billing,
           overlay,
           slotIdentityById = null,
           lifecycleById = null,
@@ -4862,19 +4888,23 @@ export function createGeminiPanelHandler({
           // (e.g. adding 1 account only renders that new account instead of rebuilding all 50+).
           const prev = previous && previous.overlayGlobal === overlay.global ? previous : null
           const sameRawRef = Boolean(prev && prev.rawView === rawView)
-          const sameBillingRef = Boolean(prev && prev.billingByEnvId === billingByEnvId)
           const viewsById = new Map()
           const rawRowKeys = new Map()
           const billingRowKeys = new Map()
           const envViews = rawView.environments.map((value) => {
             const id = value?.id
-            const billingRow = id ? billingByEnvId.get(id) : undefined
+            const canonicalId = id ? canonicalSlotId(id, 'gemini') : id
+            const credentialLifecycle =
+              lifecycleTracker && lifecycleById && canonicalId
+                ? (lifecycleById.get(canonicalId) ?? lifecycleById.get(id) ?? null)
+                : slotLifecycleOf(id)
+            const billingRow = id ? billing.byEnvId.get(id) : undefined
             const rawKey = sameRawRef ? prev.rawRowKeys?.get(id) : JSON.stringify(value)
-            const billingKey = sameBillingRef
-              ? prev.billingRowKeys?.get(id)
-              : billingRow
-                ? JSON.stringify(billingRow)
-                : ''
+            const billingKey = JSON.stringify([
+              billingRow,
+              credentialLifecycle,
+              geminiArchiveUsage(id, credentialLifecycle, billing.lifetimeAccounts),
+            ])
             if (id) {
               rawRowKeys.set(id, rawKey)
               billingRowKeys.set(id, billingKey)
@@ -4884,25 +4914,23 @@ export function createGeminiPanelHandler({
               Boolean(kept) &&
               prev.overlayRows?.get(id) === overlay.rows.get(id) &&
               (sameRawRef || prev.rawRowKeys?.get(id) === rawKey) &&
-              (sameBillingRef || prev.billingRowKeys?.get(id) === billingKey)
+              prev.billingRowKeys?.get(id) === billingKey
             if (canReuse) {
               viewsById.set(id, kept)
               return kept
             }
-            const canonicalId = id ? canonicalSlotId(id, 'gemini') : id
             const runtimeState = id ? overlay.runtimeById?.get(id) : undefined
             const view = toEnvView(value, {
               withProxyReady: true,
               usage: geminiUsageView(billingRow),
+              lifetimeAccounts: billing.lifetimeAccounts,
+              credentialLifecycle,
               prefsSnap: overlay.prefsSnap,
               proxyLookup: overlay.proxyLookup,
               ...(overlay.supplierById != null && id ? { supplierTag: overlay.supplierById.get(id) ?? null } : {}),
               ...(runtimeState ? { runtimeState, liveNode: runtimeState.liveNode || null } : { liveNodesByKey }),
               ...(slotIdentityById && canonicalId
                 ? { slotIdentity: slotIdentityById.get(canonicalId) ?? slotIdentityById.get(id) ?? null }
-                : {}),
-              ...(lifecycleTracker && lifecycleById && canonicalId
-                ? { credentialLifecycle: lifecycleById.get(canonicalId) ?? lifecycleById.get(id) ?? null }
                 : {}),
             })
             if (id) viewsById.set(id, view)
@@ -4923,7 +4951,7 @@ export function createGeminiPanelHandler({
             at,
             rawView,
             subscription,
-            billingByEnvId,
+            billing,
             overlayStamp: overlay.stamp,
             overlayGlobal: overlay.global,
             overlayRows: overlay.rows,
@@ -4955,7 +4983,7 @@ export function createGeminiPanelHandler({
           const envIds = view.environments.map((item) => item?.id).filter(Boolean)
           const prefItems = envIds.map((envId) => ({ id: canonicalSlotId(envId, 'gemini'), provider: 'gemini' }))
           const liveRt = resolveLiveRuntime()
-          const [subscription, billingByEnvId, slotIdentityById, lifecycleById, liveSnap] = await Promise.all([
+          const [subscription, billing, slotIdentityById, lifecycleById, liveSnap] = await Promise.all([
             cragSubscription ? cragSubscription.status().catch(() => null) : null,
             indexGeminiBillingAccountsAsync(requestLog, {
               bypass: forceRefresh,
@@ -4978,7 +5006,7 @@ export function createGeminiPanelHandler({
             at: now(),
             rawView: view,
             subscription,
-            billingByEnvId,
+            billing,
             overlay: computeInventoryOverlayStamp(view.environments, { liveNodesByKey }),
             slotIdentityById,
             lifecycleById,
@@ -5039,7 +5067,7 @@ export function createGeminiPanelHandler({
               at: baseEntry.at,
               rawView: baseEntry.rawView,
               subscription: baseEntry.subscription,
-              billingByEnvId: baseEntry.billingByEnvId,
+              billing: baseEntry.billing,
               overlay: current,
               liveNodesByKey,
               previous: baseEntry,
@@ -5736,7 +5764,7 @@ export function createGeminiPanelHandler({
         const reqUrl = new URL(req.url || pathname, 'http://127.0.0.1')
         const bypass = reqUrl.searchParams.get('refresh') === '1'
         const slotId = canonicalSlotId(id, 'gemini')
-        const [hostEnv, billingByEnvId, initialLcDetail] = await Promise.all([
+        const [hostEnv, billing, initialLcDetail] = await Promise.all([
           callHost('get', { id }),
           indexGeminiBillingAccountsAsync(requestLog, { bypass, envIds: [id] }),
           lifecycleTracker ? lifecycleTracker.getSlotLifecycleDetailAsync?.(slotId) : null,
@@ -5751,7 +5779,8 @@ export function createGeminiPanelHandler({
           data: toEnvView(hostEnv, {
             id,
             withProxyReady: true,
-            usage: geminiUsageView(billingByEnvId.get(id)),
+            usage: geminiUsageView(billing.byEnvId.get(id)),
+            lifetimeAccounts: billing.lifetimeAccounts,
             ...(lcDetail
               ? {
                   credentialLifecycle: lcDetail.credential_lifecycle,
@@ -6663,7 +6692,7 @@ export function createGeminiPanelHandler({
         if (runId !== undefined || req.method !== 'GET') return fail(404, 'not_found')
         if (!requestLog) return fail(503, 'request_log_unavailable', 'request log unavailable')
         const vmId = `gemini:${id}`
-        const [billingByEnvId, lcDetail] = await Promise.all([
+        const [{ byEnvId: billingByEnvId }, lcDetail] = await Promise.all([
           indexGeminiBillingAccountsAsync(requestLog, { envIds: [id] }),
           lifecycleTracker ? lifecycleTracker.getSlotLifecycleDetailAsync?.(vmId) : null,
         ])

@@ -6,6 +6,7 @@ import path from 'node:path'
 import { buildUsage, buildVmList, indexBillingAccounts, lookupBilling } from '../../src/lib/admin/panel-api.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   HTTP_HEADERS_TIMEOUT_MS,
   HTTP_KEEP_ALIVE_TIMEOUT_MS,
@@ -110,6 +111,76 @@ test('VM list separates current-account lifetime usage from older slot usage', a
   assert.equal(byId['vm-07'].today_tokens, 10000)
   assert.equal(byId['vm-08'].total_tokens, 0)
   assert.deepEqual(byId['vm-08'].lifetime_usage, { cost: 0, tokens: 0 })
+})
+
+test('Codex lifetime billing prefers the current lifecycle and falls back to the OpenAI account key', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-lifetime-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'))
+  const id = 'vm-codex-01'
+  fs.writeFileSync(
+    path.join(root, 'vms', `${id}.json`),
+    JSON.stringify({
+      id,
+      platform: 'openai',
+      codex: { has_access: true, chatgpt_account_id: 'org-01' },
+    }),
+  )
+  for (const [lifecycle, expected] of [
+    [{ requests: 0 }, { cost: 20.5, tokens: 1000 }],
+    [{ requests: 3 }, { cost: 0, tokens: 0, requests: 3 }],
+    [
+      { requests: 5, total_cost: 2.5, total_tokens: 180 },
+      { cost: 2.5, tokens: 180, requests: 5 },
+    ],
+  ]) {
+    const listed = await buildVmList({
+      cfg: { paths: { project: root } },
+      accountQuota: { config: {}, snapshot: () => ({ accounts: [] }) },
+      lifecycleTracker: { prefetchSlotLifecycleSummariesAsync: async () => new Map([[id, lifecycle]]) },
+      requestLog: {
+        billingStats: () => ({
+          lifetime_accounts: [
+            { account_id: 'openai:org-01', total_cost: 20.5, total_tokens: 1000 },
+            { account_id: 'org-01', total_cost: 99, total_tokens: 9999 },
+          ],
+        }),
+      },
+    })
+    assert.deepEqual(listed.data.items.find((vm) => vm.id === id).lifetime_usage, expected)
+  }
+})
+
+test('PostgreSQL lifetime accounts combine archived and retained usage without assigning slot-only history', async (t) => {
+  const pg = await openTestDatabase({ prefix: 'credential_lifetime' })
+  t.after(() => pg.close())
+  const now = Date.now()
+  const at = new Date(now - 60_000).toISOString()
+  const fixtures = [
+    ['claude-account', 'vm-01', 'claude-account', null],
+    ['openai:codex-account', 'vm-02', 'vm-02', 'openai:codex-account'],
+    ['env-01', 'gemini:env-01', 'env-01', null],
+    ['gemini:slot:env-01', 'gemini:env-01', 'gemini:env-01', 'gemini:slot:env-01'],
+    ['gemini:credential', 'gemini:env-01', 'gemini:env-01', 'gemini:credential'],
+  ]
+  for (const [key, vmId, accountId, usageId] of [...fixtures, [null, 'vm-01', 'vm-01', null]]) {
+    if (key) {
+      await pg.pgPool.query('INSERT INTO account_lifetime_usage_archive VALUES ($1, 4, 40)', [key])
+    }
+    await pg.pgPool.query(
+      `INSERT INTO usage_logs
+        (id, created_at, vm_id, account_id, usage_account_id, status, pricing_model,
+         total_cost, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
+        VALUES ($1, $2, $3, $4, $5, 200, 'official', 2.5, 15, 5, 30, 10)`,
+      [key || 'slot-only', at, vmId, accountId, usageId],
+    )
+  }
+  const repo = new UsageLogsRepo(pg.db, { pgPool: pg.pgPool })
+  const { lifetime_accounts: lifetime } = await repo.billingStatsAsync({ now })
+  assert.deepEqual(
+    new Map(lifetime.map((row) => [row.account_id, [row.total_cost, row.total_tokens]])),
+    new Map(fixtures.map(([key]) => [key, [6.5, 100]])),
+  )
 })
 
 test('usage rows of a deleted VM are not listed', (t) => {

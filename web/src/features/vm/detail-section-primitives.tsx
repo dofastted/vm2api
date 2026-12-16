@@ -1,10 +1,51 @@
+import type { UsageAccountRow } from '@/types/panel-usage'
+import type { CredentialLifecycleSummary, Vm } from '@/types/panel-vm'
 import {
   expiresAtToMs,
   fmtResetClock,
   resetCountdown,
 } from '@/lib/fable-status'
+import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import {
+  credentialLifecycleTooltip,
+  vmCostLedger,
+  vmTotalRequests,
+} from '@/lib/vm-usage'
 import { Progress } from '@/components/ui/progress'
+
+export function VmLifetimeMetric({
+  vm,
+  lifecycle = vm.credential_lifecycle,
+  accounts,
+  label = '全生命周期总消耗',
+  className,
+}: {
+  vm: Vm
+  lifecycle?: CredentialLifecycleSummary | null
+  accounts?: UsageAccountRow[]
+  label?: string
+  className?: string
+}) {
+  const current = { ...vm, credential_lifecycle: lifecycle }
+  const [, , total] = vmCostLedger(current, accounts)
+  const requests = vmTotalRequests(current, accounts)
+  return (
+    <div
+      className={cn('min-w-0', className)}
+      title={lifecycle ? credentialLifecycleTooltip(lifecycle) : total.note}
+    >
+      <div className='text-xs text-muted-foreground'>{label}</div>
+      <div className='mt-0.5 text-lg font-semibold tabular-nums'>
+        {fmtUsd(total.cost, 2)}
+      </div>
+      <div className='text-[11px] text-muted-foreground tabular-nums'>
+        {requests > 0 ? `${fmtNum(requests)} req · ` : ''}
+        {fmtNum(total.tokens)} tok · {total.label}
+      </div>
+    </div>
+  )
+}
 
 export function Field({
   label,

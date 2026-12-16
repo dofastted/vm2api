@@ -226,6 +226,53 @@ test('Gemini import is admin-only and unavailable without the host service', asy
   assert.doesNotMatch(JSON.stringify(result), /private socket path/)
 })
 
+test('Gemini list and detail prefer lifecycle usage, then archive aliases, then retained logs', async () => {
+  const credentialKey = 'gemini:credential'
+  const slotKey = `gemini:slot:${record.id}`
+  let lifetimeAccounts = [
+    { account_id: record.id, total_cost: 4, total_tokens: 40 },
+    { account_id: slotKey, total_cost: 8, total_tokens: 80 },
+    { account_id: credentialKey, total_cost: 16, total_tokens: 160 },
+  ]
+  let accounts = [{ vm_id: `gemini:${record.id}`, requests: 7, total_cost: 2, input_tokens: 20 }]
+  let lifecycle = null
+  const run = setup(
+    (op) => (op === 'list' ? { environments: [record] } : record),
+    bound,
+    () => proxyUrl,
+    {
+      lifecycleTracker: {
+        getSlotLifecycleSummary: () => lifecycle,
+        getSlotLifecycleDetailAsync: async () => ({ credential_lifecycle: lifecycle }),
+      },
+      requestLog: { billingStatsAsync: async () => ({ accounts, lifetime_accounts: lifetimeAccounts }) },
+    },
+  )
+  const verify = async (expected) => {
+    const list = await run('GET', root, null, `${root}?refresh=1`)
+    const detail = await run('GET', environmentPath)
+    assert.deepEqual(list.body.data.environments[0].lifetime_usage, expected)
+    assert.deepEqual(detail.body.data.lifetime_usage, expected)
+  }
+  lifecycle = { credential_key: credentialKey, requests: 5, total_cost: 3, total_tokens: 30 }
+  await verify({ cost: 3, tokens: 30, requests: 5 })
+  lifecycle = { credential_key: credentialKey }
+  await verify({ cost: 28, tokens: 280, requests: 7 })
+  lifetimeAccounts = lifetimeAccounts.map((row) => ({ ...row, total_cost: row.total_cost + 1 }))
+  await verify({ cost: 31, tokens: 280, requests: 7 })
+  lifecycle = { credential_key: slotKey }
+  await verify({ cost: 14, tokens: 120, requests: 7 })
+  lifecycle = null
+  await verify({ cost: 14, tokens: 120, requests: 7 })
+  lifetimeAccounts = []
+  lifecycle = {}
+  await verify({ cost: 2, tokens: 20, requests: 7 })
+  accounts = []
+  await verify({ cost: 0, tokens: 0, requests: 0 })
+  lifecycle = null
+  await verify(null)
+})
+
 test('unknown Gemini payload status is not installed and proxy failures do not hide inventory', async () => {
   const run = setup(() => ({ payload_state: 'unexpected', payload_issue: 'private', environments: [record] }), {
     ...bound,

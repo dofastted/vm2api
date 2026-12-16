@@ -417,16 +417,12 @@ impl Bounds<'_> {
 }
 
 /// BILLFIX: vm2d up to this fix wrote `usage_logs.account_id / final_account_id` = the slot id
-/// where Node writes the slot's account (`accountIdOf(vm)`: credential `account_uuid`, else
-/// `vm.claude.account_uuid`), and the hourly rollup inherited the key. The fold reads such a row
-/// (`account_id == vm_id`; its lifetime key too) as the slot's current account, exactly as if
-/// it had been written with it: same `(account_id, vm_id, lifetime_account_id)` group, same window
-/// join. Rows of any other account on the slot (its earlier accounts) are untouched.
+/// where Node writes the slot's account (`accountIdOf(vm)`). Fold these rows for window
+/// attribution only; their recorded lifetime identity must match Node and retention.
 struct Fold {
     cte: String,
     join: String,
     acc: String,
-    life: String,
 }
 
 fn slot_fold(slots: &[(String, String)], p: &mut Params) -> Option<Fold> {
@@ -443,11 +439,6 @@ fn slot_fold(slots: &[(String, String)], p: &mut Params) -> Option<Fold> {
         cte,
         join: "\n        LEFT JOIN slot_acct fa ON fa.vm = base.vm_id".to_owned(),
         acc: format!("(CASE WHEN {hit} THEN fa.acc ELSE base.account_id END)"),
-        // Node's row for a known slot account never carries `usage_account_id`
-        // (handle-protocol.mjs:5147 `rawUuid = vm.claude.account_uuid || (accountId !== vmId ?
-        // accountId : null)` is set), so its lifetime key is the account. A slot whose account comes
-        // only from its credential file made vm2d derive `claude:email:…` there: fold that too.
-        life: format!("(CASE WHEN {hit} THEN fa.acc ELSE base.lifetime_account_id END)"),
     })
 }
 
@@ -461,8 +452,8 @@ fn scoped_head(fold: Option<&Fold>, win_join: &str) -> (String, String) {
         ),
         Some(f) => (
             format!(
-                "{} AS account_id,\n          base.vm_id,\n          {} AS lifetime_account_id,",
-                f.acc, f.life
+                "{} AS account_id,\n          base.vm_id,\n          base.lifetime_account_id,",
+                f.acc
             ),
             format!("{}{}", f.join, win_join.replace("base.account_id", &f.acc)),
         ),
@@ -1684,6 +1675,54 @@ fn assemble(a: Assemble<'_>, u: Unpacked, health: HashMap<String, Vec<[f64; 2]>>
         Value::Array(lifetime.into_values().map(Value::Object).collect()),
     );
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifetime_accounts_merge_archive_and_all_retained_token_buckets_by_recorded_identity() {
+        let keys = [
+            "claude-account",
+            "openai:codex-account",
+            "env-01",
+            "gemini:slot:env-01",
+            "gemini:credential",
+        ];
+        let archive =
+            keys.map(|key| json!({"account_id": key, "total_cost": 4, "total_tokens": 40}));
+        let mut retained = keys
+            .map(|key| {
+                json!({
+                    "account_id": "vm-01", "vm_id": "vm-01", "lifetime_account_id": key,
+                    "all_requests": 1, "all_total_cost": 2.5,
+                    "all_input_tokens": 15, "all_output_tokens": 5,
+                    "all_cache_read_tokens": 30, "all_cache_creation_tokens": 10,
+                })
+            })
+            .to_vec();
+        retained.push(json!({"account_id": "vm-01", "vm_id": "vm-01", "all_total_cost": 99}));
+        let result = assemble(
+            Assemble {
+                windows: &[],
+                now: 0,
+                today_start: "",
+                five_h_start: "",
+                seven_d_start: "",
+                lifetime_rows: archive.to_vec(),
+                coverage: None,
+            },
+            unpack(&retained, false, false),
+            HashMap::new(),
+        );
+        assert_eq!(
+            result["lifetime_accounts"],
+            json!(keys.map(|key| json!({
+                "account_id": key, "total_cost": 6.5, "total_tokens": 100,
+            })))
+        );
+    }
 }
 
 /// `previous?.total_cost || 0`.

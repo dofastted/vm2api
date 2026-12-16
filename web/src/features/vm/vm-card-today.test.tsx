@@ -70,4 +70,17 @@ describe('VM card today cost wording', () => {
     expect(row).toContain('1 段 · 每段 30 分钟')
     expect(row).not.toContain('有请求时长')
   })
+
+  it('shows account lifetime cost and tokens while keeping seven-day requests', () => {
+    const html = render(
+      <VmDetailCard
+        vm={{ ...vm, lifetime_usage: { cost: 72.3, tokens: 950 } }}
+        onOpenChange={() => undefined}
+      />
+    )
+    expect(html).toContain('全生命周期总消耗')
+    expect(html).toContain('$72.30')
+    expect(html).toContain('950 tok · 账号总计')
+    expect(html).toContain('7 天窗口请求')
+  })
 })
