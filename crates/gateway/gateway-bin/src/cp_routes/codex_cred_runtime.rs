@@ -115,6 +115,16 @@ impl GptPolicyCache {
         *self.doc.write() = next;
     }
 
+    pub(super) async fn persist_synced_policy(&self, next: &Value) -> vm2_store::Result<()> {
+        let stored = self
+            .store
+            .settings()
+            .set(GPT_POLICY_SETTINGS_KEY, next)
+            .await?;
+        self.replace_in_memory(stored);
+        Ok(())
+    }
+
     pub fn policy(&self) -> Value {
         self.doc.read().clone()
     }
@@ -1522,6 +1532,24 @@ mod tests {
             },
             vm2_store::secure::SecretBox::new(None),
         )
+    }
+
+    #[tokio::test]
+    async fn gpt_policy_catalog_sync_keeps_cached_policy_if_pg_write_fails() {
+        let store = dummy_vm2_store();
+        store.db().pool(vm2_store::pool::PoolRole::Write).close();
+        let (cache, _) =
+            GptPolicyCache::from_stored(None, store, tokio::runtime::Handle::current());
+        let before = cache.policy();
+        let mut discovered = before.clone();
+        discovered["models"]["gpt-catalog-sync-test"] = json!({ "enabled": true });
+        let result = cache.persist_synced_policy(&discovered).await;
+        assert!(result.is_err(), "closed PG pool must fail to write");
+        assert_eq!(
+            cache.policy(),
+            before,
+            "failed write must not replace cache"
+        );
     }
 
     #[tokio::test]

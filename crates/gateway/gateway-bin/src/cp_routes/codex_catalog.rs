@@ -978,12 +978,21 @@ async fn sync_codex(
         obj.insert("source".into(), json!("codex"));
     }
     normalize_gpt_policy_image_tools(&mut current_policy);
-    let _ = cp
-        .vm2_store
-        .settings()
-        .set(GPT_POLICY_SETTINGS_KEY, &current_policy)
-        .await;
-    cp.gpt_policy.replace_in_memory(current_policy.clone());
+    if cp
+        .gpt_policy
+        .persist_synced_policy(&current_policy)
+        .await
+        .is_err()
+    {
+        return panel_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "error": { "code": "gpt_policy_persist_failed", "message": "无法保存 GPT 模型策略" },
+                "data": { "vm_id": used_vm, "catalog_version": catalog_version, "synced": 0 },
+            }),
+        );
+    }
     let catalog_sync = write_catalog_sync_entry(&cp, "ok", None, &added).await;
     cp.notify_topology_resync("model_policy_sync_codex", &["settings"]);
 
