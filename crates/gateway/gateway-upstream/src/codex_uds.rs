@@ -1,5 +1,5 @@
 //! `CodexUdsClient` — Persistent HTTP/1.1 Unix Domain Socket (and optional HTTP mock bridge)
-//! client for `kin-codex-kernel` (`/internal/v1/codex/responses`).
+//! client for `kin-codex-kernel` (`/internal/v1/codex/responses`, `/files`, `/realtime/calls`).
 
 use crate::api_direct::{ApiDirectBodyStream, ApiDirectClient, UpstreamTlsMode};
 use crate::cluster_direct::{
@@ -8,21 +8,28 @@ use crate::cluster_direct::{
 use crate::crag_uds::{HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN};
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
+use compact_str::CompactString;
 use dashmap::DashMap;
 use gateway_platform::codex_oauth::{
     CODEX_KERNEL_RESPONSES_PACKED_PATH, CODEX_KERNEL_RESPONSES_PATH, CodexKernelAccount,
     CodexKernelEnvelope,
 };
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, VmRuntimeRecord};
-use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use http::header::{
+    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, SEC_WEBSOCKET_KEY,
+    SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
+use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
-use std::collections::{BTreeMap, VecDeque};
+use scheduler_proto::NodeKey;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 
@@ -121,8 +128,548 @@ impl CodexBodyStream {
 }
 
 const SHARED_ACCOUNT_GEN_TTL: Duration = Duration::from_secs(30);
+const KERNEL_CAPABILITY_TTL: Duration = Duration::from_secs(30);
 const MAX_ACCOUNT_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DESCRIBE_BODY_BYTES: usize = 256 * 1024;
 const MAX_MISMATCH_BODY_BYTES: usize = 64 * 1024;
+
+pub const CODEX_CAP_FILES_UPLOAD: &str = "files_upload";
+pub const CODEX_CAP_REALTIME_CALLS: &str = "realtime_calls";
+pub const CODEX_KERNEL_FILES_PATH: &str = "/internal/v1/codex/files";
+pub const CODEX_KERNEL_REALTIME_CALLS_PATH: &str = "/internal/v1/codex/realtime/calls";
+pub const HEADER_KIN_REALTIME_CALL_ID: &str = "x-kin-realtime-call-id";
+
+/// Structured error returned by Codex kernel feature endpoints (`/files`, `/realtime/*`)
+/// so callers map capability gaps cleanly to 501 and unreachable kernels to 503.
+#[derive(Debug, thiserror::Error)]
+pub enum CodexKernelFeatureError {
+    #[error("codex kernel does not advertise capability '{capability}': {detail}")]
+    UnsupportedCapability {
+        capability: &'static str,
+        detail: String,
+    },
+    #[error("codex kernel unavailable: {detail}")]
+    KernelUnavailable { detail: String },
+    #[error("invalid codex kernel request: {0}")]
+    InvalidRequest(String),
+    #[error("{0}")]
+    Transport(#[from] GatewayError),
+}
+
+/// Validates a Codex account reference before interpolating it into `/internal/v1/accounts/{ref}/...`.
+pub fn is_valid_codex_account_ref(account_ref: &str) -> bool {
+    !account_ref.is_empty()
+        && account_ref.len() <= 64
+        && account_ref != "reconcile"
+        && !account_ref.contains("..")
+        && account_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Validates a Realtime `call_id` (matching `kin-codex-kernel` `valid_call_id`).
+pub fn is_valid_realtime_call_id(call_id: &str) -> bool {
+    !call_id.is_empty()
+        && call_id.len() <= 128
+        && call_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_realtime_call_id_segment(segment: &str) -> bool {
+    if segment.starts_with("rtc_")
+        && segment.len() > "rtc_".len()
+        && is_valid_realtime_call_id(segment)
+    {
+        return true;
+    }
+    segment.len() == 36
+        && segment.char_indices().all(|(index, ch)| match index {
+            8 | 13 | 18 | 23 => ch == '-',
+            _ => ch.is_ascii_hexdigit(),
+        })
+}
+
+/// Parses `call_id` (`rtc_*` or UUID) from a Realtime `Location` header.
+pub fn parse_realtime_call_id_from_location(location: &str) -> Option<String> {
+    location
+        .trim()
+        .split(['?', '#'])
+        .next()?
+        .rsplit('/')
+        .find(|segment| is_realtime_call_id_segment(segment))
+        .map(str::to_owned)
+}
+
+/// Normalizes an OpenAI / Codex file ID by trimming whitespace and stripping `sediment://`.
+pub fn normalize_codex_file_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let id = trimmed
+        .strip_prefix("sediment://")
+        .unwrap_or(trimmed)
+        .trim();
+    if id.is_empty() || id.len() > 256 {
+        return None;
+    }
+    Some(id)
+}
+
+/// Extracts all OpenAI/Codex `file_id` references from an inbound Responses or Chat JSON payload
+/// (`input_audio`, `input_image`, `input_file`, `file`, `function_call_output`, and `sediment://` URIs).
+pub fn extract_referenced_file_ids(body: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_id = |raw: &str| {
+        if let Some(id) = normalize_codex_file_id(raw) {
+            if seen.insert(id.to_owned()) {
+                out.push(id.to_owned());
+            }
+        }
+    };
+
+    fn walk_content_part(part: &serde_json::Value, push_id: &mut impl FnMut(&str)) {
+        let Some(obj) = part.as_object() else {
+            return;
+        };
+        let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        // Direct `file_id` on `input_audio`, `input_image`, `input_file`, `file`, etc.
+        if let Some(fid) = obj.get("file_id").and_then(|v| v.as_str()) {
+            push_id(fid);
+        }
+        // Nested Chat `{"type":"file","file":{"file_id":"..."}}` or `input_audio: {"file_id":"..."}`
+        for nested_key in ["file", "input_audio", "input_image", "input_file"] {
+            if let Some(nested) = obj.get(nested_key).and_then(|v| v.as_object()) {
+                if let Some(fid) = nested.get("file_id").and_then(|v| v.as_str()) {
+                    push_id(fid);
+                }
+                for url_key in ["url", "audio_url", "image_url", "file_url"] {
+                    if let Some(u) = nested.get(url_key).and_then(|v| v.as_str()) {
+                        if let Some(rest) = u.trim().strip_prefix("sediment://") {
+                            push_id(rest);
+                        }
+                    }
+                }
+            }
+        }
+        // `sediment://file_...` URIs on `audio_url`, `image_url`, `file_url`, `video_url`
+        for url_key in ["audio_url", "image_url", "file_url", "video_url"] {
+            if let Some(u) = obj.get(url_key).and_then(|v| v.as_str()) {
+                if let Some(rest) = u.trim().strip_prefix("sediment://") {
+                    push_id(rest);
+                }
+            } else if let Some(u) = obj
+                .get(url_key)
+                .and_then(|v| v.get("url"))
+                .and_then(|v| v.as_str())
+            {
+                if let Some(rest) = u.trim().strip_prefix("sediment://") {
+                    push_id(rest);
+                }
+            }
+        }
+        // Recursive message content / function_call_output array
+        if let Some(content) = obj.get("content").and_then(|v| v.as_array()) {
+            for item in content {
+                walk_content_part(item, push_id);
+            }
+        }
+        if matches!(ty, "function_call_output" | "custom_tool_call_output") {
+            if let Some(arr) = obj.get("output").and_then(|v| v.as_array()) {
+                for item in arr {
+                    walk_content_part(item, push_id);
+                }
+            }
+        }
+    }
+
+    if let Some(input) = body.get("input").and_then(|v| v.as_array()) {
+        for item in input {
+            walk_content_part(item, &mut push_id);
+        }
+    }
+    if let Some(messages) = body.get("messages").and_then(|v| v.as_array()) {
+        for msg in messages {
+            walk_content_part(msg, &mut push_id);
+        }
+    }
+    out
+}
+
+/// Ownership record for a Codex uploaded `file_id`, enforcing same-tenant access and
+/// same-account scheduling stickiness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexFileOwnership {
+    pub api_key_id: CompactString,
+    pub node_key: NodeKey,
+    pub node_id: CompactString,
+    pub account_ref: CompactString,
+    pub env_generation: u64,
+    pub binding_generation: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodexFileLookupResult {
+    NotTracked,
+    Owned(CodexFileOwnership),
+    ForbiddenOwner,
+}
+
+#[derive(Clone, Debug)]
+struct StoredFileOwnership {
+    record: CodexFileOwnership,
+    expires_at: Instant,
+}
+
+const DEFAULT_FILE_OWNERSHIP_TTL: Duration = Duration::from_secs(24 * 3600);
+const DEFAULT_FILE_OWNERSHIP_MAX_ENTRIES: usize = 16_384;
+
+/// Bounded TTL in-memory registry mapping `file_id -> (api_key_id, node_key/account_ref)`.
+#[derive(Debug)]
+pub struct CodexFileOwnershipRegistry {
+    ttl: Duration,
+    max_entries: usize,
+    entries: Mutex<HashMap<String, StoredFileOwnership>>,
+}
+
+impl Default for CodexFileOwnershipRegistry {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_FILE_OWNERSHIP_TTL,
+            DEFAULT_FILE_OWNERSHIP_MAX_ENTRIES,
+        )
+    }
+}
+
+impl CodexFileOwnershipRegistry {
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(1),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn record(&self, file_id: &str, record: CodexFileOwnership) {
+        let Some(norm_id) = normalize_codex_file_id(file_id) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= self.max_entries && !map.contains_key(norm_id) {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(
+            norm_id.to_owned(),
+            StoredFileOwnership {
+                record,
+                expires_at: now + self.ttl,
+            },
+        );
+    }
+
+    pub fn lookup_checked(&self, file_id: &str, caller_api_key_id: &str) -> CodexFileLookupResult {
+        let Some(norm_id) = normalize_codex_file_id(file_id) else {
+            return CodexFileLookupResult::NotTracked;
+        };
+        let now = Instant::now();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get(norm_id) else {
+            return CodexFileLookupResult::NotTracked;
+        };
+        if entry.expires_at <= now {
+            map.remove(norm_id);
+            return CodexFileLookupResult::NotTracked;
+        }
+        if entry.record.api_key_id.as_str() != caller_api_key_id {
+            return CodexFileLookupResult::ForbiddenOwner;
+        }
+        CodexFileLookupResult::Owned(entry.record.clone())
+    }
+
+    pub fn len(&self) -> usize {
+        let now = Instant::now();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| v.expires_at > now);
+        map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Ownership and routing binding for an active Codex Realtime `call_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexRealtimeCallBinding {
+    pub api_key_id: CompactString,
+    pub node_key: NodeKey,
+    pub node_id: CompactString,
+    pub account_ref: CompactString,
+    pub env_generation: u64,
+    pub binding_generation: Option<u64>,
+    pub registration_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodexRealtimeLookupResult {
+    NotFound,
+    Owned(CodexRealtimeCallBinding),
+    ForbiddenOwner,
+}
+
+#[derive(Clone, Debug)]
+struct StoredRealtimeCall {
+    binding: CodexRealtimeCallBinding,
+    expires_at: Instant,
+}
+
+/// Matches `kin-codex-kernel` `CALL_TTL` (1 hour).
+pub const DEFAULT_REALTIME_CALL_TTL: Duration = Duration::from_secs(3600);
+const DEFAULT_REALTIME_CALL_MAX_ENTRIES: usize = 4_096;
+
+/// Bounded 1-hour TTL in-memory registry mapping
+/// `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`.
+#[derive(Debug)]
+pub struct CodexRealtimeCallRegistry {
+    ttl: Duration,
+    max_entries: usize,
+    seq: AtomicU64,
+    entries: Mutex<HashMap<String, StoredRealtimeCall>>,
+}
+
+impl Default for CodexRealtimeCallRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_REALTIME_CALL_TTL, DEFAULT_REALTIME_CALL_MAX_ENTRIES)
+    }
+}
+
+impl CodexRealtimeCallRegistry {
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(1),
+            seq: AtomicU64::new(1),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register(
+        &self,
+        call_id: &str,
+        api_key_id: CompactString,
+        node_key: NodeKey,
+        node_id: CompactString,
+        account_ref: CompactString,
+        env_generation: u64,
+        binding_generation: Option<u64>,
+    ) -> Option<u64> {
+        if !is_valid_realtime_call_id(call_id) {
+            return None;
+        }
+        let now = Instant::now();
+        let registration_seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= self.max_entries && !map.contains_key(call_id) {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(
+            call_id.to_owned(),
+            StoredRealtimeCall {
+                binding: CodexRealtimeCallBinding {
+                    api_key_id,
+                    node_key,
+                    node_id,
+                    account_ref,
+                    env_generation,
+                    binding_generation,
+                    registration_seq,
+                },
+                expires_at: now + self.ttl,
+            },
+        );
+        Some(registration_seq)
+    }
+
+    pub fn lookup_checked(
+        &self,
+        call_id: &str,
+        caller_api_key_id: &str,
+    ) -> CodexRealtimeLookupResult {
+        if !is_valid_realtime_call_id(call_id) {
+            return CodexRealtimeLookupResult::NotFound;
+        }
+        let now = Instant::now();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get(call_id) else {
+            return CodexRealtimeLookupResult::NotFound;
+        };
+        if entry.expires_at <= now {
+            map.remove(call_id);
+            return CodexRealtimeLookupResult::NotFound;
+        }
+        if entry.binding.api_key_id.as_str() != caller_api_key_id {
+            return CodexRealtimeLookupResult::ForbiddenOwner;
+        }
+        CodexRealtimeLookupResult::Owned(entry.binding.clone())
+    }
+
+    /// Removes the call entry only if its `registration_seq` matches, preventing a stale
+    /// hangup or sideband 404/410 from clearing a newly registered call with the same ID.
+    pub fn remove_if_seq(&self, call_id: &str, expected_seq: u64) -> bool {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(call_id)
+            .is_some_and(|e| e.binding.registration_seq == expected_seq)
+        {
+            map.remove(call_id);
+            return true;
+        }
+        false
+    }
+
+    /// Refreshes the TTL for an active call when a sideband disconnects cleanly (reconnection support).
+    pub fn touch_if_seq(&self, call_id: &str, expected_seq: u64) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(call_id) {
+            if entry.binding.registration_seq == expected_seq {
+                entry.expires_at = Instant::now() + self.ttl;
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        let now = Instant::now();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| v.expires_at > now);
+        map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Sideband WebSocket style forwarded to `kin-codex-kernel`
+/// (`GET /internal/v1/codex/realtime/calls/{call_id}/sideband?style=...`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CodexSidebandStyle {
+    #[default]
+    RealtimeQuery,
+    RealtimeCalls,
+    Live,
+}
+
+impl CodexSidebandStyle {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "" | "realtime_query" | "realtime" => Some(Self::RealtimeQuery),
+            "realtime_calls" | "calls" => Some(Self::RealtimeCalls),
+            "live" => Some(Self::Live),
+            _ => None,
+        }
+    }
+
+    pub fn as_query_str(self) -> &'static str {
+        match self {
+            Self::RealtimeQuery => "realtime_query",
+            Self::RealtimeCalls => "realtime_calls",
+            Self::Live => "live",
+        }
+    }
+}
+
+/// Payload format for [`CodexUdsClient::dispatch_file_upload`].
+#[derive(Clone, Debug)]
+pub enum CodexFileUploadPayload {
+    Raw {
+        bytes: Bytes,
+        content_type: Option<String>,
+        file_name: String,
+        use_case: Option<String>,
+    },
+    Json(serde_json::Value),
+}
+
+#[derive(Clone, Debug)]
+pub struct CodexFileUploadRequest {
+    pub account_ref: String,
+    pub env_generation: Option<u64>,
+    pub binding_generation: Option<u64>,
+    pub request_id: Option<String>,
+    pub payload: CodexFileUploadPayload,
+}
+
+pub struct CodexFileUploadOutcome {
+    pub response: CodexUpstreamResponse,
+    pub env_generation: u64,
+    pub binding_generation: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CodexRealtimeCreateRequest {
+    pub account_ref: String,
+    pub env_generation: Option<u64>,
+    pub binding_generation: Option<u64>,
+    pub request_id: Option<String>,
+    pub query: Option<String>,
+    pub content_type: String,
+    pub body: Bytes,
+    pub extra_headers: HeaderMap,
+}
+
+pub struct CodexRealtimeCreateOutcome {
+    pub response: CodexUpstreamResponse,
+    pub call_id: Option<String>,
+    pub env_generation: u64,
+    pub binding_generation: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CodexRealtimeSidebandRequest {
+    pub call_id: String,
+    pub style: CodexSidebandStyle,
+    pub account_ref: Option<String>,
+    pub env_generation: Option<u64>,
+    pub binding_generation: Option<u64>,
+    pub request_id: Option<String>,
+    pub sec_websocket_key: String,
+    pub sec_websocket_protocol: Option<String>,
+    pub extra_headers: HeaderMap,
+}
+
+pub enum CodexRealtimeSidebandOutcome {
+    Upgraded {
+        headers: HeaderMap,
+        on_upgrade: OnUpgrade,
+    },
+    Rejected(CodexUpstreamResponse),
+}
+
+#[derive(Clone, Debug)]
+pub struct CodexRealtimeHangupRequest {
+    pub call_id: String,
+    pub account_ref: Option<String>,
+    pub env_generation: Option<u64>,
+    pub binding_generation: Option<u64>,
+    pub request_id: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Bytes,
+}
 
 struct ResolvedCodexTarget {
     socket_path: PathBuf,
@@ -362,7 +909,8 @@ pub struct CodexUdsClient {
     fleet_store: Arc<dyn FleetSnapshotStore>,
     http_bridge: Arc<ApiDirectClient>,
     pool: DashMap<PathBuf, VecDeque<PooledUdsSender>>,
-    shared_account_gens: DashMap<(PathBuf, String), (u64, Instant)>,
+    shared_account_gens: DashMap<(PathBuf, String), (u64, Option<u64>, Instant)>,
+    kernel_capabilities: DashMap<String, (HashSet<String>, Instant)>,
     connect_timeout: Duration,
     idle_ttl: Duration,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
@@ -380,6 +928,7 @@ impl CodexUdsClient {
             http_bridge,
             pool: DashMap::new(),
             shared_account_gens: DashMap::new(),
+            kernel_capabilities: DashMap::new(),
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
@@ -563,6 +1112,18 @@ impl CodexUdsClient {
         account_ref: &str,
         force_refresh: bool,
     ) -> Option<u64> {
+        self.resolve_shared_account_generations(sock_path, token, account_ref, force_refresh)
+            .await
+            .map(|(env_gen, _)| env_gen)
+    }
+
+    async fn resolve_shared_account_generations(
+        &self,
+        sock_path: &Path,
+        token: Option<&str>,
+        account_ref: &str,
+        force_refresh: bool,
+    ) -> Option<(u64, Option<u64>)> {
         let ref_clean = account_ref.trim();
         if ref_clean.is_empty() {
             return None;
@@ -571,9 +1132,9 @@ impl CodexUdsClient {
         let now = Instant::now();
         if !force_refresh {
             if let Some(entry) = self.shared_account_gens.get(&cache_key) {
-                let (env_gen, fetched_at) = *entry.value();
+                let (env_gen, binding_gen, fetched_at) = *entry.value();
                 if now.duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL && env_gen >= 1 {
-                    return Some(env_gen);
+                    return Some((env_gen, binding_gen));
                 }
             }
         }
@@ -616,7 +1177,7 @@ impl CodexUdsClient {
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let accounts = parsed.get("accounts").and_then(|v| v.as_array())?;
         let fetched_at = Instant::now();
-        let mut matched: Option<u64> = None;
+        let mut matched: Option<(u64, Option<u64>)> = None;
         for item in accounts {
             let Some(item_ref) = item
                 .get("ref")
@@ -633,12 +1194,13 @@ impl CodexUdsClient {
             else {
                 continue;
             };
+            let binding_gen = item.get("binding_generation").and_then(|v| v.as_u64());
             self.shared_account_gens.insert(
                 (sock_path.to_path_buf(), item_ref.to_owned()),
-                (env_gen, fetched_at),
+                (env_gen, binding_gen, fetched_at),
             );
             if item_ref == ref_clean {
-                matched = Some(env_gen);
+                matched = Some((env_gen, binding_gen));
             }
         }
         matched
@@ -1179,6 +1741,828 @@ impl CodexUdsClient {
         Ok(resp)
     }
 
+    fn capability_cache_key(&self, vm: &VmRuntimeRecord, target: &ResolvedCodexTarget) -> String {
+        if self
+            .direct_dialer
+            .as_ref()
+            .is_some_and(|d| d.resolve_vm_node_id(&self.project_root, vm).is_some())
+        {
+            format!("remote:{}", vm.vm_id)
+        } else {
+            format!("uds:{}", target.socket_path.display())
+        }
+    }
+
+    pub fn invalidate_capability_cache(&self) {
+        self.kernel_capabilities.clear();
+    }
+
+    async fn ensure_capability(
+        &self,
+        vm: &VmRuntimeRecord,
+        target: &ResolvedCodexTarget,
+        capability: &'static str,
+        timeout: Duration,
+    ) -> Result<(), CodexKernelFeatureError> {
+        let cache_key = self.capability_cache_key(vm, target);
+        let now = Instant::now();
+        if let Some(entry) = self.kernel_capabilities.get(&cache_key) {
+            let (caps, fetched_at) = entry.value();
+            if now.duration_since(*fetched_at) <= KERNEL_CAPABILITY_TTL {
+                if caps.contains(capability) {
+                    return Ok(());
+                }
+                return Err(CodexKernelFeatureError::UnsupportedCapability {
+                    capability,
+                    detail: "kernel /internal/v1/describe does not include required capability"
+                        .to_owned(),
+                });
+            }
+        }
+
+        let probe_timeout = timeout
+            .min(Duration::from_secs(5))
+            .max(Duration::from_millis(200));
+        let mut resp = self
+            .send_uds_request_resolved(
+                vm,
+                target,
+                Method::GET,
+                "/internal/v1/describe",
+                HeaderMap::new(),
+                Bytes::new(),
+                probe_timeout,
+                probe_timeout,
+            )
+            .await
+            .map_err(|e| CodexKernelFeatureError::KernelUnavailable {
+                detail: e.to_string(),
+            })?;
+
+        if matches!(
+            resp.status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            self.kernel_capabilities
+                .insert(cache_key, (HashSet::new(), Instant::now()));
+            return Err(CodexKernelFeatureError::UnsupportedCapability {
+                capability,
+                detail: format!(
+                    "kernel /internal/v1/describe answered {} (legacy kernel)",
+                    resp.status.as_u16()
+                ),
+            });
+        }
+        if !resp.status.is_success() {
+            return Err(CodexKernelFeatureError::KernelUnavailable {
+                detail: format!(
+                    "kernel /internal/v1/describe returned HTTP {}",
+                    resp.status.as_u16()
+                ),
+            });
+        }
+
+        let bytes = resp
+            .body
+            .collect_bounded(MAX_DESCRIBE_BODY_BYTES)
+            .await
+            .map_err(|e| CodexKernelFeatureError::KernelUnavailable {
+                detail: format!("failed reading /internal/v1/describe: {e}"),
+            })?;
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            CodexKernelFeatureError::KernelUnavailable {
+                detail: format!("invalid JSON from /internal/v1/describe: {e}"),
+            }
+        })?;
+        let caps: HashSet<String> = parsed
+            .get("capabilities")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_cap = caps.contains(capability);
+        self.kernel_capabilities
+            .insert(cache_key, (caps, Instant::now()));
+        if has_cap {
+            Ok(())
+        } else {
+            Err(CodexKernelFeatureError::UnsupportedCapability {
+                capability,
+                detail: "kernel /internal/v1/describe does not include required capability"
+                    .to_owned(),
+            })
+        }
+    }
+
+    /// Forward a Codex 3-stage file upload to `POST /internal/v1/codex/files` (ABI 1) or
+    /// `POST /internal/v1/accounts/{ref}/files` (ABI 2), checking the kernel `files_upload`
+    /// capability before dispatch.
+    pub async fn dispatch_file_upload(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: CodexFileUploadRequest,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexFileUploadOutcome, CodexKernelFeatureError> {
+        let target = self.resolve_codex_target(vm);
+        self.ensure_capability(vm, &target, CODEX_CAP_FILES_UPLOAD, first_byte_timeout)
+            .await?;
+
+        let acct_clean = req.account_ref.trim();
+        let (path, mut env_gen, binding_gen) = if target.is_shared {
+            if !is_valid_codex_account_ref(acct_clean) {
+                return Err(CodexKernelFeatureError::InvalidRequest(
+                    "invalid Codex account_ref for file upload".to_owned(),
+                ));
+            }
+            let fetched = self
+                .resolve_shared_account_generations(
+                    &target.socket_path,
+                    target.token.as_deref(),
+                    acct_clean,
+                    false,
+                )
+                .await;
+            let resolved_env = req
+                .env_generation
+                .filter(|&g| g >= 1)
+                .or_else(|| fetched.map(|(g, _)| g))
+                .unwrap_or(1);
+            let resolved_binding = req
+                .binding_generation
+                .or_else(|| fetched.and_then(|(_, b)| b));
+            (
+                format!("/internal/v1/accounts/{acct_clean}/files"),
+                resolved_env,
+                resolved_binding,
+            )
+        } else {
+            (
+                CODEX_KERNEL_FILES_PATH.to_owned(),
+                req.env_generation.unwrap_or(1).max(1),
+                req.binding_generation,
+            )
+        };
+
+        let build_req = |cur_env_gen: u64| -> Result<(HeaderMap, Bytes), CodexKernelFeatureError> {
+            let mut hdrs = HeaderMap::new();
+            if let Some(rid) = req
+                .request_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(hv) = HeaderValue::from_str(rid) {
+                    hdrs.insert(HeaderName::from_static("x-kin-request-id"), hv);
+                }
+            }
+            match &req.payload {
+                CodexFileUploadPayload::Raw {
+                    bytes,
+                    content_type,
+                    file_name,
+                    use_case,
+                } => {
+                    let clean_name = file_name.trim();
+                    if clean_name.is_empty() || clean_name.len() > 512 {
+                        return Err(CodexKernelFeatureError::InvalidRequest(
+                            "file_name must be 1..=512 bytes".to_owned(),
+                        ));
+                    }
+                    let name_hv = HeaderValue::from_str(clean_name).map_err(|_| {
+                        CodexKernelFeatureError::InvalidRequest(
+                            "x-kin-file-name contains invalid header characters".to_owned(),
+                        )
+                    })?;
+                    hdrs.insert(HeaderName::from_static("x-kin-file-name"), name_hv);
+                    if let Some(uc) = use_case.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let uc_hv = HeaderValue::from_str(uc).map_err(|_| {
+                            CodexKernelFeatureError::InvalidRequest(
+                                "x-kin-use-case contains invalid header characters".to_owned(),
+                            )
+                        })?;
+                        hdrs.insert(HeaderName::from_static("x-kin-use-case"), uc_hv);
+                    }
+                    if target.is_shared {
+                        hdrs.insert(
+                            HeaderName::from_static("x-kin-account-ref"),
+                            HeaderValue::from_str(acct_clean).map_err(|_| {
+                                CodexKernelFeatureError::InvalidRequest(
+                                    "invalid x-kin-account-ref".to_owned(),
+                                )
+                            })?,
+                        );
+                        hdrs.insert(
+                            HeaderName::from_static("x-kin-env-generation"),
+                            HeaderValue::from_str(&cur_env_gen.to_string()).unwrap(),
+                        );
+                        if let Some(bg) = binding_gen {
+                            hdrs.insert(
+                                HeaderName::from_static("x-kin-binding-generation"),
+                                HeaderValue::from_str(&bg.to_string()).unwrap(),
+                            );
+                        }
+                    }
+                    let effective_ct = content_type
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|ct| {
+                            !ct.is_empty()
+                                && !ct.to_ascii_lowercase().starts_with("application/json")
+                        })
+                        .unwrap_or("application/octet-stream");
+                    let ct_hv = HeaderValue::from_str(effective_ct)
+                        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+                    hdrs.insert(CONTENT_TYPE, ct_hv);
+                    Ok((hdrs, bytes.clone()))
+                }
+                CodexFileUploadPayload::Json(val) => {
+                    let mut obj = val.as_object().cloned().ok_or_else(|| {
+                        CodexKernelFeatureError::InvalidRequest(
+                            "JSON file upload payload must be an object".to_owned(),
+                        )
+                    })?;
+                    if let Some(rid) = req
+                        .request_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        obj.entry("request_id".to_owned())
+                            .or_insert_with(|| serde_json::Value::String(rid.to_owned()));
+                    }
+                    if target.is_shared {
+                        let mut acct_obj = serde_json::Map::new();
+                        acct_obj.insert(
+                            "ref".to_owned(),
+                            serde_json::Value::String(acct_clean.to_owned()),
+                        );
+                        acct_obj.insert(
+                            "env_generation".to_owned(),
+                            serde_json::Value::from(cur_env_gen),
+                        );
+                        if let Some(bg) = binding_gen {
+                            acct_obj.insert(
+                                "binding_generation".to_owned(),
+                                serde_json::Value::from(bg),
+                            );
+                        }
+                        obj.insert("account".to_owned(), serde_json::Value::Object(acct_obj));
+                        obj.remove("env_generation");
+                        obj.remove("binding_generation");
+                    }
+                    let body_bytes = Bytes::from(
+                        serde_json::to_vec(&serde_json::Value::Object(obj)).map_err(|e| {
+                            CodexKernelFeatureError::InvalidRequest(format!(
+                                "serialize codex file upload json: {e}"
+                            ))
+                        })?,
+                    );
+                    hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    Ok((hdrs, body_bytes))
+                }
+            }
+        };
+
+        let (hdrs, body_bytes) = build_req(env_gen)?;
+        let mut resp = self
+            .send_uds_request_resolved(
+                vm,
+                &target,
+                Method::POST,
+                &path,
+                hdrs,
+                body_bytes,
+                first_byte_timeout,
+                stream_idle_timeout,
+            )
+            .await?;
+
+        if target.is_shared
+            && resp.status == StatusCode::CONFLICT
+            && header_upstream_sent_is_zero(&resp.headers)
+        {
+            let err_bytes = resp
+                .body
+                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            if body_is_account_generation_mismatch(&err_bytes) {
+                if let Some((next_gen, next_binding)) = self
+                    .resolve_shared_account_generations(
+                        &target.socket_path,
+                        target.token.as_deref(),
+                        acct_clean,
+                        true,
+                    )
+                    .await
+                {
+                    if next_gen >= 1 && next_gen != env_gen {
+                        env_gen = next_gen;
+                        let (retry_hdrs, retry_bytes) = build_req(env_gen)?;
+                        let retry_resp = self
+                            .send_uds_request_resolved(
+                                vm,
+                                &target,
+                                Method::POST,
+                                &path,
+                                retry_hdrs,
+                                retry_bytes,
+                                first_byte_timeout,
+                                stream_idle_timeout,
+                            )
+                            .await?;
+                        return Ok(CodexFileUploadOutcome {
+                            response: retry_resp,
+                            env_generation: env_gen,
+                            binding_generation: req.binding_generation.or(next_binding),
+                        });
+                    }
+                }
+            }
+            return Ok(CodexFileUploadOutcome {
+                response: CodexUpstreamResponse {
+                    status: resp.status,
+                    headers: resp.headers,
+                    body: CodexBodyStream::Buffered(Some(err_bytes)),
+                },
+                env_generation: env_gen,
+                binding_generation: binding_gen,
+            });
+        }
+
+        Ok(CodexFileUploadOutcome {
+            response: resp,
+            env_generation: env_gen,
+            binding_generation: binding_gen,
+        })
+    }
+
+    /// Forward WebRTC SDP offer call creation to `POST /internal/v1/codex/realtime/calls` (ABI 1)
+    /// or `POST /internal/v1/accounts/{ref}/realtime/calls` (ABI 2), checking the kernel
+    /// `realtime_calls` capability before dispatch.
+    pub async fn dispatch_realtime_create_call(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: CodexRealtimeCreateRequest,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexRealtimeCreateOutcome, CodexKernelFeatureError> {
+        let target = self.resolve_codex_target(vm);
+        self.ensure_capability(vm, &target, CODEX_CAP_REALTIME_CALLS, first_byte_timeout)
+            .await?;
+
+        let acct_clean = req.account_ref.trim();
+        let (base_path, mut env_gen, binding_gen) = if target.is_shared {
+            if !is_valid_codex_account_ref(acct_clean) {
+                return Err(CodexKernelFeatureError::InvalidRequest(
+                    "invalid Codex account_ref for realtime call".to_owned(),
+                ));
+            }
+            let fetched = self
+                .resolve_shared_account_generations(
+                    &target.socket_path,
+                    target.token.as_deref(),
+                    acct_clean,
+                    false,
+                )
+                .await;
+            let resolved_env = req
+                .env_generation
+                .filter(|&g| g >= 1)
+                .or_else(|| fetched.map(|(g, _)| g))
+                .unwrap_or(1);
+            let resolved_binding = req
+                .binding_generation
+                .or_else(|| fetched.and_then(|(_, b)| b));
+            (
+                format!("/internal/v1/accounts/{acct_clean}/realtime/calls"),
+                resolved_env,
+                resolved_binding,
+            )
+        } else {
+            (
+                CODEX_KERNEL_REALTIME_CALLS_PATH.to_owned(),
+                req.env_generation.unwrap_or(1).max(1),
+                req.binding_generation,
+            )
+        };
+
+        let mut uri = base_path;
+        if let Some(q) = req
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            uri.push('?');
+            uri.push_str(q);
+        }
+
+        const ALLOWED_CREATE_HEADERS: &[&str] = &[
+            "session-id",
+            "session_id",
+            "thread-id",
+            "x-codex-turn-metadata",
+            "openai-beta",
+            "openai-alpha",
+            "x-session-id",
+            "voice-session-id",
+            "x-oai-attestation",
+            "x-kin-realtime-path",
+        ];
+
+        let build_headers = |cur_env_gen: u64| -> Result<HeaderMap, CodexKernelFeatureError> {
+            let mut hdrs = HeaderMap::new();
+            let ct = req.content_type.trim();
+            let ct_hv = HeaderValue::from_str(if ct.is_empty() {
+                "application/json"
+            } else {
+                ct
+            })
+            .map_err(|_| {
+                CodexKernelFeatureError::InvalidRequest(
+                    "invalid Content-Type for realtime call".to_owned(),
+                )
+            })?;
+            hdrs.insert(CONTENT_TYPE, ct_hv);
+            for name in ALLOWED_CREATE_HEADERS {
+                if let Some(v) = req.extra_headers.get(*name) {
+                    hdrs.insert(HeaderName::from_static(name), v.clone());
+                }
+            }
+            if let Some(rid) = req
+                .request_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(hv) = HeaderValue::from_str(rid) {
+                    hdrs.insert(HeaderName::from_static("x-kin-request-id"), hv);
+                }
+            }
+            if target.is_shared {
+                hdrs.insert(
+                    HeaderName::from_static("x-kin-account-ref"),
+                    HeaderValue::from_str(acct_clean).map_err(|_| {
+                        CodexKernelFeatureError::InvalidRequest(
+                            "invalid x-kin-account-ref".to_owned(),
+                        )
+                    })?,
+                );
+                hdrs.insert(
+                    HeaderName::from_static("x-kin-env-generation"),
+                    HeaderValue::from_str(&cur_env_gen.to_string()).unwrap(),
+                );
+                if let Some(bg) = binding_gen {
+                    hdrs.insert(
+                        HeaderName::from_static("x-kin-binding-generation"),
+                        HeaderValue::from_str(&bg.to_string()).unwrap(),
+                    );
+                }
+            }
+            Ok(hdrs)
+        };
+
+        let extract_call_id = |headers: &HeaderMap| -> Option<String> {
+            headers
+                .get(HEADER_KIN_REALTIME_CALL_ID)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|id| is_valid_realtime_call_id(id))
+                .map(str::to_owned)
+                .or_else(|| {
+                    headers
+                        .get(LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_realtime_call_id_from_location)
+                })
+        };
+
+        let hdrs = build_headers(env_gen)?;
+        let mut resp = self
+            .send_uds_request_resolved(
+                vm,
+                &target,
+                Method::POST,
+                &uri,
+                hdrs,
+                req.body.clone(),
+                first_byte_timeout,
+                stream_idle_timeout,
+            )
+            .await?;
+
+        if target.is_shared
+            && resp.status == StatusCode::CONFLICT
+            && header_upstream_sent_is_zero(&resp.headers)
+        {
+            let err_bytes = resp
+                .body
+                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            if body_is_account_generation_mismatch(&err_bytes) {
+                if let Some((next_gen, next_binding)) = self
+                    .resolve_shared_account_generations(
+                        &target.socket_path,
+                        target.token.as_deref(),
+                        acct_clean,
+                        true,
+                    )
+                    .await
+                {
+                    if next_gen >= 1 && next_gen != env_gen {
+                        env_gen = next_gen;
+                        let retry_hdrs = build_headers(env_gen)?;
+                        let retry_resp = self
+                            .send_uds_request_resolved(
+                                vm,
+                                &target,
+                                Method::POST,
+                                &uri,
+                                retry_hdrs,
+                                req.body,
+                                first_byte_timeout,
+                                stream_idle_timeout,
+                            )
+                            .await?;
+                        let call_id = extract_call_id(&retry_resp.headers);
+                        return Ok(CodexRealtimeCreateOutcome {
+                            response: retry_resp,
+                            call_id,
+                            env_generation: env_gen,
+                            binding_generation: req.binding_generation.or(next_binding),
+                        });
+                    }
+                }
+            }
+            return Ok(CodexRealtimeCreateOutcome {
+                response: CodexUpstreamResponse {
+                    status: resp.status,
+                    headers: resp.headers,
+                    body: CodexBodyStream::Buffered(Some(err_bytes)),
+                },
+                call_id: None,
+                env_generation: env_gen,
+                binding_generation: binding_gen,
+            });
+        }
+
+        let call_id = extract_call_id(&resp.headers);
+        Ok(CodexRealtimeCreateOutcome {
+            response: resp,
+            call_id,
+            env_generation: env_gen,
+            binding_generation: binding_gen,
+        })
+    }
+
+    /// Establish an HTTP/1.1 WebSocket upgrade over UDS (or direct-gate) to
+    /// `GET /internal/v1/codex/realtime/calls/{call_id}/sideband?style=...`, checking the kernel
+    /// `realtime_calls` capability before dialing.
+    pub async fn connect_realtime_sideband(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: CodexRealtimeSidebandRequest,
+        handshake_timeout: Duration,
+    ) -> Result<CodexRealtimeSidebandOutcome, CodexKernelFeatureError> {
+        if !is_valid_realtime_call_id(&req.call_id) {
+            return Err(CodexKernelFeatureError::InvalidRequest(
+                "invalid realtime call_id".to_owned(),
+            ));
+        }
+        let ws_key = req.sec_websocket_key.trim();
+        if ws_key.is_empty() {
+            return Err(CodexKernelFeatureError::InvalidRequest(
+                "missing sec-websocket-key".to_owned(),
+            ));
+        }
+        let target = self.resolve_codex_target(vm);
+        self.ensure_capability(vm, &target, CODEX_CAP_REALTIME_CALLS, handshake_timeout)
+            .await?;
+
+        let path = format!(
+            "/internal/v1/codex/realtime/calls/{}/sideband?style={}",
+            req.call_id,
+            req.style.as_query_str()
+        );
+        let mut sender = self
+            .dial_upgrade_connection(vm, &target.socket_path)
+            .await?;
+
+        let mut req_builder = Request::builder()
+            .method(Method::GET)
+            .uri(&path)
+            .header(HOST, "localhost")
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .header(SEC_WEBSOCKET_KEY, ws_key);
+
+        if let Some(proto) = req
+            .sec_websocket_protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hv) = HeaderValue::from_str(proto) {
+                req_builder = req_builder.header(SEC_WEBSOCKET_PROTOCOL, hv);
+            }
+        }
+        if let Some(rid) = req
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hv) = HeaderValue::from_str(rid) {
+                req_builder = req_builder.header("x-kin-request-id", hv);
+            }
+        }
+        if let Some(acct) = req
+            .account_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hv) = HeaderValue::from_str(acct) {
+                req_builder = req_builder.header("x-kin-account-ref", hv);
+            }
+        }
+        if let Some(env_gen) = req.env_generation.filter(|&g| g >= 1) {
+            req_builder = req_builder.header("x-kin-env-generation", env_gen.to_string());
+        }
+        if let Some(bg) = req.binding_generation {
+            req_builder = req_builder.header("x-kin-binding-generation", bg.to_string());
+        }
+
+        const ALLOWED_SIDEBAND_HEADERS: &[&str] = &[
+            "session-id",
+            "session_id",
+            "thread-id",
+            "openai-beta",
+            "openai-alpha",
+            "x-session-id",
+            "voice-session-id",
+            "x-oai-attestation",
+        ];
+        for name in ALLOWED_SIDEBAND_HEADERS {
+            if let Some(v) = req.extra_headers.get(*name) {
+                req_builder = req_builder.header(*name, v.clone());
+            }
+        }
+
+        if let Some(tok) = target.token.as_deref() {
+            if let Ok(hv) = HeaderValue::from_str(tok.trim()) {
+                req_builder = req_builder
+                    .header(HEADER_KIN_INTERNAL_TOKEN, hv.clone())
+                    .header(HEADER_INTERNAL_TOKEN, hv);
+            }
+        }
+
+        let http_req = req_builder.body(Full::new(Bytes::new())).map_err(|e| {
+            CodexKernelFeatureError::InvalidRequest(format!("build sideband req: {e}"))
+        })?;
+
+        let send_fut = sender.send_request(http_req);
+        let mut resp = if handshake_timeout.is_zero() {
+            send_fut.await.map_err(|e| {
+                GatewayError::from(UpstreamStreamError::new(
+                    UpstreamTransportKind::Connect,
+                    format!("codex sideband upgrade failed: {e}"),
+                ))
+            })?
+        } else {
+            match tokio::time::timeout(handshake_timeout, send_fut).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    return Err(CodexKernelFeatureError::Transport(GatewayError::from(
+                        UpstreamStreamError::new(
+                            UpstreamTransportKind::Connect,
+                            format!("codex sideband upgrade failed: {e}"),
+                        ),
+                    )));
+                }
+                Err(_) => {
+                    return Err(CodexKernelFeatureError::Transport(GatewayError::from(
+                        UpstreamStreamError::new(
+                            UpstreamTransportKind::Timeout,
+                            format!(
+                                "codex sideband handshake timed out after {}ms",
+                                handshake_timeout.as_millis()
+                            ),
+                        ),
+                    )));
+                }
+            }
+        };
+
+        if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let on_upgrade = hyper::upgrade::on(&mut resp);
+            let (parts, _body) = resp.into_parts();
+            return Ok(CodexRealtimeSidebandOutcome::Upgraded {
+                headers: parts.headers,
+                on_upgrade,
+            });
+        }
+
+        let (parts, incoming) = resp.into_parts();
+        Ok(CodexRealtimeSidebandOutcome::Rejected(
+            CodexUpstreamResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body: CodexBodyStream::Uds {
+                    incoming,
+                    idle_timeout: handshake_timeout,
+                    finished: false,
+                },
+            },
+        ))
+    }
+
+    /// Forward a Realtime call hangup to `POST /internal/v1/codex/realtime/calls/{call_id}/hangup`,
+    /// checking the kernel `realtime_calls` capability before dispatch.
+    pub async fn dispatch_realtime_hangup(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: CodexRealtimeHangupRequest,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexUpstreamResponse, CodexKernelFeatureError> {
+        if !is_valid_realtime_call_id(&req.call_id) {
+            return Err(CodexKernelFeatureError::InvalidRequest(
+                "invalid realtime call_id".to_owned(),
+            ));
+        }
+        let target = self.resolve_codex_target(vm);
+        self.ensure_capability(vm, &target, CODEX_CAP_REALTIME_CALLS, first_byte_timeout)
+            .await?;
+
+        let path = format!("/internal/v1/codex/realtime/calls/{}/hangup", req.call_id);
+        let mut hdrs = HeaderMap::new();
+        if let Some(ct) = req
+            .content_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hv) = HeaderValue::from_str(ct) {
+                hdrs.insert(CONTENT_TYPE, hv);
+            }
+        }
+        if let Some(rid) = req
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hv) = HeaderValue::from_str(rid) {
+                hdrs.insert(HeaderName::from_static("x-kin-request-id"), hv);
+            }
+        }
+        if let Some(acct) = req
+            .account_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hv) = HeaderValue::from_str(acct) {
+                hdrs.insert(HeaderName::from_static("x-kin-account-ref"), hv);
+            }
+        }
+        if let Some(env_gen) = req.env_generation.filter(|&g| g >= 1) {
+            hdrs.insert(
+                HeaderName::from_static("x-kin-env-generation"),
+                HeaderValue::from_str(&env_gen.to_string()).unwrap(),
+            );
+        }
+        if let Some(bg) = req.binding_generation {
+            hdrs.insert(
+                HeaderName::from_static("x-kin-binding-generation"),
+                HeaderValue::from_str(&bg.to_string()).unwrap(),
+            );
+        }
+
+        let resp = self
+            .send_uds_request_resolved(
+                vm,
+                &target,
+                Method::POST,
+                &path,
+                hdrs,
+                req.body,
+                first_byte_timeout,
+                stream_idle_timeout,
+            )
+            .await?;
+        Ok(resp)
+    }
+
     async fn send_uds_post_bytes_resolved(
         &self,
         vm: &VmRuntimeRecord,
@@ -1188,16 +2572,50 @@ impl CodexUdsClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        self.send_uds_request_resolved(
+            vm,
+            target,
+            Method::POST,
+            path,
+            hdrs,
+            payload_bytes,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_uds_request_resolved(
+        &self,
+        vm: &VmRuntimeRecord,
+        target: &ResolvedCodexTarget,
+        method: Method,
+        path: &str,
+        extra_headers: HeaderMap,
+        payload_bytes: Bytes,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
         let sock_path = &target.socket_path;
         let token_opt = target.token.as_deref();
 
         let (mut sender, via_direct_gate) = self.checkout_or_dial_vm(vm, sock_path).await?;
         let mut req_builder = Request::builder()
-            .method(Method::POST)
+            .method(&method)
             .uri(path)
-            .header(HOST, "localhost")
-            .header(CONTENT_TYPE, "application/json")
-            .header(CONTENT_LENGTH, payload_bytes.len().to_string());
+            .header(HOST, "localhost");
+        if method != Method::GET || !payload_bytes.is_empty() {
+            req_builder = req_builder.header(CONTENT_LENGTH, payload_bytes.len().to_string());
+        }
+        for (name, value) in &extra_headers {
+            if name == HOST || name == CONTENT_LENGTH || name == CONNECTION {
+                continue;
+            }
+            req_builder = req_builder.header(name, value);
+        }
         if via_direct_gate {
             req_builder = req_builder.header(CONNECTION, "close");
         }
@@ -1257,6 +2675,82 @@ impl CodexUdsClient {
                 finished: false,
             },
         })
+    }
+
+    /// Dial a dedicated HTTP/1.1 connection with `.with_upgrades()` enabled (for WebSocket
+    /// upgrades such as Realtime sideband) over either the remote TLS direct gate or local UDS.
+    async fn dial_upgrade_connection(
+        &self,
+        vm: &VmRuntimeRecord,
+        sock_path: &Path,
+    ) -> Result<http1::SendRequest<Full<Bytes>>, GatewayError> {
+        if let Some(ref dialer) = self.direct_dialer {
+            let gate_timeout = self
+                .connect_timeout
+                .min(Duration::from_millis(GATE_DIAL_TIMEOUT_MS))
+                .max(Duration::from_millis(200));
+            match dialer
+                .try_dial_vm_slot(&self.project_root, vm, GateSocketKind::Kernel, gate_timeout)
+                .await
+            {
+                DirectSlotDialOutcome::LocalOnly => {}
+                DirectSlotDialOutcome::Connected { node_id, stream } => {
+                    match http1::Builder::new().handshake(TokioIo::new(stream)).await {
+                        Ok((sender, conn)) => {
+                            tokio::spawn(async move {
+                                let _ = conn.with_upgrades().await;
+                            });
+                            return Ok(sender);
+                        }
+                        Err(e) => {
+                            let hs_err = GateDialError::Unreachable(format!(
+                                "codex gate upgrade handshake failed: {e}"
+                            ));
+                            dialer.record_failure(
+                                node_id.as_str(),
+                                &hs_err,
+                                crate::cluster_direct::current_unix_ms(),
+                            );
+                        }
+                    }
+                }
+                DirectSlotDialOutcome::FallbackLocalUds { .. } => {}
+            }
+        }
+
+        let stream = match tokio::time::timeout(
+            self.connect_timeout,
+            UnixStream::connect(sock_path),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err(GatewayError::from(UpstreamStreamError::new(
+                    UpstreamTransportKind::Connect,
+                    format!("connect codex UDS {} failed: {e}", sock_path.display()),
+                )));
+            }
+            Err(_) => {
+                return Err(GatewayError::from(UpstreamStreamError::new(
+                    UpstreamTransportKind::Timeout,
+                    format!("connect codex UDS {} timed out", sock_path.display()),
+                )));
+            }
+        };
+        let (sender, conn) = http1::Builder::new()
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| {
+                GatewayError::from(UpstreamStreamError::new(
+                    UpstreamTransportKind::Connect,
+                    format!("codex UDS upgrade handshake failed: {e}"),
+                ))
+            })?;
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        Ok(sender)
     }
 
     async fn checkout_or_dial_vm(
@@ -2191,5 +3685,698 @@ mod tests {
 
         srv_task.abort();
         let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[tokio::test]
+    async fn codex_uds_file_upload_abi1_abi2_capability_gate_and_409_retry() {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let project_root = PathBuf::from("/tmp").join(format!("cxfile-{short_id}"));
+        let run_dir = project_root.join("vms").join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let shared_sock = run_dir.join("codex-shared-kernel.sock");
+        let _ = std::fs::remove_file(&shared_sock);
+        std::fs::write(run_dir.join("codex-shared-kernel.token"), "tok-files\n").unwrap();
+
+        let advertise_files = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let live_gen = Arc::new(AtomicUsize::new(1));
+        let upload_hits = Arc::new(AtomicUsize::new(0));
+        let listener = UnixListener::bind(&shared_sock).unwrap();
+
+        let srv_adv = Arc::clone(&advertise_files);
+        let srv_gen = Arc::clone(&live_gen);
+        let srv_hits = Arc::clone(&upload_hits);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let adv = Arc::clone(&srv_adv);
+                let lg = Arc::clone(&srv_gen);
+                let uh = Arc::clone(&srv_hits);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let adv = Arc::clone(&adv);
+                        let lg = Arc::clone(&lg);
+                        let uh = Arc::clone(&uh);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            if req.method() == Method::GET && path == "/internal/v1/describe" {
+                                let caps = if adv.load(Ordering::SeqCst) {
+                                    serde_json::json!([
+                                        "responses",
+                                        "files_upload",
+                                        "realtime_calls"
+                                    ])
+                                } else {
+                                    serde_json::json!(["responses"])
+                                };
+                                let body = serde_json::json!({
+                                    "abi": 2,
+                                    "kernel": "kin-codex-kernel",
+                                    "capabilities": caps
+                                })
+                                .to_string();
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+                            if req.method() == Method::GET && path == "/internal/v1/accounts" {
+                                let g = lg.load(Ordering::SeqCst);
+                                let body = serde_json::json!({
+                                    "accounts": [{"ref": "vm-f1", "env_generation": g, "binding_generation": 42}]
+                                })
+                                .to_string();
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap());
+                            }
+                            assert_eq!(path, "/internal/v1/accounts/vm-f1/files");
+                            let hit = uh.fetch_add(1, Ordering::SeqCst) + 1;
+                            let ct = req
+                                .headers()
+                                .get("content-type")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            if !ct.starts_with("application/json") {
+                                assert_eq!(
+                                    req.headers().get("x-kin-file-name").unwrap(),
+                                    "voice.wav"
+                                );
+                                assert_eq!(req.headers().get("x-kin-use-case").unwrap(), "codex");
+                                assert_eq!(
+                                    req.headers().get("x-kin-account-ref").unwrap(),
+                                    "vm-f1"
+                                );
+                                assert_eq!(
+                                    req.headers().get("x-kin-binding-generation").unwrap(),
+                                    "42"
+                                );
+                                let got_gen: usize = req
+                                    .headers()
+                                    .get("x-kin-env-generation")
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap()
+                                    .parse()
+                                    .unwrap();
+                                if hit == 1 {
+                                    assert_eq!(got_gen, 1);
+                                    lg.store(2, Ordering::SeqCst);
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::CONFLICT)
+                                        .header("x-kin-upstream-sent", "0")
+                                        .body(Full::new(Bytes::from_static(
+                                            br#"{"error":{"code":"account_generation_mismatch"}}"#,
+                                        )))
+                                        .unwrap());
+                                }
+                                assert_eq!(got_gen, 2);
+                            } else {
+                                let raw = req.into_body().collect().await.unwrap().to_bytes();
+                                let val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                                assert_eq!(val["account"]["ref"], "vm-f1");
+                                assert_eq!(val["account"]["env_generation"], 2);
+                                assert_eq!(val["account"]["binding_generation"], 42);
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .header("x-kin-upstream-sent", "1")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"file_id":"file_uds_1","uri":"sediment://file_uds_1","download_url":"https://example.invalid/d","file_name":"voice.wav","file_size_bytes":4}"#,
+                                )))
+                                .unwrap())
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        struct FsFleet;
+        impl FleetSnapshotStore for FsFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+                std::fs::read_to_string(path)
+                    .map(Arc::from)
+                    .map_err(|e| StoreError::NotFound(e.to_string()))
+            }
+        }
+
+        let client = CodexUdsClient::new(
+            project_root.clone(),
+            Arc::new(FsFleet),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-f1"),
+            node_key: CompactString::const_new("codex_vm:vm-f1"),
+            ..Default::default()
+        };
+
+        // 1) Kernel missing `files_upload` capability -> explicit UnsupportedCapability, 0 upload hits!
+        let err = client
+            .dispatch_file_upload(
+                &vm,
+                CodexFileUploadRequest {
+                    account_ref: "vm-f1".to_owned(),
+                    env_generation: None,
+                    binding_generation: None,
+                    request_id: Some("req-cap".to_owned()),
+                    payload: CodexFileUploadPayload::Raw {
+                        bytes: Bytes::from_static(b"RIFF"),
+                        content_type: Some("audio/wav".to_owned()),
+                        file_name: "voice.wav".to_owned(),
+                        use_case: Some("codex".to_owned()),
+                    },
+                },
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .err()
+            .expect("must fail when files_upload capability is absent");
+        assert!(matches!(
+            err,
+            CodexKernelFeatureError::UnsupportedCapability {
+                capability: "files_upload",
+                ..
+            }
+        ));
+        assert_eq!(upload_hits.load(Ordering::SeqCst), 0);
+
+        // 2) Enable capability -> raw binary upload hits 409 generation mismatch (sent=0), refreshes 1->2, succeeds!
+        advertise_files.store(true, Ordering::SeqCst);
+        client.invalidate_capability_cache();
+        let mut out = client
+            .dispatch_file_upload(
+                &vm,
+                CodexFileUploadRequest {
+                    account_ref: "vm-f1".to_owned(),
+                    env_generation: None,
+                    binding_generation: None,
+                    request_id: Some("req-raw".to_owned()),
+                    payload: CodexFileUploadPayload::Raw {
+                        bytes: Bytes::from_static(b"RIFF"),
+                        content_type: Some("audio/wav".to_owned()),
+                        file_name: "voice.wav".to_owned(),
+                        use_case: Some("codex".to_owned()),
+                    },
+                },
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("raw upload should succeed after safe 409 retry");
+        assert_eq!(out.response.status, StatusCode::OK);
+        assert_eq!(out.env_generation, 2);
+        assert_eq!(out.binding_generation, Some(42));
+        let raw_body = out.response.body.collect_bounded(4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&raw_body).contains("file_uds_1"));
+        assert_eq!(upload_hits.load(Ordering::SeqCst), 2);
+
+        // 3) JSON payload upload also injects account + env_generation + binding_generation
+        let out_json = client
+            .dispatch_file_upload(
+                &vm,
+                CodexFileUploadRequest {
+                    account_ref: "vm-f1".to_owned(),
+                    env_generation: None,
+                    binding_generation: None,
+                    request_id: Some("req-json".to_owned()),
+                    payload: CodexFileUploadPayload::Json(serde_json::json!({
+                        "file_name": "voice.wav",
+                        "content_base64": "UklGRg=="
+                    })),
+                },
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("json upload should succeed");
+        assert_eq!(out_json.response.status, StatusCode::OK);
+        assert_eq!(upload_hits.load(Ordering::SeqCst), 3);
+
+        // 4) ABI 1 single-account socket routes to `/internal/v1/codex/files`
+        let abi1_sock = project_root.join("abi1-codex.sock");
+        let _ = std::fs::remove_file(&abi1_sock);
+        let abi1_listener = UnixListener::bind(&abi1_sock).unwrap();
+        let abi1_hits = Arc::new(AtomicUsize::new(0));
+        let srv_abi1_hits = Arc::clone(&abi1_hits);
+        let abi1_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = abi1_listener.accept().await {
+                let h = Arc::clone(&srv_abi1_hits);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let h = Arc::clone(&h);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            if req.method() == Method::GET && path == "/internal/v1/describe" {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from_static(
+                                            br#"{"abi":1,"capabilities":["responses","files_upload"]}"#,
+                                        )))
+                                        .unwrap(),
+                                );
+                            }
+                            assert_eq!(path, "/internal/v1/codex/files");
+                            assert_eq!(req.headers().get("x-kin-file-name").unwrap(), "single.wav");
+                            assert!(req.headers().get("x-kin-account-ref").is_none());
+                            h.fetch_add(1, Ordering::SeqCst);
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("x-kin-upstream-sent", "1")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"file_id":"file_abi1","uri":"sediment://file_abi1","download_url":"https://example.invalid/1","file_name":"single.wav","file_size_bytes":4}"#,
+                                )))
+                                .unwrap())
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let abi1_vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-abi1"),
+            node_key: CompactString::const_new("codex_vm:vm-abi1"),
+            kernel_socket: Some(abi1_sock),
+            ..Default::default()
+        };
+        let out_abi1 = client
+            .dispatch_file_upload(
+                &abi1_vm,
+                CodexFileUploadRequest {
+                    account_ref: "vm-abi1".to_owned(),
+                    env_generation: None,
+                    binding_generation: None,
+                    request_id: Some("req-abi1".to_owned()),
+                    payload: CodexFileUploadPayload::Raw {
+                        bytes: Bytes::from_static(b"RIFF"),
+                        content_type: Some("audio/wav".to_owned()),
+                        file_name: "single.wav".to_owned(),
+                        use_case: None,
+                    },
+                },
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("ABI 1 file upload should route to /internal/v1/codex/files");
+        assert_eq!(out_abi1.response.status, StatusCode::OK);
+        assert_eq!(abi1_hits.load(Ordering::SeqCst), 1);
+        abi1_srv.abort();
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[tokio::test]
+    async fn codex_uds_realtime_create_sideband_ws_and_hangup_with_capability_gate() {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let project_root = PathBuf::from("/tmp").join(format!("cxrt-{short_id}"));
+        let run_dir = project_root.join("vms").join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let shared_sock = run_dir.join("codex-shared-kernel.sock");
+        let _ = std::fs::remove_file(&shared_sock);
+        std::fs::write(run_dir.join("codex-shared-kernel.token"), "tok-rt\n").unwrap();
+
+        let advertise_rt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listener = UnixListener::bind(&shared_sock).unwrap();
+
+        let srv_adv = Arc::clone(&advertise_rt);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let adv = Arc::clone(&srv_adv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |mut req: Request<Incoming>| {
+                        let adv = Arc::clone(&adv);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let query = req.uri().query().unwrap_or("").to_owned();
+                            if req.method() == Method::GET && path == "/internal/v1/describe" {
+                                let caps = if adv.load(Ordering::SeqCst) {
+                                    serde_json::json!(["responses", "realtime_calls"])
+                                } else {
+                                    serde_json::json!(["responses"])
+                                };
+                                let body = serde_json::json!({
+                                    "abi": 2,
+                                    "kernel": "kin-codex-kernel",
+                                    "capabilities": caps
+                                })
+                                .to_string();
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+                            if req.method() == Method::GET && path == "/internal/v1/accounts" {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"accounts":[{"ref":"vm-r1","env_generation":5,"binding_generation":9}]}"#,
+                                    )))
+                                    .unwrap());
+                            }
+                            if req.method() == Method::POST
+                                && path == "/internal/v1/accounts/vm-r1/realtime/calls"
+                            {
+                                assert_eq!(query, "intent=quicksilver&architecture=avas");
+                                assert_eq!(
+                                    req.headers().get("x-kin-account-ref").unwrap(),
+                                    "vm-r1"
+                                );
+                                assert_eq!(req.headers().get("x-kin-env-generation").unwrap(), "5");
+                                assert_eq!(
+                                    req.headers().get("x-kin-binding-generation").unwrap(),
+                                    "9"
+                                );
+                                return Ok(Response::builder()
+                                    .status(StatusCode::CREATED)
+                                    .header("content-type", "application/sdp")
+                                    .header("location", "/v1/realtime/calls/rtc_uds_42")
+                                    .header("x-kin-realtime-call-id", "rtc_uds_42")
+                                    .header("x-kin-upstream-sent", "1")
+                                    .body(Full::new(Bytes::from_static(b"v=0\r\ns=answer\r\n")))
+                                    .unwrap());
+                            }
+                            if req.method() == Method::GET
+                                && path == "/internal/v1/codex/realtime/calls/rtc_uds_42/sideband"
+                            {
+                                assert_eq!(query, "style=realtime_calls");
+                                assert_eq!(
+                                    req.headers().get("x-kin-binding-generation").unwrap(),
+                                    "9"
+                                );
+                                let on_upg = hyper::upgrade::on(&mut req);
+                                tokio::spawn(async move {
+                                    if let Ok(upgraded) = on_upg.await {
+                                        let mut io = TokioIo::new(upgraded);
+                                        let mut buf = [0u8; 64];
+                                        if let Ok(n) = io.read(&mut buf).await {
+                                            let _ = io.write_all(&buf[..n]).await;
+                                            let _ = io.flush().await;
+                                        }
+                                    }
+                                });
+                                return Ok(Response::builder()
+                                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                                    .header("upgrade", "websocket")
+                                    .header("connection", "Upgrade")
+                                    .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            if req.method() == Method::POST
+                                && path == "/internal/v1/codex/realtime/calls/rtc_uds_42/hangup"
+                            {
+                                assert_eq!(
+                                    req.headers().get("x-kin-account-ref").unwrap(),
+                                    "vm-r1"
+                                );
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                    .unwrap());
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+
+        struct FsFleet;
+        impl FleetSnapshotStore for FsFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+                std::fs::read_to_string(path)
+                    .map(Arc::from)
+                    .map_err(|e| StoreError::NotFound(e.to_string()))
+            }
+        }
+
+        let client = CodexUdsClient::new(
+            project_root.clone(),
+            Arc::new(FsFleet),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-r1"),
+            node_key: CompactString::const_new("codex_vm:vm-r1"),
+            ..Default::default()
+        };
+
+        // 1) Missing capability -> UnsupportedCapability
+        let err = client
+            .dispatch_realtime_create_call(
+                &vm,
+                CodexRealtimeCreateRequest {
+                    account_ref: "vm-r1".to_owned(),
+                    env_generation: None,
+                    binding_generation: None,
+                    request_id: Some("rt-1".to_owned()),
+                    query: Some("intent=quicksilver&architecture=avas".to_owned()),
+                    content_type: "application/sdp".to_owned(),
+                    body: Bytes::from_static(b"v=0\r\n"),
+                    extra_headers: HeaderMap::new(),
+                },
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .err()
+            .expect("must fail when realtime_calls capability is absent");
+        assert!(matches!(
+            err,
+            CodexKernelFeatureError::UnsupportedCapability {
+                capability: "realtime_calls",
+                ..
+            }
+        ));
+
+        // 2) Enable capability -> create call -> sideband WS upgrade echo -> hangup
+        advertise_rt.store(true, Ordering::SeqCst);
+        client.invalidate_capability_cache();
+        let mut created = client
+            .dispatch_realtime_create_call(
+                &vm,
+                CodexRealtimeCreateRequest {
+                    account_ref: "vm-r1".to_owned(),
+                    env_generation: None,
+                    binding_generation: None,
+                    request_id: Some("rt-2".to_owned()),
+                    query: Some("intent=quicksilver&architecture=avas".to_owned()),
+                    content_type: "application/sdp".to_owned(),
+                    body: Bytes::from_static(b"v=0\r\n"),
+                    extra_headers: HeaderMap::new(),
+                },
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("realtime create should succeed");
+        assert_eq!(created.response.status, StatusCode::CREATED);
+        assert_eq!(created.call_id.as_deref(), Some("rtc_uds_42"));
+        assert_eq!(created.env_generation, 5);
+        assert_eq!(created.binding_generation, Some(9));
+        let _ = created.response.body.collect_bounded(1024).await.unwrap();
+
+        let sideband = client
+            .connect_realtime_sideband(
+                &vm,
+                CodexRealtimeSidebandRequest {
+                    call_id: "rtc_uds_42".to_owned(),
+                    style: CodexSidebandStyle::RealtimeCalls,
+                    account_ref: Some("vm-r1".to_owned()),
+                    env_generation: Some(5),
+                    binding_generation: Some(9),
+                    request_id: Some("rt-sb".to_owned()),
+                    sec_websocket_key: "dGhlIHNhbXBsZSBub25jZQ==".to_owned(),
+                    sec_websocket_protocol: None,
+                    extra_headers: HeaderMap::new(),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("sideband upgrade should succeed");
+        let CodexRealtimeSidebandOutcome::Upgraded {
+            headers,
+            on_upgrade,
+        } = sideband
+        else {
+            panic!("expected 101 Upgraded");
+        };
+        assert_eq!(
+            headers.get("sec-websocket-accept").unwrap(),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        let upgraded = on_upgrade.await.expect("UDS upgrade should complete");
+        let mut io = TokioIo::new(upgraded);
+        io.write_all(b"ping-frame").await.unwrap();
+        let mut echoed = [0u8; 10];
+        io.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping-frame");
+
+        let mut hang = client
+            .dispatch_realtime_hangup(
+                &vm,
+                CodexRealtimeHangupRequest {
+                    call_id: "rtc_uds_42".to_owned(),
+                    account_ref: Some("vm-r1".to_owned()),
+                    env_generation: Some(5),
+                    binding_generation: Some(9),
+                    request_id: Some("rt-hang".to_owned()),
+                    content_type: Some("application/json".to_owned()),
+                    body: Bytes::from_static(b"{}"),
+                },
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("hangup should succeed");
+        assert_eq!(hang.status, StatusCode::OK);
+        let _ = hang.body.collect_bounded(1024).await.unwrap();
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
+    fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safety() {
+        let file_reg = CodexFileOwnershipRegistry::new(Duration::from_secs(60), 2);
+        let own_a = CodexFileOwnership {
+            api_key_id: CompactString::const_new("key-a"),
+            node_key: NodeKey::from("codex_vm:vm-a"),
+            node_id: CompactString::const_new("vm-a"),
+            account_ref: CompactString::const_new("vm-a"),
+            env_generation: 2,
+            binding_generation: Some(7),
+        };
+        file_reg.record("sediment://file_1", own_a.clone());
+        assert_eq!(
+            file_reg.lookup_checked("file_1", "key-a"),
+            CodexFileLookupResult::Owned(own_a.clone())
+        );
+        assert_eq!(
+            file_reg.lookup_checked("sediment://file_1", "key-b"),
+            CodexFileLookupResult::ForbiddenOwner
+        );
+        assert_eq!(
+            file_reg.lookup_checked("file_unknown", "key-a"),
+            CodexFileLookupResult::NotTracked
+        );
+
+        let extracted = extract_referenced_file_ids(&serde_json::json!({
+            "input": [
+                {"role": "user", "content": [
+                    {"type": "input_audio", "file_id": "file_a"},
+                    {"type": "input_image", "image_url": "sediment://file_img"},
+                    {"type": "input_file", "file_id": "file_pdf"}
+                ]},
+                {"type": "function_call_output", "output": [
+                    {"type": "input_audio", "file_id": "file_tool_audio"}
+                ]}
+            ],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "file", "file": {"file_id": "file_chat"}}
+                ]}
+            ]
+        }));
+        assert_eq!(
+            extracted,
+            vec![
+                "file_a",
+                "file_img",
+                "file_pdf",
+                "file_tool_audio",
+                "file_chat"
+            ]
+        );
+
+        let rt_reg = CodexRealtimeCallRegistry::new(Duration::from_secs(60), 4);
+        let seq1 = rt_reg
+            .register(
+                "rtc_same",
+                CompactString::const_new("key-a"),
+                NodeKey::from("codex_vm:vm-a"),
+                CompactString::const_new("vm-a"),
+                CompactString::const_new("vm-a"),
+                3,
+                Some(11),
+            )
+            .unwrap();
+        assert_eq!(
+            rt_reg.lookup_checked("rtc_same", "key-b"),
+            CodexRealtimeLookupResult::ForbiddenOwner
+        );
+        assert!(matches!(
+            rt_reg.lookup_checked("rtc_same", "key-a"),
+            CodexRealtimeLookupResult::Owned(ref b) if b.binding_generation == Some(11)
+        ));
+        // Re-registering same call_id bumps seq; stale seq1 removal must NOT wipe the new entry!
+        let seq2 = rt_reg
+            .register(
+                "rtc_same",
+                CompactString::const_new("key-a"),
+                NodeKey::from("codex_vm:vm-b"),
+                CompactString::const_new("vm-b"),
+                CompactString::const_new("vm-b"),
+                4,
+                Some(12),
+            )
+            .unwrap();
+        assert!(!rt_reg.remove_if_seq("rtc_same", seq1));
+        assert!(matches!(
+            rt_reg.lookup_checked("rtc_same", "key-a"),
+            CodexRealtimeLookupResult::Owned(ref b) if b.node_id == "vm-b"
+        ));
+        assert!(rt_reg.remove_if_seq("rtc_same", seq2));
+        assert_eq!(
+            rt_reg.lookup_checked("rtc_same", "key-a"),
+            CodexRealtimeLookupResult::NotFound
+        );
     }
 }

@@ -313,9 +313,12 @@ Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要�
 - **本地文件一律拒绝**：`file:`、绝对/相对路径（`/`、`./`、`../`、`~/`）、UNC（`\\`）、盘符路径（`C:\`、`C:/`）作为媒体引用时不读盘、不外发；`file_data` 只接受 base64 或 `data:` URL，其他 `scheme://` 拒绝。
 - **Codex 出站**：
   - 音频 base64 发 `{"type":"input_audio","audio_url":"data:<mime>;base64,…"}`。MIME 归一为 `audio/wav`、`audio/mpeg`、`audio/mp4`、`audio/webm`、`audio/ogg` 五种；超过 50 MiB 或 base64 非法时，改发官方占位文本。
-  - 音频 `file_id` 发 `{"type":"input_audio","file_id":"…"}`。
+  - 音频 `file_id` 发 `{"type":"input_audio","file_id":"…"}`；通过网关 `POST /v1/files` 上传的 `file_id` 由进程内有界 TTL 归属表强制同 Key 校验（跨 Key 返回 `403 file_access_denied`）并钉选回原上传 Codex 账号。
   - 工具结果中的音频留在 `function_call_output` 的输出数组里。
   - 视频没有 `input_video`，按 `input_file` 发送。
+- **Codex 内核 ABI 2 `/files` 与 `/realtime` 桥接**：
+  - UDS 客户端在派发前探测 `/internal/v1/describe` 能力（`files_upload` / `realtime_calls`），缺失能力明确返回 `501` 而不静默降级；ABI 1 走 `/internal/v1/codex/{files,realtime/calls}`，ABI 2 共享模式走 `/internal/v1/accounts/{ref}/{files,realtime/calls}` 并透传 `x-kin-account-ref` / `x-kin-env-generation` / `x-kin-binding-generation`（仅 `409 account_generation_mismatch` 且 `x-kin-upstream-sent: 0` 时单次刷新代次重试）。
+  - Realtime Sideband 在独立 UDS HTTP/1.1 连接上完成 WebSocket Upgrade 并双向透传帧；`call_id` 归属表采用 1 小时有界 TTL + 单调登记序号防陈旧挂断误删复用的 `call_id`，`sideband` 与 `hangup` 均强制比对 `api_key_id` 防止跨租户劫持或挂断。
 - **Gemini 出站**：
   - 音视频 MIME 归一后发 `inlineData`（base64）或 `fileData`（远程 URI / `file_id`），并带上 `videoMetadata` / `mediaResolution`。
   - CRAGGemini 通道不接受 `videoMetadata` / `mediaResolution` 与外链 `fileData`：这两个键不下发，远程引用改成一段文字标注 `[Attached <mime> by reference (not fetched by this channel): <url>]`，不静默丢弃。音视频 `inlineData` 原样下发，但当前 CRAGGemini 仅放行图片 `inlineData`，会返回 400。

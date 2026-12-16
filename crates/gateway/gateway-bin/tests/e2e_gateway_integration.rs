@@ -14356,3 +14356,971 @@ async fn e2e_gemini_images_failoverable_404_switches_account_and_non_failoverabl
 
     gem_srv.abort();
 }
+
+#[tokio::test]
+async fn codex_files_and_realtime_abi2_security_isolation_stickiness_and_ws_relay_e2e() {
+    use async_trait::async_trait;
+    use gateway_bin::GatewayDataPlane;
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+    use gateway_store::{
+        ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+        InflightMeta, RequestAttemptRow, RequestDebugRow, RoutingSnapshot, StoreError, UsageLogRow,
+        VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CodexUdsClient, CragUdsClient,
+        FailoverRunner, PriceCatalog,
+    };
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UnixListener};
+
+    struct AllowAll;
+    impl CragLicenseVerifier for AllowAll {
+        fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+    struct DummySink;
+    #[async_trait]
+    impl LogSink for DummySink {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    struct MultiTenantAuth {
+        active_conc: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AuthStore for MultiTenantAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            match raw_key {
+                "sk-tenant-a" => Ok(Some(ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak_tenant_a"),
+                    role: CompactString::const_new("user"),
+                    status: CompactString::const_new("active"),
+                    tier_policy: Some(json!({"group_type": "openai"})),
+                    max_concurrency: Some(8),
+                    ..Default::default()
+                })),
+                "sk-tenant-b" => Ok(Some(ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak_tenant_b"),
+                    role: CompactString::const_new("user"),
+                    status: CompactString::const_new("active"),
+                    tier_policy: Some(json!({"group_type": "openai"})),
+                    max_concurrency: Some(8),
+                    ..Default::default()
+                })),
+                "sk-gemini-only" => Ok(Some(ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak_gemini_only"),
+                    role: CompactString::const_new("user"),
+                    status: CompactString::const_new("active"),
+                    tier_policy: Some(json!({"group_type": "gemini"})),
+                    max_concurrency: Some(8),
+                    ..Default::default()
+                })),
+                _ => Ok(None),
+            }
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _limit: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            self.active_conc.fetch_add(1, Ordering::SeqCst);
+            let active_drop = Arc::clone(&self.active_conc);
+            Ok(ConcurrencyPermit::new(
+                key_id,
+                "slot-e2e",
+                Some(Box::new(move || {
+                    active_drop.fetch_sub(1, Ordering::SeqCst);
+                })),
+            ))
+        }
+        async fn record_billing_delta(&self, _delta: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    struct TwoVmFleet {
+        vms: Vec<Arc<VmRuntimeRecord>>,
+        routing: Arc<RoutingSnapshot>,
+    }
+    impl FleetSnapshotStore for TwoVmFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::clone(&self.routing)
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.iter().find(|v| v.vm_id.as_str() == vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.clone()
+        }
+        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+            std::fs::read_to_string(path)
+                .map(Arc::from)
+                .map_err(|e| StoreError::NotFound(e.to_string()))
+        }
+    }
+
+    struct TmpGuard(PathBuf);
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    let tmp_root = PathBuf::from("/tmp").join(format!("e2e-cxfr-{short_id}"));
+    let _tmp_guard = TmpGuard(tmp_root.clone());
+    let run_dir = tmp_root.join("vms").join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let shared_sock = run_dir.join("codex-shared-kernel.sock");
+    let _ = std::fs::remove_file(&shared_sock);
+    std::fs::write(run_dir.join("codex-shared-kernel.token"), "e2e-tok-cx\n").unwrap();
+
+    let advertise_caps = Arc::new(AtomicBool::new(false));
+    let sideband_return_410 = Arc::new(AtomicBool::new(false));
+    let file_upload_hits = Arc::new(AtomicUsize::new(0));
+    let responses_accounts: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let responses_payloads: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let realtime_create_hits = Arc::new(AtomicUsize::new(0));
+    let realtime_sideband_hits = Arc::new(AtomicUsize::new(0));
+    let realtime_hangup_hits = Arc::new(AtomicUsize::new(0));
+    let hangup_bound_accounts: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let uds_listener = UnixListener::bind(&shared_sock).unwrap();
+    let srv_caps = Arc::clone(&advertise_caps);
+    let srv_410 = Arc::clone(&sideband_return_410);
+    let srv_fu = Arc::clone(&file_upload_hits);
+    let srv_ra = Arc::clone(&responses_accounts);
+    let srv_rp = Arc::clone(&responses_payloads);
+    let srv_rc = Arc::clone(&realtime_create_hits);
+    let srv_rs = Arc::clone(&realtime_sideband_hits);
+    let srv_rh = Arc::clone(&realtime_hangup_hits);
+    let srv_ha = Arc::clone(&hangup_bound_accounts);
+
+    let kernel_srv = tokio::spawn(async move {
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use std::convert::Infallible;
+
+        while let Ok((stream, _)) = uds_listener.accept().await {
+            let caps = Arc::clone(&srv_caps);
+            let r410 = Arc::clone(&srv_410);
+            let fu = Arc::clone(&srv_fu);
+            let ra = Arc::clone(&srv_ra);
+            let rp = Arc::clone(&srv_rp);
+            let rc = Arc::clone(&srv_rc);
+            let rs = Arc::clone(&srv_rs);
+            let rh = Arc::clone(&srv_rh);
+            let ha = Arc::clone(&srv_ha);
+
+            tokio::spawn(async move {
+                let svc = service_fn(move |mut req: http::Request<Incoming>| {
+                    let caps = Arc::clone(&caps);
+                    let r410 = Arc::clone(&r410);
+                    let fu = Arc::clone(&fu);
+                    let ra = Arc::clone(&ra);
+                    let rp = Arc::clone(&rp);
+                    let rc = Arc::clone(&rc);
+                    let rs = Arc::clone(&rs);
+                    let rh = Arc::clone(&rh);
+                    let ha = Arc::clone(&ha);
+
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let query = req.uri().query().unwrap_or("").to_owned();
+                        if req.method() == http::Method::GET && path == "/internal/v1/describe" {
+                            let cap_list = if caps.load(Ordering::SeqCst) {
+                                json!(["responses", "files_upload", "realtime_calls"])
+                            } else {
+                                json!(["responses"])
+                            };
+                            let body = json!({
+                                "abi": 2,
+                                "kernel": "kin-codex-kernel",
+                                "capabilities": cap_list
+                            })
+                            .to_string();
+                            return Ok::<_, Infallible>(
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(http_body_util::Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            );
+                        }
+                        if req.method() == http::Method::GET && path == "/internal/v1/accounts" {
+                            let body = json!({
+                                "accounts": [
+                                    {"ref": "vm-codex-a", "env_generation": 2, "binding_generation": 101},
+                                    {"ref": "vm-codex-b", "env_generation": 3, "binding_generation": 202}
+                                ]
+                            })
+                            .to_string();
+                            return Ok(http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(http_body_util::Full::new(Bytes::from(body)))
+                                .unwrap());
+                        }
+                        if req.method() == http::Method::POST && path.ends_with("/files") {
+                            let n = fu.fetch_add(1, Ordering::SeqCst) + 1;
+                            let acct = req
+                                .headers()
+                                .get("x-kin-account-ref")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let fname = req
+                                .headers()
+                                .get("x-kin-file-name")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("clip.wav")
+                                .to_owned();
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
+                            let fid = format!("file_audio_{n}");
+                            let body = json!({
+                                "file_id": fid,
+                                "uri": format!("sediment://{fid}"),
+                                "download_url": format!("https://example.invalid/dl/{fid}"),
+                                "file_name": fname,
+                                "file_size_bytes": raw.len(),
+                                "mime_type": "audio/wav",
+                                "uploaded_account": acct
+                            })
+                            .to_string();
+                            return Ok(http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .header("x-kin-upstream-sent", "1")
+                                .body(http_body_util::Full::new(Bytes::from(body)))
+                                .unwrap());
+                        }
+                        if req.method() == http::Method::POST
+                            && path == "/internal/v1/codex/responses"
+                        {
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
+                            let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                            let acct = parsed["account"]["ref"].as_str().unwrap_or("").to_owned();
+                            ra.lock().unwrap().push(acct);
+                            rp.lock().unwrap().push(parsed);
+                            let sse = concat!(
+                                "event: response.created\n",
+                                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+                                "event: response.output_text.delta\n",
+                                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"audio-ok\"}\n\n",
+                                "event: response.completed\n",
+                                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"audio-ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}\n\n"
+                            );
+                            return Ok(http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .header("x-kin-upstream-sent", "1")
+                                .body(http_body_util::Full::new(Bytes::from_static(
+                                    sse.as_bytes(),
+                                )))
+                                .unwrap());
+                        }
+                        if req.method() == http::Method::POST && path.ends_with("/realtime/calls") {
+                            let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert_eq!(query, "intent=quicksilver&architecture=avas");
+                            let cid = format!("rtc_e2e_{n}");
+                            return Ok(http::Response::builder()
+                                .status(StatusCode::CREATED)
+                                .header("content-type", "application/sdp")
+                                .header("location", format!("/v1/realtime/calls/{cid}"))
+                                .header("x-kin-realtime-call-id", cid)
+                                .header("x-kin-upstream-sent", "1")
+                                .body(http_body_util::Full::new(Bytes::from_static(
+                                    b"v=0\r\ns=codex-answer\r\n",
+                                )))
+                                .unwrap());
+                        }
+                        if req.method() == http::Method::GET && path.ends_with("/sideband") {
+                            rs.fetch_add(1, Ordering::SeqCst);
+                            if r410.load(Ordering::SeqCst) {
+                                return Ok(http::Response::builder()
+                                    .status(StatusCode::GONE)
+                                    .header("content-type", "application/json")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        br#"{"error":{"code":"call_gone","message":"expired upstream"}}"#,
+                                    )))
+                                    .unwrap());
+                            }
+                            let on_upg = hyper::upgrade::on(&mut req);
+                            tokio::spawn(async move {
+                                if let Ok(upgraded) = on_upg.await {
+                                    let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                                    // Echo raw WebSocket frames back until EOF.
+                                    let mut buf = [0u8; 512];
+                                    while let Ok(n) = io.read(&mut buf).await {
+                                        if n == 0 {
+                                            break;
+                                        }
+                                        if io.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                        let _ = io.flush().await;
+                                    }
+                                }
+                            });
+                            return Ok(http::Response::builder()
+                                .status(StatusCode::SWITCHING_PROTOCOLS)
+                                .header("upgrade", "websocket")
+                                .header("connection", "Upgrade")
+                                .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                                .body(http_body_util::Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+                        if req.method() == http::Method::POST && path.ends_with("/hangup") {
+                            rh.fetch_add(1, Ordering::SeqCst);
+                            let acct = req
+                                .headers()
+                                .get("x-kin-account-ref")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let bg = req
+                                .headers()
+                                .get("x-kin-binding-generation")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            ha.lock().unwrap().push((acct, bg));
+                            return Ok(http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(http_body_util::Full::new(Bytes::from_static(
+                                    br#"{"ok":true,"hung_up":true}"#,
+                                )))
+                                .unwrap());
+                        }
+                        Ok(http::Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(http_body_util::Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = srv_http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let active_conc = Arc::new(AtomicUsize::new(0));
+    let auth: Arc<dyn AuthStore> = Arc::new(MultiTenantAuth {
+        active_conc: Arc::clone(&active_conc),
+    });
+    let vm_a = Arc::new(VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-codex-a"),
+        node_key: CompactString::const_new("codex_vm:vm-codex-a"),
+        status: CompactString::const_new("running"),
+        dataplane: CompactString::const_new("crag"),
+        schedulable: true,
+        proxy_ready: true,
+        ..Default::default()
+    });
+    let vm_b = Arc::new(VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-codex-b"),
+        node_key: CompactString::const_new("codex_vm:vm-codex-b"),
+        status: CompactString::const_new("running"),
+        dataplane: CompactString::const_new("crag"),
+        schedulable: true,
+        proxy_ready: true,
+        ..Default::default()
+    });
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(TwoVmFleet {
+        vms: vec![vm_a, vm_b],
+        routing: Arc::new(RoutingSnapshot::default()),
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    // Give vm-codex-a higher weight initially so upload lands on vm-codex-a, then swap weights to
+    // prove follow-up `/v1/responses` with `file_id` STILL pins back to vm-codex-a!
+    let apply_cfg = |ver: u64, tier_a: u16, tier_b: u16| {
+        let make_node = |id: &'static str, nk: &'static str, tier: u16| BackendNodeConfig {
+            node_key: CompactString::const_new(nk),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new(id),
+            provider: Provider::Openai,
+            protocol: None,
+            owner_id: None,
+            plan_tier: Some(CompactString::const_new("plus")),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: tier,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-cxfr-e2e"),
+            role: Role::Leader,
+            config_version: Some(ver),
+            config_snapshot: ConfigSnapshot {
+                config_version: ver,
+                nodes: vec![
+                    make_node("vm-codex-a", "codex_vm:vm-codex-a", tier_a),
+                    make_node("vm-codex-b", "codex_vm:vm-codex-b", tier_b),
+                ],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    members: vec![
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("codex_vm:vm-codex-a"),
+                            node_type: NodeType::CodexVm,
+                            node_id: CompactString::const_new("vm-codex-a"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: Some(tier_a),
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 1,
+                        },
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("codex_vm:vm-codex-b"),
+                            node_type: NodeType::CodexVm,
+                            node_id: CompactString::const_new("vm-codex-b"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: Some(tier_b),
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 2,
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    };
+    apply_cfg(1, 100, 1);
+
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let crag = Arc::new(CragUdsClient::new(
+        tmp_root.clone(),
+        Arc::clone(&fleet),
+        Arc::new(AllowAll),
+    ));
+    let codex_client = Arc::new(CodexUdsClient::new(
+        tmp_root.clone(),
+        Arc::clone(&fleet),
+        Arc::clone(&api_direct),
+    ));
+    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let failover = Arc::new(
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth),
+            Arc::clone(&fleet),
+            Arc::clone(&log_sink),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag),
+            api_direct,
+        )
+        .with_codex_client(Arc::clone(&codex_client)),
+    );
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store: auth,
+        fleet_store: fleet,
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover: Arc::clone(&failover),
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            DataplaneMode::All,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all()),
+    );
+
+    // A) Pre-body auth & key scope guards
+    let unauth_files = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/files")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("x-kin-file-name", "a.wav")
+                .body(Body::from("RIFF"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_files.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(file_upload_hits.load(Ordering::SeqCst), 0);
+
+    let wrong_group_files = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/files")
+                .header("x-api-key", "sk-gemini-only")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("x-kin-file-name", "a.wav")
+                .body(Body::from("RIFF"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_group_files.status(), StatusCode::FORBIDDEN);
+    assert_eq!(file_upload_hits.load(Ordering::SeqCst), 0);
+
+    // B) Missing kernel capability -> 501 `codex_kernel_capability_unsupported` (zero /files or /realtime hits)
+    let (st_cap_f, _, body_cap_f) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/files")
+                    .header("x-api-key", "sk-tenant-a")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header("x-kin-file-name", "a.wav")
+                    .body(Body::from("RIFF"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_cap_f, StatusCode::NOT_IMPLEMENTED, "{body_cap_f}");
+    assert_eq!(
+        body_cap_f["error"]["code"],
+        "codex_kernel_capability_unsupported"
+    );
+    assert_eq!(file_upload_hits.load(Ordering::SeqCst), 0);
+
+    let (st_cap_rt, _, body_cap_rt) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/realtime/calls?intent=quicksilver&architecture=avas")
+                    .header("x-api-key", "sk-tenant-a")
+                    .header(header::CONTENT_TYPE, "application/sdp")
+                    .body(Body::from("v=0\r\n"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_cap_rt, StatusCode::NOT_IMPLEMENTED, "{body_cap_rt}");
+    assert_eq!(realtime_create_hits.load(Ordering::SeqCst), 0);
+
+    // C) Enable capabilities -> Security Premise 1: upload via multipart, reject cross-tenant file_id,
+    //    pin same-tenant `/v1/responses` back to uploading account even after weight flip!
+    advertise_caps.store(true, Ordering::SeqCst);
+    codex_client.invalidate_capability_cache();
+
+    let mp_body = concat!(
+        "--e2eboundary\r\n",
+        "Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n",
+        "Content-Type: audio/wav\r\n\r\n",
+        "RIFFxxxxWAVEfmt ",
+        "\r\n--e2eboundary\r\n",
+        "Content-Disposition: form-data; name=\"purpose\"\r\n\r\n",
+        "user_data\r\n",
+        "--e2eboundary--\r\n"
+    );
+    let (st_up, _, body_up) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/files")
+                    .header("x-api-key", "sk-tenant-a")
+                    .header(
+                        header::CONTENT_TYPE,
+                        "multipart/form-data; boundary=e2eboundary",
+                    )
+                    .body(Body::from(mp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_up, StatusCode::OK, "{body_up}");
+    assert_eq!(body_up["file_id"], "file_audio_1");
+    assert_eq!(body_up["id"], "file_audio_1");
+    assert_eq!(body_up["object"], "file");
+    assert_eq!(body_up["uploaded_account"], "vm-codex-a");
+
+    // Flip weights so vm-codex-b dominates normal scheduling (tier 100 vs 1).
+    apply_cfg(2, 1, 100);
+
+    // Cross-tenant reference on `/v1/responses` AND `/v1/chat/completions` -> 403, ZERO upstream calls!
+    let (st_xresp, _, body_xresp) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("x-api-key", "sk-tenant-b")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "gpt-5.4",
+                            "stream": false,
+                            "input": [{"role": "user", "content": [
+                                {"type": "input_audio", "file_id": "file_audio_1"}
+                            ]}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_xresp, StatusCode::FORBIDDEN, "{body_xresp}");
+    assert_eq!(body_xresp["error"]["code"], "file_access_denied");
+
+    let (st_xchat, _, body_xchat) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("x-api-key", "sk-tenant-b")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "gpt-5.4",
+                            "stream": false,
+                            "messages": [{"role": "user", "content": [
+                                {"type": "file", "file": {"file_id": "sediment://file_audio_1", "filename": "speech.wav"}}
+                            ]}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_xchat, StatusCode::FORBIDDEN, "{body_xchat}");
+    assert_eq!(body_xchat["error"]["code"], "file_access_denied");
+    assert!(
+        responses_accounts.lock().unwrap().is_empty(),
+        "cross-tenant file_id must never dispatch upstream"
+    );
+
+    // Same-tenant `/v1/responses` with `file_id` MUST pin back to `vm-codex-a` (not `vm-codex-b`)!
+    let (st_ok_resp, _, body_ok_resp) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("x-api-key", "sk-tenant-a")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "gpt-5.4",
+                            "stream": false,
+                            "input": [{"role": "user", "content": [
+                                {"type": "input_audio", "file_id": "file_audio_1"}
+                            ]}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ok_resp, StatusCode::OK, "{body_ok_resp}");
+    assert_eq!(
+        responses_accounts.lock().unwrap().as_slice(),
+        &["vm-codex-a".to_owned()]
+    );
+    let sent_payload = responses_payloads.lock().unwrap()[0].clone();
+    assert_eq!(
+        sent_payload["body"]["input"][0]["content"][0],
+        json!({"type": "input_audio", "file_id": "file_audio_1"})
+    );
+
+    // Same-tenant `/v1/chat/completions` with `file_id` MUST also pin back to `vm-codex-a` and
+    // render Codex `input_audio` with `file_id`!
+    let (st_ok_chat, _, body_ok_chat) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("x-api-key", "sk-tenant-a")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "gpt-5.4",
+                            "stream": false,
+                            "messages": [{"role": "user", "content": [
+                                {"type": "file", "file": {"file_id": "file_audio_1", "filename": "speech.wav"}}
+                            ]}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ok_chat, StatusCode::OK, "{body_ok_chat}");
+    assert_eq!(
+        responses_accounts.lock().unwrap().as_slice(),
+        &["vm-codex-a".to_owned(), "vm-codex-a".to_owned()]
+    );
+    let sent_chat_payload = responses_payloads.lock().unwrap()[1].clone();
+    assert_eq!(
+        sent_chat_payload["body"]["input"][0]["content"][0],
+        json!({"type": "input_audio", "file_id": "file_audio_1"})
+    );
+
+    // D) Security Premise 2: Realtime call create + plain GET 426 + cross-tenant sideband/hangup
+    //    rejection + real TCP WebSocket bidirectional relay + 410 & hangup cleanup!
+    let plain_get_rt = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/realtime?call_id=rtc_e2e_1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain_get_rt.status(), StatusCode::UPGRADE_REQUIRED);
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/realtime/calls?intent=quicksilver&architecture=avas")
+                .header("x-api-key", "sk-tenant-a")
+                .header(header::CONTENT_TYPE, "application/sdp")
+                .body(Body::from("v=0\r\ns=offer\r\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    assert_eq!(
+        create_resp.headers().get("x-kin-realtime-call-id").unwrap(),
+        "rtc_e2e_1"
+    );
+    assert_eq!(
+        create_resp.headers().get(header::LOCATION).unwrap(),
+        "/v1/realtime/calls/rtc_e2e_1"
+    );
+
+    // Cross-tenant hangup -> 403, ZERO kernel hits!
+    let (st_xhang, _, body_xhang) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/realtime/calls/rtc_e2e_1/hangup")
+                    .header("x-api-key", "sk-tenant-b")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_xhang, StatusCode::FORBIDDEN, "{body_xhang}");
+    assert_eq!(body_xhang["error"]["code"], "realtime_call_forbidden");
+    assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 0);
+
+    // Cross-tenant sideband WS -> 403, ZERO kernel hits!
+    let (st_xsb, _, body_xsb) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::get("/v1/realtime?call_id=rtc_e2e_1")
+                    .header("x-api-key", "sk-tenant-b")
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::CONNECTION, "Upgrade")
+                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                    .header(header::SEC_WEBSOCKET_VERSION, "13")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_xsb, StatusCode::FORBIDDEN, "{body_xsb}");
+    assert_eq!(body_xsb["error"]["code"], "realtime_call_forbidden");
+    assert_eq!(realtime_sideband_hits.load(Ordering::SeqCst), 0);
+
+    // Real TCP server for full bidirectional WebSocket relay over `/v1/realtime?call_id=rtc_e2e_1`
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = tcp_listener.local_addr().unwrap();
+    let app_srv = app.clone();
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(tcp_listener, app_srv).await;
+    });
+
+    {
+        let mut sock = TcpStream::connect(gw_addr).await.unwrap();
+        let req_raw = concat!(
+            "GET /v1/realtime?call_id=rtc_e2e_1 HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Authorization: Bearer sk-tenant-a\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        sock.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut hdr_buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr_buf.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).await.unwrap();
+            hdr_buf.push(b[0]);
+        }
+        let hdr_str = String::from_utf8_lossy(&hdr_buf);
+        assert!(
+            hdr_str.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols, got: {hdr_str}"
+        );
+        // Send raw Text frame bytes + Binary frame bytes + Ping frame bytes and verify exact echo!
+        let text_frame: &[u8] = &[0x81, 0x05, b'h', b'e', b'l', b'l', b'o'];
+        sock.write_all(text_frame).await.unwrap();
+        let mut echoed = vec![0u8; text_frame.len()];
+        sock.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, text_frame);
+
+        let bin_frame: &[u8] = &[0x82, 0x03, 0xDE, 0xAD, 0xBE];
+        sock.write_all(bin_frame).await.unwrap();
+        let mut echoed_bin = vec![0u8; bin_frame.len()];
+        sock.read_exact(&mut echoed_bin).await.unwrap();
+        assert_eq!(echoed_bin, bin_frame);
+
+        let ping_frame: &[u8] = &[0x89, 0x02, b'o', b'k'];
+        sock.write_all(ping_frame).await.unwrap();
+        let mut echoed_ping = vec![0u8; ping_frame.len()];
+        sock.read_exact(&mut echoed_ping).await.unwrap();
+        assert_eq!(echoed_ping, ping_frame);
+    }
+    // After TCP close, concurrency permit must be released promptly!
+    for _ in 0..40 {
+        if active_conc.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        active_conc.load(Ordering::SeqCst),
+        0,
+        "WS disconnect must release key concurrency permit"
+    );
+
+    // Upstream 410 on sideband MUST immediately evict `rtc_e2e_1` from registry!
+    sideband_return_410.store(true, Ordering::SeqCst);
+    let gone_sb = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/realtime/calls/rtc_e2e_1")
+                .header("x-api-key", "sk-tenant-a")
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gone_sb.status(), StatusCode::GONE);
+    let hang_after_410 = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/realtime/calls/rtc_e2e_1/hangup")
+                .header("x-api-key", "sk-tenant-a")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hang_after_410.status(), StatusCode::NOT_FOUND);
+    assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 0);
+
+    // Create second call -> hangup succeeds with bound account & binding_generation -> clears registry!
+    let create2 = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/realtime/calls?intent=quicksilver&architecture=avas")
+                .header("x-api-key", "sk-tenant-a")
+                .header(header::CONTENT_TYPE, "application/sdp")
+                .body(Body::from("v=0\r\ns=offer2\r\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create2.status(), StatusCode::CREATED);
+    assert_eq!(
+        create2.headers().get("x-kin-realtime-call-id").unwrap(),
+        "rtc_e2e_2"
+    );
+    let hang_ok = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/realtime/calls/rtc_e2e_2/hangup")
+                .header("x-api-key", "sk-tenant-a")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hang_ok.status(), StatusCode::OK);
+    assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hangup_bound_accounts.lock().unwrap().as_slice(),
+        &[("vm-codex-b".to_owned(), "202".to_owned())]
+    );
+    // Repeat hangup -> already evicted, returns 404 with zero additional kernel hits!
+    let hang_again = app
+        .oneshot(
+            Request::post("/v1/realtime/calls/rtc_e2e_2/hangup")
+                .header("x-api-key", "sk-tenant-a")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hang_again.status(), StatusCode::NOT_FOUND);
+    assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 1);
+
+    gw_task.abort();
+    kernel_srv.abort();
+}

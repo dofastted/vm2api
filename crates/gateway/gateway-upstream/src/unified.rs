@@ -8570,23 +8570,77 @@ impl FailoverRunner {
             .clone()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
+        // Codex uploaded `file_id` ownership & account stickiness:
+        // 1) Reject cross-tenant references to tracked `file_id`s with 403 before any scheduling.
+        // 2) Pin same-tenant Codex requests back to the uploading account so OpenAI `file_id`
+        //    resolves on the same account without bypassing pool/tenant/model policies.
+        let mut file_pinned_node_key: Option<NodeKey> = None;
+        for fid in crate::codex_uds::extract_referenced_file_ids(&inbound_body_json) {
+            match self
+                .codex_file_registry()
+                .lookup_checked(&fid, ctx.api_key.id.as_str())
+            {
+                crate::codex_uds::CodexFileLookupResult::NotTracked => {}
+                crate::codex_uds::CodexFileLookupResult::ForbiddenOwner => {
+                    let err = CanonicalStreamError {
+                        code: CompactString::const_new("file_access_denied"),
+                        message: format!(
+                            "Referenced file_id '{fid}' does not belong to this API key"
+                        ),
+                        status: 403,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    };
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &err,
+                    )));
+                }
+                crate::codex_uds::CodexFileLookupResult::Owned(rec) => {
+                    if let Some(ref existing) = file_pinned_node_key {
+                        if *existing != rec.node_key {
+                            let err = CanonicalStreamError {
+                                code: CompactString::const_new("conflicting_file_accounts"),
+                                message: "Referenced file_ids belong to different Codex accounts and cannot be combined in one request".to_owned(),
+                                status: 400,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            };
+                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &err,
+                            )));
+                        }
+                    } else {
+                        file_pinned_node_key = Some(rec.node_key);
+                    }
+                }
+            }
+        }
+        let active_file_pin = if model_family == ModelFamily::Openai {
+            file_pinned_node_key
+        } else {
+            None
+        };
+
         let pinned_node_key = if panel_diagnostics {
             resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
         } else {
             None
         };
-        let effective_node_cap = if pinned_node_key.is_some() {
+        let effective_node_cap = if pinned_node_key.is_some() || active_file_pin.is_some() {
             1
         } else {
             account_cap.min(max_switches.saturating_add(1))
         };
-        let max_attempts = if pinned_node_key.is_some() {
+        let max_attempts = if pinned_node_key.is_some() || active_file_pin.is_some() {
             1
         } else {
             eff_cfg.max_total_attempts.max(1)
         };
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
+                && active_file_pin.is_none()
                 && distinct_count < effective_node_cap
                 && Instant::now() < deadline
         };
@@ -8726,7 +8780,7 @@ impl FailoverRunner {
          -> AcquireRequest {
             let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
                 ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
-            let allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
+            let mut allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
                 || pool_binding_mode == PoolBindingMode::StrictPool
                 || !allowed_pool_ids.is_empty()
             {
@@ -8741,6 +8795,19 @@ impl FailoverRunner {
                     self.fleet_store().as_ref(),
                 )
             };
+            if pinned_node_key.is_none() {
+                if let Some(ref file_nk) = active_file_pin {
+                    if allowed_node_keys.is_empty() {
+                        allowed_node_keys.push(file_nk.clone());
+                    } else if allowed_node_keys.contains(file_nk) {
+                        allowed_node_keys.retain(|nk| nk == file_nk);
+                    } else {
+                        allowed_node_keys = vec![CompactString::const_new(
+                            gateway_store::NO_ELIGIBLE_NODE_SENTINEL,
+                        )];
+                    }
+                }
+            }
             let (sched_owner_id, strict_tenant_only) =
                 ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
             let mut allowed_models = ctx.api_key.effective_scheduler_allowed_models(sched_model);

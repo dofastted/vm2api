@@ -47,6 +47,10 @@ x-api-key: sk-vm-…
 | `POST` | `/v1/images/generations` 或 `/images/generations` | OpenAI Images JSON | Codex Images JSON |
 | `POST` | `/v1/images/edits` 或 `/images/edits` | OpenAI Images JSON / multipart | Codex Images JSON |
 | `POST` | `/v1/audio/transcriptions` 或 `/audio/transcriptions` | OpenAI 转录 multipart | OpenAI 转录 `json` / `text` / `verbose_json` / `srt` / `vtt`（仅 Rust 网关，见下） |
+| `POST` | `/v1/files` 或 `/files` | `multipart/form-data` · JSON · 原始二进制 | Codex 三段式上传结果（`file_id`/`id`、`uri`、`download_url` 等，仅 Rust 网关，见下） |
+| `POST` | `/v1/realtime/calls` 或 `/realtime/calls` | SDP offer（JSON / `application/sdp` / multipart） | SDP answer + `Location` / `x-kin-realtime-call-id`（仅 Rust 网关，见下） |
+| `GET` + Upgrade | `/v1/realtime?call_id=…` · `/v1/realtime/calls/:call_id` | Realtime Sideband WebSocket | 双向透传 Text / Binary / Ping / Pong / Close（普通 GET 返回 426，仅 Rust 网关） |
+| `POST` | `/v1/realtime/calls/:call_id/hangup` 或 `/realtime/calls/:call_id/hangup` | 可选 JSON / 空体 | 透传挂断并立即清理 `call_id` 归属登记（仅 Rust 网关） |
 | `GET` | `/health` · `/` · `/v1/meta` | 无鉴权 | 能力 / 限制 / 计数 |
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
@@ -66,6 +70,23 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 - **时间轴**：Gemini 不返回分段时间。`verbose_json` / `srt` / `vtt` 只给一个从 0 开始的分段；WAV、FLAC 由文件头算出精确时长作为结束时间，其他容器 `duration` / `end` 为 `null`，字幕结束时间写 `99:59:59`。
 - **不可用时**：Gemini 与 API 数据面平台都关闭时返回 503 `transcription_backend_disabled`，不回落 Node。
 - **通道限制**：当前 CRAGGemini 只接受图片 `inlineData`，选到 CRAGGemini 槽位的转录会收到上游 400；Google AI Plan 与 Gemini API Key 直连通道可正常处理音频。
+
+### Codex 文件上传 `/v1/files`
+
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 在 `/internal/v1/describe` 声明 `files_upload` 能力；缺失能力返回 `501 codex_kernel_capability_unsupported`，内核不可达返回 `503 codex_kernel_unavailable`）。
+
+- **鉴权与载荷**：先校验 API Key、分组权限（`openai`/`all`）、额度/RPM 与并发，再读取请求体。支持 `multipart/form-data`（`file` 必填，可选 `purpose`/`use_case`）、`application/json`（`file_name` + `content_base64`；自动剥离入站伪造的 `account`/`env_generation`/`binding_generation`）及原始二进制（需携带 `x-kin-file-name`，可选 `x-kin-use-case`）。
+- **租户隔离与同账号钉选**：上传成功后在进程内有界 TTL 表记录 `file_id -> (api_key_id, node_key/account_ref)`。后续 `/v1/responses`、`/v1/chat/completions` 或 Responses WebSocket 携带 `input_audio`/`input_image`/`input_file`/`file` 的 `file_id`（含 `sediment://` 前缀）命中登记表时：
+  - 若发起方 `api_key_id` 与上传方不一致，调度前直接返回 `403 file_access_denied`（零上游请求）；
+  - 若为同一 Key，调度自动将候选范围收窄回原上传 Codex 账号（不绕过池、租户或模型策略），保证 OpenAI `file_id` 回到上传时的同一账号；同一请求混用分属不同账号的已登记 `file_id` 返回 `400 conflicting_file_accounts`。
+
+### Codex Realtime 语音 `/v1/realtime/*`
+
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 声明 `realtime_calls` 能力；缺失返回 `501 codex_kernel_capability_unsupported`）。
+
+- **建链 `POST /v1/realtime/calls`（别名 `/realtime/calls`）**：先鉴权/配额/并发再读体，透传 `application/json`、`application/sdp` 或 `multipart/form-data` 及查询参数（如 `?intent=quicksilver&architecture=avas`）至内核；成功后从 `x-kin-realtime-call-id` / `Location` 解析 `call_id`，以 1 小时有界 TTL 登记 `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`。
+- **Sideband `GET /v1/realtime?call_id=…` 与 `GET /v1/realtime/calls/:call_id`（WebSocket Upgrade）**：普通 HTTP GET 返回 `426 websocket_upgrade_required`。升级前先鉴权并强制比对 `call_id` 归属（未知返回 `404 realtime_call_not_found`，跨 Key 返回 `403 realtime_call_forbidden`），再按登记的账号与 `binding_generation` 精准路由至原内核实例，经 UDS HTTP/1.1 WebSocket 双向透传所有帧；上游 404/410 立即清理登记，断连释放并发与连接句柄。支持 `?style=realtime_query|realtime_calls|live`。
+- **挂断 `POST /v1/realtime/calls/:call_id/hangup`（别名 `/realtime/calls/:call_id/hangup`）**：先鉴权并强制比对 `call_id` 归属（跨 Key 返回 `403 realtime_call_forbidden`），精准路由至原内核账号；上游 2xx/404/410 立即清理登记。
 
 ### Anthropic 工具续接
 

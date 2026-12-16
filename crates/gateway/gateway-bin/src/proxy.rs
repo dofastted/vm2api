@@ -497,7 +497,10 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
             || path == "/messages"
             || path == "/chat/completions"
             || path == "/completions"
-            || path == "/responses")
+            || path == "/responses"
+            || path == "/files"
+            || path == "/realtime"
+            || path.starts_with("/realtime/"))
     {
         return restore_in_progress_429_response();
     }
@@ -524,6 +527,14 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         {
             return handle_responses_websocket(&state, req, inflight).await;
         }
+        if let Some(sb_path) =
+            crate::cp_routes::inference_extra::parse_codex_realtime_sideband_path(&path)
+        {
+            return crate::cp_routes::inference_extra::handle_codex_realtime_sideband_ws(
+                &state, sb_path, req, inflight,
+            )
+            .await;
+        }
         if let Some(cp) = state.control_plane.as_ref() {
             if state
                 .route_ownership
@@ -536,8 +547,14 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         return proxy_websocket_upgrade(&state, req, inflight).await;
     }
 
-    // 4b. Plain HTTP GET on `/v1/responses` | `/responses` (`src/server.mjs:3046`) -> 426
-    if method == Method::GET && (path == "/v1/responses" || path == "/responses") {
+    // 4b. Plain HTTP GET on `/v1/responses` | `/responses` (`src/server.mjs:3046`) or
+    //     `/v1/realtime` | `/v1/realtime/calls/:call_id` -> 426
+    if method == Method::GET
+        && (path == "/v1/responses"
+            || path == "/responses"
+            || crate::cp_routes::inference_extra::parse_codex_realtime_sideband_path(&path)
+                .is_some())
+    {
         return (
             StatusCode::UPGRADE_REQUIRED,
             Json(json!({
@@ -741,6 +758,30 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
             &state, req, inflight,
         )
         .await;
+    }
+
+    // 5d3. Codex Kernel ABI 2 native `/v1/files` & `/v1/realtime/calls*` (Rust-only).
+    if method == Method::POST {
+        if crate::cp_routes::inference_extra::is_codex_files_path(&path) {
+            return crate::cp_routes::inference_extra::handle_codex_files_upload(
+                &state, req, inflight,
+            )
+            .await;
+        }
+        if crate::cp_routes::inference_extra::is_codex_realtime_create_path(&path) {
+            return crate::cp_routes::inference_extra::handle_codex_realtime_create(
+                &state, req, inflight,
+            )
+            .await;
+        }
+        if let Some(call_id) =
+            crate::cp_routes::inference_extra::parse_codex_realtime_hangup_path(&path)
+        {
+            return crate::cp_routes::inference_extra::handle_codex_realtime_hangup(
+                &state, call_id, req, inflight,
+            )
+            .await;
+        }
     }
 
     // 5e. Wave 4.2 native Rust inference routes:

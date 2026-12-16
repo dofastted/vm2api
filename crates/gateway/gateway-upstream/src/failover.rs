@@ -547,6 +547,8 @@ pub struct FailoverRunner {
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
+    codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
+    codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     config: FailoverConfig,
 }
 
@@ -624,6 +626,8 @@ impl FailoverRunner {
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
+            codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
+            codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             config,
         }
     }
@@ -680,6 +684,14 @@ impl FailoverRunner {
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
         &self.gemini_session_presets
+    }
+
+    pub fn codex_file_registry(&self) -> &Arc<crate::codex_uds::CodexFileOwnershipRegistry> {
+        &self.codex_files
+    }
+
+    pub fn codex_realtime_registry(&self) -> &Arc<crate::codex_uds::CodexRealtimeCallRegistry> {
+        &self.codex_realtime
     }
 
     /// Resolves prompt cache TTL following Node SSOT (`src/lib/protocol/cache-ttl.mjs`):

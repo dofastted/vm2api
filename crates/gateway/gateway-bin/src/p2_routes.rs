@@ -3375,19 +3375,19 @@ async fn run_pre_dispatch_gate(
     }
 }
 
-struct ActionAcquireSpec<'a> {
-    request_id: CompactString,
-    attempt_no: u32,
-    model_family: ModelFamily,
-    protocol: &'static str,
-    model: &'a str,
-    default_pool: &'static str,
-    jev_downgrade_pool_id: Option<CompactString>,
-    exclude_nodes: Vec<NodeKey>,
-    transient_tried_nodes: Vec<NodeKey>,
-    force_no_queue: bool,
-    session_id_override: Option<CompactString>,
-    max_wait_ms: Option<u64>,
+pub(crate) struct ActionAcquireSpec<'a> {
+    pub(crate) request_id: CompactString,
+    pub(crate) attempt_no: u32,
+    pub(crate) model_family: ModelFamily,
+    pub(crate) protocol: &'static str,
+    pub(crate) model: &'a str,
+    pub(crate) default_pool: &'static str,
+    pub(crate) jev_downgrade_pool_id: Option<CompactString>,
+    pub(crate) exclude_nodes: Vec<NodeKey>,
+    pub(crate) transient_tried_nodes: Vec<NodeKey>,
+    pub(crate) force_no_queue: bool,
+    pub(crate) session_id_override: Option<CompactString>,
+    pub(crate) max_wait_ms: Option<u64>,
 }
 
 fn resolve_action_session_identity(
@@ -3408,7 +3408,7 @@ fn resolve_action_session_identity(
     (session_id, is_ephemeral_probe)
 }
 
-fn build_action_acquire_request(
+pub(crate) fn build_action_acquire_request(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
@@ -3521,7 +3521,7 @@ fn build_action_acquire_request(
     }
 }
 
-fn schedule_error_to_response(err: ScheduleError) -> Response {
+pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
     let is_model_unsupported = matches!(
         &err,
         ScheduleError::PoolExhausted { explain, .. }
@@ -3570,7 +3570,10 @@ fn codex_vm_is_free_plan(vm: &VmRuntimeRecord) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case("free"))
 }
 
-async fn resolve_codex_env_generation(dp: &GatewayDataPlane, vm: &VmRuntimeRecord) -> u64 {
+pub(crate) async fn resolve_codex_env_generation(
+    dp: &GatewayDataPlane,
+    vm: &VmRuntimeRecord,
+) -> u64 {
     if let Ok(Some(extra)) = dp
         .auth_store
         .load_account_extra_json(vm.account_id.as_deref(), Some(vm.vm_id.as_str()))
@@ -3588,7 +3591,7 @@ async fn resolve_codex_env_generation(dp: &GatewayDataPlane, vm: &VmRuntimeRecor
     1
 }
 
-fn codex_account_ref(vm: &VmRuntimeRecord) -> &str {
+pub(crate) fn codex_account_ref(vm: &VmRuntimeRecord) -> &str {
     vm.account_id
         .as_deref()
         .map(str::trim)
@@ -4422,7 +4425,7 @@ async fn record_action_billing_and_log(
     dp.log_sink.enqueue_usage(row);
 }
 
-fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
+pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
     let routing = dp.fleet_store.routing();
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let max_attempts = cfg

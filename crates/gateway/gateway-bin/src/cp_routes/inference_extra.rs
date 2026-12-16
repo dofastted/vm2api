@@ -15,13 +15,15 @@
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayHttpState, authenticate_and_peek_quota, handle_unified_http, localized_error_response,
-    rendered_to_axum_response, resolve_request_id, stamp_dataplane_response,
+    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
+    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, handle_unified_http,
+    localized_error_response, rendered_to_axum_response, resolve_request_id, rollback_rpm_bounded,
+    stamp_dataplane_response,
 };
 use axum::Json;
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::header::{self, HeaderValue};
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -29,11 +31,20 @@ use compact_str::CompactString;
 use futures_util::StreamExt;
 use gateway_ir::{CanonicalStreamError, WireProtocol};
 use gateway_proto::wire::error_localize::write_error_as;
-use gateway_upstream::InboundEndpointKind;
+use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
+use gateway_upstream::{
+    CodexFileOwnership, CodexFileUploadPayload, CodexFileUploadRequest, CodexKernelFeatureError,
+    CodexRealtimeCreateRequest, CodexRealtimeHangupRequest, CodexRealtimeLookupResult,
+    CodexRealtimeSidebandOutcome, CodexRealtimeSidebandRequest, CodexSidebandStyle,
+    HEADER_KIN_REALTIME_CALL_ID, InboundEndpointKind, LeaseGuard, is_valid_realtime_call_id,
+};
 use http_body_util::BodyExt;
+use hyper_util::rt::TokioIo;
+use scheduler_proto::{ErrorClass, FailureReport, ModelFamily, NodeKey, NodeType, ReleaseOutcome};
 use serde_json::{Map, Value, json};
 use std::convert::Infallible;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_GEMINI_SESSION_BODY_BYTES: usize = 256 * 1024;
 const MAX_GEMINI_SESSION_TEXT_BYTES: usize = 4096;
@@ -1422,6 +1433,1574 @@ async fn handle_audio_transcriptions_inner(
         resp_parts.headers.insert(header::CONTENT_LENGTH, len);
     }
     Response::from_parts(resp_parts, Body::from(out))
+}
+
+// ============================================================================
+// Codex Kernel ABI 2 `/v1/files` & `/v1/realtime/*` Native Bridges
+// ============================================================================
+
+const MAX_CODEX_FILE_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+const MAX_CODEX_FILES_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REALTIME_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REALTIME_HANGUP_BODY_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RealtimeSidebandPath {
+    Query,
+    CallId(String),
+}
+
+pub(crate) fn is_codex_files_path(path: &str) -> bool {
+    path == "/v1/files" || path == "/files"
+}
+
+pub(crate) fn is_codex_realtime_create_path(path: &str) -> bool {
+    path == "/v1/realtime/calls" || path == "/realtime/calls"
+}
+
+pub(crate) fn parse_codex_realtime_sideband_path(path: &str) -> Option<RealtimeSidebandPath> {
+    if path == "/v1/realtime" || path == "/realtime" {
+        return Some(RealtimeSidebandPath::Query);
+    }
+    let rest = path
+        .strip_prefix("/v1/realtime/calls/")
+        .or_else(|| path.strip_prefix("/realtime/calls/"))?;
+    if !rest.is_empty() && !rest.contains('/') {
+        return Some(RealtimeSidebandPath::CallId(rest.to_owned()));
+    }
+    None
+}
+
+pub(crate) fn parse_codex_realtime_hangup_path(path: &str) -> Option<String> {
+    let rest = path
+        .strip_prefix("/v1/realtime/calls/")
+        .or_else(|| path.strip_prefix("/realtime/calls/"))?;
+    let call_id = rest.strip_suffix("/hangup")?;
+    if !call_id.is_empty() && !call_id.contains('/') {
+        return Some(call_id.to_owned());
+    }
+    None
+}
+
+fn header_trimmed<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn map_codex_feature_error(err: CodexKernelFeatureError) -> Response {
+    match err {
+        CodexKernelFeatureError::UnsupportedCapability { capability, detail } => {
+            localized_error_response(
+                WireProtocol::OpenAiResponses,
+                501,
+                "codex_kernel_capability_unsupported",
+                format!("Codex kernel does not support '{capability}': {detail}"),
+            )
+        }
+        CodexKernelFeatureError::KernelUnavailable { detail } => localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_kernel_unavailable",
+            detail,
+        ),
+        CodexKernelFeatureError::InvalidRequest(msg) => localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            msg,
+        ),
+        CodexKernelFeatureError::Transport(ge) => {
+            let msg = ge.to_string();
+            let is_timeout = msg.to_ascii_lowercase().contains("timeout")
+                || msg.to_ascii_lowercase().contains("timed out");
+            let (status, code) = if is_timeout {
+                (504, "worker_timeout")
+            } else {
+                (502, "upstream_transport")
+            };
+            localized_error_response(WireProtocol::OpenAiResponses, status, code, msg)
+        }
+    }
+}
+
+fn check_codex_key_scope(
+    api_key: &ApiKeyAuthRecord,
+    explicit_model: Option<&str>,
+    default_model: &str,
+) -> Result<String, Response> {
+    let group_type = api_key.effective_group_type();
+    if !api_key.is_master_session() && !matches!(group_type, "all" | "openai") {
+        return Err(localized_error_response(
+            WireProtocol::OpenAiResponses,
+            403,
+            "key_group_mismatch",
+            format!("此密钥仅可调用 {group_type}"),
+        ));
+    }
+    if let Some(m) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
+        if !api_key.allows_model(m) {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                403,
+                "model_not_allowed",
+                format!("Model '{m}' is not allowed for this API key"),
+            ));
+        }
+        return Ok(m.to_owned());
+    }
+    if api_key.allowed_models.is_empty() || api_key.allows_model(default_model) {
+        return Ok(default_model.to_owned());
+    }
+    if let Some(first_openai) = api_key.allowed_models.iter().find(|m| {
+        let lower = m.trim().to_ascii_lowercase();
+        lower == "*"
+            || lower.starts_with("gpt-")
+            || lower.starts_with("codex-")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+    }) {
+        return Ok(if first_openai.as_str() == "*" {
+            default_model.to_owned()
+        } else {
+            first_openai.to_string()
+        });
+    }
+    Err(localized_error_response(
+        WireProtocol::OpenAiResponses,
+        403,
+        "model_not_allowed",
+        format!("Model '{default_model}' is not allowed for this API key"),
+    ))
+}
+
+fn collect_non_codex_vm_exclusions(dp: &GatewayDataPlane) -> Vec<NodeKey> {
+    dp.engine
+        .config_snapshot()
+        .raw
+        .nodes
+        .iter()
+        .filter(|n| n.node_type != NodeType::CodexVm)
+        .map(|n| n.node_key.clone())
+        .collect()
+}
+
+async fn read_bounded_decompressed_body(
+    req: Request,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+    deadline_ms: u64,
+) -> Result<(http::request::Parts, Bytes), Response> {
+    let (mut parts, body) = req.into_parts();
+    let raw = match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, max_bytes)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                413,
+                "payload_too_large",
+                format!("request body error: {e}"),
+            ));
+        }
+        Err(_) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "gateway_timeout",
+                format!("request body deadline ({deadline_ms}ms) exceeded"),
+            ));
+        }
+    };
+    let plain = match decompress_request_body_if_encoded(&mut parts.headers, raw, max_bytes) {
+        Ok(b) => b,
+        Err(DecompressError::PayloadTooLarge(limit)) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                413,
+                "payload_too_large",
+                format!("decompressed request body exceeds {limit} bytes"),
+            ));
+        }
+        Err(DecompressError::UnsupportedEncoding(enc)) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                415,
+                "unsupported_content_encoding",
+                format!("unsupported Content-Encoding `{enc}`"),
+            ));
+        }
+        Err(e) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                400,
+                "invalid_compressed_body",
+                e.to_string(),
+            ));
+        }
+    };
+    Ok((parts, plain))
+}
+
+fn parse_codex_file_upload_payload(
+    headers: &HeaderMap,
+    plain_bytes: Bytes,
+) -> Result<(CodexFileUploadPayload, Option<String>), Response> {
+    let ct = header_trimmed(headers, "content-type").unwrap_or("");
+    let bad = |msg: String| {
+        localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            msg,
+        )
+    };
+
+    if crate::p2_routes::is_multipart_form_data(ct) {
+        let fields = crate::p2_routes::split_multipart_form(&plain_bytes, ct)
+            .ok_or_else(|| bad("multipart/form-data body is invalid".to_owned()))?;
+        let mut file_part: Option<(Vec<u8>, Option<String>, Option<String>)> = None;
+        let mut form_file_name: Option<String> = None;
+        let mut explicit_use_case: Option<String> = None;
+        let mut purpose: Option<String> = None;
+        for f in fields {
+            if f.name == "file" {
+                if !f.is_file {
+                    return Err(bad("'file' must be an uploaded file".to_owned()));
+                }
+                if file_part.is_some() {
+                    return Err(bad("Only one 'file' may be uploaded".to_owned()));
+                }
+                file_part = Some((f.data.to_vec(), f.filename, f.content_type));
+            } else if !f.is_file {
+                let text = std::str::from_utf8(f.data)
+                    .map_err(|_| bad("Form fields must be UTF-8 text".to_owned()))?
+                    .trim();
+                if !text.is_empty() {
+                    match f.name.as_str() {
+                        "file_name" | "filename" => form_file_name = Some(text.to_owned()),
+                        "use_case" => explicit_use_case = Some(text.to_owned()),
+                        "purpose" => purpose = Some(text.to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let (data, part_filename, part_ct) =
+            file_part.ok_or_else(|| bad("'file' is required".to_owned()))?;
+        if data.is_empty() {
+            return Err(bad("Uploaded file is empty".to_owned()));
+        }
+        let file_name = part_filename
+            .or(form_file_name)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "upload.bin".to_owned());
+        let use_case = explicit_use_case.or_else(|| {
+            purpose
+                .as_deref()
+                .filter(|p| p.eq_ignore_ascii_case("codex"))
+                .map(|_| "codex".to_owned())
+        });
+        return Ok((
+            CodexFileUploadPayload::Raw {
+                bytes: Bytes::from(data),
+                content_type: part_ct,
+                file_name,
+                use_case,
+            },
+            None,
+        ));
+    }
+
+    if ct.to_ascii_lowercase().starts_with("application/json") {
+        let mut val: Value = serde_json::from_slice(&plain_bytes)
+            .map_err(|e| bad(format!("Invalid JSON body: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| bad("JSON file upload body must be an object".to_owned()))?;
+        let has_name = obj
+            .get("file_name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_b64 = obj
+            .get("content_base64")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_name || !has_b64 {
+            return Err(bad(
+                "JSON file upload requires non-empty 'file_name' and 'content_base64'".to_owned(),
+            ));
+        }
+        // Strip internal ABI 2 account/generation fields so callers cannot spoof account routing.
+        obj.remove("account");
+        obj.remove("env_generation");
+        obj.remove("binding_generation");
+        let hosted_model = obj
+            .get("hosted_upload")
+            .and_then(|h| h.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Ok((CodexFileUploadPayload::Json(val), hosted_model));
+    }
+
+    let file_name = header_trimmed(headers, "x-kin-file-name")
+        .ok_or_else(|| {
+            bad("Raw binary upload requires 'x-kin-file-name' header (or use multipart/form-data / application/json)".to_owned())
+        })?
+        .to_owned();
+    if plain_bytes.is_empty() {
+        return Err(bad("Uploaded file body is empty".to_owned()));
+    }
+    let use_case = header_trimmed(headers, "x-kin-use-case").map(str::to_owned);
+    Ok((
+        CodexFileUploadPayload::Raw {
+            bytes: plain_bytes,
+            content_type: (!ct.is_empty()).then(|| ct.to_owned()),
+            file_name,
+            use_case,
+        },
+        None,
+    ))
+}
+
+fn enrich_codex_file_response(mut val: Value) -> (Option<String>, Value) {
+    let file_id = val
+        .get("file_id")
+        .or_else(|| val.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let (Some(fid), Some(obj)) = (file_id.as_deref(), val.as_object_mut()) {
+        obj.entry("id".to_owned())
+            .or_insert_with(|| Value::String(fid.to_owned()));
+        obj.entry("object".to_owned())
+            .or_insert_with(|| Value::String("file".to_owned()));
+        if let Some(size) = obj.get("file_size_bytes").and_then(Value::as_u64) {
+            obj.entry("bytes".to_owned())
+                .or_insert_with(|| Value::from(size));
+        }
+        if let Some(name) = obj
+            .get("file_name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            obj.entry("filename".to_owned())
+                .or_insert_with(|| Value::String(name));
+        }
+        obj.entry("status".to_owned())
+            .or_insert_with(|| Value::String("processed".to_owned()));
+    }
+    (file_id, val)
+}
+
+fn forward_codex_json_or_raw_response(
+    status: StatusCode,
+    up_headers: &HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let mut resp = Response::new(Body::from(raw_body));
+    *resp.status_mut() = status;
+    let out = resp.headers_mut();
+    for (k, v) in up_headers {
+        let lower = k.as_str();
+        if lower == header::CONTENT_TYPE.as_str()
+            || lower == header::LOCATION.as_str()
+            || lower == HEADER_KIN_REALTIME_CALL_ID
+            || lower.starts_with("x-codex-")
+            || lower == "x-request-id"
+            || lower == "openai-request-id"
+            || lower == "cf-ray"
+        {
+            out.append(k.clone(), v.clone());
+        }
+    }
+    if !out.contains_key(header::CONTENT_TYPE) {
+        out.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    resp
+}
+
+/// `POST /v1/files` (and `/files`): Codex 3-stage file upload over `kin-codex-kernel` UDS with
+/// pre-body auth/scope/quota enforcement and bounded `file_id -> (api_key_id, node_key)` ownership
+/// registration for same-tenant same-account pinning.
+pub async fn handle_codex_files_upload(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp = handle_codex_files_upload_inner(state, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
+}
+
+async fn handle_codex_files_upload_inner(
+    state: &GatewayHttpState,
+    req_id: CompactString,
+    req: Request,
+    _inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+    if !state.dataplane_platforms.codex {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_files_disabled",
+            "Codex files upload requires the Codex dataplane platform enabled",
+        );
+    }
+    let routing = dp.fleet_store.routing();
+    if routing
+        .raw
+        .get("codex")
+        .and_then(|c| c.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "codex_disabled",
+            "Codex routing is disabled",
+        );
+    }
+
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let action_deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
+
+    // Security gate: authenticate, verify quota & RPM, verify key scope, and acquire concurrency
+    // BEFORE reading/buffering the uploaded file body.
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
+        dp,
+        &state.handover,
+        state.rate_limiter.as_ref(),
+        req.headers(),
+        req.uri(),
+        WireProtocol::OpenAiResponses,
+        true,
+        action_deadline,
+        format!("Codex files pre-commit deadline ({deadline_ms}ms) exceeded"),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let base_sched_model = match check_codex_key_scope(&api_key, None, "gpt-5.4") {
+        Ok(m) => m,
+        Err(resp) => {
+            if let Some(res) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    res,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
+    };
+
+    let _conc_permit =
+        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
+            Ok(p) => p,
+            Err(resp) => {
+                if let Some(res) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        res,
+                        action_deadline,
+                    )
+                    .await;
+                }
+                return resp;
+            }
+        };
+
+    let file_body_limit = state.max_body_bytes.clamp(1, MAX_CODEX_FILE_UPLOAD_BYTES);
+    let (parts, plain_bytes) =
+        match read_bounded_decompressed_body(req, file_body_limit, action_deadline, deadline_ms)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+    let (payload, hosted_model) = match parse_codex_file_upload_payload(&parts.headers, plain_bytes)
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let sched_model = if let Some(ref hm) = hosted_model {
+        match check_codex_key_scope(&api_key, Some(hm.as_str()), "gpt-5.4") {
+            Ok(m) => m,
+            Err(resp) => return resp,
+        }
+    } else {
+        base_sched_model
+    };
+
+    let (fb_timeout, idle_timeout, max_attempts) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
+    let mut transient_tried: Vec<NodeKey> = Vec::new();
+    let mut active_lease: Option<LeaseGuard> = None;
+
+    for attempt_idx in 1..=max_attempts {
+        let rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let rem_ms = rem.as_millis().min(u64::MAX as u128) as u64;
+        if rem_ms == 0 {
+            if let Some(guard) = active_lease.take() {
+                let _ = guard.release_aborted(Some("files_deadline_exceeded".into()));
+            }
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "worker_timeout",
+                "Codex file upload deadline exceeded",
+            );
+        }
+        let acq_req = crate::p2_routes::build_action_acquire_request(
+            dp,
+            &api_key,
+            &parts.headers,
+            crate::p2_routes::ActionAcquireSpec {
+                request_id: req_id.clone(),
+                attempt_no: attempt_idx as u32,
+                model_family: ModelFamily::Openai,
+                protocol: "openai.files",
+                model: &sched_model,
+                default_pool: "__virtual_codex__",
+                jev_downgrade_pool_id: None,
+                exclude_nodes: exclude_nodes.clone(),
+                transient_tried_nodes: transient_tried.clone(),
+                force_no_queue: attempt_idx > 1,
+                session_id_override: header_trimmed(&parts.headers, "x-session-id")
+                    .or_else(|| header_trimmed(&parts.headers, "session-id"))
+                    .map(CompactString::from),
+                max_wait_ms: Some(rem_ms),
+            },
+        );
+        let acquired = if let Some(prev_guard) = active_lease.take() {
+            let fail = FailureReport {
+                http_status: 503,
+                error_class: ErrorClass::Transport,
+                ..FailureReport::default()
+            };
+            match prev_guard
+                .switch_to_before(fail, acq_req, action_deadline)
+                .await
+            {
+                Ok((next, next_guard)) => {
+                    active_lease = Some(next_guard);
+                    next
+                }
+                Err(sched_err) => return crate::p2_routes::schedule_error_to_response(sched_err),
+            }
+        } else {
+            match dp
+                .engine
+                .acquire_with_deadline(acq_req, Some(action_deadline))
+                .await
+            {
+                Ok(acq) => {
+                    active_lease = Some(LeaseGuard::with_node(
+                        Arc::clone(&dp.engine),
+                        acq.lease_id.clone(),
+                        acq.selected_node.node_key.clone(),
+                    ));
+                    acq
+                }
+                Err(sched_err) => return crate::p2_routes::schedule_error_to_response(sched_err),
+            }
+        };
+
+        let node = &acquired.selected_node;
+        let vm = dp
+            .fleet_store
+            .get_vm(node.node_id.as_str())
+            .map(|arc| (*arc).clone())
+            .unwrap_or_else(|| VmRuntimeRecord {
+                vm_id: node.node_id.clone(),
+                node_key: node.node_key.clone(),
+                ..Default::default()
+            });
+        let acct_ref = crate::p2_routes::codex_account_ref(&vm).to_owned();
+        let env_gen = crate::p2_routes::resolve_codex_env_generation(dp, &vm).await;
+        let upload_req = CodexFileUploadRequest {
+            account_ref: acct_ref.clone(),
+            env_generation: Some(env_gen),
+            binding_generation: None,
+            request_id: Some(format!("{req_id}-a{attempt_idx}")),
+            payload: payload.clone(),
+        };
+
+        // Blob uploads can take longer than standard chat first-byte timeouts; allow at least 5m.
+        let upload_timeout = fb_timeout.max(Duration::from_secs(300));
+        let dispatch_res = dp
+            .failover
+            .codex_client()
+            .dispatch_file_upload(&vm, upload_req, upload_timeout, idle_timeout)
+            .await;
+
+        match dispatch_res {
+            Ok(mut outcome) => {
+                let raw_resp = match outcome
+                    .response
+                    .body
+                    .collect_bounded(MAX_CODEX_FILES_RESPONSE_BYTES)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if let Some(guard) = active_lease.take() {
+                            guard.release_failure(
+                                ReleaseOutcome::Error,
+                                FailureReport {
+                                    http_status: 502,
+                                    error_class: ErrorClass::Transport,
+                                    ..FailureReport::default()
+                                },
+                                None,
+                            );
+                        }
+                        return localized_error_response(
+                            WireProtocol::OpenAiResponses,
+                            502,
+                            "upstream_transport",
+                            e.to_string(),
+                        );
+                    }
+                };
+                let upstream_sent_zero = outcome
+                    .response
+                    .headers
+                    .get("x-kin-upstream-sent")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| s.trim() == "0");
+                let retryable_pre_send = upstream_sent_zero
+                    && matches!(
+                        outcome.response.status,
+                        StatusCode::CONFLICT
+                            | StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                    );
+                if retryable_pre_send && attempt_idx < max_attempts {
+                    transient_tried.push(node.node_key.clone());
+                    continue;
+                }
+                if outcome.response.status.is_success() {
+                    if let Some(guard) = active_lease.take() {
+                        guard.commit();
+                        guard.release_ok(None, None, None);
+                    }
+                    if let Ok(parsed) = serde_json::from_slice::<Value>(&raw_resp) {
+                        let (file_id_opt, enriched) = enrich_codex_file_response(parsed);
+                        if let Some(fid) = file_id_opt {
+                            dp.failover.codex_file_registry().record(
+                                &fid,
+                                CodexFileOwnership {
+                                    api_key_id: api_key.id.clone(),
+                                    node_key: node.node_key.clone(),
+                                    node_id: vm.vm_id.clone(),
+                                    account_ref: CompactString::from(acct_ref.as_str()),
+                                    env_generation: outcome.env_generation,
+                                    binding_generation: outcome.binding_generation,
+                                },
+                            );
+                        }
+                        let body_bytes =
+                            Bytes::from(serde_json::to_vec(&enriched).unwrap_or_default());
+                        return forward_codex_json_or_raw_response(
+                            outcome.response.status,
+                            &outcome.response.headers,
+                            body_bytes,
+                        );
+                    }
+                    return forward_codex_json_or_raw_response(
+                        outcome.response.status,
+                        &outcome.response.headers,
+                        raw_resp,
+                    );
+                }
+                if let Some(guard) = active_lease.take() {
+                    let st = outcome.response.status.as_u16();
+                    let cls = match st {
+                        401 | 403 => ErrorClass::AuthError,
+                        429 => ErrorClass::RateLimit429,
+                        500..=599 => ErrorClass::Server5xx,
+                        _ => ErrorClass::Client4xx,
+                    };
+                    if st >= 500 || matches!(st, 401 | 403 | 429) {
+                        guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: st,
+                                error_class: cls,
+                                ..FailureReport::default()
+                            },
+                            None,
+                        );
+                    } else {
+                        guard.release_ok(None, None, None);
+                    }
+                }
+                return forward_codex_json_or_raw_response(
+                    outcome.response.status,
+                    &outcome.response.headers,
+                    raw_resp,
+                );
+            }
+            Err(err @ CodexKernelFeatureError::UnsupportedCapability { .. })
+            | Err(err @ CodexKernelFeatureError::InvalidRequest(_)) => {
+                if let Some(guard) = active_lease.take() {
+                    guard.release_ok(None, None, None);
+                }
+                return map_codex_feature_error(err);
+            }
+            Err(err) => {
+                if attempt_idx < max_attempts {
+                    exclude_nodes.push(node.node_key.clone());
+                    continue;
+                }
+                if let Some(guard) = active_lease.take() {
+                    guard.release_failure(
+                        ReleaseOutcome::Error,
+                        FailureReport {
+                            http_status: 503,
+                            error_class: ErrorClass::Transport,
+                            ..FailureReport::default()
+                        },
+                        None,
+                    );
+                }
+                return map_codex_feature_error(err);
+            }
+        }
+    }
+
+    localized_error_response(
+        WireProtocol::OpenAiResponses,
+        503,
+        "codex_kernel_unavailable",
+        "No available Codex slot could complete file upload",
+    )
+}
+
+/// `POST /v1/realtime/calls` (and `/realtime/calls`): forwards SDP offer (`application/json`,
+/// `application/sdp`, or `multipart/form-data`) + query params to `kin-codex-kernel`, returning
+/// `Location` / `x-kin-realtime-call-id` and registering `call_id` ownership for tenant isolation.
+pub async fn handle_codex_realtime_create(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp = handle_codex_realtime_create_inner(state, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
+}
+
+async fn handle_codex_realtime_create_inner(
+    state: &GatewayHttpState,
+    req_id: CompactString,
+    req: Request,
+    _inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+    if !state.dataplane_platforms.codex {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_realtime_disabled",
+            "Codex realtime requires the Codex dataplane platform enabled",
+        );
+    }
+    let routing = dp.fleet_store.routing();
+    if routing
+        .raw
+        .get("codex")
+        .and_then(|c| c.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "codex_disabled",
+            "Codex routing is disabled",
+        );
+    }
+
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let action_deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
+
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
+        dp,
+        &state.handover,
+        state.rate_limiter.as_ref(),
+        req.headers(),
+        req.uri(),
+        WireProtocol::OpenAiResponses,
+        true,
+        action_deadline,
+        format!("Codex realtime pre-commit deadline ({deadline_ms}ms) exceeded"),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let base_sched_model = match check_codex_key_scope(&api_key, None, "gpt-realtime") {
+        Ok(m) => m,
+        Err(resp) => {
+            if let Some(res) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    res,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
+    };
+
+    let _conc_permit =
+        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
+            Ok(p) => p,
+            Err(resp) => {
+                if let Some(res) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        res,
+                        action_deadline,
+                    )
+                    .await;
+                }
+                return resp;
+            }
+        };
+
+    let body_limit = state.max_body_bytes.clamp(1, MAX_REALTIME_BODY_BYTES);
+    let (parts, plain_bytes) =
+        match read_bounded_decompressed_body(req, body_limit, action_deadline, deadline_ms).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+    if plain_bytes.is_empty() {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Realtime call body must not be empty",
+        );
+    }
+
+    let ct = header_trimmed(&parts.headers, "content-type")
+        .unwrap_or("application/json")
+        .to_owned();
+    let ct_lower = ct.to_ascii_lowercase();
+    if !(ct_lower.starts_with("application/json")
+        || ct_lower.starts_with("application/sdp")
+        || ct_lower.starts_with("multipart/form-data"))
+    {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            format!(
+                "Unsupported Content-Type '{ct}' for realtime call; expected application/json, application/sdp, or multipart/form-data"
+            ),
+        );
+    }
+
+    let explicit_model = if ct_lower.starts_with("application/json") {
+        serde_json::from_slice::<Value>(&plain_bytes)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/session/model")
+                    .or_else(|| v.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    let sched_model = if let Some(ref m) = explicit_model {
+        match check_codex_key_scope(&api_key, Some(m.as_str()), "gpt-realtime") {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }
+    } else {
+        base_sched_model
+    };
+
+    let query = parts
+        .uri
+        .query()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_owned);
+
+    let (fb_timeout, idle_timeout, max_attempts) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
+    let mut transient_tried: Vec<NodeKey> = Vec::new();
+    let mut active_lease: Option<LeaseGuard> = None;
+
+    for attempt_idx in 1..=max_attempts {
+        let rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let rem_ms = rem.as_millis().min(u64::MAX as u128) as u64;
+        if rem_ms == 0 {
+            if let Some(guard) = active_lease.take() {
+                let _ = guard.release_aborted(Some("realtime_deadline_exceeded".into()));
+            }
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "worker_timeout",
+                "Codex realtime call deadline exceeded",
+            );
+        }
+        let acq_req = crate::p2_routes::build_action_acquire_request(
+            dp,
+            &api_key,
+            &parts.headers,
+            crate::p2_routes::ActionAcquireSpec {
+                request_id: req_id.clone(),
+                attempt_no: attempt_idx as u32,
+                model_family: ModelFamily::Openai,
+                protocol: "openai.realtime",
+                model: &sched_model,
+                default_pool: "__virtual_codex__",
+                jev_downgrade_pool_id: None,
+                exclude_nodes: exclude_nodes.clone(),
+                transient_tried_nodes: transient_tried.clone(),
+                force_no_queue: attempt_idx > 1,
+                session_id_override: header_trimmed(&parts.headers, "session-id")
+                    .or_else(|| header_trimmed(&parts.headers, "x-session-id"))
+                    .map(CompactString::from),
+                max_wait_ms: Some(rem_ms),
+            },
+        );
+        let acquired = if let Some(prev_guard) = active_lease.take() {
+            let fail = FailureReport {
+                http_status: 503,
+                error_class: ErrorClass::Transport,
+                ..FailureReport::default()
+            };
+            match prev_guard
+                .switch_to_before(fail, acq_req, action_deadline)
+                .await
+            {
+                Ok((next, next_guard)) => {
+                    active_lease = Some(next_guard);
+                    next
+                }
+                Err(sched_err) => return crate::p2_routes::schedule_error_to_response(sched_err),
+            }
+        } else {
+            match dp
+                .engine
+                .acquire_with_deadline(acq_req, Some(action_deadline))
+                .await
+            {
+                Ok(acq) => {
+                    active_lease = Some(LeaseGuard::with_node(
+                        Arc::clone(&dp.engine),
+                        acq.lease_id.clone(),
+                        acq.selected_node.node_key.clone(),
+                    ));
+                    acq
+                }
+                Err(sched_err) => return crate::p2_routes::schedule_error_to_response(sched_err),
+            }
+        };
+
+        let node = &acquired.selected_node;
+        let vm = dp
+            .fleet_store
+            .get_vm(node.node_id.as_str())
+            .map(|arc| (*arc).clone())
+            .unwrap_or_else(|| VmRuntimeRecord {
+                vm_id: node.node_id.clone(),
+                node_key: node.node_key.clone(),
+                ..Default::default()
+            });
+        let acct_ref = crate::p2_routes::codex_account_ref(&vm).to_owned();
+        let env_gen = crate::p2_routes::resolve_codex_env_generation(dp, &vm).await;
+        let create_req = CodexRealtimeCreateRequest {
+            account_ref: acct_ref.clone(),
+            env_generation: Some(env_gen),
+            binding_generation: None,
+            request_id: Some(format!("{req_id}-a{attempt_idx}")),
+            query: query.clone(),
+            content_type: ct.clone(),
+            body: plain_bytes.clone(),
+            extra_headers: parts.headers.clone(),
+        };
+
+        let dispatch_res = dp
+            .failover
+            .codex_client()
+            .dispatch_realtime_create_call(&vm, create_req, fb_timeout.min(rem), idle_timeout)
+            .await;
+
+        match dispatch_res {
+            Ok(mut outcome) => {
+                let raw_resp = match outcome
+                    .response
+                    .body
+                    .collect_bounded(MAX_REALTIME_BODY_BYTES)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if let Some(guard) = active_lease.take() {
+                            guard.release_failure(
+                                ReleaseOutcome::Error,
+                                FailureReport {
+                                    http_status: 502,
+                                    error_class: ErrorClass::Transport,
+                                    ..FailureReport::default()
+                                },
+                                None,
+                            );
+                        }
+                        return localized_error_response(
+                            WireProtocol::OpenAiResponses,
+                            502,
+                            "upstream_transport",
+                            e.to_string(),
+                        );
+                    }
+                };
+                let upstream_sent_zero = outcome
+                    .response
+                    .headers
+                    .get("x-kin-upstream-sent")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| s.trim() == "0");
+                let retryable_pre_send = upstream_sent_zero
+                    && matches!(
+                        outcome.response.status,
+                        StatusCode::CONFLICT
+                            | StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                    );
+                if retryable_pre_send && attempt_idx < max_attempts {
+                    transient_tried.push(node.node_key.clone());
+                    continue;
+                }
+                if outcome.response.status.is_success() {
+                    if let Some(guard) = active_lease.take() {
+                        guard.commit();
+                        guard.release_ok(None, None, None);
+                    }
+                    if let Some(ref cid) = outcome.call_id {
+                        dp.failover.codex_realtime_registry().register(
+                            cid,
+                            api_key.id.clone(),
+                            node.node_key.clone(),
+                            vm.vm_id.clone(),
+                            CompactString::from(acct_ref.as_str()),
+                            outcome.env_generation,
+                            outcome.binding_generation,
+                        );
+                    }
+                    let mut resp = forward_codex_json_or_raw_response(
+                        outcome.response.status,
+                        &outcome.response.headers,
+                        raw_resp,
+                    );
+                    if let Some(ref cid) = outcome.call_id {
+                        if !resp.headers().contains_key(HEADER_KIN_REALTIME_CALL_ID) {
+                            if let Ok(hv) = HeaderValue::from_str(cid) {
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(HEADER_KIN_REALTIME_CALL_ID),
+                                    hv,
+                                );
+                            }
+                        }
+                    }
+                    return resp;
+                }
+                if let Some(guard) = active_lease.take() {
+                    let st = outcome.response.status.as_u16();
+                    let cls = match st {
+                        401 | 403 => ErrorClass::AuthError,
+                        429 => ErrorClass::RateLimit429,
+                        500..=599 => ErrorClass::Server5xx,
+                        _ => ErrorClass::Client4xx,
+                    };
+                    if st >= 500 || matches!(st, 401 | 403 | 429) {
+                        guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: st,
+                                error_class: cls,
+                                ..FailureReport::default()
+                            },
+                            None,
+                        );
+                    } else {
+                        guard.release_ok(None, None, None);
+                    }
+                }
+                return forward_codex_json_or_raw_response(
+                    outcome.response.status,
+                    &outcome.response.headers,
+                    raw_resp,
+                );
+            }
+            Err(err @ CodexKernelFeatureError::UnsupportedCapability { .. })
+            | Err(err @ CodexKernelFeatureError::InvalidRequest(_)) => {
+                if let Some(guard) = active_lease.take() {
+                    guard.release_ok(None, None, None);
+                }
+                return map_codex_feature_error(err);
+            }
+            Err(err) => {
+                if attempt_idx < max_attempts {
+                    exclude_nodes.push(node.node_key.clone());
+                    continue;
+                }
+                if let Some(guard) = active_lease.take() {
+                    guard.release_failure(
+                        ReleaseOutcome::Error,
+                        FailureReport {
+                            http_status: 503,
+                            error_class: ErrorClass::Transport,
+                            ..FailureReport::default()
+                        },
+                        None,
+                    );
+                }
+                return map_codex_feature_error(err);
+            }
+        }
+    }
+
+    localized_error_response(
+        WireProtocol::OpenAiResponses,
+        503,
+        "codex_kernel_unavailable",
+        "No available Codex slot could create realtime call",
+    )
+}
+
+fn parse_realtime_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        if k == key {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// `WS /v1/realtime?call_id=...` & `WS /v1/realtime/calls/{call_id}` (and aliases):
+/// authenticates caller, enforces `call_id -> api_key_id` tenant ownership, routes to the bound
+/// Codex kernel instance/account/generation, upgrades to WebSocket over UDS, and relays frames
+/// bidirectionally until close.
+pub(crate) async fn handle_codex_realtime_sideband_ws(
+    state: &GatewayHttpState,
+    path_kind: RealtimeSidebandPath,
+    mut req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+    if !state.dataplane_platforms.codex {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_realtime_disabled",
+            "Codex realtime requires the Codex dataplane platform enabled",
+        );
+    }
+
+    let query = req.uri().query().map(str::to_owned);
+    let (call_id, default_style) = match path_kind {
+        RealtimeSidebandPath::Query => {
+            let Some(cid) = parse_realtime_query_param(query.as_deref(), "call_id") else {
+                return localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    400,
+                    "invalid_request_error",
+                    "Missing required query parameter 'call_id' for realtime sideband",
+                );
+            };
+            (cid, CodexSidebandStyle::RealtimeQuery)
+        }
+        RealtimeSidebandPath::CallId(cid) => (cid, CodexSidebandStyle::RealtimeCalls),
+    };
+    if !is_valid_realtime_call_id(&call_id) {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Invalid realtime call_id",
+        );
+    }
+    let style = match parse_realtime_query_param(query.as_deref(), "style") {
+        Some(raw) => match CodexSidebandStyle::parse(&raw) {
+            Some(s) => s,
+            None => {
+                return localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    400,
+                    "invalid_request_error",
+                    format!("Unsupported sideband style '{raw}'"),
+                );
+            }
+        },
+        None => default_style,
+    };
+
+    let ws_version = header_trimmed(req.headers(), header::SEC_WEBSOCKET_VERSION.as_str());
+    let Some(ws_key) =
+        header_trimmed(req.headers(), header::SEC_WEBSOCKET_KEY.as_str()).map(str::to_owned)
+    else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Missing Sec-WebSocket-Key header",
+        );
+    };
+    if ws_version != Some("13") {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Unsupported Sec-WebSocket-Version; expected 13",
+        );
+    }
+
+    // Security gate: authenticate + verify quota & key scope BEFORE touching any call binding.
+    let api_key = match authenticate_and_peek_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        req.headers(),
+        req.uri(),
+        WireProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_codex_key_scope(&api_key, None, "gpt-realtime") {
+        return resp;
+    }
+
+    // Security Premise 2: enforce strict tenant isolation on `call_id`.
+    let binding = match dp
+        .failover
+        .codex_realtime_registry()
+        .lookup_checked(&call_id, api_key.id.as_str())
+    {
+        CodexRealtimeLookupResult::Owned(b) => b,
+        CodexRealtimeLookupResult::NotFound => {
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                404,
+                "realtime_call_not_found",
+                "Realtime call not found or expired",
+            );
+        }
+        CodexRealtimeLookupResult::ForbiddenOwner => {
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                403,
+                "realtime_call_forbidden",
+                "Realtime call belongs to a different API key",
+            );
+        }
+    };
+
+    let conc_permit =
+        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+
+    let vm = dp
+        .fleet_store
+        .get_vm(binding.node_id.as_str())
+        .map(|arc| (*arc).clone())
+        .unwrap_or_else(|| VmRuntimeRecord {
+            vm_id: binding.node_id.clone(),
+            node_key: binding.node_key.clone(),
+            ..Default::default()
+        });
+    let req_id = resolve_request_id(req.headers());
+    let (fb_timeout, _, _) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let sideband_req = CodexRealtimeSidebandRequest {
+        call_id: call_id.clone(),
+        style,
+        account_ref: Some(binding.account_ref.to_string()),
+        env_generation: Some(binding.env_generation),
+        binding_generation: binding.binding_generation,
+        request_id: Some(req_id.to_string()),
+        sec_websocket_key: ws_key,
+        sec_websocket_protocol: header_trimmed(
+            req.headers(),
+            header::SEC_WEBSOCKET_PROTOCOL.as_str(),
+        )
+        .map(str::to_owned),
+        extra_headers: req.headers().clone(),
+    };
+
+    let connected = match dp
+        .failover
+        .codex_client()
+        .connect_realtime_sideband(&vm, sideband_req, fb_timeout)
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return map_codex_feature_error(err),
+    };
+
+    match connected {
+        CodexRealtimeSidebandOutcome::Rejected(mut err_resp) => {
+            if matches!(err_resp.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+                dp.failover
+                    .codex_realtime_registry()
+                    .remove_if_seq(&call_id, binding.registration_seq);
+            }
+            let raw = err_resp
+                .body
+                .collect_bounded(MAX_REALTIME_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            forward_codex_json_or_raw_response(err_resp.status, &err_resp.headers, raw)
+        }
+        CodexRealtimeSidebandOutcome::Upgraded {
+            headers: up_headers,
+            on_upgrade: upstream_upgrade,
+        } => {
+            let client_upgrade = hyper::upgrade::on(&mut req);
+            let registry = Arc::clone(dp.failover.codex_realtime_registry());
+            let call_id_owned = call_id;
+            let reg_seq = binding.registration_seq;
+            tokio::spawn(async move {
+                let _guards = (inflight, conc_permit);
+                if let Ok((client_upgraded, upstream_upgraded)) =
+                    tokio::try_join!(client_upgrade, upstream_upgrade)
+                {
+                    let mut client_io = TokioIo::new(client_upgraded);
+                    let mut upstream_io = TokioIo::new(upstream_upgraded);
+                    let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                }
+                registry.touch_if_seq(&call_id_owned, reg_seq);
+            });
+
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+            let out = resp.headers_mut();
+            out.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            out.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+            if let Some(accept) = up_headers.get(header::SEC_WEBSOCKET_ACCEPT) {
+                out.insert(header::SEC_WEBSOCKET_ACCEPT, accept.clone());
+            }
+            if let Some(proto) = up_headers.get(header::SEC_WEBSOCKET_PROTOCOL) {
+                out.insert(header::SEC_WEBSOCKET_PROTOCOL, proto.clone());
+            }
+            resp
+        }
+    }
+}
+
+/// `POST /v1/realtime/calls/{call_id}/hangup` (and alias): authenticates caller, enforces
+/// `call_id -> api_key_id` tenant isolation, forwards hangup to the bound Codex kernel account,
+/// and immediately clears registration on 2xx/404/410.
+pub async fn handle_codex_realtime_hangup(
+    state: &GatewayHttpState,
+    call_id: String,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp =
+        handle_codex_realtime_hangup_inner(state, call_id, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
+}
+
+async fn handle_codex_realtime_hangup_inner(
+    state: &GatewayHttpState,
+    call_id: String,
+    req_id: CompactString,
+    req: Request,
+    _inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+    if !state.dataplane_platforms.codex {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_realtime_disabled",
+            "Codex realtime requires the Codex dataplane platform enabled",
+        );
+    }
+    if !is_valid_realtime_call_id(&call_id) {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Invalid realtime call_id",
+        );
+    }
+
+    // Security gate: authenticate & verify ownership BEFORE reading body or calling kernel.
+    let api_key = match authenticate_and_peek_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        req.headers(),
+        req.uri(),
+        WireProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_codex_key_scope(&api_key, None, "gpt-realtime") {
+        return resp;
+    }
+
+    let binding = match dp
+        .failover
+        .codex_realtime_registry()
+        .lookup_checked(&call_id, api_key.id.as_str())
+    {
+        CodexRealtimeLookupResult::Owned(b) => b,
+        CodexRealtimeLookupResult::NotFound => {
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                404,
+                "realtime_call_not_found",
+                "Realtime call not found or expired",
+            );
+        }
+        CodexRealtimeLookupResult::ForbiddenOwner => {
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                403,
+                "realtime_call_forbidden",
+                "Realtime call belongs to a different API key",
+            );
+        }
+    };
+
+    let (fb_timeout, idle_timeout, _) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let body_deadline = tokio::time::Instant::now() + fb_timeout;
+    let (parts, plain_bytes) = match read_bounded_decompressed_body(
+        req,
+        MAX_REALTIME_HANGUP_BODY_BYTES,
+        body_deadline,
+        fb_timeout.as_millis().min(u64::MAX as u128) as u64,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let vm = dp
+        .fleet_store
+        .get_vm(binding.node_id.as_str())
+        .map(|arc| (*arc).clone())
+        .unwrap_or_else(|| VmRuntimeRecord {
+            vm_id: binding.node_id.clone(),
+            node_key: binding.node_key.clone(),
+            ..Default::default()
+        });
+    let hangup_req = CodexRealtimeHangupRequest {
+        call_id: call_id.clone(),
+        account_ref: Some(binding.account_ref.to_string()),
+        env_generation: Some(binding.env_generation),
+        binding_generation: binding.binding_generation,
+        request_id: Some(req_id.to_string()),
+        content_type: header_trimmed(&parts.headers, "content-type").map(str::to_owned),
+        body: plain_bytes,
+    };
+
+    let mut resp = match dp
+        .failover
+        .codex_client()
+        .dispatch_realtime_hangup(&vm, hangup_req, fb_timeout, idle_timeout)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return map_codex_feature_error(err),
+    };
+
+    if resp.status.is_success() || matches!(resp.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        dp.failover
+            .codex_realtime_registry()
+            .remove_if_seq(&call_id, binding.registration_seq);
+    }
+    let raw = resp
+        .body
+        .collect_bounded(MAX_REALTIME_BODY_BYTES)
+        .await
+        .unwrap_or_default();
+    forward_codex_json_or_raw_response(resp.status, &resp.headers, raw)
 }
 
 #[cfg(test)]
