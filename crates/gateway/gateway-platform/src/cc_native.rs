@@ -206,6 +206,10 @@ pub struct CcNativeMessagesPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_management: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallbacks: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_credit_token: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safeguards: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<Value>,
@@ -219,10 +223,6 @@ pub struct CcNativeMessagesPayload {
     pub thread_id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallbacks: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback_credit_token: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_tags: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -13716,6 +13716,21 @@ mod tests {
         assert_eq!(
             out.payload.diagnostics,
             Some(json!({"previous_message_id": "msg_prev_turn_3"}))
+        );
+        let serialized = serde_json::to_string(&out.payload).unwrap();
+        let cm_pos = serialized
+            .find("\"context_management\":")
+            .expect("context_management key");
+        let fb_pos = serialized.find("\"fallbacks\":").expect("fallbacks key");
+        let oc_pos = serialized
+            .find("\"output_config\":")
+            .expect("output_config key");
+        let diag_pos = serialized
+            .find("\"diagnostics\":")
+            .expect("diagnostics key");
+        assert!(
+            cm_pos < fb_pos && fb_pos < oc_pos && oc_pos < diag_pos,
+            "fallbacks must follow context_management and precede output_config/diagnostics in wire JSON order: {serialized}"
         );
         let betas: Vec<&str> = out
             .headers
