@@ -40,6 +40,8 @@ pub struct Facts {
     pub node: Option<NodeFacts>,
     /// Admin caller (raw, secret-masked text allowed).
     pub internal: bool,
+    /// Host-first Codex slot (`usesHostCodexRuntime`): no Docker/KVM container required.
+    pub host_codex: bool,
 }
 
 /// The cluster half of a node slot's diagnosis.
@@ -281,6 +283,14 @@ pub fn egress_check(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
     }
     let local = vm2_slot::naming::is_local_egress_proxy(js.as_ref());
     let pid = s(proxy.and_then(|p| p.get("id")));
+    if f.host_codex {
+        let msg = if local {
+            "宿主机 Codex 内核走本机直连出口".into()
+        } else {
+            format!("宿主机 Codex 内核直接走代理（{pid}）")
+        };
+        return check("egress", LABEL, "ok", None, msg, None);
+    }
     if let Some(node) = &f.node {
         if node.ssh_unavailable {
             return check(
@@ -520,9 +530,58 @@ pub fn rust_kernel_busy(h: &Value) -> bool {
     pid.is_finite() && pid > 0.0
 }
 
-/// `kernelCheck(vm, projectRoot, engine, hasCredential, probes, internal)` (Claude slots).
+/// `kernelCheck(vm, projectRoot, engine, hasCredential, probes, internal)`.
 pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal: bool) -> Value {
     const LABEL: &str = "推理内核";
+    if engine == "codex" {
+        if health.get("ok") == Some(&Value::Bool(true)) {
+            let mode = health
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("shared");
+            let mut detail = Map::new();
+            detail.insert("mode".into(), json!(mode));
+            if let Some(st) = health.get("status") {
+                detail.insert("status".into(), st.clone());
+            }
+            return check(
+                "kernel",
+                LABEL,
+                "ok",
+                None,
+                format!("Codex 宿主机内核在线（{mode}）"),
+                Some(detail),
+            );
+        }
+        if !has_credential {
+            return check(
+                "kernel",
+                LABEL,
+                "skip",
+                None,
+                "未导入凭证，Codex 内核按设计暂未激活账号".into(),
+                None,
+            );
+        }
+        let reason = health
+            .get("error")
+            .or_else(|| health.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("codex_kernel_unhealthy");
+        let msg = if internal {
+            format!("Codex 内核异常：{}", redact_secrets(reason))
+        } else {
+            "Codex 内核未响应或账号未就绪".into()
+        };
+        return check(
+            "kernel",
+            LABEL,
+            "error",
+            Some("codex_kernel_unhealthy"),
+            msg,
+            None,
+        );
+    }
     if engine != "rust" {
         return check(
             "kernel",
@@ -746,17 +805,40 @@ pub fn diagnose(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
         checks.extend(n.checks.iter().cloned());
     }
     checks.push(egress_check(vm, f, ipv6_enabled));
-    checks.push(match &f.node {
-        Some(n) if n.ssh_unavailable => check(
-            "container",
-            "槽位容器",
-            "warn",
-            Some("container_unverified"),
-            "SSH 未连接，无法检查容器状态".into(),
-            None,
-        ),
-        _ => container_check(&f.container, f.internal),
-    });
+    if f.host_codex {
+        let has_id = truthy(vm.pointer("/codex/installation_id")) || truthy(vm.get("device_id"));
+        checks.push(if has_id {
+            check(
+                "identity",
+                "槽位身份",
+                "ok",
+                None,
+                "宿主机 Codex 身份已初始化".into(),
+                None,
+            )
+        } else {
+            check(
+                "identity",
+                "槽位身份",
+                "warn",
+                Some("identity_missing"),
+                "缺少 Codex device_id / installation_id，启动时将自动补全".into(),
+                None,
+            )
+        });
+    } else {
+        checks.push(match &f.node {
+            Some(n) if n.ssh_unavailable => check(
+                "container",
+                "槽位容器",
+                "warn",
+                Some("container_unverified"),
+                "SSH 未连接，无法检查容器状态".into(),
+                None,
+            ),
+            _ => container_check(&f.container, f.internal),
+        });
+    }
     checks.push(kernel_check(
         &f.engine,
         f.has_credential,
@@ -854,11 +936,13 @@ pub async fn diagnose_slot(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let host_codex = vm2_slot::kind::uses_host_codex_runtime(&js_vm, &host.env);
     let mut f = Facts {
         engine: engine.to_owned(),
         has_credential: vm_has_schedulable_credential(&slots.project_root, vm, now),
         refresh_failed: vm_credential_refresh_failed(vm, now),
         internal,
+        host_codex,
         ..Default::default()
     };
     if let Some(w) = slots.kernel_watch.get() {
@@ -868,7 +952,21 @@ pub async fn diagnose_slot(
             .upgrade()
             .map_or(0, |wd| wd.restarts_in_window(&id));
     }
-    if vm2_hostports::host::node_id(vm).is_some() {
+    if host_codex {
+        let h = host.codex_supervisor.account_health(&id).await;
+        let ok = h.ok && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
+        let err_msg = h.error.or_else(|| {
+            h.json
+                .as_ref()
+                .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
+        });
+        f.kernel_health = json!({
+            "ok": ok,
+            "mode": host.codex_supervisor.mode().as_str(),
+            "status": h.status,
+            "error": err_msg,
+        });
+    } else if vm2_hostports::host::node_id(vm).is_some() {
         let vm_obj = match &js_vm {
             JsValue::Object(o) => o.clone(),
             _ => JsObject::new(),
@@ -943,7 +1041,25 @@ pub async fn diagnose_slot(
             }
         }
     }
-    f.kernel_health = host.supervisor.health(vm, 1500).await;
+    if !host_codex {
+        if engine == "codex" {
+            let h = host.codex_supervisor.account_health(&id).await;
+            let ok = h.ok && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
+            let err_msg = h.error.or_else(|| {
+                h.json
+                    .as_ref()
+                    .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
+            });
+            f.kernel_health = json!({
+                "ok": ok,
+                "mode": host.codex_supervisor.mode().as_str(),
+                "status": h.status,
+                "error": err_msg,
+            });
+        } else {
+            f.kernel_health = host.supervisor.health(vm, 1500).await;
+        }
+    }
     let mut out = diagnose(vm, &f, ipv6);
     if let Some(c) = f.container.get("__check").cloned() {
         if let Some(arr) = out["checks"].as_array_mut() {
@@ -1018,6 +1134,7 @@ mod tests {
                 refresh_failed,
                 egress: json!({ "ok": true }),
                 container: json!({ "exists": true, "running": true }),
+                kernel_health: json!({ "ok": true }),
                 ..Default::default()
             },
             false,
@@ -1045,6 +1162,7 @@ mod tests {
                 refresh_failed,
                 egress: json!({ "ok": true }),
                 container: json!({ "exists": true, "running": true }),
+                kernel_health: json!({ "ok": true }),
                 ..Default::default()
             },
             false,
@@ -1059,7 +1177,8 @@ mod tests {
             root,
             "vm-cx-diag",
             &[json!({ "id": "a1", "access_token": "tok-live" })],
-        );
+        )
+        .unwrap();
         let has_cred = vm_has_schedulable_credential(root, &no_cred_vm, now);
         assert!(has_cred);
         let doc = diagnose(
@@ -1070,6 +1189,7 @@ mod tests {
                 refresh_failed: false,
                 egress: json!({ "ok": true }),
                 container: json!({ "exists": true, "running": true }),
+                kernel_health: json!({ "ok": true }),
                 ..Default::default()
             },
             false,
@@ -1089,7 +1209,8 @@ mod tests {
             &root,
             "vm-stale-codex",
             &[json!({ "access_token": "old-access", "refresh_token": "old-refresh" })],
-        );
+        )
+        .unwrap();
         let now = 1_700_000_000_000.0;
         let mut checks = Vec::new();
         for (code, expires_at, expected) in [

@@ -31,31 +31,49 @@ fn rel(project: &Path, file: &Path) -> String {
 
 /// The record transform of the clear (`patchVmRecord(project, id, record => ...)`).
 fn clear_record(record: &mut JsObject, now: i64) {
+    let is_codex = vm2_slot::kind::is_codex_vm(&JsValue::Object(record.clone()));
     for k in ["email", "account_uuid", "org_uuid", "expires_at"] {
         record.set(k, JsValue::Null);
     }
-    let codex = match record
-        .get("codex")
-        .and_then(|c| c.get("installation_id"))
-        .filter(|v| v.truthy())
-    {
-        Some(iid) => JsObject::new().with("installation_id", iid.clone()),
-        None => JsObject::new(),
-    };
-    record.set("codex", codex);
-    record.set("claude", JsObject::new());
-    let had_mp = matches!(record.get("machine_profile"), Some(JsValue::Object(_)))
-        || matches!(record.get("machine_profile"), Some(JsValue::Array(_)))
-        || record.get("machine_profile_opt_in") == Some(&JsValue::Bool(true))
-        || record.get("machine_profile_mode") == Some(&JsValue::from("3os"));
-    record.remove("machine_profile");
-    record.remove("subscription_expires_at");
-    record.remove("subscription_expires_account");
-    if had_mp {
-        record.set("machine_profile_opt_in", true);
-        if let Some(JsValue::Object(fp)) = record.get_mut("fingerprint") {
-            fp.remove("device_id");
-            fp.remove("os_family");
+    if is_codex {
+        let codex = match record
+            .get("codex")
+            .and_then(|c| c.get("installation_id"))
+            .filter(|v| v.truthy())
+        {
+            Some(iid) => JsObject::new().with("installation_id", iid.clone()),
+            None => JsObject::new(),
+        };
+        record.set("codex", codex);
+        record.remove("claude");
+        record.remove("has_token");
+        record.remove("machine_profile");
+        record.remove("subscription_expires_at");
+        record.remove("subscription_expires_account");
+    } else {
+        let codex = match record
+            .get("codex")
+            .and_then(|c| c.get("installation_id"))
+            .filter(|v| v.truthy())
+        {
+            Some(iid) => JsObject::new().with("installation_id", iid.clone()),
+            None => JsObject::new(),
+        };
+        record.set("codex", codex);
+        record.set("claude", JsObject::new());
+        let had_mp = matches!(record.get("machine_profile"), Some(JsValue::Object(_)))
+            || matches!(record.get("machine_profile"), Some(JsValue::Array(_)))
+            || record.get("machine_profile_opt_in") == Some(&JsValue::Bool(true))
+            || record.get("machine_profile_mode") == Some(&JsValue::from("3os"));
+        record.remove("machine_profile");
+        record.remove("subscription_expires_at");
+        record.remove("subscription_expires_account");
+        if had_mp {
+            record.set("machine_profile_opt_in", true);
+            if let Some(JsValue::Object(fp)) = record.get_mut("fingerprint") {
+                fp.remove("device_id");
+                fp.remove("os_family");
+            }
         }
     }
     let epoch = record
@@ -154,8 +172,11 @@ async fn clear_locked(
             );
         }
     }
+    let is_codex = vm2_slot::kind::is_codex_vm(&from_serde(&prev));
+    let provider = if is_codex { "openai" } else { "anthropic" };
     let prev_account = path(Some(&prev), &["claude", "account_uuid"])
         .filter(|v| truthy(Some(v)))
+        .or_else(|| path(Some(&prev), &["codex", "chatgpt_account_id"]).filter(|v| truthy(Some(v))))
         .or(prev.get("account_uuid"))
         .filter(|v| truthy(Some(v)))
         .map(|v| string_or_empty(Some(v)));
@@ -210,7 +231,7 @@ async fn clear_locked(
     let epoch = crate::handlers::slots::js::number(vm.get("slot_epoch"));
     rt.reset_session_state(id, prev_account.as_deref(), epoch);
     let native = rt.host_native(&vm);
-    if !native && slot_dir.join("run").join("kernel.json").exists() {
+    if !is_codex && !native && slot_dir.join("run").join("kernel.json").exists() {
         rt.write_kernel_config(&vm, true, None);
         if rt.custom_kvm_slot(&vm) {
             rt.sync_custom_kvm(&vm, &["kernel_config"]).await;
@@ -218,25 +239,28 @@ async fn clear_locked(
     }
     rt.invalidate_live_credentials();
     // The kernel still holds the old token in memory: stop it, then bring a credential-less kernel
-    // back so the slot matches an empty slot.
-    let mut kernel = json!({ "stopped": false, "restarted": false, "error": null });
-    if !native {
-        let current = cx.read(id).unwrap_or_else(|| vm.clone());
-        rt.kernel_slot_reset(&current, None).await;
-        let restarted = rt.restart_kernel(&current).await;
-        let ok = truthy(restarted.get("ok"));
-        kernel["restarted"] = json!(ok);
-        if !ok {
-            let e = restarted
-                .get("error")
-                .filter(|v| truthy(Some(v)))
-                .or_else(|| restarted.get("reason").filter(|v| truthy(Some(v))))
-                .cloned()
-                .unwrap_or(json!("rust_kernel_restart_failed"));
-            kernel["error"] = e;
+    // back so the slot matches an empty slot. For Codex slots, `host_wipe_credentials` already
+    // removed the account from the shared Codex kernel supervisor.
+    let mut kernel = json!({ "stopped": is_codex, "restarted": false, "error": null });
+    if !is_codex {
+        if !native {
+            let current = cx.read(id).unwrap_or_else(|| vm.clone());
+            rt.kernel_slot_reset(&current, None).await;
+            let restarted = rt.restart_kernel(&current).await;
+            let ok = truthy(restarted.get("ok"));
+            kernel["restarted"] = json!(ok);
+            if !ok {
+                let e = restarted
+                    .get("error")
+                    .filter(|v| truthy(Some(v)))
+                    .or_else(|| restarted.get("reason").filter(|v| truthy(Some(v))))
+                    .cloned()
+                    .unwrap_or(json!("rust_kernel_restart_failed"));
+                kernel["error"] = e;
+            }
+        } else {
+            rt.trigger_kernel_slot_reset(&prev);
         }
-    } else {
-        rt.trigger_kernel_slot_reset(&prev);
     }
     rt.account_repo_clear_email(id);
     if let Some(pending) =
@@ -250,7 +274,7 @@ async fn clear_locked(
             .map(|v| string_or_empty(Some(v)));
         rt.lifecycle(TrackerCall::RecordEvent(LifecycleEvent {
             slot_id: id.to_owned(),
-            provider: "anthropic".into(),
+            provider: provider.into(),
             slot_code: Some(
                 prev.get("slot_code")
                     .filter(|v| truthy(Some(v)))
@@ -260,6 +284,7 @@ async fn clear_locked(
             email: Some(
                 path(Some(&prev), &["claude", "email"])
                     .filter(|v| truthy(Some(v)))
+                    .or_else(|| path(Some(&prev), &["codex", "email"]).filter(|v| truthy(Some(v))))
                     .or(prev.get("email"))
                     .filter(|v| truthy(Some(v)))
                     .cloned()
@@ -282,7 +307,7 @@ async fn clear_locked(
     }
     rt.lifecycle(TrackerCall::CredentialEnded(CredentialEnded {
         slot_id: id.to_owned(),
-        provider: "anthropic".into(),
+        provider: provider.into(),
         status: "unloaded".into(),
         reason: "credential_cleared".into(),
         end_detail: None,

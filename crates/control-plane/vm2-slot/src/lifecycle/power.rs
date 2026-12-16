@@ -14,7 +14,7 @@
 use crate::exit::ExitError;
 use crate::exit_control::{BootKind, ControlError};
 use crate::jscompat_local::json::{JsObject, JsValue};
-use crate::kind::{is_kvm_runtime, str_or_empty};
+use crate::kind::{is_codex_vm, is_host_codex_slot, is_host_runtime, is_kvm_runtime, str_or_empty};
 use crate::schedule_state::{
     HOLD_MAINTENANCE, apply_clear_unschedulable, apply_hold, apply_schedule_off,
     apply_unschedulable, derive_schedule_fields, migrate_schedule_record,
@@ -122,7 +122,8 @@ impl SlotLifecycle {
         let vm = self
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
-        if !is_kvm_runtime(&JsValue::Object(vm.clone())) {
+        let vm_val = JsValue::Object(vm.clone());
+        if !is_kvm_runtime(&vm_val) && !is_host_runtime(&vm_val) {
             self.deps.runtime.validate_machine(&vm)?;
         }
         let owner = vm
@@ -565,12 +566,15 @@ impl SlotLifecycle {
             }
         }
         let _guard = Guard(self, id.to_string());
-        if !is_kvm_runtime(&JsValue::Object(vm.clone())) {
+        let vm_val = JsValue::Object(vm.clone());
+        if !is_kvm_runtime(&vm_val) && !is_host_runtime(&vm_val) {
             self.deps.runtime.validate_machine(&vm)?;
         }
-        if let Err(mut e) = self.deps.runtime.check_crag_license(&vm) {
-            e.status = 403;
-            return Err(e);
+        if !is_codex_vm(&vm_val) {
+            if let Err(mut e) = self.deps.runtime.check_crag_license(&vm) {
+                e.status = 403;
+                return Err(e);
+            }
         }
         let hooks = RecoverHooks {
             keep_unschedulable,
@@ -587,11 +591,23 @@ impl SlotLifecycle {
             .is_none_or(|p| p.get("ok") != Some(&JsValue::Bool(false)));
         if report.get("ok") == Some(&JsValue::Bool(true)) && verified {
             let recovered = self.read(id);
-            self.deps.scheduler.unrest_node(&format!("claude_vm:{id}"));
+            let is_codex = recovered
+                .as_ref()
+                .is_some_and(|v| is_codex_vm(&JsValue::Object(v.clone())))
+                || is_codex_vm(&vm_val);
+            let node_prefix = if is_codex { "codex_vm" } else { "claude_vm" };
+            self.deps
+                .scheduler
+                .unrest_node(&format!("{node_prefix}:{id}"));
             let key = recovered
                 .as_ref()
-                .and_then(|v| v.get("claude"))
-                .and_then(|c| c.get("account_uuid"))
+                .and_then(|v| {
+                    if is_codex {
+                        v.get("codex").and_then(|c| c.get("chatgpt_account_id"))
+                    } else {
+                        v.get("claude").and_then(|c| c.get("account_uuid"))
+                    }
+                })
                 .filter(|v| v.truthy())
                 .map(JsValue::to_js_string)
                 .unwrap_or_else(|| id.to_string());
@@ -750,10 +766,13 @@ impl SlotLifecycle {
         // Node slots (`vm.node_id`, never a host Codex slot): reconnect the link and rebuild the
         // node's Docker bridge and this slot's relays first (`slot-recovery.mjs:636-651`).
         let mut proceed = true;
-        let node_id = vm
-            .get("node_id")
-            .filter(|v| v.truthy())
-            .map(JsValue::to_js_string);
+        let node_id = if is_host_codex_slot(&JsValue::Object(vm.clone())) {
+            None
+        } else {
+            vm.get("node_id")
+                .filter(|v| v.truthy())
+                .map(JsValue::to_js_string)
+        };
         if let Some(node_id) = node_id {
             let linked = match &self.deps.cluster {
                 None => Err((

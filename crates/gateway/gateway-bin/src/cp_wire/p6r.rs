@@ -1206,6 +1206,7 @@ static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 fn ensure_slot_code(
     store: &vm2_store::Store,
     vm_id: &str,
+    provider: &str,
     email: Option<&str>,
     display_name: Option<&str>,
     created_at: Option<&str>,
@@ -1216,7 +1217,7 @@ fn ensure_slot_code(
     };
     let args = vm2_slot::slot_code::EnsureSlot {
         raw_id: Some(vm_id.to_owned()),
-        provider: "anthropic".into(),
+        provider: provider.to_owned(),
         email: email.map(str::to_owned),
         display_name: display_name.map(str::to_owned),
         created_at: created_at.map(str::to_owned),
@@ -1400,7 +1401,16 @@ impl vm2_slot::package_import::PackageIdentity for PackageRest {
         );
     }
     fn ensure_slot(&self, id: &str, display_name: Option<&str>) -> Option<(String, f64)> {
-        ensure_slot_code(&self.store, id, None, display_name, None)
+        ensure_slot_code(&self.store, id, "anthropic", None, display_name, None)
+            .map(|r| (r.slot_code, r.slot_seq as f64))
+    }
+    fn ensure_slot_for_provider(
+        &self,
+        id: &str,
+        provider: &str,
+        display_name: Option<&str>,
+    ) -> Option<(String, f64)> {
+        ensure_slot_code(&self.store, id, provider, None, display_name, None)
             .map(|r| (r.slot_code, r.slot_seq as f64))
     }
     fn lifecycle(&self, event: JsObject) {
@@ -1656,6 +1666,7 @@ impl P6Runtime {
             rest,
         };
         let store_e = i.store.clone();
+        let store_sync = i.store.clone();
         let proxies_c = i.slots.proxies.clone();
         let create_host = Arc::new(vm2_hostports::create_env::HostCreateEnv {
             kvm: host.kvm_probe.clone(),
@@ -1663,10 +1674,26 @@ impl P6Runtime {
             crag_supported: crate::cp_wire::host::crag_supported(&host.package),
             wrap: host.wrap.clone(),
             package: host.package.clone(),
-            ensure_slot: Arc::new(move |id: &str, display: Option<&str>, created: &str| {
-                ensure_slot_code(&store_e, id, None, display, Some(created))
-                    .map(|r| (r.slot_code, r.slot_seq as f64))
-            }),
+            ensure_slot: Arc::new(
+                move |id: &str, provider: &str, display: Option<&str>, created: &str| {
+                    ensure_slot_code(&store_e, id, provider, None, display, Some(created))
+                        .map(|r| (r.slot_code, r.slot_seq as f64))
+                },
+            ),
+            sync_slot_name: Some(Arc::new(
+                move |id: &str, provider: &str, display_name: &str| {
+                    let st = store_sync.clone();
+                    let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
+                    let mut patch = Map::new();
+                    patch.insert("display_name".into(), json!(display_name));
+                    let _ = block(async move {
+                        if let Ok(c) = st.slot_identities().update_metadata(&slot_id, &patch).await
+                        {
+                            c.publish(st.cache().as_ref());
+                        }
+                    });
+                },
+            )),
             proxy_row: Arc::new(move |proxy_id: &str| {
                 PoolProxies(proxies_c.clone())
                     .row(proxy_id)
@@ -1983,7 +2010,7 @@ impl P6Runtime {
     }
 
     /// Codex-aware scheduler node key (`codex_vm:<id>` for Codex slots, `claude_vm:<id>` otherwise).
-    pub fn node_key(&self, vm_id: &str) -> String {
+    pub fn slot_provider(&self, vm_id: &str) -> &'static str {
         let is_codex = self
             .slots
             .vm_store
@@ -1991,7 +2018,11 @@ impl P6Runtime {
             .ok()
             .flatten()
             .is_some_and(|vm| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)));
-        if is_codex {
+        if is_codex { "openai" } else { "anthropic" }
+    }
+
+    pub fn node_key(&self, vm_id: &str) -> String {
+        if self.slot_provider(vm_id) == "openai" {
             format!("codex_vm:{vm_id}")
         } else {
             format!("claude_vm:{vm_id}")
@@ -2161,7 +2192,8 @@ impl P6Runtime {
         email: Option<&str>,
         display: Option<&str>,
     ) -> Option<Value> {
-        ensure_slot_code(&self.store, vm_id, email, display, None).map(|r| {
+        let provider = self.slot_provider(vm_id);
+        ensure_slot_code(&self.store, vm_id, provider, email, display, None).map(|r| {
             json!({
                 "slot_id": r.slot_id, "raw_id": r.raw_id, "provider": r.provider,
                 "slot_seq": r.slot_seq, "slot_code": r.slot_code, "email": r.email,
@@ -3625,6 +3657,24 @@ impl SlotCredRuntime for P6Runtime {
 
     /// Real local + remote cluster-node + custom-KVM credential wipe via `HostCredentialsService`.
     async fn host_wipe_credentials(&self, vm: &Value) {
+        if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
+            let id = s(vm, "id");
+            if !id.is_empty() {
+                if let Err(e) = self
+                    .host
+                    .codex_supervisor
+                    .stop_codex_kernel_and_wait(&id)
+                    .await
+                {
+                    tracing::warn!(
+                        vm = %id,
+                        error = %e,
+                        "[p6r] codex_supervisor.stop_codex_kernel_and_wait failed during credential wipe"
+                    );
+                }
+            }
+            return;
+        }
         if let Err(e) = self.credentials.wipe_credentials(vm).await {
             tracing::warn!(
                 vm = %s(vm, "id"),
@@ -4046,7 +4096,7 @@ impl SlotCredRuntime for P6Runtime {
 
     fn sync_slot_metadata(&self, vm_id: &str, email: Option<&str>, clear_email: bool) {
         let st = self.store.clone();
-        let slot_id = vm2_slot::slot_code::canonical_slot_id(vm_id, "anthropic");
+        let slot_id = vm2_slot::slot_code::canonical_slot_id(vm_id, self.slot_provider(vm_id));
         let mut patch = Map::new();
         if clear_email {
             patch.insert("email".into(), Value::Null);

@@ -1102,7 +1102,133 @@ pub trait PackageProxies {
     fn label_of(&self, proxy_id: &str) -> Option<String>;
 }
 
-/// `exportVmPackage(projectRoot, id, proxyPool, now)` for a Claude slot:
+fn read_codex_accounts_js(project_root: &str, id: &str) -> Vec<JsObject> {
+    let path = Path::new(project_root)
+        .join("vms")
+        .join(id)
+        .join("codex-credentials.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(JsValue::Object(doc)) = jsjson::parse(&raw) else {
+        return Vec::new();
+    };
+    let Some(JsValue::Array(items)) = doc.get("accounts") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| v.as_object().cloned())
+        .collect()
+}
+
+fn codex_account_export(row: &JsObject) -> Option<JsObject> {
+    let access = clean_text(row.get("access_token"), 16_384);
+    let refresh = clean_text(row.get("refresh_token"), 16_384);
+    if access.is_empty() && refresh.is_empty() {
+        return None;
+    }
+    let id = clean_text(
+        or(&[
+            row.get("id"),
+            row.get("email"),
+            row.get("chatgpt_account_id"),
+        ]),
+        120,
+    );
+    let mut out = JsObject::new();
+    out.set(
+        "id",
+        if id.is_empty() {
+            "codex".to_string()
+        } else {
+            id
+        },
+    );
+    out.set("access_token", access);
+    out.set("refresh_token", refresh);
+    out.set("id_token", clean_text(row.get("id_token"), 16_384));
+    let exp = crate::engine::js_number(row.get("expires_at"));
+    out.set("expires_at", if exp.is_finite() { exp } else { 0.0 });
+    out.set(
+        "chatgpt_account_id",
+        clean_text(row.get("chatgpt_account_id"), 80),
+    );
+    let email = clean_text(row.get("email"), 120);
+    out.set(
+        "email",
+        if email.is_empty() {
+            JsValue::Null
+        } else {
+            JsValue::from(email)
+        },
+    );
+    for (k, max) in [
+        ("account_id", 120usize),
+        ("chatgpt_plan_type", 64),
+        ("chatgpt_subscription_active_until", 64),
+    ] {
+        let v = clean_text(row.get(k), max);
+        if !v.is_empty() {
+            out.set(k, v);
+        }
+    }
+    Some(out)
+}
+
+fn codex_account_meta(vm: &JsObject, accounts: &[JsObject]) -> Option<JsObject> {
+    let empty = JsObject::new();
+    let c = plain(vm.get("codex")).unwrap_or(&empty);
+    let primary = accounts.first().unwrap_or(&empty);
+    let mut out = JsObject::new();
+    let email = clean_text(
+        or(&[primary.get("email"), c.get("email"), vm.get("email")]),
+        200,
+    );
+    if !email.is_empty() {
+        out.set("email", email);
+    }
+    let acct_id = clean_text(
+        or(&[
+            primary.get("chatgpt_account_id"),
+            c.get("chatgpt_account_id"),
+        ]),
+        120,
+    );
+    if !acct_id.is_empty() {
+        out.set("chatgpt_account_id", acct_id);
+    }
+    let plan = clean_text(
+        or(&[primary.get("chatgpt_plan_type"), c.get("chatgpt_plan_type")]),
+        64,
+    );
+    if !plan.is_empty() {
+        out.set("chatgpt_plan_type", plan);
+    }
+    let until = clean_text(
+        or(&[
+            primary.get("chatgpt_subscription_active_until"),
+            c.get("chatgpt_subscription_active_until"),
+        ]),
+        64,
+    );
+    if !until.is_empty() {
+        out.set("chatgpt_subscription_active_until", until);
+    }
+    let sub_exp = c
+        .get("subscription_expires_at")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .or_else(|| {
+            vm.get("subscription_expires_at")
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        });
+    if let Some(se) = sub_exp {
+        out.set("subscription_expires_at", se.clone());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `exportVmPackage(projectRoot, id, proxyPool, now)`:
 /// `Err((status, code, message))` like Node's `fail(...)`.
 pub fn export_vm_package(
     project_root: &str,
@@ -1111,9 +1237,8 @@ pub fn export_vm_package(
     now_ms: i64,
 ) -> Result<JsObject, (u16, &'static str, &'static str)> {
     let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
-    if crate::kind::is_codex_vm(&JsValue::Object(vm.clone())) {
-        return Err((400, "invalid_package", "Codex/GPT 槽位已不再支持"));
-    }
+    let vm_val = JsValue::Object(vm.clone());
+    let is_codex = crate::kind::is_codex_vm(&vm_val);
     let proxy_id = vm
         .get("proxy")
         .and_then(|p| p.get("id"))
@@ -1135,28 +1260,41 @@ pub fn export_vm_package(
                 }),
             _ => None,
         };
-    let machine_profile = export_portable_profile(vm.get("machine_profile"));
-    let machine = backfill_machine_spec(vm, files.as_ref());
-    let gmid = read_guest_machine_id(project_root, &id)
-        .or_else(|| {
-            vm.get("fingerprint")
-                .and_then(|f| f.get("guest_machine_id"))
-                .and_then(JsValue::as_str)
-                .filter(|s| is_machine_id(s))
-                .map(str::to_lowercase)
-        })
-        .or_else(|| {
-            vm.get("machine_profile")
-                .and_then(|f| f.get("guest_machine_id"))
-                .and_then(JsValue::as_str)
-                .filter(|s| is_machine_id(s))
-                .map(str::to_lowercase)
-        });
-    let claude_profile = read_slot_claude_profile(&home);
-    let runtime_type = match crate::kind::runtime_kind(&JsValue::Object(vm.clone())) {
-        crate::kind::RuntimeKind::Kvm => "kvm",
-        _ => "docker",
+    let machine_profile = if is_codex {
+        None
+    } else {
+        export_portable_profile(vm.get("machine_profile"))
     };
+    let machine = if crate::kind::is_host_runtime(&vm_val) {
+        None
+    } else {
+        backfill_machine_spec(vm, files.as_ref())
+    };
+    let gmid = if crate::kind::is_host_runtime(&vm_val) {
+        None
+    } else {
+        read_guest_machine_id(project_root, &id)
+            .or_else(|| {
+                vm.get("fingerprint")
+                    .and_then(|f| f.get("guest_machine_id"))
+                    .and_then(JsValue::as_str)
+                    .filter(|s| is_machine_id(s))
+                    .map(str::to_lowercase)
+            })
+            .or_else(|| {
+                vm.get("machine_profile")
+                    .and_then(|f| f.get("guest_machine_id"))
+                    .and_then(JsValue::as_str)
+                    .filter(|s| is_machine_id(s))
+                    .map(str::to_lowercase)
+            })
+    };
+    let claude_profile = if is_codex {
+        None
+    } else {
+        read_slot_claude_profile(&home)
+    };
+    let runtime_type = crate::kind::runtime_kind(&vm_val).as_str();
     let environment = if fingerprint.is_some()
         || machine_profile.is_some()
         || machine.is_some()
@@ -1188,15 +1326,25 @@ pub fn export_vm_package(
     } else {
         None
     };
-    let cred = read_worker_credential_file(&home).and_then(|v| from_serde(&v).as_object().cloned());
+    let cred = if is_codex {
+        None
+    } else {
+        read_worker_credential_file(&home).and_then(|v| from_serde(&v).as_object().cloned())
+    };
+    let codex_accounts = if is_codex {
+        read_codex_accounts_js(project_root, &id)
+    } else {
+        Vec::new()
+    };
     let proxy_v = proxy
         .map(JsValue::Object)
         .or_else(|| vm.get("proxy").cloned());
-    Ok(build_vm_package(
+    Ok(build_vm_package_full(
         vm,
         proxy_v.as_ref(),
         label.as_deref(),
         cred.as_ref(),
+        &codex_accounts,
         environment,
         now_ms,
     ))
@@ -1211,6 +1359,30 @@ pub fn build_vm_package(
     environment: Option<JsObject>,
     now_ms: i64,
 ) -> JsObject {
+    build_vm_package_full(
+        vm,
+        proxy,
+        proxy_label,
+        claude_cred,
+        &[],
+        environment,
+        now_ms,
+    )
+}
+
+fn build_vm_package_full(
+    vm: &JsObject,
+    proxy: Option<&JsValue>,
+    proxy_label: Option<&str>,
+    claude_cred: Option<&JsObject>,
+    codex_accounts: &[JsObject],
+    environment: Option<JsObject>,
+    now_ms: i64,
+) -> JsObject {
+    let vm_val = JsValue::Object(vm.clone());
+    let is_codex = crate::kind::is_codex_vm(&vm_val);
+    let rt_kind = crate::kind::runtime_kind(&vm_val);
+    let host_codex = is_codex && rt_kind == crate::kind::RuntimeKind::Host;
     let custom_name = portable_slot_name(vm);
     let mut sec = JsObject::new();
     sec.set(
@@ -1220,15 +1392,9 @@ pub fn build_vm_package(
             .map(JsValue::from)
             .unwrap_or(JsValue::Null),
     );
-    sec.set("platform", "anthropic");
-    sec.set("family", "claude");
-    sec.set(
-        "runtime_type",
-        match crate::kind::runtime_kind(&JsValue::Object(vm.clone())) {
-            crate::kind::RuntimeKind::Kvm => "kvm",
-            _ => "docker",
-        },
-    );
+    sec.set("platform", if is_codex { "openai" } else { "anthropic" });
+    sec.set("family", if is_codex { "codex" } else { "claude" });
+    sec.set("runtime_type", rt_kind.as_str());
     let kernel = normalize_os_kernel(
         &vm.get("kernel")
             .filter(|v| v.truthy())
@@ -1237,10 +1403,16 @@ pub fn build_vm_package(
     );
     sec.set(
         "kernel",
-        if kernel.is_empty() {
-            DEFAULT_KERNEL.to_string()
+        if host_codex {
+            if kernel.is_empty() {
+                JsValue::Null
+            } else {
+                JsValue::from(kernel)
+            }
+        } else if kernel.is_empty() {
+            JsValue::from(DEFAULT_KERNEL)
         } else {
-            kernel
+            JsValue::from(kernel)
         },
     );
     sec.set(
@@ -1340,7 +1512,19 @@ pub fn build_vm_package(
         "seed_policy",
         crate::lifecycle::remove::default_seed_policy(plain(vm.get("seed_policy"))),
     );
-    let meta = anthropic_account_meta(vm, claude_cred);
+    let normalized_codex: Vec<JsObject> = if is_codex {
+        codex_accounts
+            .iter()
+            .filter_map(codex_account_export)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let meta = if is_codex {
+        codex_account_meta(vm, &normalized_codex)
+    } else {
+        anthropic_account_meta(vm, claude_cred)
+    };
     let mut doc = JsObject::new();
     doc.set("type", VM_PACKAGE_TYPE);
     doc.set("version", VM_PACKAGE_VERSION);
@@ -1359,34 +1543,46 @@ pub fn build_vm_package(
             .unwrap_or(JsValue::Null),
     );
     doc.set("credential", JsValue::Null);
-    let has_secret = claude_cred.is_some_and(|c| {
-        [
-            "access_token",
-            "accessToken",
-            "refresh_token",
-            "refreshToken",
-            "api_key",
-            "apiKey",
-        ]
-        .iter()
-        .any(|k| c.get(k).is_some_and(JsValue::truthy))
-    });
-    if let (true, Some(cred)) = (has_secret, claude_cred) {
-        let account_name = custom_name
-            .clone()
-            .or_else(|| {
-                meta.as_ref()
-                    .and_then(|m| m.get("email"))
-                    .map(JsValue::to_js_string)
-            })
-            .unwrap_or_else(|| "claude-oauth".into());
-        let mut c = JsObject::new();
-        c.set("platform", "anthropic");
-        c.set(
-            "export",
-            oauth_to_sub2api_export(vm, cred, now_ms, Some(&account_name)),
-        );
-        doc.set("credential", c);
+    if is_codex {
+        if !normalized_codex.is_empty() {
+            let mut c = JsObject::new();
+            c.set("platform", "openai");
+            c.set(
+                "accounts",
+                JsValue::Array(normalized_codex.into_iter().map(JsValue::Object).collect()),
+            );
+            doc.set("credential", c);
+        }
+    } else {
+        let has_secret = claude_cred.is_some_and(|c| {
+            [
+                "access_token",
+                "accessToken",
+                "refresh_token",
+                "refreshToken",
+                "api_key",
+                "apiKey",
+            ]
+            .iter()
+            .any(|k| c.get(k).is_some_and(JsValue::truthy))
+        });
+        if let (true, Some(cred)) = (has_secret, claude_cred) {
+            let account_name = custom_name
+                .clone()
+                .or_else(|| {
+                    meta.as_ref()
+                        .and_then(|m| m.get("email"))
+                        .map(JsValue::to_js_string)
+                })
+                .unwrap_or_else(|| "claude-oauth".into());
+            let mut c = JsObject::new();
+            c.set("platform", "anthropic");
+            c.set(
+                "export",
+                oauth_to_sub2api_export(vm, cred, now_ms, Some(&account_name)),
+            );
+            doc.set("credential", c);
+        }
     }
     doc
 }

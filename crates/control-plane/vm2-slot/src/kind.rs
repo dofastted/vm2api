@@ -1,12 +1,9 @@
 //! Slot kind, runtime kind, KVM mode and slot OS user — ports of
 //! `vm/vm-kind.mjs`, `vm/runtime-kind.mjs`, the mode resolvers of
 //! `vm/custom-os-runtime.mjs:46-114,285-295` and `vm/slot-identity.mjs`.
-//!
-//! Codex/GPT is out of scope for the Rust control plane, but detecting a Codex
-//! record still matters: such a record must be refused, never treated as Claude.
 
 use crate::env::SlotEnv;
-use crate::jscompat_local::json::{JsValue, js_trim};
+use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 
 /// `String(v || '')`: falsy → `""`, otherwise `String(v)`.
 pub fn str_or_empty(v: Option<&JsValue>) -> String {
@@ -50,6 +47,13 @@ impl VmKind {
             VmKind::Codex => "openai",
         }
     }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            VmKind::Claude => "claude",
+            VmKind::Codex => "codex",
+        }
+    }
 }
 
 /// `normalizeVmKind(vm)`.
@@ -88,6 +92,30 @@ pub fn normalize_vm_kind(vm: &JsValue) -> VmKind {
 
 pub fn is_codex_vm(vm: &JsValue) -> bool {
     normalize_vm_kind(vm) == VmKind::Codex
+}
+
+/// `stampVmKind(vm, input = vm)` (`vm/vm-kind.mjs:61-75`).
+pub fn stamp_vm_kind(vm: &mut JsObject, input: &JsValue) -> VmKind {
+    let kind = normalize_vm_kind(input);
+    vm.set("platform", kind.platform());
+    vm.set("family", kind.family());
+    match kind {
+        VmKind::Codex => {
+            vm.set("codex_kernel", true);
+            if !matches!(vm.get("codex"), Some(JsValue::Object(_))) {
+                vm.set("codex", JsObject::new());
+            }
+            vm.remove("claude");
+        }
+        VmKind::Claude => {
+            if !matches!(vm.get("claude"), Some(JsValue::Object(_))) {
+                vm.set("claude", JsObject::new());
+            }
+            vm.remove("codex");
+            vm.remove("codex_kernel");
+        }
+    }
+    kind
 }
 
 /// Slot hypervisor kind.
@@ -130,6 +158,28 @@ pub fn runtime_kind(vm: &JsValue) -> RuntimeKind {
 
 pub fn is_kvm_runtime(vm: &JsValue) -> bool {
     runtime_kind(vm) == RuntimeKind::Kvm
+}
+
+pub fn is_host_runtime(vm: &JsValue) -> bool {
+    runtime_kind(vm) == RuntimeKind::Host
+}
+
+pub fn is_host_codex_slot(vm: &JsValue) -> bool {
+    is_codex_vm(vm) && is_host_runtime(vm)
+}
+
+/// `usesHostCodexRuntime(vm, { env })` (`vm/runtime-kind.mjs:44-49`).
+/// Host-first Codex execution: all Codex slots run on the host Rust Codex kernel
+/// without requiring a Docker/KVM container unless `KIN_CODEX_REQUIRE_VM=1` opts
+/// legacy `docker`/`kvm` Codex slots back into container checks.
+pub fn uses_host_codex_runtime(vm: &JsValue, env: &SlotEnv) -> bool {
+    if !is_codex_vm(vm) {
+        return false;
+    }
+    if is_host_runtime(vm) {
+        return true;
+    }
+    env.trimmed("KIN_CODEX_REQUIRE_VM") != "1"
 }
 
 pub const CUSTOM_OS_DEFAULT_KERNEL: &str = "crag-debian13";

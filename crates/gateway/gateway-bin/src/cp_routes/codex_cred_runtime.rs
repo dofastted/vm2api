@@ -518,6 +518,143 @@ impl GatewaySlotCredRuntime {
             .map_err(|e| format!("http client build failed: {e}"))
     }
 
+    /// Node panel `oauth/refresh` shared branch: `ops/refresh` on the host kernel, then mirror
+    /// the new expiry into `vm.json` (`codex.expires_at` / `refreshed_at`) and resync topology.
+    async fn refresh_via_shared_kernel(
+        &self,
+        vm_id: &str,
+        vm: &Value,
+    ) -> Result<Value, CodexCredError> {
+        let first = read_codex_accounts(&self.project_root, vm_id)
+            .into_iter()
+            .next()
+            .unwrap_or(Value::Null);
+        let has_refresh = first
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || vm
+                .get("codex")
+                .and_then(|c| c.get("has_refresh"))
+                .and_then(Value::as_bool)
+                == Some(true);
+        if !has_refresh {
+            return Err(CodexCredError::new(
+                400,
+                "credential_mode_unsupported",
+                "GPT 槽没有 refresh_token，请重新导入 OAuth",
+            ));
+        }
+        let routing_cur = self.routing.current();
+        let ack = match self
+            .codex_supervisor
+            .refresh_shared_account(vm, &routing_cur)
+            .await
+        {
+            Ok(ack) => ack,
+            Err(e) => {
+                tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
+                let revoked = e.code == "reauth_required";
+                return Err(if revoked {
+                    CodexCredError::new(
+                        502,
+                        "oauth_revoked",
+                        "GPT OAuth 凭证已被吊销，需重新授权导入",
+                    )
+                } else {
+                    CodexCredError::new(
+                        if e.status == 503 { 503 } else { 502 },
+                        e.code,
+                        format!("GPT OAuth 刷新失败: {}", e.message),
+                    )
+                });
+            }
+        };
+        let latest = read_codex_accounts(&self.project_root, vm_id)
+            .into_iter()
+            .next()
+            .unwrap_or(Value::Null);
+        let expires_at = ack.expires_at.or_else(|| {
+            crate::codex_supervisor::normalize_credential_expires_at_ms(latest.get("expires_at"))
+        });
+        let text = |k: &str| {
+            latest
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let (email, account_id) = (text("email"), text("chatgpt_account_id"));
+        let (plan, until) = (
+            text("chatgpt_plan_type"),
+            text("chatgpt_subscription_active_until"),
+        );
+        let now_iso = CpRoutesState::now_iso();
+        let updated = self
+            .vm_store
+            .patch(vm_id, |rec| {
+                let mut codex = match rec.get("codex") {
+                    Some(JsValue::Object(o)) => o.clone(),
+                    _ => JsObject::new(),
+                };
+                if let Some(exp) = expires_at {
+                    codex.set("expires_at", JsValue::Number(exp as f64));
+                }
+                if let Some(ref e) = email {
+                    codex.set("email", JsValue::String(e.clone()));
+                }
+                if let Some(ref a) = account_id {
+                    codex.set("chatgpt_account_id", JsValue::String(a.clone()));
+                }
+                if let Some(ref p) = plan {
+                    codex.set("chatgpt_plan_type", JsValue::String(p.clone()));
+                }
+                if let Some(ref u) = until {
+                    codex.set(
+                        "chatgpt_subscription_active_until",
+                        JsValue::String(u.clone()),
+                    );
+                }
+                codex.set("refreshed_at", JsValue::String(now_iso.clone()));
+                codex.remove("refresh_error");
+                codex.remove("refresh_error_at");
+                rec.remove("refresh_error");
+                rec.set("codex", JsValue::Object(codex));
+                let now_ms = CpRoutesState::now_ms();
+                if !vm2_slot::schedule_state::keeps_exit_released_marker(rec) {
+                    let _ = vm2_slot::schedule_state::apply_clear_unschedulable(
+                        rec,
+                        "credential_import",
+                        now_ms,
+                    );
+                }
+                vm2_slot::schedule_state::derive_schedule_fields(rec, true);
+                rec.set("updated_at", JsValue::String(now_iso.clone()));
+                Patch::Mutated
+            })
+            .map_err(|e| {
+                CodexCredError::new(500, "vm_patch_failed", format!("更新槽位记录失败: {e}"))
+            })?
+            .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+        let _ = self.engine.unrest(UnrestRequest {
+            node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: true,
+            credential_replaced: true,
+        });
+        self.trigger_resync("codex_credential_refreshed");
+        let updated_val = to_serde(&JsValue::Object(updated));
+        Ok(json!({
+            "ok": true,
+            "refreshed": true,
+            "source": "codex-shared-kernel",
+            "credential_generation": ack.credential_generation,
+            "vm": summarize_vm_with_routing(&updated_val, CpRoutesState::now_ms() as f64, Some(&routing_cur)),
+        }))
+    }
+
     async fn commit_codex_tokens(
         &self,
         vm_id: &str,
@@ -580,13 +717,65 @@ impl GatewaySlotCredRuntime {
         first.insert("updated_at".into(), json!(now_iso));
         first.insert("source".into(), json!(source));
 
-        let first_val = Value::Object(first);
-        if accounts.is_empty() {
-            accounts.push(first_val.clone());
+        // ABI 2 single-writer red line: in shared mode the host kernel owns
+        // `codex-credentials.json`; hand it the credential (`CredentialPut`) and only record
+        // the slot as credentialed once the kernel acknowledged the write. Without a reachable
+        // shared kernel (per-slot mode, kernel down) nothing else writes the file.
+        let kernel_ack = if self.codex_supervisor.mode() == CodexKernelMode::Shared {
+            let vm_val = self
+                .vm_store
+                .read(vm_id)
+                .map_err(|e| {
+                    CodexCredError::new(500, "vm_read_failed", format!("读取槽位记录失败: {e}"))
+                })?
+                .map(|o| to_serde(&JsValue::Object(o)))
+                .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+            let routing_cur = self.routing.current();
+            match self
+                .codex_supervisor
+                .push_shared_credential(&vm_val, &routing_cur, &first)
+                .await
+            {
+                Ok(ack) => Some(ack),
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "codex_kernel_unavailable" | "codex_account_upsert_failed"
+                    ) =>
+                {
+                    // Node `tryUpsertSharedCodex` → `available: false`: the kernel does not
+                    // serve this account, so the file has no concurrent writer.
+                    tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel unavailable; writing codex-credentials.json directly");
+                    None
+                }
+                Err(e) => {
+                    tracing::error!(vm_id = %vm_id, error = %e, "codex shared kernel credential import failed");
+                    let status = if (400..600).contains(&e.status) {
+                        e.status
+                    } else {
+                        502
+                    };
+                    return Err(CodexCredError::new(status, e.code, e.message));
+                }
+            }
         } else {
-            accounts[0] = first_val.clone();
+            None
+        };
+        if kernel_ack.is_none() {
+            let first_val = Value::Object(first);
+            if accounts.is_empty() {
+                accounts.push(first_val);
+            } else {
+                accounts[0] = first_val;
+            }
+            write_codex_accounts(&self.project_root, vm_id, &accounts).map_err(|e| {
+                CodexCredError::new(
+                    500,
+                    "credential_write_failed",
+                    format!("写入 GPT 凭证失败: {e}"),
+                )
+            })?;
         }
-        write_codex_accounts(&self.project_root, vm_id, &accounts);
 
         let has_access = !access_token.is_empty();
         let has_refresh = !refresh_token.is_empty();
@@ -623,9 +812,16 @@ impl GatewaySlotCredRuntime {
                 codex.remove("refresh_error");
                 codex.remove("refresh_error_at");
                 rec.remove("refresh_error");
-                rec.remove("unschedulable");
-                rec.set("schedulable", JsValue::Bool(true));
                 rec.set("codex", JsValue::Object(codex));
+                let now_ms = CpRoutesState::now_ms();
+                if !vm2_slot::schedule_state::keeps_exit_released_marker(rec) {
+                    let _ = vm2_slot::schedule_state::apply_clear_unschedulable(
+                        rec,
+                        "credential_import",
+                        now_ms,
+                    );
+                }
+                vm2_slot::schedule_state::derive_schedule_fields(rec, true);
                 rec.set("updated_at", JsValue::String(now_iso.clone()));
                 Patch::Mutated
             })
@@ -635,16 +831,6 @@ impl GatewaySlotCredRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
 
         let updated_val = to_serde(&JsValue::Object(updated));
-
-        // Best-effort live push into shared ABI 2 Codex kernel daemon when running.
-        if self.codex_supervisor.mode() == CodexKernelMode::Shared
-            && self.codex_supervisor.shared_paths().sock_path.exists()
-        {
-            let _ = self
-                .codex_supervisor
-                .push_shared_credential(vm_id, &first_val)
-                .await;
-        }
 
         // Unrest `codex_vm:<id>` in SchedulerEngine after credential replacement.
         let _ = self.engine.unrest(UnrestRequest {
@@ -1224,30 +1410,10 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
 
-        // Prefer live shared ABI 2 kernel `ops/refresh` when running.
-        if self.codex_supervisor.mode() == CodexKernelMode::Shared
-            && self.codex_supervisor.shared_paths().sock_path.exists()
-        {
-            let resp = self
-                .codex_supervisor
-                .refresh_shared_account(vm_id, true)
-                .await;
-            if resp.ok {
-                let routing_cur = self.routing.current();
-                let updated = self
-                    .vm_store
-                    .read(vm_id)
-                    .ok()
-                    .flatten()
-                    .map(|o| to_serde(&JsValue::Object(o)))
-                    .unwrap_or_else(|| vm.clone());
-                return Ok(json!({
-                    "ok": true,
-                    "refreshed": true,
-                    "source": "codex-shared-kernel",
-                    "vm": summarize_vm_with_routing(&updated, CpRoutesState::now_ms() as f64, Some(&routing_cur)),
-                }));
-            }
+        // ABI 2 shared mode: the host kernel is the single writer of the credential and runs the
+        // OAuth refresh itself (`ops/refresh`); no local refresh and no fallback to one.
+        if self.codex_supervisor.mode() == CodexKernelMode::Shared {
+            return self.refresh_via_shared_kernel(vm_id, vm).await;
         }
 
         let accounts = read_codex_accounts(&self.project_root, vm_id);
