@@ -9,9 +9,10 @@ import {
   startVmWarmup,
   type VmPatch,
 } from '@/lib/api'
+import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
-import { seatTitle } from '@/lib/vm-status'
+import { seatTitle, warmupPhaseLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -175,9 +176,7 @@ export function VmSchedulingBlock({
       kind === 'start' ? startVmWarmup(vm.id) : graduateVmWarmup(vm.id),
     onSuccess: async (_data, kind) => {
       toast.success(
-        kind === 'start'
-          ? '已进入预热（rpm 坡道已钉）'
-          : '已提前转正（预热段已清除）'
+        kind === 'start' ? '已开始预热' : '已关闭预热，RPM 上限恢复跟随分档'
       )
       await qc.invalidateQueries()
     },
@@ -188,21 +187,31 @@ export function VmSchedulingBlock({
     <div className='space-y-2 rounded-md border border-primary/30 bg-primary/5 px-2.5 py-2'>
       {!codex && vm.warmup ? (
         <div className='flex items-center justify-between gap-2 rounded-sm bg-sky-100 px-1.5 py-1 dark:bg-sky-400/10'>
-          <span className='min-w-0 text-[11px] text-sky-900 dark:text-sky-300'>
-            {vm.warmup.phase === 'abnormal'
-              ? `预热异常 · 近窗致命错误 ${vm.warmup.last_fatal_at ?? ''}`
-              : vm.warmup.phase === 'paused'
-                ? '预热暂停 · 实例当前不可调度或已停用调度'
-                : `预热中 · ${vm.warmup.accumulated_minutes} 分钟 · 目标 ${vm.warmup.target_rpm} RPM`}
-          </span>
+          <div className='min-w-0 text-xs text-sky-900 dark:text-sky-300'>
+            <strong>{warmupPhaseLabel[vm.warmup.phase]}</strong>
+            {` · 已累计 ${vm.warmup.accumulated_minutes} 分钟 · 目标 ${vm.warmup.target_rpm} RPM`}
+            <div>
+              开始于 {fmtExpiresAt(vm.warmup.started_at)} · 当前上限{' '}
+              {rpmMax ? `${rpmMax} RPM` : '不限'}
+            </div>
+            {vm.warmup.phase === 'abnormal' && (
+              <div>
+                最近一次严重错误 {fmtExpiresAt(vm.warmup.last_fatal_at)}
+              </div>
+            )}
+            {vm.warmup.phase === 'paused' && (
+              <div>实例暂停调度，预热计时已暂停</div>
+            )}
+          </div>
           {canEdit ? (
             <button
               type='button'
-              className='shrink-0 rounded-[3px] bg-sky-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50'
+              className='shrink-0 rounded border border-sky-600 px-2 py-1 text-xs font-medium text-sky-800 hover:bg-sky-200 disabled:opacity-50 dark:text-sky-200 dark:hover:bg-sky-800'
               disabled={warmupMutation.isPending}
               onClick={() => warmupMutation.mutate('graduate')}
+              title='立即转正并恢复分档 RPM 上限'
             >
-              立即转正
+              关闭预热
             </button>
           ) : null}
         </div>
@@ -224,7 +233,7 @@ export function VmSchedulingBlock({
               className='shrink-0 rounded-[3px] border border-sky-400/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50 dark:text-sky-300 dark:hover:bg-sky-400/10'
               disabled={warmupMutation.isPending}
               onClick={() => warmupMutation.mutate('start')}
-              title='钉住 rpm 坡道进入预热（routing.warmup.target_rpm）'
+              title='按预热设置限制本槽每分钟的请求数'
             >
               开始预热
             </button>
