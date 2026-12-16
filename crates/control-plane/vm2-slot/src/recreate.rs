@@ -51,7 +51,7 @@ use crate::spec::{
 };
 
 /// `CODEX_SLOT_ROLE` (`vm/vm-runtime.mjs`).
-pub const CODEX_SLOT_ROLE: &str = "codex";
+pub use crate::kind::CODEX_SLOT_ROLE;
 
 /// Why the existing container must be rebuilt (one variant per Node condition).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -23,7 +23,7 @@ use crate::machine_profile::valid_timezone;
 use crate::machine_spec::MachineRandom;
 
 use super::computer::{
-    ComputerDirOpts, ComputerEnv, ComputerError, ComputerTool, ensure_computer_dir,
+    ComputerDirOpts, ComputerEnv, ComputerError, ComputerTool, KinComputer, ensure_computer_dir,
     is_rfc4122_uuid, read_computer_identity_json,
 };
 use super::unified::{
@@ -1113,5 +1113,214 @@ pub fn sync_unified_identity_network(
     out.set("profilePath", profile_path);
     out.set("systemFiles", system_files);
     out.set("timezoneSync", timezone_sync);
+    Ok(out)
+}
+
+/// Pure-Rust deterministic fallback for host Codex `identity.json` + `computer-profile.json`
+/// when `kin-computer` is not installed (e.g. unit tests or minimal hosts).
+fn write_synthetic_codex_identity_json(
+    out_dir: &str,
+    seed_id: &str,
+    geo_tz: &str,
+    posix_locale: &str,
+    now_iso: &str,
+) -> Result<(JsObject, String), ComputerError> {
+    std::fs::create_dir_all(out_dir).map_err(|e| plain_error(e.to_string()))?;
+    let distros = [("debian", "12"), ("ubuntu", "24.04"), ("fedora", "41")];
+    let h = Sha256::digest(seed_id.as_bytes());
+    let (os_id, os_ver) = distros[(h[0] as usize) % distros.len()];
+    let host_hex = hex::encode(hmac_sha256("kin-codex-host-v1", seed_id));
+    let hostname = format!("ws-{}", &host_hex[..8]);
+    let mac_bytes = hmac_sha256("kin-codex-mac-v1", seed_id);
+    let mac = format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        (mac_bytes[0] & 0xfe) | 0x02,
+        mac_bytes[1],
+        mac_bytes[2],
+        mac_bytes[3],
+        mac_bytes[4],
+        mac_bytes[5]
+    );
+    let mid_hex = hex::encode(hmac_sha256("kin-codex-mid-v1", seed_id));
+    let machine_id = mid_hex[..32].to_string();
+    let hardware_uuid = format_deterministic_uuid_v4(&hmac_sha256("kin-codex-hwuuid-v1", seed_id));
+    let boot_id = format_deterministic_uuid_v4(&hmac_sha256("kin-codex-boot-v1", seed_id));
+
+    let mut os_rel = JsObject::new();
+    os_rel.set("id", os_id);
+    os_rel.set("version_id", os_ver);
+
+    let mut hw_obj = JsObject::new();
+    hw_obj.set("hardware_uuid", hardware_uuid.as_str());
+    hw_obj.set("en0_mac", mac.as_str());
+
+    let mut id_obj = JsObject::new();
+    id_obj.set("vm_id", seed_id);
+    id_obj.set("uuid", hardware_uuid.as_str());
+    id_obj.set("hostname", hostname.as_str());
+    id_obj.set("mac", mac.as_str());
+    id_obj.set("machine_id", machine_id.as_str());
+    id_obj.set("hardware_uuid", hardware_uuid.as_str());
+    id_obj.set("hardware", hw_obj);
+    id_obj.set("boot_id", boot_id.as_str());
+    id_obj.set("os", CODEX_DEFAULT_PLATFORM);
+    id_obj.set("os_release", os_rel);
+    id_obj.set("arch", CODEX_MACHINE_ARCH);
+    id_obj.set("timezone", geo_tz);
+    id_obj.set("locale", posix_locale);
+    id_obj.set("updated_at", now_iso);
+
+    let id_path = jspath::join(&[out_dir, "identity.json"]);
+    write_profile(&id_path, &id_obj)?;
+    Ok((id_obj, mac))
+}
+
+/// Initialize (or refresh) a host Codex slot's unified computer identity under
+/// `<project_root>/data/computers/<env_id>`. Uses `kin-computer` when installed on the host
+/// (1:1 with Node `createUnifiedComputerIdentity`), and falls back to deterministic Linux
+/// identity synthesis through [`derive_device_identifiers`] when the binary is absent.
+pub fn init_host_codex_computer_identity(
+    project_root: &str,
+    env_id: &str,
+    bound_ip: Option<&str>,
+    proxy_geo: Option<&JsValue>,
+    explicit_geo: Option<&JsValue>,
+    fingerprint_rev_num: f64,
+    now_iso: &str,
+) -> Result<JsObject, ComputerError> {
+    let out_dir = jspath::join(&[project_root, "data", "computers", env_id]);
+    let env = crate::env::SlotEnv::from_process();
+    let tool = KinComputer::from_env(&env, project_root);
+    let random = crate::machine_spec::SystemRandom;
+    let ce = ComputerEnv {
+        tool: &tool,
+        random: &random,
+        env: &env,
+        cpuinfo_path: "/proc/cpuinfo",
+    };
+    let args = CreateIdentityArgs {
+        env_id: env_id.to_string(),
+        out_dir: out_dir.clone(),
+        provider: Some(JsValue::from("codex")),
+        bound_ip: bound_ip.map(JsValue::from),
+        request_ip: bound_ip.map(JsValue::from),
+        proxy_geo: proxy_geo.cloned(),
+        explicit_geo: explicit_geo.cloned(),
+        fingerprint_rev: Some(JsValue::Number(fingerprint_rev_num.max(1.0))),
+        platform: Some(JsValue::from(CODEX_DEFAULT_PLATFORM)),
+        ..CreateIdentityArgs::default()
+    };
+    if tool.exists() {
+        return create_unified_computer_identity(&args, &ce, now_iso);
+    }
+
+    let env_id_trim = js_trim(env_id).to_string();
+    if env_id_trim.is_empty() {
+        return Err(plain_error("envId required"));
+    }
+    let rev = fingerprint_rev(args.fingerprint_rev.as_ref());
+    let initial_ip = first_ip(&[
+        args.bound_ip.as_ref(),
+        args.request_ip.as_ref(),
+        geo_ip(args.proxy_geo.as_ref()),
+    ]);
+    let request_ip = first_ip(&[args.request_ip.as_ref(), geo_ip(args.proxy_geo.as_ref())])
+        .or_else(|| initial_ip.clone());
+    let seed_id = build_computer_seed(
+        &env_id_trim,
+        initial_ip.clone().map(JsValue::from).as_ref(),
+        Some(&JsValue::Number(rev)),
+    )?;
+    let geo = resolve_geo_profile(
+        args.proxy_geo.as_ref(),
+        args.explicit_geo.as_ref(),
+        args.fallback_seed.as_ref(),
+        ce.random,
+    );
+    let geo_tz = geo
+        .get("timezone")
+        .map(JsValue::to_js_string)
+        .unwrap_or_default();
+    let geo_locale = geo.get("locale").cloned().unwrap_or(JsValue::Null);
+    let posix_locale = to_posix_locale(Some(&geo_locale));
+
+    let prev_profile = read_computer_profile(&out_dir);
+    let seed_v = JsValue::from(seed_id.as_str());
+    let same_seed = prev_profile
+        .as_ref()
+        .is_some_and(|p| p.get("seed_id") == Some(&seed_v));
+    let prev_install = prev_profile
+        .as_ref()
+        .and_then(|p| p.get("device"))
+        .and_then(|d| d.get("installation_id"));
+    let effective_preserve = (same_seed && is_uuid_v4(prev_install))
+        .then(|| prev_install.map(|v| v.to_js_string().to_lowercase()))
+        .flatten();
+
+    let (identity_json, fallback_mac) =
+        write_synthetic_codex_identity_json(&out_dir, &seed_id, &geo_tz, &posix_locale, now_iso)?;
+    let identity_v = JsValue::Object(identity_json);
+    let provider_v = JsValue::from("codex");
+    let platform_v = JsValue::from(CODEX_DEFAULT_PLATFORM);
+    let preserve_v = effective_preserve.map(JsValue::from);
+    let device_ids = derive_device_identifiers(&DeviceIdArgs {
+        seed_id: &seed_id,
+        identity_json: Some(&identity_v),
+        fallback_mac: &fallback_mac,
+        provider: Some(&provider_v),
+        platform: Some(&platform_v),
+        preserve_installation_id: preserve_v.as_ref(),
+        term: None,
+    })?;
+
+    let mut profile = JsObject::new();
+    profile.set("schema_version", UNIFIED_IDENTITY_SCHEMA_VERSION);
+    profile.set("provider", "codex");
+    profile.set("platform", CODEX_DEFAULT_PLATFORM);
+    profile.set("env_id", env_id_trim.as_str());
+    profile.set("seed_id", seed_id.as_str());
+    profile.set("fingerprint_rev", rev);
+    let prev_created = prev_profile
+        .as_ref()
+        .and_then(|p| p.get("created_at"))
+        .filter(|v| v.truthy());
+    profile.set(
+        "created_at",
+        match prev_created {
+            Some(c) if same_seed => c.clone(),
+            _ => JsValue::from(now_iso),
+        },
+    );
+    profile.set("updated_at", now_iso);
+    let mut egress = JsObject::new();
+    egress.set("bound_ip", ip_value(initial_ip));
+    egress.set("request_ip_address", ip_value(request_ip));
+    egress.set("geo", geo);
+    profile.set("egress", egress);
+    let mut device = device_ids;
+    device.set("platform", CODEX_DEFAULT_PLATFORM);
+    device.set("locale", geo_locale);
+    device.set("posix_locale", posix_locale.as_str());
+    device.set("timezone", geo_tz.as_str());
+    profile.set("device", device);
+    profile.set("account", normalize_account_meta(&JsObject::new(), "codex"));
+    let mut tele = JsObject::new();
+    tele.set("enabled", false);
+    tele.set("mode", normalize_telemetry_mode(None));
+    profile.set("telemetry", tele);
+
+    let profile_path = jspath::join(&[&out_dir, COMPUTER_PROFILE_FILENAME]);
+    write_profile(&profile_path, &profile)?;
+    let system_files = collect_computer_system_files(
+        &out_dir,
+        Some(&JsValue::from(geo_tz.as_str())),
+        Some(&JsValue::from(posix_locale.as_str())),
+    );
+    let mut out = JsObject::new();
+    out.set("profile", profile);
+    out.set("computerDir", out_dir.as_str());
+    out.set("profilePath", profile_path);
+    out.set("systemFiles", system_files);
+    out.set("created", prev_profile.is_none());
     Ok(out)
 }

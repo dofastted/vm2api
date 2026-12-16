@@ -5,6 +5,9 @@
 use crate::env::SlotEnv;
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 
+/// Container role label (`kin.vm.role`) for legacy Docker Codex slots (`vm/vm-runtime.mjs:742`).
+pub const CODEX_SLOT_ROLE: &str = "codex";
+
 /// `String(v || '')`: falsy → `""`, otherwise `String(v)`.
 pub fn str_or_empty(v: Option<&JsValue>) -> String {
     match v {
