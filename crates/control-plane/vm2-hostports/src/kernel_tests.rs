@@ -356,8 +356,8 @@ where
     let inspect_bg = inspect_calls.clone();
     let restart_calls = Arc::new(AtomicUsize::new(0));
     let restart_bg = restart_calls.clone();
-    let exec_specs: Arc<StdMutex<HashMap<String, (Vec<String>, bool)>>> =
-        Arc::new(StdMutex::new(HashMap::new()));
+    type ExecSpecMap = HashMap<String, (Vec<String>, bool)>;
+    let exec_specs: Arc<StdMutex<ExecSpecMap>> = Arc::new(StdMutex::new(HashMap::new()));
     let exec_exit: Arc<StdMutex<HashMap<String, i64>>> = Arc::new(StdMutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicUsize::new(1));
     let handler = Arc::new(exec_handler);
@@ -655,10 +655,14 @@ fn reply_err(id: &str, error: &str, message: &str) -> AgentReply {
     )
 }
 
+type ScriptedRpcHandler =
+    Arc<dyn Fn(&str, &JsObject, &str, u64, usize) -> (AgentReply, u64) + Send + Sync>;
+type ScriptedRpcCall = (String, Option<String>, Option<String>, Option<String>);
+
 #[derive(Clone)]
 struct ScriptedRpc {
-    handler: Arc<dyn Fn(&str, &JsObject, &str, u64, usize) -> (AgentReply, u64) + Send + Sync>,
-    calls: Arc<StdMutex<Vec<(String, Option<String>, Option<String>, Option<String>)>>>,
+    handler: ScriptedRpcHandler,
+    calls: Arc<StdMutex<Vec<ScriptedRpcCall>>>,
     timestamps: Arc<StdMutex<Vec<(String, Instant)>>>,
     events: Arc<StdMutex<Vec<String>>>,
 }
@@ -2565,9 +2569,8 @@ async fn spec_31_old_pid_replaced_by_new_pid() {
     let pp_bg = post_polls.clone();
     let rpc = ScriptedRpc::new(hooks.events.clone(), move |op, _, id, _, _| match op {
         "status" => {
-            let pid = if !r_bg.load(AtomicOrd::SeqCst) {
-                4242
-            } else if pp_bg.fetch_add(1, AtomicOrd::SeqCst) == 0 {
+            let pid = if !r_bg.load(AtomicOrd::SeqCst) || pp_bg.fetch_add(1, AtomicOrd::SeqCst) == 0
+            {
                 4242
             } else {
                 5151
