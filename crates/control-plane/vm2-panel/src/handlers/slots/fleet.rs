@@ -133,6 +133,17 @@ pub trait SlotFleetRuntime: Send + Sync {
     async fn bring_up(&self, vm_id: &str, bind_subscription: bool) -> Value;
     /// `applyOfficialFingerprintToVm(vmPath, homeDir)` → `{ wrote, replaced_device, leftover }`.
     async fn reconcile_fingerprint(&self, vm_id: &str) -> Value;
+    /// Delegate a Gemini package posted to `POST /api/panel/vms/package` to the Gemini panel
+    /// (`POST /api/panel/gemini/package`, matching Node `panel-routes.mjs:8856-8875`). Returning
+    /// `None` keeps the fallback 409 when no Gemini panel is wired.
+    async fn import_gemini_package(
+        &self,
+        _meta: &RequestMeta,
+        _auth: &AuthContext,
+        _raw_body: Vec<u8>,
+    ) -> Option<Response> {
+        None
+    }
 }
 
 type FleetCtx = (
@@ -183,15 +194,22 @@ fn unwrap_envelope(raw: &Value) -> (Value, Map<String, Value>) {
 }
 
 /// `readBody(req, 2 MiB)`: 413 → the route's own body; parse failure → `null`.
-async fn read_package_body(body: Body) -> Result<Value, Response> {
+async fn read_package_raw(body: Body) -> Result<(Vec<u8>, Value), Response> {
     match read_raw_body(body, 2 * 1024 * 1024).await {
-        Ok(raw) if raw.is_empty() => Ok(json!({})),
-        Ok(raw) => Ok(serde_json::from_slice(&raw).unwrap_or(Value::Null)),
+        Ok(raw) if raw.is_empty() => Ok((Vec::new(), json!({}))),
+        Ok(raw) => {
+            let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            Ok((raw.to_vec(), parsed))
+        }
         Err(e) if e.status == StatusCode::PAYLOAD_TOO_LARGE => {
             Err(fail(413, "payload_too_large", "JSON 包超过 2 MiB 上限"))
         }
-        Err(_) => Ok(Value::Null),
+        Err(_) => Ok((Vec::new(), Value::Null)),
     }
+}
+
+async fn read_package_body(body: Body) -> Result<Value, Response> {
+    read_package_raw(body).await.map(|(_, parsed)| parsed)
 }
 
 /// `GET /api/panel/vms/:id/package`.
@@ -368,11 +386,74 @@ pub async fn put_package(
     }))
 }
 
-fn is_gemini_package(doc: &Value) -> bool {
-    let p = |v: Option<&Value>| trim(&string_or_empty(v)).to_lowercase() == "gemini";
-    p(doc.get("platform"))
-        || p(super::js::path(Some(doc), &["vm", "platform"]))
-        || p(super::js::path(Some(doc), &["package", "platform"]))
+fn classify_package_platform(raw: Option<&Value>) -> Option<String> {
+    let s = trim(&string_or_empty(raw)).to_lowercase();
+    match s.as_str() {
+        "" => None,
+        "gemini" => Some("gemini".into()),
+        "openai" | "codex" | "gpt" | "chatgpt" => Some("openai".into()),
+        "anthropic" | "claude" => Some("anthropic".into()),
+        other => Some(format!("unknown:{other}")),
+    }
+}
+
+/// `isGeminiPackageDoc(raw)` (`vm-package.mjs:953-958`): true when `raw` (bare package or
+/// `{ package }` envelope) is a `vm2api-vm-package` targeting Gemini.
+fn is_gemini_package(raw: &Value) -> bool {
+    let (doc, _) = unwrap_envelope(raw);
+    let Some(obj) = doc.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) != Some("vm2api-vm-package") {
+        return false;
+    }
+    let Some(vm) = obj.get("vm").and_then(Value::as_object) else {
+        return false;
+    };
+    let vp = classify_package_platform(vm.get("platform"));
+    let vf = classify_package_platform(vm.get("family"));
+    if let (Some(a), Some(b)) = (&vp, &vf)
+        && a != b
+    {
+        return false;
+    }
+    if let Some(explicit) = vp.or(vf) {
+        return explicit == "gemini";
+    }
+    classify_package_platform(
+        obj.get("credential")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("platform")),
+    )
+    .as_deref()
+        == Some("gemini")
+}
+
+async fn maybe_delegate_gemini_package(
+    rt: &dyn SlotFleetRuntime,
+    meta: &RequestMeta,
+    auth: &AuthContext,
+    raw: &Value,
+    raw_bytes: Vec<u8>,
+) -> Option<Response> {
+    if !is_gemini_package(raw) {
+        return None;
+    }
+    if auth.identity().role != PanelRole::Admin {
+        return Some(fail(
+            403,
+            "forbidden",
+            "只有管理员可以导入 Gemini 完整环境包",
+        ));
+    }
+    if let Some(resp) = rt.import_gemini_package(meta, auth, raw_bytes).await {
+        return Some(resp);
+    }
+    Some(fail(
+        409,
+        "credential_kind_mismatch",
+        "Gemini 环境包请从 Gemini 面板导入",
+    ))
 }
 
 /// `POST /api/panel/vms/package` (create from a package).
@@ -386,22 +467,16 @@ pub async fn post_package(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let raw = match read_package_body(body).await {
+    let (raw_bytes, raw) = match read_package_raw(body).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let ident = auth.identity();
-    if is_gemini_package(&raw) {
-        // Gemini environment packages belong to the Gemini panel (G4): `/api/panel/gemini/package`.
-        if ident.role != PanelRole::Admin {
-            return fail(403, "forbidden", "只有管理员可以导入 Gemini 完整环境包");
-        }
-        return fail(
-            409,
-            "credential_kind_mismatch",
-            "Gemini 环境包请从 Gemini 面板导入",
-        );
+    if let Some(resp) =
+        maybe_delegate_gemini_package(rt.as_ref(), &meta, &auth, &raw, raw_bytes).await
+    {
+        return resp;
     }
+    let ident = auth.identity();
     let (doc, options) = unwrap_envelope(&raw);
     let delegated = auth.kind == crate::auth::AuthKind::Integration;
     let force_stateless = delegated || options.get("stateless") == Some(&Value::Bool(true));
@@ -730,4 +805,247 @@ pub async fn reconcile_fingerprints(State(state): State<PanelState>) -> Response
 /// `?force=1` helper shared by routes that take it.
 pub fn force_flag(meta: &RequestMeta) -> bool {
     query_param(&meta.search, "force").as_deref() == Some("1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthKind;
+    use crate::node_headers::NodeHeaders;
+    use http_body_util::BodyExt as _;
+    use parking_lot::Mutex;
+
+    struct StubFleetRuntime {
+        wired_gemini: bool,
+        delegated_bodies: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl StubFleetRuntime {
+        fn new(wired_gemini: bool) -> Self {
+            Self {
+                wired_gemini,
+                delegated_bodies: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SlotFleetRuntime for StubFleetRuntime {
+        fn proxies(&self) -> &dyn PackageProxies {
+            unreachable!()
+        }
+        fn package_exit(&self) -> &dyn PackageExit {
+            unreachable!()
+        }
+        fn package_identity(&self) -> &dyn PackageIdentity {
+            unreachable!()
+        }
+        fn package_credentials(&self) -> &dyn PackageCredentials {
+            unreachable!()
+        }
+        fn fleet_ops(&self) -> &dyn vm2_slot::fleet::FleetOps {
+            unreachable!()
+        }
+        fn routing(&self) -> Value {
+            json!({})
+        }
+        fn user_vm_create_quota(&self, _id: &str) -> Option<f64> {
+            None
+        }
+        fn afo_config(&self) -> Value {
+            json!({})
+        }
+        fn occupied_ids(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn telemetry_default_enabled(&self) -> bool {
+            true
+        }
+        fn check_supplier(
+            &self,
+            _options: &Value,
+            _owner: Option<&str>,
+        ) -> Result<bool, (u16, String, String)> {
+            Ok(false)
+        }
+        fn apply_supplier(&self, _vm_id: &str, _options: &Value, _owner: Option<&str>) {}
+        async fn fill_timezone(&self, _vm_id: &str) {}
+        async fn reload(&self, _vm: &Value) -> (bool, Option<String>) {
+            (true, None)
+        }
+        async fn bring_up(&self, _vm_id: &str, _bind_subscription: bool) -> Value {
+            json!({})
+        }
+        async fn reconcile_fingerprint(&self, _vm_id: &str) -> Value {
+            json!({})
+        }
+        async fn import_gemini_package(
+            &self,
+            _meta: &RequestMeta,
+            _auth: &AuthContext,
+            raw_body: Vec<u8>,
+        ) -> Option<Response> {
+            if !self.wired_gemini {
+                return None;
+            }
+            self.delegated_bodies.lock().push(raw_body);
+            Some(json(
+                StatusCode::CREATED,
+                &json!({ "ok": true, "data": { "platform": "gemini", "proxy_created": true } }),
+            ))
+        }
+    }
+
+    fn test_meta() -> RequestMeta {
+        RequestMeta {
+            method: "POST".into(),
+            raw_url: "/api/panel/vms/package".into(),
+            path: "/api/panel/vms/package".into(),
+            search: String::new(),
+            headers: NodeHeaders::default(),
+            remote_addr: None,
+            encrypted: false,
+        }
+    }
+
+    fn auth_with_role(role: &str) -> AuthContext {
+        AuthContext {
+            kind: AuthKind::Session,
+            user: Some(role.into()),
+            role: Some(role.into()),
+            user_id: (role == "user").then(|| "u-1".into()),
+            vm_create_quota: None,
+            buyer_owner: None,
+            token: String::new(),
+        }
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn is_gemini_package_matches_bare_envelope_family_and_credential_only() {
+        assert!(is_gemini_package(&json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": { "platform": "gemini" }
+        })));
+        assert!(is_gemini_package(&json!({
+            "package": {
+                "type": "vm2api-vm-package",
+                "version": 2,
+                "vm": { "platform": "gemini" }
+            },
+            "proxy_id": "px-1"
+        })));
+        assert!(is_gemini_package(&json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": { "family": "gemini" }
+        })));
+        assert!(is_gemini_package(&json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": {},
+            "credential": { "platform": "gemini" }
+        })));
+        // Conflicting platform vs family must fall through to parse_vm_package's conflict check.
+        assert!(!is_gemini_package(&json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": { "platform": "gemini", "family": "anthropic" }
+        })));
+        // Non-package JSON is not a Gemini package.
+        assert!(!is_gemini_package(&json!({ "platform": "gemini" })));
+        assert!(!is_gemini_package(&json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": { "platform": "anthropic" }
+        })));
+        assert!(!is_gemini_package(&json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": { "platform": "openai" }
+        })));
+    }
+
+    #[tokio::test]
+    async fn gemini_package_delegation_enforces_admin_and_forwards_raw_body() {
+        let bare = json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": { "platform": "gemini", "auth_method": "oauth" },
+            "proxy": { "kind": "socks5", "host": "203.0.113.10", "port": 1080 }
+        });
+        let bare_bytes = serde_json::to_vec(&bare).unwrap();
+        let envelope = json!({
+            "package": bare.clone(),
+            "name": "custom-gem"
+        });
+        let env_bytes = serde_json::to_vec(&envelope).unwrap();
+
+        let rt = StubFleetRuntime::new(true);
+        let meta = test_meta();
+        let admin = auth_with_role("admin");
+        let user = auth_with_role("user");
+
+        // Admin bare package delegates with exact bytes.
+        let resp = maybe_delegate_gemini_package(&rt, &meta, &admin, &bare, bare_bytes.clone())
+            .await
+            .expect("bare gemini package should delegate");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(body_json(resp).await["data"]["platform"], "gemini");
+
+        // Admin enveloped package delegates with exact envelope bytes intact.
+        let resp = maybe_delegate_gemini_package(&rt, &meta, &admin, &envelope, env_bytes.clone())
+            .await
+            .expect("enveloped gemini package should delegate");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            rt.delegated_bodies.lock().as_slice(),
+            &[bare_bytes.clone(), env_bytes.clone()]
+        );
+
+        // Non-admin is rejected with 403 for both bare and enveloped packages without delegating.
+        for (doc, bytes) in [(&bare, bare_bytes.clone()), (&envelope, env_bytes.clone())] {
+            let resp = maybe_delegate_gemini_package(&rt, &meta, &user, doc, bytes)
+                .await
+                .expect("non-admin gemini package should return 403");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(body_json(resp).await["error"]["code"], "forbidden");
+        }
+        assert_eq!(rt.delegated_bodies.lock().len(), 2);
+
+        // Unwired runtime falls back to 409 credential_kind_mismatch.
+        let unwired = StubFleetRuntime::new(false);
+        let resp =
+            maybe_delegate_gemini_package(&unwired, &meta, &admin, &bare, bare_bytes.clone())
+                .await
+                .expect("unwired gemini package should return 409");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(resp).await["error"]["code"],
+            "credential_kind_mismatch"
+        );
+
+        // Non-Gemini package returns None so Claude/Codex handling proceeds.
+        let claude = json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": { "platform": "anthropic" }
+        });
+        assert!(
+            maybe_delegate_gemini_package(
+                &rt,
+                &meta,
+                &admin,
+                &claude,
+                serde_json::to_vec(&claude).unwrap(),
+            )
+            .await
+            .is_none()
+        );
+    }
 }
