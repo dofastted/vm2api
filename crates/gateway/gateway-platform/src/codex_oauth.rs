@@ -1368,6 +1368,13 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                             sealed.as_ref(),
                             slot_ctx,
                         ) {
+                            // Unlike standalone replay items, references belong inside message.content.
+                            if opaque_val.get("type").and_then(Value::as_str)
+                                == Some("input_video_reference")
+                            {
+                                pending_user_parts.push(opaque_val);
+                                continue;
+                            }
                             flush_user(
                                 &mut input,
                                 &mut pending_user_parts,
@@ -3186,6 +3193,68 @@ mod tests {
         FlatItem, FlatResultCollector, NormalizedFlatRequest, ReminderWrapper, RoutingFacts,
         TargetChannel, WireProtocol,
     };
+
+    #[test]
+    fn responses_video_references_stay_in_user_content() {
+        use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+        let parser = OpenAiResponsesWireParser;
+        for (execution, id_field, id) in [
+            ("client", "video_id", "clip"),
+            ("server", "file_id", "file-clip"),
+        ] {
+            let reference = json!({"type":"input_video_reference","execution":execution,
+                (id_field):id,"prompt_cache_breakpoint":{"mode":"explicit"}});
+            let content = json!([{"type":"input_text","text":"before"}, reference,
+                {"type":"input_text","text":"after"}]);
+            let tools = json!([{"type":"video_read","execution":execution}]);
+            let raw = serde_json::to_vec(&json!({"model":"gpt-6.3-astra","tools":tools,
+                "input":[{"role":"user","content":content}]}))
+            .unwrap();
+            let headers = HeaderMap::new();
+            let mut req = parser.parse(&raw, &headers).unwrap();
+            req.after_parse();
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let ctx = SlotContext::new(TargetChannel::CodexOAuth, "video-slot");
+            let payload = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap().payload;
+            assert_eq!(payload.input.len(), 1);
+            assert_eq!(payload.input[0]["content"], content);
+            assert_eq!(serde_json::to_value(payload.tools).unwrap(), tools);
+            assert!(parser.extract_facts(&raw, &headers).unwrap().has_media);
+            let mut switched = ctx;
+            switched.slot_switched = true;
+            let retry = CodexOAuthBuilder::new()
+                .fill(&draft, &switched)
+                .unwrap()
+                .payload;
+            assert!(
+                !serde_json::to_string(&retry.input)
+                    .unwrap()
+                    .contains("input_video_reference")
+            );
+        }
+    }
+
+    #[test]
+    fn responses_video_tool_outputs_replay_as_user_items() {
+        use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+        for name in ["video_metadata_call", "video_read_call"] {
+            let call = json!({"type":name,"call_id":"vc_1","video_id":"clip"});
+            let result = json!({"type":format!("{name}_output"),"call_id":"vc_1","output":[]});
+            let raw = serde_json::to_vec(&json!({"model":"gpt-6.3-astra",
+                "input":[{"role":"user","content":"inspect clip"},call,result]}))
+            .unwrap();
+            let mut req = OpenAiResponsesWireParser
+                .parse(&raw, &HeaderMap::new())
+                .unwrap();
+            req.after_parse();
+            assert_eq!(req.items.last().unwrap().role, FlatRole::User);
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let ctx = SlotContext::new(TargetChannel::CodexOAuth, "video-slot");
+            let payload = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap().payload;
+            assert_eq!(payload.input[1], call);
+            assert_eq!(payload.input[2], result);
+        }
+    }
 
     #[test]
     fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer_and_envelope()

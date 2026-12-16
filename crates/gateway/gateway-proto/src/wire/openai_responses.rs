@@ -686,8 +686,13 @@ impl<'de> Visitor<'de> for SingleResponsesItemFactsSeed<'_> {
                     self.0.has_remote_images = true;
                 }
             }
-            "input_file" | "input_audio" | "output_audio" | "audio_url" | "video_url"
-            | "input_video" => {
+            "input_file"
+            | "input_audio"
+            | "output_audio"
+            | "audio_url"
+            | "video_url"
+            | "input_video"
+            | "input_video_reference" => {
                 self.0.has_media = true;
             }
             _ => {}
@@ -843,8 +848,13 @@ impl<'de> Visitor<'de> for SingleResponsesPartFactsSeed<'_> {
                     self.facts.has_remote_images = true;
                 }
             }
-            "input_file" | "input_audio" | "output_audio" | "audio_url" | "video_url"
-            | "input_video" => {
+            "input_file"
+            | "input_audio"
+            | "output_audio"
+            | "audio_url"
+            | "video_url"
+            | "input_video"
+            | "input_video_reference" => {
                 self.facts.has_media = true;
             }
             _ => {}
@@ -1709,6 +1719,8 @@ fn parse_responses_input_items(
             | "local_shell_call_output"
             | "computer_call_output"
             | "tool_search_output"
+            | "video_metadata_call_output"
+            | "video_read_call_output"
             | "web_search_call_output"
             | "mcp_call_output" => {
                 req.items.push(FlatItem {
@@ -2122,7 +2134,17 @@ fn parse_responses_message_content(
                             });
                         }
                     }
-                    "compaction" | "compaction_summary" | "compactionSummary" => {
+                    // A native reference is not a file attachment or a URL. Keep it
+                    // in sequence with the other content parts for Responses replay.
+                    "input_video_reference" if role != FlatRole::User => {
+                        return Err(WireError::InvalidRequest(
+                            "input_video_reference requires a user message".into(),
+                        ));
+                    }
+                    "input_video_reference"
+                    | "compaction"
+                    | "compaction_summary"
+                    | "compactionSummary" => {
                         req.items.push(FlatItem {
                             turn_index: 0,
                             role,
