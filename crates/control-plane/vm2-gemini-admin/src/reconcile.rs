@@ -273,6 +273,11 @@ pub fn reconcile_account_check(
     if env_id.is_empty() || !matches!(refreshed, Value::Object(_) | Value::Array(_)) {
         return false;
     }
+    // Post-login onboarding owns gating until all steps complete: never unlock a gated
+    // environment or arm auto-stop / revoke its preserved OAuth credential here.
+    if crate::onboarding::gate(refreshed).is_some() {
+        return false;
+    }
     let account = refreshed
         .get("account")
         .filter(|a| matches!(a, Value::Object(_) | Value::Array(_)));

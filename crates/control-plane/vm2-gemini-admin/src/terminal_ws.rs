@@ -23,22 +23,21 @@ pub struct PanelTerminalTickets {
 
 #[async_trait]
 impl TerminalTickets for PanelTerminalTickets {
-    async fn issue_ticket(&self, env_id: &str) -> Result<Value, PanelError> {
+    async fn issue_ticket(&self, env_id: &str, login: bool) -> Result<Value, PanelError> {
         let Some(store) = (self.tickets)() else {
-            return self.bridge.issue_ticket(env_id).await;
+            return self.bridge.issue_ticket(env_id, login).await;
         };
-        self.bridge.check_ticket(env_id).await?;
+        self.bridge.check_ticket(env_id, login).await?;
         match store.issue(
             WsKind::GeminiTerminal,
             env_id,
-            Value::Null,
+            crate::terminal::ticket_data(login),
             None,
             (self.clock)(),
         ) {
-            Ok((ticket, expires_in)) => Ok(crate::answer::obj([
-                ("ticket", Value::from(ticket)),
-                ("expires_in", Value::from(expires_in)),
-            ])),
+            Ok((ticket, expires_in)) => {
+                Ok(crate::terminal::ticket_answer(ticket, expires_in, login))
+            }
             Err(TicketError::TooMany) => {
                 let mut e = crate::gemini_host::GeminiError::coded("gemini_terminal_limit", 0);
                 e.status = None;
@@ -50,8 +49,8 @@ impl TerminalTickets for PanelTerminalTickets {
 
 #[async_trait]
 impl TerminalTickets for TerminalBridge {
-    async fn issue_ticket(&self, env_id: &str) -> Result<Value, PanelError> {
-        TerminalBridge::issue_ticket(self, env_id).await
+    async fn issue_ticket(&self, env_id: &str, login: bool) -> Result<Value, PanelError> {
+        TerminalBridge::issue_ticket(self, env_id, login).await
     }
 }
 
@@ -73,8 +72,9 @@ impl WsAttach for GeminiTerminalWs {
 
     async fn attach(&self, entry: TicketEntry, query: String, socket: WebSocket) {
         let mut ws = AxumSocket { socket, open: true };
+        let login = crate::terminal::ticket_login(&entry.data);
         self.bridge
-            .run_session(&entry.resource_id, &query, &mut ws)
+            .run_session(&entry.resource_id, &query, login, &mut ws)
             .await;
     }
 }

@@ -7,6 +7,8 @@ type Authorization = {
     'unverified' | 'authorizing' | 'authorized' | 'reauth_required' | 'disabled'
   auth_method: 'oauth' | 'api_key'
   oauth_imported?: boolean
+  /** Post-login onboarding; absent on environments authorized before it existed. */
+  onboarding?: { status: 'pending' | 'running' | 'completed' | 'failed' } | null
 }
 
 type LastInference = {
@@ -220,9 +222,15 @@ export function geminiAuthorizationLabel(environment: Authorization): string {
       return apiKey ? '等待配置 API Key' : '等待 Google 授权'
     case 'authorized':
       if (apiKey) return '已配置 API Key'
-      return environment.oauth_imported
-        ? '已导入 OAuth 凭证'
-        : '已完成官方 Google 授权'
+      if (environment.oauth_imported) return '已导入 OAuth 凭证'
+      if (environment.onboarding?.status === 'failed')
+        return '已授权 · 接入验证未通过（不可调度）'
+      if (
+        environment.onboarding &&
+        environment.onboarding.status !== 'completed'
+      )
+        return '已授权 · 接入验证中（暂不可调度）'
+      return '已完成官方 Google 授权'
     default:
       return apiKey ? '未配置 API Key' : '未授权'
   }
@@ -1159,6 +1167,8 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   client_unsupported: '客户端版本不受支持 · 已暂停调度',
   error: '账号检查失败 · 已暂停调度',
   partial: '账号信息不完整 · 已暂停调度',
+  onboarding_in_progress: '接入验证中（暂不可调度）',
+  onboarding_failed: '接入验证未通过（不可调度）',
 }
 
 const BANNED_UNSCHEDULABLE_REASONS = new Set([
@@ -1363,6 +1373,11 @@ function candidateBlocker(
       environment.unschedulable.detail
     )
   }
+  if (environment.onboarding && environment.onboarding.status !== 'completed') {
+    return environment.onboarding.status === 'failed'
+      ? UNSCHEDULABLE_REASON_LABELS.onboarding_failed
+      : UNSCHEDULABLE_REASON_LABELS.onboarding_in_progress
+  }
   const googleBadge = geminiGoogleAccountBadge(environment)
   if (googleBadge) {
     return googleBadge.label
@@ -1433,13 +1448,16 @@ export function geminiAccountStatus(
   const quotaExhausted = environment.quota_status?.state === 'exhausted'
 
   const googleBadge = geminiGoogleAccountBadge(environment)
+  const onboardingGated = Boolean(
+    environment.onboarding && environment.onboarding.status !== 'completed'
+  )
 
-  // A persisted ban / verification block (unschedulable) wins over 调度关: see geminiSlot.
+  // A persisted ban / verification block / onboarding gate wins over 调度关: see geminiSlot.
   if (
     environment.schedulable === false &&
     !(
       auth === 'authorized' &&
-      (environment.unschedulable?.reason || googleBadge)
+      (environment.unschedulable?.reason || googleBadge || onboardingGated)
     )
   ) {
     availability = 'unavailable'

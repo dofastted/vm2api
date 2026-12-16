@@ -353,7 +353,8 @@ def test_post_oauth_auto_pulls_models_and_refreshes_expired_token():
             assert refreshed["models"] == ["gemini-3-pro", "gemini-3-flash"]
             assert refreshed["account"]["plan"] == "Google AI Pro"
 
-            # 2. Completing a terminal OAuth login clears stale cooldowns and triggers background pull_models + refresh_account
+            # 2. Completing a terminal OAuth login clears stale cooldowns and hands off to explicit
+            #    onboarding (no silent background _schedule_provision_locked; onboarding-step drives init + probe_models).
             pull_calls.clear()
             host._provision_next_at = {env_id: time.monotonic() + 300.0}
             host._warm_backoff = {env_id: (3, time.monotonic() + 300.0)}
@@ -385,13 +386,11 @@ def test_post_oauth_auto_pulls_models_and_refreshes_expired_token():
                 done = host._request("terminal-io", {"id": env_id, "session_id": session_id})
             assert done["login_complete"] is True
             assert env_id not in host._warm_backoff
-            deadline = time.monotonic() + 2.0
-            while (len(pull_calls) < 1 or env_id in getattr(host, "_provisioning", set())) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert len(pull_calls) == 1
+            assert env_id not in host._provision_next_at
             assert host.environments[env_id]["auth_state"] == "authorized"
-            assert host.environments[env_id]["call_models"] == ["gemini-3-pro", "gemini-3-flash"]
-            assert host.environments[env_id]["account"]["plan"] == "Google AI Pro"
+            assert done["environment"]["onboarding"]["status"] == "pending"
+            assert done["environment"]["onboarding"]["current_step"] == "init"
+            assert len(pull_calls) == 0, "gated login must not trigger silent background provisioning"
             host.close()
 
 

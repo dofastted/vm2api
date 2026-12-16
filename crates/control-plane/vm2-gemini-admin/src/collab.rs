@@ -175,10 +175,14 @@ pub trait PoolMembership: Send + Sync {
     fn remove_vm(&self, env_id: &str);
 }
 
-/// `terminal.issueTicket(id)` (the Gemini terminal bridge, src/terminal.rs).
+/// `terminal.issueTicket(id, { login })` (the Gemini terminal bridge, src/terminal.rs).
 #[async_trait]
 pub trait TerminalTickets: Send + Sync {
-    async fn issue_ticket(&self, env_id: &str) -> Result<Value, crate::error::PanelError>;
+    async fn issue_ticket(
+        &self,
+        env_id: &str,
+        login: bool,
+    ) -> Result<Value, crate::error::PanelError>;
 }
 
 /// `deadSlotReaper` (S9): when wired, Gemini auto-stop records go through it.

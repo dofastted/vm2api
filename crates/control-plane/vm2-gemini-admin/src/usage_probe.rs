@@ -102,6 +102,7 @@ pub fn is_usage_probe_target(env: &Value, account_ids: &[String], ignore_whiteli
     }
     if env.get("disabled") == Some(&Value::Bool(true))
         || env.get("schedulable") == Some(&Value::Bool(false))
+        || crate::onboarding::gate(env).is_some()
     {
         return false;
     }

@@ -1262,22 +1262,21 @@ pub struct StateTerminalTickets {
 
 #[async_trait]
 impl TerminalTickets for StateTerminalTickets {
-    async fn issue_ticket(&self, env_id: &str) -> Result<Value, PanelError> {
+    async fn issue_ticket(&self, env_id: &str, login: bool) -> Result<Value, PanelError> {
         let Some(state) = self.state.get() else {
-            return self.bridge.issue_ticket(env_id).await;
+            return self.bridge.issue_ticket(env_id, login).await;
         };
-        self.bridge.check_ticket(env_id).await?;
+        self.bridge.check_ticket(env_id, login).await?;
         match state.tickets.issue(
             vm2_panel::ws::WsKind::GeminiTerminal,
             env_id,
-            Value::Null,
+            vm2_gemini_admin::terminal::ticket_data(login),
             None,
             vm2_jscompat::time::now_millis() as i64,
         ) {
-            Ok((ticket, expires_in)) => Ok(json!({
-                "ticket": ticket,
-                "expires_in": expires_in,
-            })),
+            Ok((ticket, expires_in)) => Ok(vm2_gemini_admin::terminal::ticket_answer(
+                ticket, expires_in, login,
+            )),
             Err(_) => {
                 let mut e = GeminiError::coded("gemini_terminal_limit", 0);
                 e.status = None;
@@ -1503,6 +1502,8 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
 
     let panel = Arc::new(GeminiPanel::new(deps));
     let _ = deferred.set(Arc::clone(&panel));
+    // A committed terminal login starts the post-login onboarding (gate stays up until it passes).
+    terminal.set_on_login_complete(Some(panel.login_complete_hook()));
 
     // Gemini CRAG shop.
     let shop = match (&subscription, &i.shop_auth) {
@@ -1561,11 +1562,11 @@ struct DeferredTargets(Arc<OnceLock<Arc<GeminiPanel>>>);
 
 #[async_trait]
 impl TargetResolver for DeferredTargets {
-    async fn resolve(&self, id: &str) -> Result<Map<String, Value>, PanelError> {
+    async fn resolve(&self, id: &str, login: bool) -> Result<Map<String, Value>, PanelError> {
         let Some(p) = self.0.get() else {
             return Err(PanelError::host("gemini_host_unavailable", 503));
         };
-        PanelTargets(Arc::clone(p)).resolve(id).await
+        PanelTargets(Arc::clone(p)).resolve(id, login).await
     }
 }
 
