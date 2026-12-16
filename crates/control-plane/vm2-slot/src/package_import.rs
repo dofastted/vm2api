@@ -2375,6 +2375,21 @@ pub trait PackageCredentials: Send + Sync {
         opts: &WriteOptions,
         refuse_if_newer: bool,
     ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError>;
+
+    /// Codex packages (`writeCodexPackageCredential`): hand the first account to the shared
+    /// Codex kernel, the single writer of `codex-credentials.json` in ABI 2 shared mode
+    /// (`upsertSharedCodexAccount` + `CredentialPut`). `Ok(true)`: the kernel committed it and
+    /// the commit must not write the file. `Ok(false)`: no shared kernel serves the slot
+    /// (per-slot mode, kernel unavailable), so the commit writes the file itself. Default: no
+    /// shared kernel.
+    fn write_codex(
+        &self,
+        _vm_id: &str,
+        _vm: &JsObject,
+        _account: &JsObject,
+    ) -> Result<bool, PkgError> {
+        Ok(false)
+    }
 }
 
 /// [`PackageCredentials`] without the coordinator's locks: unit tests and offline tools only
@@ -3390,7 +3405,7 @@ impl PackageCommit<'_> {
         }
     }
 
-    /// `writeCredential(projectRoot, id, vm, spec, opts)` (Claude).
+    /// `writeCredential(projectRoot, id, vm, spec, opts)` (Claude and Codex).
     fn write_credential(
         &self,
         id: &str,
@@ -3405,15 +3420,22 @@ impl PackageCommit<'_> {
                 Some(JsValue::Array(items)) => items.clone(),
                 _ => Vec::new(),
             };
-            let cred_path = self.vms_dir().join(id).join("codex-credentials.json");
-            if let Some(parent) = cred_path.parent() {
-                let _ = fs::create_dir_all(parent);
+            // ABI 2 single-writer red line: in shared mode the kernel commits the credential.
+            let via_kernel = match accounts.first().and_then(JsValue::as_object) {
+                Some(first) => self.credentials.write_codex(id, record, first)?,
+                None => false,
+            };
+            if !via_kernel {
+                let cred_path = self.vms_dir().join(id).join("codex-credentials.json");
+                if let Some(parent) = cred_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut doc = JsObject::new();
+                doc.set("accounts", JsValue::Array(accounts.clone()));
+                let text = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(doc)));
+                crate::vm_file::write_atomic_text(&cred_path.to_string_lossy(), &text, Some(0o600))
+                    .map_err(|e| fail("credential_write_failed", &e.to_string()))?;
             }
-            let mut doc = JsObject::new();
-            doc.set("accounts", JsValue::Array(accounts.clone()));
-            let text = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(doc)));
-            crate::vm_file::write_atomic_text(&cred_path.to_string_lossy(), &text, Some(0o600))
-                .map_err(|e| fail("credential_write_failed", &e.to_string()))?;
             if let Some(first) = accounts.first().and_then(JsValue::as_object) {
                 let mut codex = plain(record.get("codex")).cloned().unwrap_or_default();
                 codex.set("has_access", truthy(first.get("access_token")));
@@ -3615,5 +3637,222 @@ fn sync_reseed_nonce(vm: &mut JsObject, mp: &JsObject, clear_when_empty: bool) {
         vm.set("profile_reseed_nonce", n);
     } else if clear_when_empty {
         vm.remove("profile_reseed_nonce");
+    }
+}
+
+#[cfg(test)]
+mod codex_credential_writer_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct NoExit;
+    impl PackageExit for NoExit {
+        fn exists(&self, _: &str) -> bool {
+            unreachable!()
+        }
+        fn find_socks_owner(&self, _: &JsObject) -> Option<Option<String>> {
+            unreachable!()
+        }
+        fn attach_socks(
+            &self,
+            _: &str,
+            _: &JsObject,
+            _: Option<&str>,
+        ) -> Result<(String, bool), (String, String)> {
+            unreachable!()
+        }
+        fn attach_local(&self, _: &str) -> Result<String, (String, String)> {
+            unreachable!()
+        }
+        fn attach_override(&self, _: &str, _: &str) -> Result<String, (String, String)> {
+            unreachable!()
+        }
+        fn attach_allocate(&self, _: &str, _: Option<&str>) -> Result<String, (String, String)> {
+            unreachable!()
+        }
+        fn detach(&self, _: &str) {
+            unreachable!()
+        }
+        fn rollback_create(&self, _: &str, _: Option<&str>) {
+            unreachable!()
+        }
+    }
+
+    struct NoIdentity;
+    impl PackageIdentity for NoIdentity {
+        fn computer_pack(
+            &self,
+            _: &str,
+            _: &str,
+            _: &JsValue,
+            _: &JsValue,
+            _: &str,
+        ) -> Result<JsObject, PkgError> {
+            unreachable!()
+        }
+        fn machine_spec(&self, _: &str) -> JsObject {
+            unreachable!()
+        }
+        fn restore_machine_profile(
+            &self,
+            _: &JsObject,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &str,
+        ) -> Option<JsObject> {
+            unreachable!()
+        }
+        fn project_profile(&self, _: &JsObject, _: &JsObject) -> JsObject {
+            unreachable!()
+        }
+        fn ensure_profile(&self, _: &mut JsObject, _: Option<&str>, _: Option<&str>) {
+            unreachable!()
+        }
+        fn kernel_supports_profile(&self, _: &JsObject) -> bool {
+            unreachable!()
+        }
+        fn sync_claude_profile(&self, _: &JsObject, _: bool) {
+            unreachable!()
+        }
+        fn seed_fresh_home(&self, _: &JsObject) {
+            unreachable!()
+        }
+        fn ensure_slot(&self, _: &str, _: Option<&str>) -> Option<(String, f64)> {
+            unreachable!()
+        }
+        fn lifecycle(&self, _: JsObject) {
+            unreachable!()
+        }
+    }
+
+    /// A shared Codex kernel stand-in: answers `committed` and records what it was handed.
+    struct KernelCredentials {
+        committed: Result<bool, PkgError>,
+        seen: Mutex<Vec<(String, String)>>,
+    }
+    impl PackageCredentials for KernelCredentials {
+        fn write(
+            &self,
+            _: &str,
+            _: &Path,
+            _: &serde_json::Value,
+            _: &WriteOptions,
+            _: bool,
+        ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError> {
+            unreachable!("a Codex package never writes the Claude credential file")
+        }
+        fn write_codex(
+            &self,
+            vm_id: &str,
+            _vm: &JsObject,
+            account: &JsObject,
+        ) -> Result<bool, PkgError> {
+            let at = account
+                .get("access_token")
+                .map(JsValue::to_js_string)
+                .unwrap_or_default();
+            self.seen.lock().unwrap().push((vm_id.to_owned(), at));
+            self.committed.clone()
+        }
+    }
+
+    fn codex_cred() -> JsObject {
+        let mut acct = JsObject::new();
+        acct.set("access_token", "at-pkg");
+        acct.set("refresh_token", "rt-pkg");
+        acct.set("email", "pkg@example.invalid");
+        let mut cred = JsObject::new();
+        cred.set("platform", "openai");
+        cred.set("accounts", JsValue::Array(vec![JsValue::Object(acct)]));
+        cred
+    }
+
+    fn run(
+        committed: Result<bool, PkgError>,
+    ) -> (Result<(), PkgError>, PathBuf, JsObject, KernelCredentials) {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-slot-pkg-codex-{}",
+            crate::lifecycle::power::uuid_v4()
+        ));
+        fs::create_dir_all(root.join("vms")).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let store = crate::vm_file::VmStore::new(
+            root_str.clone(),
+            std::sync::Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+        );
+        let creds = KernelCredentials {
+            committed,
+            seen: Mutex::new(Vec::new()),
+        };
+        let mut record = JsObject::new();
+        record.set("id", "vm-pkg-01");
+        record.set("platform", "openai");
+        store.write("vm-pkg-01", &record).unwrap();
+        let commit = PackageCommit {
+            project_root: &root_str,
+            store: &store,
+            exit: &NoExit,
+            identity: &NoIdentity,
+            credentials: &creds,
+            now_ms: 1_700_000_000_000,
+        };
+        let home = root.join("vms").join("vm-pkg-01").join("cli-home");
+        let out =
+            commit.write_credential("vm-pkg-01", &home, &mut record, &codex_cred(), false, None);
+        let cred_path = root
+            .join("vms")
+            .join("vm-pkg-01")
+            .join("codex-credentials.json");
+        (out, cred_path, record, creds)
+    }
+
+    #[test]
+    fn shared_kernel_commits_the_codex_package_credential_and_the_commit_does_not_write_it() {
+        let (out, cred_path, record, creds) = run(Ok(true));
+        out.unwrap();
+        assert_eq!(
+            *creds.seen.lock().unwrap(),
+            [("vm-pkg-01".to_owned(), "at-pkg".to_owned())]
+        );
+        assert!(
+            !cred_path.exists(),
+            "single writer: the kernel owns codex-credentials.json"
+        );
+        let codex = plain(record.get("codex")).unwrap();
+        assert!(truthy(codex.get("has_access")) && truthy(codex.get("has_refresh")));
+        assert_eq!(
+            codex.get("source").map(JsValue::to_js_string).as_deref(),
+            Some("vm_package_import")
+        );
+        let _ = fs::remove_dir_all(cred_path.ancestors().nth(3).unwrap());
+    }
+
+    #[test]
+    fn without_a_shared_kernel_the_commit_writes_the_codex_package_credential() {
+        let (out, cred_path, _record, creds) = run(Ok(false));
+        out.unwrap();
+        assert_eq!(creds.seen.lock().unwrap().len(), 1);
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cred_path).unwrap()).unwrap();
+        assert_eq!(doc["accounts"][0]["access_token"], "at-pkg");
+        let _ = fs::remove_dir_all(cred_path.ancestors().nth(3).unwrap());
+    }
+
+    #[test]
+    fn a_kernel_refusal_fails_the_import_and_writes_nothing() {
+        let refusal = PkgError {
+            status: 409,
+            code: "generation_conflict".into(),
+            message: "conflict".into(),
+        };
+        let (out, cred_path, record, _creds) = run(Err(refusal.clone()));
+        assert_eq!(out.unwrap_err(), refusal);
+        assert!(!cred_path.exists());
+        assert!(
+            record.get("codex").is_none(),
+            "no credential mirrored on failure"
+        );
+        let _ = fs::remove_dir_all(cred_path.ancestors().nth(3).unwrap());
     }
 }

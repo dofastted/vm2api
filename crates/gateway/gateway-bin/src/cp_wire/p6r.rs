@@ -1614,7 +1614,7 @@ pub struct P6Runtime {
     proxies_view: PoolProxies,
     package_exit: vm2_hostports::package_exit::ControllerPackageExit,
     package_identity: vm2_slot::identity::source::IdentityPackage,
-    package_credentials: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
+    package_credentials: GatewayPackageCredentials,
     create_env: Arc<vm2_slot::identity::source::IdentityCreateEnv>,
     /// The Gemini host (`listGeminiEnvs` for `/suppliers`), set once the Gemini panel exists.
     pub gemini_host: OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>,
@@ -1711,9 +1711,13 @@ impl P6Runtime {
             store: i.store.clone(),
             routing: host.routing.clone(),
         };
-        let package_credentials = vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials(
-            i.slots.refresh.clone(),
-        );
+        let package_credentials = GatewayPackageCredentials {
+            claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials(
+                i.slots.refresh.clone(),
+            ),
+            codex_supervisor: i.codex_cred.codex_supervisor.clone(),
+            routing: i.codex_cred.routing.clone(),
+        };
         Arc::new(Self {
             proxies_view: PoolProxies(i.slots.proxies.clone()),
             package_credentials,
@@ -2439,6 +2443,74 @@ impl SlotSchedRuntime for P6Runtime {
             "credential_ended" => vm2_slot::lifecycle::LifecycleSink::credential_ended(&sink, o),
             _ => vm2_slot::lifecycle::LifecycleSink::record_event(&sink, o),
         }
+    }
+}
+
+/// The package commit's credential writer: Claude through the refresh coordinator (SAFEFIX
+/// M3), Codex through the shared Codex kernel (ABI 2 single writer of
+/// `codex-credentials.json`, Node `writeCodexPackageCredential`).
+struct GatewayPackageCredentials {
+    claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
+    codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
+    routing: Arc<vm2_panel::routing::RoutingRuntime>,
+}
+
+impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials {
+    fn write(
+        &self,
+        vm_id: &str,
+        home: &std::path::Path,
+        credential: &Value,
+        opts: &vm2_oauth::credfile::WriteOptions,
+        refuse_if_newer: bool,
+    ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError> {
+        self.claude
+            .write(vm_id, home, credential, opts, refuse_if_newer)
+    }
+
+    fn write_codex(
+        &self,
+        vm_id: &str,
+        vm: &JsObject,
+        account: &JsObject,
+    ) -> Result<bool, vm2_slot::package_import::PkgError> {
+        let pkg_err =
+            |status: u16, code: &str, message: String| vm2_slot::package_import::PkgError {
+                status: if (400..600).contains(&status) {
+                    status
+                } else {
+                    502
+                },
+                code: code.to_owned(),
+                message,
+            };
+        let vm_val = to_serde(&JsValue::Object(vm.clone()));
+        let account = match to_serde(&JsValue::Object(account.clone())) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let routing = self.routing.current();
+        let fut = self
+            .codex_supervisor
+            .import_package_credential(&vm_val, &routing, &account);
+        // The commit is synchronous on the slot queue; the kernel call needs the gateway's
+        // multi-thread runtime (it may start the shared daemon, which must outlive this call).
+        let out = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| h.block_on(fut))
+            }
+            _ => {
+                return Err(pkg_err(
+                    503,
+                    "codex_kernel_unavailable",
+                    "codex package import needs the gateway runtime".to_owned(),
+                ));
+            }
+        };
+        out.map_err(|e| {
+            tracing::error!(vm_id = %vm_id, error = %e, "codex package credential import through the shared kernel failed");
+            pkg_err(e.status, &e.code, e.message)
+        })
     }
 }
 

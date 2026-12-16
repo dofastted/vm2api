@@ -1227,6 +1227,35 @@ impl CodexKernelSupervisor {
         }
     }
 
+    /// A package import's Codex credential (`writeCodexPackageCredential`): in shared mode the
+    /// kernel commits it (`push_shared_credential`) → `Ok(true)`. `Ok(false)` = nothing serves the
+    /// slot from a shared kernel (per-slot mode; kernel unavailable or the account could not be
+    /// registered, as in `commit_codex_tokens`), so the caller writes the file itself; any
+    /// other kernel error is returned and nothing is written.
+    pub async fn import_package_credential(
+        &self,
+        vm: &Value,
+        routing: &Value,
+        account: &Map<String, Value>,
+    ) -> Result<bool, CodexKernelOpError> {
+        if self.mode() != CodexKernelMode::Shared {
+            return Ok(false);
+        }
+        match self.push_shared_credential(vm, routing, account).await {
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.code.as_str(),
+                    "codex_kernel_unavailable" | "codex_account_upsert_failed"
+                ) =>
+            {
+                tracing::warn!(error = %e, "codex shared kernel unavailable; package import writes codex-credentials.json directly");
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Import or replace `vm`'s credential through the shared daemon, the single writer of
     /// `codex-credentials.json` (`PUT /internal/v1/accounts/{ref}/credential`, 0.5.9
     /// `CredentialPut { env_generation, credential, expected_credential_generation }`).
@@ -3813,6 +3842,56 @@ finally:
         .as_object()
         .cloned()
         .unwrap()
+    }
+
+    /// Package import (`writeCodexPackageCredential`): shared mode hands the credential to the
+    /// kernel, which writes the file; per-slot mode leaves the write to the commit.
+    #[tokio::test]
+    async fn package_import_credential_goes_through_the_shared_kernel() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+        let root_guard = short_test_root("pkg");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+        let routing = json!({});
+        let vm = json!({"id": "vm-pkg-01", "enabled": true, "proxy": {"url": "socks5h://127.0.0.1:1080"}});
+
+        let mut per_slot = CodexKernelSupervisor::new(root.clone());
+        per_slot.mode = CodexKernelMode::PerSlot;
+        assert!(
+            !per_slot
+                .import_package_credential(&vm, &routing, &test_credential("at-pkg"))
+                .await
+                .unwrap(),
+            "per-slot mode: the commit writes the file"
+        );
+        let cred_path = per_slot.per_slot_paths("vm-pkg-01").cred_path;
+        assert!(!cred_path.exists(), "per-slot mode does not touch the file");
+
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
+        supervisor.mode = CodexKernelMode::Shared;
+        supervisor.bin_override = Some(bin.clone());
+        assert!(
+            supervisor
+                .import_package_credential(&vm, &routing, &test_credential("at-pkg"))
+                .await
+                .expect("shared import"),
+            "shared mode: the kernel committed the credential"
+        );
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&cred_path).unwrap()).unwrap();
+        assert_eq!(doc["kin_credential_generation"], json!(1));
+        assert_eq!(doc["accounts"][0]["access_token"], json!("at-pkg"));
+
+        // A credential the kernel refuses is an error, never a silent direct write.
+        let mut bad = test_credential("x");
+        bad.remove("access_token");
+        let err = supervisor
+            .import_package_credential(&vm, &routing, &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        supervisor.stop_shared_codex_kernel().await;
     }
 
     /// The shared-mode account protocol against the 0.5.9 contract: unknown account is registered
