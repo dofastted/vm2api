@@ -35,6 +35,33 @@ pub struct CodexOut {
     pub auto_tier_part: Option<String>,
 }
 
+fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
+    let id = vm
+        .pointer("/codex/chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    use sha2::{Digest, Sha256};
+    Some(format!("openai:{:x}", Sha256::digest(id.as_bytes())))
+}
+
+/// Resolve the daily-session `account_key` for a Codex VM, matching `DailySessionLedger::account_key`:
+/// hashed `openai:<sha256(codex.chatgpt_account_id)>` when present, otherwise `codex_vm:<vm.id>`.
+pub fn resolve_codex_account_session_key(vm: &Value) -> String {
+    if let Some(key) = codex_chatgpt_account_session_key(vm) {
+        return key;
+    }
+    let id = prop(Some(vm), "id");
+    if truthy(id) {
+        let id_str = to_js_string(id);
+        let trimmed = js_trim(&id_str);
+        if !trimmed.is_empty() {
+            return format_node_key("codex_vm", trimmed);
+        }
+    }
+    String::new()
+}
+
 /// `isCodexVm(vm)` (vm/vm-kind.mjs:57).
 pub fn is_codex_vm(vm: &Value) -> bool {
     vm2_sched_helpers::slot::kind::is_codex_vm(&vm2_sched_helpers::slot::json_bridge::from_serde(
@@ -1087,14 +1114,7 @@ pub fn build_codex_node(
     node.insert("protocol".into(), json!("openai"));
     node.insert("owner_id".into(), json!(owner));
     node.insert("plan_tier".into(), codex_plan_tier(vm));
-    if let Some(id) = vm
-        .pointer("/codex/chatgpt_account_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        use sha2::{Digest, Sha256};
-        let key = format!("openai:{:x}", Sha256::digest(id.as_bytes()));
+    if let Some(key) = codex_chatgpt_account_session_key(vm) {
         node.insert("account_session_key".into(), json!(key));
     }
     node.insert(
@@ -1220,6 +1240,7 @@ pub fn codex_telemetry_update(
     external_in_flight: f64,
     omit_dynamic_quota: bool,
     ctx: &SlotCtx<'_>,
+    daily_sessions_used: Option<u32>,
 ) -> Option<Value> {
     if !truthy(prop(Some(raw_vm), "id")) || !is_codex_vm(raw_vm) {
         return None;
@@ -1309,6 +1330,9 @@ pub fn codex_telemetry_update(
         "model_allowlist".into(),
         json!(normalize_model_allowlist(vm)),
     );
+    if let Some(used) = daily_sessions_used {
+        m.insert("daily_sessions_used".into(), json!(used));
+    }
     if !omit_dynamic_quota {
         let q = codex_quota_details(vm, acct);
         // `newSessionsBlocked = !codex && dailyGateFailClosed`.
@@ -1425,5 +1449,83 @@ mod codex_credits_tests {
         )
         .expect("stale credits");
         assert!(!stale.has_spendable_credits);
+    }
+
+    #[test]
+    fn codex_account_session_key_and_telemetry_daily_sessions_used() {
+        let vm_with_acct = json!({
+            "id": "cx-1",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true,
+            "codex": { "chatgpt_account_id": "acct-codex-99" }
+        });
+        let key = resolve_codex_account_session_key(&vm_with_acct);
+        assert!(key.starts_with("openai:"));
+        // Must match build_codex_node's account_session_key identically (SSOT).
+        assert_eq!(
+            Some(key.as_str()),
+            codex_chatgpt_account_session_key(&vm_with_acct).as_deref()
+        );
+
+        let vm_fallback = json!({
+            "id": "cx-2",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true
+        });
+        assert_eq!(
+            resolve_codex_account_session_key(&vm_fallback),
+            "codex_vm:cx-2"
+        );
+
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now: 1_700_000_000_000.0,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+        let upd_with = codex_telemetry_update(
+            &vm_with_acct,
+            None,
+            None,
+            1_700_000_000_000.0,
+            true,
+            false,
+            0.0,
+            true,
+            &ctx,
+            Some(7),
+        )
+        .expect("codex update");
+        assert_eq!(upd_with["daily_sessions_used"], json!(7));
+
+        let upd_none = codex_telemetry_update(
+            &vm_with_acct,
+            None,
+            None,
+            1_700_000_000_000.0,
+            true,
+            false,
+            0.0,
+            true,
+            &ctx,
+            None,
+        )
+        .expect("codex update");
+        assert!(upd_none.get("daily_sessions_used").is_none());
     }
 }

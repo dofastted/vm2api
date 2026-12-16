@@ -8,8 +8,8 @@
 //! the master key, `x-kin-vm` pin and `x-kin-health-real: 1` (Node `runVmTestChat` loopback). They
 //! are strictly serial across models, slots and platforms (`enqueueSerial`). Google keeps Node's
 //! bookkeeping (catalog, snapshots); its probe request is a [`HealthWorld`] call owned by G7.
-//! OpenAI / Codex is dropped with the platform (DIFFERENCES S9-10): its block is normalized and
-//! reported like Node but never probed on a timer.
+//! OpenAI / Codex is scheduled and probed alongside Anthropic (`health-probe:openai`), using
+//! [`HealthWorld::gpt_models`] for `all_models: true` expansion and [`HealthWorld::run_chat`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -498,7 +498,7 @@ pub fn normalize_config(policy: &ModelPolicy, raw: Option<&Value>) -> Value {
         "vm_ids": a_vm_ids,
     });
 
-    // openai (normalized and reported; never probed — S9-10)
+    // openai
     let o = obj(g("openai")).filter(|v| !v.is_null());
     let og = |k: &str| o.and_then(|s| s.get(k));
     let o_models = platform_models(
@@ -706,7 +706,7 @@ fn auth_park(s: &str) -> bool {
     .any(|p| l.contains(p))
 }
 
-/// `isHealthProbeTarget(vm, now)` (Codex runtime merge dropped with the platform).
+/// `isHealthProbeTarget(vm, now)` (supports both Claude and Codex/OpenAI slots).
 fn is_target(vm: &Value, now: f64) -> bool {
     use vm2_panel::handlers::slots::summary::{
         active_hours_of, evaluate_active_hours, has_access_presence, has_refresh_presence,
@@ -721,6 +721,7 @@ fn is_target(vm: &Value, now: f64) -> bool {
     }
     let grant = [
         path(Some(vm), &["claude", "refresh_error"]),
+        path(Some(vm), &["codex", "refresh_error"]),
         vm.get("refresh_error"),
         vm.get("schedule_disabled_reason"),
     ]
@@ -755,6 +756,20 @@ fn is_target(vm: &Value, now: f64) -> bool {
     let hours = active_hours_of(vm);
     if !hours.is_null() && !evaluate_active_hours(&hours, now, vm.get("timezone")).0 {
         return false;
+    }
+    if vm_platform(vm) == "openai" {
+        if let Some(c) = vm.get("codex").filter(|c| truthy(Some(c))) {
+            let has_accounts = c
+                .get("accounts")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            return has_access_presence(Some(c))
+                || has_refresh_presence(Some(c))
+                || truthy(c.get("has_token"))
+                || truthy(c.get("has_refresh"))
+                || has_accounts;
+        }
+        return truthy(vm.get("has_token")) || truthy(vm.get("has_refresh"));
     }
     if let Some(c) = vm.get("claude").filter(|c| truthy(Some(c))) {
         return has_access_presence(Some(c)) || has_refresh_presence(Some(c));
@@ -1016,12 +1031,62 @@ fn js_locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     key(a).cmp(&key(b))
 }
 
-/// `resolvePlatformProbeModels(platform, cfg, { geminiCatalog })`.
-pub fn resolve_probe_models(
+/// `listPlatformCatalogModels('openai')` over `listGptPolicyModels()` (`health-probe.mjs:1541-1567`).
+pub fn openai_catalog(policy: &ModelPolicy, gpt_models: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for item in gpt_models {
+        let id = if let Some(s) = item.as_str() {
+            trim(s).to_owned()
+        } else {
+            trim(&str_or_empty(item.get("id"))).to_owned()
+        };
+        if id.is_empty() {
+            continue;
+        }
+        if item.is_object() && item.get("enabled") == Some(&Value::Bool(false)) {
+            continue;
+        }
+        let key = canonical_key(policy, "openai", &id);
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let label = if item.is_object() {
+            [item.get("display_name"), item.get("label")]
+                .iter()
+                .copied()
+                .find(|v| truthy(*v))
+                .flatten()
+                .cloned()
+                .unwrap_or_else(|| json!(id))
+        } else {
+            json!(id)
+        };
+        let family = if item.is_object() {
+            item.get("family")
+                .filter(|v| truthy(Some(v)))
+                .cloned()
+                .unwrap_or_else(|| json!("codex"))
+        } else {
+            json!("codex")
+        };
+        out.push(json!({
+            "id": id,
+            "label": label,
+            "family": family,
+        }));
+    }
+    out
+}
+
+/// `resolvePlatformProbeModels(platform, cfg, { geminiCatalog, gptModels })`.
+pub fn resolve_probe_models_with_gpt(
     policy: &ModelPolicy,
     platform: &str,
     cfg: &Value,
     gemini_catalog: Option<&Value>,
+    gpt_models: &[Value],
 ) -> Vec<String> {
     let p = normalize_platform(platform);
     let pc = platform_cfg(cfg, p);
@@ -1031,7 +1096,11 @@ pub fn resolve_probe_models(
                 .iter()
                 .map(|v| string(v.get("id")))
                 .collect(),
-            // OpenAI policy / Gemini policy catalogs are not ported (platforms owned elsewhere).
+            "openai" => openai_catalog(policy, gpt_models)
+                .iter()
+                .map(|v| string(v.get("id")))
+                .collect(),
+            // Gemini policy catalog expansion is owned by G7.
             _ => Vec::new(),
         };
     }
@@ -1055,6 +1124,16 @@ pub fn resolve_probe_models(
         };
     }
     Vec::new()
+}
+
+/// `resolvePlatformProbeModels(platform, cfg, { geminiCatalog })` (convenience wrapper without GPT catalog).
+pub fn resolve_probe_models(
+    policy: &ModelPolicy,
+    platform: &str,
+    cfg: &Value,
+    gemini_catalog: Option<&Value>,
+) -> Vec<String> {
+    resolve_probe_models_with_gpt(policy, platform, cfg, gemini_catalog, &[])
 }
 
 // ---- snapshots -------------------------------------------------------------------------------
@@ -1213,6 +1292,10 @@ pub trait HealthWorld: Send + Sync {
     }
     /// The model policy (`getModelPolicy()`).
     fn policy(&self) -> Arc<ModelPolicy>;
+    /// `listGptPolicyModels()` for `platform: "openai"` (`all_models: true` expansion).
+    fn gpt_models(&self) -> Vec<Value> {
+        Vec::new()
+    }
 }
 
 struct Inner {
@@ -1317,10 +1400,6 @@ impl HealthProbeMonitor {
             return None;
         }
         if p == "google" && !self.world.has_gemini() {
-            return None;
-        }
-        if p == "openai" {
-            // S9-10: Codex / GPT probes are not scheduled.
             return None;
         }
         Some((number(pc.get("interval_sec")) * 1000.0) as i64)
@@ -1721,7 +1800,12 @@ impl HealthProbeMonitor {
         let cfg = self.config();
         let pc = platform_cfg(&cfg, p).clone();
         let models = if single.is_empty() {
-            resolve_probe_models(&policy, p, &cfg, None)
+            let gpt_models = if p == "openai" {
+                self.world.gpt_models()
+            } else {
+                Vec::new()
+            };
+            resolve_probe_models_with_gpt(&policy, p, &cfg, None, &gpt_models)
         } else {
             vec![single.to_owned()]
         };
@@ -2300,6 +2384,7 @@ impl vm2_slotjobs::misc::HealthProbePort for HealthProbeMonitor {
         Box::pin(async move {
             let name = match p {
                 vm2_slotjobs::misc::ProbePlatform::Anthropic => "anthropic",
+                vm2_slotjobs::misc::ProbePlatform::OpenAi => "openai",
                 vm2_slotjobs::misc::ProbePlatform::Google => "google",
             };
             let _ = self.run_platform_probe(name, "", false).await;
@@ -2309,6 +2394,9 @@ impl vm2_slotjobs::misc::HealthProbePort for HealthProbeMonitor {
         Some(match p {
             vm2_slotjobs::misc::ProbePlatform::Anthropic => {
                 HealthProbeMonitor::schedule(self, "anthropic")
+            }
+            vm2_slotjobs::misc::ProbePlatform::OpenAi => {
+                HealthProbeMonitor::schedule(self, "openai")
             }
             vm2_slotjobs::misc::ProbePlatform::Google => {
                 HealthProbeMonitor::schedule(self, "google")
@@ -2320,6 +2408,7 @@ impl vm2_slotjobs::misc::HealthProbePort for HealthProbeMonitor {
             self,
             match p {
                 vm2_slotjobs::misc::ProbePlatform::Anthropic => "anthropic",
+                vm2_slotjobs::misc::ProbePlatform::OpenAi => "openai",
                 vm2_slotjobs::misc::ProbePlatform::Google => "google",
             },
         )
@@ -2359,5 +2448,144 @@ impl HealthProbeMonitor {
             .get_mut(p)
             .unwrap()
             .set(key.to_owned(), snap);
+    }
+}
+
+#[cfg(test)]
+mod openai_health_probe_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vm2_slotjobs::misc::{HealthProbePort, ProbePlatform};
+
+    struct MockOpenAiWorld {
+        policy: Arc<ModelPolicy>,
+        targets: Vec<Value>,
+        gpt_models: Vec<Value>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl HealthWorld for MockOpenAiWorld {
+        fn list_targets(&self) -> Vec<Value> {
+            self.targets.clone()
+        }
+
+        fn run_chat<'a>(
+            &'a self,
+            vm: &'a Value,
+            real: &'a Value,
+        ) -> BoxFut<'a, Result<Value, String>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let model = real["model"].as_str().unwrap_or("");
+                let vm_id = vm["id"].as_str().unwrap_or("");
+                Ok(json!({
+                    "ok": true,
+                    "status": 200,
+                    "vm_id": vm_id,
+                    "model": model,
+                    "text": "pong",
+                    "body": {
+                        "id": format!("resp_{model}"),
+                        "model": model,
+                        "content": [{ "type": "text", "text": "pong" }],
+                    }
+                }))
+            })
+        }
+
+        fn policy(&self) -> Arc<ModelPolicy> {
+            self.policy.clone()
+        }
+
+        fn gpt_models(&self) -> Vec<Value> {
+            self.gpt_models.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_platform_schedules_expands_all_models_and_probes_codex_slots() {
+        let policy = Arc::new(ModelPolicy::new(json!({ "models": {} })));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let world = Arc::new(MockOpenAiWorld {
+            policy: policy.clone(),
+            targets: vec![
+                // Valid Codex slot with codex access_token
+                json!({
+                    "id": "codex-slot-1",
+                    "platform": "openai",
+                    "codex_kernel": true,
+                    "status": "running",
+                    "schedulable": true,
+                    "codex": { "access_token": "tok-1" }
+                }),
+                // Revoked Codex slot must be filtered out by is_target
+                json!({
+                    "id": "codex-slot-revoked",
+                    "platform": "openai",
+                    "codex_kernel": true,
+                    "status": "running",
+                    "schedulable": true,
+                    "codex": {
+                        "access_token": "tok-2",
+                        "refresh_error": "oauth_revoked"
+                    }
+                }),
+                // Claude slot must not be picked for openai probe
+                json!({
+                    "id": "claude-slot-1",
+                    "status": "running",
+                    "schedulable": true,
+                    "claude": { "access_token": "claude-tok" }
+                }),
+            ],
+            gpt_models: vec![
+                json!({ "id": "gpt-5.4", "display_name": "GPT-5.4", "family": "codex", "enabled": true }),
+                json!({ "id": "gpt-5.4-mini", "display_name": "GPT-5.4 Mini", "family": "codex", "enabled": true }),
+                json!({ "id": "gpt-5.3-codex", "display_name": "GPT-5.3 Codex", "family": "codex", "enabled": false }),
+            ],
+            calls: calls.clone(),
+        });
+
+        let cfg = json!({
+            "realtime_probe": true,
+            "run_on_start": true,
+            "openai": {
+                "enabled": true,
+                "interval_sec": 180,
+                "all_models": true
+            }
+        });
+        let monitor = HealthProbeMonitor::new(world, Some(&cfg), Arc::new(|| 1_700_000_000_000));
+
+        // 1. Scheduling is enabled for OpenAI both directly and via HealthProbePort
+        assert_eq!(monitor.schedule("openai"), Some(180_000));
+        assert_eq!(
+            HealthProbePort::schedule(monitor.as_ref(), ProbePlatform::OpenAi),
+            Some(Some(180_000))
+        );
+
+        // 2. all_models=true expands enabled GPT catalog models
+        let norm_cfg = monitor.config();
+        let expanded = resolve_probe_models_with_gpt(
+            &policy,
+            "openai",
+            &norm_cfg,
+            None,
+            &monitor.world.gpt_models(),
+        );
+        assert_eq!(expanded, vec!["gpt-5.4", "gpt-5.4-mini"]);
+
+        // 3. Real probe runs against codex-slot-1 and populates openai snapshot view
+        let snap = monitor.run_real_probe("openai", "").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(snap["platform"], "openai");
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["total_models"], 2);
+        assert_eq!(snap["ok_models"], 2);
+        assert_eq!(snap["failed_models"], 0);
+        let models = snap["models"].as_array().expect("models array");
+        assert_eq!(models[0]["vm_id"], "codex-slot-1");
+        assert_eq!(models[0]["model"], "gpt-5.4");
+        assert_eq!(models[1]["model"], "gpt-5.4-mini");
     }
 }

@@ -3237,7 +3237,7 @@ impl SlotOpsRuntime for P6Runtime {
             .await;
         claude_reset_answer(vm_id, r, "claude-reset-redeem")
     }
-    async fn test_models(&self, vm_id: &str, platform: &str, _refresh: bool) -> Value {
+    async fn test_models(&self, vm_id: &str, platform: &str, refresh: bool) -> Value {
         let slot_kind = if !vm_id.is_empty() {
             self.slots.vm_store.read(vm_id).ok().flatten().map(|vm| {
                 if vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)) {
@@ -3249,24 +3249,51 @@ impl SlotOpsRuntime for P6Runtime {
         } else {
             None
         };
-        let kind = slot_kind.unwrap_or(platform);
-        match kind {
-            "openai" | "codex" | "gpt" => json!({
-                "platform": "openai",
-                "models": self.gpt_policy.models(),
-            }),
+        let kind_raw = slot_kind.unwrap_or(platform);
+        let kind_norm = kind_raw.trim().to_ascii_lowercase();
+        match kind_norm.as_str() {
+            "openai" | "codex" | "gpt" | "chatgpt" => {
+                let mut source = "policy";
+                if refresh {
+                    let routing = (self.host.routing)();
+                    let (data_dir, http_client) = match self.test_chat.get() {
+                        Some(shared) => (shared.data_dir.clone(), shared.http_client.clone()),
+                        None => (self.host.project_root.join("data"), reqwest::Client::new()),
+                    };
+                    if crate::cp_routes::codex_catalog::refresh_codex_catalog_for_test_models(
+                        &self.slots.vm_store,
+                        &self.host.project_root,
+                        &data_dir,
+                        &routing,
+                        &self.gpt_policy,
+                        &http_client,
+                        vm_id,
+                    )
+                    .await
+                    {
+                        source = "chatgpt";
+                    }
+                }
+                vm2_panel::handlers::slots::lifecycle_view::test_models_view_with_gpt(
+                    "openai",
+                    &json!([]),
+                    &json!([]),
+                    &self.gpt_policy.models(),
+                    source,
+                )
+            }
             "google" | "gemini" => match self.models.get() {
                 Some(m) => json!({ "platform": "google", "models": m.gemini_models() }),
                 None => json!({ "platform": "google", "models": [] }),
             },
             _ => match self.models.get() {
                 Some(m) => vm2_panel::handlers::slots::lifecycle_view::test_models_view(
-                    kind,
+                    kind_raw,
                     &m.official_models(),
                     &m.claude_models(),
                 ),
                 None => vm2_panel::handlers::slots::lifecycle_view::test_models_view(
-                    kind,
+                    kind_raw,
                     &json!([]),
                     &json!([]),
                 ),
