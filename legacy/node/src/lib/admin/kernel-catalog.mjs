@@ -51,9 +51,17 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.17-crag-6.0.28',
+    label:
+      '6.0.28（推荐）对齐 CC 2.1.337 1:1 线协议、上下文压缩与伴生 PTY 原生 TUI 遥测（crag#109，联动 #4377/#4378），密钥零轮换',
+    size: 204283760,
+    manifestSha256: 'b26cc5bff45309af9088ec7c856314d329e17217a6ef8a7d41574bc466ad9d10',
+    sha256: 'f2c0efe1b08d9a0f6080b569b2036113c1ec4480ff4d75d4d029b5f342893532',
+  },
+  {
     tag: 'payload-2026.12.16-crag-6.0.27',
     label:
-      '6.0.27（推荐）修复 # Environment 型号句带点版本号截断（#4153）与 count_tokens 剥离 tool-provenance beta（#4056，crag#108），密钥零轮换',
+      '6.0.27 修复 # Environment 型号句带点版本号截断（#4153）与 count_tokens 剥离 tool-provenance beta（#4056，crag#108），密钥零轮换',
     size: 204074693,
     manifestSha256: '23adada8ffff388fad10cd059a808a1741311cf7d9867b5714916566c3bd7a0f',
     sha256: '90c95ad027778b19fd44a222540e13731cbb7feba5c6ecd6d92f755cca9f8e0f',
