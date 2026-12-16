@@ -961,20 +961,53 @@ pub fn parse_vm_runtime_record(
         .map(CompactString::from);
 
     let proxy_url = obj.get("proxy").and_then(|p| {
-        p.get("url")
+        if let Some(raw_url) = p
+            .get("url")
             .or_else(|| p.get("raw"))
             .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .or_else(|| {
-                let host = p.get("host")?.as_str()?;
-                let port = p.get("port")?.as_u64()?;
-                let scheme = p
-                    .get("protocol")
-                    .or_else(|| p.get("scheme"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("socks5");
-                Some(format!("{scheme}://{host}:{port}"))
-            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if raw_url.len() >= 9 && raw_url[..9].eq_ignore_ascii_case("socks5://") {
+                return Some(format!("socks5h://{}", &raw_url[9..]));
+            }
+            if raw_url.len() >= 10 && raw_url[..10].eq_ignore_ascii_case("socks5h://") {
+                return Some(format!("socks5h://{}", &raw_url[10..]));
+            }
+            return Some(raw_url.to_owned());
+        }
+        let host = p.get("host")?.as_str()?.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let port = p.get("port").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })?;
+        if port == 0 {
+            return None;
+        }
+        let raw_scheme = p
+            .get("protocol")
+            .or_else(|| p.get("scheme"))
+            .or_else(|| p.get("type"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("socks5h");
+        let scheme = if raw_scheme.eq_ignore_ascii_case("http") {
+            "http"
+        } else if raw_scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            "socks5h"
+        };
+        let formatted_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        Some(format!("{scheme}://{formatted_host}:{port}"))
     });
 
     // Matches `src/lib/vm/proxy-policy.mjs` (`!proxyBlockedReason(vm.proxy)`):
@@ -2087,6 +2120,61 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_normalizes_socks5_proxy_urls_to_socks5h() {
+        let root = Path::new("/tmp/gateway-store-proxy-norm-test");
+        let cases = [
+            (
+                serde_json::json!({
+                    "id": "vm-url-socks5",
+                    "proxy": { "id": "px-1", "url": "socks5://alice:p%40ss@1.2.3.4:1080" }
+                }),
+                Some("socks5h://alice:p%40ss@1.2.3.4:1080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-url-upper-socks5",
+                    "proxy": { "url": "SOCKS5://[2001:db8::1]:1080" }
+                }),
+                Some("socks5h://[2001:db8::1]:1080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-host-port-default",
+                    "proxy": { "host": "1.2.3.4", "port": 1080 }
+                }),
+                Some("socks5h://1.2.3.4:1080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-host-port-socks5-ipv6",
+                    "proxy": { "host": "2001:db8::1", "port": 1080, "scheme": "socks5" }
+                }),
+                Some("socks5h://[2001:db8::1]:1080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-http-preserved",
+                    "proxy": { "url": "http://127.0.0.1:8080" }
+                }),
+                Some("http://127.0.0.1:8080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-https-preserved",
+                    "proxy": { "host": "proxy.example.com", "port": 8443, "protocol": "https" }
+                }),
+                Some("https://proxy.example.com:8443"),
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let rec = parse_vm_runtime_record(root, &raw, &serde_json::json!({}))
+                .expect("vm record parses");
+            assert_eq!(rec.proxy_url.as_deref(), expected, "raw={raw}");
+        }
     }
 
     const CRED_V1: &str = r#"{"t":"v1"}"#;

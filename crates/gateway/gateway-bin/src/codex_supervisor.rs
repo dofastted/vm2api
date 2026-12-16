@@ -3216,4 +3216,112 @@ finally:
             .await
             .expect("real per-slot stop failed");
     }
+
+    #[test]
+    fn build_shared_account_spec_normalizes_socks5_proxy_urls_and_local_egress() {
+        let root_guard = short_test_root("spec-proxy");
+        let supervisor = CodexKernelSupervisor::new(root_guard.0.clone());
+        let routing = json!({});
+
+        let cases = [
+            (
+                "vm-socks5-url",
+                json!({
+                    "id": "vm-socks5-url",
+                    "proxy": { "url": "socks5://alice:s3cr%40t@proxy.example.com:1080" }
+                }),
+                "socks5h://alice:s3cr%40t@proxy.example.com:1080",
+                true,
+            ),
+            (
+                "vm-socks5-host-port",
+                json!({
+                    "id": "vm-socks5-host-port",
+                    "proxy": {
+                        "host": "2001:DB8::1",
+                        "port": 1080,
+                        "scheme": "SOCKS5",
+                        "username": "u1",
+                        "password": "p@1"
+                    }
+                }),
+                "socks5h://u1:p%401@[2001:db8::1]:1080",
+                true,
+            ),
+            (
+                "vm-http-url",
+                json!({
+                    "id": "vm-http-url",
+                    "proxy": { "url": "http://10.0.0.2:8080" }
+                }),
+                "http://10.0.0.2:8080",
+                true,
+            ),
+            (
+                "vm-local-egress",
+                json!({
+                    "id": "vm-local-egress",
+                    "proxy": { "id": "px-local", "host": "local", "port": 0 }
+                }),
+                "",
+                false,
+            ),
+        ];
+
+        for (_name, vm, expected_url, expected_required) in cases {
+            let spec = supervisor.build_shared_account_spec(&vm, &routing);
+            assert_eq!(
+                spec.get("proxy_url").and_then(Value::as_str),
+                Some(expected_url),
+                "unexpected proxy_url for {vm}"
+            );
+            assert_eq!(
+                spec.get("proxy_required").and_then(Value::as_bool),
+                Some(expected_required),
+                "unexpected proxy_required for {vm}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn per_slot_start_normalizes_socks5_proxy_url_in_codex_kernel_json() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+        let root_guard = short_test_root("slot-proxy");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+
+        let mut supervisor = CodexKernelSupervisor::new(root);
+        supervisor.mode = CodexKernelMode::PerSlot;
+        supervisor.bin_override = Some(bin);
+
+        let vm = json!({
+            "id": "vm-slot-socks5",
+            "proxy": { "url": "socks5://user:p%40ss@127.0.0.1:1080" }
+        });
+        let routing = json!({});
+
+        let _handle = supervisor
+            .ensure_per_slot_codex_kernel(&vm, &routing)
+            .await
+            .expect("per-slot kernel with socks5 proxy must start");
+        let cfg_raw: Value = serde_json::from_str(
+            &fs::read_to_string(&supervisor.per_slot_paths("vm-slot-socks5").cfg_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_raw.get("proxy_url").and_then(Value::as_str),
+            Some("socks5h://user:p%40ss@127.0.0.1:1080")
+        );
+        assert_eq!(
+            cfg_raw.get("proxy_required").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        supervisor
+            .stop_per_slot_codex_kernel("vm-slot-socks5")
+            .await
+            .unwrap();
+    }
 }
