@@ -7269,6 +7269,7 @@ fn parse_anthropic_usage(usage_obj: &Map<String, Value>) -> Option<FlatUsage> {
         cache_creation_1h_tokens,
         reasoning_tokens,
         web_search_requests,
+        ..FlatUsage::default()
     })
 }
 
