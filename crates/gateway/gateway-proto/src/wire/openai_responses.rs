@@ -4076,15 +4076,24 @@ fn build_responses_usage_json(u: &FlatUsage) -> Value {
     let prompt = input + cached;
     let output = u.output_tokens.unwrap_or(0);
     let reasoning = u.reasoning_tokens.unwrap_or(0);
+    let mut input_details = Map::new();
+    input_details.insert("cached_tokens".to_owned(), Value::Number(cached.into()));
+    if let Some(img_in) = u.image_input_tokens {
+        input_details.insert("image_tokens".to_owned(), Value::Number(img_in.into()));
+    }
+    let mut output_details = Map::new();
+    output_details.insert(
+        "reasoning_tokens".to_owned(),
+        Value::Number(reasoning.into()),
+    );
+    if let Some(img_out) = u.image_output_tokens {
+        output_details.insert("image_tokens".to_owned(), Value::Number(img_out.into()));
+    }
     json!({
         "input_tokens": prompt,
-        "input_tokens_details": {
-            "cached_tokens": cached,
-        },
+        "input_tokens_details": Value::Object(input_details),
         "output_tokens": output,
-        "output_tokens_details": {
-            "reasoning_tokens": reasoning,
-        },
+        "output_tokens_details": Value::Object(output_details),
         "total_tokens": prompt + output,
     })
 }
@@ -6184,5 +6193,68 @@ mod tests {
         assert_eq!(req.directives[0].role_hint, DirectiveRole::System);
         assert_eq!(req.directives[1].role_hint, DirectiveRole::Developer);
         assert_eq!(req.directives[2].role_hint, DirectiveRole::Developer);
+    }
+
+    #[test]
+    fn responses_image_variants_and_image_token_usage_roundtrip() {
+        let req_body = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=", "detail": "original"},
+                        {"type": "input_image", "image_url": "sediment://file_0001", "detail": "high"},
+                        {"type": "input_image", "file_id": "file-abc123"}
+                    ]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_img_1",
+                    "name": "view_image",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_img_1",
+                    "output": [
+                        {"type": "input_image", "image_url": "sediment://file_0002", "detail": "original"}
+                    ]
+                }
+            ],
+            "tools": [{"type": "image_generation", "size": "1024x1024", "quality": "high"}]
+        });
+        let raw = serde_json::to_vec(&req_body).unwrap();
+        let parsed = OpenAiResponsesWireParser
+            .parse_normalized(&raw, &http::HeaderMap::new())
+            .unwrap();
+        assert!(parsed.items.len() >= 4);
+        assert!(parsed.items.iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Media(m) if m.detail.as_deref() == Some("original")
+        )));
+        assert!(parsed.items.iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::ToolResult { attachments, .. } if !attachments.is_empty()
+        )));
+        assert!(
+            serde_json::to_string(&parsed)
+                .unwrap()
+                .contains("\"image_generation\""),
+            "normalized Responses request must preserve image_generation builtin tool"
+        );
+
+        let usage = FlatUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(45),
+            image_input_tokens: Some(80),
+            image_output_tokens: Some(32),
+            ..Default::default()
+        };
+        let u_json = build_responses_usage_json(&usage);
+        assert_eq!(u_json["input_tokens_details"]["image_tokens"], 80);
+        assert_eq!(u_json["output_tokens_details"]["image_tokens"], 32);
     }
 }

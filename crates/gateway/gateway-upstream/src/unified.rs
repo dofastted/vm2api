@@ -79,7 +79,9 @@ use gateway_platform::cc_native::{
     ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit,
 };
 use gateway_platform::codex_oauth::{
-    CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
+    CodexKernelEnvelopeConfig, CodexKernelOptions, CodexOAuthBuilder,
+    ResponsesUpstreamEventDecoder, default_codex_client_environment,
+    default_codex_telemetry_runtime, ensure_uuid_v4_installation_id,
 };
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
@@ -4219,9 +4221,7 @@ pub(crate) fn resolve_codex_inbound_model_mapping(
 
 /// Computes per-hop [`CodexKernelOptions`] policy fields from live `routing` config, aligned with
 /// `codexKernelRequestOptions` (`codex-kernel-supervisor.mjs:339-360`, `handle-codex.mjs:1532-1536`).
-pub(crate) fn codex_kernel_options_from_routing(
-    routing_raw: &Value,
-) -> gateway_platform::codex_oauth::CodexKernelOptions {
+pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKernelOptions {
     let root = routing_raw
         .get("routing")
         .filter(|v| v.is_object())
@@ -4264,7 +4264,7 @@ pub(crate) fn codex_kernel_options_from_routing(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    gateway_platform::codex_oauth::CodexKernelOptions {
+    CodexKernelOptions {
         upstream_transport: Some(upstream_transport),
         user_agent: Some(user_agent),
         client_features: Some(client_features),
@@ -14772,15 +14772,46 @@ impl FailoverRunner {
                     })
                     .to_string()
                 };
-                let codex_options = codex_kernel_options_from_routing(routing_raw);
+                let mut codex_options = codex_kernel_options_from_routing(routing_raw);
                 let instructions_kept =
                     gateway_platform::codex_oauth::should_keep_responses_instructions(draft);
+                let codex_slot_seed = if !slot_ctx.slot_id.is_empty() {
+                    slot_ctx.slot_id.as_str()
+                } else {
+                    slot_ctx.account_id.as_str()
+                };
+                let codex_install_id = ensure_uuid_v4_installation_id(
+                    vm_rec.and_then(|v| v.fingerprint_machine_id.as_deref()),
+                    codex_slot_seed,
+                );
+                let codex_ws_replay = if slot_ctx.slot_switched {
+                    None
+                } else {
+                    draft
+                        .passthrough()
+                        .extra_fields
+                        .get("ws_replay")
+                        .cloned()
+                        .or_else(|| {
+                            draft
+                                .passthrough()
+                                .previous_response_id
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|id| serde_json::json!({ "previous_response_id": id }))
+                        })
+                };
+                codex_options.installation_id = Some(codex_install_id);
+                codex_options.client_environment = Some(default_codex_client_environment());
+                codex_options.telemetry_runtime = Some(default_codex_telemetry_runtime());
+                codex_options.ws_replay = codex_ws_replay;
                 let builder = CodexOAuthBuilder::new()
                     .with_instructions_kept(instructions_kept)
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
                     .with_envelope_config(CodexKernelEnvelopeConfig {
                         inbound_headers: ctx.headers.clone(),
                         session_id: Some(codex_session_id.clone()),
+                        request_id: Some(ctx.request_id.to_string()),
                         options: codex_options,
                         ..CodexKernelEnvelopeConfig::default()
                     });

@@ -714,6 +714,7 @@ mod tests {
             service_tier: Some("priority".to_owned()),
             prompt_cache_key: None,
             include: vec![],
+            client_metadata: None,
             store: false,
             stream: true,
         };

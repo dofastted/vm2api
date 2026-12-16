@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -26,7 +28,11 @@ use gateway_platform::api_direct::{
     OpenAiChatUpstreamEventDecoder, OpenAiDirectWireMode,
 };
 use gateway_platform::cc_native::{CcNativeBuilder, ClaudeUpstreamEventDecoder};
-use gateway_platform::codex_oauth::{CodexOAuthBuilder, ResponsesUpstreamEventDecoder};
+use gateway_platform::codex_oauth::{
+    CodexKernelEnvelope, CodexKernelEnvelopeConfig, CodexKernelOptions, CodexOAuthBuilder,
+    DEFAULT_CODEX_USER_AGENT, ResponsesUpstreamEventDecoder, default_codex_client_environment,
+    default_codex_telemetry_runtime, ensure_uuid_v4_installation_id,
+};
 use gateway_platform::gemini_native::{GeminiNativeBuilder, GeminiUpstreamEventDecoder};
 use gateway_platform::{AnyUpstreamDecoder, PlatformBuilder, ensure_canonical_wire_tool_names};
 use gateway_proto::convert::{
@@ -43,12 +49,17 @@ use gateway_sanitize::PlatformPreSanitizer;
 use gateway_sanitize::anthropic::AnthropicPreSanitizer;
 use gateway_sanitize::codex::CodexPreSanitizer;
 use gateway_sanitize::gemini_waf::GeminiWafPreSanitizer;
+use gateway_upstream::{
+    CancelToken, CodexDirectWsHttpTransport, WsPoolConfig, is_codex_image_quota_header,
+};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
 struct BridgeState {
     upstream_base: String,
     http: reqwest::Client,
+    codex_transport: Arc<CodexDirectWsHttpTransport>,
+    req_seq: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,6 +138,7 @@ struct BuiltUpstreamCall {
     headers: HeaderMap,
     decoder: AnyUpstreamDecoder,
     upstream_is_stream: bool,
+    codex_envelope: Option<CodexKernelEnvelope>,
 }
 
 fn split_replay_prefix(path: &str) -> (String, String) {
@@ -189,6 +201,7 @@ fn build_upstream_call(
     pipeline: TargetPipeline,
     draft: &mut AttemptDraft,
     headers: &HeaderMap,
+    request_id: String,
 ) -> Result<BuiltUpstreamCall, String> {
     let mut ctx = SlotContext::new(pipeline.slot_channel(), "bridge-slot-1");
     ctx.account_id = "bridge-acct-1".into();
@@ -221,6 +234,7 @@ fn build_upstream_call(
                     ClaudeUpstreamEventDecoder::with_account_id("bridge-acct-1"),
                 ),
                 upstream_is_stream,
+                codex_envelope: None,
             })
         }
         TargetPipeline::CodexOAuth => {
@@ -228,18 +242,76 @@ fn build_upstream_call(
                 .sanitize(draft, &ctx)
                 .map_err(|e| e.to_string())?;
             ensure_canonical_wire_tool_names(draft);
-            let out = CodexOAuthBuilder::default()
-                .fill(draft, &ctx)
-                .map_err(|e| e.to_string())?;
+
+            let session_id = headers
+                .get("x-session-id")
+                .or_else(|| headers.get("session_id"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| draft.passthrough().prompt_cache_key.clone())
+                .unwrap_or_else(|| "bridge-codex-session".to_owned());
+            let install_id = ensure_uuid_v4_installation_id(None, "bridge-slot-1");
+            let upstream_transport = headers
+                .get("x-codex-upstream-transport")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let ws_replay = draft
+                .passthrough()
+                .extra_fields
+                .get("ws_replay")
+                .cloned()
+                .or_else(|| {
+                    draft
+                        .passthrough()
+                        .previous_response_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|id| json!({ "previous_response_id": id }))
+                });
+
+            let builder =
+                CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+                    inbound_headers: headers.clone(),
+                    session_id: Some(session_id),
+                    request_id: Some(request_id),
+                    options: CodexKernelOptions {
+                        installation_id: Some(install_id),
+                        client_environment: Some(default_codex_client_environment()),
+                        telemetry_runtime: Some(default_codex_telemetry_runtime()),
+                        user_agent: Some(DEFAULT_CODEX_USER_AGENT.to_owned()),
+                        upstream_transport,
+                        client_features: Some(true),
+                        analytics: Some(true),
+                        ws_replay,
+                    },
+                    ..CodexKernelEnvelopeConfig::default()
+                });
+
+            let out = builder.fill(draft, &ctx).map_err(|e| e.to_string())?;
             let upstream_is_stream = out.payload.stream;
             let body_bytes =
                 Bytes::from(serde_json::to_vec(&out.payload).map_err(|e| e.to_string())?);
+            let mut codex_envelope: Option<CodexKernelEnvelope> = out
+                .transport_envelope
+                .and_then(|v| serde_json::from_value(v).ok());
+            if let Some(ref mut env) = codex_envelope {
+                for name in ["x-replay-scenario", "x-replay-client", "x-replay-ref"] {
+                    if let Some(v) = headers.get(name).and_then(|hv| hv.to_str().ok()) {
+                        env.headers.insert(name.to_owned(), v.to_owned());
+                    }
+                }
+            }
             Ok(BuiltUpstreamCall {
                 upstream_path: "/v1/responses".to_owned(),
                 body_bytes,
                 headers: out.headers,
                 decoder: AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::default()),
                 upstream_is_stream,
+                codex_envelope,
             })
         }
         TargetPipeline::GeminiCrag => {
@@ -276,6 +348,7 @@ fn build_upstream_call(
                     target_model,
                 ))),
                 upstream_is_stream,
+                codex_envelope: None,
             })
         }
         TargetPipeline::ApiDirectAnthropic => {
@@ -294,6 +367,7 @@ fn build_upstream_call(
                     ClaudeUpstreamEventDecoder::with_account_id("bridge-acct-1"),
                 ),
                 upstream_is_stream,
+                codex_envelope: None,
             })
         }
         TargetPipeline::ApiDirectResponses => {
@@ -310,6 +384,7 @@ fn build_upstream_call(
                 headers: out.headers,
                 decoder: AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::default()),
                 upstream_is_stream,
+                codex_envelope: None,
             })
         }
         TargetPipeline::ApiDirectChat => {
@@ -326,6 +401,7 @@ fn build_upstream_call(
                 headers: out.headers,
                 decoder: AnyUpstreamDecoder::OpenAiChat(OpenAiChatUpstreamEventDecoder::default()),
                 upstream_is_stream,
+                codex_envelope: None,
             })
         }
         TargetPipeline::ApiDirectGemini => {
@@ -360,6 +436,7 @@ fn build_upstream_call(
                     target_model,
                 ))),
                 upstream_is_stream,
+                codex_envelope: None,
             })
         }
     }
@@ -405,16 +482,17 @@ async fn handle_healthz() -> impl IntoResponse {
     )
 }
 
-fn decode_sse_bytes_into_events(
-    raw_bytes: &[u8],
+async fn handle_bridge_stats(State(state): State<Arc<BridgeState>>) -> impl IntoResponse {
+    let snap = state.codex_transport.stats_snapshot();
+    let body = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
+    (StatusCode::OK, [("content-type", "application/json")], body)
+}
+
+fn decode_sse_frames(
+    raw_frames: Vec<Bytes>,
     decoder: &mut AnyUpstreamDecoder,
     events: &mut Vec<FlatStreamEvent>,
 ) -> Result<(), String> {
-    let mut framer = Utf8SseFrameDecoder::new(16 * 1024 * 1024);
-    let mut raw_frames = framer.push(raw_bytes).map_err(|e| e.to_string())?;
-    if let Some(tail) = framer.finish() {
-        raw_frames.push(tail);
-    }
     for frame_bytes in raw_frames {
         let frame_str = String::from_utf8_lossy(&frame_bytes);
         let mut event_name: Option<String> = None;
@@ -439,7 +517,162 @@ fn decode_sse_bytes_into_events(
             .decode_chunk(event_name.as_deref(), &data, events)
             .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+fn decode_sse_bytes_into_events(
+    raw_bytes: &[u8],
+    decoder: &mut AnyUpstreamDecoder,
+    events: &mut Vec<FlatStreamEvent>,
+) -> Result<(), String> {
+    let mut framer = Utf8SseFrameDecoder::new(16 * 1024 * 1024);
+    let mut raw_frames = framer.push(raw_bytes).map_err(|e| e.to_string())?;
+    if let Some(tail) = framer.finish() {
+        raw_frames.push(tail);
+    }
+    decode_sse_frames(raw_frames, decoder, events)?;
     decoder.finish(events).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct BridgeWsControlPeek<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+}
+
+fn peek_bridge_ws_control(raw: &[u8]) -> Option<&'static str> {
+    let peek: BridgeWsControlPeek<'_> = serde_json::from_slice(raw).ok()?;
+    match peek.kind.as_deref() {
+        Some("ping") => Some("ping"),
+        Some("response.cancel") => Some("response.cancel"),
+        Some("interrupt") => Some("interrupt"),
+        _ => None,
+    }
+}
+
+async fn handle_codex_images(
+    state: Arc<BridgeState>,
+    replay_prefix: String,
+    clean_path: &str,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let body_bytes = match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return json_error_response(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    let rel_path = if clean_path.ends_with("/edits") {
+        "/v1/images/edits"
+    } else {
+        "/v1/images/generations"
+    };
+    let base_url = format!(
+        "{}{}",
+        state.upstream_base.trim_end_matches('/'),
+        replay_prefix
+    );
+    let access_token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .or(Some("bridge-oauth-token"));
+
+    let up_resp = match state
+        .codex_transport
+        .dispatch_images_direct(
+            &base_url,
+            rel_path,
+            access_token,
+            Some("bridge-acct-1"),
+            &headers,
+            body_bytes.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return json_error_response(StatusCode::BAD_GATEWAY, &e.to_string()),
+    };
+
+    let status = up_resp.status;
+    let up_headers = up_resp.headers;
+    let mut up_body = up_resp.body;
+    let up_ct = up_headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_owned();
+    let wants_stream = up_ct.to_ascii_lowercase().contains("text/event-stream")
+        || serde_json::from_slice::<Value>(&body_bytes)
+            .ok()
+            .and_then(|v| v.get("stream").and_then(Value::as_bool))
+            == Some(true);
+
+    if status.is_success() && wants_stream {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        tokio::spawn(async move {
+            while let Some(item) = up_body.next_chunk().await {
+                match item {
+                    Ok(chunk) => {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut builder = Response::builder()
+            .status(status)
+            .header(
+                http::header::CONTENT_TYPE,
+                if up_ct.is_empty() {
+                    "text/event-stream; charset=utf-8"
+                } else {
+                    up_ct.as_str()
+                },
+            )
+            .header(http::header::CACHE_CONTROL, "no-cache");
+        for (k, v) in &up_headers {
+            if is_codex_image_quota_header(k.as_str()) {
+                builder = builder.header(k, v);
+            }
+        }
+        return builder
+            .body(Body::from_stream(body_stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let raw = match up_body.collect_bounded(32 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return json_error_response(StatusCode::BAD_GATEWAY, &e.to_string()),
+    };
+    let mut builder = Response::builder().status(status).header(
+        http::header::CONTENT_TYPE,
+        if up_ct.is_empty() {
+            "application/json"
+        } else {
+            up_ct.as_str()
+        },
+    );
+    for (k, v) in &up_headers {
+        if is_codex_image_quota_header(k.as_str()) {
+            builder = builder.header(k, v);
+        }
+    }
+    builder
+        .body(Body::from(raw))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn handle_any(State(state): State<Arc<BridgeState>>, req: Request) -> Response {
@@ -449,6 +682,13 @@ async fn handle_any(State(state): State<Arc<BridgeState>>, req: Request) -> Resp
     let (replay_prefix, rest_path) = split_replay_prefix(uri.path());
 
     let clean_path = rest_path.trim_end_matches('/');
+    if matches!(
+        clean_path,
+        "/v1/images/generations" | "/images/generations" | "/v1/images/edits" | "/images/edits"
+    ) {
+        return handle_codex_images(state, replay_prefix, clean_path, headers, body).await;
+    }
+
     if (clean_path == "/v1/responses" || clean_path == "/responses")
         && headers
             .get(axum::http::header::UPGRADE)
@@ -506,16 +746,204 @@ async fn handle_any(State(state): State<Arc<BridgeState>>, req: Request) -> Resp
             .unwrap();
     }
 
+    let req_seq = state.req_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let req_id = format!("bridge_req_{req_seq}");
     let mut draft = AttemptDraft::from_shared(Arc::clone(&normalized));
     let pipeline = TargetPipeline::from_header_and_model(
         &headers,
         &normalized.facts.requested_model,
         endpoint_kind.wire_protocol(),
     );
-    let mut call = match build_upstream_call(pipeline, &mut draft, &headers) {
+    let mut call = match build_upstream_call(pipeline, &mut draft, &headers, req_id) {
         Ok(c) => c,
         Err(msg) => return json_error_response(StatusCode::BAD_REQUEST, &msg),
     };
+
+    // CodexOAuth executes through the native zero-dep WS-first + HTTP SSE fallback transport.
+    if let Some(envelope) = call.codex_envelope.take() {
+        let base_url = format!(
+            "{}{}",
+            state.upstream_base.trim_end_matches('/'),
+            replay_prefix
+        );
+        let access_token = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| {
+                s.strip_prefix("Bearer ")
+                    .or_else(|| s.strip_prefix("bearer "))
+            })
+            .or(Some("bridge-oauth-token"));
+        let cancel = CancelToken::new();
+        let up_resp = match state
+            .codex_transport
+            .dispatch_responses_envelope(
+                &base_url,
+                access_token,
+                Some("bridge-acct-1"),
+                &envelope,
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                Some(cancel.clone()),
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return json_error_response(StatusCode::BAD_GATEWAY, &e.to_string()),
+        };
+
+        let status = up_resp.status;
+        let up_headers = up_resp.headers;
+        let mut up_body = up_resp.body;
+        let transport_hdr = up_headers.get("x-codex-transport").cloned();
+        let upstream_ct = up_headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !status.is_success() {
+            let err_bytes = up_body
+                .collect_bounded(8 * 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let mut b = Response::builder().status(status).header(
+                "content-type",
+                if upstream_ct.is_empty() {
+                    "application/json"
+                } else {
+                    upstream_ct.as_str()
+                },
+            );
+            if let Some(th) = transport_hdr {
+                b = b.header("x-codex-transport", th);
+            }
+            return b.body(Body::from(err_bytes)).unwrap();
+        }
+
+        let client_wants_stream = normalized.facts.stream;
+        if client_wants_stream {
+            let mut transcoder =
+                StreamTranscoder::for_request(&endpoint_kind, &normalized, draft.id_map.clone());
+            let content_type = transcoder.content_type().to_owned();
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+            let mut decoder = call.decoder;
+            tokio::spawn(async move {
+                let mut framer = Utf8SseFrameDecoder::new(16 * 1024 * 1024);
+                let mut out_buf = BytesMut::new();
+                let mut client_gone = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            cancel.cancel();
+                            client_gone = true;
+                            break;
+                        }
+                        chunk_opt = up_body.next_chunk() => {
+                            let Some(chunk_res) = chunk_opt else {
+                                break;
+                            };
+                            match chunk_res {
+                                Ok(chunk) => {
+                                    let Ok(frames) = framer.push(&chunk) else {
+                                        break;
+                                    };
+                                    if frames.is_empty() {
+                                        continue;
+                                    }
+                                    let mut events = Vec::new();
+                                    if decode_sse_frames(frames, &mut decoder, &mut events).is_err() {
+                                        break;
+                                    }
+                                    if let Some(st) = decoder.upstream_service_tier() {
+                                        transcoder.set_service_tier(Some(st));
+                                    }
+                                    if !events.is_empty() {
+                                        if transcoder.push_events(events, &mut out_buf).is_err() {
+                                            break;
+                                        }
+                                        if !out_buf.is_empty()
+                                            && tx.send(Ok(out_buf.split().freeze())).await.is_err()
+                                        {
+                                            cancel.cancel();
+                                            client_gone = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !client_gone {
+                    let mut events = Vec::new();
+                    if let Some(tail) = framer.finish() {
+                        let _ = decode_sse_frames(vec![tail], &mut decoder, &mut events);
+                    }
+                    let _ = decoder.finish(&mut events);
+                    if let Some(st) = decoder.upstream_service_tier() {
+                        transcoder.set_service_tier(Some(st));
+                    }
+                    if !events.is_empty() {
+                        let _ = transcoder.push_events(events, &mut out_buf);
+                    }
+                    let _ = transcoder.finish(&mut out_buf);
+                    if !out_buf.is_empty() {
+                        let _ = tx.send(Ok(out_buf.freeze())).await;
+                    }
+                }
+            });
+
+            let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            let mut b = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", content_type)
+                .header("cache-control", "no-cache");
+            if let Some(th) = transport_hdr {
+                b = b.header("x-codex-transport", th);
+            }
+            return b.body(Body::from_stream(body_stream)).unwrap();
+        }
+
+        // Non-streaming client response via Codex WS/HTTP SSE
+        let raw_bytes = match up_body.collect_bounded(32 * 1024 * 1024).await {
+            Ok(b) => b,
+            Err(e) => return json_error_response(StatusCode::BAD_GATEWAY, &e.to_string()),
+        };
+        let mut events: Vec<FlatStreamEvent> = Vec::new();
+        if let Err(e) = decode_sse_bytes_into_events(&raw_bytes, &mut call.decoder, &mut events) {
+            return json_error_response(StatusCode::BAD_GATEWAY, &e);
+        }
+        let mut collector = FlatResultCollector::new();
+        for mut ev in events {
+            ev.apply_reverse_mappings(&draft.id_map);
+            collector.push(ev);
+        }
+        let collected = match collector.finish() {
+            Ok(c) => c,
+            Err(e) => return json_error_response(StatusCode::BAD_GATEWAY, &e.to_string()),
+        };
+        let renderer = build_client_response_renderer(&endpoint_kind, ClientWireOptions::default());
+        let rendered = match renderer.render(&collected) {
+            Ok(r) => r,
+            Err(e) => return json_error_response(StatusCode::BAD_GATEWAY, &e.to_string()),
+        };
+        let mut b = Response::builder()
+            .status(rendered.status)
+            .header("content-type", "application/json");
+        if let Some(th) = transport_hdr {
+            b = b.header("x-codex-transport", th);
+        }
+        return b.body(Body::from(rendered.body)).unwrap();
+    }
+
     forward_replay_headers(&headers, &mut call.headers);
     call.headers.insert(
         http::header::CONTENT_TYPE,
@@ -680,6 +1108,24 @@ async fn handle_responses_ws(
             }
             _ => continue,
         };
+        match peek_bridge_ws_control(text.as_bytes()) {
+            Some("ping") => {
+                let _ = socket
+                    .send(Message::Text(r#"{"type":"pong"}"#.into()))
+                    .await;
+                continue;
+            }
+            Some("response.cancel" | "interrupt") => {
+                let _ = socket
+                    .send(Message::Text(
+                        r#"{"type":"response.cancelled","sequence_number":0}"#.into(),
+                    ))
+                    .await;
+                continue;
+            }
+            _ => {}
+        }
+
         let parsed = match ParsedInbound::from_raw(
             InboundEndpointKind::OpenAiResponsesWs,
             Bytes::from(text),
@@ -711,13 +1157,15 @@ async fn handle_responses_ws(
             }
         };
 
+        let req_seq = state.req_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let req_id = format!("bridge_ws_{req_seq}");
         let mut draft = AttemptDraft::from_shared(Arc::clone(&normalized));
         let pipeline = TargetPipeline::from_header_and_model(
             &headers,
             &normalized.facts.requested_model,
             WireProtocol::OpenAiResponses,
         );
-        let mut call = match build_upstream_call(pipeline, &mut draft, &headers) {
+        let mut call = match build_upstream_call(pipeline, &mut draft, &headers, req_id) {
             Ok(c) => c,
             Err(msg) => {
                 let _ = socket
@@ -730,6 +1178,167 @@ async fn handle_responses_ws(
                 continue;
             }
         };
+
+        let mut ws_enc = OpenAiResponsesStreamEncoder::new_websocket()
+            .with_custom_tools(normalized.effective_custom_tool_names())
+            .with_namespaced_tools(normalized.effective_namespaced_tools());
+
+        if let Some(envelope) = call.codex_envelope.take() {
+            let base_url = format!(
+                "{}{}",
+                state.upstream_base.trim_end_matches('/'),
+                replay_prefix
+            );
+            let access_token = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| {
+                    s.strip_prefix("Bearer ")
+                        .or_else(|| s.strip_prefix("bearer "))
+                })
+                .or(Some("bridge-oauth-token"));
+            let cancel = CancelToken::new();
+            let mut up_resp = match state
+                .codex_transport
+                .dispatch_responses_envelope(
+                    &base_url,
+                    access_token,
+                    Some("bridge-acct-1"),
+                    &envelope,
+                    Duration::from_secs(30),
+                    Duration::from_secs(60),
+                    Some(cancel.clone()),
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = socket
+                        .send(Message::Text(
+                            json!({"type": "response.failed", "response": {"status": "failed", "error": {"message": e.to_string()}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+
+            let mut framer = Utf8SseFrameDecoder::new(16 * 1024 * 1024);
+            let mut client_closed = false;
+            let mut cancelled = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_in = socket.next() => {
+                        match maybe_in {
+                            Some(Ok(Message::Text(t))) => {
+                                match peek_bridge_ws_control(t.as_bytes()) {
+                                    Some("ping") => {
+                                        if socket.send(Message::Text(r#"{"type":"pong"}"#.into())).await.is_err() {
+                                            cancel.cancel();
+                                            client_closed = true;
+                                            break;
+                                        }
+                                    }
+                                    Some("response.cancel" | "interrupt") => {
+                                        cancel.cancel();
+                                        cancelled = true;
+                                        let _ = socket
+                                            .send(Message::Text(
+                                                r#"{"type":"response.cancelled","sequence_number":0}"#.into(),
+                                            ))
+                                            .await;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                if socket.send(Message::Pong(p)).await.is_err() {
+                                    cancel.cancel();
+                                    client_closed = true;
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                                cancel.cancel();
+                                client_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    chunk_opt = up_resp.body.next_chunk() => {
+                        let Some(chunk_res) = chunk_opt else {
+                            break;
+                        };
+                        match chunk_res {
+                            Ok(chunk) => {
+                                let Ok(frames) = framer.push(&chunk) else {
+                                    break;
+                                };
+                                let mut events = Vec::new();
+                                if decode_sse_frames(frames, &mut call.decoder, &mut events).is_err() {
+                                    break;
+                                }
+                                for mut ev in events {
+                                    ev.apply_reverse_mappings(&draft.id_map);
+                                    if let Ok(ws_frames) = ws_enc.encode_ws_frames(ev) {
+                                        for wf in ws_frames {
+                                            if socket.send(Message::Text(wf.into())).await.is_err() {
+                                                cancel.cancel();
+                                                client_closed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if client_closed {
+                                        break;
+                                    }
+                                }
+                                if client_closed {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = socket
+                                    .send(Message::Text(
+                                        json!({"type": "response.failed", "response": {"status": "failed", "error": {"message": e.to_string()}}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            drop(up_resp);
+            if client_closed {
+                return;
+            }
+            if !cancelled {
+                let mut events = Vec::new();
+                if let Some(tail) = framer.finish() {
+                    let _ = decode_sse_frames(vec![tail], &mut call.decoder, &mut events);
+                }
+                let _ = call.decoder.finish(&mut events);
+                for mut ev in events {
+                    ev.apply_reverse_mappings(&draft.id_map);
+                    if let Ok(ws_frames) = ws_enc.encode_ws_frames(ev) {
+                        for wf in ws_frames {
+                            if socket.send(Message::Text(wf.into())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         forward_replay_headers(&headers, &mut call.headers);
         call.headers.insert(
             http::header::CONTENT_TYPE,
@@ -760,9 +1369,6 @@ async fn handle_responses_ws(
         let mut events = Vec::new();
         let _ = decode_sse_bytes_into_events(&raw_bytes, &mut call.decoder, &mut events);
 
-        let mut ws_enc = OpenAiResponsesStreamEncoder::new_websocket()
-            .with_custom_tools(normalized.effective_custom_tool_names())
-            .with_namespaced_tools(normalized.effective_namespaced_tools());
         for mut ev in events {
             ev.apply_reverse_mappings(&draft.id_map);
             if let Ok(ws_frames) = ws_enc.encode_ws_frames(ev) {
@@ -809,10 +1415,13 @@ async fn main() {
             .no_proxy()
             .build()
             .expect("build reqwest client"),
+        codex_transport: Arc::new(CodexDirectWsHttpTransport::new(WsPoolConfig::default())),
+        req_seq: Arc::new(AtomicU64::new(0)),
     });
 
     let app = Router::new()
         .route("/healthz", get(handle_healthz))
+        .route("/_bridge/stats", get(handle_bridge_stats))
         .fallback(any(handle_any))
         .with_state(state);
 

@@ -27,6 +27,12 @@ pub struct FlatUsage {
     /// Anthropic `usage.server_tool_use.web_search_requests` (cumulative server-side searches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search_requests: Option<u64>,
+    /// Image input tokens (`input_tokens_details.image_tokens`, subset of input tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input_tokens: Option<u64>,
+    /// Image output tokens (`output_tokens_details.image_tokens`, subset of output tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output_tokens: Option<u64>,
 }
 
 impl FlatUsage {
@@ -54,6 +60,12 @@ impl FlatUsage {
         }
         if let Some(v) = newer.web_search_requests {
             self.web_search_requests = Some(self.web_search_requests.map_or(v, |cur| cur.max(v)));
+        }
+        if let Some(v) = newer.image_input_tokens {
+            self.image_input_tokens = Some(v);
+        }
+        if let Some(v) = newer.image_output_tokens {
+            self.image_output_tokens = Some(v);
         }
     }
 }
