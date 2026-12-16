@@ -25,7 +25,7 @@ use http::StatusCode;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::LazyLock;
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
@@ -183,21 +183,30 @@ fn normalize_scopes(input: Option<&Value>) -> Result<Vec<String>, IntError> {
     Ok(out)
 }
 
-/// `normalizeRemoteIp(raw)`.
+/// `normalizeRemoteIp(raw)`: whitespace, `[...]` and `%zone` removed, every IPv4-mapped IPv6
+/// spelling back to dotted IPv4, other IPv6 in RFC 5952 form (`Ipv6Addr` display). Non-IP input is
+/// lowercased.
 pub fn normalize_remote_ip(raw: &str) -> String {
-    let mut addr = js_trim(raw).to_owned();
-    if addr.is_empty() {
-        return addr;
+    let mut addr = js_trim(raw);
+    if let Some(inner) = addr.strip_prefix('[').and_then(|a| a.strip_suffix(']')) {
+        addr = js_trim(inner);
     }
     if let Some(i) = addr.find('%') {
-        addr.truncate(i);
+        addr = &addr[..i];
     }
-    if let Some(v4) = addr.strip_prefix("::ffff:") {
-        if is_ipv4(v4) {
-            return v4.to_owned();
-        }
+    if addr.is_empty() {
+        return String::new();
     }
-    addr.to_lowercase()
+    if !addr.contains(':') {
+        return addr.to_lowercase();
+    }
+    match addr.parse::<Ipv6Addr>() {
+        Ok(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        },
+        Err(_) => addr.to_lowercase(),
+    }
 }
 
 /// `net.isIP(s) === 4` (dotted quad, no leading zeros beyond a single 0).
@@ -491,10 +500,10 @@ impl Store<'_> {
 
 // ------------------------------------------------------------------- /api/integration/* gate
 
-/// `isLoopbackAddress(raw)` (integration-tokens.mjs:81).
-fn is_loopback(raw: &str) -> bool {
+/// `isLoopbackAddress(raw)` (integration-tokens.mjs): judged on the normalized address only.
+pub fn is_loopback(raw: &str) -> bool {
     let ip = normalize_remote_ip(raw);
-    ip == "::1" || ip == "0:0:0:0:0:0:0:1" || (is_ipv4(&ip) && ip.starts_with("127."))
+    ip == "::1" || (is_ipv4(&ip) && ip.starts_with("127."))
 }
 
 /// `extractIntegrationToken(req, { customHeader })` (integration-tokens.mjs:184).
@@ -574,10 +583,12 @@ pub async fn integration_api_answer(
             );
         }
         let allowed = cfg["allowed_ips"].as_array().cloned().unwrap_or_default();
+        // Entries stored before RFC 5952 normalization are compared in canonical form too.
         if !allowed.is_empty()
             && !allowed
                 .iter()
-                .any(|ip| ip.as_str() == Some(remote.as_str()))
+                .filter_map(Value::as_str)
+                .any(|ip| normalize_remote_ip(ip) == remote)
         {
             return refuse(
                 StatusCode::FORBIDDEN,
@@ -749,6 +760,49 @@ fn iso(ms: i64) -> Option<String> {
     vm2_store::jscompat_local::try_iso_from_ms(ms)
 }
 
+/// `expires_at`: null / blank string is "none"; otherwise it must be a timestamp string (no
+/// booleans, numbers, arrays or objects coerced through `String(v)`).
+fn expires_at_input(v: Option<&Value>) -> Result<Option<i64>, IntError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if js_trim(s).is_empty() => Ok(None),
+        Some(Value::String(s)) => date_parse(&json!(js_trim(s)))
+            .map(Some)
+            .ok_or_else(|| err("invalid_expires_at", "invalid expires_at")),
+        Some(_) => Err(err(
+            "invalid_expires_at",
+            "expires_at must be an ISO timestamp string",
+        )),
+    }
+}
+
+/// `expires_in_days`: a finite number or a plain decimal string, 0 < days <= 3650.
+fn expires_in_days_input(v: Option<&Value>) -> Result<f64, IntError> {
+    let days = match v {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => {
+            let t = js_trim(s);
+            let plain = {
+                let mut parts = t.splitn(2, '.');
+                let int = parts.next().unwrap_or("");
+                let frac = parts.next();
+                !int.is_empty()
+                    && int.bytes().all(|b| b.is_ascii_digit())
+                    && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+            };
+            if plain { t.parse::<f64>().ok() } else { None }
+        }
+        _ => None,
+    };
+    match days {
+        Some(d) if d.is_finite() && d > 0.0 && d <= 3650.0 => Ok(d),
+        _ => Err(err(
+            "invalid_expires_at",
+            "expires_in_days must be a number greater than 0 and at most 3650",
+        )),
+    }
+}
+
 /// `String(x || '').trim().slice(0, 80)`.
 fn token_name(v: Option<&Value>) -> String {
     let s = if truthy(v) {
@@ -777,11 +831,10 @@ fn ctx<'a>(state: &'a PanelState, auth: &AuthContext) -> Result<Store<'a>, Box<R
     })
 }
 
-/// `readBody(req, 16 KiB).catch(() => null)` + the object check.
+/// `readBody(req, 16 KiB).catch(() => null)` + the object check (arrays and scalars are refused).
 async fn object_body(body: Body) -> Option<Value> {
     match crate::body::read_json_body(body, 16 * 1024).await {
-        // `typeof body === 'object'` admits arrays.
-        Ok(v @ (Value::Object(_) | Value::Array(_))) => Some(v),
+        Ok(v @ Value::Object(_)) => Some(v),
         _ => None,
     }
 }
@@ -882,27 +935,20 @@ async fn create(s: &Store<'_>, input: &Value) -> Result<(Value, String), IntErro
     let scopes = normalize_scopes(g("scopes"))?;
     let now_ms = s.data.store.now_ms();
     let mut expires_at: Option<String> = None;
-    let exp = g("expires_at");
-    if !is_nullish(exp) && !js_trim(&js_string(exp)).is_empty() {
-        match exp.and_then(date_parse) {
-            Some(ts) if ts > now_ms => expires_at = iso(ts),
-            _ => {
-                return Err(err(
-                    "invalid_expires_at",
-                    "expires_at must be a valid future ISO timestamp",
-                ));
-            }
-        }
-    } else if !is_nullish(g("expires_in_days"))
-        && super::jsval::to_number(g("expires_in_days")) > 0.0
-    {
-        let days = super::jsval::to_number(g("expires_in_days"));
-        if !days.is_finite() || days > 3650.0 {
+    let expires_ts = expires_at_input(g("expires_at"))?;
+    let days = match g("expires_in_days") {
+        v if is_nullish(v) => None,
+        v => Some(expires_in_days_input(v)?),
+    };
+    if let Some(ts) = expires_ts {
+        if ts <= now_ms {
             return Err(err(
                 "invalid_expires_at",
-                "expires_in_days must be between 1 and 3650",
+                "expires_at must be a valid future ISO timestamp",
             ));
         }
+        expires_at = iso(ts);
+    } else if let Some(days) = days {
         expires_at = iso((now_ms as f64 + days * 86_400_000.0) as i64);
     }
     let plaintext = format!(
@@ -1000,17 +1046,15 @@ async fn update(s: &Store<'_>, id: &str, patch: &Value) -> Result<Option<Value>,
         };
         rec.insert("enabled".into(), json!(b));
     }
-    if let Some(v) = p.get("expires_at") {
-        if v.is_null() || v == &json!("") {
-            rec.insert("expires_at".into(), Value::Null);
-        } else {
-            match date_parse(v).and_then(iso) {
-                Some(t) => {
-                    rec.insert("expires_at".into(), json!(t));
-                }
+    if p.contains_key("expires_at") {
+        let next = match expires_at_input(p.get("expires_at"))? {
+            None => Value::Null,
+            Some(ts) => match iso(ts) {
+                Some(t) => json!(t),
                 None => return Err(err("invalid_expires_at", "invalid expires_at")),
-            }
-        }
+            },
+        };
+        rec.insert("expires_at".into(), next);
     }
     rec.insert("updated_at".into(), json!(s.data.store.now_iso()));
     let view = public_view(&Value::Object(rec.clone()));
@@ -1057,4 +1101,78 @@ async fn delete_token(
         StatusCode::OK,
         &json!({ "ok": true, "data": { "deleted": id } }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    //! Shared vectors with `legacy/node/test/unit/integration-api.test.mjs`.
+    use super::*;
+
+    fn golden() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../../test/fixtures/integration-guard-golden.json"
+        ))
+        .expect("integration guard golden fixture")
+    }
+
+    #[test]
+    fn remote_ip_normalization_folds_ipv4_mapped_and_rfc5952_forms() {
+        for c in golden()["ip_cases"].as_array().expect("ip_cases") {
+            let input = c["input"].as_str().expect("input");
+            assert_eq!(
+                normalize_remote_ip(input),
+                c["normalized"].as_str().expect("normalized"),
+                "normalize {input}"
+            );
+            assert_eq!(
+                is_loopback(input),
+                c["loopback"].as_bool().expect("loopback"),
+                "loopback {input}"
+            );
+        }
+        for c in golden()["allowed_ip_cases"].as_array().expect("allowed") {
+            let stored = normalize_allowed_ips(Some(&json!([c["allowed"]]))).expect("valid ip");
+            let remote = normalize_remote_ip(c["remote"].as_str().expect("remote"));
+            assert_eq!(stored, vec![remote], "allowlist entry {}", c["allowed"]);
+        }
+    }
+
+    #[test]
+    fn expiry_inputs_reject_non_string_non_numeric_and_out_of_range_values() {
+        for c in golden()["expiry_cases"].as_array().expect("expiry_cases") {
+            let v = &c["value"];
+            let valid = c["valid"].as_bool().expect("valid");
+            let res = match c["field"].as_str().expect("field") {
+                "expires_at" => expires_at_input(Some(v)).map(|_| ()),
+                _ => expires_in_days_input(Some(v)).map(|_| ()),
+            };
+            match res {
+                Ok(()) => assert!(valid, "{} = {v} must be rejected", c["field"]),
+                Err(e) => {
+                    assert!(
+                        !valid,
+                        "{} = {v} must be accepted: {}",
+                        c["field"], e.message
+                    );
+                    assert_eq!(e.code, "invalid_expires_at");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_routes_reject_non_object_bodies() {
+        for raw in golden()["non_object_bodies"].as_array().expect("bodies") {
+            let text = raw.as_str().expect("body text").to_owned();
+            assert!(
+                object_body(Body::from(text.clone())).await.is_none(),
+                "{text} must be invalid_json"
+            );
+        }
+        assert_eq!(object_body(Body::empty()).await, Some(json!({})));
+        assert_eq!(
+            object_body(Body::from(r#"{"name":"x"}"#)).await,
+            Some(json!({ "name": "x" }))
+        );
+    }
 }

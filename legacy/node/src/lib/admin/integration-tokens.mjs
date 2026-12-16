@@ -65,25 +65,95 @@ function nowIso() {
   return new Date().toISOString()
 }
 
+// Eight 16-bit groups of an address `isIP` already accepted as IPv6 (an embedded dotted tail becomes two groups).
+function ipv6Groups(addr) {
+  let text = addr
+  const lastColon = text.lastIndexOf(':')
+  const tail = text.slice(lastColon + 1)
+  if (tail.includes('.')) {
+    const [a, b, c, d] = tail.split('.').map(Number)
+    text = `${text.slice(0, lastColon + 1)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`
+  }
+  const [head, rest] = text.split('::')
+  const headGroups = head ? head.split(':') : []
+  const restGroups = rest === undefined ? [] : rest ? rest.split(':') : []
+  const fill = rest === undefined ? [] : new Array(8 - headGroups.length - restGroups.length).fill('0')
+  return [...headGroups, ...fill, ...restGroups].map((g) => Number.parseInt(g, 16))
+}
+
+// RFC 5952: lowercase, no leading zeros, the first longest run (>= 2) of zero groups as `::`.
+function formatIpv6(groups) {
+  let bestStart = -1
+  let bestLen = 0
+  for (let i = 0; i < 8; ) {
+    if (groups[i] !== 0) {
+      i++
+      continue
+    }
+    let j = i
+    while (j < 8 && groups[j] === 0) j++
+    if (j - i > bestLen) {
+      bestStart = i
+      bestLen = j - i
+    }
+    i = j
+  }
+  const hex = groups.map((g) => g.toString(16))
+  if (bestLen < 2) return hex.join(':')
+  return `${hex.slice(0, bestStart).join(':')}::${hex.slice(bestStart + bestLen).join(':')}`
+}
+
+/**
+ * Canonical form of a socket / allowlist address: whitespace, `[...]` and `%zone` removed, every
+ * IPv4-mapped IPv6 spelling back to dotted IPv4, other IPv6 in RFC 5952 form. Non-IP input is lowercased.
+ */
 export function normalizeRemoteIp(raw) {
   let addr = String(raw || '').trim()
-  if (!addr) return ''
+  if (addr.startsWith('[') && addr.endsWith(']')) addr = addr.slice(1, -1).trim()
   // Strip IPv6 zone index (e.g., fe80::1%eth0)
   const zoneIdx = addr.indexOf('%')
   if (zoneIdx >= 0) addr = addr.slice(0, zoneIdx)
-  if (addr.startsWith('::ffff:')) {
-    const v4 = addr.slice(7)
-    if (isIP(v4) === 4) return v4
+  if (!addr) return ''
+  if (isIP(addr) !== 6) return addr.toLowerCase()
+  const groups = ipv6Groups(addr)
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    return [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff].join('.')
   }
-  return addr.toLowerCase()
+  return formatIpv6(groups)
 }
 
 export function isLoopbackAddress(raw) {
   const ip = normalizeRemoteIp(raw)
   if (!ip) return false
-  if (ip === '::1' || ip === '0:0:0:0:0:0:0:1') return true
+  if (ip === '::1') return true
   if (isIP(ip) === 4 && ip.startsWith('127.')) return true
   return false
+}
+
+const PLAIN_DECIMAL_RE = /^\d+(?:\.\d+)?$/
+
+function invalidExpiresAt(message) {
+  return Object.assign(new Error(message), { code: 'invalid_expires_at' })
+}
+
+/** `expires_at` is null/'' (none) or a timestamp string; any other type is rejected, never coerced. */
+function expiresAtInput(value) {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return null
+  if (typeof value !== 'string') throw invalidExpiresAt('expires_at must be an ISO timestamp string')
+  const ts = Date.parse(value.trim())
+  if (!Number.isFinite(ts)) throw invalidExpiresAt('invalid expires_at')
+  return ts
+}
+
+/** `expires_in_days`: a finite number or a plain decimal string, 0 < days <= 3650. */
+function expiresInDaysInput(value) {
+  let days = Number.NaN
+  if (typeof value === 'number') days = value
+  else if (typeof value === 'string' && PLAIN_DECIMAL_RE.test(value.trim())) days = Number(value.trim())
+  if (!Number.isFinite(days) || days <= 0 || days > 3650) {
+    throw invalidExpiresAt('expires_in_days must be a number greater than 0 and at most 3650')
+  }
+  return days
 }
 
 export function normalizeScopes(input, { fallback = DEFAULT_INTEGRATION_SCOPES } = {}) {
@@ -381,19 +451,12 @@ export class IntegrationTokenStore {
     }
     const scopes = normalizeScopes(input?.scopes, { fallback: DEFAULT_INTEGRATION_SCOPES })
     let expiresAt = null
-    if (input?.expires_at != null && String(input.expires_at).trim() !== '') {
-      const ts = Date.parse(String(input.expires_at))
-      if (!Number.isFinite(ts) || ts <= Date.now()) {
-        throw Object.assign(new Error('expires_at must be a valid future ISO timestamp'), {
-          code: 'invalid_expires_at',
-        })
-      }
-      expiresAt = new Date(ts).toISOString()
-    } else if (input?.expires_in_days != null && Number(input.expires_in_days) > 0) {
-      const days = Number(input.expires_in_days)
-      if (!Number.isFinite(days) || days > 3650) {
-        throw Object.assign(new Error('expires_in_days must be between 1 and 3650'), { code: 'invalid_expires_at' })
-      }
+    const expiresTs = expiresAtInput(input?.expires_at)
+    const days = input?.expires_in_days == null ? null : expiresInDaysInput(input.expires_in_days)
+    if (expiresTs != null) {
+      if (expiresTs <= Date.now()) throw invalidExpiresAt('expires_at must be a valid future ISO timestamp')
+      expiresAt = new Date(expiresTs).toISOString()
+    } else if (days != null) {
       expiresAt = new Date(Date.now() + days * 86400_000).toISOString()
     }
 
@@ -448,15 +511,8 @@ export class IntegrationTokenStore {
       rec.enabled = patch.enabled
     }
     if (Object.hasOwn(patch, 'expires_at')) {
-      if (patch.expires_at === null || patch.expires_at === '') {
-        rec.expires_at = null
-      } else {
-        const ts = Date.parse(String(patch.expires_at))
-        if (!Number.isFinite(ts)) {
-          throw Object.assign(new Error('invalid expires_at'), { code: 'invalid_expires_at' })
-        }
-        rec.expires_at = new Date(ts).toISOString()
-      }
+      const ts = expiresAtInput(patch.expires_at)
+      rec.expires_at = ts == null ? null : new Date(ts).toISOString()
     }
     rec.updated_at = nowIso()
     records[idx] = rec
@@ -497,7 +553,8 @@ export class IntegrationTokenStore {
         message: 'Integration API only accepts loopback connections unless allow_remote is enabled',
       }
     }
-    if (cfg.allowed_ips.length > 0 && !cfg.allowed_ips.includes(remoteIp)) {
+    // Entries stored before RFC 5952 normalization are compared in canonical form too.
+    if (cfg.allowed_ips.length > 0 && !cfg.allowed_ips.some((ip) => normalizeRemoteIp(ip) === remoteIp)) {
       return {
         ok: false,
         status: 403,

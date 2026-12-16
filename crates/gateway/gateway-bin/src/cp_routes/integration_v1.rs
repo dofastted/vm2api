@@ -36,11 +36,11 @@ use vm2_panel::Env as PanelEnv;
 use vm2_panel::app::{IntegrationDelegated, IntegrationTokenId};
 use vm2_panel::handlers::integration::{
     DEFAULT_SCOPES, INTEGRATION_CONFIG_KEY, INTEGRATION_SCOPES, INTEGRATION_TOKEN_PREFIX,
-    INTEGRATION_TOKENS_KEY, hash_secret, hmac_hex, is_ip, is_ipv4, normalize_remote_ip,
+    INTEGRATION_TOKENS_KEY, hash_secret, hmac_hex, is_ip, is_loopback, normalize_remote_ip,
 };
 use vm2_panel::handlers::keyscope::{
-    normalize_group_type, normalize_key_category, normalize_owner_id, normalize_permission_tier,
-    parse_allowed_vms,
+    TierPolicy, key_tier_policy_from_record, normalize_group_type, normalize_key_category,
+    normalize_owner_id, normalize_permission_tier, parse_allowed_vms,
 };
 use vm2_panel::response::negotiate_encoding;
 use vm2_store::Store as Vm2Store;
@@ -223,17 +223,6 @@ fn env_bool(raw: Option<&str>) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
-}
-
-fn is_loopback_address(raw: &str) -> bool {
-    let ip = normalize_remote_ip(raw);
-    if ip.is_empty() {
-        return false;
-    }
-    if ip == "::1" || ip == "0:0:0:0:0:0:0:1" {
-        return true;
-    }
-    is_ipv4(&ip) && ip.starts_with("127.")
 }
 
 fn parse_allowed_ip_list(raw: &str) -> Vec<String> {
@@ -644,16 +633,176 @@ fn parse_allowed_ids(v: Option<&Value>) -> Vec<String> {
     parse_allowed_vms(v)
 }
 
+#[derive(Debug)]
 struct SanitizeError {
     status: StatusCode,
     code: &'static str,
     message: &'static str,
 }
 
+fn key_write_error(status: StatusCode, code: &'static str, message: &'static str) -> SanitizeError {
+    SanitizeError {
+        status,
+        code,
+        message,
+    }
+}
+
+/// A pool binding (legacy `vm_pool_id`, unified `default_pool_id`, or `strict_pool`) narrows the VMs a key reaches.
+fn key_has_pool_pin(rec: &Value, policy: &TierPolicy) -> bool {
+    policy.vm_pool_id.is_some()
+        || normalize_owner_id(rec.get("default_pool_id")).is_some()
+        || rec.get("pool_binding_mode") == Some(&json!("strict_pool"))
+}
+
+/// `platform` + `group_type: 'all'` reaches every platform VM, endpoint and Gemini env (a pool narrows VMs only).
+fn is_global_platform_key(rec: &Value) -> bool {
+    let policy = key_tier_policy_from_record(Some(rec));
+    policy.permission_tier == "platform" && policy.group_type == "all"
+}
+
+/// Effective-scope rules a token without `keys:global` must satisfy, checked on the final key
+/// (the create body, or the stored key merged with the patch):
+/// - `resource` keeps at least one non-empty pin;
+/// - `platform` never targets every platform resource (`group_type: 'all'`) and keeps the pin of its service.
+fn assert_scoped_key_record(rec: &Value) -> Result<(), SanitizeError> {
+    let policy = key_tier_policy_from_record(Some(rec));
+    let pool_pin = key_has_pool_pin(rec, &policy);
+    if policy.permission_tier == "resource" {
+        let pinned = pool_pin
+            || !policy.allowed_vms.is_empty()
+            || !policy.allowed_endpoints.is_empty()
+            || policy.api_endpoint_id.is_some()
+            || !policy.allowed_gemini_envs.is_empty();
+        if !pinned {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "key_resources_required",
+                "resource permission_tier requires at least one pinned VM, API endpoint, or Gemini environment",
+            ));
+        }
+        return Ok(());
+    }
+    if policy.permission_tier != "platform" {
+        return Ok(());
+    }
+    if policy.group_type == "all" {
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "Global unscoped platform API keys require the keys:global integration scope; specify permission_tier/owner_id or group_type and allowed_vms",
+        ));
+    }
+    if policy.group_type == "gemini" {
+        if policy.allowed_gemini_envs.is_empty() {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "key_resources_required",
+                "allowed_gemini_envs is required for scoped platform gemini keys",
+            ));
+        }
+    } else if policy.category == "api" {
+        if policy.allowed_endpoints.is_empty() && policy.api_endpoint_id.is_none() {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "key_resources_required",
+                "allowed_endpoints or api_endpoint_id is required for scoped api keys",
+            ));
+        }
+    } else if policy.allowed_vms.is_empty() && !pool_pin {
+        return Err(key_write_error(
+            StatusCode::BAD_REQUEST,
+            "key_vms_required",
+            "allowed_vms must be a non-empty list of VM IDs",
+        ));
+    }
+    Ok(())
+}
+
+/// PATCH by a token without `keys:global`: judge the stored key merged with the patch, not the patch alone.
+fn assert_scoped_key_patch(
+    existing: &Value,
+    patch: &Map<String, Value>,
+    tier: Option<&str>,
+    group_type: Option<&str>,
+    category: Option<&str>,
+) -> Result<(), SanitizeError> {
+    if is_global_platform_key(existing) {
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "Global unscoped platform API keys can only be modified with the keys:global integration scope",
+        ));
+    }
+    let current_owner = normalize_owner_id(existing.get("owner_id"));
+    if patch.contains_key("owner_id") && normalize_owner_id(patch.get("owner_id")) != current_owner
+    {
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "owner_id of an existing API key can only be changed with the keys:global integration scope",
+        ));
+    }
+    if tier == Some("platform") && current_owner.is_some() {
+        return Err(key_write_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_permission_tier",
+            "platform permission_tier cannot bind a tenant owner_id",
+        ));
+    }
+    let mut merged = existing.as_object().cloned().unwrap_or_default();
+    merged.insert("owner_id".into(), json!(current_owner));
+    if let Some(t) = tier {
+        merged.insert("permission_tier".into(), json!(t));
+    }
+    if let Some(g) = group_type {
+        merged.insert("group_type".into(), json!(g));
+    }
+    if let Some(c) = category {
+        merged.insert("category".into(), json!(c));
+    }
+    for key in [
+        "allowed_vms",
+        "allowed_endpoints",
+        "allowed_gemini_envs",
+        "api_endpoint_id",
+    ] {
+        if let Some(v) = patch.get(key) {
+            merged.insert(key.into(), v.clone());
+        }
+    }
+    let merged = Value::Object(merged);
+    let policy = key_tier_policy_from_record(Some(&merged));
+    if policy.permission_tier == "tenant"
+        && policy.owner_id.is_none()
+        && normalize_owner_id(existing.get("user_id")).is_none()
+    {
+        return Err(key_write_error(
+            StatusCode::BAD_REQUEST,
+            "key_owner_required",
+            "tenant permission_tier requires a non-empty owner_id",
+        ));
+    }
+    assert_scoped_key_record(&merged)
+}
+
+/// The body of a sanitized write route: empty is `{}`; anything but a JSON object is `invalid_json`.
+fn parse_write_body(raw: &[u8]) -> Result<Value, String> {
+    if raw.is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_slice::<Value>(raw) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        Ok(_) => Err("Request body must be a JSON object".to_owned()),
+        Err(e) => Err(format!("Invalid JSON body: {e}")),
+    }
+}
+
 fn sanitize_api_key_write_body(
     body: &Value,
     is_create: bool,
     allow_global: bool,
+    existing: Option<&Value>,
 ) -> Result<Value, SanitizeError> {
     let mut out = match pick_allowed(body, API_KEY_WRITE_ALLOWED) {
         Value::Object(m) => m,
@@ -717,19 +866,30 @@ fn sanitize_api_key_write_body(
         });
     }
     let tier_s = tier.as_deref().unwrap_or("platform");
-    if tier_s == "tenant" && owner_id.is_none() {
-        return Err(SanitizeError {
-            status: StatusCode::BAD_REQUEST,
-            code: "key_owner_required",
-            message: "tenant permission_tier requires a non-empty owner_id",
-        });
+    // A guarded PATCH judges tier and owner on the stored key merged with the patch (below), not on the patch alone.
+    let guarded_patch = !is_create && !allow_global;
+    if guarded_patch && existing.is_none() {
+        return Err(key_write_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "api key not found",
+        ));
     }
-    if tier_s == "platform" && owner_id.is_some() {
-        return Err(SanitizeError {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_permission_tier",
-            message: "platform permission_tier cannot bind a tenant owner_id",
-        });
+    if !guarded_patch {
+        if tier_s == "tenant" && owner_id.is_none() {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "key_owner_required",
+                "tenant permission_tier requires a non-empty owner_id",
+            ));
+        }
+        if tier_s == "platform" && owner_id.is_some() {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_permission_tier",
+                "platform permission_tier cannot bind a tenant owner_id",
+            ));
+        }
     }
 
     let vms = parse_allowed_vms(out.get("allowed_vms"));
@@ -737,45 +897,30 @@ fn sanitize_api_key_write_body(
     let gemini_envs = parse_allowed_ids(out.get("allowed_gemini_envs"));
     let pinned_endpoint_id = normalize_owner_id(out.get("api_endpoint_id"));
 
+    // Without `keys:global` the final key must stay inside a tenant owner or a non-empty pin set:
+    // - create: the body itself is the final key;
+    // - patch: the stored key merged with the patch, so clearing pins, widening group_type/category,
+    //   moving owner_id, or touching a global key cannot widen an existing scoped key.
     if !allow_global {
-        if tier_s == "resource" {
-            if is_create
-                && vms.is_empty()
-                && endpoints.is_empty()
-                && pinned_endpoint_id.is_none()
-                && gemini_envs.is_empty()
-            {
-                return Err(SanitizeError {
-                    status: StatusCode::BAD_REQUEST,
-                    code: "key_resources_required",
-                    message: "resource permission_tier requires at least one pinned VM, API endpoint, or Gemini environment",
-                });
-            }
-        } else if tier_s == "platform" {
-            if group_type.as_deref() == Some("all") {
-                return Err(SanitizeError {
-                    status: StatusCode::FORBIDDEN,
-                    code: "scope_denied",
-                    message: "Global unscoped platform API keys require the keys:global integration scope; specify permission_tier/owner_id or group_type and allowed_vms",
-                });
-            }
-            if is_create && group_type.as_deref() != Some("gemini") {
-                if category.as_deref() == Some("api") {
-                    if endpoints.is_empty() && pinned_endpoint_id.is_none() {
-                        return Err(SanitizeError {
-                            status: StatusCode::BAD_REQUEST,
-                            code: "key_resources_required",
-                            message: "allowed_endpoints or api_endpoint_id is required for scoped api keys",
-                        });
-                    }
-                } else if vms.is_empty() {
-                    return Err(SanitizeError {
-                        status: StatusCode::BAD_REQUEST,
-                        code: "key_vms_required",
-                        message: "allowed_vms must be a non-empty list of VM IDs",
-                    });
-                }
-            }
+        if is_create {
+            assert_scoped_key_record(&json!({
+                "permission_tier": tier_s,
+                "owner_id": owner_id,
+                "group_type": group_type,
+                "category": category,
+                "allowed_vms": vms,
+                "allowed_endpoints": endpoints,
+                "allowed_gemini_envs": gemini_envs,
+                "api_endpoint_id": pinned_endpoint_id,
+            }))?;
+        } else if let Some(existing) = existing {
+            assert_scoped_key_patch(
+                existing,
+                &out,
+                has_tier.then_some(tier_s),
+                group_type.as_deref(),
+                category.as_deref(),
+            )?;
         }
     }
 
@@ -794,7 +939,7 @@ fn sanitize_api_key_write_body(
 // ---------------------------------------------------------------------------
 // Strict 69-Route Allowlist (`matchIntegrationRoute` + `matchAfoIntegrationRoute`)
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum BodySanitizer {
     VmCreate,
     VmPatch,
@@ -802,7 +947,8 @@ enum BodySanitizer {
     GeminiPatch,
     ApiEndpointWrite,
     ApiKeyCreate,
-    ApiKeyPatch,
+    /// The raw `:id` path segment of the key being patched.
+    ApiKeyPatch(String),
 }
 
 #[derive(Clone, Copy)]
@@ -1277,7 +1423,7 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             panel_path: format!("/api/panel/api-keys/{id}"),
             require_proxy_write_when_inline: false,
             unwrap_item: true,
-            sanitizer: Some(BodySanitizer::ApiKeyPatch),
+            sanitizer: Some(BodySanitizer::ApiKeyPatch((*id).to_owned())),
             projector: None,
         }),
         ["api-keys", id] if *method == HttpMethod::DELETE => Some(MatchedRoute::Delegate {
@@ -1669,7 +1815,7 @@ impl IntegrationRuntime {
         }
 
         let norm_ip = normalize_remote_ip(remote_ip);
-        if !is_loopback_address(&norm_ip) {
+        if !is_loopback(&norm_ip) {
             if !cfg.allow_remote {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -1825,6 +1971,18 @@ impl IntegrationRuntime {
                 scopes: token_scopes,
             },
         ))
+    }
+
+    /// The stored key a guarded PATCH would change, as the JSON row the panel handlers see.
+    /// The `:id` segment is decoded the way the panel router decodes its `Path`.
+    async fn load_existing_api_key(&self, raw_id: &str) -> Result<Option<Value>, ()> {
+        let id = vm2_panel::jscompat_local::decode_uri_component(raw_id)
+            .unwrap_or_else(|| raw_id.to_owned());
+        match self.store.api_keys().get_by_id(&id).await {
+            Ok(Some(rec)) => Ok(Some(serde_json::to_value(rec).unwrap_or(Value::Null))),
+            Ok(None) => Ok(None),
+            Err(_) => Err(()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2018,21 +2176,17 @@ impl IntegrationRuntime {
 
                 // 5. Optional write-boundary body parsing, inline-proxy scope check, and field filtering
                 let forwarded_body = if sanitizer.is_some() || require_proxy_write_when_inline {
-                    let parsed: Value = if raw_body_bytes.is_empty() {
-                        json!({})
-                    } else {
-                        match serde_json::from_slice(&raw_body_bytes) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                return err_response(
-                                    StatusCode::BAD_REQUEST,
-                                    "invalid_json",
-                                    &format!("Invalid JSON body: {e}"),
-                                    None,
-                                    &req_headers,
-                                    self.public_base_url.as_deref(),
-                                );
-                            }
+                    let parsed = match parse_write_body(&raw_body_bytes) {
+                        Ok(v) => v,
+                        Err(message) => {
+                            return err_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_json",
+                                &message,
+                                None,
+                                &req_headers,
+                                self.public_base_url.as_deref(),
+                            );
                         }
                     };
                     if require_proxy_write_when_inline
@@ -2067,6 +2221,7 @@ impl IntegrationRuntime {
                             &parsed,
                             true,
                             token.has_scope("keys:global"),
+                            None,
                         ) {
                             Ok(v) => v,
                             Err(e) => {
@@ -2080,23 +2235,54 @@ impl IntegrationRuntime {
                                 );
                             }
                         },
-                        Some(BodySanitizer::ApiKeyPatch) => match sanitize_api_key_write_body(
-                            &parsed,
-                            false,
-                            token.has_scope("keys:global"),
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                return err_response(
-                                    e.status,
-                                    e.code,
-                                    e.message,
-                                    None,
-                                    &req_headers,
-                                    self.public_base_url.as_deref(),
-                                );
+                        Some(BodySanitizer::ApiKeyPatch(key_id)) => {
+                            // A PATCH by a token without keys:global is judged against the stored key it would change.
+                            let allow_global = token.has_scope("keys:global");
+                            let existing = if allow_global {
+                                None
+                            } else {
+                                match self.load_existing_api_key(&key_id).await {
+                                    Ok(Some(rec)) => Some(rec),
+                                    Ok(None) => {
+                                        // Same answer the delegated panel PATCH gives for an unknown key.
+                                        return json_response(
+                                            StatusCode::NOT_FOUND,
+                                            &json!({ "ok": false, "error": { "message": "api key not found" } }),
+                                            &req_headers,
+                                            self.public_base_url.as_deref(),
+                                        );
+                                    }
+                                    Err(()) => {
+                                        return err_response(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "request_failed",
+                                            "Request failed",
+                                            None,
+                                            &req_headers,
+                                            self.public_base_url.as_deref(),
+                                        );
+                                    }
+                                }
+                            };
+                            match sanitize_api_key_write_body(
+                                &parsed,
+                                false,
+                                allow_global,
+                                existing.as_ref(),
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return err_response(
+                                        e.status,
+                                        e.code,
+                                        e.message,
+                                        None,
+                                        &req_headers,
+                                        self.public_base_url.as_deref(),
+                                    );
+                                }
                             }
-                        },
+                        }
                     };
                     Bytes::from(serde_json::to_vec(&next_val).unwrap_or_default())
                 } else {
@@ -2320,5 +2506,265 @@ impl IntegrationRuntime {
         }
         apply_cors_headers(req_headers, h, self.public_base_url.as_deref());
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Shared vectors with `legacy/node/test/unit/integration-api.test.mjs`.
+    use super::*;
+
+    fn golden() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../../test/fixtures/integration-guard-golden.json"
+        ))
+        .expect("integration guard golden fixture")
+    }
+
+    #[test]
+    fn api_key_write_guard_judges_the_stored_key_merged_with_the_patch() {
+        let g = golden();
+        for c in g["key_scope_cases"].as_array().expect("key_scope_cases") {
+            let name = c["name"].as_str().expect("name");
+            let is_create = c["op"] == "create";
+            let allow_global = c["allow_global"].as_bool().unwrap_or(false);
+            let existing = c["existing"].as_str().map(|k| g["stored_keys"][k].clone());
+            let res =
+                sanitize_api_key_write_body(&c["body"], is_create, allow_global, existing.as_ref());
+            match c["code"].as_str() {
+                Some(code) => {
+                    let e = res.expect_err(name);
+                    assert_eq!(e.code, code, "{name}");
+                    assert_eq!(
+                        u64::from(e.status.as_u16()),
+                        c["status"].as_u64().expect("status"),
+                        "{name}"
+                    );
+                }
+                None => {
+                    let out = res.unwrap_or_else(|e| panic!("{name}: {} {}", e.code, e.message));
+                    assert!(out.is_object(), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_patch_without_a_stored_key_fails_closed() {
+        let e = sanitize_api_key_write_body(&json!({ "name": "x" }), false, false, None)
+            .expect_err("no stored key");
+        assert_eq!(e.status, StatusCode::NOT_FOUND);
+        // keys:global does not need the stored key
+        assert!(sanitize_api_key_write_body(&json!({ "name": "x" }), false, true, None).is_ok());
+    }
+
+    #[test]
+    fn write_body_parse_rejects_non_objects_and_keeps_empty_as_object() {
+        for raw in golden()["non_object_bodies"].as_array().expect("bodies") {
+            let text = raw.as_str().expect("body text");
+            assert!(
+                parse_write_body(text.as_bytes()).is_err(),
+                "{text} must be invalid_json"
+            );
+        }
+        assert_eq!(parse_write_body(b"").ok(), Some(json!({})));
+        assert!(parse_write_body(b"{not json").is_err());
+        assert_eq!(
+            parse_write_body(br#"{"a":1}"#).ok(),
+            Some(json!({ "a": 1 }))
+        );
+    }
+
+    fn test_pg_url() -> Option<String> {
+        ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+    }
+
+    /// Production entry (`IntegrationRuntime::dispatch`) over a real migrated PG schema: a scoped
+    /// PATCH reads the stored key before delegating, and only non-scope edits reach the panel.
+    #[tokio::test]
+    async fn dispatch_reads_the_stored_key_before_a_scoped_patch() {
+        let Some(base_url) = test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!("it3351_{}_{}", std::process::id(), now_ms() % 1_000_000);
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let store_cfg = gateway_store::StoreConfig {
+            database_url: Some(url.clone()),
+            ..Default::default()
+        };
+        let opts = vm2_store::migrations::MigrateOptions {
+            source: vm2_store::migrations::MigrationSource::Embedded,
+            lock_scope: vm2_store::migrations::LockScope::Schema,
+            ..Default::default()
+        };
+        vm2_store::migrations::apply_migrations(&store_cfg, &opts)
+            .await
+            .expect("migrate test schema");
+        let pool = gateway_store::build_pg_pool(&url, 4).expect("schema pool");
+        let store = Vm2Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+
+        let g = golden();
+        let conn = pool.get().await.expect("seed conn");
+        for key in ["platform_vm", "tenant", "global_platform"] {
+            let k = &g["stored_keys"][key];
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key, permission_tier, owner_id, category, group_type, allowed_vms, allowed_endpoints, allowed_gemini_envs, api_endpoint_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                &[
+                    &k["id"].as_str(),
+                    &k["name"].as_str(),
+                    &format!("sk-vm-test-{key}"),
+                    &k["permission_tier"].as_str(),
+                    &k["owner_id"].as_str(),
+                    &k["category"].as_str(),
+                    &k["group_type"].as_str(),
+                    &k["allowed_vms"].as_str(),
+                    &k["allowed_endpoints"].as_str(),
+                    &k["allowed_gemini_envs"].as_str(),
+                    &k["api_endpoint_id"].as_str(),
+                ],
+            )
+            .await
+            .expect("seed api key");
+        }
+        let raw_token = "sk-int-it3351-scoped-token-0123456789abcdef";
+        let tokens = json!([{
+            "id": "itok_scoped",
+            "name": "scoped",
+            "token_hash": hmac_hex(&hash_secret(&PanelEnv::from_process()), raw_token),
+            "scopes": DEFAULT_SCOPES,
+            "enabled": true,
+            "expires_at": null,
+        }]);
+        store
+            .settings()
+            .set(INTEGRATION_TOKENS_KEY, &tokens)
+            .await
+            .expect("seed integration token");
+
+        let delegated: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen = Arc::clone(&delegated);
+        let panel = Router::new().fallback(move |req: Request<Body>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let path = req.uri().path().to_owned();
+                let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY)
+                    .await
+                    .unwrap_or_default();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                seen.lock().push((path, body.clone()));
+                axum::Json(json!({ "ok": true, "item": body }))
+            }
+        });
+        let afo = Arc::new(AfoBackendModeStore::new(
+            None,
+            Arc::new(|_| None),
+            Arc::new(now_ms),
+        ));
+        let rt = IntegrationRuntime::new(store, afo, panel, None);
+        let patch = |id: &str, body: Value| {
+            Request::builder()
+                .method(HttpMethod::PATCH)
+                .uri(format!("/api/integration/v1/api-keys/{id}"))
+                .header("x-integration-token", raw_token)
+                .body(Body::from(body.to_string()))
+                .expect("request")
+        };
+        let status_of = |res: Response| res.status();
+
+        let cases = [
+            (
+                "key_pvm",
+                json!({ "allowed_vms": [] }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "key_pvm",
+                json!({ "group_type": "all" }),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "key_ten",
+                json!({ "owner_id": "supplier-b" }),
+                StatusCode::FORBIDDEN,
+            ),
+            ("key_global", json!({ "name": "x" }), StatusCode::FORBIDDEN),
+            ("key_missing", json!({ "name": "x" }), StatusCode::NOT_FOUND),
+            ("key_pvm", json!([]), StatusCode::BAD_REQUEST),
+        ];
+        for (id, body, want) in cases {
+            let res = rt.dispatch(patch(id, body.clone())).await;
+            assert_eq!(status_of(res), want, "PATCH {id} {body}");
+        }
+        assert!(
+            delegated.lock().is_empty(),
+            "denied PATCHes must not reach the panel"
+        );
+
+        let ok = rt
+            .dispatch(patch(
+                "key_pvm",
+                json!({ "name": "renamed", "status": "active", "rpm": 30 }),
+            ))
+            .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let ok = rt
+            .dispatch(patch("key_ten", json!({ "name": "t2", "rpm": 5 })))
+            .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let calls = delegated.lock().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "/api/panel/api-keys/key_pvm");
+        assert_eq!(
+            calls[0].1,
+            json!({ "name": "renamed", "status": "active", "rpm": 30 })
+        );
+
+        pool.close();
+        let _ = admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+        admin.close();
+    }
+
+    #[test]
+    fn patch_route_carries_the_key_id_and_create_does_not() {
+        let Some(MatchedRoute::Delegate { sanitizer, .. }) =
+            match_integration_route(&HttpMethod::PATCH, "/api/integration/v1/api-keys/key%5F1")
+        else {
+            panic!("PATCH api-keys/:id must match");
+        };
+        assert!(matches!(sanitizer, Some(BodySanitizer::ApiKeyPatch(id)) if id == "key%5F1"));
+        let Some(MatchedRoute::Delegate { sanitizer, .. }) =
+            match_integration_route(&HttpMethod::POST, "/api/integration/v1/api-keys")
+        else {
+            panic!("POST api-keys must match");
+        };
+        assert!(matches!(sanitizer, Some(BodySanitizer::ApiKeyCreate)));
     }
 }
