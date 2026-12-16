@@ -126,12 +126,17 @@ pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
         return false;
     };
     let id = obj.get("id").and_then(Value::as_str).unwrap_or("").trim();
-    if id.eq_ignore_ascii_case("local") || id.eq_ignore_ascii_case("direct") {
+    if id.eq_ignore_ascii_case("local")
+        || id.eq_ignore_ascii_case("direct")
+        || vm2_slot::naming::is_local_egress_id(id)
+    {
         return true;
     }
     let scheme = obj
         .get("scheme")
         .or_else(|| obj.get("kind"))
+        .or_else(|| obj.get("protocol"))
+        .or_else(|| obj.get("type"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
@@ -145,54 +150,117 @@ pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
     scheme == "local" || host == "local"
 }
 
+fn format_https_proxy(
+    host: &str,
+    port: &JsValue,
+    user: &str,
+    pass: &str,
+    pre_encoded: bool,
+) -> Option<String> {
+    let endpoint = vm2_slot::socks::socks_endpoint(host, port);
+    if endpoint.is_empty() {
+        return None;
+    }
+    let auth = if !user.is_empty() || (pre_encoded && !pass.is_empty()) {
+        if pre_encoded {
+            format!("{user}:{pass}@")
+        } else {
+            format!(
+                "{}:{}@",
+                vm2_slot::socks::encode_uri_component(user),
+                vm2_slot::socks::encode_uri_component(pass)
+            )
+        }
+    } else {
+        String::new()
+    };
+    Some(format!("https://{auth}{endpoint}"))
+}
+
+/// Resolve and normalize the outbound proxy URL for a VM (`socks5://` -> `socks5h://`),
+/// returning `None` for unbound or local-egress VMs.
 pub fn host_proxy_url_for_vm(vm: &Value) -> Option<String> {
     let proxy = vm.get("proxy")?;
     if is_local_egress_proxy(Some(proxy)) {
         return None;
     }
-    if let Some(url) = proxy
+    let obj = proxy.as_object()?;
+    if let Some(raw_url) = obj
         .get("url")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(url.to_owned());
+        // 非空绑定即使无效也必须保留，由内核报错，不能降级为直连。
+        let Ok(parsed) = url::Url::parse(raw_url) else {
+            return Some(raw_url.to_owned());
+        };
+        if parsed.scheme() == "https" {
+            let port = JsValue::Number(f64::from(parsed.port().unwrap_or(443)));
+            return format_https_proxy(
+                parsed.host_str().unwrap_or(""),
+                &port,
+                parsed.username(),
+                parsed.password().unwrap_or(""),
+                true,
+            )
+            .or_else(|| Some(raw_url.to_owned()));
+        }
+        let mut norm = JsObject::new();
+        if let Some(id) = obj.get("id") {
+            norm.set("id", from_serde(id));
+        }
+        norm.set("url", JsValue::String(raw_url.to_owned()));
+        return vm2_slot::socks::bound_proxy_url(Some(&JsValue::Object(norm)), true)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(raw_url.to_owned()));
     }
-    let host = proxy
-        .get("host")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let port = proxy.get("port").and_then(|p| {
-        p.as_u64()
-            .or_else(|| p.as_str().and_then(|s| s.parse().ok()))
-    })?;
-    let scheme = proxy
+
+    let scheme_val = obj
         .get("scheme")
-        .or_else(|| proxy.get("type"))
+        .or_else(|| obj.get("type"))
+        .or_else(|| obj.get("protocol"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("socks5h");
-    let user = proxy
+        .filter(|s| !s.is_empty());
+    let user = obj
         .get("username")
-        .or_else(|| proxy.get("user"))
+        .or_else(|| obj.get("user"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let pass = proxy
+    let pass = obj
         .get("password")
-        .or_else(|| proxy.get("pass"))
+        .or_else(|| obj.get("pass"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if !user.is_empty() {
-        let eu: String = url::form_urlencoded::byte_serialize(user.as_bytes()).collect();
-        let ep: String = url::form_urlencoded::byte_serialize(pass.as_bytes()).collect();
-        Some(format!("{scheme}://{eu}:{ep}@{host}:{port}"))
-    } else {
-        Some(format!("{scheme}://{host}:{port}"))
+
+    if scheme_val.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        let host = obj.get("host").and_then(Value::as_str).unwrap_or("");
+        let port = from_serde(obj.get("port").unwrap_or(&Value::Null));
+        return format_https_proxy(host, &port, user, pass, false);
     }
+
+    let mut norm = JsObject::new();
+    for key in ["id", "kind", "host", "port"] {
+        if let Some(v) = obj.get(key) {
+            norm.set(key, from_serde(v));
+        }
+    }
+    if let Some(scheme) = scheme_val {
+        norm.set("scheme", JsValue::String(scheme.to_owned()));
+    }
+    if !user.is_empty() {
+        norm.set("username", JsValue::String(user.to_owned()));
+        if !pass.is_empty() {
+            norm.set("password", JsValue::String(pass.to_owned()));
+        }
+    }
+    vm2_slot::socks::bound_proxy_url(Some(&JsValue::Object(norm)), true)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 pub fn codex_credentials_path(project_root: &Path, vm_id: &str) -> PathBuf {
@@ -2650,6 +2718,106 @@ mod tests {
                 &json!({ "codex": { "user_agent": " codex_cli_rs/0.170.0 (linux x86_64) " } })
             ),
             Some("codex_cli_rs/0.170.0 (linux x86_64)".to_owned())
+        );
+    }
+
+    #[test]
+    fn host_proxy_url_for_vm_normalizes_socks5_and_preserves_http_local_auth_ipv6() {
+        // 1. Serialized `url` field: `socks5://` / `SOCKS5://` -> `socks5h://`, default ports, auth & IPv6
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5://1.2.3.4:1080" } })),
+            Some("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "url": "SOCKS5://alice:s3cr%40t@proxy.example.com:1080" } })
+            ),
+            Some("socks5h://alice:s3cr%40t@proxy.example.com:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5://proxy.example.com" } })),
+            Some("socks5h://proxy.example.com:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "url": "socks5://u:pw@[2001:DB8::1]:1080" } })
+            ),
+            Some("socks5h://u:pw@[2001:db8::1]:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5h://127.0.0.1:1080" } })),
+            Some("socks5h://127.0.0.1:1080".to_owned())
+        );
+
+        // 2. `http://` & `https://` URLs stay on their protocol with default ports and IPv6
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "http://10.0.0.2:8080" } })),
+            Some("http://10.0.0.2:8080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "HTTP://proxy.example.com" } })),
+            Some("http://proxy.example.com:80".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "https://u:p%40ss@[2001:DB8::1]" } })),
+            Some("https://u:p%40ss@[2001:db8::1]:443".to_owned())
+        );
+
+        // 3. `host` + `port` fallback: scheme/type normalization, credentials, IPv6 bracketing
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "host": "1.2.3.4", "port": 1080 } })),
+            Some("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "host": "1.2.3.4", "port": "1080", "scheme": "socks5" } })
+            ),
+            Some("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({
+                "proxy": {
+                    "host": "2001:DB8::1",
+                    "port": 1080,
+                    "type": "SOCKS5",
+                    "user": "a b",
+                    "pass": "p@1"
+                }
+            })),
+            Some("socks5h://a%20b:p%401@[2001:db8::1]:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({
+                "proxy": { "host": "10.0.0.2", "port": 8080, "scheme": "http", "username": "u1", "password": "p1" }
+            })),
+            Some("http://u1:p1@10.0.0.2:8080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({
+                "proxy": { "host": "proxy.example.com", "port": 8443, "scheme": "https", "username": "u1", "password": "p@1" }
+            })),
+            Some("https://u1:p%401@proxy.example.com:8443".to_owned())
+        );
+
+        // 4. Local egress & missing proxy return None
+        assert_eq!(host_proxy_url_for_vm(&json!({})), None);
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "id": "local", "url": "socks5://127.0.0.1:1080" } })
+            ),
+            None
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "id": "px-local", "host": "local", "port": 0 } })
+            ),
+            None
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "scheme": "local", "host": "1.2.3.4", "port": 1080 } })
+            ),
+            None
         );
     }
 }
