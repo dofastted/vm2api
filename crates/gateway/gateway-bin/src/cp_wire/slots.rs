@@ -320,6 +320,10 @@ pub struct FileCredentials {
 
 impl CredentialPort for FileCredentials {
     fn has_schedulable_credential(&self, vm: &JsObject) -> bool {
+        if vm2_slot::kind::is_codex_vm(&JsValue::Object(vm.clone())) {
+            let val = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+            return crate::cp_routes::vm_codex::has_codex_credential(&self.project_root, &val);
+        }
         let Some(id) = js_str(vm, "id") else {
             return false;
         };
@@ -1235,4 +1239,63 @@ pub(crate) fn refresh_worker_bin<'a>(get: impl Fn(&str) -> Option<&'a str>) -> O
         .iter()
         .find_map(|k| get(k).map(str::trim).filter(|v| !v.is_empty()))
         .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_credentials_checks_codex_credentials_and_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "kin-slots-filecred-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.as_path();
+        let fc = FileCredentials {
+            project_root: root.to_path_buf(),
+        };
+
+        let codex_empty = vm2_slot::json_bridge::from_serde(&json!({
+            "id": "vm-cx-boot",
+            "codex_kernel": true,
+            "claude": { "refresh_error": "credential_required" },
+        }));
+        let JsValue::Object(codex_empty_obj) = codex_empty else {
+            unreachable!();
+        };
+        assert!(!fc.has_schedulable_credential(&codex_empty_obj));
+
+        // Codex credential in codex-credentials.json -> true (no .claude/credentials.json needed)
+        crate::cp_routes::vm_codex::write_codex_accounts(
+            root,
+            "vm-cx-boot",
+            &[json!({ "id": "a1", "access_token": "tok" })],
+        );
+        assert!(fc.has_schedulable_credential(&codex_empty_obj));
+
+        // Codex vm.codex.has_refresh = true -> true even without file
+        let codex_flag = vm2_slot::json_bridge::from_serde(&json!({
+            "id": "vm-cx-flag",
+            "platform": "openai",
+            "codex": { "has_refresh": true },
+        }));
+        let JsValue::Object(codex_flag_obj) = codex_flag else {
+            unreachable!();
+        };
+        assert!(fc.has_schedulable_credential(&codex_flag_obj));
+
+        // Claude slot still checks cli-home/.claude/credentials.json
+        let claude = vm2_slot::json_bridge::from_serde(&json!({ "id": "vm-cl-boot" }));
+        let JsValue::Object(claude_obj) = claude else {
+            unreachable!();
+        };
+        assert!(!fc.has_schedulable_credential(&claude_obj));
+        let claude_dir = root.join("vms/vm-cl-boot/cli-home/.claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(claude_dir.join(".credentials.json"), "{}").unwrap();
+        assert!(fc.has_schedulable_credential(&claude_obj));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

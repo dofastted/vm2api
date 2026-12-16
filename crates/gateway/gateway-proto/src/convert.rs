@@ -129,38 +129,44 @@ pub fn extract_inbound_facts(
     }
 }
 
+/// Step 2 raw inbound normalization prior to `after_parse()` invariants (e.g. before
+/// `previous_response_id` history expansion).
+pub fn parse_inbound(
+    endpoint_kind: &InboundEndpointKind,
+    raw: &[u8],
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
+    let mut req = match endpoint_kind {
+        InboundEndpointKind::AnthropicMessages => AnthropicWireParser.parse(raw, headers)?,
+        InboundEndpointKind::AnthropicCountTokens => {
+            AnthropicWireParser.parse_with_mode(raw, headers, true)?
+        }
+        InboundEndpointKind::OpenAiChatCompletions => OpenAiChatWireParser.parse(raw, headers)?,
+        InboundEndpointKind::OpenAiResponsesHttp
+        | InboundEndpointKind::OpenAiResponsesCompact
+        | InboundEndpointKind::OpenAiResponsesWs
+        | InboundEndpointKind::OpenAiResponsesInputTokens => {
+            OpenAiResponsesWireParser.parse(raw, headers)?
+        }
+        InboundEndpointKind::Gemini { path_and_query } => {
+            let (parser, _, _) = parse_gemini_endpoint_path(path_and_query);
+            parser.parse(raw, headers)?
+        }
+    };
+    if endpoint_kind.is_count_tokens() {
+        req.semantics.is_count_tokens = true;
+    }
+    Ok(req)
+}
+
 /// Step 2 full normalization (`after_parse()` invariants enforced) for an inbound endpoint flavor.
 pub fn parse_inbound_normalized(
     endpoint_kind: &InboundEndpointKind,
     raw: &[u8],
     headers: &HeaderMap,
 ) -> Result<NormalizedFlatRequest, WireError> {
-    let mut req = match endpoint_kind {
-        InboundEndpointKind::AnthropicMessages => {
-            AnthropicWireParser.parse_normalized(raw, headers)?
-        }
-        InboundEndpointKind::AnthropicCountTokens => {
-            let mut r = AnthropicWireParser.parse_with_mode(raw, headers, true)?;
-            r.after_parse();
-            r
-        }
-        InboundEndpointKind::OpenAiChatCompletions => {
-            OpenAiChatWireParser.parse_normalized(raw, headers)?
-        }
-        InboundEndpointKind::OpenAiResponsesHttp
-        | InboundEndpointKind::OpenAiResponsesCompact
-        | InboundEndpointKind::OpenAiResponsesWs
-        | InboundEndpointKind::OpenAiResponsesInputTokens => {
-            OpenAiResponsesWireParser.parse_normalized(raw, headers)?
-        }
-        InboundEndpointKind::Gemini { path_and_query } => {
-            let (parser, _, _) = parse_gemini_endpoint_path(path_and_query);
-            parser.parse_normalized(raw, headers)?
-        }
-    };
-    if endpoint_kind.is_count_tokens() {
-        req.semantics.is_count_tokens = true;
-    }
+    let mut req = parse_inbound(endpoint_kind, raw, headers)?;
+    req.after_parse();
     Ok(req)
 }
 
@@ -254,6 +260,12 @@ impl ParsedInbound {
             Some(existing) => Ok(NormalizedFlatRequest::clone(existing)),
             None => parse_inbound_normalized(&self.endpoint_kind, &self.raw_body, headers),
         }
+    }
+
+    /// Owned pre-`after_parse()` normalized request for callers that expand stateful history
+    /// (such as `previous_response_id`) before enforcing `after_parse()` invariants.
+    pub fn parse_owned(&self, headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
+        parse_inbound(&self.endpoint_kind, &self.raw_body, headers)
     }
 }
 
@@ -552,5 +564,42 @@ mod tests {
             sse.contains("very_long_ns__my_tool"),
             "StreamTranscoder must restore mapped tool name, got: {sse}"
         );
+    }
+
+    #[test]
+    fn parsed_inbound_parse_owned_bypasses_normalized_cache_for_prev_response_expansion() {
+        let raw = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "gpt-5.4",
+                "previous_response_id": "resp_turn_1",
+                "input": [{
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_ctc_1",
+                    "output": "ok"
+                }]
+            }))
+            .unwrap(),
+        );
+        let headers = HeaderMap::new();
+        let parsed =
+            ParsedInbound::from_raw(InboundEndpointKind::OpenAiResponsesHttp, raw, &headers)
+                .unwrap();
+
+        // Populate `normalized` cache first (simulating pre-dispatch `vm2_engine` inspection),
+        // which runs `after_parse()` and downgrades the unpaired result inside the cached copy.
+        let cached = parsed.normalized(&headers).unwrap();
+        assert!(matches!(
+            &cached.items[0].block,
+            gateway_ir::FlatBlock::Text { text, .. } if text == "[tool_result (call_ctc_1)]: ok"
+        ));
+
+        // `parse_owned` MUST still return the un-downgraded `FlatBlock::ToolResult` prior to
+        // `PreviousResponseStore::expand_into_request`.
+        let unnormalized = parsed.parse_owned(&headers).unwrap();
+        assert!(matches!(
+            &unnormalized.items[0].block,
+            gateway_ir::FlatBlock::ToolResult { call_id, output_text, .. }
+                if call_id == "call_ctc_1" && output_text == "ok"
+        ));
     }
 }

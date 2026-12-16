@@ -404,15 +404,17 @@ fn parse_codex_model_catalog(payload: &Value) -> Vec<DiscoveredCodexModel> {
     out
 }
 
-async fn resolve_codex_catalog_version(
-    cp: &CpRoutesState,
+/// Resolve the official Codex catalog client version without coupling it to `kin-codex-kernel`.
+pub async fn resolve_codex_catalog_version_for(
+    http_direct: &reqwest::Client,
+    data_dir: &Path,
     configured: &str,
 ) -> Result<String, &'static str> {
     let trimmed = configured.trim();
     if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
         return normalize_catalog_version(trimmed).ok_or("invalid_catalog_version");
     }
-    let cache_path = cp.data_dir.join("codex-catalog-client.json");
+    let cache_path = data_dir.join("codex-catalog-client.json");
     let cached = std::fs::read_to_string(&cache_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -431,8 +433,7 @@ async fn resolve_codex_catalog_version(
             return Ok(ver.clone());
         }
     }
-    if let Ok(resp) = cp
-        .http_direct
+    if let Ok(resp) = http_direct
         .get(CODEX_CATALOG_VERSION_URL)
         .header("accept", "application/json")
         .timeout(Duration::from_secs(5))
@@ -453,6 +454,13 @@ async fn resolve_codex_catalog_version(
         }
     }
     Ok(fallback_codex_catalog_version(cached.map(|(v, _)| v)))
+}
+
+async fn resolve_codex_catalog_version(
+    cp: &CpRoutesState,
+    configured: &str,
+) -> Result<String, &'static str> {
+    resolve_codex_catalog_version_for(&cp.http_direct, &cp.data_dir, configured).await
 }
 
 fn fallback_codex_catalog_version(cached: Option<String>) -> String {

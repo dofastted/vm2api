@@ -466,11 +466,7 @@ fn resolve_unified_scheduler_identity(
 }
 
 fn inbound_body_has_tools(val: &Value) -> bool {
-    match val.get("tools") {
-        Some(Value::Array(arr)) => !arr.is_empty(),
-        Some(Value::Object(map)) => !map.is_empty(),
-        _ => false,
-    }
+    gateway_proto::session_identity::body_has_tools(val)
 }
 
 /// `true` when the attempt carries `video/*` media (top-level or inside a tool result); used to
@@ -783,8 +779,19 @@ impl PreviousResponseStore {
         if req.directives.is_empty() && !prev_turn.directives.is_empty() {
             req.directives = prev_turn.directives;
         }
-        if req.tools.is_empty() && !prev_turn.tools.is_empty() {
-            req.tools = prev_turn.tools;
+        if !req.passthrough.responses_explicit_tools && !prev_turn.tools.is_empty() {
+            let mut merged = prev_turn.tools;
+            for tool in std::mem::take(&mut req.tools) {
+                if let Some(existing) = merged
+                    .iter_mut()
+                    .find(|existing| existing.name == tool.name)
+                {
+                    *existing = tool;
+                } else {
+                    merged.push(tool);
+                }
+            }
+            req.tools = merged;
             req.facts.has_tools = !req.tools.is_empty();
         }
         req.passthrough
@@ -806,6 +813,16 @@ impl PreviousResponseStore {
         req.passthrough.previous_response_id = None;
         req.after_parse();
         true
+    }
+
+    /// Expands `req.passthrough.previous_response_id` in-place if cached in memory, then
+    /// guarantees `req.after_parse()` invariants are enforced on the resulting request.
+    pub fn expand_and_finalize(&self, req: &mut NormalizedFlatRequest) -> bool {
+        if self.expand_into_request(req) {
+            return true;
+        }
+        req.after_parse();
+        false
     }
 }
 
@@ -7835,7 +7852,7 @@ impl FailoverRunner {
         // per-protocol response schemas (#22 Rule 6) — never entering scheduling, slot selection,
         // sticky binding, RPM accounting, billing, or upstream requests.
         let render_local_count = || {
-            let mut parsed = match parsed_inbound.normalized_owned(&ctx.headers) {
+            let mut parsed = match parsed_inbound.parse_owned(&ctx.headers) {
                 Ok(r) => r,
                 Err(e) => {
                     return Ok(UnifiedExecutionOutcome::Immediate(
@@ -7843,7 +7860,7 @@ impl FailoverRunner {
                     ));
                 }
             };
-            self.previous_responses().expand_into_request(&mut parsed);
+            self.previous_responses().expand_and_finalize(&mut parsed);
             let is_gemini_ct = model_family == ModelFamily::Gemini
                 || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. });
             let tokens = estimate_calibrated_flat_input_tokens(&parsed, is_gemini_ct);
@@ -7970,8 +7987,11 @@ impl FailoverRunner {
                 && distinct_count < effective_node_cap
                 && Instant::now() < deadline
         };
-        let has_previous_response_id = inbound_body_json
+        let (eff_body, outer_body) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
+        let has_previous_response_id = eff_body
             .get("previous_response_id")
+            .or_else(|| outer_body.and_then(|o| o.get("previous_response_id")))
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         let codex_skip_session_gate = model_family == ModelFamily::Openai
@@ -8819,7 +8839,7 @@ impl FailoverRunner {
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
             if shared_flat_opt.is_none() {
-                let mut parsed = match parsed_inbound.normalized_owned(&ctx.headers) {
+                let mut parsed = match parsed_inbound.parse_owned(&ctx.headers) {
                     Ok(r) => r,
                     Err(e) => {
                         return Ok(UnifiedExecutionOutcome::Immediate(
@@ -8827,7 +8847,7 @@ impl FailoverRunner {
                         ));
                     }
                 };
-                self.previous_responses().expand_into_request(&mut parsed);
+                self.previous_responses().expand_and_finalize(&mut parsed);
                 if parsed.facts.has_remote_images && materialize_images_cfg {
                     let mat_rem = deadline.saturating_duration_since(Instant::now());
                     if mat_rem.is_zero() {
@@ -21489,13 +21509,13 @@ mod tests {
             }]
         }))
         .unwrap();
-        let mut turn2_parsed = parse_inbound_normalized(
+        let mut turn2_parsed = gateway_proto::convert::parse_inbound(
             &InboundEndpointKind::OpenAiResponsesHttp,
             &turn2_raw,
             &HeaderMap::new(),
         )
         .unwrap();
-        assert!(store.expand_into_request(&mut turn2_parsed));
+        assert!(store.expand_and_finalize(&mut turn2_parsed));
         assert_eq!(turn2_parsed.tools.len(), 1);
         assert!(turn2_parsed.tools[0].custom_tool);
         assert!(
@@ -21505,6 +21525,15 @@ mod tests {
                 .contains("call_ctc_1")
         );
         assert!(turn2_parsed.effective_custom_tool_names().contains("exec"));
+        assert!(matches!(
+            &turn2_parsed.items[2].block,
+            FlatBlock::ToolResult {
+                call_id,
+                tool_name: Some(tname),
+                output_text,
+                ..
+            } if call_id == "call_ctc_1" && tname == "exec" && output_text == "2"
+        ));
 
         // 1c. PreviousResponseStore preserves `message.phase` and `namespaced_tools` across turns.
         let mut ns_tool_def = FlatToolDef::function(
@@ -21571,16 +21600,25 @@ mod tests {
             }]
         }))
         .unwrap();
-        let mut ns_turn2 = parse_inbound_normalized(
+        let mut ns_turn2 = gateway_proto::convert::parse_inbound(
             &InboundEndpointKind::OpenAiResponsesHttp,
             &ns_turn2_raw,
             &HeaderMap::new(),
         )
         .unwrap();
-        assert!(store.expand_into_request(&mut ns_turn2));
+        assert!(store.expand_and_finalize(&mut ns_turn2));
         assert!(matches!(
             &ns_turn2.items[1].block,
             FlatBlock::Text { phase: Some(p), .. } if p == "commentary"
+        ));
+        assert!(matches!(
+            &ns_turn2.items[3].block,
+            FlatBlock::ToolResult {
+                call_id,
+                tool_name: Some(tname),
+                output_text,
+                ..
+            } if call_id == "call_ns_prev" && tname == "collaboration__spawn_agent" && output_text == "ok"
         ));
         assert_eq!(
             ns_turn2
@@ -29785,6 +29823,633 @@ mod tests {
         let sk_e = Some("k1:pool1:0:sess-e");
         store.resolve_or_freeze(sk_e, None, Some("zero"));
         assert_eq!(store.freeze_acp(sk_e, None, "genv-1", full), full);
+    }
+
+    #[test]
+    fn responses_prev_turn_merges_additional_tools_and_inbound_body_has_tools_handles_ws_and_additional()
+     {
+        let store = PreviousResponseStore::new();
+        let mut custom_exec = FlatToolDef::function(
+            "exec",
+            None,
+            json!({"type": "object", "properties": {"input": {"type": "string"}}}),
+        );
+        custom_exec.custom_tool = true;
+        custom_exec.raw_server_spec = Some(json!({"type": "custom", "name": "exec"}));
+
+        let mut ns_spawn = FlatToolDef::function(
+            "collaboration__spawn_agent",
+            Some("Spawn agent".to_owned()),
+            json!({"type": "object", "properties": {}}),
+        );
+        ns_spawn.namespace = Some(CompactString::const_new("collaboration"));
+        ns_spawn.namespace_raw_name = Some("spawn_agent".to_owned());
+
+        let base_fn = FlatToolDef::function(
+            "read_file",
+            Some("Read file".to_owned()),
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        );
+
+        store.record_turn(
+            "resp_add_tools_1",
+            vec![],
+            vec![
+                FlatItem::user_text(0, "Run tool"),
+                FlatItem {
+                    turn_index: 1,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::ToolCall {
+                        call_id: "call_exec_1".to_owned(),
+                        name: "exec".to_owned(),
+                        args_json: "{\"input\":\"pwd\"}".to_owned(),
+                        signature: None,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: false,
+                },
+            ],
+            vec![custom_exec, ns_spawn, base_fn],
+            BTreeSet::from(["call_exec_1".to_owned()]),
+            BTreeSet::from(["exec".to_owned()]),
+            BTreeMap::from([(
+                "collaboration__spawn_agent".to_owned(),
+                (
+                    CompactString::const_new("collaboration"),
+                    "spawn_agent".to_owned(),
+                ),
+            )]),
+            None,
+        );
+
+        // Turn 2: `previous_response_id` + `custom_tool_call_output` + `additional_tools`
+        // (including updated `read_file`, duplicate `collaboration__spawn_agent`, new `collaboration__wait_agent`,
+        // new top-level `write_file`, and new namespace `fs__list_dir`).
+        let turn2_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_add_tools_1",
+            "input": [
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_exec_1",
+                    "output": "/workspace"
+                },
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
+                        {"type": "function", "name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                        {
+                            "type": "namespace",
+                            "name": "collaboration",
+                            "tools": [
+                                {"type": "function", "name": "spawn_agent", "parameters": {"type": "object", "properties": {}}},
+                                {"type": "function", "name": "wait_agent", "parameters": {"type": "object", "properties": {}}}
+                            ]
+                        },
+                        {
+                            "type": "namespace",
+                            "name": "fs",
+                            "tools": [
+                                {"type": "function", "name": "list_dir", "parameters": {"type": "object", "properties": {}}}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut turn2 = gateway_proto::wire::InboundParser::parse(
+            &gateway_proto::wire::openai_responses::OpenAiResponsesWireParser,
+            &turn2_raw,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert!(store.expand_into_request(&mut turn2));
+
+        // 1) No `[tool_result unavailable]` or downgraded `[tool_result (...)]` text!
+        for item in &turn2.items {
+            if let FlatBlock::Text { text, .. } = &item.block {
+                assert!(
+                    !text.contains("[tool_result"),
+                    "Turn 2 must not synthesize or downgrade tool results: {text}"
+                );
+            }
+        }
+        assert!(matches!(
+            &turn2.items[2].block,
+            FlatBlock::ToolResult {
+                call_id,
+                tool_name: Some(tname),
+                output_text,
+                ..
+            } if call_id == "call_exec_1" && tname == "exec" && output_text == "/workspace"
+        ));
+
+        // 2) Turn 1 tools preserved + Turn 2 additional_tools merged & deduped!
+        let tool_names: Vec<&str> = turn2.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            tool_names,
+            vec![
+                "exec",
+                "collaboration__spawn_agent",
+                "read_file",
+                "write_file",
+                "collaboration__wait_agent",
+                "fs__list_dir",
+            ],
+            "prev_turn.tools + additional_tools must merge without dropping or duplicating"
+        );
+        let read_file = turn2
+            .tools
+            .iter()
+            .find(|tool| tool.name == "read_file")
+            .unwrap();
+        assert_eq!(read_file.input_schema["required"], json!(["path"]));
+        let ns_map = turn2.effective_namespaced_tools();
+        assert!(ns_map.contains_key("collaboration__spawn_agent"));
+        assert!(ns_map.contains_key("collaboration__wait_agent"));
+        assert!(ns_map.contains_key("fs__list_dir"));
+        assert!(turn2.facts.has_tools);
+
+        // 3) `inbound_body_has_tools` recognizes `input[].additional_tools` & WS `response` envelopes.
+        let add_only = json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "extra"}]}
+            ]
+        });
+        assert!(inbound_body_has_tools(&add_only));
+
+        let ws_tools = json!({
+            "type": "response.create",
+            "response": {
+                "model": "gpt-5.4",
+                "tools": [{"type": "function", "name": "ping"}],
+                "input": "hi"
+            }
+        });
+        assert!(inbound_body_has_tools(&ws_tools));
+
+        let ws_add_tools = json!({
+            "type": "response.create",
+            "response": {
+                "model": "gpt-5.4",
+                "input": [
+                    {"role": "user", "content": "hi"},
+                    {"type": "additional_tools", "tools": [{"type": "function", "name": "extra"}]}
+                ]
+            }
+        });
+        assert!(inbound_body_has_tools(&ws_add_tools));
+
+        let add_empty = json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": []}
+            ]
+        });
+        assert!(!inbound_body_has_tools(&add_empty));
+
+        // 4) Explicit top-level `tools` on Turn 2 replaces `prev_turn.tools` (both non-empty & empty `[]`).
+        let explicit_replace_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_add_tools_1",
+            "tools": [{"type": "function", "name": "only_this", "parameters": {"type": "object"}}],
+            "input": [
+                {"type": "custom_tool_call_output", "call_id": "call_exec_1", "output": "/ok"}
+            ]
+        }))
+        .unwrap();
+        let mut explicit_replace = gateway_proto::convert::parse_inbound(
+            &InboundEndpointKind::OpenAiResponsesHttp,
+            &explicit_replace_raw,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert!(store.expand_and_finalize(&mut explicit_replace));
+        let replaced_names: Vec<&str> = explicit_replace
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(replaced_names, vec!["only_this"]);
+
+        let explicit_clear_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_add_tools_1",
+            "tools": [],
+            "input": [
+                {"type": "custom_tool_call_output", "call_id": "call_exec_1", "output": "/ok"}
+            ]
+        }))
+        .unwrap();
+        let mut explicit_clear = gateway_proto::convert::parse_inbound(
+            &InboundEndpointKind::OpenAiResponsesHttp,
+            &explicit_clear_raw,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert!(store.expand_and_finalize(&mut explicit_clear));
+        assert!(explicit_clear.tools.is_empty());
+
+        // 5) Truly orphan ToolResult (unknown call_id or missing previous_response_id) still safely downgrades.
+        let orphan_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_add_tools_1",
+            "input": [
+                {"type": "custom_tool_call_output", "call_id": "call_exec_1", "output": "/ok"},
+                {"type": "function_call_output", "call_id": "call_orphan_99", "output": "stray"}
+            ]
+        }))
+        .unwrap();
+        let mut orphan_turn = gateway_proto::convert::parse_inbound(
+            &InboundEndpointKind::OpenAiResponsesHttp,
+            &orphan_raw,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert!(store.expand_and_finalize(&mut orphan_turn));
+        assert!(matches!(
+            &orphan_turn.items[2].block,
+            FlatBlock::ToolResult { call_id, .. } if call_id == "call_exec_1"
+        ));
+        assert!(matches!(
+            &orphan_turn.items[3].block,
+            FlatBlock::Text { text, .. } if text == "[tool_result (call_orphan_99)]: stray"
+        ));
+
+        let miss_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_unknown_404",
+            "input": [
+                {"type": "function_call_output", "call_id": "call_miss_1", "output": "lost"}
+            ]
+        }))
+        .unwrap();
+        let mut miss_turn = gateway_proto::convert::parse_inbound(
+            &InboundEndpointKind::OpenAiResponsesHttp,
+            &miss_raw,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert!(!store.expand_and_finalize(&mut miss_turn));
+        assert!(matches!(
+            &miss_turn.items[0].block,
+            FlatBlock::Text { text, .. } if text == "[tool_result (call_miss_1)]: lost"
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_unified_prev_response_preserves_custom_tool_result_and_merges_additional_tools()
+     {
+        use http_body_util::BodyExt;
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct VmFleetStore {
+            routing: Value,
+            vms: Vec<gateway_store::VmRuntimeRecord>,
+        }
+        impl FleetSnapshotStore for VmFleetStore {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: self.routing.clone(),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == vm_id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms.iter().cloned().map(Arc::new).collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(
+                &self,
+                path: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Err(gateway_store::StoreError::NotFound(
+                    path.display().to_string(),
+                ))
+            }
+        }
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let turn_seq = Arc::new(AtomicUsize::new(0));
+        let cap_srv = Arc::clone(&captured_bodies);
+        let seq_srv = Arc::clone(&turn_seq);
+        let (mock_url, srv) = spawn_qa_mock_server(move |req| {
+            let cap = Arc::clone(&cap_srv);
+            let seq = Arc::clone(&seq_srv);
+            async move {
+                let body_bytes = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .unwrap_or_default();
+                let body_val: Value = serde_json::from_slice(&body_bytes).unwrap();
+                cap.lock().unwrap().push(body_val);
+                let idx = seq.fetch_add(1, Ordering::SeqCst);
+                let sse = if idx == 0 {
+                    concat!(
+                        "event: response.created\n",
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_e2e_4350_t1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
+                        "event: response.output_item.added\n",
+                        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"ctc_e2e_1\",\"type\":\"custom_tool_call\",\"status\":\"in_progress\",\"call_id\":\"call_e2e_ctc_1\",\"name\":\"exec\",\"input\":\"\"}}\n\n",
+                        "event: response.custom_tool_call_input.delta\n",
+                        "data: {\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"ctc_e2e_1\",\"output_index\":0,\"delta\":\"echo 42\"}\n\n",
+                        "event: response.custom_tool_call_input.done\n",
+                        "data: {\"type\":\"response.custom_tool_call_input.done\",\"item_id\":\"ctc_e2e_1\",\"output_index\":0,\"input\":\"echo 42\"}\n\n",
+                        "event: response.output_item.done\n",
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ctc_e2e_1\",\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":\"call_e2e_ctc_1\",\"name\":\"exec\",\"input\":\"echo 42\"}}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_e2e_4350_t1\",\"object\":\"response\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":8}}}\n\n",
+                    )
+                } else {
+                    concat!(
+                        "event: response.created\n",
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_e2e_4350_t2\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
+                        "event: response.output_item.added\n",
+                        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_e2e_2\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_e2e_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"DONE_4350\"}\n\n",
+                        "event: response.output_item.done\n",
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_e2e_2\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"DONE_4350\"}]}}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_e2e_4350_t2\",\"object\":\"response\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":5}}}\n\n",
+                    )
+                };
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(http_body_util::Full::new(Bytes::from(sse)))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        eng.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-4350"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm-4350"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm-4350"),
+                    provider: Provider::Openai,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:cvm-4350"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("cvm-4350"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(VmFleetStore {
+            routing: json!({
+                "count_tokens_mode": "local",
+                "codex": { "upstream_transport": "http" }
+            }),
+            vms: vec![gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("cvm-4350"),
+                node_key: CompactString::const_new("codex_vm:cvm-4350"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-4350")),
+                proxy_url: Some(mock_url),
+                schedulable: true,
+                ..Default::default()
+            }],
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&eng),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet.clone(),
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-4350"),
+            status: CompactString::const_new("active"),
+            ..Default::default()
+        };
+        let drain = |out: UnifiedExecutionOutcome| async move {
+            match out {
+                UnifiedExecutionOutcome::Stream(mut s) => {
+                    assert_eq!(s.status, StatusCode::OK);
+                    let mut buf = Vec::new();
+                    while let Some(c) = s.body_rx.recv().await {
+                        buf.extend_from_slice(&c);
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                }
+                other => panic!("expected Stream 200 OK, got {other:?}"),
+            }
+        };
+
+        // Turn 1: declare custom `exec` + namespaced `mcp__search`, receive `custom_tool_call`.
+        let t1_body = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "tools": [
+                {"type": "custom", "name": "exec", "description": "Run shell"},
+                {"type": "namespace", "name": "mcp", "tools": [{"type": "function", "name": "search", "parameters": {"type": "object"}}]}
+            ],
+            "input": [{"role": "user", "content": "run echo 42"}]
+        }))
+        .unwrap();
+        let out_t1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-4350-t1"),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(t1_body),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let sse1 = drain(out_t1).await;
+        assert!(sse1.contains("resp_e2e_4350_t1"));
+
+        // Local `/v1/responses/input_tokens` on Turn 2 must also expand cleanly.
+        let t2_json = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "previous_response_id": "resp_e2e_4350_t1",
+            "input": [
+                {"type": "custom_tool_call_output", "call_id": "call_e2e_ctc_1", "output": "42"},
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {"type": "namespace", "name": "mcp", "tools": [{"type": "function", "name": "fetch", "parameters": {"type": "object"}}]}
+                    ]
+                }
+            ]
+        });
+        let t2_body = serde_json::to_vec(&t2_json).unwrap();
+        let ct_out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-4350-ct"),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesInputTokens,
+                method: "POST".to_owned(),
+                path: "/v1/responses/input_tokens".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(t2_body),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        match ct_out {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(resp.status, StatusCode::OK);
+            }
+            other => panic!("expected Immediate count_tokens response, got {other:?}"),
+        }
+
+        // Turn 2 via WS `response.create` nested `response.previous_response_id`!
+        let ws_t2_body = serde_json::to_vec(&json!({
+            "type": "response.create",
+            "response": t2_json
+        }))
+        .unwrap();
+        let out_t2 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-4350-t2"),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesWs,
+                method: "WS".to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(ws_t2_body),
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let ws2 = drain(out_t2).await;
+        assert!(ws2.contains("DONE_4350"));
+
+        let bodies = captured_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let t2_upstream = &bodies[1];
+        let t2_str = t2_upstream.to_string();
+        assert!(
+            !t2_str.contains("[tool_result unavailable]"),
+            "Turn 2 upstream payload must NOT contain synthetic [tool_result unavailable]: {t2_str}"
+        );
+        assert!(
+            !t2_str.contains("[tool_result ("),
+            "Turn 2 upstream payload must NOT downgrade ToolResult to user text: {t2_str}"
+        );
+        let input_arr = t2_upstream["input"].as_array().unwrap();
+        assert!(
+            input_arr
+                .iter()
+                .any(|it| it["type"] == "custom_tool_call" && it["call_id"] == "call_e2e_ctc_1"),
+            "Turn 2 upstream input must contain Turn 1 custom_tool_call: {t2_str}"
+        );
+        assert!(
+            input_arr
+                .iter()
+                .any(|it| it["type"] == "custom_tool_call_output"
+                    && it["call_id"] == "call_e2e_ctc_1"
+                    && it["output"] == "42"),
+            "Turn 2 upstream input must contain paired custom_tool_call_output: {t2_str}"
+        );
+        let tools_arr = t2_upstream["tools"].as_array().unwrap();
+        let tools_str = Value::Array(tools_arr.clone()).to_string();
+        assert!(
+            tools_str.contains("\"exec\"")
+                && tools_str.contains("\"search\"")
+                && tools_str.contains("\"fetch\""),
+            "Turn 2 upstream tools must preserve Turn 1 custom/namespaced tools and merge additional_tools: {tools_str}"
+        );
+
+        srv.abort();
     }
 
     #[tokio::test]

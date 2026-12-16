@@ -671,13 +671,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
     }
 
     fn egress_view(&self, vm: &Value) -> EgressView {
-        if is_local_egress_proxy(vm.get("proxy")) {
-            return EgressView::Local(Ok(String::new()));
-        }
-        match host_proxy_url_for_vm(vm) {
-            Some(url) => EgressView::Bound(url),
-            None => EgressView::Unbound,
-        }
+        egress_view_for_vm(vm)
     }
 
     fn invalidate_live_credentials(&self) {
@@ -1455,5 +1449,35 @@ impl SlotPatchRuntime for GatewaySlotPatchRuntime {
 
     fn scheduler_changed(&self) {
         self.trigger_resync("slot_patch_scheduler_changed");
+    }
+}
+
+pub(crate) fn egress_view_for_vm(vm: &Value) -> EgressView {
+    if is_local_egress_proxy(vm.get("proxy")) {
+        return EgressView::Local(Ok(String::new()));
+    }
+    match host_proxy_url_for_vm(vm) {
+        Some(url) => EgressView::Bound(url),
+        None => EgressView::Unbound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn egress_view_for_vm_normalizes_socks5_and_respects_local_and_unbound() {
+        assert_eq!(
+            egress_view_for_vm(&json!({ "proxy": { "url": "socks5://1.2.3.4:1080" } })),
+            EgressView::Bound("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            egress_view_for_vm(
+                &json!({ "proxy": { "id": "px-local", "host": "local", "port": 0 } })
+            ),
+            EgressView::Local(Ok(String::new()))
+        );
+        assert_eq!(egress_view_for_vm(&json!({})), EgressView::Unbound);
     }
 }
