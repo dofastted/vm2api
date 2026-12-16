@@ -4912,6 +4912,7 @@ mod tests {
             })),
             telemetry_runtime: None,
             ws_replay: None,
+            ..Default::default()
         });
         let resp2 = client
             .dispatch_responses(
