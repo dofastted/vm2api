@@ -824,7 +824,7 @@ export type GeminiRoutingPoolConfig = {
 
 /** `routing.failover`：全池共享的容灾与单请求账号总数上限（Web SSOT）。 */
 export type RoutingFailoverConfig = {
-  /** 单次请求最多尝试的不同账号总数（含首号，1..3，权威上限）。 */
+  /** 单次请求最多尝试的不同账号总数（含首号，1..16，权威上限）。 */
   max_accounts_per_request?: number
   /** 切号次数上限（不含首号，受 `max_accounts_per_request - 1` 封顶）。 */
   max_account_switches?: number
