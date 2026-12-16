@@ -56,14 +56,14 @@ pub(crate) enum SlotAgentRpc {
 }
 
 impl SlotAgentRpc {
-    pub(crate) fn for_local(
-        root: &Path,
-        vm: &Value,
-    ) -> Result<Self, (&'static str, &'static str)> {
+    pub(crate) fn for_local(root: &Path, vm: &Value) -> Result<Self, (&'static str, &'static str)> {
         let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
         let conn = resolve_slot_agent_connection(root, vm_id, &AgentConnOverrides::default());
         if conn.socket_path.is_empty() {
-            return Err(("agent_socket_missing", "KVM slot agent socket path is missing"));
+            return Err((
+                "agent_socket_missing",
+                "KVM slot agent socket path is missing",
+            ));
         }
         if conn.token.is_empty() {
             return Err(("agent_token_missing", "KVM slot agent token is missing"));
@@ -496,7 +496,10 @@ mod tests {
             (
                 &reqs[0],
                 "publish",
-                vec![("device.json", device.as_str()), ("registration.code", permit)],
+                vec![
+                    ("device.json", device.as_str()),
+                    ("registration.code", permit),
+                ],
             ),
             (
                 &reqs[1],
@@ -510,7 +513,10 @@ mod tests {
             assert_eq!(wire_files.len(), expected_files.len());
             for (wire, (rel, raw)) in wire_files.iter().zip(expected_files) {
                 assert_eq!(wire["rel"], rel);
-                assert!(wire.get("content").is_none(), "raw content must not be sent on wire");
+                assert!(
+                    wire.get("content").is_none(),
+                    "raw content must not be sent on wire"
+                );
                 let b64 = wire["content_b64"].as_str().expect("content_b64 missing");
                 let sha = wire["sha256"].as_str().expect("sha256 missing");
                 assert_eq!(node_base64_decode(b64), raw.as_bytes());

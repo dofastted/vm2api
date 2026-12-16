@@ -54,7 +54,11 @@ fn write_file(path: &Path, data: &[u8]) {
 
 fn write_token(root: &Path, vm_id: &str, token: &str) {
     write_file(
-        &root.join("vms").join(vm_id).join("kvm").join(".agent-token"),
+        &root
+            .join("vms")
+            .join(vm_id)
+            .join("kvm")
+            .join(".agent-token"),
         format!("{token}\n").as_bytes(),
     );
 }
@@ -386,9 +390,7 @@ where
                     let _ = stream.write_all(wire.as_bytes()).await;
                     return;
                 }
-                if method == "POST"
-                    && path.starts_with("/containers/")
-                    && path.contains("/restart")
+                if method == "POST" && path.starts_with("/containers/") && path.contains("/restart")
                 {
                     restart.fetch_add(1, AtomicOrd::SeqCst);
                     let _ = stream
@@ -396,10 +398,7 @@ where
                         .await;
                     return;
                 }
-                if method == "POST"
-                    && path.starts_with("/containers/")
-                    && path.ends_with("/exec")
-                {
+                if method == "POST" && path.starts_with("/containers/") && path.ends_with("/exec") {
                     let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
                     let cmd: Vec<String> = v
                         .get("Cmd")
@@ -430,12 +429,8 @@ where
                         .trim_start_matches("/exec/")
                         .trim_end_matches("/start")
                         .to_owned();
-                    let (cmd, attach_stdin) = specs
-                        .lock()
-                        .unwrap()
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_default();
+                    let (cmd, attach_stdin) =
+                        specs.lock().unwrap().get(&id).cloned().unwrap_or_default();
                     let start_v: Value =
                         serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
                     let detached = start_v.get("Detach") == Some(&Value::Bool(true));
@@ -545,8 +540,7 @@ impl DockerHosts for StaticDockerHosts {
 // ---------------------------------------------------------------------------
 // Configurable KernelHooks & AgentRpc for deterministic unit tests
 
-type PublishFn =
-    Arc<dyn Fn(&Value, usize) -> Result<bool, (String, String, bool)> + Send + Sync>;
+type PublishFn = Arc<dyn Fn(&Value, usize) -> Result<bool, (String, String, bool)> + Send + Sync>;
 type ClearFn = Arc<dyn Fn(&Value) -> Result<(), (String, String)> + Send + Sync>;
 type SyncRunFn = Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
 
@@ -610,7 +604,10 @@ impl KernelHooks for FlexHooks {
         vm: &'a Value,
     ) -> crate::BoxFut<'a, Result<(), (String, String)>> {
         self.clear_calls.fetch_add(1, AtomicOrd::SeqCst);
-        self.events.lock().unwrap().push("clear_subscription".into());
+        self.events
+            .lock()
+            .unwrap()
+            .push("clear_subscription".into());
         let res = (self.clear_fn)(vm);
         Box::pin(async move { res })
     }
@@ -660,9 +657,7 @@ fn reply_err(id: &str, error: &str, message: &str) -> AgentReply {
 
 #[derive(Clone)]
 struct ScriptedRpc {
-    handler: Arc<
-        dyn Fn(&str, &JsObject, &str, u64, usize) -> (AgentReply, u64) + Send + Sync,
-    >,
+    handler: Arc<dyn Fn(&str, &JsObject, &str, u64, usize) -> (AgentReply, u64) + Send + Sync>,
     calls: Arc<StdMutex<Vec<(String, Option<String>, Option<String>, Option<String>)>>>,
     timestamps: Arc<StdMutex<Vec<(String, Instant)>>>,
     events: Arc<StdMutex<Vec<String>>>,
@@ -766,7 +761,10 @@ impl KernelHooks for ProjectionHooks {
         vm: &'a Value,
     ) -> crate::BoxFut<'a, Result<bool, (String, String, bool)>> {
         Box::pin(async move {
-            self.events.lock().unwrap().push("publish_kvm_license".into());
+            self.events
+                .lock()
+                .unwrap()
+                .push("publish_kvm_license".into());
             let res = if let Some(nk) = &self.node_kvm {
                 nk.publish(vm, true).await
             } else {
@@ -834,7 +832,12 @@ async fn spec_01_local_crag_cold_start() {
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     write_token(tmp.path(), vm_id, TEST_TOKEN);
     let _health = start_ready_health(&sock);
-    let agent_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
+    let agent_sock = tmp
+        .path()
+        .join("vms")
+        .join(vm_id)
+        .join("kvm")
+        .join("agent.sock");
     let agent = start_agent_unix_server(&agent_sock, |req| match req["op"].as_str() {
         Some("status") => json!({ "ok": true, "result": { "crag_running": false } }),
         Some("sync_file") => json!({ "ok": true, "result": {} }),
@@ -981,7 +984,12 @@ async fn spec_04_local_agent_uses_local_socket_and_token() {
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     write_token(tmp.path(), vm_id, TEST_TOKEN);
     let _health = start_ready_health(&sock);
-    let agent_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
+    let agent_sock = tmp
+        .path()
+        .join("vms")
+        .join(vm_id)
+        .join("kvm")
+        .join("agent.sock");
     let agent = start_agent_unix_server(&agent_sock, |req| match req["op"].as_str() {
         Some("status") => json!({ "ok": true, "result": { "crag_running": false } }),
         Some("sync_file") => json!({ "ok": true, "result": {} }),
@@ -1022,10 +1030,16 @@ async fn spec_05_node_agent_uses_relay_and_ignores_local_socket() {
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     // Decoy local token & socket must NEVER be touched for a node slot.
     write_token(tmp.path(), vm_id, TEST_TOKEN);
-    let decoy_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
-    let decoy = start_agent_unix_server(&decoy_sock, |_| {
-        json!({ "ok": false, "error": "wrong_local_socket" })
-    });
+    let decoy_sock = tmp
+        .path()
+        .join("vms")
+        .join(vm_id)
+        .join("kvm")
+        .join("agent.sock");
+    let decoy = start_agent_unix_server(
+        &decoy_sock,
+        |_| json!({ "ok": false, "error": "wrong_local_socket" }),
+    );
     let _health = start_ready_health(&sock);
     let relay_ops = Arc::new(StdMutex::new(Vec::<String>::new()));
     let relay_ops_bg = relay_ops.clone();
@@ -1097,10 +1111,12 @@ async fn spec_06_sync_existing_optional_slot_files_verbatim() {
     let preset_bytes = br#"{"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1"}}"#.to_vec();
     write_file(&run_dir.join("kernel.json"), &kernel_bytes);
     write_file(&run_dir.join("worker.json"), &worker_bytes);
-    write_file(&home_dir.join(".claude").join("credentials.json"), &cred_bytes);
     write_file(
-        &slot_dir
-            .join("kvm/fingerprint/system/etc/claude-code/managed-settings.d/10-preset.json"),
+        &home_dir.join(".claude").join("credentials.json"),
+        &cred_bytes,
+    );
+    write_file(
+        &slot_dir.join("kvm/fingerprint/system/etc/claude-code/managed-settings.d/10-preset.json"),
         &preset_bytes,
     );
     let _health = start_ready_health(&sock);
@@ -1168,7 +1184,12 @@ async fn spec_07_local_license_projected_via_agent_before_sync() {
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     write_token(tmp.path(), vm_id, TEST_TOKEN);
     let _health = start_ready_health(&sock);
-    let agent_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
+    let agent_sock = tmp
+        .path()
+        .join("vms")
+        .join(vm_id)
+        .join("kvm")
+        .join("agent.sock");
     let agent = start_agent_unix_server(&agent_sock, |req| match req["op"].as_str() {
         Some("status") => json!({
             "ok": true,
@@ -1224,7 +1245,13 @@ async fn spec_07_local_license_projected_via_agent_before_sync() {
         )
         .await;
     assert_eq!(res["ok"], true);
-    let ops: Vec<String> = agent.reqs.lock().unwrap().iter().map(|r| r.op.clone()).collect();
+    let ops: Vec<String> = agent
+        .reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.op.clone())
+        .collect();
     let first_status = ops.iter().position(|o| o == "status").unwrap();
     let publish_pos = ops.iter().position(|o| o == "publish").unwrap();
     let sync_pos = ops.iter().position(|o| o == "sync_file").unwrap();
@@ -1247,10 +1274,16 @@ async fn spec_08_node_license_projected_via_remote_agent_publish_and_universal()
         };
         let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
         write_token(tmp.path(), vm_id, TEST_TOKEN);
-        let decoy_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
-        let decoy = start_agent_unix_server(&decoy_sock, |_| {
-            json!({ "ok": false, "error": "local_socket_must_not_be_used" })
-        });
+        let decoy_sock = tmp
+            .path()
+            .join("vms")
+            .join(vm_id)
+            .join("kvm")
+            .join("agent.sock");
+        let decoy = start_agent_unix_server(
+            &decoy_sock,
+            |_| json!({ "ok": false, "error": "local_socket_must_not_be_used" }),
+        );
         let _health = start_ready_health(&sock);
         let relay_ops = Arc::new(StdMutex::new(Vec::<String>::new()));
         let relay_ops_bg = relay_ops.clone();
@@ -1331,9 +1364,12 @@ async fn spec_08_node_license_projected_via_remote_agent_publish_and_universal()
         assert_ne!(res["reason"], "kvm_crag_license_custom_node_unsupported");
         assert_eq!(decoy.connections.load(AtomicOrd::SeqCst), 0);
         let ops = relay_ops.lock().unwrap();
-        let pub_pos = ops.iter().position(|o| o == expected_op).unwrap_or_else(|| {
-            panic!("expected {expected_op} in relay ops for {case_name}, got {ops:?}")
-        });
+        let pub_pos = ops
+            .iter()
+            .position(|o| o == expected_op)
+            .unwrap_or_else(|| {
+                panic!("expected {expected_op} in relay ops for {case_name}, got {ops:?}")
+            });
         let sync_pos = ops.iter().position(|o| o == "sync_file").unwrap();
         assert!(pub_pos < sync_pos, "case {case_name}: {ops:?}");
     }
@@ -1360,12 +1396,20 @@ async fn spec_09_no_crag_license_clears_subscription_and_starts() {
         if node_opt.is_none() {
             write_token(tmp.path(), vm_id, TEST_TOKEN);
         }
-        let agent_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
+        let agent_sock = tmp
+            .path()
+            .join("vms")
+            .join(vm_id)
+            .join("kvm")
+            .join("agent.sock");
         let _local_agent = if node_opt.is_none() {
-            Some(start_agent_unix_server(&agent_sock, |req| match req["op"].as_str() {
-                Some("clear") => json!({ "ok": true, "result": {} }),
-                _ => json!({ "ok": true, "result": {} }),
-            }))
+            Some(start_agent_unix_server(
+                &agent_sock,
+                |req| match req["op"].as_str() {
+                    Some("clear") => json!({ "ok": true, "result": {} }),
+                    _ => json!({ "ok": true, "result": {} }),
+                },
+            ))
         } else {
             None
         };
@@ -1431,7 +1475,9 @@ async fn spec_10_reconcile_after_healthy_start_skips_legacy_ops() {
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     let _health = start_ready_health(&sock);
     let docker = start_mock_docker(&tmp.path().join("docker.sock"), |cmd, _| {
-        panic!("custom-erofs reconcile must not run docker exec (no AppArmor/zombie-reap): {cmd:?}");
+        panic!(
+            "custom-erofs reconcile must not run docker exec (no AppArmor/zombie-reap): {cmd:?}"
+        );
     });
     let hooks = Arc::new(FlexHooks {
         apparmor: Some("echo should-not-run".into()),
@@ -1663,7 +1709,11 @@ async fn spec_14_kvm_boot_budget_minimum_120s_and_larger_override() {
 
     // Verify larger timeout_ms (180s) governs the deadline and health budget.
     let _not_ready_health = start_health_server(&sock, |_| {
-        (200, r#"{"ok":false,"ready":false,"reason":"booting"}"#.into(), 300)
+        (
+            200,
+            r#"{"ok":false,"ready":false,"reason":"booting"}"#.into(),
+            300,
+        )
     });
     let hooks2 = Arc::new(FlexHooks::default());
     let rpc2 = ScriptedRpc::new(hooks2.events.clone(), |op, _, id, _, _| match op {
@@ -1850,10 +1900,7 @@ async fn spec_17_license_retryable_exhausted_at_deadline() {
     assert!(attempts > 1);
     assert_eq!(res["ok"], false);
     assert_eq!(res["reason"], "projection_busy");
-    assert_eq!(
-        res["error"],
-        format!("retryable failure #{}", attempts - 1)
-    );
+    assert_eq!(res["error"], format!("retryable failure #{}", attempts - 1));
     assert_eq!(rpc.ops(), vec!["status"]);
     assert_eq!(health.hits.load(AtomicOrd::SeqCst), 0);
 }
@@ -2155,7 +2202,12 @@ async fn spec_24_local_missing_or_invalid_agent_token() {
         if let Some(tok) = token_opt {
             write_token(tmp.path(), &vm_id, tok);
         }
-        let agent_sock = tmp.path().join("vms").join(&vm_id).join("kvm").join("agent.sock");
+        let agent_sock = tmp
+            .path()
+            .join("vms")
+            .join(&vm_id)
+            .join("kvm")
+            .join("agent.sock");
         let agent = start_agent_unix_server(&agent_sock, |_| json!({ "ok": true, "result": {} }));
         let hooks = Arc::new(FlexHooks::default());
         let sup = KernelSupervisor::new(
@@ -2260,10 +2312,7 @@ async fn spec_26_required_kernel_json_missing_non_file_or_empty() {
         assert_eq!(res["ok"], false, "mode={mode}");
         assert_eq!(res["reason"], "kernel_config_missing", "mode={mode}");
         assert!(
-            res["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("kernel.json"),
+            res["error"].as_str().unwrap_or("").contains("kernel.json"),
             "mode={mode}: {res}"
         );
         assert_eq!(health.hits.load(AtomicOrd::SeqCst), 0);
@@ -2321,7 +2370,10 @@ async fn spec_28_sync_file_rpc_rejection_reports_synced_targets() {
     let tmp = TempDirGuard::new("s28");
     let vm_id = "vm-s28";
     let (run_dir, home_dir, sock) = setup_slot_dirs(tmp.path(), vm_id);
-    write_file(&run_dir.join("worker.json"), br#"{"egress_mode":"transparent"}"#);
+    write_file(
+        &run_dir.join("worker.json"),
+        br#"{"egress_mode":"transparent"}"#,
+    );
     write_file(
         &home_dir.join(".claude").join("credentials.json"),
         br#"{"claudeAiOauth":{"accessToken":"t"}}"#,
@@ -2388,7 +2440,12 @@ async fn spec_29_kernel_json_disappears_after_admission_before_sync() {
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     write_token(tmp.path(), vm_id, TEST_TOKEN);
     let health = start_ready_health(&sock);
-    let agent_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
+    let agent_sock = tmp
+        .path()
+        .join("vms")
+        .join(vm_id)
+        .join("kvm")
+        .join("agent.sock");
     let agent = start_agent_unix_server(&agent_sock, |req| match req["op"].as_str() {
         Some("status") => json!({ "ok": true, "result": { "crag_running": true } }),
         other => panic!("unexpected op after kernel.json vanished: {other:?}"),
@@ -2420,7 +2477,13 @@ async fn spec_29_kernel_json_disappears_after_admission_before_sync() {
         .await;
     assert_eq!(res["ok"], false);
     assert_eq!(res["reason"], "kernel_config_missing");
-    let ops: Vec<String> = agent.reqs.lock().unwrap().iter().map(|r| r.op.clone()).collect();
+    let ops: Vec<String> = agent
+        .reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.op.clone())
+        .collect();
     assert_eq!(ops, vec!["status"]);
     assert_eq!(health.hits.load(AtomicOrd::SeqCst), 0);
 }
@@ -2608,7 +2671,11 @@ async fn spec_32_restart_not_signaled_or_invalid_pid_skips_transition_wait() {
 #[tokio::test]
 async fn spec_33_restart_rpc_failure_preserves_code_or_falls_back() {
     for (err_code, err_msg, expected_reason) in [
-        ("sigterm_denied", "operation not permitted", "sigterm_denied"),
+        (
+            "sigterm_denied",
+            "operation not permitted",
+            "sigterm_denied",
+        ),
         ("", "", "crag_restart_failed"),
     ] {
         let tmp = TempDirGuard::new("s33");
@@ -2866,7 +2933,12 @@ async fn spec_38_license_admission_denied_passthrough() {
     let vm_id = "vm-s38";
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     write_token(tmp.path(), vm_id, TEST_TOKEN);
-    let agent_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
+    let agent_sock = tmp
+        .path()
+        .join("vms")
+        .join(vm_id)
+        .join("kvm")
+        .join("agent.sock");
     let agent = start_agent_unix_server(&agent_sock, |_| json!({ "ok": true, "result": {} }));
     let hooks = Arc::new(FlexHooks {
         check_license_res: StdMutex::new(json!({
@@ -2950,7 +3022,12 @@ async fn spec_40_host_kernel_config_missing_or_not_file() {
             std::fs::create_dir(&kpath).unwrap();
         }
         write_token(tmp.path(), &vm_id, TEST_TOKEN);
-        let agent_sock = tmp.path().join("vms").join(&vm_id).join("kvm").join("agent.sock");
+        let agent_sock = tmp
+            .path()
+            .join("vms")
+            .join(&vm_id)
+            .join("kvm")
+            .join("agent.sock");
         let agent = start_agent_unix_server(&agent_sock, |_| json!({ "ok": true, "result": {} }));
         let hooks = Arc::new(FlexHooks::default());
         let sup = KernelSupervisor::new(
@@ -3059,7 +3136,12 @@ async fn spec_43_docker_host_unavailable() {
         let vm_id = "vm-s43";
         let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
         write_token(tmp.path(), vm_id, TEST_TOKEN);
-        let agent_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
+        let agent_sock = tmp
+            .path()
+            .join("vms")
+            .join(vm_id)
+            .join("kvm")
+            .join("agent.sock");
         let agent = start_agent_unix_server(&agent_sock, |_| json!({ "ok": true, "result": {} }));
         let hooks = Arc::new(FlexHooks::default());
         let sup = KernelSupervisor::new(
@@ -3365,10 +3447,16 @@ async fn spec_49_legacy_9p_kvm_does_not_enter_agent_path() {
     let vm_id = "vm-s49";
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     write_token(tmp.path(), vm_id, TEST_TOKEN);
-    let decoy_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
-    let decoy_agent = start_agent_unix_server(&decoy_sock, |_| {
-        json!({ "ok": false, "error": "legacy_kvm_must_not_call_agent" })
-    });
+    let decoy_sock = tmp
+        .path()
+        .join("vms")
+        .join(vm_id)
+        .join("kvm")
+        .join("agent.sock");
+    let decoy_agent = start_agent_unix_server(
+        &decoy_sock,
+        |_| json!({ "ok": false, "error": "legacy_kvm_must_not_call_agent" }),
+    );
     let _health = start_ready_health(&sock);
     let docker = start_mock_docker(&tmp.path().join("docker.sock"), |cmd, _| {
         let joined = cmd.join(" ");
@@ -3412,8 +3500,15 @@ async fn spec_49_legacy_9p_kvm_does_not_enter_agent_path() {
     assert_eq!(decoy_agent.connections.load(AtomicOrd::SeqCst), 0);
     assert_eq!(hooks.publish_calls.load(AtomicOrd::SeqCst), 1);
     let execs = docker.exec_calls.lock().unwrap();
-    assert!(execs.iter().any(|c| c.cmd.join(" ").contains("apparmor_ok")));
-    assert!(execs.iter().any(|c| c.cmd.join(" ").contains("systemctl") && c.cmd.join(" ").contains("kin-kernel.service")));
+    assert!(
+        execs
+            .iter()
+            .any(|c| c.cmd.join(" ").contains("apparmor_ok"))
+    );
+    assert!(
+        execs.iter().any(|c| c.cmd.join(" ").contains("systemctl")
+            && c.cmd.join(" ").contains("kin-kernel.service"))
+    );
 }
 
 #[tokio::test]
@@ -3422,10 +3517,16 @@ async fn spec_50_docker_slot_does_not_enter_agent_path() {
     let vm_id = "vm-s50";
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     write_token(tmp.path(), vm_id, TEST_TOKEN);
-    let decoy_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
-    let decoy_agent = start_agent_unix_server(&decoy_sock, |_| {
-        json!({ "ok": false, "error": "docker_slot_must_not_call_agent" })
-    });
+    let decoy_sock = tmp
+        .path()
+        .join("vms")
+        .join(vm_id)
+        .join("kvm")
+        .join("agent.sock");
+    let decoy_agent = start_agent_unix_server(
+        &decoy_sock,
+        |_| json!({ "ok": false, "error": "docker_slot_must_not_call_agent" }),
+    );
     let health_holder: Arc<StdMutex<Option<MockHealthServer>>> = Arc::new(StdMutex::new(None));
     let hh_bg = health_holder.clone();
     let sock_bg = sock.clone();
@@ -3471,7 +3572,11 @@ async fn spec_50_docker_slot_does_not_enter_agent_path() {
     assert_eq!(decoy_agent.connections.load(AtomicOrd::SeqCst), 0);
     let execs = docker.exec_calls.lock().unwrap();
     assert!(!execs.iter().any(|c| is_relay_exec(&c.cmd)));
-    assert!(execs.iter().any(|c| c.detached && c.cmd.join(" ").contains("--gateway-worker")));
+    assert!(
+        execs
+            .iter()
+            .any(|c| c.detached && c.cmd.join(" ").contains("--gateway-worker"))
+    );
 }
 
 #[tokio::test]
@@ -3517,7 +3622,12 @@ async fn spec_51_custom_kvm_mode_identification() {
     let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
     write_token(tmp.path(), vm_id, TEST_TOKEN);
     let _health = start_ready_health(&sock);
-    let agent_sock = tmp.path().join("vms").join(vm_id).join("kvm").join("agent.sock");
+    let agent_sock = tmp
+        .path()
+        .join("vms")
+        .join(vm_id)
+        .join("kvm")
+        .join("agent.sock");
     let agent = start_agent_unix_server(&agent_sock, |req| match req["op"].as_str() {
         Some("status") => json!({ "ok": true, "result": { "crag_running": false } }),
         Some("sync_file") => json!({ "ok": true, "result": {} }),
