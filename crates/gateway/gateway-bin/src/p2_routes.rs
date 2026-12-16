@@ -4633,48 +4633,13 @@ async fn execute_codex_account_op_with_failover(
                 }
             };
 
-        let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if hop_rem.is_zero() {
-            if let Some(guard) = active_lease.take() {
-                let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
-            }
-            if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
-                return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
-            }
-            return Err(localized_error_response(
-                WireProtocol::OpenAiResponses,
-                504,
-                "worker_timeout",
-                "Codex operation retry deadline exceeded",
-            ));
-        }
-        let dispatch_fut = dp.failover.codex_client().dispatch_account_op(
-            &vm,
-            &acct_ref,
-            op,
-            env_gen,
-            Some(request_id.as_str()),
-            Some(outbound_body),
-            &op_headers,
-            fb_timeout.min(hop_rem),
-            idle_timeout.min(hop_rem),
-        );
-        let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
-            Ok(res) => res,
-            Err(_) => {
+        let mut replayed_401_refresh = false;
+        let mut codex_refresh_grant_dead_reason: Option<CompactString> = None;
+        let (resp, raw, raw_text, qh) = loop {
+            let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if hop_rem.is_zero() {
                 if let Some(guard) = active_lease.take() {
-                    guard.release_failure(
-                        scheduler_proto::ReleaseOutcome::Error,
-                        action_failure_report(
-                            504,
-                            Some("worker_timeout"),
-                            Some("Codex operation retry deadline exceeded"),
-                            None,
-                            vm_exit_id.clone(),
-                            None,
-                        ),
-                        None,
-                    );
+                    let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
                 }
                 if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
                     return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
@@ -4686,90 +4651,203 @@ async fn execute_codex_account_op_with_failover(
                     "Codex operation retry deadline exceeded",
                 ));
             }
-        };
-
-        match dispatch_res {
-            Ok(mut resp) => {
-                let raw = match tokio::time::timeout_at(
-                    action_deadline,
-                    resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
-                )
-                .await
-                {
-                    Ok(Ok(bytes)) => bytes,
-                    Ok(Err(e)) => {
-                        let is_to = matches!(
-                            e.kind,
-                            gateway_upstream::UpstreamTransportKind::Timeout
-                                | gateway_upstream::UpstreamTransportKind::IdleTimeout
+            let dispatch_fut = dp.failover.codex_client().dispatch_account_op(
+                &vm,
+                &acct_ref,
+                op,
+                env_gen,
+                Some(request_id.as_str()),
+                Some(outbound_body),
+                &op_headers,
+                fb_timeout.min(hop_rem),
+                idle_timeout.min(hop_rem),
+            );
+            let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    if let Some(guard) = active_lease.take() {
+                        guard.release_failure(
+                            scheduler_proto::ReleaseOutcome::Error,
+                            action_failure_report(
+                                504,
+                                Some("worker_timeout"),
+                                Some("Codex operation retry deadline exceeded"),
+                                None,
+                                vm_exit_id.clone(),
+                                None,
+                            ),
+                            None,
                         );
-                        let st = if is_to { 504 } else { 502 };
-                        let code = if is_to {
-                            "worker_timeout"
-                        } else {
-                            "upstream_transport"
-                        };
-                        if let Some(guard) = active_lease.take() {
-                            guard.release_failure(
-                                scheduler_proto::ReleaseOutcome::Error,
-                                action_failure_report(
-                                    st,
-                                    Some(code),
-                                    Some(&e.to_string()),
-                                    None,
-                                    vm_exit_id.clone(),
-                                    None,
-                                ),
-                                None,
-                            );
-                        }
-                        return Err(localized_error_response(
-                            WireProtocol::OpenAiResponses,
-                            st,
-                            code,
-                            e.to_string(),
-                        ));
                     }
-                    Err(_) => {
-                        if let Some(guard) = active_lease.take() {
-                            guard.release_failure(
-                                scheduler_proto::ReleaseOutcome::Error,
-                                action_failure_report(
-                                    504,
-                                    Some("worker_timeout"),
-                                    Some("Codex operation response body deadline exceeded"),
-                                    None,
-                                    vm_exit_id.clone(),
-                                    None,
-                                ),
-                                None,
-                            );
-                        }
-                        return Err(localized_error_response(
-                            WireProtocol::OpenAiResponses,
-                            504,
-                            "worker_timeout",
-                            "Codex operation response body deadline exceeded",
-                        ));
+                    if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                        return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
                     }
-                };
-                let raw_text = String::from_utf8_lossy(&raw).into_owned();
-                let qh = if !resp.status.is_success() {
+                    return Err(localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "worker_timeout",
+                        "Codex operation retry deadline exceeded",
+                    ));
+                }
+            };
+
+            match dispatch_res {
+                Ok(mut resp) => {
+                    let raw = match tokio::time::timeout_at(
+                        action_deadline,
+                        resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(e)) => {
+                            let is_to = matches!(
+                                e.kind,
+                                gateway_upstream::UpstreamTransportKind::Timeout
+                                    | gateway_upstream::UpstreamTransportKind::IdleTimeout
+                            );
+                            let st = if is_to { 504 } else { 502 };
+                            let code = if is_to {
+                                "worker_timeout"
+                            } else {
+                                "upstream_transport"
+                            };
+                            if let Some(guard) = active_lease.take() {
+                                guard.release_failure(
+                                    scheduler_proto::ReleaseOutcome::Error,
+                                    action_failure_report(
+                                        st,
+                                        Some(code),
+                                        Some(&e.to_string()),
+                                        None,
+                                        vm_exit_id.clone(),
+                                        None,
+                                    ),
+                                    None,
+                                );
+                            }
+                            return Err(localized_error_response(
+                                WireProtocol::OpenAiResponses,
+                                st,
+                                code,
+                                e.to_string(),
+                            ));
+                        }
+                        Err(_) => {
+                            if let Some(guard) = active_lease.take() {
+                                guard.release_failure(
+                                    scheduler_proto::ReleaseOutcome::Error,
+                                    action_failure_report(
+                                        504,
+                                        Some("worker_timeout"),
+                                        Some("Codex operation response body deadline exceeded"),
+                                        None,
+                                        vm_exit_id.clone(),
+                                        None,
+                                    ),
+                                    None,
+                                );
+                            }
+                            return Err(localized_error_response(
+                                WireProtocol::OpenAiResponses,
+                                504,
+                                "worker_timeout",
+                                "Codex operation response body deadline exceeded",
+                            ));
+                        }
+                    };
+                    let raw_text = String::from_utf8_lossy(&raw).into_owned();
+                    let body_opt = if resp.status.is_success() {
+                        None
+                    } else {
+                        Some(raw_text.as_str())
+                    };
                     let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
                         &dp.engine,
                         node.node_key.clone(),
                         resp.status,
                         &resp.headers,
-                        Some(&raw_text),
+                        body_opt,
                     );
-                    gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                    dp.failover.record_codex_runtime_response(
+                        &vm_id,
+                        resp.status,
                         &resp.headers,
-                        Some(&raw_text),
-                        dp.engine.now_ms(),
-                    )
-                } else {
-                    None
-                };
+                        body_opt,
+                    );
+                    let qh = if !resp.status.is_success() {
+                        gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                            &resp.headers,
+                            Some(&raw_text),
+                            dp.engine.now_ms(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    // ABI 1 (`per-slot`) Codex ops 401 `token_expired` refresh + single same-slot replay (`P0-15`).
+                    if !replayed_401_refresh
+                        && gateway_upstream::quota_headers::is_codex_token_expired_401(
+                            resp.status,
+                            Some(&raw_text),
+                        )
+                        && tokio::time::Instant::now() < action_deadline
+                        && !dp.failover.codex_client().is_shared_target(&vm)
+                    {
+                        replayed_401_refresh = true;
+                        match tokio::time::timeout_at(
+                            action_deadline,
+                            dp.failover.refresh_codex_per_slot_if_eligible(&vm),
+                        )
+                        .await
+                        {
+                            Ok(gateway_upstream::CodexAccessRefreshOutcome::Rotated) => {
+                                tracing::info!(
+                                    request_id = %request_id,
+                                    vm_id = %vm_id,
+                                    op = %op,
+                                    "codex ops per-slot 401 token_expired refreshed; replaying once on same slot"
+                                );
+                                continue;
+                            }
+                            Ok(gateway_upstream::CodexAccessRefreshOutcome::GrantDead {
+                                reason,
+                            }) => {
+                                tracing::warn!(
+                                    request_id = %request_id,
+                                    vm_id = %vm_id,
+                                    op = %op,
+                                    reason = %reason,
+                                    "codex ops per-slot 401 refresh grant dead; marking slot unschedulable"
+                                );
+                                let _ = dp.engine.update_telemetry(
+                                    scheduler_proto::TelemetryBatchRequest {
+                                        source: scheduler_proto::TelemetrySource::DataPlane,
+                                        nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                                            node_key: node.node_key.clone(),
+                                            schedulable: Some(false),
+                                            unschedulable_reason: Some(Some(reason.clone())),
+                                            ..Default::default()
+                                        }],
+                                    },
+                                );
+                                codex_refresh_grant_dead_reason = Some(reason);
+                            }
+                            Ok(gateway_upstream::CodexAccessRefreshOutcome::Skipped { .. })
+                            | Err(_) => {}
+                        }
+                    }
+
+                    break (Ok(resp), raw, raw_text, qh);
+                }
+                Err(e) => {
+                    break (Err(e), bytes::Bytes::new(), String::new(), None);
+                }
+            }
+        };
+
+        match resp {
+            Ok(resp) => {
                 let parsed: Value = match serde_json::from_slice(&raw) {
                     Ok(v) => v,
                     Err(_) if resp.status == StatusCode::SERVICE_UNAVAILABLE => json!({
@@ -4822,16 +4900,20 @@ async fn execute_codex_account_op_with_failover(
                                 .get("error")
                                 .and_then(|e| e.get("code"))
                                 .and_then(Value::as_str);
+                            let mut report = action_failure_report(
+                                resp.status.as_u16(),
+                                codex_refresh_grant_dead_reason.as_deref().or(code),
+                                None,
+                                ra,
+                                vm_exit_id.clone(),
+                                qh,
+                            );
+                            if codex_refresh_grant_dead_reason.is_some() {
+                                report.error_class = ErrorClass::PermanentBan;
+                            }
                             guard.release_failure(
                                 scheduler_proto::ReleaseOutcome::Error,
-                                action_failure_report(
-                                    resp.status.as_u16(),
-                                    code,
-                                    None,
-                                    ra,
-                                    vm_exit_id.clone(),
-                                    qh,
-                                ),
+                                report,
                                 None,
                             );
                         }
@@ -6279,6 +6361,9 @@ mod tests {
             model_allowlist: Vec::new(),
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let gem_pool = PoolConfig {
             id: CompactString::const_new("pool_gemini_api"),
@@ -6450,6 +6535,9 @@ mod tests {
             model_allowlist: Vec::new(),
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let anth_node = BackendNodeConfig {
             node_key: CompactString::const_new("api_endpoint:anth-001"),
@@ -6472,6 +6560,9 @@ mod tests {
             model_allowlist: Vec::new(),
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let virtual_api_pool = PoolConfig {
             id: CompactString::const_new("__virtual_api__"),

@@ -1,11 +1,18 @@
 use crate::cache_bridge::StoreCacheInvalidationSink;
 use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig, TopologyOwner};
+use crate::cp_routes::vm_codex::{
+    CODEX_DEFAULT_USER_AGENT, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_SCOPE, CODEX_OAUTH_TOKEN_URL,
+    codex_user_agent_override, decode_openai_jwt_claims, host_proxy_url_for_vm,
+    read_codex_accounts, write_codex_accounts,
+};
 use crate::cp_wire::telemetry::{LiveSources, data_path_of};
 use crate::handover::{
     GatewayRole, HandoverCoordinator, drain_and_persist_scheduler_state,
     hydrate_scheduler_state_from_store,
 };
 use crate::proxy::GatewayDataPlane;
+use compact_str::CompactString;
+use dashmap::DashMap;
 use gateway_proto::{
     CLOUD_SPEC_REL_PATH, OVERRIDE_SPEC_REL_PATH, SPEC_OVERRIDE_ENV, SpecRegistry, SpecSourceTier,
     global_spec_registry,
@@ -22,8 +29,9 @@ use gateway_store::{
 };
 use gateway_upstream::{
     AgentSessionClient, ApiDirectClient, ClusterDirectDialer, ClusterDirectLinkConfig,
-    CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner, GoogleAiPlanClient,
-    GoogleAiPlanStore, PriceCatalog,
+    CodexAccessRefreshOutcome, CodexPerSlotRefreshHook, CodexRuntimePersistEvent,
+    CodexRuntimePersistHook, CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner,
+    GoogleAiPlanClient, GoogleAiPlanStore, PriceCatalog,
 };
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
@@ -1641,6 +1649,595 @@ impl RustTopologyController {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Codex Runtime PG Write-Behind (`P1-1`) & Per-Slot 401 OAuth Refresher (`P0-15`)
+// ---------------------------------------------------------------------------
+
+const CODEX_RUNTIME_QUEUE_CAPACITY: usize = 1024;
+const CODEX_RUNTIME_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const CODEX_RUNTIME_TOPO_THROTTLE_NORMAL: Duration = Duration::from_secs(5);
+const CODEX_RUNTIME_TOPO_THROTTLE_CRITICAL: Duration = Duration::from_secs(1);
+const CODEX_PER_SLOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
+const CODEX_PER_SLOT_ROTATION_COALESCE_MS: u64 = 15_000;
+
+pub type CodexRuntimeTopologyTrigger = Arc<dyn Fn(&[&str]) + Send + Sync>;
+
+pub(crate) fn merge_codex_runtime_event(
+    target: &mut CodexRuntimePersistEvent,
+    incoming: CodexRuntimePersistEvent,
+) {
+    target.observed_at_ms = target.observed_at_ms.max(incoming.observed_at_ms);
+    for (k, v) in incoming.extra_patch {
+        target.extra_patch.insert(k, v);
+    }
+    if incoming.used_5h_pct.is_some() {
+        target.used_5h_pct = incoming.used_5h_pct;
+    }
+    if incoming.used_7d_pct.is_some() {
+        target.used_7d_pct = incoming.used_7d_pct;
+    }
+    if incoming.reset_5h_at_ms.is_some() {
+        target.reset_5h_at_ms = incoming.reset_5h_at_ms;
+    }
+    if incoming.reset_7d_at_ms.is_some() {
+        target.reset_7d_at_ms = incoming.reset_7d_at_ms;
+    }
+    if incoming.credits.is_some() {
+        target.credits = incoming.credits;
+    }
+    target.limited_until_ms = match (target.limited_until_ms, incoming.limited_until_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    target.critical |= incoming.critical;
+}
+
+fn credits_value_is_spendable(v: Option<&Value>) -> Option<bool> {
+    let obj = v?.as_object()?;
+    let unlimited = obj
+        .get("unlimited")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_credits = obj
+        .get("has_credits")
+        .or_else(|| obj.get("hasCredits"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(unlimited || has_credits)
+}
+
+pub(crate) fn apply_codex_runtime_event_to_record(
+    existing: Option<vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord>,
+    ev: &CodexRuntimePersistEvent,
+) -> (
+    vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
+    bool,
+) {
+    let mut rec =
+        existing.unwrap_or_else(
+            || vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+                vm_id: ev.vm_id.to_string(),
+                extra: Value::Object(Map::new()),
+                ..Default::default()
+            },
+        );
+    if rec.vm_id.trim().is_empty() {
+        rec.vm_id = ev.vm_id.to_string();
+    }
+    if !rec.extra.is_object() {
+        rec.extra = Value::Object(Map::new());
+    }
+    if let Some(obj) = rec.extra.as_object_mut() {
+        for (k, v) in &ev.extra_patch {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(pct) = ev.used_5h_pct {
+        rec.used_5h_pct = Some(pct);
+    }
+    if let Some(pct) = ev.used_7d_pct {
+        rec.used_7d_pct = Some(pct);
+    }
+    if let Some(ms) = ev.reset_5h_at_ms {
+        rec.reset_5h_at = Some(vm2_store::jscompat_local::iso_from_ms(ms as i64));
+    }
+    if let Some(ms) = ev.reset_7d_at_ms {
+        rec.reset_7d_at = Some(vm2_store::jscompat_local::iso_from_ms(ms as i64));
+    }
+    let mut credits_spendable_changed = false;
+    if let Some(ref credits) = ev.credits {
+        let prev_spendable = credits_value_is_spendable(rec.credits.as_ref());
+        let next_spendable = Some(credits.is_spendable());
+        if prev_spendable != next_spendable {
+            credits_spendable_changed = true;
+        }
+        rec.credits = Some(serde_json::json!({
+            "has_credits": credits.has_credits,
+            "unlimited": credits.unlimited,
+            "balance": credits.balance.as_deref(),
+            "fetched_at": credits.fetched_at_ms,
+        }));
+    }
+    if let Some(ms) = ev.limited_until_ms {
+        let ms_i64 = ms as i64;
+        rec.limited_until_ms = Some(rec.limited_until_ms.map_or(ms_i64, |prev| prev.max(ms_i64)));
+    }
+    let observed_iso = vm2_store::jscompat_local::iso_from_ms(ev.observed_at_ms as i64);
+    rec.usage_updated_at = Some(observed_iso.clone());
+    // Ensure `updated_at >= existing.updated_at` so `WHERE updated_at <= EXCLUDED.updated_at` never drops our write.
+    if rec.updated_at.as_str() < observed_iso.as_str() {
+        rec.updated_at = observed_iso;
+    }
+    (rec, credits_spendable_changed)
+}
+
+pub(crate) fn should_trigger_codex_runtime_topology_resync(
+    last_notified_at: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    critical: bool,
+) -> bool {
+    let min_gap = if critical {
+        CODEX_RUNTIME_TOPO_THROTTLE_CRITICAL
+    } else {
+        CODEX_RUNTIME_TOPO_THROTTLE_NORMAL
+    };
+    match last_notified_at {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= min_gap,
+    }
+}
+
+pub(crate) fn build_codex_runtime_persist_hook(
+    tx: tokio::sync::mpsc::Sender<CodexRuntimePersistEvent>,
+) -> CodexRuntimePersistHook {
+    Arc::new(move |ev: CodexRuntimePersistEvent| {
+        if let Err(err) = tx.try_send(ev) {
+            debug!(error = %err, "codex_slot_runtime write-behind channel full or closed; dropping non-blocking event");
+        }
+    })
+}
+
+async fn flush_codex_runtime_batch(
+    vm2_store: &vm2_store::Store,
+    pending: &mut HashMap<String, CodexRuntimePersistEvent>,
+    topology_resync_wake: Option<&Arc<Notify>>,
+    topology_trigger_slot: &Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
+    last_topo_notify: &mut Option<tokio::time::Instant>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let drained: Vec<(String, CodexRuntimePersistEvent)> = pending.drain().collect();
+    let repo = vm2_store.codex_slot_runtime();
+    let mut persisted_any = false;
+    let mut batch_critical = false;
+
+    for (vm_id, ev) in drained {
+        let existing = match repo.get(&vm_id).await {
+            Ok(row) => row,
+            Err(e) => {
+                warn!(
+                    vm_id = %vm_id,
+                    error = %e,
+                    "codex_slot_runtime async write-behind read failed; skipping row"
+                );
+                continue;
+            }
+        };
+        let (next_rec, credits_changed) = apply_codex_runtime_event_to_record(existing, &ev);
+        match repo.upsert(&next_rec).await {
+            Ok(committed) => {
+                committed.publish(vm2_store.cache().as_ref());
+                persisted_any = true;
+                batch_critical |= ev.critical || credits_changed;
+            }
+            Err(e) => {
+                warn!(
+                    vm_id = %vm_id,
+                    error = %e,
+                    "codex_slot_runtime async write-behind upsert failed"
+                );
+            }
+        }
+    }
+
+    if persisted_any {
+        let now = tokio::time::Instant::now();
+        if should_trigger_codex_runtime_topology_resync(*last_topo_notify, now, batch_critical) {
+            *last_topo_notify = Some(now);
+            if let Some(cb) = topology_trigger_slot.get() {
+                cb(&["codex_slot_runtime"]);
+            } else {
+                vm2_store
+                    .cache()
+                    .invalidate(vm2_store::cache::Invalidation::prefixes(
+                        vm2_store::cache::topology_prefixes(&["codex_slot_runtime"]),
+                    ));
+                if let Some(wake) = topology_resync_wake {
+                    wake.notify_one();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct CodexPerSlotRefresher {
+    project_root: PathBuf,
+    runtime_view: Arc<dyn FleetSnapshotStore>,
+    vm2_store: Option<vm2_store::Store>,
+    token_url: String,
+    locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    recent_rotations: DashMap<String, (String, u64)>,
+}
+
+impl CodexPerSlotRefresher {
+    pub(crate) fn new(
+        project_root: PathBuf,
+        runtime_view: Arc<dyn FleetSnapshotStore>,
+        vm2_store: Option<vm2_store::Store>,
+    ) -> Self {
+        Self {
+            project_root,
+            runtime_view,
+            vm2_store,
+            token_url: CODEX_OAUTH_TOKEN_URL.to_owned(),
+            locks: DashMap::new(),
+            recent_rotations: DashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_token_url(mut self, url: impl Into<String>) -> Self {
+        self.token_url = url.into();
+        self
+    }
+
+    pub(crate) fn as_hook(self: Arc<Self>) -> CodexPerSlotRefreshHook {
+        Arc::new(move |vm_id: String| {
+            let this = Arc::clone(&self);
+            Box::pin(async move { this.refresh_per_slot(&vm_id).await })
+        })
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn first_account_tokens(accounts: &[Value]) -> (String, String) {
+        let Some(first) = accounts.first().and_then(Value::as_object) else {
+            return (String::new(), String::new());
+        };
+        let access = first
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let refresh = first
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        (access, refresh)
+    }
+
+    fn is_grant_dead_oauth_error(
+        status: u16,
+        payload: &Value,
+        raw_text: &str,
+    ) -> Option<CompactString> {
+        if status != 400 && status != 401 && status != 403 {
+            return None;
+        }
+        let err_code = payload
+            .get("error")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                payload
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("code"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("");
+        let err_desc = payload
+            .get("error_description")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                payload
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("message"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("");
+        let blob = format!("{err_code} {err_desc} {raw_text}").to_ascii_lowercase();
+        if blob.contains("refresh_token_reused") {
+            return Some(CompactString::const_new("refresh_token_reused"));
+        }
+        if blob.contains("token_revoked")
+            || blob.contains("oauth_revoked")
+            || blob.contains("invalidated oauth token")
+            || blob.contains("token has been revoked")
+            || blob.contains("refresh_token_revoked")
+            || blob.contains("invalid_grant")
+        {
+            return Some(CompactString::const_new("oauth_revoked"));
+        }
+        None
+    }
+
+    pub(crate) async fn refresh_per_slot(&self, vm_id: &str) -> CodexAccessRefreshOutcome {
+        let vm_id = vm_id.trim();
+        if vm_id.is_empty() {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("empty_vm_id"),
+            };
+        }
+
+        // Capture pre-lock access token to detect concurrent rotation by another waiter.
+        let (pre_lock_access, _) =
+            Self::first_account_tokens(&read_codex_accounts(&self.project_root, vm_id));
+
+        let lock = self
+            .locks
+            .entry(vm_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+
+        let mut accounts = read_codex_accounts(&self.project_root, vm_id);
+        let (disk_access, refresh_token) = Self::first_account_tokens(&accounts);
+        let now_ms = Self::now_ms();
+
+        // Singleflight coalesce: if another concurrent request rotated this slot while we waited
+        // (or within the coalesce window), reuse the rotated token without double-refreshing.
+        if !disk_access.is_empty() && !pre_lock_access.is_empty() && disk_access != pre_lock_access
+        {
+            return CodexAccessRefreshOutcome::Rotated;
+        }
+        if let Some(entry) = self.recent_rotations.get(vm_id) {
+            let (ref rotated_access, rotated_at) = *entry.value();
+            if !rotated_access.is_empty()
+                && rotated_access == &disk_access
+                && now_ms.saturating_sub(rotated_at) <= CODEX_PER_SLOT_ROTATION_COALESCE_MS
+            {
+                return CodexAccessRefreshOutcome::Rotated;
+            }
+        }
+
+        if refresh_token.is_empty() {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("missing_refresh_token"),
+            };
+        }
+
+        let proxy_url = self.runtime_view.get_vm(vm_id).and_then(|vm| {
+            let mut proxy_obj = Map::new();
+            if let Some(ref id) = vm.proxy_id {
+                proxy_obj.insert("id".into(), Value::String(id.to_string()));
+            }
+            if let Some(ref url) = vm.proxy_url {
+                proxy_obj.insert("url".into(), Value::String(url.clone()));
+            }
+            if proxy_obj.is_empty() {
+                None
+            } else {
+                host_proxy_url_for_vm(&serde_json::json!({ "proxy": Value::Object(proxy_obj) }))
+            }
+        });
+        let user_agent = codex_user_agent_override(&self.runtime_view.routing().raw)
+            .unwrap_or_else(|| CODEX_DEFAULT_USER_AGENT.to_owned());
+
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(CODEX_PER_SLOT_REFRESH_TIMEOUT);
+        if let Some(ref p) = proxy_url {
+            match reqwest::Proxy::all(p) {
+                Ok(proxy) => {
+                    builder = builder.proxy(proxy);
+                }
+                Err(e) => {
+                    warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh invalid proxy url");
+                    return CodexAccessRefreshOutcome::Skipped {
+                        reason: CompactString::const_new("invalid_proxy_url"),
+                    };
+                }
+            }
+        }
+        let client = match builder.build() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh failed to build http client");
+                return CodexAccessRefreshOutcome::Skipped {
+                    reason: CompactString::const_new("http_client_build_failed"),
+                };
+            }
+        };
+
+        let form = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+            ("client_id", CODEX_OAUTH_CLIENT_ID),
+            ("scope", CODEX_OAUTH_SCOPE),
+        ];
+        let resp = match client
+            .post(&self.token_url)
+            .header("accept", "application/json")
+            .header("user-agent", user_agent.as_str())
+            .form(&form)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh request failed");
+                return CodexAccessRefreshOutcome::Skipped {
+                    reason: CompactString::const_new(if e.is_timeout() {
+                        "refresh_timeout"
+                    } else {
+                        "refresh_fetch_failed"
+                    }),
+                };
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let raw_text = resp.text().await.unwrap_or_default();
+        let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
+
+        if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
+            if let Some(ref store) = self.vm2_store {
+                let store = store.clone();
+                let vm_id_owned = vm_id.to_owned();
+                let reason_owned = reason.to_string();
+                tokio::spawn(async move {
+                    let repo = store.codex_slot_runtime();
+                    if let Ok(existing) = repo.get(&vm_id_owned).await {
+                        let now_iso = store.now_iso();
+                        let mut rec = existing.unwrap_or_else(|| {
+                            vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+                                vm_id: vm_id_owned.clone(),
+                                extra: Value::Object(Map::new()),
+                                ..Default::default()
+                            }
+                        });
+                        rec.refresh_error = Some(reason_owned);
+                        rec.refresh_error_at = Some(now_iso.clone());
+                        if rec.updated_at.as_str() < now_iso.as_str() {
+                            rec.updated_at = now_iso;
+                        }
+                        if let Ok(committed) = repo.upsert(&rec).await {
+                            committed.publish(store.cache().as_ref());
+                        }
+                    }
+                });
+            }
+            return CodexAccessRefreshOutcome::GrantDead { reason };
+        }
+
+        if status >= 400 {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::from(format!("refresh_http_{status}")),
+            };
+        }
+
+        let new_access = payload
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        if new_access.is_empty() {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("refresh_empty_access_token"),
+            };
+        }
+        let next_refresh = payload
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(refresh_token.as_str())
+            .to_owned();
+        let id_token = payload
+            .get("id_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let expires_at = payload
+            .get("expires_in")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|s| Self::now_ms() as i64 + (s * 1000.0) as i64)
+            .unwrap_or(0);
+
+        let (jwt_acct, jwt_email, jwt_plan, jwt_until) = decode_openai_jwt_claims(&new_access);
+        let (id_acct, id_email, id_plan, id_until) = if id_token.is_empty() {
+            (None, None, None, None)
+        } else {
+            decode_openai_jwt_claims(&id_token)
+        };
+        let account_id = jwt_acct.or(id_acct);
+        let email = jwt_email.or(id_email);
+        let plan_type = jwt_plan.or(id_plan);
+        let active_until = jwt_until.or(id_until);
+
+        let mut first = accounts
+            .first()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        first.insert("access_token".into(), Value::String(new_access.clone()));
+        first.insert("refresh_token".into(), Value::String(next_refresh));
+        if !id_token.is_empty() {
+            first.insert("id_token".into(), Value::String(id_token));
+        }
+        if expires_at > 0 {
+            first.insert("expires_at".into(), serde_json::json!(expires_at));
+        }
+        if let Some(ref a) = account_id {
+            first.insert("chatgpt_account_id".into(), Value::String(a.clone()));
+        }
+        if let Some(ref e) = email {
+            first.insert("email".into(), Value::String(e.clone()));
+            first.insert("id".into(), Value::String(e.clone()));
+        }
+        if let Some(ref p) = plan_type {
+            first.insert("chatgpt_plan_type".into(), Value::String(p.clone()));
+        }
+        if let Some(ref u) = active_until {
+            first.insert(
+                "chatgpt_subscription_active_until".into(),
+                Value::String(u.clone()),
+            );
+        }
+        if accounts.is_empty() {
+            accounts.push(Value::Object(first));
+        } else {
+            accounts[0] = Value::Object(first);
+        }
+        if let Err(e) = write_codex_accounts(&self.project_root, vm_id, &accounts) {
+            warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh failed to write credentials file");
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("credentials_write_failed"),
+            };
+        }
+
+        self.recent_rotations
+            .insert(vm_id.to_owned(), (new_access, Self::now_ms()));
+
+        // Best-effort async clear of stale `refresh_error` in PG `codex_slot_runtime`.
+        if let Some(ref store) = self.vm2_store {
+            let store = store.clone();
+            let vm_id_owned = vm_id.to_owned();
+            tokio::spawn(async move {
+                let repo = store.codex_slot_runtime();
+                if let Ok(Some(mut rec)) = repo.get(&vm_id_owned).await {
+                    if rec.refresh_error.is_some() || rec.refresh_error_at.is_some() {
+                        rec.refresh_error = None;
+                        rec.refresh_error_at = None;
+                        let now_iso = store.now_iso();
+                        if rec.updated_at.as_str() < now_iso.as_str() {
+                            rec.updated_at = now_iso;
+                        }
+                        if let Ok(committed) = repo.upsert(&rec).await {
+                            committed.publish(store.cache().as_ref());
+                        }
+                    }
+                }
+            });
+        }
+
+        CodexAccessRefreshOutcome::Rotated
+    }
+}
+
 /// Fully wired production Rust dataplane runtime connecting all workspace crates and
 /// supervising every background task via a unified `tokio::sync::watch` cancellation channel.
 pub struct WiredGatewayRuntime {
@@ -1656,6 +2253,7 @@ pub struct WiredGatewayRuntime {
     vm2_risk_engine: Arc<Vm2RiskEngine>,
     rust_topology_controller: Option<RustTopologyController>,
     topology_resync_wake: Option<Arc<Notify>>,
+    codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     task_names: Vec<&'static str>,
@@ -1794,6 +2392,18 @@ impl WiredGatewayRuntime {
             AgentSessionClient::new(Arc::clone(&crag_client))
                 .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
+        let codex_vm2_store = vm2_store::Store::from_gateway(&store);
+        let (codex_runtime_tx, mut codex_runtime_rx) =
+            tokio::sync::mpsc::channel::<CodexRuntimePersistEvent>(CODEX_RUNTIME_QUEUE_CAPACITY);
+        let codex_runtime_persist_hook = build_codex_runtime_persist_hook(codex_runtime_tx);
+        let codex_per_slot_refresher = Arc::new(CodexPerSlotRefresher::new(
+            cfg.project_root.clone(),
+            store.runtime_view.clone(),
+            Some(codex_vm2_store.clone()),
+        ));
+        let codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>> =
+            Arc::new(OnceLock::new());
+
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
             store.auth.clone(),
@@ -1807,7 +2417,9 @@ impl WiredGatewayRuntime {
         .with_gemini_client(gemini_client)
         .with_spec_registry(Arc::clone(&spec_registry))
         .with_price_catalog(Arc::clone(&price_catalog))
-        .with_observability(store.observability.clone());
+        .with_observability(store.observability.clone())
+        .with_codex_runtime_persist_hook(codex_runtime_persist_hook)
+        .with_codex_per_slot_refresh_hook(codex_per_slot_refresher.as_hook());
         if let Some(ref gap_cli) = google_ai_plan_client {
             failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
         }
@@ -1956,6 +2568,94 @@ impl WiredGatewayRuntime {
             });
             bg_tasks.push(("scheduler_persistence_flusher", handle));
             task_names.push("scheduler_persistence_flusher");
+        }
+
+        // 1c. Async throttled PG write-behind for Codex runtime headers (`P1-1`).
+        {
+            let vm2_store_bg = codex_vm2_store.clone();
+            let topo_wake_bg = topology_resync_wake.clone();
+            let topo_trigger_bg = Arc::clone(&codex_runtime_topology_trigger);
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                let mut pending: HashMap<String, CodexRuntimePersistEvent> = HashMap::new();
+                let mut last_topo_notify: Option<tokio::time::Instant> = None;
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + CODEX_RUNTIME_FLUSH_INTERVAL,
+                    CODEX_RUNTIME_FLUSH_INTERVAL,
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                while let Ok(ev) = codex_runtime_rx.try_recv() {
+                                    let vm_id = ev.vm_id.to_string();
+                                    pending
+                                        .entry(vm_id)
+                                        .and_modify(|cur| merge_codex_runtime_event(cur, ev.clone()))
+                                        .or_insert(ev);
+                                }
+                                flush_codex_runtime_batch(
+                                    &vm2_store_bg,
+                                    &mut pending,
+                                    topo_wake_bg.as_ref(),
+                                    &topo_trigger_bg,
+                                    &mut last_topo_notify,
+                                ).await;
+                                break;
+                            }
+                        }
+                        maybe_ev = codex_runtime_rx.recv() => {
+                            let Some(ev) = maybe_ev else {
+                                flush_codex_runtime_batch(
+                                    &vm2_store_bg,
+                                    &mut pending,
+                                    topo_wake_bg.as_ref(),
+                                    &topo_trigger_bg,
+                                    &mut last_topo_notify,
+                                ).await;
+                                break;
+                            };
+                            let mut has_critical = ev.critical;
+                            let vm_id = ev.vm_id.to_string();
+                            pending
+                                .entry(vm_id)
+                                .and_modify(|cur| merge_codex_runtime_event(cur, ev.clone()))
+                                .or_insert(ev);
+                            while let Ok(more) = codex_runtime_rx.try_recv() {
+                                has_critical |= more.critical;
+                                let vm_id = more.vm_id.to_string();
+                                pending
+                                    .entry(vm_id)
+                                    .and_modify(|cur| merge_codex_runtime_event(cur, more.clone()))
+                                    .or_insert(more);
+                            }
+                            if has_critical {
+                                flush_codex_runtime_batch(
+                                    &vm2_store_bg,
+                                    &mut pending,
+                                    topo_wake_bg.as_ref(),
+                                    &topo_trigger_bg,
+                                    &mut last_topo_notify,
+                                ).await;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if !pending.is_empty() {
+                                flush_codex_runtime_batch(
+                                    &vm2_store_bg,
+                                    &mut pending,
+                                    topo_wake_bg.as_ref(),
+                                    &topo_trigger_bg,
+                                    &mut last_topo_notify,
+                                ).await;
+                            }
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("codex_runtime_write_behind", handle));
+            task_names.push("codex_runtime_write_behind");
         }
 
         // 1d. Native 1.2/1.3/1.4 metadata & telemetry syncer (5s timer + immediate cache invalidation wake).
@@ -2134,6 +2834,7 @@ impl WiredGatewayRuntime {
             vm2_risk_engine,
             rust_topology_controller,
             topology_resync_wake,
+            codex_runtime_topology_trigger,
             shutdown_tx,
             bg_tasks,
             task_names,
@@ -2180,6 +2881,12 @@ impl WiredGatewayRuntime {
     /// an in-process `vm2-schedcfg` reload without polling lag.
     pub fn topology_resync_wake(&self) -> Option<Arc<Notify>> {
         self.topology_resync_wake.clone()
+    }
+
+    /// Attach the control-plane topology trigger callback so `codex_runtime_write_behind`
+    /// can fire throttled `codex_slot_runtime` cache invalidation + topology resync (`P1-1`).
+    pub fn attach_codex_runtime_topology_trigger(&self, trigger: CodexRuntimeTopologyTrigger) {
+        let _ = self.codex_runtime_topology_trigger.set(trigger);
     }
 
     /// Manually flush scheduler persistence deltas and sideband observability buffers immediately.
@@ -2711,6 +3418,9 @@ mod tests {
                     model_allowlist: Vec::new(),
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 ..Default::default()
             }));
@@ -2838,5 +3548,233 @@ mod tests {
         engine.set_role(Role::Standby);
         assert!(!is_active_leader(&engine, &None));
         assert!(!is_active_leader(&engine, &coord(GatewayRole::Leader)));
+    }
+
+    #[test]
+    fn codex_runtime_write_behind_coalesces_preserves_identity_and_throttles_topology() {
+        let now_ms = 1_700_000_000_000u64;
+        let mut ev1 = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-c1"),
+            observed_at_ms: now_ms,
+            extra_patch: {
+                let mut m = Map::new();
+                m.insert("codex_primary_used_percent".into(), serde_json::json!(65.0));
+                m
+            },
+            used_5h_pct: Some(65.0),
+            used_7d_pct: Some(20.0),
+            reset_5h_at_ms: Some(now_ms + 3_600_000),
+            reset_7d_at_ms: None,
+            credits: None,
+            limited_until_ms: None,
+            critical: false,
+        };
+        let ev2 = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-c1"),
+            observed_at_ms: now_ms + 500,
+            extra_patch: {
+                let mut m = Map::new();
+                m.insert(
+                    "codex_secondary_used_percent".into(),
+                    serde_json::json!(100.0),
+                );
+                m
+            },
+            used_5h_pct: None,
+            used_7d_pct: Some(100.0),
+            reset_5h_at_ms: None,
+            reset_7d_at_ms: Some(now_ms + 86_400_000),
+            credits: Some(gateway_upstream::CodexCreditsHeaders {
+                has_credits: true,
+                unlimited: false,
+                balance: Some("14.00".to_owned()),
+                fetched_at_ms: now_ms + 500,
+            }),
+            limited_until_ms: Some(now_ms + 600_000),
+            critical: true,
+        };
+        merge_codex_runtime_event(&mut ev1, ev2);
+        assert_eq!(ev1.observed_at_ms, now_ms + 500);
+        assert_eq!(ev1.used_5h_pct, Some(65.0));
+        assert_eq!(ev1.used_7d_pct, Some(100.0));
+        assert_eq!(ev1.limited_until_ms, Some(now_ms + 600_000));
+        assert!(ev1.critical);
+        assert!(ev1.extra_patch.contains_key("codex_primary_used_percent"));
+        assert!(ev1.extra_patch.contains_key("codex_secondary_used_percent"));
+
+        let existing = vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+            vm_id: "vm-c1".into(),
+            chatgpt_account_id: Some("acct_keep_me".into()),
+            email: Some("owner@example.com".into()),
+            plan_type: Some("plus".into()),
+            chatgpt_plan_type: Some("plus".into()),
+            subscription_active_until: Some("2027-01-01T00:00:00.000Z".into()),
+            extra: serde_json::json!({ "existing_key": "keep" }),
+            credits: Some(serde_json::json!({ "has_credits": false, "unlimited": false })),
+            window_history: Some(serde_json::json!([{ "pct": 10 }])),
+            updated_at: "2020-01-01T00:00:00.000Z".into(),
+            ..Default::default()
+        };
+        let (merged, credits_changed) = apply_codex_runtime_event_to_record(Some(existing), &ev1);
+        assert!(credits_changed);
+        assert_eq!(merged.chatgpt_account_id.as_deref(), Some("acct_keep_me"));
+        assert_eq!(merged.email.as_deref(), Some("owner@example.com"));
+        assert_eq!(merged.plan_type.as_deref(), Some("plus"));
+        assert!(merged.window_history.is_some());
+        assert_eq!(
+            merged.extra.get("existing_key"),
+            Some(&serde_json::json!("keep"))
+        );
+        assert_eq!(merged.used_5h_pct, Some(65.0));
+        assert_eq!(merged.used_7d_pct, Some(100.0));
+        assert_eq!(merged.limited_until_ms, Some((now_ms + 600_000) as i64));
+        assert_eq!(
+            merged.credits.as_ref().and_then(|c| c.get("balance")),
+            Some(&serde_json::json!("14.00"))
+        );
+
+        let t0 = tokio::time::Instant::now();
+        assert!(should_trigger_codex_runtime_topology_resync(
+            None, t0, false
+        ));
+        assert!(!should_trigger_codex_runtime_topology_resync(
+            Some(t0),
+            t0 + Duration::from_secs(2),
+            false
+        ));
+        assert!(should_trigger_codex_runtime_topology_resync(
+            Some(t0),
+            t0 + Duration::from_secs(5),
+            false
+        ));
+        assert!(should_trigger_codex_runtime_topology_resync(
+            Some(t0),
+            t0 + Duration::from_secs(1),
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn codex_per_slot_refresher_singleflight_coalesces_concurrent_401_and_detects_revocation()
+    {
+        use axum::{Router, routing::post};
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "vm2api-per-slot-refresher-{}",
+            std::process::id() ^ 0x33cc
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let initial = vec![serde_json::json!({
+            "access_token": "old_access_token",
+            "refresh_token": "old_refresh_token",
+        })];
+        write_codex_accounts(&tmp_dir, "vm-sf", &initial).unwrap();
+
+        let oauth_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&oauth_hits);
+        let app = Router::new()
+            .route(
+                "/oauth/token",
+                post(move || {
+                    let hits = Arc::clone(&hits_srv);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        axum::Json(serde_json::json!({
+                            "access_token": "new_access_token_v2",
+                            "refresh_token": "new_refresh_token_v2",
+                            "expires_in": 3600
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/oauth/revoked",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({
+                            "error": "invalid_grant",
+                            "error_description": "refresh_token_reused"
+                        })),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        struct EmptyFleet;
+        impl FleetSnapshotStore for EmptyFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                Vec::new()
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("none".into()))
+            }
+        }
+
+        let refresher = Arc::new(
+            CodexPerSlotRefresher::new(tmp_dir.clone(), Arc::new(EmptyFleet), None)
+                .with_token_url(format!("http://{addr}/oauth/token")),
+        );
+
+        let (r1, r2, r3, r4) = tokio::join!(
+            refresher.refresh_per_slot("vm-sf"),
+            refresher.refresh_per_slot("vm-sf"),
+            refresher.refresh_per_slot("vm-sf"),
+            refresher.refresh_per_slot("vm-sf"),
+        );
+        assert_eq!(r1, CodexAccessRefreshOutcome::Rotated);
+        assert_eq!(r2, CodexAccessRefreshOutcome::Rotated);
+        assert_eq!(r3, CodexAccessRefreshOutcome::Rotated);
+        assert_eq!(r4, CodexAccessRefreshOutcome::Rotated);
+        assert_eq!(
+            oauth_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent 401 refreshes for same vm_id must coalesce into a single OAuth token POST"
+        );
+
+        let persisted = read_codex_accounts(&tmp_dir, "vm-sf");
+        assert_eq!(
+            persisted[0].get("access_token").and_then(Value::as_str),
+            Some("new_access_token_v2")
+        );
+        assert_eq!(
+            persisted[0].get("refresh_token").and_then(Value::as_str),
+            Some("new_refresh_token_v2")
+        );
+
+        // Revoked / reused refresh token -> GrantDead
+        write_codex_accounts(&tmp_dir, "vm-revoked", &initial).unwrap();
+        let revoked_refresher =
+            CodexPerSlotRefresher::new(tmp_dir.clone(), Arc::new(EmptyFleet), None)
+                .with_token_url(format!("http://{addr}/oauth/revoked"));
+        let dead = revoked_refresher.refresh_per_slot("vm-revoked").await;
+        assert_eq!(
+            dead,
+            CodexAccessRefreshOutcome::GrantDead {
+                reason: CompactString::const_new("refresh_token_reused")
+            }
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
