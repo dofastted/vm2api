@@ -871,6 +871,7 @@ pub async fn handle_native_interactions(
             quota_group: None,
             is_large_cold: false,
             estimated_uncached_tokens: None,
+            verified_quota_read: None,
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
