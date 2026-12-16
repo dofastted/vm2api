@@ -10,7 +10,7 @@
 
 use super::js::{or_null, truthy};
 use super::list::{service, unavailable};
-use super::summary::summarize_vm;
+use super::summary::summarize_vm_with_routing;
 use crate::acl::PanelRole;
 use crate::auth::AuthContext;
 use crate::body::read_json_body_or_empty;
@@ -165,7 +165,8 @@ pub async fn start(
         Err(e) => step_fail(&e),
         Ok(done) => {
             let vm = done.vm.as_ref().map(obj_value).unwrap_or(Value::Null);
-            let summary = summarize_vm(&vm, (svc.clock)() as f64);
+            let routing = svc.data.routing();
+            let summary = summarize_vm_with_routing(&vm, (svc.clock)() as f64, routing.as_ref());
             let tag = svc.data.supplier_tag(&id).await;
             // vm2-slot reports the boot outcome as `boot_ok` (its `Boot` keeps no engine/action);
             // the console reads `boot.rust_ok` / `boot.rust.{error,reason,code}` only
@@ -228,7 +229,8 @@ pub async fn stop(
         Err(e) => message_fail(e.status, &e.message),
         Ok(done) => {
             let vm = done.vm.as_ref().map(obj_value).unwrap_or(Value::Null);
-            let summary = summarize_vm(&vm, (svc.clock)() as f64);
+            let routing = svc.data.routing();
+            let summary = summarize_vm_with_routing(&vm, (svc.clock)() as f64, routing.as_ref());
             let tag = svc.data.supplier_tag(&id).await;
             // `publicSlotBoot(halt)`: `{ ok, action }` (engine / rust_ok are undefined for a stop).
             let halt = done.extra.get("halt_view").map(to_serde).unwrap_or_else(|| {
@@ -445,7 +447,11 @@ pub async fn reset(
             out.insert("error".into(), Value::Object(err));
             if let Some(destroyed) = lc.take_reset_failure(&id) {
                 if let Some(v) = vm {
-                    out.insert("vm".into(), summarize_vm(&obj_value(&v), now));
+                    let routing = svc.data.routing();
+                    out.insert(
+                        "vm".into(),
+                        summarize_vm_with_routing(&obj_value(&v), now, routing.as_ref()),
+                    );
                 }
                 out.insert("destroyed".into(), json!(destroyed));
             }
@@ -453,8 +459,12 @@ pub async fn reset(
         }
         Ok(done) => {
             let vm = done.vm.as_ref().map(obj_value).unwrap_or(Value::Null);
+            let routing = svc.data.routing();
             let mut data = Map::new();
-            data.insert("vm".into(), summarize_vm(&vm, now));
+            data.insert(
+                "vm".into(),
+                summarize_vm_with_routing(&vm, now, routing.as_ref()),
+            );
             data.insert(
                 "destroyed".into(),
                 done.extra
@@ -542,5 +552,61 @@ pub fn js_body(v: &Value) -> JsObject {
             JsValue::Object(o) => o,
             _ => JsObject::new(),
         },
+    }
+}
+
+#[cfg(test)]
+mod routing_summary_tests {
+    use super::*;
+    use crate::handlers::slots::list::SlotDataSource;
+    use crate::handlers::slots::view::ListInputs;
+    use async_trait::async_trait;
+
+    struct RoutingSlotData {
+        routing: Value,
+    }
+
+    #[async_trait]
+    impl SlotDataSource for RoutingSlotData {
+        async fn records(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        async fn inputs(&self, _records: &[Value], _bypass: bool) -> ListInputs {
+            ListInputs::default()
+        }
+        fn routing(&self) -> Option<Value> {
+            Some(self.routing.clone())
+        }
+    }
+
+    #[test]
+    fn summarize_codex_slot_with_data_source_routing_propagates_quota() {
+        let data = RoutingSlotData {
+            routing: json!({
+                "codex": {
+                    "quota": {
+                        "max_sessions": 9,
+                        "max_concurrency": 4,
+                    }
+                }
+            }),
+        };
+        let vm = json!({
+            "id": "vm-cx-quota",
+            "platform": "openai",
+            "codex_kernel": true,
+            "runtime": { "type": "host" },
+        });
+        let without_routing = summarize_vm_with_routing(&vm, 1_700_000_000_000.0, None);
+        let routing = data.routing();
+        let with_routing = summarize_vm_with_routing(&vm, 1_700_000_000_000.0, routing.as_ref());
+
+        assert_ne!(without_routing["max_sessions"], json!(9));
+        assert_eq!(with_routing["max_sessions"], json!(9));
+        assert_eq!(
+            with_routing["scheduling_inherited"]["max_sessions"],
+            json!(9)
+        );
+        assert_eq!(with_routing["quota_policy"]["max_sessions"], json!(9));
     }
 }

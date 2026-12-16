@@ -816,7 +816,8 @@ fn local_egress_proxy_url_from(lookup: impl Fn(&str) -> Option<String>) -> Strin
 /// going direct). No binding at all registers a direct account — callers unbinding a running
 /// slot remove its account instead (`rebind_exit`).
 pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
-    if crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy")) {
+    let local_exit = crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy"));
+    if local_exit && vm2_hostports::host::node_id(vm).is_none() {
         let url = local_egress_proxy_url_from(|k| std::env::var(k).ok());
         let required = !url.is_empty();
         return (url, required);

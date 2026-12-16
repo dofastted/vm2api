@@ -47,6 +47,8 @@ pub const SLOT_ENV_KEYS: &[&str] = &[
     // A cluster patch 4 (node Docker slot persona MAC / computer hostname; default off)
     "VM2API_CLUSTER_DOCKER_PERSONA_MAC",
     "VM2API_CLUSTER_DOCKER_COMPUTER_HOSTNAME",
+    // Codex host vs Docker/KVM runtime mode
+    "KIN_CODEX_REQUIRE_VM",
 ];
 
 impl SlotEnv {

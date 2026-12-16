@@ -489,11 +489,7 @@ impl EngineSlotRuntime {
                 json!({ "ok": true, "skipped": true, "reason": "eager_start_off" })
             }
         } else if vm2_slot::kind::is_codex_vm(&js) {
-            if vm2_hostports::host::node_id(vm).is_none() {
-                ensure_codex_via_supervisor(&host.codex_supervisor, vm, &routing).await
-            } else {
-                json!({ "ok": true, "skipped": true, "reason": "engine_not_rust", "engine": null })
-            }
+            ensure_codex_via_supervisor(&host.codex_supervisor, vm, &routing).await
         } else if !has_schedulable_credential(&self.project_root, vm) {
             json!({ "ok": true, "skipped": true, "reason": "no_credential", "engine": "rust" })
         } else {
@@ -559,7 +555,13 @@ impl EngineSlotRuntime {
                 if let Some(rt) = r.runtime.clone() {
                     v["runtime"] = rt;
                 }
-                return self.attach_inference(host, &v, boot, false, &attach).await;
+                let mut out = self.attach_inference(host, &v, boot, false, &attach).await;
+                if vm2_slot::kind::is_codex_vm(&from_serde(&v)) && out["rust_ok"] == false {
+                    out["ok"] = json!(false);
+                    out["code"] = out["rust"]["code"].clone();
+                    out["error"] = out["rust"]["error"].clone();
+                }
+                return out;
             }
             let js_desired = from_serde(&desired);
             if vm2_slot::kind::uses_host_codex_runtime(&js_desired, &self.env) {
@@ -608,7 +610,13 @@ impl EngineSlotRuntime {
             if boot["ok"] != true {
                 return boot;
             }
-            self.attach_inference(host, &v, boot, false, &attach).await
+            let mut out = self.attach_inference(host, &v, boot, false, &attach).await;
+            if vm2_slot::kind::is_codex_vm(&from_serde(&v)) && out["rust_ok"] == false {
+                out["ok"] = json!(false);
+                out["code"] = out["rust"]["code"].clone();
+                out["error"] = out["rust"]["error"].clone();
+            }
+            out
         };
         admitted(host, &sub, &desired, bind, run).await
     }
@@ -646,17 +654,9 @@ impl SlotRuntime for EngineSlotRuntime {
     fn stop<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Halt> {
         Box::pin(async move {
             let v = val(vm);
-            if Self::is_node(&v) {
-                if let Some(n) = self.node.get() {
-                    return n.stop(vm).await;
-                }
-            }
-            if let Some(host) = self.host.get() {
-                if v.pointer("/desktop/enabled") == Some(&Value::Bool(true)) {
-                    let _ = host.desktop.stop_vm(&v).await;
-                }
-            }
             let js = JsValue::Object(vm.clone());
+            // Stop the control-plane Codex kernel before halting local or remote node containers
+            // (`slot-runtime.mjs:110-124`).
             if vm2_slot::kind::is_codex_vm(&js) {
                 let id = s(&v, "id");
                 if let Some(host) = self.host.get() {
@@ -679,6 +679,16 @@ impl SlotRuntime for EngineSlotRuntime {
                         runtime: Some(rt),
                         public_view: None,
                     };
+                }
+            }
+            if let Some(host) = self.host.get() {
+                if v.pointer("/desktop/enabled") == Some(&Value::Bool(true)) {
+                    let _ = host.desktop.stop_vm(&v).await;
+                }
+            }
+            if Self::is_node(&v) {
+                if let Some(n) = self.node.get() {
+                    return n.stop(vm).await;
                 }
             }
             match vm2_slot::teardown::stop_slot(self.engine.as_ref(), &js).await {
@@ -719,6 +729,7 @@ impl SlotRuntime for EngineSlotRuntime {
             let mut v = val(vm);
             let desired = v.clone();
             let run = async {
+                let js_desired = from_serde(&desired);
                 if Self::is_node(&desired) {
                     let Some(node) = self.node.get() else {
                         return json!({ "ok": false, "code": SLOT_RUNTIME_UNWIRED });
@@ -731,6 +742,17 @@ impl SlotRuntime for EngineSlotRuntime {
                     if let Some(rt) = r.runtime.clone() {
                         v["runtime"] = rt;
                     }
+                    if vm2_slot::kind::is_codex_vm(&js_desired) {
+                        let id = s(&desired, "id");
+                        if let Err(e) = host.codex_supervisor.stop_codex_kernel_and_wait(&id).await
+                        {
+                            return json!({
+                                "ok": false,
+                                "code": "codex_kernel_reload_failed",
+                                "error": format!("Codex kernel reload failed ({e})"),
+                            });
+                        }
+                    }
                     let mut out = self
                         .attach_inference(host, &v, boot, false, &Default::default())
                         .await;
@@ -741,7 +763,6 @@ impl SlotRuntime for EngineSlotRuntime {
                     }
                     return out;
                 }
-                let js_desired = from_serde(&desired);
                 if vm2_slot::kind::uses_host_codex_runtime(&js_desired, &self.env) {
                     let id = s(&desired, "id");
                     if let Err(e) = host.codex_supervisor.stop_codex_kernel_and_wait(&id).await {
@@ -793,6 +814,16 @@ impl SlotRuntime for EngineSlotRuntime {
                         "kernel": kernel,
                     });
                 }
+                if vm2_slot::kind::is_codex_vm(&js_desired) {
+                    let id = s(&desired, "id");
+                    if let Err(e) = host.codex_supervisor.stop_codex_kernel_and_wait(&id).await {
+                        return json!({
+                            "ok": false,
+                            "code": "codex_kernel_reload_failed",
+                            "error": format!("Codex kernel reload failed ({e})"),
+                        });
+                    }
+                }
                 let boot = local.reload(&mut v).await;
                 if boot["ok"] != true {
                     return boot;
@@ -827,17 +858,9 @@ impl SlotRuntime for EngineSlotRuntime {
     fn destroy<'a>(&'a self, vm: &'a JsObject, reclaim_seat: bool) -> BoxFut<'a, Destroy> {
         Box::pin(async move {
             let v = val(vm);
-            if let Some(host) = self.host.get() {
-                if v.get("desktop").is_some() {
-                    let _ = host.desktop.destroy_vm(&v).await;
-                }
-            }
-            if Self::is_node(&v) {
-                if let Some(n) = self.node.get() {
-                    return n.destroy(vm, reclaim_seat).await;
-                }
-            }
             let js = JsValue::Object(vm.clone());
+            // Stop the control-plane Codex kernel before tearing down local or remote containers
+            // (`slot-runtime.mjs:127-152`).
             if vm2_slot::kind::is_codex_vm(&js) {
                 let id = s(&v, "id");
                 if let Some(host) = self.host.get() {
@@ -861,6 +884,16 @@ impl SlotRuntime for EngineSlotRuntime {
                         action: "absent".into(),
                         reclaim_pending: false,
                     };
+                }
+            }
+            if let Some(host) = self.host.get() {
+                if v.get("desktop").is_some() {
+                    let _ = host.desktop.destroy_vm(&v).await;
+                }
+            }
+            if Self::is_node(&v) {
+                if let Some(n) = self.node.get() {
+                    return n.destroy(vm, reclaim_seat).await;
                 }
             }
             let r = match (reclaim_seat, self.host.get()) {
@@ -912,18 +945,28 @@ impl SlotRuntime for EngineSlotRuntime {
     fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
         Box::pin(async move {
             let v = val(vm);
-            if Self::is_node(&v) {
-                if let Some(n) = self.node.get() {
-                    return n.diagnose(vm).await;
-                }
-            }
             let js = JsValue::Object(vm.clone());
             if vm2_slot::kind::is_codex_vm(&js) {
                 let id = s(&v, "id");
-                let host_codex = vm2_slot::kind::uses_host_codex_runtime(&js, &self.env);
+                let is_node = Self::is_node(&v);
+                let host_codex =
+                    !is_node && vm2_slot::kind::uses_host_codex_runtime(&js, &self.env);
                 let mut checks = Vec::new();
                 let mut container_ok = true;
-                if !host_codex {
+                if is_node {
+                    if let Some(n) = self.node.get() {
+                        let remote = n.diagnose(vm).await;
+                        container_ok = remote.ok;
+                        checks.extend(remote.checks);
+                    } else {
+                        container_ok = false;
+                        checks.push((
+                            "container".to_owned(),
+                            "error".to_owned(),
+                            Some(SLOT_RUNTIME_UNWIRED.to_owned()),
+                        ));
+                    }
+                } else if !host_codex {
                     let name = vm2_slot::naming::container_name(&id);
                     container_ok = matches!(
                         self.engine.inspect_container(&name).await,
@@ -952,6 +995,11 @@ impl SlotRuntime for EngineSlotRuntime {
                     checks,
                     raw: from_serde(&json!({ "ok": ok })),
                 };
+            }
+            if Self::is_node(&v) {
+                if let Some(n) = self.node.get() {
+                    return n.diagnose(vm).await;
+                }
             }
             let name = vm2_slot::naming::container_name(&s(&v, "id"));
             let running = matches!(
@@ -1148,6 +1196,102 @@ mod tests {
         assert!(!has_schedulable_credential(root, &claude_no_cred));
         let claude_flag = json!({ "id": "vm-cl-1", "claude": { "has_access": true } });
         assert!(has_schedulable_credential(root, &claude_flag));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_slot_proxy_distinguishes_remote_node_local_egress() {
+        let remote_bound_proxy = json!({
+            "id": "vm-cx-r1",
+            "node_id": "node-1",
+            "proxy": {
+                "id": "px-1",
+                "url": "socks5://10.0.0.5:1080"
+            }
+        });
+        let (url, required) = crate::codex_supervisor::resolve_slot_proxy(&remote_bound_proxy);
+        assert_eq!(url, "socks5h://10.0.0.5:1080");
+        assert!(required);
+
+        let remote_local_exit = json!({
+            "id": "vm-cx-r2",
+            "node_id": "node-1",
+            "proxy": { "id": "px-local-node-1", "type": "local" }
+        });
+        let (url2, required2) = crate::codex_supervisor::resolve_slot_proxy(&remote_local_exit);
+        assert!(url2.is_empty());
+        assert!(!required2);
+    }
+
+    #[tokio::test]
+    async fn codex_supervisor_stop_and_health_use_shared_daemon_uds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kin-slotexec-codex-uds-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        let sup = crate::codex_supervisor::CodexKernelSupervisor::new(dir.clone());
+        let shared = sup.shared_paths();
+        std::fs::create_dir_all(shared.sock_path.parent().unwrap()).unwrap();
+        std::fs::write(&shared.token_path, "tok-test").unwrap();
+
+        let listener = UnixListener::bind(&shared.sock_path).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                seen_srv.lock().unwrap().push(first_line.clone());
+                let body = if first_line.starts_with("GET /internal/v1/accounts ") {
+                    r#"{"accounts":[{"ref":"vm-cx-remote","env_generation":1,"state":"ready"}]}"#
+                } else if first_line.starts_with("GET ") {
+                    r#"{"ok":true,"ready":true}"#
+                } else {
+                    r#"{"ok":true,"removed":true,"tombstone_generation":2}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let health = sup.account_health("vm-cx-remote").await;
+        assert!(health.ok);
+        assert_eq!(health.status, 200);
+
+        sup.stop_codex_kernel_and_wait("vm-cx-remote")
+            .await
+            .expect("stop shared codex account succeeds");
+        let _ = server.await;
+
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "got {:?}", reqs);
+        assert!(
+            reqs[0].starts_with("GET /internal/v1/accounts/vm-cx-remote/health "),
+            "got {:?}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1].starts_with("GET /internal/v1/accounts "),
+            "got {:?}",
+            reqs[1]
+        );
+        assert!(
+            reqs[2].starts_with("DELETE /internal/v1/accounts/vm-cx-remote"),
+            "got {:?}",
+            reqs[2]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

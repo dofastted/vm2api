@@ -601,6 +601,7 @@ impl ControlPlaneRuntime {
             resync_wake: wired.topology_resync_wake(),
             http_direct: http_direct.clone(),
             codex_supervisor: Arc::clone(&codex_supervisor),
+            desktop: Some(Arc::clone(&host_plane.desktop)),
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
         });

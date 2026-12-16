@@ -584,4 +584,73 @@ impl vm2_slot::lifecycle::ClusterPort for ManagerClusterPort {
     fn drop_slot_relays(&self, vm_id: &str) {
         self.0.drop_slot_relays(vm_id);
     }
+    fn preflight_create<'a>(
+        &'a self,
+        node_id: &'a str,
+        codex_create: bool,
+        crag_selected: bool,
+        runtime: &'a str,
+        _kernel: Option<&'a str>,
+    ) -> vm2_slot::lifecycle::BoxFut<'a, Result<bool, vm2_slot::lifecycle::StepError>> {
+        Box::pin(async move {
+            let native = self.0.node_platform(node_id).await == "darwin";
+            if crag_selected && native {
+                return Err(vm2_slot::lifecycle::StepError::new(
+                    409,
+                    "crag_v2_unsupported_placement",
+                    "此机器不支持 CRAG，只安装标准内核",
+                ));
+            }
+            // SLOT_CAPS_NODE = Set(['codex']) (placement.mjs:70): Linux Docker/KVM node slots
+            // support Codex (kernel runs on the control plane); macOS native or host runtime do not.
+            if codex_create && (native || runtime == "host") {
+                return Err(vm2_slot::lifecycle::StepError::new(
+                    400,
+                    "remote_unsupported",
+                    "集群节点上的虚拟机暂不支持此操作",
+                ));
+            }
+            self.0
+                .ensure_link_ready(node_id, Duration::from_millis(20_000))
+                .await
+                .map_err(step_err)?;
+            let preflight = crate::preflight::preflight_node(
+                &self.0,
+                node_id,
+                &crate::preflight::PreflightInput {
+                    runtime_kvm: runtime == "kvm",
+                    image_ref: Ok(String::new()),
+                    slot_memory: "1g",
+                    allow_tcg: false,
+                    arches: crate::preflight::AMD64,
+                },
+            )
+            .await;
+            let arch_ok = preflight
+                .get("checks")
+                .and_then(|c| c.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|c| c.get("id").and_then(|v| v.as_str()) == Some("arch"))
+                })
+                .and_then(|c| c.get("ok"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if crag_selected && !arch_ok {
+                return Err(vm2_slot::lifecycle::StepError::new(
+                    409,
+                    "crag_v2_unsupported_placement",
+                    "此机器不支持 CRAG，只安装标准内核",
+                ));
+            }
+            if preflight.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(vm2_slot::lifecycle::StepError::new(
+                    409,
+                    "placement_preflight_failed",
+                    "目标节点预检未通过",
+                ));
+            }
+            Ok(!native && arch_ok)
+        })
+    }
 }
