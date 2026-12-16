@@ -438,6 +438,20 @@ pub fn classify_upstream_400_error(
         });
     }
 
+    // Unreplayable advisor `encrypted_content` (foreign / corrupted / replayed history) is healed by
+    // a same-slot advisor-strip retry; checked here because `advisor_tool_result` also contains
+    // `tool_result`, which would otherwise fall into the blockable `tool_pair_broken` bucket.
+    if combined.contains("advisor tool result content could not be processed")
+        || (combined.contains("advisor_tool_result") && combined.contains("could not be processed"))
+    {
+        return Some(Upstream400Verdict {
+            category: "advisor_result_invalid",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:advisor_result_invalid"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
     // Matches `intercept-gate.mjs:746` skipping `context_length_exceeded` so clients can compact.
     if matches!(
         code.as_str(),
@@ -4660,6 +4674,16 @@ mod tests {
                 "state_reference_invalid",
             ),
             ("invalid_kernel_request", "bad envelope", "gateway_local"),
+            (
+                "invalid_request_error",
+                "Advisor tool result content could not be processed.",
+                "advisor_result_invalid",
+            ),
+            (
+                "invalid_request_error",
+                "messages.1.content.2: advisor_tool_result content could not be processed",
+                "advisor_result_invalid",
+            ),
         ] {
             let v = classify_upstream_400_error(400, Some(code), msg, None).unwrap();
             assert_eq!(v.category, expected_cat, "{msg}");

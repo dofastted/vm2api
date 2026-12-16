@@ -36,8 +36,8 @@ use gateway_ir::{
     VendorSignature,
 };
 use gateway_proto::wire::anthropic::{
-    record_anthropic_signature_owner, strip_official_boilerplate_from_reminder_text,
-    strip_official_boilerplate_from_text,
+    record_advisor_block_owner, record_anthropic_signature_owner,
+    strip_official_boilerplate_from_reminder_text, strip_official_boilerplate_from_text,
 };
 use gateway_proto::{
     ClaudeCodeSpec, DEFAULT_CC_REQUEST_CLASS, PersonaHideConfig, PersonaResponseMaskConfig,
@@ -1214,6 +1214,16 @@ fn inbound_has_anthropic_beta(draft: &AttemptDraft, target_beta: &str) -> bool {
     match inbound {
         Value::Array(items) => items.iter().filter_map(Value::as_str).any(matches_target),
         Value::String(raw) => matches_target(raw),
+        _ => false,
+    }
+}
+
+/// True for replayed advisor history blocks (`server_tool_use(name="advisor")`,
+/// `advisor_tool_result`, legacy top-level `advisor_redacted_result`).
+fn is_advisor_history_payload(payload: &Value) -> bool {
+    match payload.get("type").and_then(Value::as_str) {
+        Some("advisor_tool_result" | "advisor_redacted_result") => true,
+        Some("server_tool_use") => payload.get("name").and_then(Value::as_str) == Some("advisor"),
         _ => false,
     }
 }
@@ -3429,6 +3439,14 @@ fn serialize_flat_item_block(
                         proto: VendorProto::Anthropic,
                         payload,
                     } => {
+                        // Advisor history is only accepted while `advisor-tool-2026-03-01` is
+                        // declared: once the beta is sticky-rejected, drop every advisor
+                        // `server_tool_use` / result together with the tool definition.
+                        if rejected_betas.contains(BETA_ADVISOR_TOOL)
+                            && is_advisor_history_payload(payload)
+                        {
+                            return None;
+                        }
                         let mut cloned = payload.clone();
                         if let Some(obj) = cloned.as_object_mut() {
                             // Never emit `scope: "global"` inside `messages[]` (#3084).
@@ -4553,6 +4571,12 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
                                 rejected.trim().eq_ignore_ascii_case(beta)
                             })
                         }),
+                    Some("server_tool_use") if is_advisor_history_payload(payload) => {
+                        // Dropped from the wire when the advisor beta is sticky-rejected.
+                        !ctx.sticky_rejected_betas.iter().any(|rejected| {
+                            rejected.trim().eq_ignore_ascii_case(BETA_ADVISOR_TOOL)
+                        })
+                    }
                     Some("server_tool_use" | "mcp_tool_use") => true,
                     _ => false,
                 }
@@ -6338,11 +6362,15 @@ impl ClaudeUpstreamEventDecoder {
             | "text_editor_code_execution_tool_result"
             | "tool_search_tool_result"
             | "mcp_tool_result" => {
+                let payload = Value::Object(cb.clone());
+                if let Some(ref acct) = self.origin_account_id {
+                    record_advisor_block_owner(&payload, acct);
+                }
                 out.push(FlatStreamEvent::SealedThinking {
                     index,
                     sealed: SealedBlob::Opaque {
                         proto: VendorProto::Anthropic,
-                        payload: Value::Object(cb.clone()),
+                        payload,
                     },
                 });
             }
@@ -8088,6 +8116,135 @@ mod tests {
             FlatStopReason::Other(CompactString::const_new("compaction"))
         );
         assert_eq!(collected.blocks.len(), 3);
+    }
+
+    #[test]
+    fn advisor_decode_records_owner_and_rejected_beta_strips_history_pairs() {
+        // 1. Decode SSE path binds `advisor_redacted_result.encrypted_content` to its account.
+        let enc = "enc_adv_decode_sse_owner_0001";
+        let mut dec = ClaudeUpstreamEventDecoder::with_account_id("acct-adv-dec");
+        let mut evs = Vec::new();
+        dec.decode_chunk(
+            Some("content_block_start"),
+            &format!(
+                r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"advisor_tool_result","tool_use_id":"srvtoolu_dec","content":{{"type":"advisor_redacted_result","encrypted_content":"{enc}"}}}}}}"#
+            ),
+            &mut evs,
+        )
+        .unwrap();
+        assert!(
+            gateway_proto::wire::anthropic::advisor_encrypted_content_allowed_on_account(
+                enc,
+                "acct-adv-dec",
+                true
+            )
+        );
+        assert!(
+            !gateway_proto::wire::anthropic::advisor_encrypted_content_allowed_on_account(
+                enc,
+                "acct-other",
+                false
+            )
+        );
+
+        // 2. Sticky-rejected `advisor-tool-2026-03-01`: drop advisor tool, beta, and history pairs
+        //    while keeping the rest of the turn and strict role alternation.
+        let opaque = |turn: u32, payload: Value| FlatItem {
+            turn_index: turn,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        };
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "plan it"));
+        req.items.push(opaque(
+            1,
+            json!({"type": "server_tool_use", "id": "srvtoolu_rej", "name": "advisor", "input": {}}),
+        ));
+        req.items.push(opaque(
+            1,
+            json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_rej",
+                "content": {"type": "advisor_redacted_result", "encrypted_content": "enc_adv_rejected_beta_0001"}}),
+        ));
+        req.items
+            .push(FlatItem::assistant_text(1, "KEEP_ASSISTANT_TEXT"));
+        req.items.push(FlatItem::user_text(2, "next"));
+        req.items.push(opaque(
+            3,
+            json!({"type": "server_tool_use", "id": "srvtoolu_rej2", "name": "advisor", "input": {}}),
+        ));
+        req.items.push(opaque(
+            3,
+            json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_rej2",
+                "content": {"type": "advisor_result", "text": "only advisor"}}),
+        ));
+        req.items.push(FlatItem::user_text(4, "last"));
+        let mut adv = FlatToolDef::function("advisor", None, json!({"type": "object"}));
+        adv.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+        req.tools.push(adv);
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+
+        let ctx_ok = SlotContext::new(TargetChannel::CcNativeCrag, "slot-adv-rej");
+        let out_ok = CcNativeBuilder.fill(&draft, &ctx_ok).unwrap();
+        let wire_ok = serde_json::to_string(&out_ok.payload).unwrap();
+        assert!(wire_ok.contains("enc_adv_rejected_beta_0001"));
+        assert!(
+            out_ok.headers["anthropic-beta"]
+                .to_str()
+                .unwrap()
+                .contains(BETA_ADVISOR_TOOL)
+        );
+
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-adv-rej");
+        ctx.sticky_rejected_betas = vec![BETA_ADVISOR_TOOL.to_owned()];
+        let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+        let wire = serde_json::to_value(&out.payload).unwrap();
+        let wire_str = wire.to_string();
+        for needle in [
+            "srvtoolu_rej",
+            "advisor_tool_result",
+            "enc_adv_rejected_beta_0001",
+            "only advisor",
+            "advisor_20260301",
+        ] {
+            assert!(
+                !wire_str.contains(needle),
+                "{needle} must be stripped: {wire_str}"
+            );
+        }
+        assert!(wire_str.contains("KEEP_ASSISTANT_TEXT"));
+        assert!(
+            !out.headers["anthropic-beta"]
+                .to_str()
+                .unwrap()
+                .contains(BETA_ADVISOR_TOOL)
+        );
+        let roles: Vec<&str> = wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["role"].as_str())
+            .filter(|r| *r != "system")
+            .collect();
+        for pair in roles.windows(2) {
+            assert_ne!(pair[0], pair[1], "roles must alternate: {roles:?}");
+        }
     }
 
     fn extract_top_level_json_keys(raw: &str) -> Vec<String> {
