@@ -2502,6 +2502,7 @@ const handlePanel = createPanelHandler({
 const handleIntegration = createIntegrationHandler({
   tokenStore: integrationTokenStore,
   backendModeStore: afoBackendModeStore,
+  apiKeyStore,
   handlePanel,
   json,
   readBody,

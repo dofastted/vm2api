@@ -18,6 +18,7 @@ import { hasIntegrationScope, INTEGRATION_SCOPES } from './integration-tokens.mj
 import { AfoBackendModeStore } from '../afo/backend-mode.mjs'
 import { AFO_VM_CREATE_EXTRA_FIELDS, matchAfoIntegrationRoute } from '../afo/integration-ext.mjs'
 import {
+  keyTierPolicyFromRecord,
   normalizeGroupType,
   normalizeKeyCategory,
   normalizePermissionTier,
@@ -235,7 +236,112 @@ function stripEndpointSecrets(ep) {
   return copy
 }
 
-function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = false } = {}) {
+function keyWriteError(status, code, message) {
+  return Object.assign(new Error(message), { status, code })
+}
+
+// A pool binding (legacy `vm_pool_id`, unified `default_pool_id`, or `strict_pool`) narrows the VMs a key reaches.
+function keyHasPoolPin(rec, policy) {
+  return Boolean(
+    policy.vm_pool_id || normalizeOwnerId(rec?.default_pool_id) || rec?.pool_binding_mode === 'strict_pool',
+  )
+}
+
+// `platform` + `group_type: 'all'` reaches every platform VM, endpoint and Gemini env (a pool narrows VMs only).
+function isGlobalPlatformKey(rec) {
+  const policy = keyTierPolicyFromRecord(rec)
+  return policy.permission_tier === 'platform' && policy.group_type === 'all'
+}
+
+/**
+ * Effective-scope rules a token without `keys:global` must satisfy, checked on the final key
+ * (the create body, or the stored key merged with the patch):
+ * - `resource` keeps at least one non-empty pin;
+ * - `platform` never targets every platform resource (`group_type: 'all'`) and keeps the pin of its service.
+ */
+function assertScopedKeyRecord(rec) {
+  const policy = keyTierPolicyFromRecord(rec)
+  const poolPin = keyHasPoolPin(rec, policy)
+  if (policy.permission_tier === 'resource') {
+    const pinned =
+      poolPin ||
+      policy.allowed_vms.length > 0 ||
+      policy.allowed_endpoints.length > 0 ||
+      Boolean(policy.api_endpoint_id) ||
+      policy.allowed_gemini_envs.length > 0
+    if (!pinned) {
+      throw keyWriteError(
+        400,
+        'key_resources_required',
+        'resource permission_tier requires at least one pinned VM, API endpoint, or Gemini environment',
+      )
+    }
+    return
+  }
+  if (policy.permission_tier !== 'platform') return
+  if (policy.group_type === 'all') {
+    throw keyWriteError(
+      403,
+      'scope_denied',
+      'Global unscoped platform API keys require the keys:global integration scope; specify permission_tier/owner_id or group_type and allowed_vms',
+    )
+  }
+  if (policy.group_type === 'gemini') {
+    if (policy.allowed_gemini_envs.length === 0) {
+      throw keyWriteError(
+        400,
+        'key_resources_required',
+        'allowed_gemini_envs is required for scoped platform gemini keys',
+      )
+    }
+  } else if (policy.category === 'api') {
+    if (policy.allowed_endpoints.length === 0 && !policy.api_endpoint_id) {
+      throw keyWriteError(
+        400,
+        'key_resources_required',
+        'allowed_endpoints or api_endpoint_id is required for scoped api keys',
+      )
+    }
+  } else if (policy.allowed_vms.length === 0 && !poolPin) {
+    throw keyWriteError(400, 'key_vms_required', 'allowed_vms must be a non-empty list of VM IDs')
+  }
+}
+
+/** PATCH by a token without `keys:global`: judge the stored key merged with the patch, not the patch alone. */
+function assertScopedKeyPatch(existing, out, { hasTier, tier, groupType, category }) {
+  if (isGlobalPlatformKey(existing)) {
+    throw keyWriteError(
+      403,
+      'scope_denied',
+      'Global unscoped platform API keys can only be modified with the keys:global integration scope',
+    )
+  }
+  const currentOwner = normalizeOwnerId(existing.owner_id)
+  if (Object.hasOwn(out, 'owner_id') && normalizeOwnerId(out.owner_id) !== currentOwner) {
+    throw keyWriteError(
+      403,
+      'scope_denied',
+      'owner_id of an existing API key can only be changed with the keys:global integration scope',
+    )
+  }
+  if (hasTier && tier === 'platform' && currentOwner) {
+    throw keyWriteError(400, 'invalid_permission_tier', 'platform permission_tier cannot bind a tenant owner_id')
+  }
+  const merged = { ...existing, owner_id: currentOwner }
+  if (hasTier) merged.permission_tier = tier
+  if (groupType) merged.group_type = groupType
+  if (category) merged.category = category
+  for (const key of ['allowed_vms', 'allowed_endpoints', 'allowed_gemini_envs', 'api_endpoint_id']) {
+    if (Object.hasOwn(out, key)) merged[key] = out[key]
+  }
+  const policy = keyTierPolicyFromRecord(merged)
+  if (policy.permission_tier === 'tenant' && !policy.owner_id && !normalizeOwnerId(existing.user_id)) {
+    throw keyWriteError(400, 'key_owner_required', 'tenant permission_tier requires a non-empty owner_id')
+  }
+  assertScopedKeyRecord(merged)
+}
+
+function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = false, existing = null } = {}) {
   const allowed = [
     'name',
     'status',
@@ -296,17 +402,18 @@ function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = fa
       code: 'invalid_permission_tier',
     })
   }
-  if (tier === 'tenant' && !ownerId) {
-    throw Object.assign(new Error('tenant permission_tier requires a non-empty owner_id'), {
-      status: 400,
-      code: 'key_owner_required',
-    })
+  // A guarded PATCH judges tier and owner on the stored key merged with the patch (below), not on the patch alone.
+  const guardedPatch = !isCreate && !allowGlobal
+  if (guardedPatch && !existing) {
+    throw keyWriteError(404, 'not_found', 'api key not found')
   }
-  if (tier === 'platform' && ownerId) {
-    throw Object.assign(new Error('platform permission_tier cannot bind a tenant owner_id'), {
-      status: 400,
-      code: 'invalid_permission_tier',
-    })
+  if (!guardedPatch) {
+    if (tier === 'tenant' && !ownerId) {
+      throw keyWriteError(400, 'key_owner_required', 'tenant permission_tier requires a non-empty owner_id')
+    }
+    if (tier === 'platform' && ownerId) {
+      throw keyWriteError(400, 'invalid_permission_tier', 'platform permission_tier cannot bind a tenant owner_id')
+    }
   }
 
   const vms = parseAllowedVms(out.allowed_vms)
@@ -314,42 +421,24 @@ function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = fa
   const geminiEnvs = parseAllowedIds(out.allowed_gemini_envs)
   const pinnedEndpointId = normalizeOwnerId(out.api_endpoint_id)
 
-  // Enforce strict isolation unless the integration token explicitly has `keys:global`:
-  // - `tenant` tier with explicit `owner_id` is isolated to that owner's resources.
-  // - `resource` tier with explicit non-empty resource pins is isolated to those exact IDs.
-  // - `platform` tier cannot create unscoped `group_type: 'all'` keys without `keys:global`.
+  // Without `keys:global` the final key must stay inside a tenant owner or a non-empty pin set:
+  // - create: the body itself is the final key;
+  // - patch: the stored key merged with the patch, so clearing pins, widening group_type/category,
+  //   moving owner_id, or touching a global key cannot widen an existing scoped key.
   if (!allowGlobal) {
-    if (tier === 'resource') {
-      if (isCreate && vms.length === 0 && endpoints.length === 0 && !pinnedEndpointId && geminiEnvs.length === 0) {
-        throw Object.assign(
-          new Error('resource permission_tier requires at least one pinned VM, API endpoint, or Gemini environment'),
-          { status: 400, code: 'key_resources_required' },
-        )
-      }
-    } else if (tier === 'platform') {
-      if (groupType === 'all') {
-        throw Object.assign(
-          new Error(
-            'Global unscoped platform API keys require the keys:global integration scope; specify permission_tier/owner_id or group_type and allowed_vms',
-          ),
-          { status: 403, code: 'scope_denied' },
-        )
-      }
-      if (isCreate && groupType !== 'gemini') {
-        if (category === 'api') {
-          if (endpoints.length === 0 && !pinnedEndpointId) {
-            throw Object.assign(new Error('allowed_endpoints or api_endpoint_id is required for scoped api keys'), {
-              status: 400,
-              code: 'key_resources_required',
-            })
-          }
-        } else if (vms.length === 0) {
-          throw Object.assign(new Error('allowed_vms must be a non-empty list of VM IDs'), {
-            status: 400,
-            code: 'key_vms_required',
-          })
-        }
-      }
+    if (isCreate) {
+      assertScopedKeyRecord({
+        permission_tier: tier,
+        owner_id: ownerId,
+        group_type: groupType,
+        category,
+        allowed_vms: vms,
+        allowed_endpoints: endpoints,
+        allowed_gemini_envs: geminiEnvs,
+        api_endpoint_id: pinnedEndpointId,
+      })
+    } else {
+      assertScopedKeyPatch(existing, out, { hasTier, tier, groupType, category })
     }
   }
   if (Object.hasOwn(out, 'allowed_vms')) out.allowed_vms = vms
@@ -609,10 +698,12 @@ export function matchIntegrationRoute(method, pathname) {
         scope: 'keys:write',
         panelPath: `/api/panel/api-keys/${match[1]}`,
         unwrapItem: true,
-        sanitizeBody: (body, token) =>
+        existingKeyId: match[1],
+        sanitizeBody: (body, token, existing) =>
           sanitizeApiKeyWriteBody(body, {
             isCreate: false,
             allowGlobal: hasIntegrationScope(token, 'keys:global'),
+            existing,
           }),
       }
     }
@@ -830,6 +921,7 @@ async function sendListVariant(req, res, status, v) {
 export function createIntegrationHandler({
   tokenStore,
   backendModeStore = null,
+  apiKeyStore = null,
   handlePanel,
   json,
   readBody,
@@ -979,6 +1071,10 @@ export function createIntegrationHandler({
         json(res, err?.status || 400, errBody(err?.code || 'invalid_json', err?.message || 'Invalid JSON body'))
         return true
       }
+      if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+        json(res, 400, errBody('invalid_json', 'Request body must be a JSON object'))
+        return true
+      }
       if (route.requireProxyWriteWhenInline && packageBodyHasInlineProxy(rawBody)) {
         if (!hasIntegrationScope(auth.token, 'proxies:write')) {
           json(
@@ -991,9 +1087,31 @@ export function createIntegrationHandler({
           return true
         }
       }
+      // A PATCH by a token without keys:global is judged against the stored key it would change.
+      let existing = null
+      if (route.existingKeyId && !hasIntegrationScope(auth.token, 'keys:global')) {
+        if (!apiKeyStore) {
+          json(res, 503, errBody('key_store_unavailable', 'API key store is not available for scope checks'))
+          return true
+        }
+        try {
+          existing =
+            typeof apiKeyStore.getByIdAsync === 'function'
+              ? await apiKeyStore.getByIdAsync(route.existingKeyId)
+              : apiKeyStore.getById(route.existingKeyId)
+        } catch {
+          json(res, 500, errBody('request_failed', 'Request failed'))
+          return true
+        }
+        if (!existing) {
+          // Same answer the delegated panel PATCH gives for an unknown key.
+          json(res, 404, { ok: false, error: { message: 'api key not found' } })
+          return true
+        }
+      }
       if (typeof route.sanitizeBody === 'function') {
         try {
-          sanitizedBody = route.sanitizeBody(rawBody || {}, auth.token)
+          sanitizedBody = route.sanitizeBody(rawBody, auth.token, existing)
           hasSanitizedBody = true
         } catch (err) {
           json(res, err?.status || 400, errBody(err?.code || 'invalid_request', err?.message || 'Invalid request body'))
@@ -1072,7 +1190,7 @@ export async function handleIntegrationAdminRoute(req, res, pathname, { tokenSto
   }
   if (req.method === 'PUT' && pathname === '/api/panel/integration/config') {
     const body = await readBody(req, 16 * 1024).catch(() => null)
-    if (!body || typeof body !== 'object') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
       json(res, 400, errBody('invalid_json', 'Request body must be a JSON object'))
       return true
     }
@@ -1096,7 +1214,7 @@ export async function handleIntegrationAdminRoute(req, res, pathname, { tokenSto
   }
   if (req.method === 'POST' && pathname === '/api/panel/integration/tokens') {
     const body = await readBody(req, 16 * 1024).catch(() => null)
-    if (!body || typeof body !== 'object') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
       json(res, 400, errBody('invalid_json', 'Request body must be a JSON object'))
       return true
     }
@@ -1120,7 +1238,7 @@ export async function handleIntegrationAdminRoute(req, res, pathname, { tokenSto
     const id = decodeURIComponent(tokenMatch[1])
     if (req.method === 'PATCH') {
       const body = await readBody(req, 16 * 1024).catch(() => null)
-      if (!body || typeof body !== 'object') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
         json(res, 400, errBody('invalid_json', 'Request body must be a JSON object'))
         return true
       }
