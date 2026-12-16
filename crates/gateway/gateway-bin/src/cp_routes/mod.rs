@@ -17,6 +17,7 @@ pub mod vm_codex;
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
 use crate::codex_supervisor::CodexKernelSupervisor;
+use crate::cp_routes::codex_cred_runtime::GptPolicyCache;
 use crate::handover::HandoverCoordinator;
 use axum::routing::MethodRouter;
 use reqwest::Client;
@@ -47,6 +48,7 @@ pub struct CpRoutesState {
     pub vm_store: Arc<VmStore>,
     pub routing: Arc<RoutingRuntime>,
     pub policy_store: Arc<PolicyStore>,
+    pub gpt_policy: Arc<GptPolicyCache>,
     pub credentials: Arc<HostCredentialsService>,
     pub cluster: Arc<ClusterManager>,
     pub engine: Arc<SchedulerEngine>,
